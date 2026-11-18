@@ -22,10 +22,7 @@
 
 use ops::dynamic_scale::{self, DynamicScale, FLOOR};
 use ops::fp4::{BLOCK_ELEMENTS, GemmArgs, Nvfp4Gemm, PACKED_M_CLASSES};
-use ops::fp8::{
-    E4M3_MAX, Fp8Gemm, Fp8GemmArgs, Fp8GemmDescriptor, Fp8Quantize, Fp8QuantizeArgs,
-    Fp8QuantizeDescriptor,
-};
+use ops::fp8::{E4M3_MAX, Fp8Gemm, Fp8GemmArgs, Fp8Quantize, Fp8QuantizeArgs};
 use ops::gemm::{Args, Gemm};
 use ops::reduce::{self, Function, Reduce};
 use tensor::{D, DType, Device, Tensor};
@@ -281,27 +278,21 @@ impl Fused for LinearFp8Call<'_> {
         // 1. The activation's codes, each row encoded under the one multiplier.
         let (m, k) = (rows.dims()[0], rows.dims()[1]);
         let codes = ops::empty((m, k), DType::F8E4M3)?;
-        ops::launch::<Fp8Quantize>(
-            &Fp8QuantizeDescriptor::new(x.dtype()),
-            Fp8QuantizeArgs {
-                input: ops::operand(&rows)?,
-                out: ops::operand(&codes)?,
-                encode: ops::operand(encode)?,
-            },
-        )?;
+        ops::call::<Fp8Quantize>(Fp8QuantizeArgs {
+            input: ops::operand(&rows)?,
+            out: ops::operand(&codes)?,
+            encode: ops::operand(encode)?,
+        })?;
 
         // 2. The product over the two encodings.
         let out = ops::empty((m, n as usize), x.dtype())?;
-        ops::launch::<Fp8Gemm>(
-            &Fp8GemmDescriptor::new(x.dtype(), bias.is_some()),
-            Fp8GemmArgs {
-                input: ops::operand(&codes)?,
-                weight: ops::operand(weight)?,
-                bias: bias.map(ops::operand).transpose()?,
-                out: ops::operand(&out)?,
-                alpha: ops::operand(alpha)?,
-            },
-        )?;
+        ops::call::<Fp8Gemm>(Fp8GemmArgs {
+            input: ops::operand(&codes)?,
+            weight: ops::operand(weight)?,
+            bias: bias.map(ops::operand).transpose()?,
+            out: ops::operand(&out)?,
+            alpha: ops::operand(alpha)?,
+        })?;
         like_rows(out, x)
     }
 }
@@ -411,29 +402,26 @@ impl Fused for DynamicScalesCall<'_> {
         } = self;
         // 1. Each row's largest magnitude, in the activation's own type: a magnitude is exact. The
         //    fold is the tensor primitives' own reduction, so every projection's rows are folded by
-        //    the module of one key.
+        //    one kernel.
         let partials = ops::empty((count, 1), x.dtype())?;
-        let fold = reduce::Args {
+        ops::call::<Reduce>(reduce::Args {
             x: ops::operand(&rows)?,
             out: ops::operand(&partials)?,
             axes: &[1],
-        };
-        ops::launch::<Reduce>(&reduce::Descriptor::of(Function::AbsMax, &fold), fold)?;
+            function: Function::AbsMax,
+        })?;
 
         // 2. The rows' largest, and the two factors from it and the weight's.
         let encode = ops::empty(1, DType::F32)?;
         let alpha = ops::empty(1, DType::F32)?;
-        ops::launch::<DynamicScale>(
-            &dynamic_scale::Descriptor::new(x.dtype()),
-            dynamic_scale::Args {
-                partials: ops::operand(&partials.flatten_all()?)?,
-                weight_amax: ops::operand(weight_amax)?,
-                encode: ops::operand(&encode)?,
-                alpha: ops::operand(&alpha)?,
-                range,
-                floor: FLOOR,
-            },
-        )?;
+        ops::call::<DynamicScale>(dynamic_scale::Args {
+            partials: ops::operand(&partials.flatten_all()?)?,
+            weight_amax: ops::operand(weight_amax)?,
+            encode: ops::operand(&encode)?,
+            alpha: ops::operand(&alpha)?,
+            range,
+            floor: FLOOR,
+        })?;
         Ok((encode, alpha))
     }
 }

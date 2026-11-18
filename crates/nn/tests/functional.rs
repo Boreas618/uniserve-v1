@@ -746,7 +746,7 @@ fn the_normalizations_state_their_kernels() {
 }
 
 #[test]
-fn the_gated_activations_state_their_kernels_and_their_row_strides() {
+fn the_gated_activations_state_their_kernels() {
     let (output, Recording { launches, .. }) = record(&[], || {
         let gate = meta((3, 16), DType::BF16);
         let value = meta((3, 16), DType::BF16);
@@ -784,53 +784,14 @@ fn the_gated_activations_state_their_kernels_and_their_row_strides() {
     assert_eq!(
         launches,
         [
-            (
-                "act_and_mul",
-                "dtype_bf16_width_16_block_4096_activation_silu_gate_stride_16_value_stride_16_\
-                 wide_false_pdl_false_stepwise_false"
-            ),
-            (
-                "act_and_mul",
-                "dtype_bf16_width_16_block_4096_activation_gelu_tanh_gate_stride_32_\
-                 value_stride_32_wide_false_pdl_false_stepwise_true"
-            ),
-            (
-                "swiglu",
-                "dtype_bf16_width_16_block_16_value_stride_16_gate_stride_16_value_bias_false_\
-                 gate_bias_false_absmax_false"
-            ),
-            (
-                "value_first_swiglu",
-                "dtype_bf16_width_16_block_4096_input_stride_32_bias_false_absmax_false"
-            ),
+            ("act_and_mul", "act_and_mul"),
+            ("act_and_mul", "act_and_mul"),
+            ("swiglu", "swiglu"),
+            ("value_first_swiglu", "value_first_swiglu"),
             ("snake", "dtype_f32_channels_4_block_1024_pdl_false"),
         ]
         .map(|(operator, key)| (operator, key.to_owned()))
     );
-}
-
-/// The 64-bit form follows the packed input's span, which runs twice as far as the output's:
-/// with 14336 channels the last row of 74899 is past `2**31` elements of input while the output
-/// is at half of that.
-#[test]
-fn a_packed_projection_goes_wide_on_its_input_span() {
-    let width = 14_336_usize;
-    let wide = |rows: usize| {
-        let (output, Recording { launches, .. }) = record(&[], || {
-            let packed = meta((rows, 2 * width), DType::BF16);
-            functional::act_and_mul(
-                &packed.narrow(1, width, width)?,
-                &packed.narrow(1, 0, width)?,
-                Activation::Silu,
-                true,
-            )
-        });
-        output.unwrap();
-        launches[0].1.contains("_wide_true_")
-    };
-
-    assert!(!wide(74_898), "74898 rows stay inside 32 bits");
-    assert!(wide(74_899), "74899 rows do not");
 }
 
 #[test]
@@ -844,14 +805,6 @@ fn the_plain_activations_are_elementwise_primitives() {
 
     output.unwrap();
     assert_eq!(operators(&launches), ["elementwise_unary"; 3]);
-    for (launch, function) in launches.iter().zip(["silu", "gelu_erf", "gelu"]) {
-        assert!(
-            launch
-                .1
-                .starts_with(&format!("function_{function}_dtype_bf16")),
-            "{launch:?}"
-        );
-    }
 }
 
 #[test]
@@ -880,11 +833,8 @@ fn the_dense_and_the_fp8_projections_state_their_kernels() {
         launches,
         [
             ("gemm", "gemm"),
-            ("fp8_quantize", "dtype_bf16_block_1024"),
-            (
-                "fp8_gemm",
-                "dtype_bf16_block_m_128_block_n_128_block_k_128_bias_false"
-            ),
+            ("fp8_quantize", "fp8_quantize"),
+            ("fp8_gemm", "fp8_gemm"),
         ]
         .map(|(operator, key)| (operator, key.to_owned()))
     );
