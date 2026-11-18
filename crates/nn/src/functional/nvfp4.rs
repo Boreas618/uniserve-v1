@@ -21,7 +21,7 @@
 //! compares the two under the consuming product's tolerance.
 
 use float8::F8E4M3;
-use ops::fp4::{BLOCK_ELEMENTS, Nvfp4Quantize, QuantizeArgs, QuantizeDescriptor, ScaleLayout};
+use ops::fp4::{BLOCK_ELEMENTS, Nvfp4Quantize, QuantizeArgs, ScaleLayout};
 use tensor::{D, DType, Device, Tensor};
 
 use super::{ACCUMULATE, Fused, as_rows, columns, compute};
@@ -220,19 +220,16 @@ pub(super) fn launch_quantize(
     layout: ScaleLayout,
     encoded: (ops::Operand, ops::Operand, ops::Operand),
 ) -> Result<()> {
-    let k = columns("nvfp4_quantize", rows)?;
     let (values, scales, token_scale) = encoded;
 
-    ops::launch::<Nvfp4Quantize>(
-        &QuantizeDescriptor::new(rows.dtype(), k, layout),
-        QuantizeArgs {
-            input: ops::operand(rows)?,
-            values,
-            scales,
-            global_scale: ops::operand(global_scale)?,
-            token_scale,
-        },
-    )?;
+    ops::call::<Nvfp4Quantize>(QuantizeArgs {
+        input: ops::operand(rows)?,
+        values,
+        scales,
+        global_scale: ops::operand(global_scale)?,
+        token_scale,
+        layout,
+    })?;
     Ok(())
 }
 

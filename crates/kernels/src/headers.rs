@@ -261,19 +261,16 @@ fn headers() -> Vec<Header> {
         .structure::<crate::conv::Call>("uniserve_conv_call"),
         Header::new(
             committed!("uniserve_gemm.h"),
-            "../ops/src/gemm.rs",
-            "The call structure of `gemm`'s packages, and the descriptor's weight orders and \
-             epilogues",
+            "src/gemm/mod.rs",
+            "The call structure of `gemm`'s cuBLASLt kernel",
         )
-        .structure::<gemm::Call>("UniserveGemmCall")
-        .item("WeightOrder", "uniserve_weight_order")
-        .item("Epilogue", "uniserve_epilogue"),
+        .structure::<crate::gemm::Call>("UniserveGemmCall"),
         Header::new(
             committed!("uniserve_nvfp4_gemm.h"),
-            "../ops/src/fp4.rs",
-            "The call structure of `nvfp4_gemm`'s packages",
+            "src/fp4/mod.rs",
+            "The call structure of `nvfp4_gemm`'s CuTe DSL kernel",
         )
-        .structure::<fp4::Call>("uniserve_nvfp4_gemm_call"),
+        .structure::<crate::fp4::Call>("uniserve_nvfp4_gemm_call"),
         Header::new(
             committed!("uniserve_frame_moments.h"),
             "src/frame/mod.rs",
@@ -311,17 +308,16 @@ fn headers() -> Vec<Header> {
         .structure::<attention::sparse::SparseCall>("uniserve_sparse_attention_call"),
         Header::new(
             committed!("uniserve_moe_sort.h"),
-            "../ops/src/moe/sort.rs",
-            "The call structure of `moe_sort`'s packages",
+            "src/moe/sort/mod.rs",
+            "The call structure of `moe_sort`'s trtllm-gen kernel",
         )
-        .structure::<moe::sort::Call>("uniserve_moe_sort_call"),
+        .structure::<crate::moe::sort::Call>("uniserve_moe_sort_call"),
         Header::new(
             committed!("uniserve_moe_unpermute.h"),
-            "../ops/src/moe/combine.rs",
-            "The call structure of `moe_unpermute`'s packages, and the row layouts it numbers",
+            "src/moe/combine/mod.rs",
+            "The call structure of `moe_unpermute`'s trtllm-gen kernel",
         )
-        .structure::<moe::combine::Call>("uniserve_unpermute_call")
-        .item("Layout", "uniserve_unpermute_layout"),
+        .structure::<crate::moe::combine::Call>("uniserve_unpermute_call"),
         Header::new(
             committed!("uniserve_expert_exchange.h"),
             "../ops/src/moe/exchange.rs",
@@ -336,28 +332,28 @@ fn headers() -> Vec<Header> {
         .item("Mode", "uniserve_exchange"),
         Header::new(
             committed!("uniserve_gather_gemm.h"),
-            "../ops/src/moe/grouped.rs",
-            "The call structure of `gather_gemm`'s packages",
+            "src/moe/grouped/mod.rs",
+            "The call structure of `gather_gemm`'s CuTe DSL kernel",
         )
-        .structure::<moe::grouped::GatherCall>("uniserve_gather_call"),
+        .structure::<crate::moe::grouped::GatherCall>("uniserve_gather_call"),
         Header::new(
             committed!("uniserve_route_gemm.h"),
-            "../ops/src/moe/grouped.rs",
-            "The call structure of `route_gemm`'s packages",
+            "src/moe/grouped/mod.rs",
+            "The call structure of `route_gemm`'s CuTe DSL kernel",
         )
-        .structure::<moe::grouped::RouteCall>("uniserve_route_call"),
+        .structure::<crate::moe::grouped::RouteCall>("uniserve_route_call"),
         Header::new(
             committed!("uniserve_gather_gemm_nvfp4.h"),
-            "../ops/src/moe/grouped.rs",
-            "The call structure of `gather_gemm_nvfp4`'s packages",
+            "src/moe/grouped/mod.rs",
+            "The call structure of `gather_gemm_nvfp4`'s trtllm-gen kernel",
         )
-        .structure::<moe::grouped::GatherNvfp4Call>("uniserve_gather_gemm_nvfp4_call"),
+        .structure::<crate::moe::grouped::GatherNvfp4Call>("uniserve_gather_gemm_nvfp4_call"),
         Header::new(
             committed!("uniserve_route_gemm_nvfp4.h"),
-            "../ops/src/moe/grouped.rs",
-            "The call structure of `route_gemm_nvfp4`'s packages",
+            "src/moe/grouped/mod.rs",
+            "The call structure of `route_gemm_nvfp4`'s trtllm-gen kernel",
         )
-        .structure::<moe::grouped::RouteNvfp4Call>("uniserve_route_gemm_nvfp4_call"),
+        .structure::<crate::moe::grouped::RouteNvfp4Call>("uniserve_route_gemm_nvfp4_call"),
     ]
 }
 
@@ -381,17 +377,11 @@ fn a_key_spells_the_enumerators_of_its_fields() {
         }
     }
 
-    spelled(&[gemm::WeightOrder::KxN, gemm::WeightOrder::NxK]);
-    spelled(&[gemm::Epilogue::None, gemm::Epilogue::Bias]);
     spelled(&[attention::Mask::Causal, attention::Mask::Dense]);
     spelled(&[attention::Phase::Prefill, attention::Phase::Decode]);
     spelled(&[
         moe::exchange::Mode::Dispatch,
         moe::exchange::Mode::Combine,
         moe::exchange::Mode::Fused,
-    ]);
-    spelled(&[
-        moe::combine::Layout::Permuted,
-        moe::combine::Layout::Expanded,
     ]);
 }

@@ -37,7 +37,7 @@
 //! one product.
 
 use ops::dynamic_scale::{FP8_RANGE, NVFP4_RANGE};
-use ops::fp4::{BLOCK_ELEMENTS, GemmDescriptor, PRODUCT_TILE, ScaleLayout};
+use ops::fp4::{BLOCK_ELEMENTS, Nvfp4Gemm, PRODUCT_TILE, ScaleLayout};
 use tensor::{DType, Module, Shape, Tensor};
 
 use crate::collective::{self, Split};
@@ -57,7 +57,7 @@ const PRODUCER: &str = "nn::Linear";
 
 /// The arrangement the packed product reads the weight's block scales in, as its descriptor
 /// declares it.
-const PRODUCT_SCALE_LAYOUT: ScaleLayout = GemmDescriptor::SCALE_LAYOUT;
+const PRODUCT_SCALE_LAYOUT: ScaleLayout = Nvfp4Gemm::SCALE_LAYOUT;
 
 /// How a projection is split across a tensor-parallel group.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

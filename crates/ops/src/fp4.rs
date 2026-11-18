@@ -11,35 +11,27 @@
 //! nvfp4_gemm       a dense product over packed weights, a packed activation and one FP32 alpha
 //! ```
 //!
-//! Both are kernel packages whose arithmetic is the vendor kernel's (FlashInfer's quantizer and
-//! CUTLASS's or cuDNN's FP4 product, which the design asks for as programs of their own); what this
-//! module fixes is the descriptor of a compilation, the argument list, the scale layouts and the
-//! tolerance between two implementations of the same variant.
+//! The kernels' arithmetic is the vendor kernels' (FlashInfer's quantizer and CUTLASS's FP4
+//! product); what this module fixes is the argument list of each operator and the layouts of the
+//! values and scales it reads and writes.
 //!
 //! **Scale layouts.** A matrix's E4M3 block scales are laid out in one of two ways, and the layout
-//! is part of the compilation, not a runtime choice: `linear` fills `[rows, columns / 16]` row
-//! major, which is what CUTLASS's FP4 product reads, while `Swizzled128X4` pads the rows to a
-//! multiple of 128 and the scale columns to a multiple of 4 and interleaves them, which is what
-//! cuDNN reads. The two products are separate variants because their results differ in the last bit
-//! of a few elements — a difference of the product, not of the encoding.
+//! is an argument of the encode: `linear` fills `[rows, columns / 16]` row major, the
+//! checkpoint's own layout, while `Swizzled128X4` pads the rows to a multiple of 128 and the scale
+//! columns to a multiple of 4 and interleaves them, which the block-scaled tensor-core
+//! instructions read.
 
-use std::ffi::{c_char, c_void};
 use std::fmt;
 
-use platform::Stream;
 use tensor::DType;
 
-use crate::abi::{self, MESSAGE};
-use crate::descriptor::{self, Key};
-use crate::kernel::{Arguments, Image, LaunchGrid, NativeCall};
-use crate::launch::PDL;
+use crate::abi;
 use crate::operand::Operand;
-use crate::tolerance::Tolerance;
-use crate::{Error, Op, Result, Twins};
+use crate::{Error, Operator, Result};
 
 /// The row classes the packed product is compiled for.
 ///
-/// The product's `m` is a compile-time constant of its module (`nvfp4_gemm/cute_dsl` bakes
+/// The product's `m` is a compile-time constant of its module (the built-in kernel bakes
 /// `UNISERVE_NVFP4_M` into the program and its entry refuses any other row count), and its
 /// smallest tile is 128 rows, so a decode request of one or fifteen rows cannot be a module of
 /// its own. The row count a launch states is therefore **the smallest class that holds the
@@ -74,7 +66,7 @@ pub const BLOCK_ELEMENTS: u32 = 16;
 pub const E2M1_MAX: f32 = 6.0;
 
 /// The output channels and the contraction elements the packed product's tile covers: its `n`
-/// and `k` are whole multiples of it (`nvfp4_gemm/cute_dsl` compiles 128x256 output tiles reducing
+/// and `k` are whole multiples of it (the built-in kernel compiles 128x256 output tiles reducing
 /// over 256-element steps, and refuses another extent).
 pub const PRODUCT_TILE: u32 = 256;
 
@@ -89,9 +81,8 @@ pub const SWIZZLE_COLUMNS: u64 = 4;
 /// checkpoint's own layout** — what a calibrated file publishes — while `Swizzled128X4` is what a
 /// product's kernel reads when its program was compiled for it. The loader reads the first and
 /// transforms it into whichever the product asks for (`nn::weights::swizzled_scales`), so the same
-/// checkpoint serves either. Which one a product accepts is the **package's** decision and is not
-/// implied by this enum: `nvfp4_gemm/cute_dsl` serves `Swizzled128X4` only and refuses the other by
-/// name (its build module, `src/build.py`).
+/// checkpoint serves either. Which one a product reads is its operator's statement
+/// ([`Nvfp4Gemm::SCALE_LAYOUT`]), not implied by this enum.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ScaleLayout {
     /// `[rows, columns / 16]` row major, unpadded: the checkpoint's layout.
@@ -135,9 +126,9 @@ impl ScaleLayout {
 /// The arrangement of a packed NVFP4 matrix's rows that a product reads.
 ///
 /// The values are two codes a byte along the contraction whichever arrangement they are in; what
-/// varies is the order of the **rows**, which a product's package fixes when it is compiled: a
+/// varies is the order of the **rows**, which a product's kernel fixes when it is compiled: a
 /// product that reads its weight operand shuffled loads contiguous tiles because the rows were
-/// permuted inside blocks of sixteen or thirty-two before it ran. Each product's descriptor
+/// permuted inside blocks of sixteen or thirty-two before it ran. Each product's operator
 /// declares the arrangement of the weights it reads, and the loader moves a checkpoint's rows
 /// into it once ([`ValueLayout::destination`]); a matrix whose row count is not a whole number
 /// of blocks has no such arrangement.
@@ -230,70 +221,16 @@ impl fmt::Display for ValueLayout {
     }
 }
 
-/// One compilation of `nvfp4_quantize`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct QuantizeDescriptor {
-    /// Element type of the activations, BF16 or FP16.
-    pub input: DType,
-    /// Elements per row; a multiple of [`BLOCK_ELEMENTS`].
-    pub columns: u32,
-    /// How the block scales are laid out.
-    pub layout: ScaleLayout,
-    /// Elements one program encodes; a multiple of [`BLOCK_ELEMENTS`].
-    pub block: u32,
-    /// Launch with programmatic dependent launch.
-    pub pdl: bool,
-}
-
-/// The operators' block is whole scale blocks, so a chunk of it has no partial block without a
-/// scale to name it.
-const _: () = assert!(descriptor::BLOCK.is_multiple_of(BLOCK_ELEMENTS));
-
-impl QuantizeDescriptor {
-    /// The compilation that encodes rows of `columns` `input` elements with block scales in
-    /// `layout`.
-    ///
-    /// One program encodes a chunk of the operators' block ([`descriptor::BLOCK`]) of a row,
-    /// which every packed product and expert block shares. The package refuses a chunk that does
-    /// not divide the row, so the chunk is halved until it divides: a row narrower than the
-    /// block, such as a mixture of experts' 768-element second encode, takes the largest chunk
-    /// that fits it.
-    pub fn new(input: DType, columns: u32, layout: ScaleLayout) -> Self {
-        let mut block = descriptor::BLOCK;
-        while block > 1 && !columns.is_multiple_of(block) {
-            block /= 2;
-        }
-
-        Self {
-            input,
-            columns,
-            layout,
-            block,
-            pdl: PDL,
-        }
-    }
-}
-
-impl fmt::Display for QuantizeDescriptor {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Key::new()
-            .field("input", abi::name(self.input))
-            .field("columns", self.columns)
-            .field("layout", self.layout)
-            .field("block", self.block)
-            .field("pdl", self.pdl)
-            .finish(formatter)
-    }
-}
-
 /// The arguments of one `nvfp4_quantize`.
-#[derive(Clone)]
+#[derive(Clone, crate::Args)]
 pub struct QuantizeArgs {
     /// The activations, `[rows, columns]`, unit stride on the last axis.
     pub input: Operand,
     /// The packed E2M1 values, `[rows, columns / 2]` bytes.
+    #[written]
     pub values: Operand,
-    /// The E4M3 block scales, in the descriptor's layout.
+    /// The E4M3 block scales, in `layout`.
+    #[written]
     pub scales: Operand,
     /// `[1]` FP32: the encoder's global scale, the reciprocal of the activation's tensor scale.
     ///
@@ -306,263 +243,55 @@ pub struct QuantizeArgs {
     /// block's E4M3 scale by.
     ///
     /// Encoding is two-level micro-scaling, not one: a row is brought into the range of the block
-    /// format by `global_scale`, the calibrated factor a module states once, and each sixteen-element
-    /// block then carries its own E4M3 scale relative to it. A product reads both, so the factor is
-    /// an output of the encode beside `values` and `scales`.
+    /// format by `global_scale`, the calibrated factor a module states once, and each
+    /// sixteen-element block then carries its own E4M3 scale relative to it. A product reads both,
+    /// so the factor is an output of the encode beside `values` and `scales`.
     ///
     /// The value is the reciprocal of `global_scale`, in every row, and a block's scale is
     /// `block_amax * global_scale / 6`, so a dequantized element is
-    /// `code * block_scale * token_scale`. This is a *data* output and not a descriptor field: the
-    /// same module serves every row count, and no compilation depends on how many rows there are.
+    /// `code * block_scale * token_scale`.
+    #[written]
     pub token_scale: Operand,
+    /// How the block scales are laid out.
+    pub layout: ScaleLayout,
 }
 
 /// Encoding activations into the checkpoint's E2M1 representation.
+///
+/// An element's error is the E2M1 rounding of its code relative to its block's scale (half a
+/// step of a four-bit format, so one sixteenth of the block's scale) plus the two divisions that
+/// state the per-token factor and the block scale (one rounding each, as the reference encoder's
+/// approximate reciprocal does). The product over an encoded operand keeps its own bound over its
+/// contraction and absorbs none of this.
 pub struct Nvfp4Quantize;
 
-impl Op for Nvfp4Quantize {
+impl Operator for Nvfp4Quantize {
     const NAME: &'static str = proto::module::operator::NVFP4_QUANTIZE;
 
-    type Descriptor = QuantizeDescriptor;
     type Args<'a> = QuantizeArgs;
-
-    fn check(descriptor: &Self::Descriptor, args: &Self::Args<'_>) -> Result<()> {
-        if descriptor.input != DType::BF16 && descriptor.input != DType::F16 {
-            return Err(Error::argument(
-                Self::NAME,
-                format!(
-                    "{} activations; NVFP4 encodes BF16 or FP16",
-                    abi::name(descriptor.input)
-                ),
-            ));
-        }
-        if !descriptor.columns.is_multiple_of(BLOCK_ELEMENTS) {
-            return Err(Error::argument(
-                Self::NAME,
-                format!(
-                    "{} columns are not whole {BLOCK_ELEMENTS} element blocks",
-                    descriptor.columns
-                ),
-            ));
-        }
-        if !descriptor.block.is_multiple_of(BLOCK_ELEMENTS) || descriptor.block == 0 {
-            return Err(Error::argument(
-                Self::NAME,
-                format!(
-                    "{} elements per program are not whole blocks",
-                    descriptor.block
-                ),
-            ));
-        }
-        let columns = u64::from(descriptor.columns);
-        args.input
-            .require_row(Self::NAME, descriptor.input, columns)?;
-        if args.input.last_stride() != 1 {
-            return Err(Error::argument(
-                Self::NAME,
-                "the activations need a unit stride on the last axis",
-            ));
-        }
-        let rows = args.input.rows();
-        args.values
-            .require_shape(Self::NAME, &[rows, columns / 2])?;
-        args.values
-            .require_row(Self::NAME, DType::U8, columns / 2)?;
-        args.scales
-            .require_row(Self::NAME, DType::U8, args.scales.last())?;
-        args.scales
-            .require_shape(Self::NAME, &descriptor.layout.shape(rows, columns))?;
-
-        args.global_scale.require_row(Self::NAME, DType::F32, 1)?;
-
-        args.token_scale.require_shape(Self::NAME, &[rows])?;
-        args.token_scale.require_row(Self::NAME, DType::F32, rows)?;
-        Ok(())
-    }
-
-    fn launch(
-        kernel: &Image,
-        _descriptor: &Self::Descriptor,
-        args: Self::Args<'_>,
-        stream: &Stream,
-    ) -> Result<()> {
-        let rows = args.input.rows();
-
-        // One program per row: the row's amax is a reduction over the whole row and every block of
-        // the row is scaled against it, so a program that owned a fragment of a row could not
-        // state the factor its blocks are relative to. The block size is the chunk a program walks
-        // the row in, not the grid's extent.
-        let elements = rows;
-        let mut arguments = Arguments::new(Self::NAME);
-        arguments
-            .view("input_ptr", &args.input)
-            .view("values_ptr", &args.values)
-            .view("scales_ptr", &args.scales)
-            .u64("rows", rows)
-            .view("global_scale", &args.global_scale)
-            .view("token_scale_ptr", &args.token_scale);
-        kernel.launch(LaunchGrid::covering(elements, 1)?, &mut arguments, stream)
-    }
-
-    fn shadow<'a>(args: Self::Args<'a>, twins: &mut Twins) -> Self::Args<'a> {
-        QuantizeArgs {
-            values: twins.shadow_of(args.values),
-            scales: twins.shadow_of(args.scales),
-            token_scale: twins.shadow_of(args.token_scale),
-            ..args
-        }
-    }
-
-    fn tolerance(_descriptor: &Self::Descriptor) -> Tolerance {
-        // The encode is a declared step with a bound of its own, and it is not the product's: an
-        // element's error is the E2M1 rounding of its code relative to its block's scale (half a
-        // step of a four-bit format, so one sixteenth of the block's scale) plus the two divisions
-        // that state the per-token factor and the block scale (one rounding each, as the reference
-        // encoder's approximate reciprocal does). The product over an encoded operand keeps the
-        // 7.3 bound over its own contraction and absorbs none of this.
-        //
-        // Between two implementations of one variant the bytes are nonetheless equal: an encoding
-        // is a table lookup per element and per block, and two encoders that round differently are
-        // two programs, which is why the layout is part of the descriptor. So the operator states
-        // the arithmetic above in its documentation and compares exactly.
-        Tolerance::exact()
-    }
-}
-
-/// What follows the contraction of `nvfp4_gemm`.
-pub use crate::gemm::Epilogue;
-
-/// One compilation of `nvfp4_gemm`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct GemmDescriptor {
-    /// Element type of the packed activations and weights: `U8`, two E2M1 values per byte.
-    pub packed: DType,
-    /// Element type of the block scales, as the checkpoint declares them: a real ModelOpt export
-    /// stores them `F8_E4M3` (one per sixteen elements), and a stack's dtype is the checkpoint's,
-    /// agreed across experts. Eight bits per block either way — the two names differ in what the
-    /// byte *means*, not in how a program reads it, which is why one byte of it is decoded as an
-    /// E4M3 scale whichever name the shard uses.
-    pub scale: DType,
-    /// Element type of the product before the epilogue.
-    pub accumulate: DType,
-    /// Element type of `out`.
-    pub output: DType,
-    /// The activation scales' layout, which also names the product: `Linear` is CUTLASS's and
-    /// `Swizzled128X4` is cuDNN's.
-    pub layout: ScaleLayout,
-    /// What follows the contraction.
-    pub epilogue: Epilogue,
-    /// Rows of the activations and of the product.
-    pub m: u32,
-    /// Columns of the product.
-    pub n: u32,
-    /// The contraction length in elements: the packed operands each hold `k / 2` bytes a row.
-    pub k: u32,
-}
-
-/// The key states what the compiled object is built for. **Not `pdl`**: the program does not carry
-/// it - there is no such field left to state - because the two values compile one object, measured
-/// byte for byte in both the host and the device code.
-impl GemmDescriptor {
-    /// The arrangement of the block scales the packed product reads, the weight's and the
-    /// encoded activation's alike: its package serves the swizzled layout alone.
-    pub const SCALE_LAYOUT: ScaleLayout = ScaleLayout::Swizzled128X4;
-
-    /// The arrangement of the packed weight's rows the product reads: the checkpoint's own.
-    pub const WEIGHT_VALUES: ValueLayout = ValueLayout::Plain;
-
-    /// The compilation of a product over `m` encoded activation rows and a packed `[n, k]`
-    /// weight with `scale` block scales into `output` rows, accumulated in FP32, block scales in
-    /// [`Self::SCALE_LAYOUT`] and no epilogue.
-    pub fn new(scale: DType, output: DType, m: u32, n: u32, k: u32) -> Self {
-        Self {
-            packed: DType::U8,
-            scale,
-            accumulate: DType::F32,
-            output,
-            layout: Self::SCALE_LAYOUT,
-            epilogue: Epilogue::None,
-            m,
-            n,
-            k,
-        }
-    }
-}
-
-impl fmt::Display for GemmDescriptor {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Key::new()
-            .field("packed", abi::name(self.packed))
-            .field("scale", abi::name(self.scale))
-            .field("accumulate", abi::name(self.accumulate))
-            .field("output", abi::name(self.output))
-            .field("layout", self.layout)
-            .field("epilogue", self.epilogue)
-            .field("m", self.m)
-            .field("n", self.n)
-            .field("k", self.k)
-            .finish(formatter)
-    }
 }
 
 /// The arguments of one `nvfp4_gemm`.
-#[derive(Clone)]
+#[derive(Clone, crate::Args)]
 pub struct GemmArgs {
     /// The packed activations, `[m, k / 2]` bytes.
     pub input: Operand,
     /// The packed weight, `[n, k / 2]` bytes, N×K.
     pub weight: Operand,
-    /// The activation scales, in the descriptor's layout, over `[m, k]`.
+    /// The activation scales, in [`Nvfp4Gemm::SCALE_LAYOUT`], over `[m, k]`.
     pub input_scales: Operand,
-    /// The weight scales, swizzled, over `[n, k]`.
+    /// The weight scales, in [`Nvfp4Gemm::SCALE_LAYOUT`], over `[n, k]`.
     pub weight_scales: Operand,
     /// `[1]` FP32: the product of the activation's and the weight's tensor scales.
     ///
     /// It is a device operand rather than a host scalar because the epilogue reads it as each
     /// thread block starts, before waiting for the kernel that computed it.
     pub alpha: Operand,
-    /// The bias, `[n]`, when the epilogue adds one.
+    /// The bias, `[n]`, when the product adds one.
     pub bias: Option<Operand>,
     /// The product, `[m, n]`.
+    #[written]
     pub out: Operand,
-}
-
-/// The call structure `nvfp4_gemm`'s entry takes, declared to the package as
-/// `uniserve_nvfp4_gemm_call` (`uniserve_nvfp4_gemm.h`, generated with its layout asserted:
-/// [`abi`]).
-///
-/// The entry reads seven device addresses, then `m`, `n` and `k`, and writes its message into the
-/// tail. `bias` is never null: an epilogue that adds none passes `alpha`, which the entry does not
-/// read in that case.
-#[repr(C)]
-#[derive(abi::Layout)]
-pub struct Call {
-    /// `[m, k / 2]` packed E2M1 bytes, unit stride on the contraction.
-    pub input: *const c_void,
-    /// `[n, k / 2]` packed E2M1 bytes, unit stride on the contraction.
-    pub weight: *const c_void,
-    /// The input's E4M3 block scales, `[m, k / 16]` in the 128x4 interleaved atom: rows padded to
-    /// 128 and scale columns to 4.
-    pub input_scales: *const c_void,
-    /// The weight's E4M3 block scales, `[n, k / 16]` in the same atom.
-    pub weight_scales: *const c_void,
-    /// `[1]` FP32: the product of the two tensor scales, which the epilogue reads on the device.
-    pub alpha: *const c_void,
-    /// `[n]`: the addend a biasing epilogue takes.
-    pub bias: *const c_void,
-    /// `[m, n]`: the product.
-    pub out: *mut c_void,
-    pub m: i64,
-    pub n: i64,
-    pub k: i64,
-    /// The entry's message on a nonzero return.
-    pub error: [c_char; MESSAGE],
-}
-
-impl NativeCall for Call {
-    fn message(&self) -> Option<&str> {
-        abi::message(&self.error)
-    }
 }
 
 /// An encoded activation's block scales: one byte per scale, declared by whoever produced it.
@@ -571,7 +300,7 @@ impl NativeCall for Call {
 /// encoder's output plane is bytes; a checkpoint may publish the same table as an `f8e4m3` tensor.
 /// The product reads either bit-for-bit, so the element type is the producer's declaration and not
 /// a property of the product. What a kernel does depend on is one byte per scale, which is what
-/// this states — pinning one declaration instead refused the other producer and cost a run.
+/// this states.
 pub fn require_byte_scale(op: &'static str, view: &Operand, columns: u64) -> Result<()> {
     if !matches!(view.dtype, DType::U8 | DType::F8E4M3) {
         return Err(Error::argument(
@@ -585,158 +314,25 @@ pub fn require_byte_scale(op: &'static str, view: &Operand, columns: u64) -> Res
     view.require_row(op, view.dtype, columns)
 }
 
-/// The operand pair an NVFP4 product requires, checked where a descriptor can be built.
-///
-/// The truth here is the descriptor's alone — the packed weight is E2M1 pairs carried as bytes and
-/// its block scale is E4M3, two element types by construction; a rule that compared one type
-/// against both would refuse every real product.
-/// Called from `check` as a backstop and from the layer that builds the descriptor, which is where
-/// a test can reach it.
-pub fn check_gemm(descriptor: &GemmDescriptor) -> Result<()> {
-    if descriptor.packed != DType::U8 || descriptor.scale != DType::F8E4M3 {
-        return Err(Error::argument(
-            Nvfp4Gemm::NAME,
-            format!(
-                "an NVFP4 product takes U8 packed bytes and an f8e4m3 block scale, not {} and {}",
-                abi::name(descriptor.packed),
-                abi::name(descriptor.scale)
-            ),
-        ));
-    }
-    Ok(())
-}
-
 /// A dense product over NVFP4 operands.
+///
+/// The packed operands are exact and the contraction accumulates in FP32; the one rounding is
+/// the write of the product, after the multiplication by `alpha`.
 pub struct Nvfp4Gemm;
 
-impl Op for Nvfp4Gemm {
+impl Nvfp4Gemm {
+    /// The arrangement of the block scales the packed product reads, the weight's and the
+    /// encoded activation's alike.
+    pub const SCALE_LAYOUT: ScaleLayout = ScaleLayout::Swizzled128X4;
+
+    /// The arrangement of the packed weight's rows the product reads: the checkpoint's own.
+    pub const WEIGHT_VALUES: ValueLayout = ValueLayout::Plain;
+}
+
+impl Operator for Nvfp4Gemm {
     const NAME: &'static str = proto::module::operator::NVFP4_GEMM;
 
-    type Descriptor = GemmDescriptor;
     type Args<'a> = GemmArgs;
-
-    fn check(descriptor: &Self::Descriptor, args: &Self::Args<'_>) -> Result<()> {
-        // The descriptor's own truth, refused here as a backstop for a caller that built one by
-        // hand; the layer that builds it calls the same check (`fp4::check_gemm`).
-        check_gemm(descriptor)?;
-        let m = args.input.rows();
-        let n = args.weight.rows();
-        let k = args.input.last();
-        if k * 2 != u64::from(descriptor.k) {
-            return Err(Error::argument(
-                Self::NAME,
-                format!(
-                    "the module reduces over {} elements, the packed row holds {k} bytes",
-                    descriptor.k
-                ),
-            ));
-        }
-        args.input
-            .require_shape(Self::NAME, &[m, u64::from(descriptor.k / 2)])?;
-        args.input.require_row(Self::NAME, DType::U8, k)?;
-        args.weight
-            .require_shape(Self::NAME, &[n, u64::from(descriptor.k / 2)])?;
-        args.weight.require_row(Self::NAME, DType::U8, k)?;
-        // The activation's block scales are the encoder's output, so their element type is the
-        // encoder's declaration (`require_byte_scale`); the weight's are the checkpoint's, which the
-        // descriptor's key names.
-        require_byte_scale(Self::NAME, &args.input_scales, args.input_scales.last())?;
-        args.input_scales.require_shape(
-            Self::NAME,
-            &descriptor.layout.shape(m, u64::from(descriptor.k)),
-        )?;
-        // An E4M3 block scale, not a byte of packed values: the scale table is its own element
-        // type and the packed weight is the only U8 operand of this product.
-        args.weight_scales
-            .require_row(Self::NAME, DType::F8E4M3, args.weight_scales.last())?;
-        args.weight_scales.require_shape(
-            Self::NAME,
-            &ScaleLayout::Swizzled128X4.shape(n, u64::from(descriptor.k)),
-        )?;
-        args.alpha.require_shape(Self::NAME, &[1])?;
-        args.alpha.require_row(Self::NAME, DType::F32, 1)?;
-        if args.out.dtype != descriptor.output {
-            return Err(Error::argument(
-                Self::NAME,
-                format!(
-                    "expected {} output, found {}",
-                    abi::name(descriptor.output),
-                    abi::name(args.out.dtype)
-                ),
-            ));
-        }
-        args.out.require_shape(Self::NAME, &[m, n])?;
-        match (descriptor.epilogue, &args.bias) {
-            (Epilogue::Bias, Some(bias)) => {
-                bias.require_shape(Self::NAME, &[n])?;
-            }
-            (Epilogue::Bias, None) => {
-                return Err(Error::argument(
-                    Self::NAME,
-                    "the descriptor's epilogue adds a bias and the call passed none",
-                ));
-            }
-            (Epilogue::None, Some(_)) => {
-                return Err(Error::argument(
-                    Self::NAME,
-                    "the call passed a bias the descriptor's epilogue does not add",
-                ));
-            }
-            (Epilogue::None, None) => {}
-        }
-        Ok(())
-    }
-
-    fn launch(
-        kernel: &Image,
-        descriptor: &Self::Descriptor,
-        args: Self::Args<'_>,
-        stream: &Stream,
-    ) -> Result<()> {
-        let m = args.input.rows();
-        let n = args.weight.rows();
-        // Without a bias epilogue the slot is never read; the call still takes an address.
-        let bias = args.bias.as_ref().unwrap_or(&args.alpha);
-
-        let mut call = Call {
-            input: args.input.ptr.address() as usize as *const c_void,
-            weight: args.weight.ptr.address() as usize as *const c_void,
-            input_scales: args.input_scales.ptr.address() as usize as *const c_void,
-            weight_scales: args.weight_scales.ptr.address() as usize as *const c_void,
-            alpha: args.alpha.ptr.address() as usize as *const c_void,
-            bias: bias.ptr.address() as usize as *const c_void,
-            out: args.out.ptr.address() as usize as *mut c_void,
-            m: m as i64,
-            n: n as i64,
-            k: i64::from(descriptor.k),
-            error: [0; MESSAGE],
-        };
-        // SAFETY: `Call` is the structure this package's entry declares, generated from this
-        // definition with its layout asserted, and the entry the package resolved is
-        // `uniserve_nvfp4_gemm`.
-        unsafe { kernel.native(&mut call, stream) }
-    }
-
-    fn shadow<'a>(args: Self::Args<'a>, twins: &mut Twins) -> Self::Args<'a> {
-        GemmArgs {
-            out: twins.shadow_of(args.out),
-            ..args
-        }
-    }
-
-    fn tolerance(descriptor: &Self::Descriptor) -> Tolerance {
-        // The packed operands are exact and the contraction accumulates in FP32; the one rounding
-        // is the epilogue's write. Two implementations of one variant differ only in the order the
-        // FP32 sum is formed, which the standard bound covers — over a reduction of `k` terms, not
-        // of two: `k` is the contraction the program actually runs, and a bound with two terms in
-        // it was tighter than any correct kernel by the width of the reduction (programs measured
-        // one element outside it on a correct program).
-        Tolerance::rounding(
-            u64::from(descriptor.k),
-            descriptor.accumulate,
-            descriptor.output,
-        )
-    }
 }
 
 #[cfg(test)]
@@ -833,82 +429,5 @@ mod tests {
         // The swizzled layout pads rows to 128 and scale columns to 4.
         assert_eq!(ScaleLayout::Swizzled128X4.shape(3, 4096), [128, 256]);
         assert_eq!(ScaleLayout::Swizzled128X4.shape(129, 64), [256, 4]);
-    }
-
-    /// The two operands of an NVFP4 product are two element types, and the pair is the descriptor's.
-    ///
-    /// The defect this pins: the check demanded `U8` for both, so every real product was refused
-    /// before its launch and one run was spent finding it.
-    #[test]
-    fn a_product_takes_byte_weights_and_an_e4m3_scale() {
-        let descriptor = |packed, scale| GemmDescriptor {
-            packed,
-            scale,
-            accumulate: DType::F32,
-            output: DType::BF16,
-            layout: ScaleLayout::Swizzled128X4,
-            epilogue: Epilogue::None,
-            m: 128,
-            n: 4096,
-            k: 2048,
-        };
-        assert!(
-            check_gemm(&descriptor(DType::U8, DType::F8E4M3)).is_ok(),
-            "the operands a checkpoint states"
-        );
-        for (packed, scale, what) in [
-            (DType::U8, DType::U8, "an E4M3 scale declared as bytes"),
-            (
-                DType::F8E4M3,
-                DType::F8E4M3,
-                "packed pairs declared as floats",
-            ),
-        ] {
-            let error = check_gemm(&descriptor(packed, scale))
-                .err()
-                .unwrap_or_else(|| panic!("{what} was accepted"));
-            let text = error.to_string();
-            assert!(
-                text.contains("U8 packed bytes") && text.contains("f8e4m3 block scale"),
-                "{text}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_quantizer_and_the_product_are_separate_compilations() {
-        let quantize = QuantizeDescriptor {
-            input: DType::BF16,
-            columns: 4096,
-            layout: ScaleLayout::Linear,
-            block: 1024,
-            pdl: false,
-        };
-        assert_eq!(
-            crate::descriptor::key(&quantize),
-            "input_bf16_columns_4096_layout_linear_block_1024_pdl_false"
-        );
-
-        let gemm = GemmDescriptor {
-            packed: DType::U8,
-            scale: DType::U8,
-            accumulate: DType::F32,
-            output: DType::BF16,
-            layout: ScaleLayout::Swizzled128X4,
-            epilogue: Epilogue::None,
-            m: 4,
-            n: 4096,
-            k: 4096,
-        };
-        let key = crate::descriptor::key(&gemm);
-        assert!(key.contains("layout_swizzled_128x4"), "{key}");
-        assert_ne!(
-            key,
-            crate::descriptor::key(&GemmDescriptor {
-                layout: ScaleLayout::Linear,
-                ..gemm
-            }),
-            "the scale layout names the product, so it is part of the compilation"
-        );
     }
 }

@@ -161,6 +161,18 @@ pub fn module(source: &Source, constants: &[Constant]) -> Result<Module> {
     })
 }
 
+/// The device the installed context launches on, whose properties a launch passes a module as
+/// values (the multiprocessors a persistent grid is bounded by); `None` under a meta context,
+/// which launches nothing.
+///
+/// # Errors
+///
+/// [`Error::NoContext`] when no context is installed.
+pub fn device() -> Result<Option<platform::DeviceId>> {
+    let context = context::current("a launch's device")?;
+    Ok(context.stream().map(platform::Stream::device))
+}
+
 /// What every module key this process computed stands for: its source and constants. A key is a
 /// digest of them, so the map is a function and never goes stale; it is how the base turns the
 /// keys a profile run's launch tables name into what compile jobs compile.

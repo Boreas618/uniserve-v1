@@ -398,18 +398,8 @@ fn a_meta_load_of_a_packed_export_states_the_encoder_and_the_product() {
     assert_eq!(output.unwrap().dims(), [5, 8]);
     assert_eq!(
         launches,
-        [
-            (
-                "nvfp4_quantize",
-                "input_bf16_columns_32_layout_swizzled_128x4_block_32_pdl_false"
-            ),
-            (
-                "nvfp4_gemm",
-                "packed_u8_scale_f8e4m3_accumulate_f32_output_bf16_layout_swizzled_128x4_\
-                 epilogue_none_m_128_n_8_k_32"
-            ),
-        ]
-        .map(|(operator, key)| (operator, key.to_owned()))
+        [("nvfp4_quantize", "nvfp4_quantize"), ("nvfp4_gemm", "nvfp4_gemm")]
+            .map(|(operator, path)| (operator, path.to_owned()))
     );
 
     // A bias under a builder that pins FP16, as a decoder's projections are pinned: the rows
