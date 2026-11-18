@@ -60,10 +60,7 @@
 
 use std::ops::Range;
 
-use ops::moe::exchange;
-use ops::moe::grouped::{
-    GatherGemmNvfp4Descriptor, RouteGemmNvfp4Descriptor, WEIGHT_SCALE_LAYOUT, packed_width,
-};
+use ops::moe::grouped::{GatherGemmNvfp4, RouteGemmNvfp4, WEIGHT_SCALE_LAYOUT, packed_width};
 use tensor::{DType, Device, Shape, Tensor};
 
 use crate::capability::ExpertExchange;
@@ -469,21 +466,18 @@ impl MoE {
         let (gated_layout, down_layout) = if exchanged {
             (
                 (
-                    exchange::Descriptor::FUSED_UP_GATE_VALUES,
-                    exchange::Descriptor::FUSED_SCALES,
+                    ops::moe::ExpertExchange::FUSED_UP_GATE_VALUES,
+                    ops::moe::ExpertExchange::FUSED_SCALES,
                 ),
                 (
-                    exchange::Descriptor::FUSED_DOWN_VALUES,
-                    exchange::Descriptor::FUSED_SCALES,
+                    ops::moe::ExpertExchange::FUSED_DOWN_VALUES,
+                    ops::moe::ExpertExchange::FUSED_SCALES,
                 ),
             )
         } else {
             (
-                (
-                    GatherGemmNvfp4Descriptor::WEIGHT_VALUES,
-                    WEIGHT_SCALE_LAYOUT,
-                ),
-                (RouteGemmNvfp4Descriptor::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
+                (GatherGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
+                (RouteGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
             )
         };
 
@@ -791,7 +785,7 @@ impl MoE {
                 ));
             }
         };
-        functional::moe_unpermute(&products, &maps, &weights, self.count, None)
+        functional::moe_unpermute(&products, &maps, &weights, None)
     }
 
     /// The block over an expert group: every token is routed over all the experts, and its
@@ -944,7 +938,6 @@ impl MoE {
                 &products,
                 &maps,
                 &received_weights,
-                self.count,
                 Some(&exchange.combined.narrow(0, 0, received)?),
             )?;
         }

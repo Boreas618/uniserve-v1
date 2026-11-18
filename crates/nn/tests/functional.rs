@@ -879,10 +879,7 @@ fn the_dense_and_the_fp8_projections_state_their_kernels() {
     assert_eq!(
         launches,
         [
-            (
-                "gemm",
-                "input_bf16_weight_bf16_accumulate_f32_output_bf16_order_nxk_epilogue_bias"
-            ),
+            ("gemm", "gemm"),
             ("fp8_quantize", "dtype_bf16_block_1024"),
             (
                 "fp8_gemm",
@@ -893,8 +890,8 @@ fn the_dense_and_the_fp8_projections_state_their_kernels() {
     );
 }
 
-/// The launch table of one NVFP4 projection of `rows` activation rows of `input` over an
-/// `[8, 64]` weight whose block scales are `scale` elements.
+/// The launch table of one NVFP4 projection of `rows` activation rows of `input` over a
+/// `[256, 256]` weight whose block scales are `scale` elements.
 fn nvfp4_launches(
     rows: usize,
     input: DType,
@@ -902,9 +899,9 @@ fn nvfp4_launches(
 ) -> (nn::Result<Vec<usize>>, Vec<(&'static str, String)>) {
     let (out, Recording { launches, .. }) = record(&[], || {
         let out = functional::linear_nvfp4(
-            &meta((rows, 64), input),
-            &meta((8, 32), DType::U8),
-            &meta((128, 4), scale),
+            &meta((rows, 256), input),
+            &meta((256, 128), DType::U8),
+            &meta((256, 16), scale),
             None,
             &meta(1, DType::F32),
             &meta(1, DType::F32),
@@ -914,96 +911,44 @@ fn nvfp4_launches(
     (out, launches)
 }
 
-/// The keys a launch table holds for `operator`.
-fn keys_of<'a>(launches: &'a [(&'static str, String)], operator: &str) -> Vec<&'a str> {
-    launches
-        .iter()
-        .filter(|(name, _)| *name == operator)
-        .map(|(_, key)| key.as_str())
-        .collect()
-}
-
 #[test]
-fn a_packed_product_is_keyed_per_row_class_and_a_dense_one_is_not() {
+fn a_packed_product_computes_its_rows_block_by_block() {
     let launched = |rows: usize| {
         let (output, launches) = nvfp4_launches(rows, DType::BF16, DType::F8E4M3);
         assert_eq!(
             output.unwrap(),
-            [rows, 8],
+            [rows, 256],
             "the result is the request's rows"
         );
         launches
     };
-    let (one, eight) = (launched(1), launched(8));
-    assert_eq!(operators(&one), ["nvfp4_quantize", "nvfp4_gemm"]);
-
-    // One and eight rows are the 128-row class: the same kernel, not two.
-    assert_eq!(keys_of(&one, "nvfp4_gemm"), keys_of(&eight, "nvfp4_gemm"));
-    assert_ne!(
-        keys_of(&launched(128), "nvfp4_gemm"),
-        keys_of(&launched(129), "nvfp4_gemm")
-    );
-    // The activation encoding is one kernel whatever the row count.
     assert_eq!(
-        keys_of(&one, "nvfp4_quantize"),
-        keys_of(&launched(129), "nvfp4_quantize")
-    );
-    assert_eq!(
-        keys_of(&one, "nvfp4_quantize"),
-        ["input_bf16_columns_64_layout_swizzled_128x4_block_64_pdl_false"]
+        launched(1),
+        [("nvfp4_quantize", "nvfp4_quantize"), ("nvfp4_gemm", "nvfp4_gemm")]
+            .map(|(operator, path)| (operator, path.to_owned()))
     );
 
     // Rows above the largest class are computed block by block: whole blocks of the largest
     // class, and the rest at the smallest class that holds them.
-    let blocks = launched(2 * 16384 + 200);
     assert_eq!(
-        operators(&blocks),
+        operators(&launched(2 * 16384 + 200)),
         ["nvfp4_quantize", "nvfp4_gemm"].repeat(3)
     );
-    let classes: Vec<&str> = keys_of(&blocks, "nvfp4_gemm")
-        .iter()
-        .map(|key| key.split("_m_").nth(1).unwrap())
-        .collect();
-    assert_eq!(
-        classes,
-        ["16384_n_8_k_64", "16384_n_8_k_64", "256_n_8_k_64"]
-    );
-
-    // A dense projection's key takes no row count at all.
-    let dense = |rows: usize| {
-        record(&[], || {
-            functional::linear(
-                &meta((rows, 64), DType::BF16),
-                &meta((8, 64), DType::BF16),
-                None,
-                WeightOrder::NxK,
-            )
-        })
-        .1
-        .launches
-    };
-    assert_eq!(dense(1), dense(129));
 }
 
-/// The encoder is keyed by the activation's own type, a type NVFP4 does not encode is refused
-/// at the call, and block scales declared as bytes are refused where the key is built.
+/// A type NVFP4 does not encode is refused at the call, and block scales declared as bytes are
+/// refused by the product's kernel.
 #[test]
 fn a_packed_projection_encodes_the_activation_it_is_given() {
-    let (output, launches) = nvfp4_launches(4, DType::F16, DType::F8E4M3);
+    let (output, _) = nvfp4_launches(4, DType::F16, DType::F8E4M3);
     output.unwrap();
-    assert!(
-        keys_of(&launches, "nvfp4_quantize")
-            .iter()
-            .all(|key| key.contains("f16") && !key.contains("bf16")),
-        "{launches:?}"
-    );
 
     let (refused, _) = nvfp4_launches(4, DType::F32, DType::F8E4M3);
     assert!(refused.unwrap_err().to_string().contains("f32"));
 
     let (refused, _) = nvfp4_launches(16, DType::BF16, DType::U8);
     let text = refused.unwrap_err().to_string();
-    assert!(text.contains("f8e4m3 block scale"), "{text}");
+    assert!(text.contains("f8e4m3"), "{text}");
 }
 
 #[test]

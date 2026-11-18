@@ -24,7 +24,7 @@ use nn_testing::{
     write_checkpoint,
 };
 use ops::fp4::{ScaleLayout, ValueLayout};
-use ops::moe::grouped::{GatherGemmNvfp4Descriptor, RouteGemmNvfp4Descriptor, WEIGHT_SCALE_LAYOUT};
+use ops::moe::grouped::{GatherGemmNvfp4, RouteGemmNvfp4, WEIGHT_SCALE_LAYOUT};
 
 /// The tolerance of an FP32 result against a reference accumulated in another order.
 const F32_TOLERANCE: f32 = 1e-4;
@@ -171,13 +171,7 @@ fn topk_softmax_routes_ten_of_five_hundred_and_twelve_experts() {
         )
     });
     routed.unwrap();
-    assert_eq!(
-        launches,
-        [(
-            "topk_softmax",
-            "scores_bf16_experts_512_top_10_renormalize_true_scale_none".to_owned()
-        )]
-    );
+    assert_eq!(launches, [("topk_softmax", "topk_softmax".to_owned())]);
 }
 
 #[test]
@@ -449,7 +443,7 @@ fn the_grouped_products_and_the_combine_sum_each_token_s_experts() {
     }
 
     // The combine is the weighted sum of a token's routes.
-    let combined = functional::moe_unpermute(&products, &maps, &weights_tensor, 4, None).unwrap();
+    let combined = functional::moe_unpermute(&products, &maps, &weights_tensor, None).unwrap();
     let expected: Vec<f32> = (0..tokens)
         .flat_map(|token| {
             let mut sum = vec![0.0_f32; hidden];
@@ -471,7 +465,7 @@ fn the_grouped_products_and_the_combine_sum_each_token_s_experts() {
     // Lent rows receive the same sums in place: the tensor returned is the one lent.
     let lent = Tensor::zeros((tokens, hidden), DType::F32, &Device::Cpu).unwrap();
     let returned =
-        functional::moe_unpermute(&products, &maps, &weights_tensor, 4, Some(&lent)).unwrap();
+        functional::moe_unpermute(&products, &maps, &weights_tensor, Some(&lent)).unwrap();
     assert_eq!(values(&lent), values(&combined));
     assert_eq!(values(&returned), values(&combined));
 }
@@ -510,7 +504,7 @@ fn a_rank_s_window_computes_its_own_experts_and_skips_the_others_routes() {
     )
     .unwrap();
     let products = functional::route_gemm(&gated, &down, &ids_tensor, &maps).unwrap();
-    let combined = functional::moe_unpermute(&products, &maps, &weights_tensor, 4, None).unwrap();
+    let combined = functional::moe_unpermute(&products, &maps, &weights_tensor, None).unwrap();
 
     // A token's sum holds the routes of experts 2 and 3 alone, and a row that is not live is
     // zeros.
@@ -869,15 +863,12 @@ fn routed_stacks(loader: &WeightLoader<'_>) -> (Nvfp4Stack, Nvfp4Stack) {
         stack(
             "mlp.experts.up_gate",
             &["up_proj", "gate_proj"],
-            (
-                GatherGemmNvfp4Descriptor::WEIGHT_VALUES,
-                WEIGHT_SCALE_LAYOUT,
-            ),
+            (GatherGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
         ),
         stack(
             "mlp.experts.down",
             &["down_proj"],
-            (RouteGemmNvfp4Descriptor::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
+            (RouteGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
         ),
     )
 }
@@ -1275,23 +1266,10 @@ fn a_block_split_over_a_tensor_group_holds_its_share_and_reduces_its_sum() {
     assert_eq!(
         launches[2..],
         [
-            (
-                "moe_sort",
-                "experts_4_top_2_local_4_tile_128_scales_f32_counted_true"
-            ),
-            (
-                "gather_gemm",
-                "hidden_8_intermediate_3_experts_4_top_2_activation_silu_dtype_bf16_\
-                 tile_128x128_cluster_1x1"
-            ),
-            (
-                "route_gemm",
-                "hidden_8_intermediate_3_experts_4_top_2_dtype_bf16_tile_128x128_cluster_1x1"
-            ),
-            (
-                "moe_unpermute",
-                "layout_permuted_hidden_8_top_2_experts_4_input_bf16_scales_f32_output_bf16"
-            ),
+            ("moe_sort", "moe_sort"),
+            ("gather_gemm", "gather_gemm"),
+            ("route_gemm", "route_gemm"),
+            ("moe_unpermute", "moe_unpermute"),
         ]
         .map(|(operator, key)| (operator, key.to_owned()))
     );
@@ -1356,23 +1334,10 @@ fn a_tensor_group_holding_whole_experts_runs_its_window_over_every_token_and_red
     assert_eq!(
         launches[2..],
         [
-            (
-                "moe_sort",
-                "experts_4_top_2_local_2_tile_128_scales_f32_counted_true"
-            ),
-            (
-                "gather_gemm",
-                "hidden_8_intermediate_6_experts_2_top_2_activation_silu_dtype_bf16_\
-                 tile_128x128_cluster_1x1"
-            ),
-            (
-                "route_gemm",
-                "hidden_8_intermediate_6_experts_2_top_2_dtype_bf16_tile_128x128_cluster_1x1"
-            ),
-            (
-                "moe_unpermute",
-                "layout_permuted_hidden_8_top_2_experts_4_input_bf16_scales_f32_output_bf16"
-            ),
+            ("moe_sort", "moe_sort"),
+            ("gather_gemm", "gather_gemm"),
+            ("route_gemm", "route_gemm"),
+            ("moe_unpermute", "moe_unpermute"),
         ]
         .map(|(operator, key)| (operator, key.to_owned()))
     );
@@ -1426,14 +1391,8 @@ fn a_dense_block_states_its_routing_its_products_and_its_combine() {
             "moe_unpermute"
         ]
     );
-    assert_eq!(
-        launches[1].1,
-        "scores_bf16_experts_4_top_2_renormalize_true_scale_none"
-    );
-    assert_eq!(
-        launches[2].1,
-        "experts_4_top_2_local_4_tile_128_scales_f32_counted_true"
-    );
+    assert_eq!(launches[1].1, "topk_softmax");
+    assert_eq!(launches[2].1, "moe_sort");
 }
 
 /// A stack of `experts` packed matrices `[rows, columns]` as meta tensors: what a product's
@@ -1455,12 +1414,11 @@ fn meta_stack(experts: usize, rows: usize, columns: usize, projections: usize) -
     }
 }
 
-/// The packed products are named by the checkpoint's scale type, and each product and the
-/// encoding that feeds it name one activation layout: the gated product reads its tokens' block
-/// scales in the linear form and the second product in the swizzled one. The keys are those of
-/// a block of 128 experts of 768 columns over a hidden width of 2048, routed to eight.
+/// A packed block encodes the rows each product reads before the product: the hidden rows before
+/// the gated product and the gated rows before the second, in a block of 128 experts of 768
+/// columns over a hidden width of 2048, routed to eight.
 #[test]
-fn the_packed_products_name_the_checkpoint_s_scale_type_and_their_activation_layouts() {
+fn the_packed_products_each_read_rows_encoded_before_them() {
     let (tokens, top) = (15, 8);
     let (up_gate, down) = (
         meta_stack(128, 1536, 2048, 2),
@@ -1480,7 +1438,7 @@ fn the_packed_products_name_the_checkpoint_s_scale_type_and_their_activation_lay
             top as u32,
         )?;
         let products = functional::route_gemm_nvfp4(&gated, &down, &maps, top as u32)?;
-        functional::moe_unpermute(&products, &maps, &weights, 128, None)
+        functional::moe_unpermute(&products, &maps, &weights, None)
     });
 
     // Fifteen tokens of eight routes over 128 experts are 120 tiles of 128 permuted rows.
@@ -1488,32 +1446,12 @@ fn the_packed_products_name_the_checkpoint_s_scale_type_and_their_activation_lay
     assert_eq!(
         launches,
         [
-            (
-                "moe_sort",
-                "experts_128_top_8_local_128_tile_128_scales_f32_counted_true"
-            ),
-            (
-                "nvfp4_quantize",
-                "input_bf16_columns_2048_layout_linear_block_1024_pdl_false"
-            ),
-            (
-                "gather_gemm_nvfp4",
-                "hidden_2048_intermediate_768_experts_128_top_8_activation_silu_dtype_bf16_\
-                 scale_f8e4m3_layout_linear_tile_128x128_cluster_1x1"
-            ),
-            (
-                "nvfp4_quantize",
-                "input_bf16_columns_768_layout_swizzled_128x4_block_256_pdl_false"
-            ),
-            (
-                "route_gemm_nvfp4",
-                "hidden_2048_intermediate_768_experts_128_top_8_dtype_bf16_scale_f8e4m3_\
-                 layout_swizzled_128x4_tile_128x128_cluster_1x1"
-            ),
-            (
-                "moe_unpermute",
-                "layout_permuted_hidden_2048_top_8_experts_128_input_bf16_scales_f32_output_bf16"
-            ),
+            ("moe_sort", "moe_sort"),
+            ("nvfp4_quantize", "nvfp4_quantize"),
+            ("gather_gemm_nvfp4", "gather_gemm_nvfp4"),
+            ("nvfp4_quantize", "nvfp4_quantize"),
+            ("route_gemm_nvfp4", "route_gemm_nvfp4"),
+            ("moe_unpermute", "moe_unpermute"),
         ]
         .map(|(operator, key)| (operator, key.to_owned()))
     );
@@ -1550,7 +1488,7 @@ fn a_calibrated_block_runs_the_packed_products_over_its_stacks() {
     let maps = functional::moe_sort(&ids, &weights, 2, 0..2, None).unwrap();
     let gated = functional::gather_gemm_nvfp4(&x, &up_gate, &maps, Activation::Silu, 2).unwrap();
     let products = functional::route_gemm_nvfp4(&gated, &down, &maps, 2).unwrap();
-    let expected = functional::moe_unpermute(&products, &maps, &weights, 2, None).unwrap();
+    let expected = functional::moe_unpermute(&products, &maps, &weights, None).unwrap();
 
     let out = block.forward(&x, None, None).unwrap();
     assert_eq!((out.dims(), out.dtype()), (&[3, 32][..], DType::BF16));
@@ -1604,18 +1542,10 @@ fn a_tensor_group_holding_whole_packed_experts_runs_the_packed_products_over_its
         block.forward(&meta((3, 32), DType::BF16), None, None)
     });
     assert_eq!(output.unwrap().dims(), [3, 32]);
-    let keyed = |operator: &str| {
-        launches
-            .iter()
-            .find(|(launched, _)| *launched == operator)
-            .map(|(_, key)| key.clone())
-            .unwrap_or_else(|| panic!("no {operator} launch: {launches:?}"))
-    };
-    assert!(keyed("moe_sort").starts_with("experts_2_top_2_local_1_"));
-    for operator in ["gather_gemm_nvfp4", "route_gemm_nvfp4"] {
+    for operator in ["moe_sort", "gather_gemm_nvfp4", "route_gemm_nvfp4"] {
         assert!(
-            keyed(operator).starts_with("hidden_32_intermediate_16_experts_1_top_2_"),
-            "{operator}: {launches:?}"
+            operators(&launches).contains(&operator),
+            "no {operator} launch: {launches:?}"
         );
     }
     assert!(!operators(&launches).contains(&"expert_exchange"));
@@ -1644,14 +1574,6 @@ fn exchange(ranks: u32, rank_rows: u32, hidden: usize, top: usize) -> ExpertExch
         fused: false,
         source_only: false,
     }
-}
-
-/// The key of one launch of the dense block's exchange in `mode`.
-fn exchange_key(mode: &str) -> String {
-    format!(
-        "mode_{mode}_hidden_8_intermediate_6_top_2_experts_4_max_tokens_4_ranks_2_attention_0_\
-         multiprocessors_148_dtype_bf16"
-    )
 }
 
 #[test]
@@ -1689,32 +1611,13 @@ fn a_block_over_an_expert_group_exchanges_its_routes_around_its_own_experts() {
     assert_eq!(
         launches[1..],
         [
-            (
-                "topk_softmax",
-                "scores_bf16_experts_4_top_2_renormalize_true_scale_none".to_owned()
-            ),
-            ("expert_exchange", exchange_key("dispatch")),
-            (
-                "moe_sort",
-                "experts_4_top_2_local_2_tile_128_scales_f32_counted_true".to_owned()
-            ),
-            (
-                "gather_gemm",
-                "hidden_8_intermediate_6_experts_2_top_2_activation_silu_dtype_bf16_\
-                 tile_128x128_cluster_1x1"
-                    .to_owned()
-            ),
-            (
-                "route_gemm",
-                "hidden_8_intermediate_6_experts_2_top_2_dtype_bf16_tile_128x128_cluster_1x1"
-                    .to_owned()
-            ),
-            (
-                "moe_unpermute",
-                "layout_permuted_hidden_8_top_2_experts_4_input_bf16_scales_f32_output_bf16"
-                    .to_owned()
-            ),
-            ("expert_exchange", exchange_key("combine")),
+            ("topk_softmax", "topk_softmax".to_owned()),
+            ("expert_exchange", "expert_exchange".to_owned()),
+            ("moe_sort", "moe_sort".to_owned()),
+            ("gather_gemm", "gather_gemm".to_owned()),
+            ("route_gemm", "route_gemm".to_owned()),
+            ("moe_unpermute", "moe_unpermute".to_owned()),
+            ("expert_exchange", "expert_exchange".to_owned()),
         ]
     );
 
@@ -1804,15 +1707,8 @@ fn a_calibrated_block_over_an_expert_group_runs_in_the_exchange_s_one_launch() {
     assert_eq!(
         launches[2..],
         [
-            (
-                "nvfp4_quantize",
-                "input_bf16_columns_32_layout_linear_block_32_pdl_false"
-            ),
-            (
-                "expert_exchange",
-                "mode_fused_hidden_32_intermediate_16_top_2_experts_2_max_tokens_4_ranks_2_\
-                 attention_0_multiprocessors_148_dtype_bf16"
-            ),
+            ("nvfp4_quantize", "nvfp4_quantize"),
+            ("expert_exchange", "expert_exchange/fused"),
         ]
         .map(|(operator, key)| (operator, key.to_owned()))
     );

@@ -18,7 +18,7 @@
 #include <cstdint>
 #include "uniserve_abi.h"
 
-/// Which direction of the exchange one module performs.
+/// Which direction of the exchange one launch performs.
 ///
 /// The call carries its number (`uniserve_exchange` in `uniserve_expert_exchange.h`).
 enum uniserve_exchange : int32_t {
@@ -31,7 +31,7 @@ enum uniserve_exchange : int32_t {
 };
 
 /// What a fused launch reads of one layer: its experts, as the loader laid them out, declared to
-/// the packages as `uniserve_fused_layer`.
+/// the modules as `uniserve_fused_layer`.
 ///
 /// Each weight is `[local experts, rows, columns / 2]` packed values, read K-major, with its block
 /// scales in a table of `scale_bytes` per expert. Every address is a device address the layer's
@@ -57,11 +57,11 @@ struct uniserve_fused_layer {
   int64_t down_scale_bytes;
 };
 
-/// One launch of the exchange, declared to the packages as `uniserve_exchange_call`.
+/// One launch of the exchange, declared to the modules as `uniserve_exchange_call`.
 ///
 /// The structures of `expert_exchange` are generated into `uniserve_expert_exchange.h` with their
-/// layouts asserted ([`abi`]); every backend includes that one header, so the executor drives any
-/// backend through the same eight entries. Dispatch sends this rank's rows and leaves what the rank
+/// layouts asserted ([`abi`]); every kernel includes that one header, so the worker drives any
+/// kernel's transport through the same entries. Dispatch sends this rank's rows and leaves what the rank
 /// received in the transport's views. Combine returns the rows the rank's experts computed, which
 /// it wrote into the transport's `combined` view, and sums each token's partial results into `out`.
 struct uniserve_exchange_call {
@@ -92,18 +92,18 @@ struct uniserve_exchange_call {
   char error[UNISERVE_MESSAGE];
 };
 
-/// The worker's host channel to the group, as a package sees it, declared to the packages as
+/// The worker's host channel to the group, as a module sees it, declared to the modules as
 /// `UniserveGroup`.
 ///
 /// One instance per rank and group, built by the worker and alive for the transport's whole life.
-/// A package may cache neither the pointer nor a copy of what it points at, and must never free
+/// A module may cache neither the pointer nor a copy of what it points at, and must never free
 /// it. Every function is collective over the group and is called from a lifecycle entry only,
 /// never from a launch. The ranks of a host are threads of one process, so a function blocks its
 /// caller's thread and no other's.
 struct UniserveGroup {
   /// What the functions below take as their first argument.
   void *handle;
-  /// The group's `ncclComm_t`, for a package that drives NCCL itself, or null.
+  /// The group's `ncclComm_t`, for a module that drives NCCL itself, or null.
   void *communicator;
   /// Ranks of the group.
   int64_t ranks;
@@ -120,11 +120,11 @@ struct UniserveGroup {
   char error[UNISERVE_MESSAGE];
 };
 
-/// The transport's lifecycle call, as the executor drives it, declared to the packages as
+/// The transport's lifecycle call, as the executor drives it, declared to the modules as
 /// `uniserve_exchange_lifecycle`.
 struct uniserve_exchange_lifecycle {
   void *transport;
-  /// The executor's channel to the group, alive for the whole package life.
+  /// The executor's channel to the group, alive for the whole transport's life.
   const UniserveGroup *group;
   int64_t ranks;
   int64_t rank;
@@ -147,7 +147,7 @@ struct uniserve_exchange_lifecycle {
 };
 
 /// The views a transport holds, asked for once per transport and again after a restore, whose
-/// addresses it must agree with; declared to the packages as `uniserve_exchange_info`.
+/// addresses it must agree with; declared to the modules as `uniserve_exchange_info`.
 struct uniserve_exchange_info {
   void *transport;
   /// `[ranks * capacity, hidden]` rows received, in the activation's type.

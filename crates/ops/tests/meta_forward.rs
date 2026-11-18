@@ -268,12 +268,7 @@ fn a_selection_a_product_and_a_composed_expression_state_their_kernels() {
         Ok(())
     });
 
-    let gemm = |order: &str| {
-        (
-            "gemm",
-            format!("input_f32_weight_f32_accumulate_f32_output_f32_order_{order}_epilogue_none"),
-        )
-    };
+    let gemm = ("gemm", "gemm".to_owned());
     let unary = |function: &str| {
         (
             "elementwise_unary",
@@ -292,8 +287,8 @@ fn a_selection_a_product_and_a_composed_expression_state_their_kernels() {
                 "elementwise_where",
                 format!("dtype_f32_condition_u8_rank_1_{TAIL}")
             ),
-            gemm("kxn"),
-            gemm("nxk"),
+            gemm.clone(),
+            gemm,
             unary("affine"),
             unary("affine"),
             unary("relu"),
@@ -613,10 +608,7 @@ fn operands_a_product_or_a_convolution_cannot_read_in_place_are_made_contiguous_
     });
 
     let copy = |rank: u8| ("copy_strided", format!("dtype_f32_rank_{rank}_{TAIL}"));
-    let gemm = (
-        "gemm",
-        "input_f32_weight_f32_accumulate_f32_output_f32_order_kxn_epilogue_none".to_owned(),
-    );
+    let gemm = ("gemm", "gemm".to_owned());
     let conv = ("conv", "input_f32_weight_f32_output_f32".to_owned());
     assert_eq!(
         table_of,
@@ -654,11 +646,7 @@ fn a_batch_of_distinct_matrices_is_one_product_per_member() {
         Ok(())
     });
 
-    let gemm = (
-        "gemm",
-        "input_bf16_weight_bf16_accumulate_f32_output_bf16_order_kxn_epilogue_none".to_owned(),
-    );
-    assert_eq!(table_of, vec![gemm; 4]);
+    assert_eq!(table_of, vec![("gemm", "gemm".to_owned()); 4]);
 }
 
 #[test]

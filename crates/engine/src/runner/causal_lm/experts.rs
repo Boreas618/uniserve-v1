@@ -51,7 +51,7 @@ use crate::batch::{Batch, BatchId, Columns, Shape as BatchShape, Variant};
 use nn::ExpertExchange;
 use ops::Generation;
 use ops::moe::ExchangeTransport;
-use ops::moe::exchange::{Descriptor, Mode, Transport, TransportShape};
+use ops::moe::exchange::{Mode, Transport, TransportShape};
 use platform::Stream;
 use tensor::Tensor;
 
@@ -263,18 +263,17 @@ impl Member {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] when `kernels` holds no exchange kernel for the member's shape or
-    /// the package refuses; [`Error::State`] for a member that holds a transport.
+    /// [`Error::Invalid`] when `kernels` holds no exchange module for the member's shape or
+    /// the module refuses; [`Error::State`] for a member that holds a transport.
     pub(crate) fn create_transport(&mut self, kernels: &Generation, stream: &Stream) -> Result<()> {
         if self.transport.is_some() {
             return Err(Error::State("the member holds its transport"));
         }
 
-        let kernel = kernels
-            .op::<ops::moe::ExpertExchange>(&self.descriptor())
-            .map_err(|error| Error::Invalid(format!("the expert exchange's kernel: {error}")))?;
+        let module = Transport::module(kernels, &self.shape, self.mode)
+            .map_err(|error| Error::Invalid(format!("the expert exchange's module: {error}")))?;
         let transport = Transport::create(
-            Arc::clone(kernel),
+            module,
             std::ptr::from_ref(self.link.as_ref()),
             self.shape,
             stream,
@@ -457,11 +456,6 @@ impl Member {
 
         self.round += 1;
         Ok(capacity)
-    }
-
-    /// The descriptor of the kernel that creates the transport.
-    const fn descriptor(&self) -> Descriptor {
-        self.shape.descriptor(self.mode)
     }
 }
 

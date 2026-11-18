@@ -21,12 +21,12 @@
 //! joins the accumulator, except the packed product's, which joins the rounded product.
 
 use ops::dynamic_scale::{self, DynamicScale, FLOOR};
-use ops::fp4::{BLOCK_ELEMENTS, GemmArgs, GemmDescriptor, Nvfp4Gemm, PACKED_M_CLASSES};
+use ops::fp4::{BLOCK_ELEMENTS, GemmArgs, Nvfp4Gemm, PACKED_M_CLASSES};
 use ops::fp8::{
     E4M3_MAX, Fp8Gemm, Fp8GemmArgs, Fp8GemmDescriptor, Fp8Quantize, Fp8QuantizeArgs,
     Fp8QuantizeDescriptor,
 };
-use ops::gemm::{Args, Descriptor, Gemm};
+use ops::gemm::{Args, Gemm};
 use ops::reduce::{self, Function, Reduce};
 use tensor::{D, DType, Device, Tensor};
 
@@ -144,14 +144,14 @@ impl Fused for LinearCall<'_> {
             n,
         } = self;
         let out = ops::empty((rows.dims()[0], n as usize), x.dtype())?;
-        let args = Args {
+        ops::call::<Gemm>(Args {
             input: ops::operand(&rows)?,
             weight: ops::operand(weight)?,
             bias: bias.map(ops::operand).transpose()?,
             out: ops::operand(&out)?,
             alpha: 1.0,
-        };
-        ops::launch::<Gemm>(&Descriptor::of(&args, order)?, args)?;
+            order,
+        })?;
         like_rows(out, x)
     }
 }
@@ -525,14 +525,14 @@ pub fn linear_nvfp4(
 
     // One layout governs a product: it states both how the activation's block scales are
     // arranged and, by naming the product, how the weight's are read.
-    let expected = GemmDescriptor::SCALE_LAYOUT.shape(n as u64, u64::from(k));
+    let expected = Nvfp4Gemm::SCALE_LAYOUT.shape(n as u64, u64::from(k));
     let stated: Vec<u64> = scales.dims().iter().map(|dim| *dim as u64).collect();
     if stated != expected {
         return Err(refuse(format!(
             "the block scales are {:?}; {n} rows of {k} elements take {:?} in the {} layout",
             scales.dims(),
             expected,
-            GemmDescriptor::SCALE_LAYOUT
+            Nvfp4Gemm::SCALE_LAYOUT
         )));
     }
     factor(OWNER, "input scale", input_scale)?;
@@ -652,18 +652,18 @@ fn packed_product(
         // rows; the product's rows past those are computed from bytes nothing reads and are not
         // part of the result.
         let packed_rows = ops::empty((class, packed), DType::U8)?;
-        let class_scales = GemmDescriptor::SCALE_LAYOUT.shape(class as u64, k as u64);
+        let class_scales = Nvfp4Gemm::SCALE_LAYOUT.shape(class as u64, k as u64);
         let packed_scales = ops::empty(
             (class_scales[0] as usize, class_scales[1] as usize),
             DType::U8,
         )?;
         let token_scale = ops::empty(class, DType::F32)?;
 
-        let row_scales = GemmDescriptor::SCALE_LAYOUT.shape(held as u64, k as u64);
+        let row_scales = Nvfp4Gemm::SCALE_LAYOUT.shape(held as u64, k as u64);
         launch_quantize(
             &rows.narrow(0, first, held)?,
             input_scale,
-            GemmDescriptor::SCALE_LAYOUT,
+            Nvfp4Gemm::SCALE_LAYOUT,
             (
                 ops::operand(&packed_rows.narrow(0, 0, held)?)?,
                 ops::operand(&packed_scales.narrow(0, 0, row_scales[0] as usize)?)?,
@@ -673,31 +673,15 @@ fn packed_product(
         )?;
 
         // 2. Multiply the encoded rows by the weight, over the class's rows.
-        let descriptor = GemmDescriptor::new(
-            scales.dtype(),
-            rows.dtype(),
-            class as u32,
-            n as u32,
-            k as u32,
-        );
-
-        // The scale's type is the checkpoint's own statement, so scales declared as anything
-        // but E4M3 make a key no store built: refused here, where the function can say which
-        // tensor.
-        ops::fp4::check_gemm(&descriptor)?;
-
-        ops::launch::<Nvfp4Gemm>(
-            &descriptor,
-            GemmArgs {
-                input: ops::operand(&packed_rows)?,
-                weight: ops::operand(values)?,
-                input_scales: ops::operand(&packed_scales)?,
-                weight_scales: ops::operand(scales)?,
-                alpha: ops::operand(alpha)?,
-                bias: None,
-                out: ops::operand(&out.narrow(0, first, class)?)?,
-            },
-        )?;
+        ops::call::<Nvfp4Gemm>(GemmArgs {
+            input: ops::operand(&packed_rows)?,
+            weight: ops::operand(values)?,
+            input_scales: ops::operand(&packed_scales)?,
+            weight_scales: ops::operand(scales)?,
+            alpha: ops::operand(alpha)?,
+            bias: None,
+            out: ops::operand(&out.narrow(0, first, class)?)?,
+        })?;
     }
     Ok(out.narrow(0, 0, count)?)
 }
@@ -721,7 +705,7 @@ fn nvfp4_formula(
         .reshape((m, k))?;
 
     // The weight, decoded: its codes times its block scales, read out of the swizzled table.
-    let weight = decoded(values, scales, GemmDescriptor::SCALE_LAYOUT)?;
+    let weight = decoded(values, scales, Nvfp4Gemm::SCALE_LAYOUT)?;
 
     Ok(activation
         .matmul(&weight.t()?)?

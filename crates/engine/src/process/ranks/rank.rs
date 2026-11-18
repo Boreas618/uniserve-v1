@@ -703,10 +703,9 @@ impl ModelRunner {
         kernels: &ops::Generation,
     ) -> Result<u64> {
         let (shape, mode) = self.transport_shape((device, multiprocessors), model)?;
-        let kernel = kernels
-            .op::<ops::moe::ExpertExchange>(&shape.descriptor(mode))
-            .context("the expert exchange's kernel")?;
-        ops::moe::exchange::Transport::footprint(kernel, &shape)
+        let module = ops::moe::exchange::Transport::module(kernels, &shape, mode)
+            .context("the expert exchange's module")?;
+        ops::moe::exchange::Transport::footprint(&module, &shape)
             .context("the expert transport's footprint")
     }
 

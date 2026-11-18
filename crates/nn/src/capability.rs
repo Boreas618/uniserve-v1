@@ -549,7 +549,7 @@ pub struct ExpertExchange {
     /// `rank_rows`.
     pub step_rows: u32,
     /// Multiprocessors of the device the exchange runs on, which the exchange's kernels are
-    /// compiled for (`ops::moe::exchange::Descriptor::multiprocessors`).
+    /// compiled for (`ops::moe::ExchangeArgs::multiprocessors`).
     pub multiprocessors: u32,
     /// `[ranks * rank_rows, hidden]` in the activation element type: the dispatched activations.
     pub states: Tensor,

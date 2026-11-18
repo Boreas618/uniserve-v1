@@ -304,8 +304,8 @@ fn an_operator_is_found_by_the_name_its_programs_are_filed_under() {
         Some(<ops::norm::RmsNorm as ops::Op>::NAME)
     );
     assert_eq!(
-        proto::module::operator::named(<ops::gemm::Gemm as ops::Op>::NAME),
-        Some(<ops::gemm::Gemm as ops::Op>::NAME),
+        proto::module::operator::named(<ops::gemm::Gemm as ops::Operator>::NAME),
+        Some(<ops::gemm::Gemm as ops::Operator>::NAME),
         "an operator's own name resolves to itself, not to a prefix or a neighbour"
     );
     assert_eq!(proto::module::operator::named("no_such_operator"), None);

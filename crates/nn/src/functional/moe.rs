@@ -35,16 +35,16 @@ use std::ops::Range;
 
 use ops::fp4::{BLOCK_ELEMENTS, ValueLayout};
 use ops::moe::ExchangeArgs;
+use ops::moe::ExpertExchange as Exchange;
 use ops::moe::TILE;
 use ops::moe::combine::{self, MoeUnpermute, UnpermuteArgs};
-use ops::moe::exchange::{self, FusedLayer, Mode};
+use ops::moe::exchange::{FusedLayer, Mode};
 use ops::moe::grouped::{
-    GatherGemm, GatherGemmArgs, GatherGemmDescriptor, GatherGemmNvfp4, GatherGemmNvfp4Args,
-    GatherGemmNvfp4Descriptor, RouteGemm, RouteGemmArgs, RouteGemmDescriptor, RouteGemmNvfp4,
-    RouteGemmNvfp4Args, RouteGemmNvfp4Descriptor,
+    GatherGemm, GatherGemmArgs, GatherGemmNvfp4, GatherGemmNvfp4Args, RouteGemm, RouteGemmArgs,
+    RouteGemmNvfp4, RouteGemmNvfp4Args,
 };
-use ops::moe::routing::{TopkArgs, TopkDescriptor, TopkSoftmax};
-use ops::moe::sort::{self, MoeSort, SortArgs};
+use ops::moe::routing::{TopkArgs, TopkSoftmax};
+use ops::moe::sort::{MoeSort, SortArgs};
 use ops::residual::{SigmoidGatedAdd, SigmoidGatedAddArgs, SigmoidGatedAddDescriptor};
 use tensor::{D, DType, Device, Tensor};
 
@@ -157,7 +157,6 @@ pub fn topk_softmax(
 
     compute(TopkSoftmaxCall {
         scores,
-        top,
         renormalize,
         scale,
         map,
@@ -172,7 +171,6 @@ pub fn topk_softmax(
 /// A checked call of [`topk_softmax`]: `kept` is its routes a token.
 struct TopkSoftmaxCall<'t> {
     scores: &'t Tensor,
-    top: u32,
     renormalize: bool,
     scale: Option<&'t Tensor>,
     map: Option<&'t Tensor>,
@@ -264,37 +262,28 @@ impl Fused for TopkSoftmaxCall<'_> {
     fn launch(self) -> Result<Self::Output> {
         let Self {
             scores,
-            top,
             renormalize,
             scale,
             map,
             live_tokens,
             load,
             tokens,
-            experts,
             kept,
+            ..
         } = self;
         let ids = ops::empty((tokens, kept), DType::U32)?;
         let weights = ops::empty((tokens, kept), DType::F32)?;
 
-        ops::launch::<TopkSoftmax>(
-            &TopkDescriptor {
-                scores: scores.dtype(),
-                experts: experts as u32,
-                top,
-                renormalize,
-                scale: scale.map(Tensor::dtype),
-            },
-            TopkArgs {
-                scores: ops::operand(scores)?,
-                scale: scale.map(ops::operand).transpose()?,
-                ids: ops::operand(&ids)?,
-                weights: ops::operand(&weights)?,
-                map: map.map(ops::operand).transpose()?,
-                live: live_tokens.map(ops::operand).transpose()?,
-                load: load.map(ops::operand).transpose()?,
-            },
-        )?;
+        ops::call::<TopkSoftmax>(TopkArgs {
+            scores: ops::operand(scores)?,
+            scale: scale.map(ops::operand).transpose()?,
+            ids: ops::operand(&ids)?,
+            weights: ops::operand(&weights)?,
+            map: map.map(ops::operand).transpose()?,
+            live: live_tokens.map(ops::operand).transpose()?,
+            load: load.map(ops::operand).transpose()?,
+            renormalize,
+        })?;
         Ok((ids, weights))
     }
 }
@@ -430,22 +419,21 @@ impl Fused for MoeSortCall<'_> {
             map_operand(&maps, row, entries)
         };
 
-        ops::launch::<MoeSort>(
-            &sort::Descriptor::new(experts, top as u32, local_experts, weights.dtype()),
-            SortArgs {
-                ids: ops::operand(ids)?,
-                scales: ops::operand(weights)?,
-                tile_to_expert: operand(TILE_TO_EXPERT, tiles)?,
-                tile_to_limit: operand(TILE_TO_LIMIT, tiles)?,
-                expanded_to_permuted: ops::operand(&route_rows(&maps, tokens, top)?)?,
-                permuted_to_expanded: operand(PERMUTED_TO_EXPANDED, rows)?,
-                permuted_to_token: operand(PERMUTED_TO_TOKEN, rows)?,
-                total_padded_tokens: operand(TOTAL_PADDED_TOKENS, 1)?,
-                num_non_exiting_tiles: operand(NUM_NON_EXITING_TILES, 1)?,
-                live_tokens: live_tokens.map(ops::operand).transpose()?,
-                local_offset: local.start,
-            },
-        )?;
+        ops::call::<MoeSort>(SortArgs {
+            ids: ops::operand(ids)?,
+            scales: ops::operand(weights)?,
+            tile_to_expert: operand(TILE_TO_EXPERT, tiles)?,
+            tile_to_limit: operand(TILE_TO_LIMIT, tiles)?,
+            expanded_to_permuted: ops::operand(&route_rows(&maps, tokens, top)?)?,
+            permuted_to_expanded: operand(PERMUTED_TO_EXPANDED, rows)?,
+            permuted_to_token: operand(PERMUTED_TO_TOKEN, rows)?,
+            total_padded_tokens: operand(TOTAL_PADDED_TOKENS, 1)?,
+            num_non_exiting_tiles: operand(NUM_NON_EXITING_TILES, 1)?,
+            live_tokens: live_tokens.map(ops::operand).transpose()?,
+            local_offset: local.start,
+            experts,
+            local_experts,
+        })?;
         Ok(maps)
     }
 }
@@ -484,7 +472,7 @@ pub fn gather_gemm(
 
     let width = columns(OWNER, hidden)?;
     let (tokens, top) = routes(OWNER, ids)?;
-    let &[experts, gated, contraction] = up_gate.dims() else {
+    let &[_, gated, contraction] = up_gate.dims() else {
         return Err(Error::shape(
             OWNER,
             format!(
@@ -514,10 +502,8 @@ pub fn gather_gemm(
         ids,
         maps,
         activation,
-        width,
         tokens,
         top,
-        experts,
         tiles,
         rows,
         intermediate,
@@ -531,10 +517,8 @@ struct GatherGemmCall<'t> {
     ids: &'t Tensor,
     maps: &'t Tensor,
     activation: Activation,
-    width: u32,
     tokens: usize,
     top: usize,
-    experts: usize,
     tiles: usize,
     rows: usize,
     intermediate: usize,
@@ -584,38 +568,28 @@ impl Fused for GatherGemmCall<'_> {
             ids,
             maps,
             activation,
-            width,
             tokens,
             top,
-            experts,
             tiles,
             rows,
             intermediate,
+            ..
         } = self;
         let out = ops::empty((rows, intermediate), hidden.dtype())?;
-        ops::launch::<GatherGemm>(
-            &GatherGemmDescriptor::new(
-                width,
-                intermediate as u32,
-                experts as u32,
-                top as u32,
-                activation,
-                hidden.dtype(),
-            ),
-            GatherGemmArgs {
-                hidden: ops::operand(hidden)?,
-                weights: ops::operand(up_gate)?,
-                ids: ops::operand(ids)?,
-                // The combine's lookup, not this product's: the product writes row `p` at the
-                // sort's permuted row `p`.
-                expanded_to_permuted: ops::operand(&route_rows(maps, tokens, top)?)?,
-                tile_to_expert: map_operand(maps, TILE_TO_EXPERT, tiles)?,
-                tile_to_limit: map_operand(maps, TILE_TO_LIMIT, tiles)?,
-                permuted_to_expanded: map_operand(maps, PERMUTED_TO_EXPANDED, rows)?,
-                num_non_exiting_tiles: map_operand(maps, NUM_NON_EXITING_TILES, 1)?,
-                out: ops::operand(&out)?,
-            },
-        )?;
+        ops::call::<GatherGemm>(GatherGemmArgs {
+            hidden: ops::operand(hidden)?,
+            weights: ops::operand(up_gate)?,
+            ids: ops::operand(ids)?,
+            // The combine's lookup, not this product's: the product writes row `p` at the sort's
+            // permuted row `p`.
+            expanded_to_permuted: ops::operand(&route_rows(maps, tokens, top)?)?,
+            tile_to_expert: map_operand(maps, TILE_TO_EXPERT, tiles)?,
+            tile_to_limit: map_operand(maps, TILE_TO_LIMIT, tiles)?,
+            permuted_to_expanded: map_operand(maps, PERMUTED_TO_EXPANDED, rows)?,
+            num_non_exiting_tiles: map_operand(maps, NUM_NON_EXITING_TILES, 1)?,
+            out: ops::operand(&out)?,
+            activation,
+        })?;
         Ok(out)
     }
 }
@@ -644,7 +618,7 @@ pub fn route_gemm(gated: &Tensor, down: &Tensor, ids: &Tensor, maps: &Tensor) ->
     let intermediate = columns(OWNER, gated)?;
     let (tokens, top) = routes(OWNER, ids)?;
     let (tiles, rows) = sorted(OWNER, maps, tokens * top)?;
-    let &[experts, width, contraction] = down.dims() else {
+    let &[_, width, contraction] = down.dims() else {
         return Err(Error::shape(
             OWNER,
             format!(
@@ -669,11 +643,8 @@ pub fn route_gemm(gated: &Tensor, down: &Tensor, ids: &Tensor, maps: &Tensor) ->
         down,
         ids,
         maps,
-        intermediate,
-        top,
         tiles,
         rows,
-        experts,
         width,
     })
 }
@@ -684,11 +655,8 @@ struct RouteGemmCall<'t> {
     down: &'t Tensor,
     ids: &'t Tensor,
     maps: &'t Tensor,
-    intermediate: u32,
-    top: usize,
     tiles: usize,
     rows: usize,
-    experts: usize,
     width: usize,
 }
 
@@ -728,34 +696,22 @@ impl Fused for RouteGemmCall<'_> {
             down,
             ids,
             maps,
-            intermediate,
-            top,
             tiles,
             rows,
-            experts,
             width,
             ..
         } = self;
         let out = ops::empty((rows, width), gated.dtype())?;
-        ops::launch::<RouteGemm>(
-            &RouteGemmDescriptor::new(
-                width as u32,
-                intermediate,
-                experts as u32,
-                top as u32,
-                gated.dtype(),
-            ),
-            RouteGemmArgs {
-                rows: ops::operand(gated)?,
-                weights: ops::operand(down)?,
-                ids: ops::operand(ids)?,
-                tile_to_expert: map_operand(maps, TILE_TO_EXPERT, tiles)?,
-                tile_to_limit: map_operand(maps, TILE_TO_LIMIT, tiles)?,
-                permuted_to_expanded: map_operand(maps, PERMUTED_TO_EXPANDED, rows)?,
-                num_non_exiting_tiles: map_operand(maps, NUM_NON_EXITING_TILES, 1)?,
-                out: ops::operand(&out)?,
-            },
-        )?;
+        ops::call::<RouteGemm>(RouteGemmArgs {
+            rows: ops::operand(gated)?,
+            weights: ops::operand(down)?,
+            ids: ops::operand(ids)?,
+            tile_to_expert: map_operand(maps, TILE_TO_EXPERT, tiles)?,
+            tile_to_limit: map_operand(maps, TILE_TO_LIMIT, tiles)?,
+            permuted_to_expanded: map_operand(maps, PERMUTED_TO_EXPANDED, rows)?,
+            num_non_exiting_tiles: map_operand(maps, NUM_NON_EXITING_TILES, 1)?,
+            out: ops::operand(&out)?,
+        })?;
         Ok(out)
     }
 }
@@ -793,7 +749,7 @@ pub fn gather_gemm_nvfp4(
     const OWNER: &str = GatherGemmNvfp4Call::OWNER;
 
     let width = columns(OWNER, hidden)?;
-    let &[experts, gated, packed] = up_gate.values.dims() else {
+    let &[_, gated, packed] = up_gate.values.dims() else {
         return Err(Error::shape(
             OWNER,
             format!(
@@ -829,7 +785,6 @@ pub fn gather_gemm_nvfp4(
         activation,
         top,
         width,
-        experts,
         gated,
         packed,
         tokens,
@@ -847,7 +802,6 @@ struct GatherGemmNvfp4Call<'t> {
     activation: Activation,
     top: u32,
     width: u32,
-    experts: usize,
     gated: usize,
     packed: usize,
     tokens: usize,
@@ -888,7 +842,7 @@ impl Fused for GatherGemmNvfp4Call<'_> {
         // The stack's rows in their own order, read back out of the arrangement the product
         // declares.
         let stored = decoded(&up_gate.values, &up_gate.scales, up_gate.layout)?;
-        let order = stored_order(GatherGemmNvfp4Descriptor::WEIGHT_VALUES, gated)?;
+        let order = stored_order(GatherGemmNvfp4::WEIGHT_VALUES, gated)?;
         let weight = stored.index_select(&order, 1)?.index_select(&expert, 0)?;
         let projected = weight.matmul(&x.unsqueeze(2)?)?.squeeze(2)?;
 
@@ -913,7 +867,6 @@ impl Fused for GatherGemmNvfp4Call<'_> {
             activation,
             top,
             width,
-            experts,
             packed,
             tokens,
             tiles,
@@ -923,23 +876,15 @@ impl Fused for GatherGemmNvfp4Call<'_> {
         } = self;
         // 1. The hidden rows' encoding, in the layout the gated product reads its tokens in. The
         //    weights' scale type is the checkpoint's.
-        let descriptor = GatherGemmNvfp4Descriptor::new(
-            width,
-            intermediate as u32,
-            experts as u32,
-            top,
-            activation,
-            hidden.dtype(),
-            up_gate.scales.dtype(),
-        );
+        let layout = GatherGemmNvfp4::TOKEN_SCALES;
         let values = ops::empty((tokens, packed), DType::U8)?;
-        let blocks = descriptor.layout.shape(tokens as u64, u64::from(width));
+        let blocks = layout.shape(tokens as u64, u64::from(width));
         let scales = ops::empty((blocks[0] as usize, blocks[1] as usize), DType::U8)?;
         let token_scale = ops::empty(tokens, DType::F32)?;
         launch_quantize(
             hidden,
             &up_gate.encode_scale,
-            descriptor.layout,
+            layout,
             (
                 ops::operand(&values)?,
                 ops::operand(&scales)?,
@@ -949,24 +894,24 @@ impl Fused for GatherGemmNvfp4Call<'_> {
 
         // 2. The product, token-major: it gathers each permuted row's token itself.
         let out = ops::empty((rows, intermediate), hidden.dtype())?;
-        let workspace = ops::empty(descriptor.workspace_bytes(rows as u64) as usize, DType::U8)?;
-        ops::launch::<GatherGemmNvfp4>(
-            &descriptor,
-            GatherGemmNvfp4Args {
-                hidden: ops::operand(&values)?,
-                hidden_scale: ops::operand(&scales)?,
-                hidden_token_scale: ops::operand(&token_scale)?,
-                weights: ops::operand(&up_gate.values)?,
-                scales: ops::operand(&up_gate.scales)?,
-                global_scale: ops::operand(&up_gate.global_scale)?,
-                tile_to_expert: map_operand(maps, TILE_TO_EXPERT, tiles)?,
-                tile_to_limit: map_operand(maps, TILE_TO_LIMIT, tiles)?,
-                permuted_to_token: map_operand(maps, PERMUTED_TO_TOKEN, rows)?,
-                num_non_exiting_tiles: map_operand(maps, NUM_NON_EXITING_TILES, 1)?,
-                out: ops::operand(&out)?,
-                workspace: ops::operand(&workspace)?,
-            },
-        )?;
+        let bytes = GatherGemmNvfp4::workspace_bytes(intermediate as u32, rows as u64);
+        let workspace = ops::empty(bytes as usize, DType::U8)?;
+        ops::call::<GatherGemmNvfp4>(GatherGemmNvfp4Args {
+            hidden: ops::operand(&values)?,
+            hidden_scale: ops::operand(&scales)?,
+            hidden_token_scale: ops::operand(&token_scale)?,
+            weights: ops::operand(&up_gate.values)?,
+            scales: ops::operand(&up_gate.scales)?,
+            global_scale: ops::operand(&up_gate.global_scale)?,
+            tile_to_expert: map_operand(maps, TILE_TO_EXPERT, tiles)?,
+            tile_to_limit: map_operand(maps, TILE_TO_LIMIT, tiles)?,
+            permuted_to_token: map_operand(maps, PERMUTED_TO_TOKEN, rows)?,
+            num_non_exiting_tiles: map_operand(maps, NUM_NON_EXITING_TILES, 1)?,
+            out: ops::operand(&out)?,
+            workspace: ops::operand(&workspace)?,
+            top,
+            activation,
+        })?;
         Ok(out)
     }
 }
@@ -1001,7 +946,7 @@ pub fn route_gemm_nvfp4(
     const OWNER: &str = RouteGemmNvfp4Call::OWNER;
 
     let intermediate = columns(OWNER, gated)?;
-    let &[experts, width, packed] = down.values.dims() else {
+    let &[_, width, packed] = down.values.dims() else {
         return Err(Error::shape(
             OWNER,
             format!(
@@ -1038,7 +983,6 @@ pub fn route_gemm_nvfp4(
         maps,
         top,
         intermediate,
-        experts,
         width,
         packed,
         rows,
@@ -1053,7 +997,6 @@ struct RouteGemmNvfp4Call<'t> {
     maps: &'t Tensor,
     top: u32,
     intermediate: u32,
-    experts: usize,
     width: usize,
     packed: usize,
     rows: usize,
@@ -1085,7 +1028,7 @@ impl Fused for RouteGemmNvfp4Call<'_> {
 
         let x = decoded_rows(gated, &down.encode_scale)?;
         let stored = decoded(&down.values, &down.scales, down.layout)?;
-        let order = stored_order(RouteGemmNvfp4Descriptor::WEIGHT_VALUES, width)?;
+        let order = stored_order(RouteGemmNvfp4::WEIGHT_VALUES, width)?;
         let weight = stored.index_select(&order, 1)?.index_select(&expert, 0)?;
 
         let scales = down.global_scale.index_select(&expert, 1)?.get(0)?;
@@ -1104,33 +1047,24 @@ impl Fused for RouteGemmNvfp4Call<'_> {
             maps,
             top,
             intermediate,
-            experts,
             width,
             packed,
             rows,
             tiles,
+            ..
         } = self;
         // 1. The gated rows' encoding, in the layout the product reads them in: the first product's
         //    output is a 16-bit row, so this is an encoding of its own and not a wider operand of
         //    the second product.
-        let descriptor = RouteGemmNvfp4Descriptor::new(
-            width as u32,
-            intermediate,
-            experts as u32,
-            top,
-            gated.dtype(),
-            down.scales.dtype(),
-        );
+        let layout = RouteGemmNvfp4::TOKEN_SCALES;
         let values = ops::empty((rows, packed), DType::U8)?;
-        let blocks = descriptor
-            .layout
-            .shape(rows as u64, u64::from(intermediate));
+        let blocks = layout.shape(rows as u64, u64::from(intermediate));
         let scales = ops::empty((blocks[0] as usize, blocks[1] as usize), DType::U8)?;
         let token_scale = ops::empty(rows, DType::F32)?;
         launch_quantize(
             gated,
             &down.encode_scale,
-            descriptor.layout,
+            layout,
             (
                 ops::operand(&values)?,
                 ops::operand(&scales)?,
@@ -1140,24 +1074,23 @@ impl Fused for RouteGemmNvfp4Call<'_> {
 
         // 2. The product: one row per permuted row, the `top` routes of a token still separate.
         let out = ops::empty((rows, width), gated.dtype())?;
-        let workspace = ops::empty(descriptor.workspace_bytes(rows as u64) as usize, DType::U8)?;
-        ops::launch::<RouteGemmNvfp4>(
-            &descriptor,
-            RouteGemmNvfp4Args {
-                hidden: ops::operand(&values)?,
-                hidden_scale: ops::operand(&scales)?,
-                hidden_token_scale: ops::operand(&token_scale)?,
-                weights: ops::operand(&down.values)?,
-                scales: ops::operand(&down.scales)?,
-                global_scale: ops::operand(&down.global_scale)?,
-                tile_to_expert: map_operand(maps, TILE_TO_EXPERT, tiles)?,
-                tile_to_limit: map_operand(maps, TILE_TO_LIMIT, tiles)?,
-                permuted_to_expanded: map_operand(maps, PERMUTED_TO_EXPANDED, rows)?,
-                num_non_exiting_tiles: map_operand(maps, NUM_NON_EXITING_TILES, 1)?,
-                out: ops::operand(&out)?,
-                workspace: ops::operand(&workspace)?,
-            },
-        )?;
+        let bytes = RouteGemmNvfp4::workspace_bytes(width as u32, rows as u64);
+        let workspace = ops::empty(bytes as usize, DType::U8)?;
+        ops::call::<RouteGemmNvfp4>(RouteGemmNvfp4Args {
+            hidden: ops::operand(&values)?,
+            hidden_scale: ops::operand(&scales)?,
+            hidden_token_scale: ops::operand(&token_scale)?,
+            weights: ops::operand(&down.values)?,
+            scales: ops::operand(&down.scales)?,
+            global_scale: ops::operand(&down.global_scale)?,
+            tile_to_expert: map_operand(maps, TILE_TO_EXPERT, tiles)?,
+            tile_to_limit: map_operand(maps, TILE_TO_LIMIT, tiles)?,
+            permuted_to_expanded: map_operand(maps, PERMUTED_TO_EXPANDED, rows)?,
+            num_non_exiting_tiles: map_operand(maps, NUM_NON_EXITING_TILES, 1)?,
+            out: ops::operand(&out)?,
+            workspace: ops::operand(&workspace)?,
+            top,
+        })?;
         Ok(out)
     }
 }
@@ -1172,8 +1105,7 @@ impl Fused for RouteGemmNvfp4Call<'_> {
 /// `[permuted rows, hidden]` rows of the second product, `weights` the `[tokens, top]` route
 /// weights and `maps` the sort's maps of those routes; a route the sort gave no row (its expert
 /// is another rank's, or its token row is not live) contributes nothing, so a token with none
-/// is zeros. `experts` is the router's expert count, which names the kernel. The result is
-/// `[tokens, hidden]`.
+/// is zeros. The result is `[tokens, hidden]`.
 ///
 /// `combined`, when given, is where the sums are written and what is returned: the rows an
 /// expert exchange lends for the sums this rank's experts return to their tokens' ranks
@@ -1189,7 +1121,6 @@ pub fn moe_unpermute(
     products: &Tensor,
     maps: &Tensor,
     weights: &Tensor,
-    experts: u32,
     combined: Option<&Tensor>,
 ) -> Result<Tensor> {
     const OWNER: &str = MoeUnpermuteCall::OWNER;
@@ -1222,7 +1153,6 @@ pub fn moe_unpermute(
         products,
         maps,
         weights,
-        experts,
         combined,
         width,
         tokens,
@@ -1236,7 +1166,6 @@ struct MoeUnpermuteCall<'t> {
     products: &'t Tensor,
     maps: &'t Tensor,
     weights: &'t Tensor,
-    experts: u32,
     combined: Option<&'t Tensor>,
     width: u32,
     tokens: usize,
@@ -1295,7 +1224,6 @@ impl Fused for MoeUnpermuteCall<'_> {
             products,
             maps,
             weights,
-            experts,
             combined,
             width,
             tokens,
@@ -1306,24 +1234,14 @@ impl Fused for MoeUnpermuteCall<'_> {
             Some(combined) => combined.clone(),
             None => ops::empty((tokens, width as usize), products.dtype())?,
         };
-        ops::launch::<MoeUnpermute>(
-            &combine::Descriptor {
-                // The second product writes one row per permuted row.
-                layout: combine::Layout::Permuted,
-                hidden: width,
-                top: top as u32,
-                experts,
-                input: products.dtype(),
-                scales: weights.dtype(),
-                output: out.dtype(),
-            },
-            UnpermuteArgs {
-                routes: ops::operand(products)?,
-                expanded_to_permuted: ops::operand(&route_rows(maps, tokens, top)?)?,
-                scales: ops::operand(weights)?,
-                out: ops::operand(&out)?,
-            },
-        )?;
+        ops::call::<MoeUnpermute>(UnpermuteArgs {
+            routes: ops::operand(products)?,
+            expanded_to_permuted: ops::operand(&route_rows(maps, tokens, top)?)?,
+            scales: ops::operand(weights)?,
+            out: ops::operand(&out)?,
+            // The second product writes one row per permuted row.
+            layout: combine::Layout::Permuted,
+        })?;
         Ok(out)
     }
 }
@@ -1352,26 +1270,19 @@ pub fn expert_dispatch(
 ) -> Result<()> {
     const OWNER: &str = "expert_dispatch";
 
-    let descriptor = exchange_descriptor(
-        Mode::Dispatch,
-        exchange,
-        (experts, intermediate),
-        exchange.states.dtype(),
-    )?;
-    ops::collective::expert_exchange(
-        &descriptor,
-        ExchangeArgs {
-            transport: None,
-            tokens: sent(OWNER, hidden.dims()[0], exchange)?,
-            state: ops::operand(hidden)?,
-            ids: ops::operand(ids)?,
-            weights: ops::operand(weights)?,
-            live: live_tokens.map(ops::operand).transpose()?,
-            out: ops::Operand::unread(),
-            fused: None,
-            ranks: exchange.ranks,
-        },
-    )?;
+    ops::collective::expert_exchange(ExchangeArgs {
+        tokens: sent(OWNER, hidden.dims()[0], exchange)?,
+        state: ops::operand(hidden)?,
+        ids: ops::operand(ids)?,
+        weights: ops::operand(weights)?,
+        live: live_tokens.map(ops::operand).transpose()?,
+        ..exchange_args(
+            Mode::Dispatch,
+            exchange,
+            (experts, intermediate),
+            exchange.states.dtype(),
+        )?
+    })?;
     Ok(())
 }
 
@@ -1396,23 +1307,14 @@ pub fn expert_combine(
     const OWNER: &str = "expert_combine";
 
     let dtype = exchange.states.dtype();
-    let descriptor = exchange_descriptor(Mode::Combine, exchange, (experts, intermediate), dtype)?;
     let out = own_rows(tokens, exchange, dtype)?;
 
-    ops::collective::expert_exchange(
-        &descriptor,
-        ExchangeArgs {
-            transport: None,
-            tokens: sent(OWNER, tokens, exchange)?,
-            state: ops::Operand::unread(),
-            ids: ops::Operand::unread(),
-            weights: ops::Operand::unread(),
-            live: live_tokens.map(ops::operand).transpose()?,
-            out: ops::operand(&out)?,
-            fused: None,
-            ranks: exchange.ranks,
-        },
-    )?;
+    ops::collective::expert_exchange(ExchangeArgs {
+        tokens: sent(OWNER, tokens, exchange)?,
+        live: live_tokens.map(ops::operand).transpose()?,
+        out: ops::operand(&out)?,
+        ..exchange_args(Mode::Combine, exchange, (experts, intermediate), dtype)?
+    })?;
     Ok(out)
 }
 
@@ -1463,7 +1365,7 @@ pub fn expert_exchange_fused(
         launch_quantize(
             hidden,
             &up_gate.encode_scale,
-            exchange::Descriptor::FUSED_TOKEN_SCALES,
+            Exchange::FUSED_TOKEN_SCALES,
             (
                 ops::operand(&exchange.packed.narrow(0, 0, tokens)?)?,
                 // The encoder writes each scale's byte, whatever type the transport labels
@@ -1499,28 +1401,22 @@ pub fn expert_exchange_fused(
         down_scale_bytes: expert_bytes(&down.scales)?,
     };
 
-    let descriptor = exchange_descriptor(
-        Mode::Fused,
-        exchange,
-        (experts, intermediate as u32),
-        hidden.dtype(),
-    )?;
     let out = own_rows(tokens, exchange, hidden.dtype())?;
 
-    ops::collective::expert_exchange(
-        &descriptor,
-        ExchangeArgs {
-            transport: None,
-            tokens: sent(OWNER, tokens, exchange)?,
-            state: ops::Operand::unread(),
-            ids: ops::operand(ids)?,
-            weights: ops::operand(weights)?,
-            live: live_tokens.map(ops::operand).transpose()?,
-            out: ops::operand(&out)?,
-            fused: Some(layer),
-            ranks: exchange.ranks,
-        },
-    )?;
+    ops::collective::expert_exchange(ExchangeArgs {
+        tokens: sent(OWNER, tokens, exchange)?,
+        ids: ops::operand(ids)?,
+        weights: ops::operand(weights)?,
+        live: live_tokens.map(ops::operand).transpose()?,
+        out: ops::operand(&out)?,
+        fused: Some(layer),
+        ..exchange_args(
+            Mode::Fused,
+            exchange,
+            (experts, intermediate as u32),
+            hidden.dtype(),
+        )?
+    })?;
     Ok(out)
 }
 
@@ -1726,14 +1622,15 @@ fn stored_order(layout: ValueLayout, rows: usize) -> Result<Tensor> {
     Ok(Tensor::from_vec(order, rows, &Device::Cpu)?)
 }
 
-/// The descriptor of one launch of the expert exchange in `mode` over `exchange`'s group, for a
-/// block of `experts` experts of `intermediate` gated width whose rows are `dtype`.
-fn exchange_descriptor(
+/// One launch of the expert exchange in `mode` over `exchange`'s group, for a block of
+/// `experts` experts of `intermediate` gated width whose rows are `dtype`: its shape, with no
+/// tensor stated and the transport the context's.
+fn exchange_args(
     mode: Mode,
     exchange: &ExpertExchange,
     (experts, intermediate): (u32, u32),
     dtype: DType,
-) -> Result<exchange::Descriptor> {
+) -> Result<ExchangeArgs> {
     let (&[_, hidden], &[_, top]) = (exchange.states.dims(), exchange.ids.dims()) else {
         return Err(Error::shape(
             "expert_exchange",
@@ -1745,8 +1642,16 @@ fn exchange_descriptor(
         ));
     };
 
-    Ok(exchange::Descriptor {
+    Ok(ExchangeArgs {
+        transport: None,
         mode,
+        tokens: 0,
+        state: ops::Operand::unread(),
+        ids: ops::Operand::unread(),
+        weights: ops::Operand::unread(),
+        live: None,
+        out: ops::Operand::unread(),
+        fused: None,
         hidden: hidden as u32,
         intermediate,
         top: top as u32,

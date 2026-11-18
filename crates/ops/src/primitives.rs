@@ -394,15 +394,14 @@ impl CudaStorage {
         // The product accumulates in FP32 and rounds once into the element type, as the CPU
         // backend's product of 16-bit floats does, which is the descriptor every product states.
         let multiply = |input: Operand, weight: Operand, out: Operand, order: WeightOrder| {
-            let args = gemm::Args {
+            crate::call::<Gemm>(gemm::Args {
                 input,
                 weight,
                 bias: None,
                 out,
                 alpha: 1.0,
-            };
-
-            launch::<Gemm>(&gemm::Descriptor::of(&args, order)?, args)
+                order,
+            })
         };
 
         let batch = rhs_layout.dims().len() - 2;

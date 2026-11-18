@@ -43,9 +43,8 @@ use tensor::{DType, Tensor};
 
 use crate::Operand;
 use crate::context::{self, Context};
-use crate::moe::exchange::Descriptor as ExchangeDescriptor;
 use crate::moe::{ExchangeArgs, ExpertExchange};
-use crate::{Error, Result, launch, storage};
+use crate::{Error, Result, storage};
 
 /// The priority of a group's side stream: the driver clamps it to the device's highest.
 ///
@@ -560,12 +559,12 @@ pub fn settle() -> Result<()> {
     }
 }
 
-/// One launch of the expert exchange `descriptor` over the context's transport.
+/// One launch of the expert exchange over the context's transport.
 ///
 /// `args` states the launch's tensors and leaves its transport unset: the context's is used
-/// ([`Context::set_exchange`]). The launch is checked, resolved and recorded as every launch is
-/// ([`launch()`]), so under a meta context it checks its tensors and states its key with no
-/// transport set.
+/// ([`Context::set_exchange`]). The call resolves its kernel and is recorded as every call is
+/// ([`crate::call`]), so under a meta context its kernel checks its tensors and names its module
+/// with no transport set.
 ///
 /// An exchange launch waits on its device for the same launch of every rank of the expert
 /// group. Under a context that launches, the context's `meet` is therefore called first, and the
@@ -574,9 +573,9 @@ pub fn settle() -> Result<()> {
 /// # Errors
 ///
 /// [`Error::NoContext`]; [`Error::Collective`] when a context that launches holds no transport;
-/// what `meet` returns; [`Error::Launch`] as [`launch()`]; [`Error::Platform`] when the stream
+/// what `meet` returns; [`Error::Launch`] as [`crate::call`]; [`Error::Platform`] when the stream
 /// cannot be waited for.
-pub fn expert_exchange(descriptor: &ExchangeDescriptor, args: ExchangeArgs) -> Result<()> {
+pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
     let context = context::current("an expert exchange")?;
 
     // A rehearsal meets no other rank: its exchange issues nothing.
@@ -600,7 +599,7 @@ pub fn expert_exchange(descriptor: &ExchangeDescriptor, args: ExchangeArgs) -> R
         }
     }
 
-    launch::<ExpertExchange>(descriptor, ExchangeArgs { transport, ..args })?;
+    crate::call::<ExpertExchange>(ExchangeArgs { transport, ..args })?;
     settle()
 }
 
@@ -801,8 +800,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::moe::ExchangeArgs;
-    use crate::moe::exchange::{Descriptor, Mode};
+    use crate::moe::exchange::{Mode, TransportShape};
+    use crate::moe::{ExchangeArgs, ExpertExchange};
+    use crate::{Generation, Kernel, Registry};
 
     use super::{
         all_gather, all_reduce, all_to_all, broadcast, expert_exchange, finish, settle, split,
@@ -929,92 +929,71 @@ mod tests {
 
     /// The dispatch of four rows of sixty-four elements routed to two experts each, by a rank of
     /// a two-rank expert group.
-    fn dispatch(ranks: u32) -> (Descriptor, ExchangeArgs) {
-        let descriptor = Descriptor {
-            mode: Mode::Dispatch,
+    fn dispatch() -> ExchangeArgs {
+        let shape = TransportShape {
+            ranks: 2,
+            rank: 0,
+            experts: 8,
             hidden: 64,
             intermediate: 128,
-            top: 2,
-            experts: 8,
             max_tokens: 16,
-            ranks: 2,
-            attention: 0,
-            multiprocessors: 148,
+            top: 2,
             dtype: DType::BF16,
+            device: 0,
+            multiprocessors: 148,
+            attention_ranks: 0,
         };
         let tensor = |shape: (usize, usize), dtype| {
             operand(&retained(0x4000, shape, dtype, &meta()).unwrap()).unwrap()
         };
-        let args = ExchangeArgs {
-            transport: None,
+        ExchangeArgs {
             tokens: 4,
             state: tensor((4, 64), DType::BF16),
             ids: tensor((4, 2), DType::U32),
             weights: tensor((4, 2), DType::F32),
-            live: None,
             out: tensor((4, 64), DType::BF16),
-            fused: None,
-            ranks,
-        };
+            ..shape.args(Mode::Dispatch)
+        }
+    }
 
-        (descriptor, args)
+    /// A kernel of the exchange that counts its launches and the transports they were given.
+    struct Counted(Arc<AtomicUsize>);
+
+    impl Kernel<ExpertExchange> for Counted {
+        fn launch(&self, args: ExchangeArgs) -> crate::Result<()> {
+            assert!(
+                args.transport.is_none(),
+                "a meta context lends no transport"
+            );
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
     }
 
     #[test]
     fn an_expert_exchange_needs_a_context() {
-        let (descriptor, args) = dispatch(2);
-
         assert!(matches!(
-            expert_exchange(&descriptor, args),
+            expert_exchange(dispatch()),
             Err(Error::NoContext {
                 operation: "an expert exchange"
             })
         ));
     }
 
-    #[test]
-    fn a_meta_context_checks_an_expert_exchange_and_states_its_key_without_a_transport() {
-        let context = Context::meta(None);
-        context.record_launches();
-        let _guard = context.enter();
-
-        let (descriptor, args) = dispatch(2);
-        expert_exchange(&descriptor, args).unwrap();
-
-        // A launch over another group size than the kernel is compiled for is refused by the
-        // operator's own check, and a refused call is not a launch.
-        let (descriptor, wider) = dispatch(4);
-        assert!(matches!(
-            expert_exchange(&descriptor, wider),
-            Err(Error::Launch {
-                operator: "expert_exchange",
-                ..
-            })
-        ));
-
-        let launches: Vec<_> = context
-            .take_launches()
-            .into_iter()
-            .map(|(operator, key, path, _)| (operator, key, path))
-            .collect();
-        assert_eq!(
-            launches,
-            [(
-                "expert_exchange",
-                "mode_dispatch_hidden_64_intermediate_128_top_2_experts_8_max_tokens_16_ranks_2_\
-                 attention_0_multiprocessors_148_dtype_bf16"
-                    .to_owned(),
-                String::new()
-            )]
-        );
-    }
-
+    /// Under a meta context the exchange's kernel computes the call without a transport and no
+    /// rank is met.
     #[test]
     fn a_meta_context_issues_no_exchange_and_meets_no_rank() {
         let met = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&met);
+        let launched = Arc::new(AtomicUsize::new(0));
 
+        let mut registry = Registry::new();
+        registry.kernel::<ExpertExchange, _>("test", "", Counted(Arc::clone(&launched)));
         let context = Context::meta(None);
+        context.set_kernels(Arc::new(
+            Generation::new(0, []).with_registry(Arc::new(registry)),
+        ));
         context.set_exchange(
             None,
             Some(Arc::new(move || {
@@ -1024,9 +1003,9 @@ mod tests {
         );
         let _guard = context.enter();
 
-        let (descriptor, args) = dispatch(2);
-        expert_exchange(&descriptor, args).unwrap();
+        expert_exchange(dispatch()).unwrap();
         assert_eq!(met.load(Ordering::Relaxed), 0);
+        assert_eq!(launched.load(Ordering::Relaxed), 1);
     }
 
     #[test]

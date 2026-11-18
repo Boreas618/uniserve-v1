@@ -478,18 +478,8 @@ fn a_meta_load_of_a_packed_projection_states_the_encoder_and_the_product() {
     assert_eq!(output.unwrap().dims(), [5, 8]);
     assert_eq!(
         launches,
-        [
-            (
-                "nvfp4_quantize",
-                "input_bf16_columns_32_layout_swizzled_128x4_block_32_pdl_false"
-            ),
-            (
-                "nvfp4_gemm",
-                "packed_u8_scale_f8e4m3_accumulate_f32_output_bf16_layout_swizzled_128x4_\
-                 epilogue_none_m_128_n_8_k_32"
-            ),
-        ]
-        .map(|(operator, key)| (operator, key.to_owned()))
+        [("nvfp4_quantize", "nvfp4_quantize"), ("nvfp4_gemm", "nvfp4_gemm")]
+            .map(|(operator, path)| (operator, path.to_owned()))
     );
 
     // A module with no encoded form refuses a weight the checkpoint stores packed.
@@ -1214,16 +1204,6 @@ fn a_dense_projection_states_one_product_whatever_its_weight_order() {
     assert_eq!(output.unwrap(), [vec![4, 8], vec![4, 8]]);
     assert_eq!(
         launches,
-        [
-            (
-                "gemm",
-                "input_bf16_weight_bf16_accumulate_f32_output_bf16_order_nxk_epilogue_none"
-            ),
-            (
-                "gemm",
-                "input_bf16_weight_bf16_accumulate_f32_output_bf16_order_kxn_epilogue_bias"
-            ),
-        ]
-        .map(|(operator, key)| (operator, key.to_owned()))
+        [("gemm", "gemm"), ("gemm", "gemm")].map(|(operator, path)| (operator, path.to_owned()))
     );
 }
