@@ -4,7 +4,9 @@
 //!
 //! A check runs its forward on device tensors ([`Bench::run`]); a module the generation lacks is
 //! compiled, loaded and the forward run again, as the base compiles what a profile run names
-//! before it serves. A host without a CUDA device skips every check, naming the reason.
+//! before it serves. Each run allocates its tensors past those of the runs before it, in device
+//! memory the bench keeps, so what one run returns stays valid while later runs read it. A host
+//! without a CUDA device skips every check, naming the reason.
 
 // The helpers below unwrap, as tests do (`clippy.toml`).
 #![cfg(test)]
@@ -20,19 +22,29 @@ use compile::{Build, Cache, Jobs, Key, Limits, Target};
 use ops::{Context, Generation, Image, Registry};
 use platform::{DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Stream};
 
-/// The bytes of the region a check's forward allocates its tensors in.
+/// The bytes of one chunk of device memory the runs allocate their tensors in.
+const CHUNK: usize = 2 << 30;
+
+/// The bytes every run is given at least: a run starts a fresh chunk when less is left of the
+/// current one.
 const REGION: usize = 1 << 30;
+
+/// The alignment a run's region starts at.
+const ALIGNMENT: usize = 1 << 20;
 
 pub(crate) struct Bench {
     device: platform::Device,
     stream: Stream,
-    region: DeviceAllocation,
     jobs: Jobs,
     registry: Arc<Registry>,
     build: Arc<Build>,
     modules: HashMap<Key, Arc<Image>>,
-    /// The device memory of the tensors the bench uploaded.
+    /// The device memory of the tensors the bench uploaded and of the runs' chunks, alive while the
+    /// bench is.
     held: Vec<DeviceAllocation>,
+    /// The chunk the next run allocates in and the bytes of it earlier runs took: a run's region
+    /// starts past them, so a tensor a run returned is never reused by a later run.
+    chunk: Option<(DeviceRange, usize)>,
 }
 
 /// The bytes of a contiguous CPU tensor.
@@ -77,13 +89,13 @@ impl Bench {
         kernels::register(&mut registry);
         Some(Self {
             stream: Stream::new(id).unwrap(),
-            region: DeviceAllocation::linear(id, REGION).unwrap(),
             device,
             jobs,
             registry: Arc::new(registry),
             build,
             modules: HashMap::new(),
             held: Vec::new(),
+            chunk: None,
         })
     }
 
@@ -138,30 +150,66 @@ impl Bench {
             .unwrap()
     }
 
+    /// The region of the next run: the rest of the current chunk past the earlier runs' tensors,
+    /// or a fresh chunk when less than [`REGION`] bytes are left.
+    fn region(&mut self) -> DeviceRange {
+        let (chunk, taken) = match self.chunk {
+            Some((chunk, taken)) if chunk.bytes() - taken >= REGION => (chunk, taken),
+            _ => {
+                let allocation = DeviceAllocation::linear(DeviceId(0), CHUNK).unwrap();
+                let chunk = DeviceRange::new(DevicePtr::from_address(allocation.address()), CHUNK);
+                self.held.push(allocation);
+                (chunk, 0)
+            }
+        };
+        self.chunk = Some((chunk, taken));
+        DeviceRange::new(
+            DevicePtr::from_address(chunk.ptr().address() + taken as u64),
+            chunk.bytes() - taken,
+        )
+    }
+
+    /// Marks the `peak` bytes a run took of its region as taken.
+    fn take(&mut self, peak: u64) {
+        if let Some((_, taken)) = self.chunk.as_mut() {
+            *taken += (peak as usize).next_multiple_of(ALIGNMENT);
+        }
+    }
+
+    /// The launching context of the bench's generation over `region`.
+    fn context(&self, region: DeviceRange) -> Context {
+        let generation = Generation::new(1, [])
+            .with_registry(Arc::clone(&self.registry))
+            .with_build(Arc::clone(&self.build))
+            .with_modules(
+                self.modules
+                    .iter()
+                    .map(|(key, image)| (key.clone(), Arc::clone(image))),
+            );
+        Context::new(0, self.stream.clone(), Arc::new(generation), region)
+    }
+
     /// Runs `forward` under a launching context of the bench, compiling and loading each module it
-    /// reaches that the generation lacks first.
+    /// reaches that the generation lacks first. The returned tensors stay valid while the bench
+    /// lives.
     ///
     /// The forward first runs under a meta context of the bench's generation, which names the
     /// modules its calls reach without launching anything, and those the bench lacks are compiled
     /// at once by the compile jobs; a module only a launching forward reaches is compiled when the
     /// forward meets its absence.
     pub(crate) fn run<T>(&mut self, forward: impl Fn() -> nn::Result<T>) -> T {
-        self.prepare(&forward);
+        let region = self.region();
+        let (value, peak) = self.run_in(region, &forward);
+        self.take(peak);
+        value
+    }
+
+    /// [`Bench::run`] over `region`, which a failed attempt's retry reuses: what the forward
+    /// returned and the bytes of the region it reached.
+    fn run_in<T>(&mut self, region: DeviceRange, forward: &impl Fn() -> nn::Result<T>) -> (T, u64) {
+        self.prepare(forward);
         loop {
-            let generation = Generation::new(1, [])
-                .with_registry(Arc::clone(&self.registry))
-                .with_build(Arc::clone(&self.build))
-                .with_modules(
-                    self.modules
-                        .iter()
-                        .map(|(key, image)| (key.clone(), Arc::clone(image))),
-                );
-            let context = Context::new(
-                0,
-                self.stream.clone(),
-                Arc::new(generation),
-                DeviceRange::new(DevicePtr::from_address(self.region.address()), REGION),
-            );
+            let context = self.context(region);
 
             let result = {
                 let _guard = context.enter();
@@ -170,7 +218,7 @@ impl Bench {
                 result
             };
             match result {
-                Ok(value) => return value,
+                Ok(value) => return (value, context.peak()),
                 Err(error) => {
                     let Some(key) = missing(&error) else {
                         panic!("the forward failed: {error}");
@@ -189,30 +237,21 @@ impl Bench {
     /// Runs `forward` captured into a graph, as the engine's worker captures a bucket, and
     /// replays the graph once: what the replay wrote is what the returned tensors hold.
     ///
-    /// The forward first runs launching, which compiles and loads its modules; the region its
-    /// tensors take is then filled with `0xff` bytes (a NaN of every floating type), so a value the
-    /// replay does not write reads as one, and the forward runs again under a relaxed capture of
-    /// the bench's stream, its tensors at the addresses of the first run.
+    /// The forward first runs launching, past the earlier runs' tensors, which compiles and loads
+    /// its modules; the rest of the chunk from there is then filled with `0xff` bytes (a NaN of
+    /// every floating type), so a value the replay does not write reads as one, and the forward
+    /// runs again under a relaxed capture of the bench's stream, its tensors at the addresses of
+    /// the first run.
     pub(crate) fn run_captured<T>(&mut self, forward: impl Fn() -> nn::Result<T>) -> T {
-        drop(self.run(&forward));
+        let region = self.region();
+        let (first, peak) = self.run_in(region, &forward);
+        drop(first);
 
-        let generation = Generation::new(1, [])
-            .with_registry(Arc::clone(&self.registry))
-            .with_build(Arc::clone(&self.build))
-            .with_modules(
-                self.modules
-                    .iter()
-                    .map(|(key, image)| (key.clone(), Arc::clone(image))),
-            );
-        let context = Context::new(
-            0,
-            self.stream.clone(),
-            Arc::new(generation),
-            DeviceRange::new(DevicePtr::from_address(self.region.address()), REGION),
-        );
-        // SAFETY: the region is the bench's allocation of `REGION` bytes, alive while it is.
+        let context = self.context(region);
+        // SAFETY: the region is the rest of one of the bench's chunks, alive while the bench is.
         unsafe {
-            platform::memset_d8(self.region.address(), 0xff, REGION, &self.stream).unwrap();
+            platform::memset_d8(region.ptr().address(), 0xff, region.bytes(), &self.stream)
+                .unwrap();
         }
         self.stream.synchronize().unwrap();
 
@@ -226,6 +265,7 @@ impl Bench {
         let value = value.unwrap_or_else(|error| panic!("the captured forward failed: {error}"));
         graph.instantiate().unwrap().launch(&self.stream).unwrap();
         self.stream.synchronize().unwrap();
+        self.take(peak.max(context.peak()));
         value
     }
 

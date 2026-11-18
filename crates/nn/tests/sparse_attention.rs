@@ -963,7 +963,9 @@ fn a_sequence_split_inside_a_tensor_split_holds_its_share_of_the_tensor_rank_s_h
     .unwrap();
     assert_eq!(member.local_heads(), 1, "one head of the tensor rank's two");
 
-    // The tensor group is the first axis, the sequence group the second.
+    // The tensor group is the first axis, the sequence group the second; the projections' calls
+    // resolve in the built-in kernels.
+    nn_testing::forward::install_kernels();
     let context = ops::Context::meta(None);
     context.set_axes(vec![(None, 0, 2), (None, 1, 2)]).unwrap();
     context.record_launches();
