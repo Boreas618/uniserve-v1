@@ -2,8 +2,9 @@
 #
 # One entry per property: its identifier, the module that states it, its kind,
 # its statement, the formulas that state it, the assumptions it rests on, the
-# hazards that violate it, and its status: checked (model checking on stated
-# configurations) or proposed.
+# hazards that violate it, and its status: proved (TLAPS, under the
+# assumptions `assumes` names), checked (model checking on the configurations
+# `configurations` names) or proposed.
 
 [[property]]
 id = "D1"
@@ -15,9 +16,12 @@ every item in its decode's pages when it decodes, is the content it needs; every
 holds as delivered holds it until the request ends. It holds through role switches, epoch \
 switches, a stale directory and moves in flight."""
 formulas = ["Faithful", "Filled"]
-assumptions = ["E1", "E2", "E3", "E4", "M1", "B1"]
-violated_by = ["StaleAddress", "Unfenced", "KeyedTail", "SeedBlind", "SeedlessKey", "EarlyRelease", "UnreservedPush", "RoleFlush"]
-status = "checked"
+assumptions = ["E1", "E2", "E3", "E4", "M1", "B1", "R1", "T1", "T2", "T3", "T4", "K1"]
+violated_by = ["StaleAddress", "Unfenced", "KeyedTail", "SeedBlind", "SeedlessKey", "EarlyRelease", "UnreservedPush", "RoleFlush", "SameRank", "LayoutBlind"]
+status = "proved"
+assumes = ["Design", "Sizes", "Cover"]
+proof = "proof/PlaneStep.tla"
+configurations = ["MC_Handoff", "MC_Reshard", "MC_Hybrid", "MC_Stale", "MC_Reuse", "MC_Switch"]
 
 [[property]]
 id = "D2"
@@ -27,8 +31,11 @@ kind = "safety"
 statement = "Every page a tier indexes by a key, a device cache, a host tier or the store, holds that key's content."
 formulas = ["Integrity"]
 assumptions = ["M1", "B1"]
-violated_by = ["StaleAddress"]
-status = "checked"
+violated_by = ["StaleAddress", "LayoutBlind"]
+status = "proved"
+assumes = ["Design", "Sizes", "Cover"]
+proof = "proof/PlaneStep.tla"
+configurations = ["MC_Handoff", "MC_Reshard", "MC_Hybrid", "MC_Stale", "MC_Reuse", "MC_Switch"]
 
 [[property]]
 id = "D3"
@@ -39,7 +46,10 @@ statement = "Every copy of a handoff writes a page its request's decode reserved
 formulas = ["Reserved"]
 assumptions = ["E1"]
 violated_by = ["UnreservedPush", "RoleFlush"]
-status = "checked"
+status = "proved"
+assumes = ["Design", "Sizes", "Cover"]
+proof = "proof/PlaneStep.tla"
+configurations = ["MC_Handoff", "MC_Reshard", "MC_Hybrid", "MC_Stale", "MC_Reuse", "MC_Switch"]
 
 [[property]]
 id = "D4"
@@ -50,7 +60,10 @@ statement = "A page leased to a request stays that request's, private or cached 
 formulas = ["LeaseHeld"]
 assumptions = ["E1"]
 violated_by = ["EarlyRelease", "RoleFlush"]
-status = "checked"
+status = "proved"
+assumes = ["Design", "Sizes", "Cover"]
+proof = "proof/PlaneStep.tla"
+configurations = ["MC_Handoff", "MC_Reshard", "MC_Hybrid", "MC_Stale", "MC_Reuse", "MC_Switch"]
 
 [[property]]
 id = "D5"
@@ -62,7 +75,10 @@ releases them; a copy keeps what its holder resolved for it."""
 formulas = ["Holding"]
 assumptions = ["E1", "B1"]
 violated_by = ["RoleFlush"]
-status = "checked"
+status = "proved"
+assumes = ["Design", "Sizes", "Cover"]
+proof = "proof/PlaneStep.tla"
+configurations = ["MC_Handoff", "MC_Reshard", "MC_Hybrid", "MC_Stale", "MC_Reuse", "MC_Switch"]
 
 [[property]]
 id = "D6"
@@ -73,7 +89,10 @@ statement = "An item without a key, the tail after the last full page or the liv
 formulas = ["UnkeyedPushed"]
 assumptions = []
 violated_by = ["KeyedTail"]
-status = "checked"
+status = "proved"
+assumes = ["Design", "Sizes", "Cover"]
+proof = "proof/PlaneStep.tla"
+configurations = ["MC_Handoff", "MC_Reshard", "MC_Hybrid", "MC_Stale", "MC_Reuse", "MC_Switch"]
 
 [[property]]
 id = "D7"
@@ -84,19 +103,44 @@ statement = "A replica's device cache indexes a key by one page and a node's hos
 formulas = ["OneKey"]
 assumptions = ["B1"]
 violated_by = []
-status = "checked"
+status = "proved"
+assumes = ["Design", "Sizes", "Cover"]
+proof = "proof/PlaneStep.tla"
+configurations = ["MC_Handoff", "MC_Reshard", "MC_Hybrid", "MC_Stale", "MC_Reuse", "MC_Switch"]
 
 [[property]]
 id = "D8"
 file = "PlaneFinality.tla"
 name = "Finality"
 kind = "liveness"
-statement = """Under weak fairness of each request's own steps, a routed request ends and its \
-prefill's pages are released, whatever the directory states."""
+statement = """Under weak fairness of each request's own steps, of the moves' ends and of \
+eviction, and with room for a request's pages, a routed request ends and its prefill's pages are \
+released, whatever the directory states. Room is the scheduler's admission's to give (log.md \
+entries 22 and 23)."""
 formulas = ["Finality", "Released"]
 assumptions = ["E1", "M1"]
 violated_by = []
 status = "checked"
+configurations = ["MC_Finality", "MC_FinalityReshard", "MC_FinalityHybrid", "MC_FinalityReuse"]
+not_proved = """A proof ranks each request's progress through every other request's and the \
+environment's steps by ENABLED over the whole model and states room as an assumption; the design \
+configurations are not searched for it, since liveness checking admits no symmetry."""
+
+[[property]]
+id = "D9"
+file = "PlaneSafety.tla"
+name = "Resharding"
+kind = "safety"
+statement = """Every destination rank a push, or a read whose lease holds, has written holds its own \
+heads' slice of the content the request needs: once every rank is written, the decode's ranks together \
+hold the content the key names, whatever the two tensor-parallel layouts."""
+formulas = ["Resharded"]
+assumptions = ["T1", "T4"]
+violated_by = ["SameRank"]
+status = "proved"
+assumes = ["Design", "Sizes", "Cover"]
+proof = "proof/PlaneStep.tla"
+configurations = ["MC_Handoff", "MC_Reshard", "MC_Hybrid", "MC_Stale", "MC_Reuse", "MC_Switch"]
 
 [[property]]
 id = "G1"
@@ -107,4 +151,7 @@ statement = "Only the environment's switches change a role or a seed: the data p
 formulas = ["ConfigUntouched"]
 assumptions = []
 violated_by = []
-status = "checked"
+status = "proved"
+assumes = ["Design", "Sizes", "Cover"]
+proof = "proof/PlaneStep.tla"
+configurations = ["MC_Handoff", "MC_Reshard", "MC_Hybrid", "MC_Stale", "MC_Reuse", "MC_Switch"]

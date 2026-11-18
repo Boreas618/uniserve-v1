@@ -6,7 +6,10 @@
 # PlaneStep6, and their assembly PlaneStep. Each runs in proof/, which keeps the
 # fingerprints of proved obligations (.tlacache), with the modules of model/ and
 # properties/ on its include path, and its log is proof/<module>.log.
-# TLAPS_THREADS sets the threads of each (default 32).
+# TLAPS_THREADS sets the threads of each (default 16). Each obligation's z3 runs
+# through z3-capped.sh (12 GB and 600 s each by default), so the threads times
+# that cap bound the memory a module takes, and the solvers a module leaves
+# when its tlapm ends are stopped.
 set -u
 T=${TLA_TOOLS:-/workspace/dev/tools/tla}
 export PATH=$T/tlaps/bin:$T/jdk-21.0.13+9/bin:$PATH
@@ -15,7 +18,9 @@ modules=${*:-PlaneProof PlaneStep1 PlaneStep2 PlaneStep3 PlaneStep4 PlaneStep5 P
 cd "$here/proof"
 status=0
 for module in $modules; do
-    tlapm -I ../model -I ../properties --threads "${TLAPS_THREADS:-32}" --stretch 6 "$module.tla" > "$module.log" 2>&1 || status=1
+    tlapm -I ../model -I ../properties --threads "${TLAPS_THREADS:-16}" --stretch 6 \
+        --solver "$here/scripts/z3-capped.sh \"\$file\"" "$module.tla" > "$module.log" 2>&1 || status=1
+    pkill -f "tlacache/$module.tlaps/" 2>/dev/null
     echo "$module: $(grep -E 'obligations (proved|failed)' "$module.log" | tail -1)"
 done
 exit $status
