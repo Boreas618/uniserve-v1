@@ -36,7 +36,7 @@
 use tensor::nditer::merge_axes as fold;
 use tensor::{DType, Layout, Shape};
 
-use crate::kernel::{Arguments, Kernel};
+use crate::kernel::{Arguments, Image};
 use crate::operand::Operand;
 use crate::{Error, Result, Twins, abi};
 
@@ -365,7 +365,7 @@ impl Slots {
     ///
     /// [`Error::KernelForm`] when the kernel is native, and [`Error::Metadata`] when its signature
     /// takes no such word.
-    pub(crate) fn of(operator: &'static str, kernel: &Kernel, prefix: &str) -> Result<Self> {
+    pub(crate) fn of(operator: &'static str, kernel: &Image, prefix: &str) -> Result<Self> {
         let metadata = kernel.cubin(operator)?;
         let count = metadata
             .signature

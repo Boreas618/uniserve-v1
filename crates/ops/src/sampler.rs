@@ -43,7 +43,7 @@ use tensor::DType;
 
 use crate::abi;
 use crate::descriptor::{Key, row_tile};
-use crate::kernel::{Arguments, Kernel, LaunchGrid};
+use crate::kernel::{Arguments, Image, LaunchGrid};
 use crate::launch::PDL;
 use crate::operand::Operand;
 use crate::tolerance::Tolerance;
@@ -211,7 +211,7 @@ impl Op for LogitsShape {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -409,7 +409,7 @@ impl Op for TopK {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -605,7 +605,7 @@ impl Op for SamplingFromLogits {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         _descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -729,7 +729,7 @@ impl Op for ArgMax {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         _descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -832,7 +832,7 @@ impl Op for LogSoftmax {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -961,7 +961,7 @@ impl Op for LogprobGather {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -1146,7 +1146,7 @@ impl Op for TopLogprobs {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,

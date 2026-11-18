@@ -15,7 +15,7 @@ use std::sync::Arc;
 use platform::NativeLibrary;
 
 use crate::generation::KernelEntry;
-use crate::kernel::{CubinMetadata, Kernel};
+use crate::kernel::{CubinMetadata, Image};
 use crate::{Error, Result};
 
 /// One module of a generation layer, as the package delivered it.
@@ -69,16 +69,16 @@ pub fn install(
 }
 
 /// Load one module into a kernel.
-fn load(device: &platform::Device, module: Module<'_>) -> Result<Kernel> {
+fn load(device: &platform::Device, module: Module<'_>) -> Result<Image> {
     match module {
         Module::Cubin { image, metadata } => {
             // A module's own metadata names the kernel it holds: one package may build a different
             // kernel per descriptor, as paged attention does per phase.
-            Kernel::load_cubin(device, image, CubinMetadata::parse(metadata)?)
+            Image::load_cubin(device, image, CubinMetadata::parse(metadata)?)
         }
         Module::Native { path, entry, load } => {
             let library = NativeLibrary::open(path)?;
-            let kernel = Kernel::load_native(library, entry)?;
+            let kernel = Image::load_native(library, entry)?;
             if let Some(load) = load {
                 // A module's files are published together in one directory, and its library is
                 // opened from its own file there, so the library's directory is the module's.

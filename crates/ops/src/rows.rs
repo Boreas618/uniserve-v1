@@ -50,7 +50,7 @@ use tensor::DType;
 
 use crate::abi;
 use crate::descriptor::{self, Key, row_tile};
-use crate::kernel::{Arguments, Kernel, LaunchGrid};
+use crate::kernel::{Arguments, Image, LaunchGrid};
 use crate::launch::PDL;
 use crate::operand::Operand;
 use crate::tolerance::{self, Tolerance};
@@ -188,7 +188,7 @@ impl Op for Rows {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,

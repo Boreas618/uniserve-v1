@@ -13,7 +13,7 @@ use std::hash::Hash;
 use platform::Stream;
 
 use crate::generation::Generation;
-use crate::kernel::Kernel;
+use crate::kernel::Image;
 use crate::tolerance::Tolerance;
 use crate::twins::Twins;
 use crate::{Result, descriptor};
@@ -56,7 +56,7 @@ pub trait Op {
     /// is. It is capture-safe: no device allocation, no synchronization, no host read of device
     /// memory.
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -106,7 +106,7 @@ pub trait Call {
     /// # Errors
     ///
     /// The launch's failure.
-    fn launch(&self, kernel: &Kernel, stream: &Stream) -> Result<()>;
+    fn launch(&self, kernel: &Image, stream: &Stream) -> Result<()>;
 
     /// Launches `kernel` with the call's outputs redirected into `twins` ([`Op::shadow`]); the
     /// redirected arguments are checked first, because the twins are other views than the call's,
@@ -118,7 +118,7 @@ pub trait Call {
     /// # Errors
     ///
     /// The redirected arguments' refusal, or a copy's or the launch's failure.
-    fn launch_redirected(&self, kernel: &Kernel, twins: &mut Twins, stream: &Stream) -> Result<()>;
+    fn launch_redirected(&self, kernel: &Image, twins: &mut Twins, stream: &Stream) -> Result<()>;
 
     /// The bytes the call's shadow carves from a twin region ([`Op::shadow`]): its outputs and the
     /// operands it modifies in place, each from a [`crate::twins::ALIGNMENT`] boundary.
@@ -170,11 +170,11 @@ where
         O::tolerance(self.descriptor)
     }
 
-    fn launch(&self, kernel: &Kernel, stream: &Stream) -> Result<()> {
+    fn launch(&self, kernel: &Image, stream: &Stream) -> Result<()> {
         O::launch(kernel, self.descriptor, self.args.clone(), stream)
     }
 
-    fn launch_redirected(&self, kernel: &Kernel, twins: &mut Twins, stream: &Stream) -> Result<()> {
+    fn launch_redirected(&self, kernel: &Image, twins: &mut Twins, stream: &Stream) -> Result<()> {
         let redirected = O::shadow(self.args.clone(), twins);
         if twins.failure().is_some() {
             return Ok(());

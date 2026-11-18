@@ -26,7 +26,7 @@ use tensor::DType;
 
 use crate::abi::{self, MESSAGE};
 use crate::descriptor::Key;
-use crate::kernel::{Arguments, Kernel, LaunchGrid, NativeCall};
+use crate::kernel::{Arguments, Image, LaunchGrid, NativeCall};
 use crate::operand::Operand;
 use crate::tolerance::Tolerance;
 use crate::{Error, Op, Result, Twins};
@@ -202,7 +202,7 @@ impl Op for FramePad {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -498,7 +498,7 @@ impl Op for FrameMoments {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -865,7 +865,7 @@ impl Op for FrameNormPad {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,

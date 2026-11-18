@@ -31,7 +31,7 @@ use tensor::DType;
 
 use crate::abi::{self, MESSAGE};
 use crate::descriptor::{self, Key};
-use crate::kernel::{Arguments, Kernel, LaunchGrid, NativeCall};
+use crate::kernel::{Arguments, Image, LaunchGrid, NativeCall};
 use crate::launch::PDL;
 use crate::operand::Operand;
 use crate::tolerance::Tolerance;
@@ -381,7 +381,7 @@ impl Op for Nvfp4Quantize {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         _descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -688,7 +688,7 @@ impl Op for Nvfp4Gemm {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,

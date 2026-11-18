@@ -41,7 +41,7 @@ use tensor::DType;
 
 use crate::abi;
 use crate::descriptor::Key;
-use crate::kernel::{Arguments, Kernel, LaunchGrid};
+use crate::kernel::{Arguments, Image, LaunchGrid};
 use crate::operand::{Operand, row_writable};
 use crate::tolerance::Tolerance;
 use crate::{Error, Op, Result, Twins};
@@ -233,7 +233,7 @@ impl Op for Unpatchify {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
