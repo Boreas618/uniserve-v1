@@ -1721,9 +1721,16 @@ impl Server {
                     .is_some_and(|entry| entry.private().contains(epoch)))
     }
 
-    /// Whether `holder` is a worker of its deployment's current head.
+    /// Whether `holder` is a worker of its deployment's current head, of an epoch the
+    /// deployment holds: only such a worker reaches the deployment's tensors. A process of an
+    /// epoch its head has not claimed, or has retired, publishes nothing another epoch could
+    /// take for a committed epoch's (`tools/verification/device-storage`, S2).
     fn current(&self, holder: &Holder) -> bool {
-        self.claimed_by(&holder.scope.deployment, holder.claim)
+        self.deployments
+            .get(&holder.scope.deployment)
+            .is_some_and(|entry| {
+                entry.claim == holder.claim && entry.epochs.contains(&holder.epoch)
+            })
     }
 
     /// Whether `claim` is `deployment`'s current claim: a worker's request reaches the
@@ -2708,7 +2715,14 @@ fn invalid(message: &str) -> (ErrorKind, String) {
 }
 
 fn stale(holder: &Holder) -> (ErrorKind, String) {
-    stale_claim(holder.pid, &holder.scope)
+    (
+        ErrorKind::Invalid,
+        format!(
+            "process {} of {} in epoch {} belongs to a previous head of its deployment or to an \
+             epoch its head does not hold",
+            holder.pid, holder.scope, holder.epoch
+        ),
+    )
 }
 
 /// The refusal of a request of process `pid` of `scope`, whose claim is not its deployment's
