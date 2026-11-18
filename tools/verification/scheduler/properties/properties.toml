@@ -1,0 +1,86 @@
+# The property list of the scheduler's side (specs/scheduler-design.md §3.4 to §3.6, §4.4, §4.5).
+#
+# One entry per property: its identifier, the module that states it, its kind, its statement, the
+# formulas that state it, what it rests on, the hazards that violate it, and its status: checked
+# (model checking on stated configurations, and for the step properties the step traces of the
+# implementation) or proposed.
+
+[[property]]
+id = "S1"
+file = "SchedulerSafety.tla"
+name = "A wrong belief costs reuse alone"
+kind = "safety"
+statement = """Whatever the scheduler believes of the cache, every position a running request computed \
+or reads holds its own private block or the shared block of the key its prompt names there; a block \
+its call in flight writes is a private block the buffer pool allocated to it, at a position the \
+executor's table maps (A1, A4); the buffer pool refuses no request it submits. A stale belief costs \
+a smaller hit, one more round of an admission, or a victim that frees nothing."""
+formulas = ["Reads", "Writes", "NoDefect"]
+assumptions = ["the buffer pool's R1 to R11 (KvCore)", "A6"]
+violated_by = ["TrustView", "PastEnd"]
+status = "checked"
+
+[[property]]
+id = "S2"
+file = "SchedulerObservation.tla"
+name = "A request that is ready and has room is batched"
+kind = "safety (step)"
+statement = """A step that finds a running request ready for a call, with room for it in its consumer's \
+window, its group's queue and stage, and the blocks the call writes held and writable, and whose \
+policy decided the step, forms a batch. It holds because the policy's view states a token call only \
+while the step can form it."""
+formulas = ["ObsBatched", "Batched"]
+assumptions = ["the arrival policy names a call of a ready request whenever its view states one"]
+violated_by = ["ViewUnheld"]
+status = "checked"
+
+[[property]]
+id = "S3"
+file = "SchedulerObservation.tla"
+name = "A Full answered against a stale view is followed by a view that agrees"
+kind = "safety (step)"
+statement = """A `Full` to a request the scheduler asked within the region's `available` leaves the \
+region's view stale for the rest of the session; a stale view counts no unit beyond the buffer \
+pool's word and installs the whole eviction order; and no request's `Allocate` is answered `Full` \
+twice with nothing changed at the buffer pool by another queue pair in between."""
+formulas = ["ObsFullStale", "ObsAgrees", "FullStale", "NoFullLoop"]
+assumptions = []
+violated_by = ["NoResync"]
+status = "checked"
+
+[[property]]
+id = "S4"
+file = "SchedulerSafety.tla"
+name = "Stamps (A2)"
+kind = "safety"
+statement = """Every `Commit`, `Release` and `Detach` reaches the buffer pool with a stamp no earlier than \
+the last batch launched when the scheduler handed it to the executor: it took effect only once every \
+batch that may have named its entries ended."""
+formulas = ["Stamps"]
+assumptions = ["the executor stamps a request with its last launched batch"]
+violated_by = ["Unstamped"]
+status = "checked"
+
+[[property]]
+id = "S5"
+file = "SchedulerSafety.tla"
+name = "Offers to the host"
+kind = "safety"
+statement = """A block whose store to the host stored nothing is offered again only once the host \
+region changed: a store into it stored a block, or its `available` word rose."""
+formulas = ["NoStoreLoop"]
+assumptions = []
+violated_by = ["StoreLoop"]
+status = "checked"
+
+[[property]]
+id = "S6"
+file = "SchedulerSafety.tla"
+name = "Every request ends"
+kind = "liveness"
+statement = """Under weak fairness of the scheduler's loop, the buffer pool and the executor, with the \
+other queue pair acting a bounded number of times, every request ends."""
+formulas = ["Progress"]
+assumptions = ["FairSpec"]
+violated_by = ["ViewUnheld"]
+status = "checked"

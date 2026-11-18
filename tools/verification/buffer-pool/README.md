@@ -49,6 +49,7 @@ Terms. Checked: no violation in a complete search of a stated configuration. Pro
 - **Proved (z3).** The thirteen goals of `addresses.smt2`, under A8.
 - **How `IndInv` was found.** Apalache and TLAPS gave counterexamples to induction from states no behaviour reaches, each answered by strengthening `IndInv` with a clause TLC then checks on every configuration; for crossings and host parts, it was extended from the design's argument and checked by TLC, Apalache and TLAPS.
 - **Not established.** Liveness (P4 is checked, not proved, and its `TaskFinality` states neither an import's nor a crossing's task), and that the implementation refines the model (below).
+- **The executor's assumptions.** A1 to A4 are what this model assumes of its executor. The scheduler's part of A1 (a row addresses only positions its completions filled, and a completion of an owner it forgot is dropped), of A2 (a `Release`, `Detach`, `Commit` or `Finish` is submitted only once the executor stamped it) and of A4 (a row writes only private entries an `Allocated` gave, at or after `shared`) is a guarantee of the scheduler's model (`../scheduler/README.md`, S1's `Writes` and S4), checked in its configurations and on every step of the scheduler's integration suite. A3 and the workers' part of A1, A2 and A4 (the table a worker writes, the stamp it takes, the entries its kernels address) stay assumptions: no model of the workers exists.
 
 ## The implementation against the model
 
