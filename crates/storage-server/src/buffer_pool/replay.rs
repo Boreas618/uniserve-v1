@@ -28,17 +28,22 @@ use super::{Block, BufferPool, ClientId, Copy, Deferred, Held, Memories, QueueId
 /// the enumeration's are driven by the same inputs the thread records. An
 /// unreadable request is answered by the thread and changes nothing.
 ///
+/// Returns the pool's answer to an input that has one (an `Open`, a grant, a
+/// withdrawal): admitted, or refused and why, having changed nothing.
+///
 /// # Errors
 ///
 /// Fails on an image that is not one.
-pub(crate) fn apply(pool: &mut BufferPool, input: &Input) -> Result<(), String> {
+pub(crate) fn apply(
+    pool: &mut BufferPool,
+    input: &Input,
+) -> Result<Option<Result<(), String>>, String> {
     match input {
         Input::Image(image) => {
             *pool = rmp_serde::from_slice(image).map_err(|error| error.to_string())?;
         }
-        Input::Open(client, open) => {
-            // A layout the pool refused changed nothing, in the run too.
-            let _ = pool.admit(*client, open);
+        Input::Open(client, open, _) => {
+            return Ok(Some(pool.admit(*client, open).map(|_| ())));
         }
         Input::Close(client) => pool.end(*client),
         Input::Request(queue, record) => {
@@ -61,15 +66,20 @@ pub(crate) fn apply(pool: &mut BufferPool, input: &Input) -> Result<(), String> 
         Input::ReleaseHolds(holder) => {
             pool.release_holds(*holder);
         }
-        Input::Grant(region, segment, first, units) => {
-            if let Some(number) = pool.region_number(region) {
-                let _ = pool.grant_segment(number, *segment, *first, *units);
-            }
+        // The server records a grant or a withdrawal only of a region the pool names.
+        Input::Grant(region, segment, first, units, _) => {
+            let answer = match pool.region_number(region) {
+                Some(number) => pool.grant_segment(number, *segment, *first, *units),
+                None => Err(format!("no region {region}")),
+            };
+            return Ok(Some(answer));
         }
-        Input::Withdraw(region, segment) => {
-            if let Some(number) = pool.region_number(region) {
-                let _ = pool.withdraw_segment(number, *segment);
-            }
+        Input::Withdraw(region, segment, _) => {
+            let answer = match pool.region_number(region) {
+                Some(number) => pool.withdraw_segment(number, *segment),
+                None => Err(format!("no region {region}")),
+            };
+            return Ok(Some(answer));
         }
         Input::Borrow(peer, client, owner) => {
             pool.borrow(*peer, *client, *owner);
@@ -81,7 +91,25 @@ pub(crate) fn apply(pool: &mut BufferPool, input: &Input) -> Result<(), String> 
             pool.release_borrows(*peer, *lend);
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// The answer the run recorded for an input that has one.
+fn recorded_answer(input: &Input) -> Option<&Result<(), String>> {
+    match input {
+        Input::Open(_, _, answer) | Input::Grant(.., answer) | Input::Withdraw(_, _, answer) => {
+            Some(answer)
+        }
+        _ => None,
+    }
+}
+
+/// An answer as a replay's report states it.
+fn answer_shown(answer: &Result<(), String>) -> String {
+    match answer {
+        Ok(()) => "admitted it".into(),
+        Err(refusal) => format!("refused it ({refusal})"),
+    }
 }
 
 /// The copies a completion asks a worker to run: the model's `ncopy`
@@ -158,6 +186,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<Repla
     }
 
     let mut pool = BufferPool::new((0, 0));
+    let mut granted = Granted::default();
     let mut names = SessionNames::default();
     let mut started = VecDeque::new();
     let (mut copies, mut replayed, mut requests) = (0, 0, 0);
@@ -195,7 +224,22 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<Repla
         // The input as the pool it acts on names it: a closing session's
         // epoch is named before it closes.
         let text = stated_input(&pool, &names, input);
-        apply(&mut pool, input).map_err(|error| format!("{}: {error}", named(&pool, &names)))?;
+        let answer = apply(&mut pool, input)
+            .map_err(|error| format!("{}: {error}", named(&pool, &names)))?;
+        // The replay's pool answers an `Open`, a grant and a withdrawal as the run's did.
+        if let (Some(ran), Some(replayed)) = (recorded_answer(input), &answer)
+            && ran != replayed
+        {
+            return Err(format!(
+                "{}: the run's pool {}, the replay's {}",
+                named(&pool, &names),
+                answer_shown(ran),
+                answer_shown(replayed)
+            ));
+        }
+        granted
+            .follow(&pool, input)
+            .map_err(|error| format!("{}: {error}", named(&pool, &names)))?;
         names.update(&pool);
         if let Input::Image(_) = input {
             // The tasks a pool started and the run did not record are gone with it.
@@ -227,6 +271,9 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<Repla
         pool.stopped();
         pool.check()
             .map_err(|inconsistency| format!("after {}: {inconsistency}", named(&pool, &names)))?;
+        granted
+            .check(&pool)
+            .map_err(|inconsistency| format!("after {}: {inconsistency}", named(&pool, &names)))?;
 
         let changes_layout = matches!(input, Input::Image(_) | Input::Open(..) | Input::Close(_));
         write(format!(
@@ -252,6 +299,247 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<Repla
         inputs: replayed,
         requests,
     })
+}
+
+/// The region condition of a replay: R10 read against the answers the run
+/// recorded. Each memory space's memory is what the trace states it was
+/// granted: the units of the segments an admitted `Open` stated and an admitted
+/// grant added, less those of the segments an admitted withdrawal took out,
+/// and, for a space new to the pool whose first region states no segment, the
+/// units that region asks for on the device or its whole numbering on the
+/// host. After every input, the bytes of each space's free ranges and of its
+/// regions' units are exactly that memory, and the space's segment table is
+/// the one the recorded answers leave. Nothing here reads the replay's own
+/// answers or infers an answer from the states that follow it: an answer the
+/// replay's pool gives otherwise is a difference of its own ([`replay`]).
+#[derive(Default)]
+struct Granted {
+    /// Per memory space, by the name sessions state it under: its byte
+    /// ranges as `(offset, bytes)`, sorted and joined.
+    memory: BTreeMap<String, Vec<(u64, u64)>>,
+    /// Per memory space, its segment table, by first unit.
+    segments: BTreeMap<String, storage::runtime::Segments>,
+    /// Per region, by its name: its memory space, the bytes of its unit and
+    /// its reserved units, which no segment's grant allocates.
+    regions: BTreeMap<String, (String, u64, u32)>,
+}
+
+impl Granted {
+    /// Follows an input by the answer the run recorded for it.
+    ///
+    /// # Errors
+    ///
+    /// A recorded grant or withdrawal of a region no recorded `Open` stated,
+    /// or a withdrawal of a segment or of bytes the recorded answers never
+    /// granted.
+    fn follow(&mut self, pool: &BufferPool, input: &Input) -> Result<(), String> {
+        match input {
+            // The image is the recorded pool the trace goes on from.
+            Input::Image(_) => self.restart(pool),
+            Input::Open(_, open, Ok(())) => {
+                for stated in &open.regions {
+                    self.regions.entry(stated.name.clone()).or_insert_with(|| {
+                        (stated.space.clone(), stated.unit_bytes, stated.reserved)
+                    });
+                    if !self.memory.contains_key(&stated.space) {
+                        self.memory.insert(stated.space.clone(), Vec::new());
+                        if stated.segments.is_empty() {
+                            let end = match stated.tier {
+                                Tier::Host => stated.limit,
+                                Tier::Device | Tier::Remote => stated.reserved + stated.units,
+                            };
+                            let units = (stated.reserved, end - stated.reserved);
+                            self.add(&stated.space, stated.unit_bytes, units);
+                        }
+                    }
+                    for segment in &stated.segments {
+                        let table = self.segments.entry(stated.space.clone()).or_default();
+                        if !table.contains(segment) {
+                            self.enter(&stated.name, *segment)?;
+                        }
+                    }
+                }
+            }
+            Input::Grant(region, segment, first, units, Ok(())) => {
+                self.enter(region, (*segment, *first, *units))?;
+            }
+            Input::Withdraw(region, segment, Ok(())) => {
+                let (space, unit_bytes, reserved) = self.region(region)?;
+                let table = self.segments.entry(space.clone()).or_default();
+                let at = table
+                    .iter()
+                    .position(|(found, _, _)| found == segment)
+                    .ok_or_else(|| {
+                        format!(
+                            "segment {}/{} was withdrawn and no recorded answer granted it",
+                            segment.epoch, segment.ordinal
+                        )
+                    })?;
+                let (_, first, units) = table.remove(at);
+                let from = first.max(reserved);
+                let count = (first + units).saturating_sub(from);
+                let ranges = self.memory.entry(space.clone()).or_default();
+                let (offset, bytes) = (u64::from(from) * unit_bytes, u64::from(count) * unit_bytes);
+                if bytes > 0 && !take_out(ranges, offset, bytes) {
+                    return Err(format!(
+                        "memory space {space}: bytes {offset}..{} were withdrawn and not granted",
+                        offset + bytes
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The pool a trace goes on from: every space's memory and table as
+    /// the image states them.
+    fn restart(&mut self, pool: &BufferPool) {
+        *self = Self::default();
+        for (number, name) in pool.spaces.iter().enumerate() {
+            self.memory.insert(name.clone(), held_memory(pool, number));
+            let table = pool.segments.get(number).cloned().unwrap_or_default();
+            self.segments.insert(name.clone(), table);
+        }
+        for region in &pool.regions {
+            let space = pool.spaces[usize::from(region.space)].clone();
+            let entry = (space, region.unit_bytes, region.span().0);
+            self.regions.insert(region.name.clone(), entry);
+        }
+    }
+
+    /// A region's memory space, unit bytes and reserved units.
+    fn region(&self, name: &str) -> Result<(String, u64, u32), String> {
+        self.regions
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("region {name} is in no recorded `Open`"))
+    }
+
+    /// Enters a segment of region `region` into its space's table, and the
+    /// bytes of its units past the region's reserved ones into its memory.
+    fn enter(&mut self, region: &str, stated: (Segment, u32, u32)) -> Result<(), String> {
+        let (space, unit_bytes, reserved) = self.region(region)?;
+        let (_, first, units) = stated;
+        let table = self.segments.entry(space.clone()).or_default();
+        let at = table.partition_point(|(_, from, _)| *from < first);
+        table.insert(at, stated);
+        let from = first.max(reserved);
+        self.add(
+            &space,
+            unit_bytes,
+            (from, (first + units).saturating_sub(from)),
+        );
+        Ok(())
+    }
+
+    /// Adds `units` (first, count) of `unit_bytes` bytes to a space's memory.
+    fn add(&mut self, space: &str, unit_bytes: u64, units: (u32, u32)) {
+        let ranges = self.memory.entry(space.to_owned()).or_default();
+        let (first, count) = units;
+        if count > 0 {
+            ranges.push((u64::from(first) * unit_bytes, u64::from(count) * unit_bytes));
+            *ranges = joined(std::mem::take(ranges));
+        }
+    }
+
+    /// The region condition on `pool`.
+    ///
+    /// # Errors
+    ///
+    /// The first memory space whose memory or segment table is not what the
+    /// recorded answers state.
+    fn check(&self, pool: &BufferPool) -> Result<(), String> {
+        for (number, name) in pool.spaces.iter().enumerate() {
+            let held = held_memory(pool, number);
+            let granted = self.memory.get(name).map_or(&[][..], Vec::as_slice);
+            if held != granted {
+                return Err(format!(
+                    "memory space {name}: the pool's free ranges and regions hold bytes {held:?}, the recorded answers granted {granted:?}"
+                ));
+            }
+            let table = pool.segments.get(number).map_or(&[][..], Vec::as_slice);
+            let recorded = self.segments.get(name).map_or(&[][..], Vec::as_slice);
+            if table != recorded {
+                return Err(format!(
+                    "memory space {name}: the pool's segment table is {table:?}, the recorded answers leave {recorded:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The bytes of memory space `space` of `pool` that its free ranges and its
+/// regions' units hold, sorted and joined: a region's units are those of its
+/// numbering past its reserved ones that are not outside it.
+fn held_memory(pool: &BufferPool, space: usize) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = pool
+        .quota
+        .get(space)
+        .into_iter()
+        .flatten()
+        .map(|(offset, bytes)| (*offset, *bytes))
+        .collect();
+    for region in pool
+        .regions
+        .iter()
+        .filter(|region| usize::from(region.space) == space)
+    {
+        let (mut next, limit) = region.span();
+        let bytes = |first: u32, last: u32| {
+            (
+                u64::from(first) * region.unit_bytes,
+                u64::from(last - first) * region.unit_bytes,
+            )
+        };
+        for (first, count) in region.outside_runs() {
+            if first > next {
+                ranges.push(bytes(next, first));
+            }
+            next = next.max(first + count);
+        }
+        if limit > next {
+            ranges.push(bytes(next, limit));
+        }
+    }
+    joined(ranges)
+}
+
+/// Byte ranges sorted, with those that touch or overlap joined.
+fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|(_, bytes)| *bytes > 0);
+    ranges.sort_unstable();
+    let mut found: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (offset, bytes) in ranges {
+        match found.last_mut() {
+            Some((first, length)) if *first + *length >= offset => {
+                *length = (*length).max(offset + bytes - *first);
+            }
+            _ => found.push((offset, bytes)),
+        }
+    }
+    found
+}
+
+/// Takes `bytes` from `offset` out of joined ranges; false, changing
+/// nothing, when a part of them is in none.
+fn take_out(ranges: &mut Vec<(u64, u64)>, offset: u64, bytes: u64) -> bool {
+    let Some(at) = ranges
+        .iter()
+        .position(|(first, length)| *first <= offset && offset + bytes <= first + length)
+    else {
+        return false;
+    };
+    let (first, length) = ranges.remove(at);
+    let tail = (offset + bytes, first + length - offset - bytes);
+    for piece in [(first, offset - first), tail] {
+        if piece.1 > 0 {
+            ranges.push(piece);
+        }
+    }
+    *ranges = joined(std::mem::take(ranges));
+    true
 }
 
 /// The names of the sessions in the terms of [`stated`], which qualify
@@ -319,7 +607,7 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
     let session = |client: ClientId| names.of(pool, client);
     match input {
         Input::Image(_) => "image".into(),
-        Input::Open(..) => "open".into(),
+        Input::Open(_, _, answer) => format!("open ok={}", u8::from(answer.is_ok())),
         Input::Close(client) => format!("close e={}", session(*client)),
         Input::Request(queue, record) => match Request::decode(record) {
             Ok((_, request)) => stated_request(&request, &session(queue.0), &session),
@@ -338,8 +626,8 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
         Input::RollBack(epoch) => format!("roll-back e=e{epoch}"),
         Input::Hold(..) => "hold".into(),
         Input::ReleaseHolds(_) => "release-holds".into(),
-        Input::Grant(..) => "grant".into(),
-        Input::Withdraw(..) => "withdraw".into(),
+        Input::Grant(.., answer) => format!("grant ok={}", u8::from(answer.is_ok())),
+        Input::Withdraw(_, _, answer) => format!("withdraw ok={}", u8::from(answer.is_ok())),
         Input::Borrow(_, client, owner) => format!("borrow o={}.{}", session(*client), owner.0),
         Input::GiveBack(client, owner) => format!("give-back o={}.{}", session(*client), owner.0),
         // The borrows of one lend, or every borrow of the peer.
@@ -1161,8 +1449,9 @@ impl Input {
             IMAGE => Self::Image(rest(body)),
             OPEN => {
                 let client = u32::from_le_bytes(field(body)?);
+                let answer = answer(body)?;
                 let open = rmp_serde::from_slice(&rest(body)).map_err(|error| error.to_string())?;
-                Self::Open(client, open)
+                Self::Open(client, open, answer)
             }
             CLOSE => Self::Close(u32::from_le_bytes(field(body)?)),
             REQUEST => Self::Request(queue(body)?, rest(body)),
@@ -1192,11 +1481,13 @@ impl Input {
                     u32::from_le_bytes(field(body)?),
                     u32::from_le_bytes(field(body)?),
                 );
-                Self::Grant(named(body)?, segment, first, units)
+                let answer = answer(body)?;
+                Self::Grant(named(body)?, segment, first, units, answer)
             }
             WITHDRAW => {
                 let segment = segment(body)?;
-                Self::Withdraw(named(body)?, segment)
+                let answer = answer(body)?;
+                Self::Withdraw(named(body)?, segment, answer)
             }
             BORROW => Self::Borrow(
                 u64::from_le_bytes(field(body)?),
@@ -1259,6 +1550,24 @@ fn segment(body: &mut &[u8]) -> Result<Segment, String> {
         epoch: u64::from_le_bytes(field(body)?),
         ordinal: u32::from_le_bytes(field(body)?),
     })
+}
+
+/// The pool's answer a record states (`super::trace`'s `answered`).
+fn answer(body: &mut &[u8]) -> Result<Result<(), String>, String> {
+    match field::<1>(body)? {
+        [0] => Ok(Ok(())),
+        [1] => {
+            let length = u32::from_le_bytes(field(body)?) as usize;
+            if body.len() < length {
+                return Err("a record ends inside a refusal".into());
+            }
+            let (text, tail) = body.split_at(length);
+            *body = tail;
+            let refusal = String::from_utf8(text.to_vec()).map_err(|error| error.to_string())?;
+            Ok(Err(refusal))
+        }
+        [other] => Err(format!("an answer of the kind {other}")),
+    }
 }
 
 fn named(body: &mut &[u8]) -> Result<String, String> {

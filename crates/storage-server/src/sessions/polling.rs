@@ -813,7 +813,8 @@ impl Pools {
             .region_number(region)
             .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
         let granted = hosted.pool.grant_segment(number, segment, first, units);
-        let input = || Input::Grant(region.to_owned(), segment, first, units);
+        // The trace states the pool's answer, which a replay holds its own to.
+        let input = || Input::Grant(region.to_owned(), segment, first, units, granted.clone());
         hosted.watch.acted(deployment, input);
         granted
     }
@@ -835,7 +836,7 @@ impl Pools {
             .region_number(region)
             .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
         let withdrawn = hosted.pool.withdraw_segment(number, segment);
-        let input = || Input::Withdraw(region.to_owned(), segment);
+        let input = || Input::Withdraw(region.to_owned(), segment, withdrawn.clone());
         hosted.watch.acted(deployment, input);
         withdrawn
     }
@@ -866,7 +867,8 @@ impl Pools {
             .or_insert_with(|| Hosted::new(deployment, limits, trace));
         let client = hosted.next;
         let admitted = hosted.pool.admit(client, open);
-        let input = || Input::Open(client, open.clone());
+        let answer = admitted.as_ref().map(|_| ()).map_err(Clone::clone);
+        let input = || Input::Open(client, open.clone(), answer);
         hosted.watch.acted(deployment, input);
         let regions = admitted?;
         hosted.next += 1;

@@ -8,7 +8,7 @@ use storage_server::buffer_pool::replay::replay;
 use storage_server::buffer_pool::trace::files;
 
 use crate::server::Running;
-use crate::sessions::serve_a_session;
+use crate::sessions::{grow_into_segments, serve_a_session};
 
 /// The integration test of the buffer pool's sessions, recorded, replays with every completion
 /// equal, and the replay catches a completion altered in the run's records.
@@ -47,6 +47,51 @@ fn a_recorded_run_replays_with_every_completion_equal_and_an_altered_one_is_caug
     assert!(
         difference.contains("the run completed Attached { slot: 2 }")
             && difference.contains("the replay Attached { slot: 1 }"),
+        "{difference}"
+    );
+}
+
+/// A recorded run whose heads' grants and withdrawals the pool refused in part
+/// replays with every answer equal, the region condition holding after every
+/// input; a refused withdrawal recorded as admitted is caught.
+#[test]
+fn a_run_with_refused_withdrawals_replays_with_every_answer_equal() {
+    let directory = tempfile::tempdir().unwrap();
+    let trace = directory.path().to_owned();
+    {
+        let recorded = trace.clone();
+        let server = Running::configured(move |server| server.watch_pools(Some(recorded)));
+        grow_into_segments(&server);
+    }
+    let (inputs, _) = files(&trace, "model");
+    replay(&inputs, None).unwrap();
+
+    // The refused withdrawal's record (kind 23: the segment, the answer, the
+    // region's name), its answer made an admission.
+    let bytes = std::fs::read(&inputs).unwrap();
+    let (mut at, mut altered) = (0, None);
+    while at < bytes.len() {
+        let length = u32::from_le_bytes(bytes[at + 1..at + 5].try_into().unwrap()) as usize;
+        let body = &bytes[at + 5..at + 5 + length];
+        if bytes[at] == 23 && body[12] == 1 {
+            let refusal = u32::from_le_bytes(body[13..17].try_into().unwrap()) as usize;
+            let mut admitted = body[..12].to_vec();
+            admitted.push(0);
+            admitted.extend_from_slice(&body[17 + refusal..]);
+            let mut record = vec![23];
+            record.extend_from_slice(&u32::try_from(admitted.len()).unwrap().to_le_bytes());
+            record.extend_from_slice(&admitted);
+            altered = Some([&bytes[..at], &record[..], &bytes[at + 5 + length..]].concat());
+            break;
+        }
+        at += 5 + length;
+    }
+    std::fs::write(&inputs, altered.expect("a withdrawal was refused")).unwrap();
+
+    let difference = replay(&inputs, None).unwrap_err();
+    assert!(
+        difference.contains("withdraw ok=1")
+            && difference.contains("the run's pool admitted it, the replay's refused it"),
         "{difference}"
     );
 }

@@ -1151,7 +1151,14 @@ fn segmented(epoch: u64) -> Open {
 
 #[test]
 fn a_region_grows_into_the_segments_its_ranks_created_and_releases_them_after_a_shrink() {
-    let server = Running::with_children(None);
+    grow_into_segments(&Running::with_children(None));
+}
+
+/// The scenario of the test above on `server`: grants and withdrawals of the
+/// KV region's segments, some refused (a segment granted twice, one sharing a
+/// unit with another, one withdrawn while its units are in the region), by
+/// four epochs' heads. The trace's test replays it (`super::trace`).
+pub(crate) fn grow_into_segments(server: &Running) {
     let mut engine = engine_head(&server.socket, 0);
     let (opened, descriptors) = engine.open_pool(segmented(0)).unwrap();
     assert_eq!(opened.regions[UNITS].1, 3);
