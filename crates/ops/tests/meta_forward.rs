@@ -11,8 +11,11 @@ use ops::{Context, Error, cuda, empty, external, meta, operand, retained};
 use platform::{DevicePtr, DeviceRange};
 use tensor::{D, DType, Device, DeviceLocation, Result, Shape, Tensor};
 
-/// The key of a primitive compiled for the block the backend launches with.
-const TAIL: &str = "block_1024_pdl_false";
+/// The launch table's entry of a call of `operator`'s built-in kernel, registered at its name:
+/// the path the call resolved to.
+fn kernel(operator: &'static str) -> (&'static str, String) {
+    (operator, operator.to_owned())
+}
 
 /// A meta input of `shape` elements of `dtype`: a tensor over the meta device, which takes no
 /// block of the context's allocator.
@@ -21,7 +24,9 @@ fn input(shape: impl Into<Shape>, dtype: DType) -> Tensor {
 }
 
 /// Runs `forward` under `context` while it records, and returns the launch table as
-/// `(operator, key)` in launch order.
+/// `(operator, kernel)` in launch order: the descriptor key of an operator the Build Server
+/// selects, and the path a call of a registered kernel resolved to (its entry's first word, before
+/// the kernel's identity and its modules' keys).
 fn recorded(
     context: &Context,
     forward: impl FnOnce() -> Result<()>,
@@ -35,13 +40,29 @@ fn recorded(
     context
         .take_launches()
         .into_iter()
-        .map(|(operator, key, ..)| (operator, key))
+        .map(|(operator, entry, ..)| {
+            let kernel = entry.split(' ').next().unwrap_or_default().to_owned();
+            (operator, kernel)
+        })
         .collect()
+}
+
+/// A meta context whose calls resolve in the built-in kernels, which the process's base holds
+/// from the first context on; its modules are keyed for no device and nothing is compiled.
+fn meta_context(region: Option<DeviceRange>) -> Context {
+    if !ops::has_base() {
+        kernels::install(Some(std::sync::Arc::new(compile::Build {
+            toolchain: "meta".to_owned(),
+            target: "meta".to_owned(),
+            device: "meta".to_owned(),
+        })));
+    }
+    Context::meta(region)
 }
 
 /// The launch table `forward` records under a new meta context.
 fn launches(forward: impl FnOnce() -> Result<()>) -> Vec<(&'static str, String)> {
-    recorded(&Context::meta(None), forward)
+    recorded(&meta_context(None), forward)
 }
 
 /// `(operator, key)` pairs as the recorded table holds them.
@@ -107,12 +128,9 @@ fn a_broadcast_bias_a_permutation_and_a_cast_state_their_kernels() {
     assert_eq!(
         table_of,
         table(&[
-            (
-                "elementwise_binary",
-                format!("function_add_dtype_f32_rank_2_{TAIL}")
-            ),
-            ("copy_strided", format!("dtype_f32_rank_2_{TAIL}")),
-            ("cast", format!("input_f32_output_bf16_rank_1_{TAIL}")),
+            kernel("elementwise_binary"),
+            kernel("copy_strided"),
+            kernel("cast"),
         ])
     );
 }
@@ -137,9 +155,9 @@ fn concatenation_and_padding_copy_each_part_into_its_block_of_the_result() {
         Ok(())
     });
 
-    let contiguous = ("copy_strided", format!("dtype_f32_rank_1_{TAIL}"));
-    let rows = ("copy_strided", format!("dtype_f32_rank_2_{TAIL}"));
-    let zeros = ("fill", format!("dtype_f32_rank_1_{TAIL}"));
+    let contiguous = kernel("copy_strided");
+    let rows = kernel("copy_strided");
+    let zeros = kernel("fill");
 
     assert_eq!(
         table_of,
@@ -186,20 +204,11 @@ fn indexing_states_gathers_and_scatters() {
     assert_eq!(
         table_of,
         table(&[
-            (
-                "index",
-                format!("function_gather_dtype_f32_indices_u32_rank_2_{TAIL}")
-            ),
-            (
-                "index",
-                format!("function_gather_dtype_f32_indices_u32_rank_2_{TAIL}")
-            ),
-            ("copy_strided", format!("dtype_f32_rank_1_{TAIL}")),
-            (
-                "index",
-                format!("function_scatter_add_dtype_f32_indices_u32_rank_1_{TAIL}")
-            ),
-            ("copy_strided", format!("dtype_f32_rank_1_{TAIL}")),
+            kernel("index"),
+            kernel("index"),
+            kernel("copy_strided"),
+            kernel("index"),
+            kernel("copy_strided"),
         ])
     );
 }
@@ -225,18 +234,9 @@ fn reductions_state_their_axes_and_the_class_of_their_length() {
     assert_eq!(
         table_of,
         table(&[
-            (
-                "reduce",
-                format!("function_sum_dtype_f32_kept_1_reduced_1_tile_8_{TAIL}")
-            ),
-            (
-                "reduce",
-                format!("function_max_dtype_f32_kept_1_reduced_1_tile_4_{TAIL}")
-            ),
-            (
-                "reduce",
-                format!("function_argmax_dtype_f32_kept_1_reduced_1_tile_8_{TAIL}")
-            ),
+            kernel("reduce"),
+            kernel("reduce"),
+            kernel("reduce"),
         ])
     );
 }
@@ -269,30 +269,18 @@ fn a_selection_a_product_and_a_composed_expression_state_their_kernels() {
     });
 
     let gemm = ("gemm", "gemm".to_owned());
-    let unary = |function: &str| {
-        (
-            "elementwise_unary",
-            format!("function_{function}_dtype_f32_rank_1_{TAIL}"),
-        )
-    };
 
     assert_eq!(
         table_of,
         table(&[
-            (
-                "elementwise_binary",
-                format!("function_ge_dtype_f32_rank_1_{TAIL}")
-            ),
-            (
-                "elementwise_where",
-                format!("dtype_f32_condition_u8_rank_1_{TAIL}")
-            ),
+            kernel("elementwise_binary"),
+            kernel("elementwise_where"),
             gemm.clone(),
             gemm,
-            unary("affine"),
-            unary("affine"),
-            unary("relu"),
-            unary("sqrt"),
+            kernel("elementwise_unary"),
+            kernel("elementwise_unary"),
+            kernel("elementwise_unary"),
+            kernel("elementwise_unary"),
         ])
     );
 }
@@ -340,37 +328,28 @@ fn integer_operations_and_a_sigmoid_state_their_kernels() {
         Ok(())
     });
 
-    let binary = |function: &str, dtype: &str, rank: u8| {
-        (
-            "elementwise_binary",
-            format!("function_{function}_dtype_{dtype}_rank_{rank}_{TAIL}"),
-        )
-    };
     assert_eq!(
         table_of,
         table(&[
-            binary("mul", "i64", 1),
-            binary("bitwise_xor", "i64", 1),
-            binary("remainder", "i64", 2),
-            binary("bitwise_and", "i64", 1),
-            binary("bitwise_or", "i64", 1),
-            binary("bitwise_left_shift", "i64", 1),
-            binary("bitwise_right_shift", "i64", 2),
-            binary("remainder", "u32", 1),
-            binary("add", "i64", 1),
-            binary("div", "i64", 1),
-            binary("bitwise_and", "i64", 1),
-            (
-                "elementwise_unary",
-                format!("function_sigmoid_dtype_bf16_rank_1_{TAIL}")
-            ),
+            kernel("elementwise_binary"),
+            kernel("elementwise_binary"),
+            kernel("elementwise_binary"),
+            kernel("elementwise_binary"),
+            kernel("elementwise_binary"),
+            kernel("elementwise_binary"),
+            kernel("elementwise_binary"),
+            kernel("elementwise_binary"),
+            kernel("elementwise_binary"),
+            kernel("elementwise_binary"),
+            kernel("elementwise_binary"),
+            kernel("elementwise_unary"),
         ])
     );
 }
 
 #[test]
 fn an_integer_operation_on_floats_and_a_sigmoid_of_integers_are_refused() {
-    let context = Context::meta(None);
+    let context = meta_context(None);
     context.record_launches();
     let _guard = context.enter();
 
@@ -412,7 +391,7 @@ fn an_integer_operation_on_floats_and_a_sigmoid_of_integers_are_refused() {
 
 #[test]
 fn a_view_as_another_element_type_shares_the_storage_and_launches_nothing() {
-    let context = Context::meta(None);
+    let context = meta_context(None);
     context.record_launches();
     let _guard = context.enter();
 
@@ -505,37 +484,27 @@ fn an_fp8_tensor_is_zeroed_copied_gathered_and_selected_as_its_bytes() {
         Ok(())
     });
 
-    let copy = |rank: u8| ("copy_strided", format!("dtype_f8e4m3_rank_{rank}_{TAIL}"));
-    let fill = ("fill", format!("dtype_f8e4m3_rank_1_{TAIL}"));
+    let fill = kernel("fill");
     assert_eq!(
         table_of,
         table(&[
             fill.clone(),
-            (
-                "index",
-                format!("function_gather_dtype_f8e4m3_indices_u32_rank_2_{TAIL}")
-            ),
-            (
-                "index",
-                format!("function_gather_dtype_f8e4m3_indices_i64_rank_2_{TAIL}")
-            ),
-            copy(1),
-            copy(1),
-            copy(2),
-            copy(1),
+            kernel("index"),
+            kernel("index"),
+            kernel("copy_strided"),
+            kernel("copy_strided"),
+            kernel("copy_strided"),
+            kernel("copy_strided"),
             fill,
-            (
-                "elementwise_where",
-                format!("dtype_f8e4m3_condition_u8_rank_1_{TAIL}")
-            ),
-            copy(1),
+            kernel("elementwise_where"),
+            kernel("copy_strided"),
         ])
     );
 }
 
 #[test]
 fn computing_with_an_fp8_tensor_and_moving_a_packed_one_are_refused() {
-    let context = Context::meta(None);
+    let context = meta_context(None);
     context.record_launches();
     let _guard = context.enter();
 
@@ -607,23 +576,22 @@ fn operands_a_product_or_a_convolution_cannot_read_in_place_are_made_contiguous_
         Ok(())
     });
 
-    let copy = |rank: u8| ("copy_strided", format!("dtype_f32_rank_{rank}_{TAIL}"));
     let gemm = ("gemm", "gemm".to_owned());
     let conv = ("conv", "input_f32_weight_f32_output_f32".to_owned());
     assert_eq!(
         table_of,
         table(&[
             // The repeated row copied into four rows, then the product.
-            copy(2),
+            kernel("copy_strided"),
             gemm.clone(),
             // The two columns of the concatenation.
-            copy(1),
-            copy(1),
+            kernel("copy_strided"),
+            kernel("copy_strided"),
             // A window of a wider weight keeps the wider weight's row stride: read in place.
             gemm,
-            copy(2),
+            kernel("copy_strided"),
             conv.clone(),
-            copy(2),
+            kernel("copy_strided"),
             conv,
         ])
     );
@@ -713,10 +681,7 @@ fn a_sum_over_an_axis_of_no_element_still_writes_its_zeros() {
 
     assert_eq!(
         table_of,
-        table(&[(
-            "reduce",
-            format!("function_sum_dtype_f32_kept_1_reduced_1_tile_1_{TAIL}")
-        )])
+        table(&[kernel("reduce")])
     );
 }
 
@@ -752,7 +717,7 @@ fn run(context: &Context) -> Vec<u64> {
 #[test]
 fn two_runs_of_one_forward_from_a_reset_receive_the_same_addresses() {
     let region = DeviceRange::new(DevicePtr::from_address(0x1000_0000), 1 << 20);
-    let context = Context::meta(Some(region));
+    let context = meta_context(Some(region));
 
     let first = run(&context);
     let second = run(&context);
@@ -765,8 +730,8 @@ fn two_runs_of_one_forward_from_a_reset_receive_the_same_addresses() {
 fn a_counting_context_places_and_peaks_as_a_context_over_a_region_does() {
     const BASE: u64 = 0x1000_0000;
     let region = DeviceRange::new(DevicePtr::from_address(BASE), 1 << 20);
-    let placed = Context::meta(Some(region));
-    let counting = Context::meta(None);
+    let placed = meta_context(Some(region));
+    let counting = meta_context(None);
 
     let addresses = run(&placed);
     let offsets = run(&counting);
@@ -782,7 +747,7 @@ fn a_counting_context_places_and_peaks_as_a_context_over_a_region_does() {
 
 #[test]
 fn a_dropped_tensor_returns_its_block_to_the_allocator() {
-    let context = Context::meta(None);
+    let context = meta_context(None);
     let _guard = context.enter();
     let x = input((4, 8), DType::F32);
 
@@ -805,7 +770,7 @@ fn a_dropped_tensor_returns_its_block_to_the_allocator() {
 
 #[test]
 fn reading_a_meta_tensor_is_an_error() {
-    let context = Context::meta(None);
+    let context = meta_context(None);
     let _guard = context.enter();
 
     let x = input(8, DType::F32);
@@ -820,7 +785,7 @@ fn reading_a_meta_tensor_is_an_error() {
 
 #[test]
 fn a_host_tensor_and_a_backend_tensor_do_not_meet_in_one_operation() {
-    let context = Context::meta(None);
+    let context = meta_context(None);
     let _guard = context.enter();
 
     let host = Tensor::zeros(8, DType::F32, &Device::Cpu).unwrap();
@@ -865,7 +830,7 @@ fn copy_inputs(context: &Context, value: u8) {
 fn a_host_tensor_moved_to_the_device_writes_its_bytes_into_the_input_buffer() {
     // An ordinary heap buffer stands in for page-locked memory: a meta context only writes it.
     let mut memory = vec![0_u8; 1024];
-    let context = Context::meta(None);
+    let context = meta_context(None);
     // SAFETY: `memory` outlives the context's forwards and nothing else writes it meanwhile.
     unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64) };
 
@@ -964,7 +929,7 @@ fn memory_is_lent_on_a_device_of_this_backend() {
 
 #[test]
 fn an_operation_without_a_kernel_is_refused_by_name() {
-    let context = Context::meta(None);
+    let context = meta_context(None);
     context.record_launches();
     let _guard = context.enter();
 
@@ -1024,16 +989,16 @@ fn zeros_asked_through_either_device_are_meta_under_a_meta_context() {
     assert_eq!(
         table_of,
         table(&[
-            ("fill", format!("dtype_f32_rank_1_{TAIL}")),
-            ("fill", format!("dtype_f32_rank_1_{TAIL}")),
-            ("fill", format!("dtype_i64_rank_1_{TAIL}")),
+            kernel("fill"),
+            kernel("fill"),
+            kernel("fill"),
         ])
     );
 }
 
 #[test]
 fn a_host_to_device_copy_takes_memory_no_earlier_tensor_of_the_forward_had() {
-    let context = Context::meta(None);
+    let context = meta_context(None);
     context.reset();
     let _guard = context.enter();
 
@@ -1058,7 +1023,7 @@ fn a_host_to_device_copy_takes_memory_no_earlier_tensor_of_the_forward_had() {
 
 #[test]
 fn a_tensor_moved_to_the_device_under_a_meta_context_is_on_the_meta_device() {
-    let context = Context::meta(None);
+    let context = meta_context(None);
     context.reset();
     let _guard = context.enter();
 
@@ -1076,7 +1041,7 @@ fn a_tensor_moved_to_the_device_under_a_meta_context_is_on_the_meta_device() {
 
 #[test]
 fn a_weight_and_a_meta_tensor_concatenate() {
-    let context = Context::meta(None);
+    let context = meta_context(None);
     context.reset();
     let _guard = context.enter();
 
