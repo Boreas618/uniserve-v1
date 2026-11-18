@@ -1,0 +1,106 @@
+# The property list of the Storage Server's device storage and its Transfer Server
+# (specs/storage.md, tools/verification/device-storage).
+#
+# One entry per property: its identifier, the module that states it, its kind, its statement,
+# the formulas that state it, the hazards that violate it, the neighbours it is a guarantee to,
+# and its status: checked (TLC on the configurations named, every one searched completely) or
+# proposed. Nothing here is proved.
+
+[[property]]
+id = "S1"
+file = "StorageSafety.tla"
+name = "Quota"
+kind = "safety"
+statement = """Usage never exceeds a quota: per deployment and GPU, the storages its tensors lie in \
+(each once), the largest reservation of each item of each scope and epoch (its processes' and \
+what a lost one left) and the Transfer Server's reservations add up to at most the smallest \
+limit its epochs stated."""
+formulas = ["QuotaBound"]
+violated_by = ["ShrinkingLimit", "UnadmittedReplace", "NoAdmission"]
+guarantee_to = []
+status = "checked"
+configurations = ["MC_Quota", "MC_Restart", "MC_Foreign", "MC_Claims", "MC_Tasks"]
+
+[[property]]
+id = "S2"
+file = "StorageSafety.tla"
+name = "Claim"
+kind = "safety"
+statement = """A claim's storage is reached only through its claim: every tensor a request maps, \
+retains or puts, every region of a task and every reservation is granted to a process of its \
+deployment's current claim, every tensor to a process of the deployment that published it, and \
+one an epoch keeps private to that epoch alone; one live process writes an exclusive tensor."""
+formulas = ["Scoped", "OneWriter"]
+violated_by = ["StaleAccess", "ForeignRead", "TrialVisible", "UnfencedWriter"]
+guarantee_to = []
+status = "checked"
+configurations = ["MC_Claims", "MC_Quota", "MC_Foreign", "MC_Restart", "MC_Tasks"]
+
+[[property]]
+id = "S3"
+file = "StorageSafety.tla"
+name = "Handover"
+kind = "safety"
+statement = """A restart in place hands over everything: the handover changes nothing the \
+server holds (claims, epochs, tensors, storages, writers and standbys, shoot-downs, limits, \
+reservations and what lost processes left) and the successor holds no reservation of a process \
+that ended (the Transfer Server's end with it)."""
+formulas = ["HandsOver", "ReservedLive"]
+violated_by = ["KeptChildReservation"]
+guarantee_to = []
+status = "checked"
+configurations = ["MC_Restart", "MC_Finality"]
+
+[[property]]
+id = "S4"
+file = "StorageSafety.tla"
+name = "Task end"
+kind = "safety"
+statement = """A task's completion is produced only after it stopped touching its blocks: no \
+chunk of an ended task is in flight, and none starts after its end, whether it was copied \
+whole, cancelled, stopped at its deadline or its Transfer Server was lost."""
+formulas = ["TaskEnd"]
+violated_by = ["EarlyEnd"]
+guarantee_to = ["buffer-pool A5"]
+status = "checked"
+configurations = ["MC_Tasks", "MC_Restart", "MC_Finality"]
+
+[[property]]
+id = "S5"
+file = "StorageSafety.tla"
+name = "Retirement"
+kind = "safety"
+statement = "An epoch's retirement releases its storage: after a claim retires epochs, no tensor is retained by one of them."
+formulas = ["Retired"]
+violated_by = []
+guarantee_to = []
+status = "checked"
+configurations = ["MC_Claims", "MC_Quota"]
+
+[[property]]
+id = "S6"
+file = "StorageSafety.tla"
+name = "Priority"
+kind = "safety"
+statement = "The Transfer Server copies a chunk of a task of the highest priority among the tasks it holds with chunks to copy."
+formulas = ["PriorityOrder"]
+violated_by = ["PriorityBlind"]
+guarantee_to = []
+status = "checked"
+configurations = ["MC_Tasks", "MC_Finality"]
+
+[[property]]
+id = "S7"
+file = "StorageFinality.tla"
+name = "Task finality"
+kind = "liveness"
+statement = """Every task the server holds ends, at the latest once it is told to stop (a \
+cancellation, its deadline, its owner's close) or its Transfer Server is lost, under weak \
+fairness of the Transfer Server's own steps (taking, completing and reporting a chunk), of the \
+server's reaping and settling of a lost Transfer Server, and of the end of a Transfer Server \
+whose connection closed."""
+formulas = ["TaskFinality"]
+violated_by = ["BusyHandover"]
+guarantee_to = ["buffer-pool A5 (liveness)", "buffer-pool P4"]
+status = "checked"
+configurations = ["MC_Finality"]
