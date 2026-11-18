@@ -593,6 +593,17 @@ impl Record {
         }
     }
 
+    /// The record as a timeline load keeps it once its durable form is on disk
+    /// (`requests.jsonl`, written as the request ended): its tokens with their
+    /// candidates and its chunks' arrivals are dropped, which the metrics do not
+    /// read, so a load's memory does not grow with its tokens.
+    pub fn spooled(mut self) -> Self {
+        self.tokens = Vec::new();
+        self.chunk_times = Vec::new();
+        self.tool_calls = Vec::new();
+        self
+    }
+
     /// The arrival of one stream chunk.
     pub fn add_chunk(&mut self, time: f64) {
         self.chunk_times.push(time);

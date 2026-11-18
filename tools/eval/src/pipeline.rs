@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::bundle::Bundle;
+use crate::bundle::{Bundle, Spool};
 use crate::load::{self, Deployment};
 use crate::pyrandom::Random;
 use crate::record::{Clock, Example, Record, TaskRequest, hex, rows_identity};
@@ -193,12 +193,15 @@ pub async fn run_point(point: &Point, target: Target<'_>) -> Result<Value> {
                     &mut lock(&collected.priming),
                     None,
                 )?;
-                write_records(
-                    &bundle,
-                    "requests.jsonl",
-                    &mut lock(&collected.measured),
-                    point.video.media_dir.as_deref(),
-                )?;
+                // A spooled load's records are on disk already.
+                if !spooled(point) {
+                    write_records(
+                        &bundle,
+                        "requests.jsonl",
+                        &mut lock(&collected.measured),
+                        point.video.media_dir.as_deref(),
+                    )?;
+                }
                 if point.load.timeline() {
                     bundle.write_json(
                         "timeline.json",
@@ -218,6 +221,12 @@ pub async fn run_point(point: &Point, target: Target<'_>) -> Result<Value> {
             Err(error)
         }
     }
+}
+
+/// Whether a point's measured records go to disk as their requests end: a
+/// timeline load of a task whose responses carry no media.
+fn spooled(point: &Point) -> bool {
+    point.load.timeline() && matches!(point.task, TaskName::Text | TaskName::Gsm8k)
 }
 
 fn error_type(error: &anyhow::Error) -> &'static str {
@@ -359,6 +368,12 @@ async fn measure(
         )
     };
     let priming_phase = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // A timeline load of text writes each measured record to `requests.jsonl`
+    // as its request ends and keeps only what the metrics read, so the
+    // driver's memory stays bounded over a run of hours.
+    let spool: Option<Spool> = spooled(point)
+        .then(|| bundle.spool("requests.jsonl"))
+        .transpose()?;
     let shared_point = Arc::new(point.clone());
     let shared_requests = Arc::new(requests);
     let submit: load::Submit = {
@@ -374,7 +389,9 @@ async fn measure(
             Arc::clone(&measured_records),
             Arc::clone(&priming_phase),
         );
+        let spool = spool.clone();
         Arc::new(move |example: Example, scheduled: Option<f64>| {
+            let spool = spool.clone();
             let (client, router, point, requests) = (
                 client.clone(),
                 Arc::clone(&router),
@@ -434,6 +451,10 @@ async fn measure(
                 } else if priming_phase.load(std::sync::atomic::Ordering::SeqCst) {
                     &priming_records
                 } else {
+                    if let Some(spool) = &spool {
+                        spool.write(&record.to_value());
+                        return record.spooled();
+                    }
                     &measured_records
                 };
                 lock(stream).push(record.clone());
@@ -443,6 +464,7 @@ async fn measure(
     };
     let cancelled: Arc<dyn Fn(Example, f64) -> Record + Send + Sync> = {
         let (point, measured_records) = (Arc::clone(&shared_point), Arc::clone(&measured_records));
+        let spool = spool.clone();
         Arc::new(move |example: Example, submitted: f64| {
             // The record of a request a cancel disconnected holds its row and
             // times; what its stream had received is not kept.
@@ -453,6 +475,10 @@ async fn measure(
             record.requested_output_len = requested_output_len(&point, &example);
             record.mark_cancelled(&clock);
             record.example = Some(example.as_value());
+            if let Some(spool) = &spool {
+                spool.write(&record.to_value());
+                return record.spooled();
+            }
             lock(&measured_records).push(record.clone());
             record
         })
@@ -689,12 +715,15 @@ async fn measure(
         &mut lock(&priming_records),
         None,
     )?;
-    write_records(
-        bundle,
-        "requests.jsonl",
-        &mut records,
-        point.video.media_dir.as_deref(),
-    )?;
+    match &spool {
+        Some(spool) => spool.finish()?,
+        None => write_records(
+            bundle,
+            "requests.jsonl",
+            &mut records,
+            point.video.media_dir.as_deref(),
+        )?,
+    }
     bundle.write_jsonl("gpu_samples.jsonl", &sampler.records())?;
     bundle.write_json(
         "server_metrics.json",

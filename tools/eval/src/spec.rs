@@ -170,6 +170,10 @@ pub struct Load {
     pub request_timeout_s: f64,
     pub duration_s: Option<f64>,
     pub settle_s: f64,
+    /// In a closed loop, how long a stream waits after a request that failed
+    /// before it issues its next: a client's retry interval, so a server that
+    /// refuses connections is not offered requests as fast as they fail.
+    pub failure_delay_s: f64,
     /// A timeline load whose traffic shifts: the mixes in turn, repeated until
     /// the load stops issuing. Empty: every row at `request_rate` throughout.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -200,6 +204,7 @@ impl Default for Load {
             request_timeout_s: 6.0 * 60.0 * 60.0,
             duration_s: None,
             settle_s: 0.0,
+            failure_delay_s: 1.0,
             mix: Vec::new(),
         }
     }
@@ -240,6 +245,10 @@ impl Load {
         ensure!(
             self.settle_s == 0.0 || self.duration_s.is_some(),
             "settle_s applies only with duration_s"
+        );
+        ensure!(
+            self.failure_delay_s.is_finite() && self.failure_delay_s >= 0.0,
+            "failure_delay_s must be finite and non-negative"
         );
         if !self.mix.is_empty() {
             ensure!(
