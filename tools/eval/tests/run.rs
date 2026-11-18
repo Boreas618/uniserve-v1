@@ -556,3 +556,78 @@ request_rate = 20.0
         }
     }
 }
+
+/// A closed loop's stream waits `failure_delay_s` after a request that failed
+/// before it issues its next, so a server that refuses every request is offered
+/// a bounded number of them; each record is on disk in `requests.jsonl`.
+#[test]
+fn a_closed_loop_waits_after_a_failed_request() {
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .expect("a free port");
+    let address = listener.local_addr().expect("the listener's address");
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route(
+            "/v1/chat/completions",
+            post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "restarting").into_response() }),
+        );
+    std::thread::spawn(move || runtime.block_on(async move { axum::serve(listener, app).await }));
+
+    let directory = tempfile::tempdir().expect("a scratch directory");
+    let rows = directory.path().join("rows.jsonl");
+    std::fs::write(
+        &rows,
+        json!({"id": "row-0", "prompt": "question"}).to_string() + "\n",
+    )
+    .expect("the rows are written");
+    let config = directory.path().join("profile.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"[servers.refusing]
+host = "127.0.0.1"
+port = {port}
+ready_path = "/health"
+command = ["sleep", "600"]
+
+[benchmarks.refused]
+server = "refusing"
+task = "text"
+model = "standin"
+dataset = "jsonl"
+dataset_path = "{rows}"
+sampling = {{ temperature = 0.0, max_tokens = 4, ignore_eos = false, stream = true }}
+metrics = {{ output_throughput = "higher" }}
+load = {{ num_prompts = 1, request_rate = inf, max_concurrency = 2, warmup_requests = 0, seed = 42, duration_s = 1.0, failure_delay_s = 0.4 }}
+"#,
+            port = address.port(),
+            rows = rows.display(),
+        ),
+    )
+    .expect("the profile is written");
+    let output = directory.path().join("results");
+    Command::new(env!("CARGO_BIN_EXE_uniserve-eval"))
+        .args(["run", "--config"])
+        .arg(&config)
+        .arg("refused")
+        .arg("--output-root")
+        .arg(&output)
+        .env("TMPDIR", directory.path())
+        .status()
+        .expect("the evaluator runs");
+    let records: Vec<Value> =
+        std::fs::read_to_string(output.join("refused").join("requests.jsonl"))
+            .expect("the requests are recorded")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON record"))
+            .collect();
+    // Two streams for 1 s, each issuing at t = 0 and then every 0.4 s at most.
+    assert!(
+        !records.is_empty() && records.len() <= 8,
+        "{} requests",
+        records.len()
+    );
+    assert!(records.iter().all(|record| record["success"] == false));
+}

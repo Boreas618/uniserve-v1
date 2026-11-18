@@ -299,7 +299,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// ended, and for `settle_s` after the last one ended; request `n` takes row
 /// `n mod rows`. At an unbounded rate the load is a closed loop of
 /// `max_concurrency` streams, each issuing its next request when its last one
-/// ended; at a finite rate, arrivals are Poisson within the concurrency limit.
+/// ended (`failure_delay_s` after it, when it failed); at a finite rate, arrivals are Poisson within the concurrency limit.
 /// `cancelled` makes the record of a request a cancel change disconnected, from
 /// its row and its submission time.
 ///
@@ -452,6 +452,7 @@ pub async fn timeline(
     let result: Result<()> = async {
         if load.request_rate.is_infinite() {
             let streams = load.max_concurrency.context("a closed loop's streams")?;
+            let failure_delay = load.failure_delay_s;
             for _ in 0..streams {
                 let (submit, rows, outputs, counter, state, cancelled) = (
                     Arc::clone(&context.submit),
@@ -486,7 +487,12 @@ pub async fn timeline(
                             }
                         };
                         lock(&state.flight).remove(&index);
+                        let failed =
+                            !output.success && output.classifier != crate::record::CANCELLED;
                         lock(&outputs).insert(index, output);
+                        if failed {
+                            tokio::time::sleep(Duration::from_secs_f64(failure_delay)).await;
+                        }
                     }
                 }));
             }

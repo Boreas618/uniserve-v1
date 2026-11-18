@@ -22,7 +22,8 @@
 //!
 //! Reported beside the items, with no pass line: per stream, the longest gap
 //! between two of its tokens; per change window, the requests submitted in it
-//! with their failures, their times to first token, and the longest gap
+//! with their failures, the requests in flight at its start and how many of
+//! them it cut, their times to first token, and the longest gap
 //! between two tokens of any stream that meets it; per mix of a shifting load,
 //! the same; and, with latency targets, the goodput of the run, of each window
 //! and of each mix: the requests per second that met both targets.
@@ -269,10 +270,10 @@ fn window_measures(
         .iter()
         .filter(|record| (window.start_s..=window.end_s).contains(&record.submit_s))
         .collect();
-    let in_flight = requests
+    let in_flight: Vec<&&Request> = requests
         .iter()
         .filter(|record| record.submit_s < window.start_s && record.end_s > window.start_s)
-        .count();
+        .collect();
     let ttfts: Vec<f64> = submitted
         .iter()
         .filter_map(|record| Some((record.first_s? - record.send_s) * 1000.0))
@@ -285,21 +286,25 @@ fn window_measures(
             }
         }
     }
-    let unanswered = submitted
-        .iter()
-        .filter(|record| {
-            failure(record).is_some()
-                || closed(record).is_some()
-                || truncation(record, fixed).is_some()
-        })
-        .count();
+    let unanswered = |records: &[&&Request]| {
+        records
+            .iter()
+            .filter(|record| {
+                failure(record).is_some()
+                    || closed(record).is_some()
+                    || truncation(record, fixed).is_some()
+            })
+            .count()
+    };
     let mut measures = json!({
         "name": window.name,
         "start_s": window.start_s,
         "end_s": window.end_s,
         "submitted": submitted.len(),
-        "in_flight_at_start": in_flight,
-        "failed_closed_or_truncated": unanswered,
+        "in_flight_at_start": in_flight.len(),
+        // The streams the window's action cut: in flight at its start and not answered whole.
+        "in_flight_cut": unanswered(&in_flight),
+        "failed_closed_or_truncated": unanswered(&submitted),
         "ttft_p50_ms": percentile(&ttfts, 50.0),
         "ttft_p99_ms": percentile(&ttfts, 99.0),
         "ttft_max_ms": ttfts.iter().copied().fold(0.0, f64::max),
@@ -504,7 +509,7 @@ fn milliseconds(value: &Value) -> String {
 fn window_rows(windows: &Value, goodput: bool) -> Vec<String> {
     let mut lines = vec![
         format!(
-            "| Window | Start (s) | End (s) | Submitted | In flight at start | Failed, closed or truncated | TTFT p50 (ms) | TTFT p99 (ms) | TTFT max (ms) | Longest gap (ms){} |",
+            "| Window | Start (s) | End (s) | Submitted | In flight at start | In flight cut | Submitted and failed, closed or truncated | TTFT p50 (ms) | TTFT p99 (ms) | TTFT max (ms) | Longest gap (ms){} |",
             if goodput {
                 " | On target | Goodput (req/s)"
             } else {
@@ -512,18 +517,19 @@ fn window_rows(windows: &Value, goodput: bool) -> Vec<String> {
             }
         ),
         format!(
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | ---{} |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | ---{} |",
             if goodput { " | --- | ---" } else { "" }
         ),
     ];
     for window in windows.as_array().into_iter().flatten() {
         let mut line = format!(
-            "| `{}` | {:.3} | {:.3} | {} | {} | {} | {} | {} | {} | {}",
+            "| `{}` | {:.3} | {:.3} | {} | {} | {} | {} | {} | {} | {} | {}",
             window["name"].as_str().unwrap_or_default(),
             window["start_s"].as_f64().unwrap_or(0.0),
             window["end_s"].as_f64().unwrap_or(0.0),
             window["submitted"],
             window["in_flight_at_start"],
+            window["in_flight_cut"],
             window["failed_closed_or_truncated"],
             milliseconds(&window["ttft_p50_ms"]),
             milliseconds(&window["ttft_p99_ms"]),
