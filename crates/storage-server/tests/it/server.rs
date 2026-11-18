@@ -2052,6 +2052,47 @@ fn a_deployment_s_tensors_are_not_seen_by_another_deployment() {
     assert_eq!(contents(descriptors.into_iter().next().unwrap()), [1; 4]);
 }
 
+/// A standby promotes only a copy it still reads: once the epoch that published the copy is
+/// retired and its number claimed again on trial, the copy is that epoch on trial's own, and
+/// a standby of another epoch is refused it.
+#[test]
+fn a_standby_promotes_only_a_copy_it_still_reads() {
+    let server = Running::start();
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    let mut first = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let planes = memfd(&[1; 4]);
+    first
+        .put(
+            vec![tensor(key(12), "planes", 0, 0, Access::Exclusive)],
+            &[(host(4), planes.as_fd())],
+        )
+        .unwrap();
+    first.release(vec![key(12)]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut second = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    second
+        .get(vec![key(12)], Mode::Standby, Vec::new())
+        .unwrap();
+
+    // Epoch 1 retires, and its number is claimed again, on trial.
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], vec![1])
+        .unwrap();
+    daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    assert_eq!(
+        server_error(second.promote(vec![key(12)])),
+        ErrorKind::Invalid
+    );
+}
+
 /// A standby of a scope maps the scope's exclusive storage without writing
 /// it, and adopts it by promotion once its writer gave it up; a worker of
 /// another scope cannot take it from the promoted writer.
