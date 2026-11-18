@@ -31,17 +31,21 @@ const THINK: ReasoningFormat = ReasoningFormat {
     close: "</think>",
 };
 
+/// The model class of a dense Qwen3 checkpoint.
+pub const QWEN3_CLASS: &str = "Qwen3ForCausalLM";
+
 /// The model class of a Qwen3-MoE checkpoint.
 pub const QWEN3_MOE_CLASS: &str = "Qwen3MoeForCausalLM";
 
 /// The model class of a Qwen3.6 checkpoint.
 pub const QWEN3_5_MOE_CLASS: &str = "Qwen3_5MoeForConditionalGeneration";
 
-/// Qwen3-MoE (`Qwen3MoeForCausalLM`): a text chat family with JSON tool calls.
+/// Qwen3 and Qwen3-MoE (`Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`): a text chat family with
+/// JSON tool calls.
 pub const QWEN3: Family = Family {
     id: "qwen3",
     root: RootFile::Config,
-    classes: &[QWEN3_MOE_CLASS],
+    classes: &[QWEN3_CLASS, QWEN3_MOE_CLASS],
     serving: Serving::Chat(ChatProfile {
         reasoning: Some(THINK),
         tool_calls: Some(ToolCallFormat::Json),

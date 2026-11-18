@@ -58,7 +58,7 @@ use nn::{
 use nn::{Checkpoint, Result, collective};
 
 use crate::qwen3::ID;
-use crate::qwen3::config::{Config, QWEN3_MOE};
+use crate::qwen3::config::{Config, QWEN3, QWEN3_MOE};
 use crate::qwen3::decoder::{self, DecoderLayer};
 use crate::qwen3::mtp::Mtp;
 use crate::qwen3::vision::VisionTower;
@@ -88,9 +88,10 @@ pub struct Qwen3ForCausalLm {
     visual: Option<VisionTower>,
 }
 
-/// The module path the language model's modules sit under.
+/// The module path the language model's modules sit under: the root's `model` for a text
+/// checkpoint, `model.language_model` for one that also holds a vision tower.
 fn language_model(config: &Config) -> &'static str {
-    if config.class == QWEN3_MOE {
+    if config.class == QWEN3 || config.class == QWEN3_MOE {
         "model"
     } else {
         "model.language_model"
