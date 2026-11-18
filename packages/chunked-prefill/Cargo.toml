@@ -1,0 +1,17 @@
+[package]
+name = "chunked-prefill"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Chunked prefill as a schedule package: decodes first, each prompt a chunk of `chunked_prefill_size` in what the step's budget leaves."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base the unit tests answer the schedule's calls from.
+uniserve-testing.workspace = true
+
+[lints]
+workspace = true

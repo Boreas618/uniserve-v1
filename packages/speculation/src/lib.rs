@@ -1,0 +1,381 @@
+//! Verification length of speculative decoding: a schedule that grants each decoding request as
+//! many drafts as are likely to survive verification.
+//!
+//! A decoding request of a model with a drafter has `pending()` tokens waiting: its certain
+//! token and the drafts the drafter proposed. Its work is one plus the drafts it verifies. Draft
+//! `i` (counting from one) is verified when the probability that it survives, that the target
+//! accepts it and every draft before it, is at least `keep`:
+//!
+//! - the model's own estimate, `request.output("survival")[i - 1]`, when its last step stated
+//!   one;
+//! - otherwise `α^i`, where `α` is the request's measured acceptance of a draft: the drafts it
+//!   had accepted over those accepted and those rejected, by Laplace's rule of succession
+//!   (`(accepted + 1) / (accepted + rejected + 2)`, one half before any measurement). The first
+//!   draft is then verified whatever its probability: one token more costs a decode step, bound
+//!   by memory, almost nothing, and it keeps the acceptance measured.
+//!
+//! The acceptance is measured from `generated()` between steps: a request granted `d` drafts at
+//! one step that generated `g` tokens by the next had `g - 1` of them accepted (the first is its
+//! certain token), and one rejected unless all `d` were accepted. The measurements are soft
+//! state, kept per request while the request is in the queue; a replaced package measures
+//! again from one half.
+//!
+//! Every decoding request's certain token is taken first, then the drafts, in arrival order, in
+//! what the budget leaves; prompts compute after them, the running ones first, then the waiting
+//! ones in arrival order, each at most `chunked_prefill_size` tokens, admitted to the group with
+//! the most free positions while it holds the whole prompt.
+//!
+//! In a shortage, the shared blocks no record holds are given up first, the least recently read
+//! first; then the short group's running requests, the latest arrival first.
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
+use uniserve::register;
+use uniserve::request::{Request, RequestId};
+use uniserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
+
+/// What the schedule measured of one decoding request.
+#[derive(Clone, Copy, Debug, Default)]
+struct Acceptance {
+    /// Drafts the target accepted, and verifications that rejected one.
+    accepted: u32,
+    rejected: u32,
+    /// The request's `generated()` when it was last granted drafts, and how many.
+    generated: u32,
+    granted: Option<u32>,
+}
+
+impl Acceptance {
+    /// The probability that one draft is accepted.
+    fn rate(&self) -> f64 {
+        f64::from(self.accepted + 1) / f64::from(self.accepted + self.rejected + 2)
+    }
+
+    /// Takes in what the step since the last grant generated.
+    fn measure(&mut self, generated: u32) {
+        let Some(drafts) = self.granted else {
+            return;
+        };
+        // No step computed the request since its grant: nothing to measure yet.
+        if generated <= self.generated {
+            return;
+        }
+
+        let accepted = (generated - self.generated - 1).min(drafts);
+        self.accepted += accepted;
+        if accepted < drafts {
+            self.rejected += 1;
+        }
+        self.granted = None;
+    }
+}
+
+/// One plus the drafts likely to survive.
+pub struct Speculation {
+    /// The least survival probability of a draft worth verifying.
+    keep: f64,
+    /// Per decoding request in the queue.
+    measured: HashMap<RequestId, Acceptance>,
+}
+
+impl Speculation {
+    /// The schedule that verifies a draft whose survival probability is at least `keep`.
+    pub fn new(keep: f64) -> Self {
+        Self {
+            keep,
+            measured: HashMap::new(),
+        }
+    }
+
+    /// The drafts worth verifying of `request`, at most `available`.
+    fn drafts(&self, request: &Request, available: u32) -> u32 {
+        let survival = request.output("survival");
+        if !survival.is_empty() {
+            return survival
+                .iter()
+                .take(available as usize)
+                .take_while(|&&probability| f64::from(probability) >= self.keep)
+                .count() as u32;
+        }
+
+        let rate = self
+            .measured
+            .get(&request.id())
+            .map_or(0.5, Acceptance::rate);
+        let worth = (1..=available)
+            .take_while(|&draft| rate.powi(draft as i32) >= self.keep)
+            .count() as u32;
+
+        // The first draft is verified even below `keep`: one token more costs a decode step,
+        // bound by memory, almost nothing, and it keeps the acceptance measured.
+        worth.max(1).min(available)
+    }
+}
+
+impl Schedule for Speculation {
+    fn pick(&mut self, queue: &Queue, budget: &Budget) -> Vec<Batch> {
+        let chunk = queue.options().chunked_prefill_size.max(1);
+        let mut batches: Vec<Batch> = queue.groups().iter().map(Batch::new).collect();
+
+        let mut tokens = budget.tokens;
+        let mut requests = budget.requests;
+        let mut free: Vec<u32> = queue.groups().iter().map(Group::free).collect();
+
+        // The measurements of the requests that decode, taking in their last step.
+        let decoding: Vec<&Request> = queue
+            .running()
+            .filter(|request| request.generated() > 0 && request.pending() > 0)
+            .filter(|request| request.group().is_some_and(|group| group < batches.len()))
+            .collect();
+        self.measured
+            .retain(|id, _| decoding.iter().any(|request| request.id() == *id));
+        for request in &decoding {
+            self.measured
+                .entry(request.id())
+                .or_default()
+                .measure(request.generated());
+        }
+
+        // Every decode's certain token, then its drafts in what is left.
+        let mut granted: Vec<(&Request, u32)> = Vec::new();
+        for &request in &decoding {
+            if tokens == 0 || requests == 0 {
+                break;
+            }
+            granted.push((request, 1));
+            tokens -= 1;
+            requests -= 1;
+        }
+        for (request, work) in &mut granted {
+            let drafts = self.drafts(request, request.pending() - 1).min(tokens);
+            *work += drafts;
+            tokens -= drafts;
+        }
+        for (request, work) in granted {
+            let Some(group) = request.group() else {
+                continue;
+            };
+            batches[group].push(request, work);
+            free[group] = free[group].saturating_sub(work);
+
+            let measured = self.measured.entry(request.id()).or_default();
+            measured.generated = request.generated();
+            measured.granted = Some(work - 1);
+        }
+
+        for request in queue.running().filter(|request| request.generated() == 0) {
+            let Some(group) = request.group().filter(|&group| group < batches.len()) else {
+                continue;
+            };
+            let take = request.pending().min(chunk).min(tokens);
+            if take == 0 || requests == 0 {
+                continue;
+            }
+
+            batches[group].push(request, take);
+            free[group] = free[group].saturating_sub(take);
+            tokens -= take;
+            requests -= 1;
+        }
+
+        for request in queue.waiting().filter(|request| request.pending() > 0) {
+            if tokens == 0 || requests == 0 {
+                break;
+            }
+
+            let Some(group) = (0..free.len()).max_by_key(|&group| (free[group], Reverse(group)))
+            else {
+                break;
+            };
+            if request.pending() > free[group] {
+                break;
+            }
+
+            let take = request.pending().min(chunk).min(tokens);
+            batches[group].push(request, take);
+            free[group] -= request.pending();
+            tokens -= take;
+            requests -= 1;
+        }
+
+        batches
+    }
+
+    fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
+        let mut blocks: Vec<&Block> = shortage
+            .blocks()
+            .iter()
+            .filter(|block| block.holders() == 0)
+            .collect();
+        blocks.sort_by_key(|block| block.used_at());
+
+        let mut requests: Vec<&Request> = queue
+            .groups()
+            .get(shortage.group())
+            .map(|group| group.running().collect())
+            .unwrap_or_default();
+        requests.sort_by_key(|request| Reverse(request.arrived_at()));
+
+        blocks
+            .into_iter()
+            .map(Victim::from)
+            .chain(requests.into_iter().map(Victim::from))
+            .collect()
+    }
+}
+
+/// Registers the schedule that verifies a draft whose survival probability is at least `keep`.
+pub fn register(keep: f64) {
+    register::schedule(Speculation::new(keep));
+}
+
+#[cfg(test)]
+mod tests {
+    use uniserve::schedule::BlockId;
+    use uniserve::time::Instant;
+    use uniserve_testing::{Base, Record, budget, victims, work};
+
+    use super::*;
+
+    /// A request decoding on group 0 with its certain token and `drafts` drafts waiting.
+    fn decoding(arrived_at: u64, generated: u32, drafts: u32) -> Record {
+        Record {
+            arrived_at,
+            pending: 1 + drafts,
+            generated,
+            group: Some(0),
+            ..Record::default()
+        }
+    }
+
+    #[test]
+    fn the_model_s_survival_decides_how_many_drafts_are_verified() {
+        let mut base = Base::default();
+        base.record(
+            1,
+            Record {
+                outputs: vec![("survival".to_owned(), vec![0.9, 0.7, 0.55, 0.3, 0.2])],
+                ..decoding(1, 4, 5)
+            },
+        );
+        let queue = base.queue(&[4096]);
+
+        let batches = base.run(|| Speculation::new(0.5).pick(&queue, &budget(8192, 256)));
+
+        assert_eq!(work(&batches), [(0, 1, 4)]);
+    }
+
+    #[test]
+    fn without_a_stated_survival_the_measured_acceptance_decides() {
+        let mut base = Base::default();
+        let mut schedule = Speculation::new(0.5);
+        base.record(1, decoding(1, 1, 7));
+        base.record(2, decoding(2, 1, 7));
+
+        // Before any measurement the acceptance is one half: one draft each.
+        let queue = base.queue(&[4096]);
+        let mut batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        assert_eq!(work(&batches), [(0, 1, 2), (0, 2, 2)]);
+
+        // The target accepts every draft of request 1 and none of request 2.
+        for _ in 0..6 {
+            base.record_mut(1).generated += 1 + drafts(&batches, 1);
+            base.record_mut(2).generated += 1;
+            let queue = base.queue(&[4096]);
+            batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        }
+
+        assert!(drafts(&batches, 1) >= 4, "{:?}", work(&batches));
+        assert_eq!(drafts(&batches, 2), 1, "{:?}", work(&batches));
+    }
+
+    /// The drafts request `id` was granted in `batches`.
+    fn drafts(batches: &[Batch], id: u64) -> u32 {
+        work(batches)
+            .iter()
+            .find(|(_, request, _)| *request == id)
+            .map_or(0, |(_, _, tokens)| tokens - 1)
+    }
+
+    #[test]
+    fn drafts_never_exceed_what_is_pending() {
+        let mut base = Base::default();
+        base.record(
+            1,
+            Record {
+                outputs: vec![("survival".to_owned(), vec![0.99; 8])],
+                ..decoding(1, 3, 2)
+            },
+        );
+        let queue = base.queue(&[4096]);
+
+        let batches = base.run(|| Speculation::new(0.5).pick(&queue, &budget(8192, 256)));
+
+        assert_eq!(work(&batches), [(0, 1, 3)]);
+    }
+
+    #[test]
+    fn every_decode_s_certain_token_comes_before_any_draft() {
+        let mut base = Base::default();
+        let sure = vec![("survival".to_owned(), vec![0.99; 4])];
+        for id in 1..=3 {
+            base.record(
+                id,
+                Record {
+                    outputs: sure.clone(),
+                    ..decoding(id, 2, 4)
+                },
+            );
+        }
+        let queue = base.queue(&[4096]);
+
+        let batches = base.run(|| Speculation::new(0.5).pick(&queue, &budget(6, 256)));
+
+        // Three certain tokens, then the three tokens left go to the first request's drafts.
+        assert_eq!(work(&batches), [(0, 1, 4), (0, 2, 1), (0, 3, 1)]);
+    }
+
+    #[test]
+    fn prompts_compute_in_what_the_verifications_leave() {
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 64;
+        base.record(
+            1,
+            Record {
+                outputs: vec![("survival".to_owned(), vec![0.8, 0.6])],
+                ..decoding(1, 2, 3)
+            },
+        );
+        base.record(
+            2,
+            Record {
+                arrived_at: 2,
+                pending: 500,
+                ..Record::default()
+            },
+        );
+        let queue = base.queue(&[4096]);
+
+        let batches = base.run(|| Speculation::new(0.5).pick(&queue, &budget(40, 256)));
+
+        assert_eq!(work(&batches), [(0, 1, 3), (0, 2, 37)]);
+    }
+
+    #[test]
+    fn a_shortage_gives_up_unheld_blocks_then_the_latest_running_request() {
+        let mut base = Base::default();
+        base.record(1, decoding(1, 2, 3));
+        base.record(2, decoding(2, 2, 3));
+        let queue = base.queue(&[0]);
+        let shortage = Shortage::new(
+            0,
+            16,
+            vec![Block::new(BlockId(6), 0, Instant::from_nanos(1), 16)],
+        );
+
+        let given = base.run(|| Speculation::new(0.5).preempt(&queue, &shortage));
+
+        assert_eq!(victims(&given), ["block 6", "request 2", "request 1"]);
+    }
+}

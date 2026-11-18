@@ -1,0 +1,17 @@
+[package]
+name = "speculation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The verification length of speculative decoding as a schedule package: one plus the drafts likely to survive, from each request's measured acceptance and the model's stated survival."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base the unit tests answer the schedule's calls from.
+uniserve-testing.workspace = true
+
+[lints]
+workspace = true

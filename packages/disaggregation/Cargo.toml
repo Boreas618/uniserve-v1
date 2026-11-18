@@ -1,0 +1,17 @@
+[package]
+name = "disaggregation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Prefill and decode disaggregation as a schedule package: prompts on the first groups, decodes on the others, the ratio from the demand the queue shows."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base the unit tests answer the schedule's calls from.
+uniserve-testing.workspace = true
+
+[lints]
+workspace = true

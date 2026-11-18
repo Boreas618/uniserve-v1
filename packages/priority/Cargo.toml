@@ -1,0 +1,17 @@
+[package]
+name = "priority"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Fairness and priority as a schedule package: requests served by stated priority, then least service, then arrival."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base the unit tests answer the schedule's calls from.
+uniserve-testing.workspace = true
+
+[lints]
+workspace = true

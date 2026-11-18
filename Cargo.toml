@@ -48,7 +48,24 @@ members = [
     "crates/testkit",
     "crates/uniserve",
     "crates/uniserve/macros",
+    "crates/uniserve/testing",
+    "packages/cache-aware",
+    "packages/chunked-prefill",
+    "packages/disaggregation",
+    "packages/prefill-share",
+    "packages/priority",
     "packages/qwen3",
+    "packages/reclaim",
+    "packages/shortest-first",
+    "packages/speculation",
+    "tests/deployments/cache-aware",
+    "tests/deployments/chunked-prefill",
+    "tests/deployments/disaggregation",
+    "tests/deployments/prefill-share",
+    "tests/deployments/priority",
+    "tests/deployments/reclaim",
+    "tests/deployments/shortest-first",
+    "tests/deployments/speculation",
     "tools/eval",
     "tools/profile",
 ]
@@ -141,6 +158,7 @@ storage = { path = "crates/storage" }
 storage-server = { path = "crates/storage-server" }
 uniserve = { path = "crates/uniserve" }
 uniserve-macros = { path = "crates/uniserve/macros" }
+uniserve-testing = { path = "crates/uniserve/testing" }
 
 # ---- engine third-party deps ----
 crossbeam-channel = "0.5"

@@ -1,0 +1,17 @@
+[package]
+name = "cache-aware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Routing as a schedule package: a waiting request goes to the group that already holds most of its prompt."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base the unit tests answer the schedule's calls from.
+uniserve-testing.workspace = true
+
+[lints]
+workspace = true
