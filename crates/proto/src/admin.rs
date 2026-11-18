@@ -1,6 +1,6 @@
 //! The schema of what a node's admin API answers beside the policy package: the fields of the
 //! observation rows the leader daemon writes, which `/admin/query` reads, as their writers build
-//! them and their readers (`uniserve-manager`, a harness) deserialize them.
+//! them and their readers (an operator's tools, a harness) deserialize them.
 //!
 //! The admin API has two endpoints, `/admin/policy` (the package) and `/admin/query` (SQL over
 //! the `stats` and `events` tables). JSON is the encoding of a row's fields, and the names below

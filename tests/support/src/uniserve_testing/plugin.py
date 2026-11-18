@@ -149,10 +149,9 @@ EXECUTABLE = "uniserve"
 def environment_program(name: str) -> Path:
     """The console program ``name`` of the environment that runs pytest.
 
-    The repository's environment installs the ``uniserve`` executable, and
-    ``uniserve-manager`` beside it, into its scripts directory as the root
-    project's binaries; the tests run what that environment installed, never
-    a build found elsewhere.
+    The repository's environment installs the ``uniserve`` executable into its
+    scripts directory as the root project's binary; the tests run what that
+    environment installed, never a build found elsewhere.
 
     Raises:
         pytest.UsageError: When the environment has no such program.

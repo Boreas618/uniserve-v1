@@ -121,13 +121,6 @@ target = "uniserve"
 path = "Cargo.toml"
 debug = false
 
-# The operator's manager of a deployment's daemons, installed beside the
-# executable as `uniserve-manager`, with the same release build.
-[[tool.setuptools-rust.bins]]
-target = "uniserve-manager"
-path = "crates/manager/Cargo.toml"
-debug = false
-
 # The tests import no module by its position in the tree: the shared helpers
 # and the plugin are the installed `uniserve-testing` package, and each test
 # module is imported on its own (`importlib` mode), so no test directory is a

@@ -243,7 +243,6 @@ crates/service/         Host services: the per-user socket, its owner lock, a de
 crates/media/           H.264/AAC output encoding and MP4 muxing, conditional media reading and host resamplers
 crates/build-server/  The Build Server: builds packages into modules, keeps them and hands them out; one per deployment and node
 crates/testkit/         Test doubles at the engine's seams: the executor of a worker group (`FakeExecutor`), the Storage Server's buffer pool in process (`InProcessPool`) and a fake engine over both; never in a serving build
-crates/manager/         `uniserve-manager`: an optional multi-node manager, a client of each node's `/admin`
 tools/eval/             `uniserve-eval`, the serving evaluator
 tools/profile/          `uniserve-profile`, the reader of profiling sessions and of Nsight Systems and cProfile captures
 tools/verification/     The buffer pool's design model and its checks
