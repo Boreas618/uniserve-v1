@@ -1421,6 +1421,7 @@ mod tests {
             draft_limit: 0,
             last_progress: now,
             dirty: false,
+            callable: true,
             path: None,
         }
     }

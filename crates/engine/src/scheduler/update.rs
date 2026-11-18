@@ -1018,6 +1018,15 @@ impl Scheduler {
             )));
         }
 
+        // What the answer shows of the view the scheduler asked it from (SD §4.5 "A stale view"),
+        // and the head the buffer pool holds once it took a `Victims`.
+        self.kv.judge_view((&request, &completion));
+        if let (runtime::Request::Victims { region, keys }, Completion::Done) =
+            (&request, &completion)
+        {
+            self.kv.victims_answered(*region, keys);
+        }
+
         let holder = owner
             .and_then(|owner| self.owners.get(&owner))
             .and_then(|id| self.requests.get(id));

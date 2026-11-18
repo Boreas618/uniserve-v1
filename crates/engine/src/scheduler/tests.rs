@@ -315,6 +315,7 @@ pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
         draft_limit: 0,
         last_progress: now,
         dirty: false,
+        callable: true,
         path: None,
     }
 }

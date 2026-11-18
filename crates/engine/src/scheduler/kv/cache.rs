@@ -899,18 +899,18 @@ impl Kv {
 /// What a step asks of the buffer pool for the cache (SD §3.1, §3.4, §4.4, §4.5).
 impl Kv {
     /// The `Victims` each region of the queue pair needs before the step's requests are written,
-    /// where the head of its order is not the one installed, and whether a `List` is due (SD
-    /// §3.1, §4.5): `Victims { region, keys }` with the leading keys of the order whose units
-    /// cover what one step's allocations can take there and `taking`, per region the units the
-    /// requests not yet written take, a `Load` of an admission's host hit included (the whole
-    /// order, as far as a record holds it, while `shrinking`, and while a region holds more units
-    /// than its bound, `resize.rs`). The caller holds them ahead of those requests, which
-    /// `available` lets take those units. `List` is due when a region's `evictable` word counts
-    /// more units than the scheduler can account for, beyond `pending` blocks the answers not
-    /// read yet may have made shared and unpinned (a `Commit`'s block, a `Store`'s and a
-    /// `Prefetch`'s keys), and no `List` is unanswered: blocks another queue pair or a closed
-    /// session committed, which this queue pair's allocations evict only once a `Victims` names
-    /// them.
+    /// where the head of its order is not the one installed, and whether a `List` is due (SD §3.1,
+    /// §4.5): `Victims { region, keys }` with the leading keys of the order whose units cover what
+    /// one step's allocations can take there and `taking`, per region the units the requests not
+    /// yet written take, a `Load` of an admission's host hit included (the whole order, as far as a
+    /// record holds it, while `shrinking`, while a region holds more units than its bound,
+    /// `resize.rs`, and while its view is stale, [`Kv::judge_view`]). The caller holds them ahead
+    /// of those requests, which `available` lets take those units. `List` is due when a region's
+    /// `evictable` word counts more units than the scheduler can account for, beyond `pending`
+    /// blocks the answers not read yet may have made shared and unpinned (a `Commit`'s block, a
+    /// `Store`'s and a `Prefetch`'s keys), and no `List` is unanswered: blocks another queue pair
+    /// or a closed session committed, which this queue pair's allocations evict only once a
+    /// `Victims` names them.
     ///
     /// One step's allocations take, per class taken from a region, the blocks of the
     /// configuration's `max_num_batched_tokens` tokens of the class's own block size and
@@ -926,8 +926,10 @@ impl Kv {
         let mut installing = Vec::new();
         for (number, region) in self.used.clone() {
             let taken = taking.get(region).copied().unwrap_or(0);
-            // A region that shrinks may give up every block this scheduler knows to be unpinned.
-            let whole = shrinking || self.excess(region) > 0;
+            // A region that shrinks may give up every block this scheduler knows to be unpinned;
+            // a region whose view is stale installs its whole order, so that the buffer pool's
+            // word counts every block of it the pool can evict for this queue pair.
+            let whole = shrinking || self.excess(region) > 0 || self.stale(region);
             let reserve =
                 (!whole).then(|| self.reserve(region, running, config, groups).max(taken));
             let reserve = reserve.unwrap_or(u32::MAX);

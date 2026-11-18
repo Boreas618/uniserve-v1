@@ -1232,3 +1232,147 @@ fn a_chunk_from_the_start_keeps_its_checkpoint_in_a_private_block_where_a_pinned
     assert_eq!(prefill.columns.rows.cache_positions[first_token], 0);
     assert_eq!(prefill.columns.checkpoints.get(row), Some(&32));
 }
+
+/// A running request whose next prompt chunk waits for its blocks takes no step from the requests
+/// that are ready: the policy is told no call of it until its blocks arrive, so every step decodes
+/// the request that holds its blocks (SD §3.4, §4.4; `tools/verification/scheduler`, S2). Told the
+/// chunk, the `arrival` policy gave every step to the prefills it was told of, the step formed no
+/// batch, and the decoding request waited as long as the chunk's blocks did (`e10-graphs`).
+#[test]
+fn a_prefill_waiting_for_its_blocks_leaves_the_step_to_the_requests_that_are_ready() {
+    let mut harness = Deployment::tokens().chunk(8).build();
+    let decoding = harness.submit(token(1, 4, 50));
+    harness.run_until(50, |harness| !harness.tokens(decoding).is_empty());
+
+    // Its first chunk computed, the prefilling request's later blocks are answered no more.
+    let prefilling = harness.submit(token(2, 64, 4));
+    harness.run_until(50, |harness| {
+        !harness
+            .batches_of_phase(prefilling, Phase::Prefill)
+            .is_empty()
+    });
+    let owner = harness.owner(prefilling, A).unwrap();
+    harness.pool.withhold(
+        move |request, _| matches!(request, Request::Allocate { owner: of, .. } if *of == owner),
+    );
+
+    // The prompt's blocks run out within a few chunks; the decodes go on at every step.
+    let before = harness.tokens(decoding).len();
+    harness.run(30);
+    let chunks = harness.batches_of_phase(prefilling, Phase::Prefill).len();
+    assert!(chunks < 8, "the prompt's last chunks wait for their blocks");
+    assert!(harness.pool.withheld() > 0, "{}", harness.summary());
+    let decoded = harness.tokens(decoding).len() - before;
+    assert!(
+        decoded >= 25,
+        "{decoded} decodes in 30 steps: {}",
+        harness.summary()
+    );
+
+    // Once its blocks arrive, the prompt is computed and both requests end.
+    harness.pool.release();
+    harness.run_until(400, |harness| {
+        harness.finished_with(prefilling, FinishReason::MaxTokens)
+            && harness.finished_with(decoding, FinishReason::MaxTokens)
+    });
+}
+
+/// A `Full` answered while the scheduler's `available` showed room leaves the region's view
+/// stale, and the request asks again only once the buffer pool's own word shows the units (SD
+/// §4.5 "A stale view"; `tools/verification/scheduler`, S3). Here another epoch of the same layout
+/// pins blocks the scheduler listed as unpinned, so the units of its eviction order beyond the
+/// head it installed are units no allocation of its queue pair can take: before, every step
+/// admitted the request again from that order and was answered `Full` again for as long as the
+/// other epoch held them.
+#[test]
+fn a_full_against_a_stale_view_is_asked_again_only_once_the_buffer_pools_word_shows_room() {
+    let mut harness = Deployment::tokens().kv_units(32).chunk(64).build();
+
+    // Another epoch commits 24 blocks and ends; this scheduler lists them into its order, whose
+    // head of 16 blocks (a step's 64 tokens) it installs.
+    let keys = prompt_keys(&prompt(9, 96));
+    let owner = OwnerId(1);
+    let after = vec![(A, 0)];
+    let mut asks = vec![
+        Request::Attach { owner, group: A },
+        Request::Allocate {
+            owner,
+            class: 0,
+            at: 0,
+            count: 24,
+            units: 0,
+        },
+    ];
+    for (at, &key) in (0u32..).zip(&keys) {
+        asks.push(Request::Commit {
+            owner,
+            class: 0,
+            at,
+            key,
+            tokens: BLOCK as u16,
+            after: after.clone(),
+        });
+    }
+    asks.push(Request::Detach {
+        owner,
+        after: after.clone(),
+    });
+    harness.elsewhere(&asks);
+    let lists = |harness: &Harness| {
+        let taken = harness.taken().into_iter();
+        taken
+            .filter(|request| matches!(request, Request::List))
+            .count()
+    };
+    let started = lists(&harness);
+    harness.run_until(20, |harness| {
+        lists(harness) > started && harness.outstanding() == 0
+    });
+
+    // The other epoch pins the 24 blocks again and holds them: the pool's word shows the eight
+    // free units, and the scheduler's order eight more beyond its head.
+    let holder = OwnerId(2);
+    let pinned = harness.elsewhere(&[
+        Request::Attach {
+            owner: holder,
+            group: A,
+        },
+        Request::Pin {
+            owner: holder,
+            class: 0,
+            at: 0,
+            keys: keys.clone(),
+        },
+    ]);
+    assert!(
+        matches!(&pinned[1], Completion::Pinned { blocks, .. } if blocks.len() == 24),
+        "{pinned:?}"
+    );
+
+    // A request whose admission takes eleven blocks: its first chunk of ten and the low
+    // watermark.
+    let id = harness.submit(token(1, 40, 8));
+    let fulls = |harness: &Harness| {
+        let answers = harness.answers().into_iter();
+        answers
+            .filter(|(request, completion)| {
+                matches!(request, Request::Allocate { .. })
+                    && matches!(completion, Completion::Full { .. })
+            })
+            .count()
+    };
+    harness.run_until(100, |harness| fulls(harness) > 0);
+    harness.run(50);
+    assert_eq!(fulls(&harness), 1, "{}", harness.summary());
+    assert!(harness.tokens(id).is_empty());
+
+    // The other epoch ends; the request gets its units and ends.
+    harness.elsewhere(&[Request::Detach {
+        owner: holder,
+        after,
+    }]);
+    harness.run_until(300, |harness| {
+        harness.finished_with(id, FinishReason::MaxTokens)
+    });
+    assert_eq!(fulls(&harness), 1, "{}", harness.summary());
+}

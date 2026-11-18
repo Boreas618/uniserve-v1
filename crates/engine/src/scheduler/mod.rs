@@ -1110,7 +1110,16 @@ impl Scheduler {
             Vec::new()
         } else {
             self.step += 1;
-            self.schedule()
+            // What the step can form of each request, judged before the policy is asked, and
+            // what it then formed (`specs/scheduler-design.md` §3.4).
+            self.judge_calls();
+            let ready = self.ready_with_room();
+            let view = self.kv.observed();
+            let batches = self.schedule();
+            // A policy that faulted decided nothing: its step is rolled back or fails.
+            let answered = !self.stopped && self.policy.recoverable();
+            trace_view((self.index, self.step), (ready, answered), &view, &batches);
+            batches
         };
         if self.stopped {
             return false;
@@ -1141,6 +1150,92 @@ impl Scheduler {
         self.kv.events().flush();
         self.settle_shutdown();
         formed
+    }
+
+    /// Judges, before the step asks the policy, whether the step can form each running token
+    /// request's next call as far as the request itself goes ([`Request::callable`]): the blocks
+    /// the call writes are held and writable, and its consumer's window holds the call's events.
+    /// A request whose judgement changed is marked, so that the view the policy is told states
+    /// its call only while the step can form it. A request with no token call ahead is callable.
+    /// A running request ready for its next token call, which the step leaves out because a block
+    /// the call writes has not arrived, is counted (`calls_without_blocks`, SD §7.5); one that
+    /// waits for an answer of its admission or its transfer is not running.
+    fn judge_calls(&mut self) {
+        let step = self.kv_step();
+        let mut changed = Vec::new();
+        let mut without_blocks = 0;
+        for id in &self.running {
+            let Some(request) = self.requests.get(id) else {
+                continue;
+            };
+            if request.status != RequestStatus::Running {
+                continue;
+            }
+            let call = request
+                .generation()
+                .and_then(|_| kv::next_call(request, &step));
+            let (holds, room) = call.map_or((true, true), |(phase, start, end)| {
+                // The tokens the step charges the call (`charge`): a verification's are its token
+                // and its drafts, beyond which its proposals write (`holds_blocks_for`).
+                let tokens = match phase {
+                    Phase::Verify => {
+                        let group = request.placement[phase.index()].and_then(|id| self.group(id));
+                        let eos = group.map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
+                        1 + request.drafts(eos)
+                    }
+                    _ => end.saturating_sub(start),
+                };
+                let call = (phase, tokens);
+                let holds = kv::holds_blocks_for(request, call, &self.groups, &self.config);
+                (holds, request.has_event_room(phase))
+            });
+            // A token call the request is ready for, left out for want of its blocks: the policy
+            // is not told it (`view::view`).
+            let ready = request.ready_phases(&self.groups).next();
+            if !holds && ready.is_some_and(request::writes_tokens) {
+                without_blocks += 1;
+            }
+            let callable = holds && room;
+            if callable != request.callable {
+                changed.push((*id, callable));
+            }
+        }
+        for _ in 0..without_blocks {
+            self.count_without_blocks();
+        }
+        for (id, callable) in changed {
+            if let Some(request) = self.requests.get_mut(&id) {
+                request.callable = callable;
+            }
+            self.mark(id);
+        }
+    }
+
+    /// The running requests that are ready and have room in this step: a call ready by their
+    /// own state (`Request::ready_phases`), the room its consumer's window and its group's queue
+    /// and stage have for it, and for a token call the blocks it writes held and writable. A
+    /// step that finds one forms a batch (`tools/verification/scheduler`, S2).
+    fn ready_with_room(&self) -> usize {
+        let ready = |request: &&Request| {
+            let Some(phase) = request.ready_phases(&self.groups).next() else {
+                return false;
+            };
+            let group = request
+                .placement
+                .get(phase.index())
+                .copied()
+                .flatten()
+                .and_then(|group| self.group(group));
+            let room = group
+                .is_some_and(|group| schedule::queue_open(group) && group.has_room(phase, request));
+            room && request.has_event_room(phase)
+                && (!request::writes_tokens(phase) || request.callable)
+        };
+        self.running
+            .iter()
+            .filter_map(|id| self.requests.get(id))
+            .filter(ready)
+            .count()
     }
 
     /// Until when the loop may block after a step that formed no batch: the next statistics
@@ -3026,4 +3121,31 @@ impl Drop for Relay {
             let _ = thread.join();
         }
     }
+}
+
+/// States a step of the scheduler of data-parallel rank `scheduler` on the step trace
+/// (`schedule::STEPS`): `ready`, the running requests ready and with room before the policy was
+/// asked ([`Scheduler::ready_with_room`]); `answered`, whether the policy decided the step (one
+/// that faulted decided nothing, and its step is rolled back or fails); the batches the step
+/// `formed`; and each region's view as [`Kv::observed`] states it.
+/// `tools/verification/scheduler/scripts/steps.py` reads these records and checks them against
+/// the scheduler's model: a step that finds a request ready and with room, and whose policy
+/// decided it, forms a batch; a stale view counts no unit beyond the buffer pool's word; and a
+/// `Full` leaves its region's view stale.
+fn trace_view(
+    (scheduler, step): (u32, u64),
+    (ready, answered): (usize, bool),
+    view: &str,
+    batches: &[Batch],
+) {
+    tracing::debug!(
+        target: schedule::STEPS,
+        scheduler,
+        step,
+        ready,
+        answered,
+        formed = batches.len(),
+        regions = view,
+        "a step's readiness and view of capacity"
+    );
 }

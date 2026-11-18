@@ -228,12 +228,10 @@ impl Arrival {
     /// runs. The deployment's statement stands in for the mechanism's own measurement of the
     /// speedup, which the views do not carry (design §7.7).
     fn refill_due(&self, view: &RequestView) -> bool {
-        // A request with a call in flight is not a candidate. A refill is prefill work of the
-        // step that names it, and `output.refill` is the one decision that names it; the
-        // request's phase stays the one it will serve next, so no phase kind is asked for here.
-        if view.phase.is_none() {
-            return false;
-        }
+        // A refill is offered only to a request ready for one, which has no call in flight
+        // (`refill_tokens`), whatever phase its view states: a request whose next verification
+        // waits for its blocks is told no phase. A refill is prefill work of the step that names
+        // it, and `output.refill` is the one decision that names it.
         let Some(tokens) = view.refill_tokens else {
             return false;
         };
