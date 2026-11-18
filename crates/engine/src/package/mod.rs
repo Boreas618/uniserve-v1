@@ -32,7 +32,7 @@ use uniserve::context::Context;
 use uniserve::mesh::{DeviceMesh, Split};
 use uniserve::model::Outputs;
 
-use host::{Select, ShapeHost, TensorHost};
+use host::{Overwritten, Select, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
 const MODEL: &str = "Model";
@@ -209,11 +209,12 @@ pub(crate) fn load(
     let vocabulary = host
         .vocabulary
         .ok_or_else(|| refused("its forward computes no logits over a vocabulary"))?;
-    let (cache, states) = layout(&host.keys, &contexts)?;
+    let (cache, runs) = layout(&host.keys, &host.states, &contexts)?;
     let declared = contexts
         .iter()
         .map(|(name, context)| (name.clone(), context.appends()))
         .collect();
+    let experts = host.experts.clone();
 
     let mut instance = Instance::new(
         module,
@@ -225,7 +226,10 @@ pub(crate) fn load(
     // SAFETY: the loader outlives the `open` below, after which the lending ends.
     unsafe { instance.host_mut().lend_loader(loader) };
     let model = instance.call::<_, u64>(MODEL, architecture, OPEN, &(1u32, WHOLE));
+    // The routed blocks' experts are held in the checkpoint's order, each in its own slot.
+    let held = instance.host_mut().hold_experts(&experts);
     instance.host_mut().end_lending();
+    held.map_err(refused)?;
 
     Ok(Arc::new(PackageModel {
         instance: Mutex::new((instance, model.map_err(refused)?)),
@@ -237,7 +241,8 @@ pub(crate) fn load(
         vocabulary: vocabulary as u32,
         dtype,
         cache,
-        states,
+        states: runs.concat(),
+        runs,
         declared,
     }))
 }
@@ -268,11 +273,8 @@ fn forward_one_token(
     let lent: Vec<(String, u32, u32)> = contexts
         .iter()
         .map(|(name, _)| {
-            (
-                name.clone(),
-                host.lend(&[0], DType::U8),
-                host.lend(&[0], DType::U8),
-            )
+            let (past, present) = host.lend_context(name);
+            (name.clone(), past, present)
         })
         .collect();
     let forward: Result<Outputs, _> = instance.call(
@@ -289,19 +291,24 @@ fn forward_one_token(
 
 /// What the base lays out for the contexts a model declares (`specs/design.md` §6.2), in the
 /// order it declares them: the attention cache its keys `keys` state, and a recurrent state of
-/// each overwritten context.
+/// each overwritten context, from what the forward of one token wrote of it (`recorded`, each
+/// context's layers' fields by the context's name).
 ///
 /// - The appended context of every attention layer's keys and values is the cache: its bytes a
 ///   position are what the forward of one token wrote for every layer, and a model declares one.
-/// - An overwritten context of `bytes` is a state of one field of `bytes` bytes a request,
-///   written in place by every step, whose snapshots the base keeps at block boundaries as
-///   checkpoints ([`nn::family::StateShape`]).
+/// - An overwritten context is a state a request keeps, written in place by every step, whose
+///   snapshots the base keeps at block boundaries as checkpoints ([`nn::family::StateShape`]).
+///   Its layers are the ones the forward's recurrent operators wrote, each with the fields they
+///   wrote (a convolution's window, a delta rule's matrices), in runs of layers of the same
+///   fields; together they are the context's declared bytes. A context the forward wrote
+///   through no such operator is one field of its bytes.
 ///
 /// A window or a keying by content has no layout for a package yet, and refuses the model.
 fn layout(
     keys: &BTreeMap<usize, (Vec<usize>, DType)>,
+    recorded: &BTreeMap<String, BTreeMap<usize, Vec<StateField>>>,
     contexts: &[(String, Context)],
-) -> nn::Result<(CacheShape, Vec<StateShape>)> {
+) -> nn::Result<(CacheShape, Vec<Vec<StateShape>>)> {
     let layers = keys.len();
     let Some((key, dtype)) = keys.values().next() else {
         return Err(refused("its forward attends over no keys"));
@@ -331,16 +338,7 @@ fn layout(
             )));
         }
         if !context.appends() {
-            states.push(StateShape {
-                layers: 1,
-                fields: vec![StateField {
-                    name: "overwritten",
-                    dtype: DType::U8,
-                    dims: vec![context.bytes()],
-                    stepwise: false,
-                    rows: StateRows::Whole,
-                }],
-            });
+            states.push(overwritten(name, context.bytes(), recorded.get(name))?);
             continue;
         }
         if context.bytes() != written {
@@ -368,6 +366,60 @@ fn layout(
     Ok((cache, states))
 }
 
+/// The runs of layers an overwritten context `name` of `bytes` is laid out as: the layers
+/// `written` states, in order, consecutive layers of the same fields one run; one field of its
+/// bytes when the forward wrote it through no recurrent operator.
+fn overwritten(
+    name: &str,
+    bytes: usize,
+    written: Option<&BTreeMap<usize, Vec<StateField>>>,
+) -> nn::Result<Vec<StateShape>> {
+    let Some(layers) = written.filter(|layers| !layers.is_empty()) else {
+        return Ok(vec![StateShape {
+            layers: 1,
+            fields: vec![StateField {
+                name: "overwritten",
+                dtype: DType::U8,
+                dims: vec![bytes],
+                stepwise: false,
+                rows: StateRows::Whole,
+            }],
+        }]);
+    };
+    if layers.keys().copied().ne(0..layers.len()) {
+        return Err(refused(format!(
+            "its forward writes the layers {:?} of its context `{name}`, not every layer from \
+             the first",
+            layers.keys().collect::<Vec<_>>()
+        )));
+    }
+
+    let mut runs: Vec<StateShape> = Vec::new();
+    for fields in layers.values() {
+        match runs.last_mut() {
+            Some(run) if run.fields == *fields => run.layers += 1,
+            _ => runs.push(StateShape {
+                layers: 1,
+                fields: fields.clone(),
+            }),
+        }
+    }
+
+    let laid: usize = runs
+        .iter()
+        .map(|run| {
+            run.layer_bytes()
+                .map(|layer| layer as usize * run.layers as usize)
+        })
+        .sum::<nn::Result<usize>>()?;
+    if laid != bytes {
+        return Err(refused(format!(
+            "its context `{name}` declares {bytes} bytes and its layers write {laid}"
+        )));
+    }
+    Ok(runs)
+}
+
 /// A model package's model on a rank, as the causal runner computes with it.
 ///
 /// The model's instance is soft state (`specs/design.md` §2.2): a trap ends it, and the base
@@ -388,8 +440,11 @@ struct PackageModel {
     vocabulary: u32,
     dtype: DType,
     cache: CacheShape,
-    /// The recurrent state of each overwritten context, in the order the model declares them.
+    /// The recurrent state of the overwritten contexts: their runs of layers, the first
+    /// context's first.
     states: Vec<StateShape>,
+    /// The runs of each overwritten context, in the order the model declares them.
+    runs: Vec<Vec<StateShape>>,
     /// Each context the model declares, by name, and whether steps append to it.
     declared: Vec<(String, bool)>,
 }
@@ -461,13 +516,20 @@ impl PackageModel {
         ),
         select: &mut Select<'_>,
     ) -> nn::Result<(Tensor, Tensor)> {
-        // The live state of each overwritten context, in the order the model declares them.
-        let overwritten = self.declared.iter().filter(|(_, appends)| !appends).count();
-        let lives: Vec<(Tensor, Tensor)> = (0..overwritten)
-            .map(|index| {
+        // The live state of each overwritten context, in the order the model declares them: its
+        // rows' slots and its first layer's first field, from the first of its layers among the
+        // state's.
+        let mut first = 0;
+        let lives: Vec<(Tensor, Tensor, usize)> = self
+            .runs
+            .iter()
+            .map(|runs| {
+                let layer = first;
+                first += runs.iter().map(|run| run.layers as usize).sum::<usize>();
                 state
                     .and_then(|state| {
-                        Some((state.slots.clone(), state.live.get(index)?.first()?.clone()))
+                        let live = state.live.get(layer)?.first()?.clone();
+                        Some((state.slots.clone(), live, layer))
                     })
                     .ok_or_else(|| refused("no live state is lent for an overwritten context"))
             })
@@ -486,21 +548,37 @@ impl PackageModel {
         // addressed through the batch's page tables and slot mapping, which the base's attention
         // kernel reads; an overwritten context is its rows' slots and the live state they index,
         // written in place, whose snapshots the base keeps and restores around the step.
-        let mut lives = lives.into_iter();
+        let mut lives = lives.into_iter().zip(&self.runs);
+        let mut overwritten = Vec::new();
         let contexts: Vec<(String, u32, u32)> = self
             .declared
             .iter()
-            .map(|(name, appends)| {
-                let live = if *appends { None } else { lives.next() };
-                let (past, present) =
-                    live.unwrap_or_else(|| (batch.seq_lens.clone(), batch.slot_mapping.clone()));
-                (name.clone(), host.lend(past), host.lend(present))
+            .map(|(name, appends)| match appends {
+                true => {
+                    let (past, present) = (batch.seq_lens.clone(), batch.slot_mapping.clone());
+                    (name.clone(), host.lend(past), host.lend(present))
+                }
+                false => {
+                    let ((past, present, first), runs) = lives.next().unwrap_or_else(|| {
+                        unreachable!("a live state is taken for every overwritten context")
+                    });
+                    let present = host.lend(present);
+                    overwritten.push(Overwritten {
+                        present,
+                        first,
+                        fields: runs
+                            .first()
+                            .map(|run| run.fields.iter().map(|field| field.name).collect())
+                            .unwrap_or_default(),
+                    });
+                    (name.clone(), host.lend(past), present)
+                }
             })
             .collect();
 
-        // SAFETY: the batch, the cache and the selection outlive the forward below, after which
-        // the lending ends.
-        unsafe { host.lend_step(batch, cache, select) };
+        // SAFETY: the batch, the cache, the state and the selection outlive the forward below,
+        // after which the lending ends.
+        unsafe { host.lend_step(batch, cache, (state, overwritten), select) };
         let forward: Result<Outputs, _> = instance.call(
             MODEL,
             &self.architecture,
@@ -617,24 +695,80 @@ mod tests {
     /// The bytes a position of the attention layers' keys and values takes.
     const KV: usize = 4 * 2 * 8 * 128 * 2;
 
-    /// A hybrid model's declaration: the attention layers' keys and values appended, and a
-    /// recurrent value of 4,096 bytes overwritten, lays out the cache of its layers and one state
-    /// of one field of those bytes, in the declaration's order.
+    /// What a forward of one token writes of a gated delta network's state in each of `layers`
+    /// layers: a window of three inputs of 64 BF16 channels, and four FP32 matrices of 16 × 16.
+    fn gated_delta(layers: usize) -> BTreeMap<String, BTreeMap<usize, Vec<StateField>>> {
+        let fields = vec![
+            StateField {
+                name: host::WINDOW,
+                dtype: DType::BF16,
+                dims: vec![3, 64],
+                stepwise: false,
+                rows: StateRows::Window { history: 3 },
+            },
+            StateField {
+                name: host::MATRICES,
+                dtype: DType::F32,
+                dims: vec![4, 16, 16],
+                stepwise: false,
+                rows: StateRows::Whole,
+            },
+        ];
+        let written = (0..layers).map(|layer| (layer, fields.clone())).collect();
+        BTreeMap::from([("gdn".to_owned(), written)])
+    }
+
+    /// The bytes one layer of [`gated_delta`] keeps.
+    const GATED_DELTA: usize = 3 * 64 * 2 + 4 * 16 * 16 * 4;
+
+    /// A hybrid model's declaration, the attention layers' keys and values appended and the
+    /// gated delta layers' state overwritten, lays out the cache of the attention layers and a
+    /// state of the layers the forward wrote, each with the fields it wrote, in one run.
     #[test]
-    fn the_layout_is_the_cache_of_the_appended_context_and_a_state_per_overwritten_one() {
+    fn an_overwritten_context_is_laid_out_as_the_layers_its_forward_wrote() {
+        let contexts = vec![
+            ("kv".to_owned(), Context::append(KV)),
+            ("gdn".to_owned(), Context::overwrite(3 * GATED_DELTA)),
+        ];
+        let (cache, runs) = layout(&keys(4, 8), &gated_delta(3), &contexts).unwrap();
+
+        assert_eq!((cache.layers, cache.kv_heads, cache.head_dim), (4, 8, 128));
+        let [runs] = &runs[..] else {
+            panic!("{runs:?}");
+        };
+        let [run] = &runs[..] else {
+            panic!("{runs:?}");
+        };
+        assert_eq!(run.layers, 3);
+        let names: Vec<&str> = run.fields.iter().map(|field| field.name).collect();
+        assert_eq!(names, [host::WINDOW, host::MATRICES]);
+        assert_eq!(run.layer_bytes().unwrap() as usize, GATED_DELTA);
+    }
+
+    /// An overwritten context whose declared bytes are not what its layers write refuses the
+    /// model; one the forward wrote through no recurrent operator is one field of its bytes.
+    #[test]
+    fn an_overwritten_context_is_its_layers_bytes_or_one_field() {
+        let contexts = vec![
+            ("kv".to_owned(), Context::append(KV)),
+            ("gdn".to_owned(), Context::overwrite(3 * GATED_DELTA + 1)),
+        ];
+        let refusal = layout(&keys(4, 8), &gated_delta(3), &contexts)
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(refusal.contains("declares"), "{refusal}");
+
         let contexts = vec![
             ("kv".to_owned(), Context::append(KV)),
             ("gdn".to_owned(), Context::overwrite(4096)),
         ];
-        let (cache, states) = layout(&keys(4, 8), &contexts).unwrap();
-
-        assert_eq!((cache.layers, cache.kv_heads, cache.head_dim), (4, 8, 128));
-        let [state] = &states[..] else {
-            panic!("{states:?}");
+        let (_, runs) = layout(&keys(4, 8), &BTreeMap::new(), &contexts).unwrap();
+        let [state] = &runs.concat()[..] else {
+            panic!("{runs:?}");
         };
         assert_eq!(state.layers, 1);
         assert_eq!(state.layer_bytes().unwrap(), 4096);
-        assert_eq!(state.fields[0].kept_bytes().unwrap(), 4096);
     }
 
     /// An appended context whose bytes are not what the layers write, a second one, a window and
@@ -646,7 +780,7 @@ mod tests {
                 .into_iter()
                 .map(|(name, context)| (name.to_owned(), context))
                 .collect();
-            match layout(&keys(4, 8), &contexts) {
+            match layout(&keys(4, 8), &BTreeMap::new(), &contexts) {
                 Ok(_) => panic!("the declaration was laid out"),
                 Err(error) => error.to_string(),
             }

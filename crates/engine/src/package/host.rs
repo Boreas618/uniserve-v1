@@ -10,14 +10,16 @@
 //!   model's forward states of the keys and values it writes, its hidden width, its element
 //!   type and its vocabulary.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
-use nn::functional::{self as f, Activation, WeightOrder};
+use nn::family::{StateField, StateRows};
+use nn::functional::{self as f, Activation, StateAxes, WeightOrder};
 use nn::modules::{Precision, RotaryConfig, Spectrum};
-use nn::{KvCache, TokenBatch, WeightLoader};
+use nn::weights::{PartBlock, WeightLayout, WeightSource};
+use nn::{KvCache, RecurrentState, TokenBatch, WeightLoader};
 use registry::{Argument, Handles, Host};
-use tensor::{DType, Shape, Tensor};
+use tensor::{DType, Device, Shape, Tensor};
 use uniserve::abi;
 use uniserve::mesh::DeviceMesh;
 
@@ -87,6 +89,46 @@ pub(crate) struct TensorHost {
     batch: Option<*const TokenBatch>,
     cache: Option<*const [KvCache]>,
     select: Option<*mut Select<'static>>,
+    /// The recurrent state of the overwritten contexts, lent for one forward alone, and how
+    /// each context lies in it ([`TensorHost::lend_step`]).
+    state: Option<*const RecurrentState>,
+    overwritten: Vec<Overwritten>,
+}
+
+/// Where one overwritten context lies in the recurrent state a forward is lent: the handle of
+/// the half the package writes it through, the first of the state's layers that are its own,
+/// and the names of each layer's fields in their order.
+#[derive(Clone, Debug)]
+pub(crate) struct Overwritten {
+    pub(crate) present: u32,
+    pub(crate) first: usize,
+    pub(crate) fields: Vec<&'static str>,
+}
+
+/// The field a convolution's window is kept in, and the field a delta rule's matrices are.
+pub(crate) const WINDOW: &str = "conv";
+pub(crate) const MATRICES: &str = "recurrent";
+
+/// The order the base lays a delta rule's matrices out in: a head's key axis, then its value
+/// axis.
+const AXES: StateAxes = StateAxes::KeyValue;
+
+/// The activation an `act_and_mul` or a `gather_gemm` names ([`uniserve::ops::activation`]).
+fn activation(code: u64) -> Result<Activation, String> {
+    use uniserve::ops::activation::{GELU, GELU_TANH, SIGMOID, SILU};
+
+    match code as usize {
+        SILU => Ok(Activation::Silu),
+        GELU => Ok(Activation::Gelu),
+        GELU_TANH => Ok(Activation::GeluTanh),
+        SIGMOID => Ok(Activation::Sigmoid),
+        other => Err(format!("no activation has the code {other}")),
+    }
+}
+
+/// The name of the constant that maps each of `experts` experts to the slot it is held in.
+fn expert_slots(experts: usize) -> String {
+    format!("expert_slots/{experts}")
 }
 
 // SAFETY: the raw pointers are set only for the duration of one call made on the thread that
@@ -106,6 +148,8 @@ impl TensorHost {
             batch: None,
             cache: None,
             select: None,
+            state: None,
+            overwritten: Vec::new(),
         }
     }
 
@@ -148,22 +192,44 @@ impl TensorHost {
         self.loader = Some(std::ptr::from_ref(loader).cast());
     }
 
-    /// Lends `batch`, `cache` and `select` to the forward the caller makes next, until
+    /// Makes the constant that holds each expert of a routed block of `experts` experts in its
+    /// own slot, for every count in `counts`, while `open` is lent the loader: the map a router's
+    /// top-k writes its routes through. A package's experts are held in the checkpoint's order.
+    pub(crate) fn hold_experts(&mut self, counts: &BTreeSet<usize>) -> Result<(), String> {
+        for &experts in counts {
+            let slots: Vec<u32> = (0..experts as u32).collect();
+            self.opened(expert_slots(experts), |loader| {
+                let order = Tensor::new(slots.as_slice(), &Device::Cpu)
+                    .map_err(|error| format!("the expert slots: {error}"))?;
+                loader
+                    .root()
+                    .constant_from(&expert_slots(experts), &order)
+                    .map_err(|error| format!("the expert slots: {error}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Lends `batch`, `cache`, the recurrent state `state` of the overwritten contexts that lie
+    /// in it as `overwritten` states, and `select` to the forward the caller makes next, until
     /// [`TensorHost::end_lending`].
     ///
     /// # Safety
     ///
-    /// The three outlive every call into the instance before `end_lending`, and nothing else
+    /// The four outlive every call into the instance before `end_lending`, and nothing else
     /// borrows `select` meanwhile.
     pub(crate) unsafe fn lend_step(
         &mut self,
         batch: &TokenBatch,
         cache: &[KvCache],
+        (state, overwritten): (Option<&RecurrentState>, Vec<Overwritten>),
         select: &mut Select<'_>,
     ) {
         self.launched = 0;
         self.batch = Some(std::ptr::from_ref(batch));
         self.cache = Some(std::ptr::from_ref(cache));
+        self.state = state.map(std::ptr::from_ref);
+        self.overwritten = overwritten;
         // SAFETY: the lifetime is erased for the duration the caller guarantees.
         self.select = Some(unsafe {
             std::mem::transmute::<*mut Select<'_>, *mut Select<'static>>(std::ptr::from_mut(select))
@@ -177,6 +243,8 @@ impl TensorHost {
         self.batch = None;
         self.cache = None;
         self.select = None;
+        self.state = None;
+        self.overwritten.clear();
         self.tensors.end_call();
     }
 
@@ -194,6 +262,35 @@ impl TensorHost {
             (Some(batch), Some(cache)) => Ok(unsafe { (&*batch, &*cache) }),
             _ => Err("no batch is lent outside a forward".to_owned()),
         }
+    }
+
+    /// The recurrent state lent to the forward in progress, and the layer `layer` and field
+    /// `field` of the overwritten context the package writes through `present`, as indices of
+    /// that state.
+    fn recurrent(
+        &self,
+        present: u32,
+        layer: u64,
+        field: &str,
+    ) -> Result<(&TokenBatch, &RecurrentState, usize, usize), String> {
+        let (batch, _) = self.step()?;
+        // SAFETY: set by `lend_step` for the duration of the forward in progress.
+        let state = self
+            .state
+            .map(|state| unsafe { &*state })
+            .ok_or_else(|| "a forward lent no recurrent state".to_owned())?;
+        let context = self
+            .overwritten
+            .iter()
+            .find(|context| context.present == present)
+            .ok_or_else(|| format!("tensor {present} is the half of no overwritten context"))?;
+        let index = context
+            .fields
+            .iter()
+            .position(|name| *name == field)
+            .ok_or_else(|| format!("the overwritten context keeps no field `{field}`"))?;
+
+        Ok((batch, state, context.first + layer as usize, index))
     }
 
     /// The runner's selection lent to the forward in progress.
@@ -315,12 +412,14 @@ impl TensorHost {
                     Argument::Read(x),
                     Argument::Read(weight),
                     Argument::Float(eps),
+                    Argument::Integer(centred),
                     Argument::Write(out),
                 ],
             ) => {
                 let x = self.tensor(*x)?;
                 let normalized =
-                    f::rms_norm(x, self.tensor(*weight)?, *eps, false, x.dtype()).map_err(fail)?;
+                    f::rms_norm(x, self.tensor(*weight)?, *eps, *centred != 0, x.dtype())
+                        .map_err(fail)?;
                 self.bind(*out, normalized)?;
                 Ok(Vec::new())
             }
@@ -332,6 +431,7 @@ impl TensorHost {
                     Argument::Write(residual),
                     Argument::Read(weight),
                     Argument::Float(eps),
+                    Argument::Integer(centred),
                     Argument::Write(out),
                 ],
             ) => {
@@ -340,7 +440,7 @@ impl TensorHost {
                     self.tensor(*residual)?,
                     self.tensor(*weight)?,
                     *eps,
-                    false,
+                    *centred != 0,
                 )
                 .map_err(fail)?;
                 self.bind(*residual, sum)?;
@@ -398,6 +498,7 @@ impl TensorHost {
                     Argument::Read(cos),
                     Argument::Read(sin),
                     Argument::Float(eps),
+                    Argument::Integer(centred),
                 ],
             ) => {
                 let (turned_query, turned_key) = f::qk_norm_rope(
@@ -407,7 +508,7 @@ impl TensorHost {
                     self.tensor(*cos)?,
                     self.tensor(*sin)?,
                     *eps,
-                    false,
+                    *centred != 0,
                 )
                 .map_err(fail)?;
                 self.bind(*query, turned_query)?;
@@ -509,6 +610,264 @@ impl TensorHost {
                 Ok(Vec::new())
             }
 
+            ("contiguous", [Argument::Read(x), Argument::Output]) => {
+                let laid = self
+                    .tensor(*x)?
+                    .contiguous()
+                    .map_err(|error| format!("{key}: {error}"))?;
+                Ok(vec![self.tensors.adopt(Slot::Bound(laid))])
+            }
+
+            (
+                "act_and_mul",
+                [
+                    Argument::Read(gate),
+                    Argument::Read(value),
+                    Argument::Integer(code),
+                    Argument::Integer(stepwise),
+                    Argument::Output,
+                ],
+            ) => {
+                let gated = f::act_and_mul(
+                    self.tensor(*gate)?,
+                    self.tensor(*value)?,
+                    activation(*code)?,
+                    *stepwise != 0,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.tensors.adopt(Slot::Bound(gated))])
+            }
+
+            (
+                "gated_rms_norm",
+                [
+                    Argument::Read(x),
+                    Argument::Read(gate),
+                    Argument::Read(weight),
+                    Argument::Float(eps),
+                    Argument::Integer(sigmoid),
+                    Argument::Write(out),
+                ],
+            ) => {
+                let normalized = f::gated_rms_norm(
+                    self.tensor(*x)?,
+                    self.tensor(*gate)?,
+                    self.tensor(*weight)?,
+                    *eps,
+                    *sigmoid != 0,
+                )
+                .map_err(fail)?;
+                self.bind(*out, normalized)?;
+                Ok(Vec::new())
+            }
+
+            (
+                "topk_softmax",
+                [
+                    Argument::Read(scores),
+                    Argument::Integer(top),
+                    Argument::Integer(renormalize),
+                    Argument::Text(block),
+                    Argument::Write(ids),
+                    Argument::Write(weights),
+                ],
+            ) => {
+                let scores = self.tensor(*scores)?;
+                let experts = scores.dims().get(1).copied().unwrap_or(0);
+                let slots = self
+                    .opened
+                    .get(&expert_slots(experts))
+                    .ok_or_else(|| format!("{key}: no expert slots of {experts} experts"))?;
+                let (batch, _) = self.step()?;
+
+                // The routes of the batch's live tokens count into the block's expert load, when
+                // the serving context lends one under its name.
+                let load = match block.as_str() {
+                    "" => None,
+                    block => ops::moe::layer_load(block),
+                };
+                let (routes, route_weights) = f::topk_softmax(
+                    scores,
+                    *top as u32,
+                    *renormalize != 0,
+                    None,
+                    Some(slots),
+                    batch.live_tokens.as_ref(),
+                    load.as_ref(),
+                )
+                .map_err(fail)?;
+                self.bind(*ids, routes)?;
+                self.bind(*weights, route_weights)?;
+                Ok(Vec::new())
+            }
+
+            (
+                "moe_sort",
+                [
+                    Argument::Read(ids),
+                    Argument::Read(weights),
+                    Argument::Integer(experts),
+                    Argument::Integer(first),
+                    Argument::Integer(held),
+                    Argument::Output,
+                ],
+            ) => {
+                let (batch, _) = self.step()?;
+                let maps = f::moe_sort(
+                    self.tensor(*ids)?,
+                    self.tensor(*weights)?,
+                    *experts as u32,
+                    *first as u32..(*first + *held) as u32,
+                    batch.live_tokens.as_ref(),
+                )
+                .map_err(fail)?;
+                Ok(vec![self.tensors.adopt(Slot::Bound(maps))])
+            }
+
+            (
+                "gather_gemm",
+                [
+                    Argument::Read(hidden),
+                    Argument::Read(up_gate),
+                    Argument::Read(ids),
+                    Argument::Read(maps),
+                    Argument::Integer(code),
+                    Argument::Output,
+                ],
+            ) => {
+                let gated = f::gather_gemm(
+                    self.tensor(*hidden)?,
+                    self.tensor(*up_gate)?,
+                    self.tensor(*ids)?,
+                    self.tensor(*maps)?,
+                    activation(*code)?,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.tensors.adopt(Slot::Bound(gated))])
+            }
+
+            (
+                "route_gemm",
+                [
+                    Argument::Read(gated),
+                    Argument::Read(down),
+                    Argument::Read(ids),
+                    Argument::Read(maps),
+                    Argument::Output,
+                ],
+            ) => {
+                let products = f::route_gemm(
+                    self.tensor(*gated)?,
+                    self.tensor(*down)?,
+                    self.tensor(*ids)?,
+                    self.tensor(*maps)?,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.tensors.adopt(Slot::Bound(products))])
+            }
+
+            (
+                "moe_unpermute",
+                [
+                    Argument::Read(products),
+                    Argument::Read(maps),
+                    Argument::Read(weights),
+                    Argument::Write(out),
+                ],
+            ) => {
+                let summed = f::moe_unpermute(
+                    self.tensor(*products)?,
+                    self.tensor(*maps)?,
+                    self.tensor(*weights)?,
+                    None,
+                )
+                .map_err(fail)?;
+                self.bind(*out, summed)?;
+                Ok(Vec::new())
+            }
+
+            (
+                "sigmoid_gated_add",
+                [
+                    Argument::Read(update),
+                    Argument::Read(gate),
+                    Argument::Write(target),
+                ],
+            ) => {
+                let added = f::sigmoid_gated_add_(
+                    self.tensor(*target)?.clone(),
+                    self.tensor(*update)?,
+                    self.tensor(*gate)?,
+                )
+                .map_err(fail)?;
+                self.bind(*target, added)?;
+                Ok(Vec::new())
+            }
+
+            (
+                "causal_conv1d",
+                [
+                    Argument::Read(x),
+                    Argument::Read(weight),
+                    Argument::Integer(silu),
+                    Argument::Read(_past),
+                    Argument::Write(present),
+                    Argument::Integer(layer),
+                    Argument::Write(out),
+                ],
+            ) => {
+                let (batch, state, layer, field) = self.recurrent(*present, *layer, WINDOW)?;
+                let mixed = f::causal_conv1d(
+                    self.tensor(*x)?,
+                    self.tensor(*weight)?,
+                    1,
+                    *silu != 0,
+                    batch,
+                    state,
+                    layer,
+                    field,
+                )
+                .map_err(fail)?;
+                self.bind(*out, mixed)?;
+                Ok(Vec::new())
+            }
+
+            (
+                "gated_delta_rule",
+                [
+                    Argument::Read(query),
+                    Argument::Read(key_heads),
+                    Argument::Read(value),
+                    Argument::Read(a),
+                    Argument::Read(b),
+                    Argument::Read(a_log),
+                    Argument::Read(dt_bias),
+                    Argument::Read(_past),
+                    Argument::Write(present),
+                    Argument::Integer(layer),
+                    Argument::Write(out),
+                ],
+            ) => {
+                let (batch, state, layer, field) = self.recurrent(*present, *layer, MATRICES)?;
+                let core = f::gated_delta_rule(
+                    self.tensor(*query)?,
+                    self.tensor(*key_heads)?,
+                    self.tensor(*value)?,
+                    self.tensor(*a)?,
+                    self.tensor(*b)?,
+                    self.tensor(*a_log)?,
+                    self.tensor(*dt_bias)?,
+                    AXES,
+                    batch,
+                    state,
+                    layer,
+                    field,
+                )
+                .map_err(fail)?;
+                self.bind(*out, core)?;
+                Ok(Vec::new())
+            }
+
             _ => Err(format!(
                 "no kernel of the base covers `{key}` with {} arguments of these kinds",
                 arguments.len()
@@ -537,6 +896,43 @@ impl Host for TensorHost {
             loader
                 .root()
                 .get(stored.shape.clone(), name)
+                .map_err(|error| format!("loading `{name}`: {error}"))
+        })?;
+
+        Ok(self.tensors.adopt(Slot::Bound(tensor)))
+    }
+
+    fn checkpoint_select(
+        &mut self,
+        _checkpoint: u32,
+        name: &str,
+        selection: &[(u32, Vec<(u64, u64)>)],
+    ) -> Result<u32, String> {
+        let tensor = self.opened(format!("{name}{selection:?}"), |loader| {
+            let stored = loader
+                .checkpoint()
+                .tensor(name)
+                .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+            let (shape, blocks) = selected(stored.shape.dims(), selection)
+                .map_err(|problem| format!("selecting `{name}`: {problem}"))?;
+            let shape = Shape::from(shape);
+            let parts = blocks
+                .into_iter()
+                .map(|block| (name.to_owned(), block))
+                .collect();
+
+            loader
+                .root()
+                .load(
+                    name,
+                    &WeightSource::Blocks {
+                        parts,
+                        shape: shape.clone(),
+                    },
+                    WeightLayout::ROW_MAJOR,
+                    &shape,
+                    false,
+                )
                 .map_err(|error| format!("loading `{name}`: {error}"))
         })?;
 
@@ -619,6 +1015,96 @@ fn whole(mesh: &DeviceMesh) -> Result<(), String> {
     }
 }
 
+/// The extents of the entries `selection` names of a tensor of extents `dims`, and the blocks
+/// of the tensor that hold them in row-major order ([`WeightSource::Blocks`]): along each axis
+/// the selection lists, its runs `(start, length)` in their order, every other axis whole.
+///
+/// A block is rows of the second-to-last axis, each a run of the last: the last axis is read
+/// whole or in one run, and the axes before the second-to-last one entry at a time.
+///
+/// # Errors
+///
+/// An axis the tensor does not have or names twice, a run outside its extent, or several runs
+/// of the last axis.
+fn selected(
+    dims: &[usize],
+    selection: &[(u32, Vec<(u64, u64)>)],
+) -> Result<(Vec<usize>, Vec<PartBlock>), String> {
+    let rank = dims.len();
+    let mut runs: Vec<Vec<(u64, u64)>> = dims
+        .iter()
+        .map(|extent| vec![(0, *extent as u64)])
+        .collect();
+    let mut named = BTreeSet::new();
+    for (axis, listed) in selection {
+        let axis = *axis as usize;
+        if axis >= rank || !named.insert(axis) {
+            return Err(format!(
+                "axis {axis} of a tensor of {rank} axes, or named twice"
+            ));
+        }
+        if let Some((start, len)) = listed
+            .iter()
+            .find(|(start, len)| start + len > dims[axis] as u64)
+        {
+            return Err(format!(
+                "entries {start}..{} of {}",
+                start + len,
+                dims[axis]
+            ));
+        }
+        runs[axis] = listed.clone();
+    }
+
+    let extents: Vec<usize> = runs
+        .iter()
+        .map(|axis| axis.iter().map(|(_, len)| *len as usize).sum())
+        .collect();
+    let &[(column, columns)] = runs.last().map_or(&[][..], Vec::as_slice) else {
+        return Err("the last axis is read whole or in one run".to_owned());
+    };
+
+    // Each axis's stride in elements of the stored tensor, row-major.
+    let mut strides = vec![1u64; rank];
+    for axis in (0..rank.saturating_sub(1)).rev() {
+        strides[axis] = strides[axis + 1] * dims[axis + 1] as u64;
+    }
+    let row_stride = dims[rank - 1] as u64;
+
+    // The entries of every axis before the second-to-last one, enumerated in row-major order;
+    // a vector's one axis is its last, read as one row.
+    let outer = rank.saturating_sub(2);
+    let mut offsets = vec![0u64];
+    for axis in 0..outer {
+        let stride = strides[axis];
+        offsets = offsets
+            .iter()
+            .flat_map(|offset| {
+                runs[axis].iter().flat_map(move |(start, len)| {
+                    (*start..start + len).map(move |entry| offset + entry * stride)
+                })
+            })
+            .collect();
+    }
+    let rows: Vec<(u64, u64)> = match rank {
+        1 => vec![(0, 1)],
+        _ => runs[rank - 2].clone(),
+    };
+
+    let blocks = offsets
+        .iter()
+        .flat_map(|offset| {
+            rows.iter().map(move |(start, len)| PartBlock {
+                start: offset + start * row_stride + column,
+                rows: *len,
+                columns,
+                row_stride,
+            })
+        })
+        .collect();
+    Ok((extents, blocks))
+}
+
 /// A model's instance over extents alone: a tensor is its extents and element type, a
 /// checkpoint's tensor is what its header states, and the base's kernels compute nothing but
 /// what the forward shows of the keys and values it writes, its embeddings and its logits.
@@ -627,11 +1113,20 @@ pub(crate) struct ShapeHost {
     checkpoint: nn::Checkpoint,
     /// Each attention layer's keys, `[tokens, kv_heads, head_dim]` and their element type, by
     /// the layer's index in its context.
-    pub(crate) keys: std::collections::BTreeMap<usize, (Vec<usize>, DType)>,
+    pub(crate) keys: BTreeMap<usize, (Vec<usize>, DType)>,
     /// The embedding table's `[vocabulary, hidden]` and element type.
     pub(crate) embedding: Option<(Vec<usize>, DType)>,
     /// The vocabulary the logits span.
     pub(crate) vocabulary: Option<usize>,
+    /// What the forward wrote of each overwritten context, by the context's name: each of its
+    /// layers' fields, by the layer's index in the context, in the order the forward's calls
+    /// wrote them.
+    pub(crate) states: BTreeMap<String, BTreeMap<usize, Vec<StateField>>>,
+    /// The experts of each routed block the forward's top-k selected over.
+    pub(crate) experts: BTreeSet<usize>,
+    /// The contexts lent to the forward in progress: the handle of the half a package writes
+    /// each through, and its name.
+    contexts: Vec<(u32, String)>,
 }
 
 impl ShapeHost {
@@ -640,10 +1135,44 @@ impl ShapeHost {
         Self {
             tensors: Handles::new(),
             checkpoint,
-            keys: std::collections::BTreeMap::new(),
+            keys: BTreeMap::new(),
             embedding: None,
             vocabulary: None,
+            states: BTreeMap::new(),
+            experts: BTreeSet::new(),
+            contexts: Vec::new(),
         }
+    }
+
+    /// Lends the halves of a context named `name` for the call in progress: `(past, present)`,
+    /// the handles of what earlier steps wrote and of what this one writes.
+    pub(crate) fn lend_context(&mut self, name: &str) -> (u32, u32) {
+        let past = self.lend(&[0], DType::U8);
+        let present = self.lend(&[0], DType::U8);
+        self.contexts.push((present, name.to_owned()));
+        (past, present)
+    }
+
+    /// Records `field` of layer `layer` of the overwritten context the package writes through
+    /// `present`.
+    fn write_state(&mut self, present: u32, layer: u64, field: StateField) -> Result<(), String> {
+        let name = self
+            .contexts
+            .iter()
+            .find(|(handle, _)| *handle == present)
+            .map(|(_, name)| name.clone())
+            .ok_or_else(|| format!("tensor {present} is the half of no context"))?;
+        let fields = self
+            .states
+            .entry(name)
+            .or_default()
+            .entry(layer as usize)
+            .or_default();
+        match fields.iter().position(|kept| kept.name == field.name) {
+            Some(index) => fields[index] = field,
+            None => fields.push(field),
+        }
+        Ok(())
     }
 
     /// Lends a tensor of `shape` and `dtype` for the call in progress.
@@ -653,6 +1182,7 @@ impl ShapeHost {
 
     /// Ends the handles lent for the call that returned.
     pub(crate) fn end_call(&mut self) {
+        self.contexts.clear();
         self.tensors.end_call();
     }
 
@@ -682,6 +1212,22 @@ impl Host for ShapeHost {
         let shaped = (stored.shape.dims().to_vec(), stored.dtype);
 
         Ok(self.tensors.adopt(shaped))
+    }
+
+    fn checkpoint_select(
+        &mut self,
+        _checkpoint: u32,
+        name: &str,
+        selection: &[(u32, Vec<(u64, u64)>)],
+    ) -> Result<u32, String> {
+        let stored = self
+            .checkpoint
+            .tensor(name)
+            .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+        let (shape, _) = selected(stored.shape.dims(), selection)
+            .map_err(|problem| format!("selecting `{name}`: {problem}"))?;
+
+        Ok(self.tensors.adopt((shape, stored.dtype)))
     }
 
     fn tensor_shape(&mut self, tensor: u32) -> Result<Vec<u64>, String> {
@@ -763,6 +1309,91 @@ impl Host for ShapeHost {
             }
             ("vocab_unpad", [_, Argument::Integer(vocabulary), _]) => {
                 self.vocabulary = Some(*vocabulary as usize);
+                Ok(Vec::new())
+            }
+
+            // A view laid out again, and a gated product, are of the extents of what they read.
+            ("contiguous", [Argument::Read(x), Argument::Output])
+            | ("act_and_mul", [_, Argument::Read(x), _, _, Argument::Output]) => {
+                let shaped = self.shaped(*x)?.clone();
+                Ok(vec![self.tensors.adopt(shaped)])
+            }
+
+            ("topk_softmax", [Argument::Read(scores), ..]) => {
+                let experts = self.shaped(*scores)?.0.get(1).copied().unwrap_or(0);
+                self.experts.insert(experts);
+                Ok(Vec::new())
+            }
+
+            // The window of a convolution's last inputs: the inputs before a token, `[width −
+            // 1, channels]` in the inputs' type.
+            (
+                "causal_conv1d",
+                [
+                    Argument::Read(x),
+                    Argument::Read(weight),
+                    _,
+                    _,
+                    Argument::Write(present),
+                    Argument::Integer(layer),
+                    _,
+                ],
+            ) => {
+                let (inputs, element) = self.shaped(*x)?.clone();
+                let (taps, _) = self.shaped(*weight)?.clone();
+                let (&[_, channels], &[_, width]) = (inputs.as_slice(), taps.as_slice()) else {
+                    return Err(format!(
+                        "{key}: inputs of {inputs:?} and taps of {taps:?}, [tokens, channels] \
+                         and [channels, width] expected"
+                    ));
+                };
+                let history = width.saturating_sub(1);
+                let field = StateField {
+                    name: WINDOW,
+                    dtype: element,
+                    dims: vec![history, channels],
+                    stepwise: false,
+                    rows: StateRows::Window { history },
+                };
+                self.write_state(*present, *layer, field)?;
+                Ok(Vec::new())
+            }
+
+            // A delta rule's matrices: one FP32 `key_dim × value_dim` matrix a value head.
+            (
+                "gated_delta_rule",
+                [
+                    Argument::Read(query),
+                    _,
+                    Argument::Read(value),
+                    ..,
+                    Argument::Write(present),
+                    Argument::Integer(layer),
+                    _,
+                ],
+            ) => {
+                let (queries, _) = self.shaped(*query)?.clone();
+                let (values, _) = self.shaped(*value)?.clone();
+                let (&[_, _, key_dim], &[_, heads, value_dim]) =
+                    (queries.as_slice(), values.as_slice())
+                else {
+                    return Err(format!(
+                        "{key}: queries of {queries:?} and values of {values:?}, [tokens, heads, \
+                         dim] expected"
+                    ));
+                };
+                let dims = match AXES {
+                    StateAxes::KeyValue => vec![heads, key_dim, value_dim],
+                    StateAxes::ValueKey => vec![heads, value_dim, key_dim],
+                };
+                let field = StateField {
+                    name: MATRICES,
+                    dtype: DType::F32,
+                    dims,
+                    stepwise: false,
+                    rows: StateRows::Whole,
+                };
+                self.write_state(*present, *layer, field)?;
                 Ok(Vec::new())
             }
             // Every other kernel writes tensors whose extents the package declared.

@@ -52,6 +52,18 @@ pub trait Host: Send + 'static {
         Err(self.absent("checkpoint_tensor"))
     }
 
+    /// The entries of the checkpoint's tensor `name` that `selection` names: along each axis
+    /// it lists, its runs `(start, length)` in their order, every other axis whole.
+    fn checkpoint_select(
+        &mut self,
+        checkpoint: u32,
+        name: &str,
+        selection: &[(u32, Vec<(u64, u64)>)],
+    ) -> Result<u32, String> {
+        let _ = (checkpoint, name, selection);
+        Err(self.absent("checkpoint_select"))
+    }
+
     /// The extents of `tensor`.
     fn tensor_shape(&mut self, tensor: u32) -> Result<Vec<u64>, String> {
         let _ = tensor;
