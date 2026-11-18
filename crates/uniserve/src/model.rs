@@ -173,6 +173,18 @@ impl Outputs {
         self.tokens.as_ref()
     }
 
+    /// The commit flags, when the function stated them.
+    pub fn committed(&self) -> Option<&Tensor> {
+        self.commit.as_ref()
+    }
+
+    /// Every named output, in the order the function stated them.
+    pub fn outputs(&self) -> impl Iterator<Item = (&str, &Tensor)> {
+        self.named
+            .iter()
+            .map(|(name, tensor)| (name.as_ref(), tensor))
+    }
+
     /// Adds the last hidden state of every token, for a model that wraps this one.
     pub fn hidden(mut self, hidden: Tensor) -> Self {
         self.hidden = Some(hidden);

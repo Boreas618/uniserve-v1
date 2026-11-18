@@ -17,7 +17,7 @@
 
 mod host;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -28,8 +28,9 @@ use service::lock;
 use tensor::{DType, Tensor};
 use uniserve::context::Context;
 use uniserve::mesh::{DeviceMesh, Split};
+use uniserve::model::Outputs;
 
-use host::{Lent, ShapeHost, Stated, TensorHost};
+use host::{Select, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
 const MODEL: &str = "Model";
@@ -38,10 +39,6 @@ const MODEL: &str = "Model";
 const OPEN: u32 = 0;
 const STATE: u32 = 1;
 const FORWARD: u32 = 3;
-
-/// The handles of a forward's outputs: the chosen tokens, the commit flags, the last hidden
-/// states and the named outputs.
-type Handed = (Option<u32>, Option<u32>, Option<u32>, Vec<(String, u32)>);
 
 /// A rank that holds every part of every tensor.
 const WHOLE: DeviceMesh = DeviceMesh {
@@ -180,18 +177,36 @@ pub(crate) fn serves(
 /// The model `module` registers for `architecture`, opened on this rank over `loader`'s
 /// weights.
 ///
+/// The model is first opened over extents alone, whose forward of one token states what the
+/// base lays out before it computes: each attention layer's keys and values, the hidden width,
+/// the element type and the vocabulary ([`ShapeHost`]). The base lays out one appended context
+/// of every layer's keys and values.
+///
 /// # Errors
 ///
 /// A module that registers no model for the architecture, an instance that fails, a split of
 /// the model (a package's model is served whole on one rank), or a forward that states another
-/// cache than the one context of keys and values the base lays out today.
+/// cache than that context.
 pub(crate) fn load(
     module: &Module,
     architecture: &str,
     checkpoint: &nn::Checkpoint,
     loader: &WeightLoader<'_>,
 ) -> nn::Result<Arc<dyn TextModel>> {
-    let facts = state(module, architecture, checkpoint)?;
+    let opened = nn::Checkpoint::open(checkpoint.root())?;
+    let mut shapes =
+        Instance::new(module, ShapeHost::new(opened), Budget::MODEL).map_err(refused)?;
+    let contexts = forward_one_token(&mut shapes, architecture)?;
+    let host = shapes.host();
+
+    let (table, dtype) = host
+        .embedding
+        .clone()
+        .ok_or_else(|| refused("its forward embeds no tokens"))?;
+    let vocabulary = host
+        .vocabulary
+        .ok_or_else(|| refused("its forward computes no logits over a vocabulary"))?;
+    let cache = cache(&host.keys, &contexts)?;
 
     let mut instance = Instance::new(
         module,
@@ -202,32 +217,26 @@ pub(crate) fn load(
 
     // SAFETY: the loader outlives the `open` below, after which the lending ends.
     unsafe { instance.host_mut().lend_loader(loader) };
-    let opened = instance.call::<_, u64>(MODEL, architecture, OPEN, &(1u32, WHOLE));
+    let model = instance.call::<_, u64>(MODEL, architecture, OPEN, &(1u32, WHOLE));
     instance.host_mut().end_lending();
 
     Ok(Arc::new(PackageModel {
-        model: opened.map_err(refused)?,
+        model: model.map_err(refused)?,
         architecture: architecture.to_owned(),
         instance: Mutex::new(instance),
-        facts,
+        hidden: table.get(1).copied().unwrap_or(0) as u32,
+        vocabulary: vocabulary as u32,
+        dtype,
+        cache,
     }))
 }
 
-/// What the base allocates for a model before it computes: read from the model's forward of one
-/// token over extents alone.
-#[derive(Clone, Debug)]
-struct Facts {
-    hidden: u32,
-    vocabulary: u32,
-    dtype: DType,
-    cache: CacheShape,
-}
-
-/// Opens the model over extents and runs its forward of one token: the [`Facts`] it states.
-fn state(module: &Module, architecture: &str, checkpoint: &nn::Checkpoint) -> nn::Result<Facts> {
-    let opened = nn::Checkpoint::open(checkpoint.root())?;
-    let mut instance =
-        Instance::new(module, ShapeHost::new(opened), Budget::MODEL).map_err(refused)?;
+/// Opens the model in `instance`, over extents, and runs its forward of one token: the
+/// contexts it declares.
+fn forward_one_token(
+    instance: &mut Instance<ShapeHost>,
+    architecture: &str,
+) -> nn::Result<Vec<(String, Context)>> {
     let model: u64 = instance
         .call(MODEL, architecture, OPEN, &(1u32, WHOLE))
         .map_err(refused)?;
@@ -255,7 +264,7 @@ fn state(module: &Module, architecture: &str, checkpoint: &nn::Checkpoint) -> nn
             )
         })
         .collect();
-    let forward: Result<Handed, _> = instance.call(
+    let forward: Result<Outputs, _> = instance.call(
         MODEL,
         architecture,
         FORWARD,
@@ -264,23 +273,17 @@ fn state(module: &Module, architecture: &str, checkpoint: &nn::Checkpoint) -> nn
     instance.host_mut().end_call();
     forward.map_err(refused)?;
 
-    facts(&instance.host().stated, &contexts)
+    Ok(contexts)
 }
 
-/// The facts a forward stated, checked against the contexts the model declared: the base lays
-/// out one appended context of every attention layer's keys and values.
-fn facts(stated: &Stated, contexts: &[(String, Context)]) -> nn::Result<Facts> {
-    let (table, dtype) = stated
-        .embedding
-        .clone()
-        .ok_or_else(|| refused("its forward embeds no tokens"))?;
-    let vocabulary = stated
-        .vocabulary
-        .ok_or_else(|| refused("its forward computes no logits over a vocabulary"))?;
-    let hidden = table.get(1).copied().unwrap_or(0);
-
-    let layers = stated.keys.len();
-    let Some(key) = stated.keys.values().next() else {
+/// The cache the keys `keys` a forward wrote state, checked against the contexts the model
+/// declared: one appended context of every attention layer's keys and values.
+fn cache(
+    keys: &BTreeMap<usize, (Vec<usize>, DType)>,
+    contexts: &[(String, Context)],
+) -> nn::Result<CacheShape> {
+    let layers = keys.len();
+    let Some((key, dtype)) = keys.values().next() else {
         return Err(refused("its forward attends over no keys"));
     };
     let &[_, kv_heads, head_dim] = key.as_slice() else {
@@ -288,15 +291,13 @@ fn facts(stated: &Stated, contexts: &[(String, Context)]) -> nn::Result<Facts> {
             "its keys are {key:?}, not [tokens, heads, head_dim]"
         )));
     };
-    if stated.keys.values().any(|other| other != key) || stated.keys.keys().copied().ne(0..layers) {
+    if keys.values().any(|other| other.0 != *key) || keys.keys().copied().ne(0..layers) {
         return Err(refused(
             "its attention layers write keys of different shapes or indices",
         ));
     }
 
-    let element = stated
-        .key_dtype
-        .unwrap_or(dtype)
+    let element = dtype
         .size_in_bytes()
         .ok_or_else(|| refused("its keys are of an element type of no whole bytes"))?;
     let written = layers * 2 * kv_heads * head_dim * element;
@@ -311,16 +312,11 @@ fn facts(stated: &Stated, contexts: &[(String, Context)]) -> nn::Result<Facts> {
         }
     }
 
-    Ok(Facts {
-        hidden: hidden as u32,
-        vocabulary: vocabulary as u32,
-        dtype,
-        cache: CacheShape {
-            layers: layers as u32,
-            kv_heads: kv_heads as u32,
-            head_dim: head_dim as u32,
-            index_keys: None,
-        },
+    Ok(CacheShape {
+        layers: layers as u32,
+        kv_heads: kv_heads as u32,
+        head_dim: head_dim as u32,
+        index_keys: None,
     })
 }
 
@@ -331,7 +327,10 @@ struct PackageModel {
     /// The opened model's handle in the instance.
     model: u64,
     architecture: String,
-    facts: Facts,
+    hidden: u32,
+    vocabulary: u32,
+    dtype: DType,
+    cache: CacheShape,
 }
 
 impl PackageModel {
@@ -342,14 +341,9 @@ impl PackageModel {
         ids: &Tensor,
         sampling: &Tensor,
         cache: &[KvCache],
-        sample: &mut dyn FnMut(&Tensor) -> nn::Result<Tensor>,
+        select: &mut Select<'_>,
     ) -> nn::Result<(Tensor, Tensor)> {
         let mut instance = lock(&self.instance);
-        let mut lent = Lent {
-            batch,
-            cache,
-            sample,
-        };
 
         let host = instance.host_mut();
         let inputs = [
@@ -367,30 +361,31 @@ impl PackageModel {
             host.lend(batch.slot_mapping.clone()),
         )];
 
-        // SAFETY: `lent` outlives the forward below, after which the lending ends.
-        unsafe { host.lend_step(&mut lent) };
-        let forward: Result<Handed, _> = instance.call(
+        // SAFETY: the batch, the cache and the selection outlive the forward below, after which
+        // the lending ends.
+        unsafe { host.lend_step(batch, cache, select) };
+        let forward: Result<Outputs, _> = instance.call(
             MODEL,
             &self.architecture,
             FORWARD,
             &(self.model, "forward", 0u32, inputs, contexts),
         );
         let host = instance.host_mut();
-        let outputs = forward
-            .map_err(refused)
-            .and_then(|(tokens, _, hidden, named)| {
-                let take = |host: &mut TensorHost, handle: Option<u32>, what: &str| {
-                    handle
-                        .ok_or_else(|| refused(format!("its forward stated no {what}")))
-                        .and_then(|handle| host.take(handle).map_err(refused))
-                };
-                let chosen = take(host, tokens, "tokens")?;
-                let hidden = take(host, hidden, "hidden states")?;
-                for (_, handle) in named {
-                    host.take(handle).map_err(refused)?;
-                }
-                Ok((hidden, chosen))
-            });
+        let outputs = forward.map_err(refused).and_then(|outputs| {
+            // The base holds every output from here on: the ones it reads, and the ones it
+            // releases.
+            let take = |host: &mut TensorHost, tensor: Option<&uniserve::tensor::Tensor>, what| {
+                tensor
+                    .ok_or_else(|| refused(format!("its forward stated no {what}")))
+                    .and_then(|tensor| host.take(tensor.handle()).map_err(refused))
+            };
+            let chosen = take(host, outputs.chosen(), "tokens")?;
+            let hidden = take(host, outputs.last_hidden(), "hidden states")?;
+            for (_, tensor) in outputs.outputs() {
+                host.take(tensor.handle()).map_err(refused)?;
+            }
+            Ok((hidden, chosen))
+        });
         host.end_lending();
 
         outputs
@@ -431,27 +426,27 @@ impl CausalLm for PackageModel {
         ids: &Tensor,
         sampling: &Tensor,
         cache: &[KvCache],
-        sample: &mut dyn FnMut(&Tensor) -> nn::Result<Tensor>,
+        select: &mut dyn FnMut(&Tensor) -> nn::Result<Tensor>,
     ) -> Option<nn::Result<(Tensor, Tensor)>> {
-        Some(self.forward(batch, ids, sampling, cache, sample))
+        Some(self.forward(batch, ids, sampling, cache, select))
     }
 }
 
 impl TextModel for PackageModel {
     fn hidden(&self) -> u32 {
-        self.facts.hidden
+        self.hidden
     }
 
     fn vocabulary(&self) -> u32 {
-        self.facts.vocabulary
+        self.vocabulary
     }
 
     fn dtype(&self) -> DType {
-        self.facts.dtype
+        self.dtype
     }
 
     fn cache(&self) -> CacheShape {
-        self.facts.cache
+        self.cache
     }
 
     fn state_layers(&self) -> Vec<StateShape> {
