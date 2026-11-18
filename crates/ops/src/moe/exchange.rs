@@ -306,19 +306,36 @@ pub struct TransportShape {
 impl TransportShape {
     /// The arguments of a launch in `mode` over a transport of this shape that sends no row: what
     /// resolves the kernel whose module creates the transport and launches over it
-    /// ([`Transport::module`]).
+    /// ([`Transport::module`]). A fused launch states a layer whose addresses are null, which
+    /// no kernel reads for no row.
     #[must_use]
     pub fn args(&self, mode: Mode) -> ExchangeArgs {
+        let layer = FusedLayer {
+            up_gate: std::ptr::null(),
+            up_gate_scales: std::ptr::null(),
+            down: std::ptr::null(),
+            down_scales: std::ptr::null(),
+            up_gate_alpha: std::ptr::null(),
+            down_alpha: std::ptr::null(),
+            gated_scale: std::ptr::null(),
+            up_gate_scale_bytes: 0,
+            down_scale_bytes: 0,
+        };
+        // Views of no row, of the extents and element types a launch's views have.
+        let empty = |dtype, width: u32| {
+            Operand::new(DevicePtr::from_address(0), dtype, &[0, u64::from(width)])
+        };
+        let (hidden, top) = (self.hidden, self.top);
         ExchangeArgs {
             transport: None,
             mode,
             tokens: 0,
-            state: Operand::unread(),
-            ids: Operand::unread(),
-            weights: Operand::unread(),
+            state: empty(self.dtype, hidden),
+            ids: empty(DType::U32, top),
+            weights: empty(DType::F32, top),
             live: None,
-            out: Operand::unread(),
-            fused: None,
+            out: empty(self.dtype, hidden),
+            fused: (mode == Mode::Fused).then_some(layer),
             hidden: self.hidden,
             intermediate: self.intermediate,
             top: self.top,
