@@ -86,7 +86,7 @@ def _philox_words(counter0, counter1, stage, draw, k0, k1):
     return word0, word1
 
 
-# Every integer argument is a launch word, read at run time as the launch table compiles it:
+# Every integer argument is a launch word, read at run time as the kernel compiles it:
 # a JIT launch must not fold a word equal to 1 into a constant, which leaves no tensor to cast.
 @triton.jit(do_not_specialize=["elements", "stage", "draw", "key", "offset"])
 def _philox_noise_kernel(
@@ -103,7 +103,7 @@ def _philox_noise_kernel(
 ):
     """Store one block of noise, addressed by rows or by the flattened buffer.
 
-    ``ROWS`` is the descriptor's key source, and the two forms are two programs:
+    ``ROWS`` is where the key comes from, and the two forms are two programs:
 
     * ``ROWS``: grid ``(rows, ceil(elements / BLOCK))``, each program one row's block, the key
       read from ``keys[row]``, and the element index the column within the row;
@@ -145,8 +145,10 @@ def _philox_noise_kernel(
         second = (word1 >> _UNIFORM_SHIFT).to(tl.float32) * _UNIFORM_SCALE
         radius = tl.sqrt(-2.0 * tl.log(1.0 - first))
         angle = _TURN * second
+        # The half of the pair is the stream element's, so a draw at an odd offset starts with
+        # the sine of its first word.
         value = tl.where(
-            lanes % 2 == 0, radius * tl.cos(angle), radius * tl.sin(angle)
+            stream % 2 == 0, radius * tl.cos(angle), radius * tl.sin(angle)
         )
     else:
         value = first
@@ -159,12 +161,3 @@ def _philox_noise_kernel(
         mask=live,
     )
 
-
-def derive(fields, parameters, target):
-    """Where the draw's key comes from, for the launch table.
-
-    ``rows`` is whether each row of the buffer reads its own key: the operator
-    names ``source = scalar`` for the one-key form and nothing for the per-row
-    form, which is the default.
-    """
-    return {"rows": "source" not in fields}

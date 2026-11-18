@@ -13,6 +13,8 @@ publish = false
 # What a module's key is computed against, which the process's base states.
 compile.workspace = true
 ops.workspace = true
+# A device address a launch passes that is no operand of the call, such as an absent table's.
+platform.workspace = true
 # The element type of an operand, which a kernel compiles for.
 tensor.workspace = true
 
@@ -23,7 +25,6 @@ cbindgen.workspace = true
 expect-test.workspace = true
 # The device checks run the layers' functions on device tensors and compare them with the CPU's.
 nn.workspace = true
-platform.workspace = true
 
 [lints]
 workspace = true

@@ -412,7 +412,7 @@ fn a_draw_is_a_function_of_the_seed_and_the_element_alone() {
 }
 
 #[test]
-fn a_draw_states_its_distribution_and_its_key_source() {
+fn a_draw_of_any_raster_resolves_the_noise_kernel() {
     let (drawn, Recording { launches, .. }) = record(&[], || {
         // A latent arrives as a four-axis raster and is drawn through its folded rows.
         functional::philox_normal(&meta((24, 37, 48, 84), DType::F32), 7, 0, 0, 0)?;
@@ -422,18 +422,7 @@ fn a_draw_states_its_distribution_and_its_key_source() {
     drawn.unwrap();
     assert_eq!(
         launches,
-        [
-            (
-                "philox_noise",
-                "dtype_f32_block_1024_kind_normal_source_scalar"
-            ),
-            (
-                "philox_noise",
-                "dtype_f32_block_1024_kind_normal_source_scalar"
-            ),
-            ("philox_noise", "dtype_bf16_block_1024_kind_normal"),
-        ]
-        .map(|(operator, key)| (operator, key.to_owned()))
+        [("philox_noise", "philox_noise"); 3].map(|(operator, key)| (operator, key.to_owned()))
     );
 
     let (refused, _) = record(&[], || {
