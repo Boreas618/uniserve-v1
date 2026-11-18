@@ -38,7 +38,7 @@ The Build Server is the run's, so the module installs the serving packages
 it replaced again when it ends: their latest revisions are then the tree's
 kernels, which every later deployment of the run serves.
 
-The admin surface is the admin socket's: `PUT /admin/policy`, answered once
+The admin surface is the admin socket's: `uniserve serve` run again, answered once
 the change committed or ended, and the observation store (`/admin/query`):
 the `log` events of source `update`, whose fields are the update as it
 entered each phase, its `phase` among them, and the gauge
@@ -269,8 +269,8 @@ def traffic(server: Server) -> Iterator[Traffic]:
         loop.stop()
 
 
-def _reapply(server: Server) -> httpx.Response:
-    """``PUT /admin/policy`` of the deployment's current package, unchanged:
+def _reapply(server: Server) -> admin.Applied:
+    """The deployment's current package run again, unchanged:
     the write resolves `latest` anew, so the revisions the Build Servers
     installed since the current revision are a generation update.
     """  # noqa: D205
@@ -465,8 +465,8 @@ def test_a_rollback_restores_the_previous_generation(
     assert update["phase"] == "rolled_back", update
     assert update["failure"]["kind"] == "throughput_regression", update
     # The change answers with the reason it did not converge.
-    assert response.status_code == 409, response.text
-    assert "throughput_regression" in response.text, response.text
+    assert response.code != 0, response.output
+    assert "throughput_regression" in response.output, response.output
 
     after = epoch_record(server)
     assert after.kernels == before.kernels, (
@@ -501,7 +501,7 @@ def test_a_wrong_kernel_is_refused_by_shadow_execution(
         response = _reapply(server)
     finally:
         resident.close()
-    assert response.status_code == 409, response.text
+    assert response.code != 0, response.output
     update = admin.wait_for_log(
         server,
         "update",

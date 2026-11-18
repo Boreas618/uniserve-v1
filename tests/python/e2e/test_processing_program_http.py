@@ -6,8 +6,8 @@ epoch's module set fixes (``worker_config.processing``). The case serves
 Qwen3-MoE on a program revision installed from a tree whose families omit
 Qwen3.5-MoE (``Qwen3_5MoeForConditionalGeneration``): a change to a checkpoint
 of that family, Qwen3.6-35B-A3B, is refused, its class unserved. The tree's
-own program, installed as a later revision, carries the family: ``PUT
-/admin/policy`` of the Qwen3.6 checkpoint with that revision starts the target
+own program, installed as a later revision, carries the family: ``uniserve
+serve`` run again of the Qwen3.6 checkpoint with that revision starts the target
 epoch beside the serving one, which runs every request it
 holds to its end (the checkpoints process requests otherwise), while every new
 request is processed by the target's program. Requests run against the
@@ -224,7 +224,7 @@ def test_a_later_program_serves_a_family_the_earlier_one_did_not(
                 server, {"worker_config": {"processing_revision": earlier}}
             )
         )
-        configured = admin.policy(server).config["worker_config"]
+        configured = admin.current(server).config["worker_config"]
         assert configured["processing_revision"] == earlier, configured
         refused = admin.change(
             server,

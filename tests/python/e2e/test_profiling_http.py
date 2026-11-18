@@ -4,7 +4,7 @@ Qwen3 serves on the GPU the module's lease holds:
 
 - The fence probes are always on: every decode step's span and its
   transformer layers' time reach the observation store's histogram, and
-  switching the probes off through ``PUT /admin/policy`` is a change at the
+  switching the probes off through ``uniserve serve`` run again is a change at the
   next step that stops them, until they are switched on again.
 - Sessions, which the package states (``[profiling_config.session]``),
   record their windows of decode steps into one file per worker, together
@@ -78,7 +78,7 @@ def served(module_deployments: Deployments) -> Iterator[Server]:
 
 def _change(server: Server, changes: dict[str, Any]) -> dict[str, Any]:
     """The revision record of `changes` applied over the deployment's
-    package (``PUT /admin/policy``), once the deployment converged to it.
+    package (``uniserve serve`` run again), once the deployment converged to it.
     """  # noqa: D205
     return admin.revision(admin.change(server, changes))
 

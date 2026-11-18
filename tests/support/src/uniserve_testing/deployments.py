@@ -1,7 +1,7 @@
 """The deployments an end-to-end case starts.
 
 A case asks the ``deployments`` fixture (``tests/python/e2e/conftest.py``)
-for a :class:`Deployments`, which writes each deployment's policy package
+for a :class:`Deployments`, which writes each deployment's package
 (:mod:`uniserve_testing.packages`) into the case's directory, starts it with
 ``uniserve serve <package>`` and stops it with the case:
 
@@ -277,7 +277,7 @@ class Deployments:
         return dict(self.settings.config)
 
     def config(self, name: str, config: Config) -> dict[str, Any]:
-        """The ``config.toml`` of the deployment `name` of the run whose own
+        """The options of the deployment `name` of the run whose own
         options are `config`: its Build Server over the run's store, with a
         package root of the case's own
         (:func:`uniserve_testing.builds.deployment_config`), and the run's
@@ -512,7 +512,12 @@ class Deployments:
             }
             package = f"{runtime}/{leader.package.name}"
             host.run("mkdir", "-p", package)
-            host.write(f"{package}/{packages.CONFIG}", packages.text(config))
+            host.write(
+                f"{package}/{packages.MANIFEST}",
+                packages.manifest(leader.package.name, config),
+            )
+            host.run("mkdir", "-p", f"{package}/src")
+            host.write(f"{package}/src/main.rs", packages.EMPTY_MAIN)
             declared = {
                 "XDG_RUNTIME_DIR": runtime,
                 "XDG_STATE_HOME": f"{runtime}/state",

@@ -15,7 +15,7 @@ that continues it:
   denoises the steps left;
 - by an epoch change whose denoising computes the same (a change of the
   room of the main process's media pool, ``worker_config.host_queue_depth``,
-  which starts a new epoch, applied with ``PUT /admin/policy``): the switch
+  which starts a new epoch, applied with ``uniserve serve`` run again): the switch
   promotes the target and drains the serving engine with the deadline of
   zero its package states (``update_config.drain_s``), which ends the
   request in flight at its next step boundary with its trajectory saved; the

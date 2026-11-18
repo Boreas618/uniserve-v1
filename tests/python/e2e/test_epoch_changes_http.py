@@ -3,8 +3,8 @@
 The target serves on trial until its trial lasted ``update_config.trial``,
 when it commits by itself, or until a fault on trial rolls it back.
 
-Qwen3-MoE streams a long greedy count. While it streams, ``PUT
-/admin/policy`` changes what only a new epoch executes: the target's engines
+Qwen3-MoE streams a long greedy count. While it streams, ``uniserve
+serve`` run again changes what only a new epoch executes: the target's engines
 start beside the serving ones on the same GPUs, open their sessions with the
 host's buffer pool, map the weights they share and park. The switch then lets
 both epochs step (``specs/updates.md`` §3.7): the target is promoted and
@@ -44,8 +44,8 @@ committed or rolled back, while the case reads the target on trial. A case
 that reads the trial serves with a trial of :data:`READ_TRIAL`, one whose
 target a fault rolls back with :data:`FAULT_TRIAL`, and one that reads
 nothing of the trial with :data:`SHORT_TRIAL`. What the tests check is what
-the admin API reports: ``PUT /admin/policy`` answers the revision the change
-converged to and ``GET /admin/policy`` states the configuration that serves;
+the admin API reports: ``uniserve serve`` run again answers the revision the change
+converged to and the current revision states the configuration that serves;
 the observation store (``/admin/query``) holds the update as it entered each
 phase (``log`` events of source ``update``), the main processes' states
 (``process`` events), the epoch replica 0 executes
@@ -293,7 +293,7 @@ class Trial:
 
     update: dict[str, Any]
     epoch: int
-    answer: Future[httpx.Response]
+    answer: Future[admin.Applied]
     after: int
     began: int
 
@@ -344,7 +344,7 @@ def _fault(server: Server, trial: Trial) -> dict[str, Any]:
     ).fields
     assert update["failure"]["kind"] in PROCESS_EXIT, update
     answer = trial.answer.result()
-    assert answer.status_code == 409, answer.text
+    assert answer.code != 0, answer.output
     return update
 
 
@@ -616,7 +616,7 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
             record = _committed(trial)
         print(f"committed: {json.dumps(record)}")
         assert _executing(server) == trial.epoch
-        configured = admin.policy(server).config["worker_config"]
+        configured = admin.current(server).config["worker_config"]
         assert (
             configured["processing_revision"]
             == change["worker_config"]["processing_revision"]
@@ -708,7 +708,7 @@ def test_a_resource_change_continues_requests_with_a_smaller_cache(
         streaming.wait_for(EARLY_TOKENS)
         epoch, streams = _change_under_traffic(server, streaming, changes)
         assert epoch != before
-        configured = admin.policy(server).config
+        configured = admin.current(server).config
         assert configured["mem_fraction_static"] == 0.8
         assert configured["device_config"]["queue_depth"] == 3
         assert configured["kv_cache_config"]["max_tokens"] == 32768
@@ -810,7 +810,7 @@ def test_a_change_of_layout_moves_device_memory_and_reaches_the_host_tier(
             assert found["host_hits"] == found["hits"], found
             _committed(trial)
 
-        configured = admin.policy(server).config
+        configured = admin.current(server).config
         assert configured["max_running_requests"] == 64, configured
         _released(server, trial.epoch, engines_before)
         streaming.join()

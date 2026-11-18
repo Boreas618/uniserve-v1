@@ -214,7 +214,7 @@ def deployment_socket(runtime: Path, deployment: str, service: str) -> Path:
 
 
 def deployment_config(run: BuildServer, packages: Path) -> dict[str, Any]:
-    """The options of a package's ``config.toml`` that state the Build Server
+    """The options of a package that state the Build Server
     of a deployment of the run whose server is `run`: the run's source tree,
     targets and limits, the run's store as a read-only store beside the ones
     the run's server reads, and `packages`, the case's own directory, as its
