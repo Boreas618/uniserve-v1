@@ -43,7 +43,7 @@ pub(crate) fn runner_options(
         buckets: catalog(config, &options.cuda_graph)?,
         candidates: options.max_logprobs,
         drafts: options.num_draft_tokens,
-        package: options.package.as_ref().map(std::path::PathBuf::from),
+        package: options.package.clone(),
     })
 }
 

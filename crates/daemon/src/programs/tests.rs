@@ -103,7 +103,7 @@ fn current(revision: u64, chunk: usize) -> Current {
     config.scheduler_config.chunked_prefill_size = NonZeroUsize::new(chunk);
     Current {
         revision,
-        package: Package::of(config, BTreeMap::new()).unwrap(),
+        package: Package::of("programs", config).unwrap(),
     }
 }
 

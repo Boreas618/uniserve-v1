@@ -1,8 +1,8 @@
-//! A policy package's `config.toml` as a [`Config`]: parsing it, the option paths it states, and
-//! printing a configuration back as the TOML a package carries.
+//! A package's options (`[package.metadata.uniserve]`) as a [`Config`]: parsing them, the option
+//! paths they state, and printing a configuration back as that table.
 //!
-//! The file is deserialized once, so every option is checked by its own type and an error names
-//! the option's path. An option the file does not state takes its default.
+//! The table is deserialized once, so every option is checked by its own type and an error names
+//! the option's path. An option the table does not state takes its default.
 
 use std::collections::BTreeSet;
 
@@ -11,7 +11,7 @@ use toml::{Table, Value};
 
 use super::Config;
 
-/// The configuration paths a package's `config.toml` states: every table and option it names,
+/// The configuration paths a package's options state: every table and option it names,
 /// rather than leaves at its default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stated(BTreeSet<String>);
@@ -76,22 +76,30 @@ fn deserialize_options<T: serde::de::DeserializeOwned>(tree: Table) -> anyhow::R
     })
 }
 
-/// The configuration `text`, a package's `config.toml`, states, with the paths it states.
+/// The configuration `text`, a table of options in TOML, states, with the paths it states.
 ///
 /// # Errors
 ///
 /// Fails when `text` is not TOML, or names an unknown option or a value its option does not
 /// take; the message names the option's path.
 pub fn parse(text: &str) -> anyhow::Result<(Config, Stated)> {
-    let tree = text
-        .parse::<Table>()
-        .context("parsing the package's config.toml")?;
+    let tree = text.parse::<Table>().context("parsing the options")?;
+    parse_table(tree)
+}
+
+/// The configuration the table of options `tree` states, with the paths it states.
+///
+/// # Errors
+///
+/// Fails when `tree` names an unknown option or a value its option does not take; the message
+/// names the option's path.
+pub fn parse_table(tree: Table) -> anyhow::Result<(Config, Stated)> {
     let stated = Stated::of(&tree);
     let config: Config = deserialize_options(tree)?;
     Ok((config, stated))
 }
 
-/// The configuration as the `config.toml` of a package: its non-default options, which read back
+/// The configuration as a package's table of options: its non-default options, which read back
 /// as the same configuration. Defaults stay unstated, so the options of another model family and
 /// of another rank layout are not read as stated ([`Stated`]).
 ///
@@ -267,7 +275,7 @@ role = \"prefill\"
                 "quantization.modules.mlp",
             ),
             ("host_identity = \"rank-0\"\n", "host_identity"),
-            ("model = \n", "config.toml"),
+            ("model = \n", "parsing the options"),
         ] {
             let error = parse(text).unwrap_err();
             assert!(format!("{error:#}").contains(named), "{text}: {error:#}");

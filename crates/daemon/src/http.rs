@@ -10,6 +10,7 @@
 //! `middleware`.
 
 pub(crate) mod admin;
+pub mod command;
 pub(crate) mod conn;
 pub(crate) mod handoff;
 pub(crate) mod listener;
@@ -148,7 +149,7 @@ pub(crate) fn create_instance() -> Result<service::Instance> {
 /// reports them in its readiness record (`ready`, [`service::State::Listening`]), so a caller
 /// learns the endpoints before the slow start, and then serves as its node ([`node::run`]): it
 /// applies the package as the deployment's start, from nothing or from the deployment's current
-/// revision (`crate::policy::revision`), and serves the deployment. The record that states
+/// revision (`crate::package::revision`), and serves the deployment. The record that states
 /// [`service::State::Serving`] follows the deployment's start.
 ///
 /// Another node runs only its daemon, which joins the leader's and supervises the node's
@@ -160,7 +161,7 @@ pub(crate) fn create_instance() -> Result<service::Instance> {
 /// state directory or a listener cannot be made, the daemon cannot start or fails, the
 /// deployment cannot start or fails to come down, or the server fails.
 pub async fn serve(
-    package: crate::policy::Package,
+    package: crate::package::Package,
     deployment: String,
     ready: Option<service::ReadyFd>,
     shutdown: CancellationToken,
@@ -174,8 +175,9 @@ pub async fn serve(
         return member(package.config, deployment, identity, ready, shutdown).await;
     }
 
-    let revisions =
-        crate::policy::revision::Revisions::open(crate::policy::revision::directory(&deployment)?)?;
+    let revisions = crate::package::revision::Revisions::open(
+        crate::package::revision::directory(&deployment)?,
+    )?;
     revisions.abandon()?;
     let revisions = Arc::new(revisions);
     let instance = create_instance()?;
@@ -232,6 +234,10 @@ async fn member(
     let runtime =
         service::RuntimeDirectory::of_user().context("finding the user's runtime directory")?;
     let options = config.daemon_options(&identity, instance.path(), runtime, &deployment);
+    // A command run on this node while it serves reaches this daemon, which names the leader
+    // that takes the deployment's next package.
+    let command = command::Listener::bind(&deployment)?;
+    command::serve_member(command, config.leader_host(), &shutdown);
     let start = Starting::new(options, None).context("failed to start this node's daemon")?;
     let Some(daemon) = node::start_daemon(start, &shutdown)
         .await
@@ -1036,7 +1042,7 @@ mod tests {
                 then: None,
             };
             let state = tempfile::tempdir()?;
-            let revisions = Arc::new(crate::policy::revision::Revisions::open(
+            let revisions = Arc::new(crate::package::revision::Revisions::open(
                 state.path().join("sim"),
             )?);
             let start = node::Start {

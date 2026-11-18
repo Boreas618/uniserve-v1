@@ -1,0 +1,62 @@
+
+[package]
+name = "minimax-h3-ulysses8-two-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The deployment's options.
+[package.metadata.uniserve]
+model = "FastVideo/FastVideo-FastH3-8-Step-V2"
+served_model_name = "FastH3"
+hosts = ["rank-1", "rank-2"]
+
+[[package.metadata.uniserve.worker_groups]]
+id = "model"
+ranks = ["rank-1/cuda:0-3", "rank-2/cuda:0-3"]
+queue_depth = 6
+
+[package.metadata.uniserve.worker_groups.blocks.transformer]
+sequence_parallel = { kind = "ulysses", ulysses_degree = 8, projection = "exchange" }
+
+[package.metadata.uniserve.worker_groups.blocks.text_encoder]
+tensor_parallel_size = 8
+
+[package.metadata.uniserve.worker_groups.blocks.video_decoder]
+distribution = "temporal_units"
+
+[package.metadata.uniserve.worker_groups.blocks.audio_decoder]
+distribution = "temporal_units"
+
+[package.metadata.uniserve.worker_groups.blocks.latent_encoder]
+distribution = "temporal_units"
+
+# The media blocks are placed on this group's CUDA ranks: the codecs encode and assemble on
+# the host inside the main process (the worker's `Media` lane), and a main process serves CUDA
+# devices only. `video_codec` takes one unit per rank (it states a temporal-unit distribution),
+# so each rank encodes the units of the requests it serves.
+[package.metadata.uniserve.worker_groups.blocks.video_codec]
+distribution = "temporal_units"
+
+
+# The muxer assembles a response's video and audio into one container. It runs on the leader's host,
+# which is where the deployment's read of a request's condition media happens too: a request served
+# by a rank of another host submits its media calls to that rank, and its mux has no runner there -
+# this file places media on the leader's host and states it here rather than on a `cpu` rank the
+# node refuses.
+[[package.metadata.uniserve.worker_groups]]
+id = "muxer"
+ranks = ["rank-1/cuda:0"]
+queue_depth = 6
+
+[package.metadata.uniserve.worker_groups.blocks.muxer]
+
+[[package.metadata.uniserve.worker_groups]]
+id = "reader"
+ranks = ["rank-1/cuda:0"]
+queue_depth = 6
+
+[package.metadata.uniserve.worker_groups.blocks.media_reader]
+
+# A deployment is a repository of its own, outside the UniServe workspace.
+[workspace]

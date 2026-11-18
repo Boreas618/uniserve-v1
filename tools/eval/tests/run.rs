@@ -10,7 +10,6 @@
 
 #![cfg(test)]
 
-use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -97,13 +96,12 @@ fn serve() -> SocketAddr {
     address
 }
 
-/// What the admin stand-in observed and answers: the `config.toml` of each
-/// package applied, and how many counter totals were read.
+/// What the admin stand-in answers: how many counter totals were read, and the
+/// file the stand-in executable records an applied package in.
 #[derive(Default)]
 struct Admin {
-    applied: Mutex<Vec<String>>,
-    applied_at: tokio::sync::Notify,
     totals_read: Mutex<u32>,
+    applied: PathBuf,
 }
 
 /// The wall clock in nanoseconds since the Unix epoch.
@@ -112,34 +110,6 @@ fn now_ns() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos() as i64)
         .unwrap_or_default()
-}
-
-/// `PUT /admin/policy`: the archive's `config.toml` is recorded, and the change
-/// converges at once.
-async fn apply(State(admin): State<Arc<Admin>>, body: Bytes) -> Response {
-    let mut archive = tar::Archive::new(body.as_ref());
-    let mut config = None;
-    for entry in archive.entries().expect("a tar archive") {
-        let mut entry = entry.expect("an archive entry");
-        if entry.path().expect("a path").as_ref() == Path::new("config.toml") {
-            let mut text = String::new();
-            entry.read_to_string(&mut text).expect("a text file");
-            config = Some(text);
-        }
-    }
-    let Some(config) = config else {
-        return Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .body(Body::from(r#"{"error": {"message": "no config.toml"}}"#))
-            .unwrap_or_default();
-    };
-    admin
-        .applied
-        .lock()
-        .expect("the stand-in's lock")
-        .push(config);
-    admin.applied_at.notify_waiters();
-    axum::Json(json!({"revision": 2, "result": "converged", "effect": "step"})).into_response()
 }
 
 /// `POST /admin/query`: the store's counter totals, which advance by three
@@ -183,14 +153,8 @@ async fn subscribe(State(admin): State<Arc<Admin>>, headers: HeaderMap) -> Respo
     assert_eq!(headers[header::ACCEPT], "text/event-stream");
     let stream = futures::stream::unfold(Some(admin), |admin| async move {
         let admin = admin?;
-        let applied = admin.applied_at.notified();
-        if admin
-            .applied
-            .lock()
-            .expect("the stand-in's lock")
-            .is_empty()
-        {
-            applied.await;
+        while !admin.applied.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let rows = json!([{
             "time": now_ns(), "kind": "log", "labels": {"source": "update", "update": "2"},
@@ -208,15 +172,17 @@ async fn subscribe(State(admin): State<Arc<Admin>>, headers: HeaderMap) -> Respo
 }
 
 /// Serves the admin stand-in on a Unix socket at `socket` from a thread of its
-/// own.
-fn serve_admin(socket: &Path) -> Arc<Admin> {
-    let admin = Arc::new(Admin::default());
+/// own; `applied` is where the stand-in executable records an applied package.
+fn serve_admin(socket: &Path, applied: &Path) -> Arc<Admin> {
+    let admin = Arc::new(Admin {
+        applied: applied.to_owned(),
+        ..Admin::default()
+    });
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     let listener = runtime
         .block_on(async { tokio::net::UnixListener::bind(socket) })
         .expect("the admin socket");
     let app = Router::new()
-        .route("/admin/policy", axum::routing::put(apply))
         .route("/admin/query", post(query).get(subscribe))
         .with_state(Arc::clone(&admin));
     std::thread::spawn(move || runtime.block_on(async move { axum::serve(listener, app).await }));
@@ -310,9 +276,10 @@ fn a_text_point_measures_every_row_and_writes_its_bundle() {
 }
 
 /// A timeline point on a server that reports its readiness record applies its
-/// change's package through the admin socket the record names, waits for the
-/// update's phase among the deployment's events, and reports how far the
-/// store's counters advanced in its window.
+/// change's package by running the server's executable again as `serve
+/// <package>`, waits for the update's phase among the deployment's events read
+/// through the admin socket the record names, and reports how far the store's
+/// counters advanced in its window.
 #[test]
 fn a_timeline_point_changes_and_observes_the_deployment_through_its_admin_socket() {
     let directory = tempfile::tempdir().expect("a scratch directory");
@@ -323,10 +290,29 @@ fn a_timeline_point_changes_and_observes_the_deployment_through_its_admin_socket
     )
     .expect("the rows are written");
     let package = directory.path().join("next");
-    std::fs::create_dir_all(package.join("programs")).expect("the package's directory");
-    std::fs::write(package.join("config.toml"), "paused = true\n").expect("the package's config");
+    std::fs::create_dir_all(&package).expect("the package's directory");
+    // The stand-in executable: served with `--ready-fd N` it writes the serving
+    // record there and serves; run again as `serve <package>` it records the
+    // package it was given and ends as a converged change does.
+    let applied = directory.path().join("applied");
+    let executable = directory.path().join("standin");
+    std::fs::write(
+        &executable,
+        format!(
+            "#!/bin/bash\nif [ \"$3\" = --ready-fd ]; then printf '%s\\n' \"$RECORD\" >&\"$4\"; \
+             exec sleep 600; fi\nprintf '%s\\n' \"$2\" >> {applied}\n\
+             echo 'uniserve: revision 2 converged (effect step, 0.1 s)'\n",
+            applied = applied.display()
+        ),
+    )
+    .expect("the stand-in is written");
+    std::fs::set_permissions(
+        &executable,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("the stand-in is executable");
     let socket: PathBuf = directory.path().join("admin.sock");
-    let admin = serve_admin(&socket);
+    let _admin = serve_admin(&socket, &applied);
     let address = serve();
 
     // The server's command writes its serving record on the descriptor the
@@ -341,7 +327,7 @@ fn a_timeline_point_changes_and_observes_the_deployment_through_its_admin_socket
 host = "127.0.0.1"
 port = {port}
 ready_fd = true
-command = ["bash", "-c", 'printf "%s\n" "$RECORD" >&"$2"; exec sleep 600', "standin"]
+command = ["{executable}", "serve", "start"]
 environment = {{ RECORD = '{record}' }}
 
 [benchmarks.timeline-standin]
@@ -357,7 +343,7 @@ metrics = {{ output_throughput = "higher" }}
 [[benchmarks.timeline-standin.changes]]
 name = "pause"
 at_s = 0.1
-policy = "next"
+package = "next"
 
 [[benchmarks.timeline-standin.changes]]
 name = "after-trial"
@@ -367,6 +353,7 @@ command = ["true"]
 "#,
         port = address.port(),
         rows = rows.display(),
+        executable = executable.display(),
     );
     std::fs::write(&config, text).expect("the profile is written");
     let output = directory.path().join("results");
@@ -389,13 +376,13 @@ command = ["true"]
     );
 
     assert_eq!(
-        *admin.applied.lock().expect("the stand-in's lock"),
-        ["paused = true\n"]
+        std::fs::read_to_string(&applied).expect("the package was applied"),
+        format!("{}\n", package.display())
     );
     let timeline: Value = serde_json::from_str(&timeline).expect("a JSON timeline");
     let changes = timeline["changes"].as_array().expect("the changes");
-    assert_eq!(changes[0]["status"], 200, "{timeline}");
-    assert_eq!(changes[0]["answer"]["result"], "converged", "{timeline}");
+    assert_eq!(changes[0]["returncode"], 0, "{timeline}");
+    assert!(changes[0].get("error").is_none(), "{timeline}");
     assert!(changes[1].get("error").is_none(), "{timeline}");
     let phase_at = timeline["events"]
         .as_array()

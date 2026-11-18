@@ -49,7 +49,7 @@ pub(crate) use self::routing::Router;
 pub(crate) use self::state::States;
 use crate::config::Config;
 use crate::observation::Store;
-use crate::policy::Package;
+use crate::package::Package;
 
 /// What a control program's call runs within ([`Budget::CONTROL`]).
 const CONTROL: Budget = Budget::CONTROL;

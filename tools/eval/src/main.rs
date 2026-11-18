@@ -613,6 +613,10 @@ async fn run(
         let admin_sockets = deployment.admin_sockets();
         let acting = Arc::new(load::Deployment {
             admin_socket: admin_sockets.first().cloned().flatten(),
+            executable: deployment
+                .launch()
+                .and_then(|launch| launch.command.first())
+                .map(PathBuf::from),
             pids: Arc::new(deployment.pid_reader()),
             working_directory: deployment
                 .launch()

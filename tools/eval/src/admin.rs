@@ -1,6 +1,6 @@
 //! A deployment's admin API, an HTTP/1.1 server on a Unix socket: the harness
-//! writes through `PUT /admin/policy` alone and observes through
-//! `/admin/query` alone (`docs/admin.md`).
+//! observes through `/admin/query` alone (`docs/admin.md`); it changes the
+//! deployment by running its command again (`load`).
 //!
 //! The observation store has two tables, `stats` (one metric value per time
 //! bucket) and `events` (one row per thing that happened); a statement is
@@ -17,8 +17,6 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 
-/// The route of the deployment's policy package.
-const POLICY: &str = "/admin/policy";
 /// The route of the observation store's queries.
 const QUERY: &str = "/admin/query";
 
@@ -118,75 +116,6 @@ pub async fn query(socket: &Path, sql: &str) -> Result<Vec<Value>> {
         Value::Array(rows) => Ok(rows),
         other => bail!("the query answered {other}, not an array of rows"),
     }
-}
-
-/// The tar archive of the policy package in `directory`, as `PUT
-/// /admin/policy` carries it: its `config.toml`, then every file under its
-/// `programs/`, by its path in the package. Nothing else of the directory is
-/// part of the package.
-///
-/// # Errors
-///
-/// When the directory holds no `config.toml` or a file cannot be read.
-pub fn archive(directory: &Path) -> Result<Vec<u8>> {
-    let mut builder = tar::Builder::new(Vec::new());
-    let config = directory.join("config.toml");
-    ensure!(
-        config.is_file(),
-        "{} holds no config.toml: it is no policy package",
-        directory.display()
-    );
-    builder
-        .append_path_with_name(&config, "config.toml")
-        .with_context(|| format!("archiving {}", config.display()))?;
-    let programs = directory.join("programs");
-    if programs.is_dir() {
-        builder
-            .append_dir_all("programs", &programs)
-            .with_context(|| format!("archiving {}", programs.display()))?;
-    }
-    builder
-        .into_inner()
-        .context("finishing the package archive")
-}
-
-/// What `PUT /admin/policy` answered: its status and its body, the revision's
-/// record when the change converged (200) or its successor converges the rest
-/// (202), else the reason it was refused or rolled back.
-#[derive(Debug, Clone)]
-pub struct Applied {
-    pub status: u16,
-    pub answer: Value,
-}
-
-/// Applies the policy package in `directory` to the deployment (`PUT
-/// /admin/policy`, with `?force=true` when `force`), answered once the change
-/// ended.
-///
-/// # Errors
-///
-/// When the package does not archive or the socket does not answer; a refused
-/// change is an answer.
-pub async fn apply(socket: &Path, directory: &Path, force: bool) -> Result<Applied> {
-    let body = archive(directory)?;
-    let path = if force {
-        format!("{POLICY}?force=true")
-    } else {
-        POLICY.to_owned()
-    };
-    let answer = exchange(
-        socket,
-        "PUT",
-        &path,
-        &[(hyper::header::CONTENT_TYPE.as_str(), "application/x-tar")],
-        body,
-    )
-    .await?;
-    let text = answer.text();
-    Ok(Applied {
-        status: answer.status,
-        answer: serde_json::from_str(&text).unwrap_or(Value::String(text)),
-    })
 }
 
 /// One message of a subscription: the id of the last event it covers and the

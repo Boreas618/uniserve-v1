@@ -31,7 +31,7 @@ use serde_json::Value;
 
 use scheduling::processing::{Family, Serving};
 
-pub use args::{Stated, parse, printed};
+pub use args::{Stated, parse, parse_table, printed};
 use proto::admin::{InFlight, PreviousEpoch, RollbackConfig};
 pub use proto::config::{
     ChatConfig, ChatTemplateContentFormat, CudaGraphConfig, DeviceConfig, ImageFetchConfig,
@@ -311,15 +311,15 @@ pub struct Config {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     #[reload(generation)]
     pub kernels: proto::module::Kernels,
-    /// The deployment's root crate (`package`), by its absolute directory: a program whose
-    /// `main` registers the packages the deployment is composed of. The engines build it into
-    /// the deployment's module, and a model it registers for the checkpoint's architecture
-    /// serves in place of the engine's own family of it. A change to another crate is a kernel
-    /// generation: the serving engines open the model in the new module beside the serving
-    /// one, capture every graph with it, and switch to it whole at a step boundary.
+    /// The deployment's root package as the engines build it, set by the base when it reads
+    /// the package ([`crate::package::Package`]) and never stated: its directory and the digest
+    /// of its source. A package that does not depend on the interface crate has none. Another
+    /// digest is a kernel generation: the serving engines open the model in the new module
+    /// beside the serving one, capture every graph with it, and switch to it whole at a step
+    /// boundary.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(generation)]
-    pub package: Option<PathBuf>,
+    pub package: Option<proto::config::Package>,
     /// The deployment's Build Server on each node (`build_config`): the settings the node's
     /// daemon starts it with, which prepares the epochs' modules (§5.1, §6.3) in the
     /// deployment's own directories. The daemon reads it alone: a change of it is a hot restart,
@@ -818,10 +818,7 @@ impl Config {
             video: self.video_config.clone(),
             profiling: self.profiling_config.clone(),
             kv_events: self.kv_events_config.clone(),
-            package: self
-                .package
-                .as_ref()
-                .map(|package| package.to_string_lossy().into_owned()),
+            package: self.package.clone(),
         })
     }
 
@@ -898,16 +895,9 @@ impl Config {
     /// table's operators are ones this build launches, at which versions of their interfaces, the
     /// apply checks (`engine::control::with_store_modules`).
     pub fn validate(&self, stated: &Stated) -> anyhow::Result<()> {
-        if let Some(package) = &self.package {
-            anyhow::ensure!(
-                package.is_absolute(),
-                "`package` names the deployment's root crate by an absolute directory, not {}",
-                package.display()
-            );
-        }
         anyhow::ensure!(
             self.states_model(),
-            "the package names no model: set `model` or `model_dir` in its `config.toml`"
+            "the package names no model: set `model` or `model_dir` in its `[package.metadata.uniserve]`"
         );
         // Every scheduler binds the KV events' endpoints offset by its number from the first's.
         let events = &self.kv_events_config;

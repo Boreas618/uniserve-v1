@@ -70,7 +70,7 @@ impl States {
             args: args.clone(),
             state: serde_json::from_slice(state).context("the program's state is no JSON")?,
         };
-        crate::policy::revision::write_synced(&self.path(name), &serde_json::to_vec(&saved)?)
+        crate::package::revision::write_synced(&self.path(name), &serde_json::to_vec(&saved)?)
     }
 }
 

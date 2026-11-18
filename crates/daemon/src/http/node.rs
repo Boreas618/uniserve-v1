@@ -11,7 +11,7 @@
 //!
 //! Every change of the deployment goes through one entry, [`Node::apply`]: a package, compared
 //! option by option with the current revision ([`proto::reload`]), written as the next revision
-//! of the deployment's persistent state ([`crate::policy::revision`]), executed, and made current
+//! of the deployment's persistent state ([`crate::package::revision`]), executed, and made current
 //! once the deployment converged to it. A start is the first apply, from nothing
 //! ([`Node::start`]); a node that starts with the package its current revision holds starts
 //! that revision as its apply fixed it. `PUT /admin/policy` is every later one.
@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
-use axum::extract::{Query, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
@@ -54,8 +54,8 @@ use crate::config::{Config, ServerConfig, Stated};
 use crate::leader::Leader;
 use crate::observation::record::Recorder;
 use crate::observation::{Format, Kind};
-use crate::policy::Package;
-use crate::policy::revision::{KEPT, Outcome, Record, Revisions};
+use crate::package::Package;
+use crate::package::revision::{KEPT, Outcome, Record, Revisions};
 use crate::programs::{Current, Output, Programs, States};
 use crate::restart::Restarter;
 use crate::status::{self, NodeState};
@@ -65,8 +65,11 @@ use crate::updates::change::Applied;
 /// The writer a revision records for the package a node started with.
 const START: &str = "start";
 
-/// The writer a revision records for a `PUT /admin/policy`.
+/// The writer a revision records for a package a command submitted.
 const OPERATOR: &str = "operator";
+
+/// Why a change ended when the command that submitted it ended first.
+const INTERRUPTED: &str = "the command that submitted the change ended before it converged";
 
 /// How often the leader reads what the Storage Servers recorded of the KV program.
 const KV_RECORDS: std::time::Duration = std::time::Duration::from_secs(2);
@@ -206,6 +209,31 @@ impl Refused {
     }
 }
 
+/// What a run of `uniserve serve` submits beside its package: the trial lasts while its command
+/// lives, and the `uniserve` executable it runs, which is the slow path when it is not the
+/// daemon's own.
+pub(crate) struct Submission {
+    /// Cancelled when the command ends before the change converged: the change rolls back.
+    pub(crate) held: CancellationToken,
+    /// The command's own executable.
+    pub(crate) image: Option<PathBuf>,
+}
+
+impl Submission {
+    /// The command's executable when it is another than the daemon's own: the slow path.
+    fn other_image(&self) -> Option<&PathBuf> {
+        let image = self.image.as_ref()?;
+        let digest = match crate::package::image_digest(image) {
+            Ok(digest) => digest,
+            Err(error) => {
+                warn!("reading the command's executable failed: {error:#}");
+                return None;
+            }
+        };
+        (digest != crate::package::own_image()).then_some(image)
+    }
+}
+
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
         let body = serde_json::json!({ "error": { "message": self.message } });
@@ -262,6 +290,10 @@ pub(crate) async fn run(
     });
 
     super::admin::serve(admin, node.admin_routes(), &node.shutdown);
+    // The deployment's next packages arrive on the command's socket of its name, for the node's
+    // life; a hot restart's successor takes the socket over.
+    let command = super::command::Listener::bind(&node.deployment)?;
+    super::command::serve(command, Arc::clone(&node), &node.shutdown);
     // The push of the observation store to a collector, for the node's life: the options a
     // daemon starts with are its `export_config`, which a change takes at a restart.
     tokio::spawn(crate::observation::export::run(
@@ -387,6 +419,50 @@ impl Node {
     }
 
     /// The deployment's routes while it serves.
+    /// Submits the package at `address`, which a command running the executable `image`
+    /// named, as the deployment's next package, on trial while `held` is not cancelled
+    /// ([`Submission`]): its revision's record once the change ended, or why it was refused.
+    pub(crate) async fn submit(
+        &self,
+        address: String,
+        image: PathBuf,
+        held: CancellationToken,
+    ) -> Result<Record, String> {
+        let package = tokio::task::spawn_blocking(move || Package::read(&address))
+            .await
+            .map_err(|error| format!("reading the package did not complete: {error}"))?
+            .map_err(|error| format!("{error:#}"))?;
+        if package.name != self.deployment {
+            return Err(format!(
+                "the package is named {}, and this daemon serves {}",
+                package.name, self.deployment
+            ));
+        }
+        // The same check a start makes: a target is refused while serving exactly when a start
+        // with it would be.
+        package
+            .config
+            .validate(&package.stated)
+            .map_err(|error| format!("{error:#}"))?;
+        let submission = Submission {
+            held,
+            image: Some(image),
+        };
+        Box::pin(self.apply(package, OPERATOR, None, true, Some(&submission)))
+            .await
+            .map_err(|refused| refused.message)
+    }
+
+    /// The phases of the serving deployment's updates, `None` while it does not serve.
+    pub(crate) fn phases(&self) -> Option<tokio::sync::watch::Receiver<Option<(u64, Phase)>>> {
+        self.routes().map(|routes| routes.leader.updates.watch())
+    }
+
+    /// Revision `number`'s record.
+    pub(crate) fn revision(&self, number: u64) -> anyhow::Result<Record> {
+        self.revisions.record(number)
+    }
+
     fn routes(&self) -> Option<Arc<Routes>> {
         match &*service::lock(&self.serving) {
             Serving::Deployment(routes) => Some(Arc::clone(routes)),
@@ -879,6 +955,7 @@ impl Node {
         writer: &str,
         expected: Option<u64>,
         force: bool,
+        submission: Option<&Submission>,
     ) -> Result<Record, Refused> {
         let _turn = self.applying.lock().await;
         let routes = self.routes().ok_or_else(|| {
@@ -904,8 +981,10 @@ impl Node {
         // The current package again changes nothing unless a kernel or program `latest` now
         // resolves to another revision: every write resolves it anew, and a restart never does.
         // An engine or processing revision it leaves unset stays the serving epoch's.
+        let image = submission.and_then(Submission::other_image).cloned();
         if let Some(stored) = &stored
             && stored.package == package
+            && image.is_none()
         {
             // A program installed at the Build Server may have a later revision too.
             let fixed = self
@@ -941,17 +1020,27 @@ impl Node {
             .revisions
             .begin(&package, writer, previous, &changes)
             .map_err(Refused::state)?;
-        Box::pin(self.converge(&routes, number, package, force)).await
+        Box::pin(self.converge(&routes, number, package, force, submission, image)).await
     }
 
     /// Converges the deployment to revision `number`, which holds `package`, and records how it
     /// ended.
+    ///
+    /// A change a command submitted (`submission`) is on trial while the command lives: an
+    /// update in flight rolls back when the command ends before it committed, and options that
+    /// took effect in place are held for `update_config.trial` and set back to the current
+    /// revision's when the command ends meanwhile. With `image`, the command's executable, which
+    /// is not the daemon's own, the change takes the slow path: the daemon is replaced by one of
+    /// that image, which converges the rest, its engines of its own build an epoch beside the
+    /// serving ones.
     async fn converge(
         &self,
         routes: &Routes,
         number: u64,
         package: Package,
         force: bool,
+        submission: Option<&Submission>,
+        image: Option<PathBuf>,
     ) -> Result<Record, Refused> {
         let began = Instant::now();
         // The update a change starts is numbered by its revision, which its `log` events of
@@ -989,6 +1078,19 @@ impl Node {
             Err(error) => Err(crate::leader::UpdateError::Refused(format!("{error:#}"))),
         };
         let applied = match &fixed {
+            // The slow path: the daemon of the command's executable takes the daemon's options
+            // of the target first and converges the rest.
+            Ok(_) if image.is_some() => {
+                let mut successor = service::lock(&leader.replicas()[0].config).clone();
+                proto::reload::Reload::take(
+                    &mut successor,
+                    &package.config,
+                    proto::reload::Effect::Daemon,
+                );
+                Ok(Applied::Daemon {
+                    config: Box::new(successor),
+                })
+            }
             Ok(fixed) => {
                 Box::pin(leader.apply(
                     package.config.clone(),
@@ -1002,10 +1104,16 @@ impl Node {
             }
             Err(error) => Err(crate::leader::UpdateError::Refused(error.to_string())),
         };
+        let held = submission.map(|submission| submission.held.clone());
         let ended = match applied {
-            Ok(Applied::Unchanged | Applied::InPlace) => Ok(true),
+            Ok(Applied::Unchanged) => Ok(true),
+            Ok(Applied::InPlace) => match &held {
+                Some(held) => Box::pin(self.hold(routes, &package, number, held)).await,
+                None => Ok(true),
+            },
             Ok(Applied::Update(_)) => {
-                // The update runs on by itself and commits at its trial's end, or rolls back.
+                // The update runs on by itself and commits at its trial's end, or rolls back;
+                // the end of the command that submitted it rolls it back.
                 loop {
                     phases.borrow_and_update();
                     match leader.updates.phase_of(id) {
@@ -1023,11 +1131,26 @@ impl Node {
                         }
                         Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
                     }
-                    if phases.changed().await.is_err() {
-                        break Err(Refused::new(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "the updater ended before the update did",
-                        ));
+                    let interrupted = async {
+                        match &held {
+                            Some(held) => held.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        changed = phases.changed() => if changed.is_err() {
+                            break Err(Refused::new(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "the updater ended before the update did",
+                            ));
+                        },
+                        () = interrupted => {
+                            leader.updates.rollback(proto::admin::Failure::new(
+                                proto::admin::FailureKind::Decision,
+                                INTERRUPTED.to_owned(),
+                            ));
+                            break Err(Refused::new(StatusCode::CONFLICT, INTERRUPTED));
+                        }
                     }
                 }
             }
@@ -1042,6 +1165,7 @@ impl Node {
                     }),
                     leader,
                     &routes.jobs,
+                    image.as_deref(),
                 )
                 .await
                 .map(|pid| {
@@ -1111,6 +1235,46 @@ impl Node {
         self.revisions.record(number).map_err(Refused::state)
     }
 
+    /// Holds options `package` took in place on trial while the command that submitted them
+    /// lives, for `update_config.trial`: `Ok(true)` once the trial passed; once the command ended
+    /// first, the current revision's options are applied again in place and the change did not
+    /// converge.
+    async fn hold(
+        &self,
+        routes: &Routes,
+        package: &Package,
+        number: u64,
+        held: &CancellationToken,
+    ) -> Result<bool, Refused> {
+        let trial = package.config.update_config.trial;
+        tokio::select! {
+            () = tokio::time::sleep(trial) => return Ok(true),
+            () = held.cancelled() => {}
+        }
+        let current = self.revisions.current().map_err(Refused::state)?;
+        if let Some(current) = current {
+            let stored = self.revisions.load(current).map_err(Refused::state)?;
+            let programs = stored.lock.map(|lock| lock.programs).unwrap_or_default();
+            let restored = Box::pin(routes.leader.apply(
+                stored.package.config,
+                stored.package.stated,
+                true,
+                number,
+                current,
+                programs,
+            ))
+            .await;
+            if let Err(error) = restored {
+                warn!(
+                    revision = current,
+                    "setting the current revision's options back failed: {:#}",
+                    anyhow::Error::from(error)
+                );
+            }
+        }
+        Err(Refused::new(StatusCode::CONFLICT, INTERRUPTED))
+    }
+
     /// Converges the change whose daemon options a hot restart applied before it handed the
     /// deployment to this daemon: its revision, forced as its writer forced it.
     ///
@@ -1152,7 +1316,7 @@ impl Node {
             // The successor's standby resolves its engine at that server (`restart.rs`).
             routes.leader.replicas()[0].start_standby();
             let stored = self.revisions.load(number).map_err(Refused::state)?;
-            Box::pin(self.converge(&routes, number, stored.package, force)).await
+            Box::pin(self.converge(&routes, number, stored.package, force, None, None)).await
         };
         match resumed.await {
             Ok(record) => {
@@ -1210,7 +1374,7 @@ impl Node {
                 if let Err(error) = &stored {
                     warn!("the current revision does not read, so no program runs: {error:#}");
                 }
-                let package = Package::of(crate::config::Config::default(), Default::default())
+                let package = Package::of(&self.deployment, crate::config::Config::default())
                     .unwrap_or_else(|_| unreachable!("the default configuration prints"));
                 let current = Current {
                     revision: 0,
@@ -1394,9 +1558,14 @@ impl Node {
                 .map(|routes| Arc::clone(routes.leader.updates.epochs()))
                 .unwrap_or_default();
             crate::programs::validate(&current_state, &epochs, &program::Config(json), None)?;
-            let package = Package::of(merged, stored.package.programs.clone())
+            let package = stored
+                .package
+                .with_config(merged)
                 .map_err(|error| format!("{error:#}"))?;
-            match self.apply(package, &output.writer, current, false).await {
+            match self
+                .apply(package, &output.writer, current, false, None)
+                .await
+            {
                 Ok(record) => return Ok(record.revision),
                 Err(refused) if refused.status == StatusCode::PRECONDITION_FAILED => continue,
                 Err(refused) => return Err(refused.message),
@@ -1447,117 +1616,8 @@ impl Node {
     /// Any other path is not found.
     fn admin_routes(self: &Arc<Self>) -> Router {
         Router::new()
-            .route("/admin/policy", get(get_policy).put(put_policy))
             .route("/admin/query", get(query).post(query))
             .with_state(Arc::clone(self))
-    }
-}
-
-/// `GET /admin/policy`'s query: the revision to read, the current one when unstated.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct PolicyQuery {
-    revision: Option<u64>,
-}
-
-/// `GET /admin/policy[?revision=N]`: the current revision's package, or revision `N`'s, as a tar
-/// archive of its directory (`config.toml`, with what programs wrote, and `programs/`); its
-/// `ETag` is the revision's number, which a `PUT` states in `If-Match` to change the deployment
-/// only as it read it.
-async fn get_policy(State(node): State<Arc<Node>>, Query(query): Query<PolicyQuery>) -> Response {
-    let number = match query.revision {
-        Some(number) => Some(number),
-        None => match node.revisions.current() {
-            Ok(current) => current,
-            Err(error) => return Refused::state(error).into_response(),
-        },
-    };
-    let Some(number) = number else {
-        return Refused::new(StatusCode::NOT_FOUND, "the deployment has no revision yet")
-            .into_response();
-    };
-    let archive = match node.revisions.load(number) {
-        Ok(stored) => stored.package.archive(),
-        Err(error) => {
-            return Refused::new(StatusCode::NOT_FOUND, format!("{error:#}")).into_response();
-        }
-    };
-    match archive {
-        Ok(archive) => (
-            [
-                (
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/x-tar"),
-                ),
-                (header::ETAG, etag(number)),
-            ],
-            archive,
-        )
-            .into_response(),
-        Err(error) => Refused::state(error).into_response(),
-    }
-}
-
-/// `PUT /admin/policy[?force=true]`: changes the deployment to the package the body carries, a
-/// tar archive of its directory, which replaces the target whole ([`Node::apply`]). Answers
-/// with the revision's record once the change converged (`200`) or did not (an error status
-/// with the reason); `202` when the daemon restarts for its own options and its successor
-/// converges the rest. `If-Match: "N"` refuses the change with `412` when the current revision
-/// is not `N`.
-async fn put_policy(State(node): State<Arc<Node>>, request: Request) -> Response {
-    let (parts, body) = request.into_parts();
-    let force = parts
-        .uri
-        .query()
-        .is_some_and(|query| query.split('&').any(|pair| pair == "force=true"));
-    let expected = match parts.headers.get(header::IF_MATCH) {
-        Some(value) => match value
-            .to_str()
-            .ok()
-            .map(|text| text.trim().trim_matches('"'))
-            .and_then(|text| text.parse::<u64>().ok())
-        {
-            Some(number) => Some(number),
-            None => {
-                return Refused::new(
-                    StatusCode::BAD_REQUEST,
-                    "`If-Match` states a revision number, as `GET /admin/policy`'s ETag does",
-                )
-                .into_response();
-            }
-        },
-        None => None,
-    };
-    let body = match axum::body::to_bytes(body, node.server.max_request_body).await {
-        Ok(body) => body,
-        Err(error) => return ApiError::invalid_request(error.to_string(), None).into_response(),
-    };
-    let package = match Package::unpack(&body) {
-        Ok(package) => package,
-        Err(error) => {
-            return Refused::new(StatusCode::BAD_REQUEST, format!("{error:#}")).into_response();
-        }
-    };
-    // The same check a start makes: a target is refused while serving exactly when a start
-    // with it would be.
-    if let Err(error) = package.config.validate(&package.stated) {
-        return Refused::new(StatusCode::BAD_REQUEST, format!("{error:#}")).into_response();
-    }
-    match Box::pin(node.apply(package, OPERATOR, expected, force)).await {
-        Ok(record) => {
-            let status = if record.result == Outcome::Converging {
-                StatusCode::ACCEPTED
-            } else {
-                StatusCode::OK
-            };
-            (
-                status,
-                [(header::ETAG, etag(record.revision))],
-                Json(record),
-            )
-                .into_response()
-        }
-        Err(refused) => refused.into_response(),
     }
 }
 
@@ -1632,11 +1692,6 @@ async fn query(State(node): State<Arc<Node>>, request: Request) -> Response {
             }
         }
     }
-}
-
-/// A revision's number as an entity tag.
-fn etag(number: u64) -> HeaderValue {
-    HeaderValue::from_str(&format!("\"{number}\"")).unwrap_or(HeaderValue::from_static("\"0\""))
 }
 
 /// Serves the responses a hot restart's predecessor handed over: each connection writes the bytes
@@ -1763,7 +1818,6 @@ async fn serve_routes(routes: Option<Router>, request: Request) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
 
     use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
@@ -1788,26 +1842,16 @@ mod tests {
         (head, response[split + 4..].to_vec())
     }
 
-    /// A `PUT /admin/policy` of `archive` with the extra headers `headers`.
-    fn put(archive: &[u8], headers: &str) -> String {
-        format!(
-            "PUT /admin/policy HTTP/1.1\r\nhost: node\r\nconnection: close\r\n\
-             content-length: {}\r\n{headers}\r\n",
-            archive.len()
-        )
-    }
-
-    /// The deployment's policy is its current revision: `GET /admin/policy` answers it as a
-    /// package with the revision as its tag; a `PUT` that states another revision than the
-    /// current one in `If-Match`, or a package a start would refuse, is refused and writes no
-    /// revision.
+    /// A node serves its admin API and the command's socket: a package a start would refuse,
+    /// or one of another name, is refused there and writes no revision; the observation store
+    /// answers SQL.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_policy_is_the_current_revision() {
+    async fn a_node_refuses_what_a_start_refuses() {
         let leader = Arc::new(crate::test_support::served_engine(
             crate::test_support::CHAT,
         ));
         let config = service::lock(&leader.replicas()[0].config).clone();
-        let package = Package::of(config.clone(), BTreeMap::new()).unwrap();
+        let package = Package::of("sim", config.clone()).unwrap();
 
         let state = tempfile::tempdir().unwrap();
         let revisions = Arc::new(Revisions::open(state.path().join("sim")).unwrap());
@@ -1883,36 +1927,57 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
-        let (head, body) = exchange(
-            connect().await,
-            "GET /admin/policy HTTP/1.1\r\nhost: node\r\nconnection: close\r\n\r\n",
-            b"",
-        )
-        .await;
-        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        assert!(head.to_lowercase().contains("etag: \"1\""), "{head}");
-        assert_eq!(Package::unpack(&body).unwrap(), package);
-        // A writer that read another revision is refused.
-        let mut other = config.clone();
-        other.max_logprobs = 5;
-        let other = Package::of(other, BTreeMap::new())
-            .unwrap()
-            .archive()
-            .unwrap();
-        let (head, _) =
-            exchange(connect().await, &put(&other, "if-match: \"7\"\r\n"), &other).await;
-        assert!(head.starts_with("HTTP/1.1 412"), "{head}");
-
-        // A package a start refuses is refused while serving.
-        let mut invalid = config;
+        // A package a start refuses is refused while serving, through the command's socket,
+        // and writes no revision; so is a package of another name.
+        let mut invalid = config.clone();
         invalid.mem_fraction_static = 2.0;
-        let invalid = Package::of(invalid, BTreeMap::new())
-            .unwrap()
-            .archive()
+        let crates = tempfile::tempdir().unwrap();
+        for (name, options) in [("sim", &invalid), ("other", &config)] {
+            let directory = crates.path().join(name);
+            Package::of(name, options.clone())
+                .unwrap()
+                .write(&directory)
+                .unwrap();
+            std::fs::create_dir_all(directory.join("src")).unwrap();
+            std::fs::write(directory.join("src/main.rs"), "fn main() {}\n").unwrap();
+            let mut manifest = std::fs::read_to_string(directory.join("Cargo.toml")).unwrap();
+            manifest.push_str("\n[workspace]\n");
+            std::fs::write(directory.join("Cargo.toml"), manifest).unwrap();
+
+            let stream =
+                tokio::net::UnixStream::connect(super::super::command::socket("sim").unwrap())
+                    .await
+                    .unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let submit = super::super::command::Submit::Package {
+                address: directory.to_string_lossy().into_owned(),
+                image: std::path::PathBuf::from("/proc/self/exe"),
+            };
+            let mut line = serde_json::to_vec(&submit).unwrap();
+            line.push(b'\n');
+            writer.write_all(&line).await.unwrap();
+            let mut answer = String::new();
+            tokio::io::AsyncBufReadExt::read_line(
+                &mut tokio::io::BufReader::new(reader),
+                &mut answer,
+            )
+            .await
             .unwrap();
-        let (head, body) = exchange(connect().await, &put(&invalid, ""), &invalid).await;
-        assert!(head.starts_with("HTTP/1.1 400"), "{head}");
-        assert!(String::from_utf8_lossy(&body).contains("mem_fraction_static"));
+            let report: super::super::command::Report = serde_json::from_str(&answer).unwrap();
+            let super::super::command::Report::Ended {
+                record: None,
+                refused: Some(refused),
+            } = report
+            else {
+                panic!("{name}: {report:?}");
+            };
+            let named = if name == "sim" {
+                "mem_fraction_static"
+            } else {
+                "named other"
+            };
+            assert!(refused.contains(named), "{name}: {refused}");
+        }
         assert_eq!(revisions.current().unwrap(), Some(1));
 
         // The observation store answers SQL over its two tables, in a GET's query or a POST's

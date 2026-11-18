@@ -186,9 +186,9 @@ pub struct GraphOptions {
     pub candidates: u32,
     /// The drafts a verification holds at most; zero for a runner that speculates nothing.
     pub drafts: u32,
-    /// The deployment's root crate whose module's model the runner computes with, by its
-    /// directory; `None` for the engine's own family.
-    pub package: Option<std::path::PathBuf>,
+    /// The deployment's root package whose module's model the runner computes with; `None`
+    /// for the engine's own family.
+    pub package: Option<proto::config::Package>,
 }
 
 /// A runner's shape under a generation's options, measured before anything of it is made

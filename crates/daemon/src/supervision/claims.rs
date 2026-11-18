@@ -193,7 +193,7 @@ impl ClaimHolder {
     /// Has the deployment's Storage Server on this node run `program` as the deployment's KV
     /// program from now on, or none (`storage::protocol::Request::Program`), and returns how its
     /// instance started. The program's state is saved in the deployment's `program-state/` on
-    /// this node ([`crate::policy::revision::PROGRAM_STATE`]). A server is started with the
+    /// this node ([`crate::package::revision::PROGRAM_STATE`]). A server is started with the
     /// deployment's settings when none serves: the program runs from now on, whether or not an
     /// epoch claimed the node yet. Running none where no server serves changes nothing.
     ///
@@ -219,8 +219,8 @@ impl ClaimHolder {
                 module: program.module,
                 period_ms: program.period_ms,
                 tiering: program.tiering,
-                state: crate::policy::revision::directory(deployment)?
-                    .join(crate::policy::revision::PROGRAM_STATE),
+                state: crate::package::revision::directory(deployment)?
+                    .join(crate::package::revision::PROGRAM_STATE),
             }),
             None => None,
         };

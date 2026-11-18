@@ -13,7 +13,6 @@ use tokio::sync::watch;
 
 use super::Current;
 use crate::observation::{Event, Fields, Kind, Labels, Store, WRITER};
-use crate::policy::Package;
 
 /// The span a stats query reads when it states no window: the store's fine tier, so `last`
 /// without a window is the series' latest value.
@@ -230,7 +229,9 @@ pub(crate) fn validate(
 ) -> Result<Report, String> {
     let target: crate::config::Config = serde_json::from_value(config.0.clone())
         .map_err(|error| format!("the configuration does not read: {error}"))?;
-    let package = Package::of(target, current.package.programs.clone())
+    let package = current
+        .package
+        .with_config(target)
         .map_err(|error| format!("{error:#}"))?;
     package
         .config

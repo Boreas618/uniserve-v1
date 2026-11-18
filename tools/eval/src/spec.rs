@@ -13,7 +13,7 @@
 //! environment as `${NAME}` or `${NAME:-default}` ([`expand_environment`]). Every
 //! path a benchmark states is relative to `root` unless absolute: its
 //! `dataset_path`, `load.warmup_manifest`, `load.priming_manifest`,
-//! `video.media_dir` and `video.reference_root`, each change's `policy`, and a
+//! `video.media_dir` and `video.reference_root`, each change's `package` directory, and a
 //! `tokenizer` that names a directory under `root`. Unknown keys are refused in every table.
 
 use std::collections::BTreeMap;
@@ -84,7 +84,7 @@ impl Profile {
 /// harness appends `--ready-fd N` to its command, the process is ready once a
 /// record states that it serves, and the record's admin endpoint is the Unix
 /// socket whose `/admin/query` the run reads the deployment's observations
-/// from and through whose `/admin/policy` a timeline load's changes apply.
+/// from.
 #[derive(Debug, Clone, Serialize)]
 pub struct Server {
     pub name: String,
@@ -310,9 +310,11 @@ fn rate_out<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S
 /// counts from the first update event (a `log` event of source `update`),
 /// recorded after `after` was issued, that reports the update entering that
 /// phase (`trial` is the end of a switch). Its action is exactly one of a
-/// `policy`, the directory of the policy package the deployment is to serve,
-/// applied whole with `PUT /admin/policy` (`?force=true` with `force`), which
-/// succeeds on a 2xx answer; a `signal` to the one process whose
+/// `package`, the address of the package the deployment is to serve (a
+/// directory, relative to the profile, or a git address), applied by running
+/// the deployment's executable (its first server's command's first word) as
+/// `serve <package>` beside it, which succeeds on exit status 0 once the
+/// change converged; a `signal` to the one process whose
 /// command line matches `process` (with `host`, found and signalled there over
 /// ssh); a `command`, which succeeds on exit status 0; or `cancel`, that many of
 /// a closed loop's streams disconnected by the client at once, the earliest
@@ -332,9 +334,7 @@ pub struct Change {
     #[serde(default)]
     pub delay_s: f64,
     #[serde(default)]
-    pub policy: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub force: bool,
+    pub package: Option<String>,
     #[serde(default)]
     pub signal: Option<String>,
     #[serde(default)]
@@ -390,22 +390,18 @@ impl Change {
             "phase and delay_s count from the change after"
         );
         let actions = [
-            self.policy.is_some(),
+            self.package.is_some(),
             self.signal.is_some(),
             !self.command.is_empty(),
             self.cancel.is_some(),
         ];
         ensure!(
             actions.iter().filter(|stated| **stated).count() == 1,
-            "a change states exactly one of policy, signal, command and cancel"
+            "a change states exactly one of package, signal, command and cancel"
         );
         ensure!(
-            self.policy.as_deref() != Some(""),
-            "policy must name a package directory"
-        );
-        ensure!(
-            !self.force || self.policy.is_some(),
-            "force applies only with policy"
+            self.package.as_deref() != Some(""),
+            "package must name a package's address"
         );
         ensure!(
             self.signal.is_some() == self.process.is_some(),
@@ -447,10 +443,10 @@ impl Change {
         Ok(())
     }
 
-    /// Whether the change uses the admin socket: to apply its package or to
-    /// wait for an update's phase.
+    /// Whether the change uses the admin socket: to wait for an update's
+    /// phase.
     pub fn calls_admin(&self) -> bool {
-        self.policy.is_some() || self.phase.is_some()
+        self.phase.is_some()
     }
 }
 
@@ -1310,9 +1306,13 @@ fn resolve_paths(value: &mut serde_json::Map<String, Value>, root: &Path) {
         .flatten()
         .filter_map(Value::as_object_mut)
     {
-        if let Some(Value::String(path)) = change.get("policy") {
+        // A git address is no path of the profile's directory.
+        if let Some(Value::String(path)) = change.get("package")
+            && !path.contains("://")
+            && !path.starts_with("git@")
+        {
             let resolved = rooted(path);
-            change.insert("policy".into(), Value::String(resolved));
+            change.insert("package".into(), Value::String(resolved));
         }
     }
     if let Some(Value::String(tokenizer)) = value.get("tokenizer")

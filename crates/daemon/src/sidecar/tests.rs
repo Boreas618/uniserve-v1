@@ -22,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 use crate::api::openai::video_jobs::VideoJobs;
 use crate::http::Ready;
 use crate::http::node::{Brought, First, Start, run};
-use crate::policy::Package;
-use crate::policy::revision::{KEPT, Revisions};
+use crate::package::Package;
+use crate::package::revision::{KEPT, Revisions};
 
 /// How long a test waits for what the sidecar does.
 const WAIT: Duration = Duration::from_secs(30);
@@ -336,7 +336,7 @@ async fn node(
     for replica in leader.replicas() {
         *service::lock(&replica.config) = config.clone();
     }
-    let package = Package::of(config.clone(), BTreeMap::new()).unwrap();
+    let package = Package::of("dynamo", config.clone()).unwrap();
 
     let state = tempfile::tempdir().unwrap();
     let revisions = Arc::new(Revisions::open(state.path().join("sim")).unwrap());
@@ -578,7 +578,7 @@ async fn the_planners_decision_is_written_as_the_replicas_roles() {
     let deadline = tokio::time::Instant::now() + WAIT;
     let written = loop {
         if let Ok(record) = revisions.record(2)
-            && record.result != crate::policy::revision::Outcome::Converging
+            && record.result != crate::package::revision::Outcome::Converging
         {
             break record;
         }

@@ -24,7 +24,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::Loaded;
 use crate::config::program::Source;
-use crate::policy::Package;
+use crate::package::Package;
 
 /// The package's programs as an apply fixed them: each as the module set records it, and each
 /// with its module.

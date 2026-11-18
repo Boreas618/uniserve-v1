@@ -95,8 +95,9 @@ pub(crate) enum Input {
     Frame(usize, Box<wire::ToEngine>, Vec<Arc<proto::MappedMedia>>),
     /// Front `.0` closed.
     FrontClosed(usize),
-    /// A command of the process interface; `None` once the daemon closed it.
-    Command(Option<proto::process::Command>),
+    /// A command of the process interface, boxed as the largest message of the channel;
+    /// `None` once the daemon closed it.
+    Command(Option<Box<proto::process::Command>>),
     /// A peer link of the epoch closed: it was lost, or the scheduler node closed this peer's
     /// link in order, which ends the epoch.
     LinkClosed(String),
@@ -641,7 +642,7 @@ impl MainProcess {
                 }
                 self.end_when_unserved();
             }
-            Input::Command(Some(command)) => self.command(command),
+            Input::Command(Some(command)) => self.command(*command),
             Input::Command(None) => {
                 tracing::warn!("the daemon closed this engine's process interface");
                 self.process = None;

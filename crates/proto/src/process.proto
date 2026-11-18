@@ -714,9 +714,11 @@ message GraphOptions {
   uint32 max_logprobs = 5;
   uint32 num_draft_tokens = 6;
   bool graph_pc_sampling = 7;
-  // The directory of the deployment's root crate, whose module's model the
+  // The directory of the deployment's root package, whose module's model the
   // engines compute with; none for the engine's own model families.
   optional string package = 8;
+  // The digest of what that module is built from (`proto::config::Package`).
+  string package_digest = 9;
 }
 
 message FenceModules {

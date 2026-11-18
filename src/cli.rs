@@ -7,12 +7,10 @@
 //! (`storage_server::command`, `build_server::command`). `engine` (a node's
 //! main process for one epoch, `engine::command`) is started by the daemon from
 //! its own image and hidden from the help. The binary's own options, its log
-//! levels, are global; each command declares its own. `serve` takes a policy
-//! package, a directory whose `config.toml` is the deployment's whole
-//! configuration (`daemon::policy::Package`); no option comes from the command
-//! line.
-
-use std::path::PathBuf;
+//! levels, are global; each command declares its own. `serve` takes the address
+//! of a package, a crate whose `Cargo.toml` states the deployment's options in
+//! `[package.metadata.uniserve]` (`daemon::package::Package`); no option comes
+//! from the command line.
 
 use clap::{Args, Parser, Subcommand};
 use service::logging;
@@ -58,10 +56,12 @@ impl LogLevels {
 /// Supported top-level CLI commands.
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Serve the policy package in PACKAGE on this node: the node finds itself in the
-    /// package's `hosts` by its host name; the leader (the first host, or this host when the
-    /// package lists none) applies the package and serves the OpenAI API, and every other node
-    /// joins it. While it serves, `PUT /admin/policy` applies another package.
+    /// Serve the package at ADDRESS, a local directory or a git address, on this node, in the
+    /// foreground: the node finds itself in the package's `hosts` by its host name; the leader
+    /// (the first host, or this host when the package lists none) serves the OpenAI API, and
+    /// every other node joins it. Run again while the package's name serves, it is the
+    /// deployment's update: on trial while it runs, committed at its normal end, rolled back
+    /// when it is interrupted.
     Serve(Box<ServeArgs>),
     /// A node's main process for one epoch, which the node's daemon starts from its own image
     /// with the launch and the lifeline it passes (`proto::ENGINE_COMMAND`).
@@ -75,18 +75,19 @@ pub(crate) enum Command {
     BuildServer(Box<build_server::command::Args>),
 }
 
-/// `uniserve serve`'s arguments: the package, and the descriptors a caller or a predecessor
-/// passes, which are no option of the configuration.
+/// `uniserve serve`'s arguments: the package's address, and the descriptors a caller or a
+/// predecessor passes, which are no option of the configuration.
 #[derive(Debug, Args)]
 pub(crate) struct ServeArgs {
-    /// The policy package: a directory holding `config.toml` and, optionally, `programs/`.
-    /// Its name is the deployment's, which names its persistent state on every node.
-    #[arg(value_name = "PACKAGE", required_unless_present = "predecessor")]
-    pub package: Option<PathBuf>,
+    /// The package: a local directory or a git address (`https://`, `ssh://`, `git@`,
+    /// `file://`, with `#<reference>` for a branch, tag or commit). Its name is the
+    /// deployment's, which names its persistent state on every node.
+    #[arg(value_name = "ADDRESS", required_unless_present = "predecessor")]
+    pub address: Option<String>,
     /// The inherited descriptor the daemon writes its readiness record to (one JSON line per
     /// state): once its listeners are bound (`listening`, with their endpoints) and once it
     /// serves (`serving`).
-    #[arg(long, value_name = "FD")]
+    #[arg(long, hide = true, value_name = "FD")]
     pub ready_fd: Option<i32>,
     /// The descriptor of the handoff socket to the daemon this one succeeds, whose deployment
     /// it takes over, as a daemon restart starts its successor (`daemon::restart`).
@@ -171,15 +172,15 @@ mod tests {
         }
     }
 
-    /// `serve` takes a package and nothing else of the configuration: a serving option is no
-    /// flag.
+    /// `serve` takes a package's address and nothing else of the configuration: a serving
+    /// option is no flag.
     #[test]
     fn serve_takes_a_package_alone() {
         let cli = Cli::try_parse_from(["uniserve", "serve", "qwen3"]).expect("parses");
         let Command::Serve(args) = cli.command else {
             panic!("serve parses as serve");
         };
-        assert_eq!(args.package.as_deref(), Some(std::path::Path::new("qwen3")));
+        assert_eq!(args.address.as_deref(), Some("qwen3"));
         for flag in ["--max-running-requests", "--config", "--set", "--port"] {
             assert!(
                 Cli::try_parse_from(["uniserve", "serve", "qwen3", flag, "1"]).is_err(),

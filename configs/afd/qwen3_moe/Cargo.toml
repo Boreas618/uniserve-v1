@@ -1,0 +1,35 @@
+# Qwen3 MoE with dedicated experts on two hosts: a TP2 attention replica on
+# the leader's host and two expert ranks on the second host, exchanging
+# tokens through DeepEP: an exchange with attention ranks is a key only the
+# DeepEP package covers, so the Build Server selects it.
+
+[package]
+name = "afd-qwen3-moe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The deployment's options.
+[package.metadata.uniserve]
+model = "Qwen/Qwen3-30B-A3B"
+hosts = ["rank-1", "rank-2"]
+
+[package.metadata.uniserve.moe_config]
+expert_parallel = true
+
+[[package.metadata.uniserve.worker_groups]]
+id = "attention"
+ranks = ["rank-1/cuda:0-1"]
+queue_depth = 2
+
+[package.metadata.uniserve.worker_groups.blocks.model]
+tensor_parallel_size = 2
+
+[[package.metadata.uniserve.worker_groups]]
+id = "experts"
+role = "experts"
+ranks = ["rank-2/cuda:0-1"]
+queue_depth = 2
+
+# A deployment is a repository of its own, outside the UniServe workspace.
+[workspace]
