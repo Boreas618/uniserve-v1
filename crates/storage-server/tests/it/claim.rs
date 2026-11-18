@@ -5,7 +5,7 @@
 use ::storage::protocol::ErrorKind;
 use ::storage::{ClaimClient, ClaimHandoff, Claimant, Error, Mode};
 
-use crate::server::{Running, key, scope, worker};
+use crate::server::{Running, epoch_worker, key, scope};
 
 /// An epoch that claims the scopes it holds already keeps the claim held;
 /// a further epoch claims under the same token; and a second head is
@@ -47,10 +47,19 @@ fn a_claim_lasts_as_long_as_its_client_and_holds_every_epoch() {
         other => panic!("a second head claimed the deployment: {other:?}"),
     }
 
-    // A worker that states the claim's token is the head's.
-    let mut rank = worker(&server.socket, scope("text", 0), 1, token);
+    // A worker of a claimed epoch that states the claim's token is the head's; one of an epoch
+    // the head never claimed reaches nothing.
+    let mut rank = epoch_worker(&server.socket, scope("text", 0), 2, token);
     let (found, _) = rank.get(vec![key(1)], Mode::Read, Vec::new()).unwrap();
     assert_eq!(found.missing, vec![key(1)]);
+    let mut unclaimed = epoch_worker(&server.socket, scope("text", 0), 4, token);
+    match unclaimed.get(vec![key(1)], Mode::Read, Vec::new()) {
+        Err(Error::Server {
+            kind: ErrorKind::Invalid,
+            ..
+        }) => {}
+        other => panic!("a worker of an epoch the head never claimed was served: {other:?}"),
+    }
 }
 
 /// A claim passed to another process goes on over the same connection: the
