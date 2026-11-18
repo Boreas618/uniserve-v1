@@ -1,0 +1,48 @@
+# The properties of the context layer's model, each a formula of its module.
+[[property]]
+name = "Coherent"
+module = "ContextSafety"
+kind = "invariant"
+states = "Every position a running request reads holds what its record names"
+
+[[property]]
+name = "Retained"
+module = "ContextSafety"
+kind = "invariant"
+states = "A committed position of an appended context is never dropped while its request runs, unless its window passed it"
+
+[[property]]
+name = "Keyed"
+module = "ContextSafety"
+kind = "invariant"
+states = "A shared block's content is a function of its key"
+
+[[property]]
+name = "Snapshotted"
+module = "ContextSafety"
+kind = "invariant"
+states = "A snapshot is of a committed position"
+
+[[property]]
+name = "Isolated"
+module = "ContextSafety"
+kind = "invariant"
+states = "A private block has one holder; a held block is in use in its request's group; a step writes only its request's private blocks"
+
+[[property]]
+name = "Bounded"
+module = "ContextSafety"
+kind = "invariant"
+states = "A group holds no more blocks than its memory"
+
+[[property]]
+name = "HandoffKeeps"
+module = "ContextSafety"
+kind = "action"
+states = "A request that changes groups keeps every position it holds"
+
+[[property]]
+name = "FaultKeeps"
+module = "ContextSafety"
+kind = "action"
+states = "A lost step costs a request only its own positions unless it overwrote a value in place"
