@@ -34,8 +34,13 @@ struct Helper {
 
 #[derive(Debug, clap::Subcommand)]
 enum HelperRole {
-    #[command(flatten)]
-    Server(storage_server::command::Command),
+    /// The `storage-server` command, under the name a server runs its children and a restart's
+    /// successor by (`this_program`), as `uniserve storage-server` does.
+    #[command(name = "storage-server")]
+    Server {
+        #[command(subcommand)]
+        command: storage_server::command::Command,
+    },
     /// A worker of `scope` (deployment `model`) under `claim` that puts the exclusive tensor
     /// `key`, `bytes` bytes each `fill`, and holds write access until it is killed.
     Writer {
@@ -75,7 +80,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 fn main() -> anyhow::Result<()> {
     let helper = Helper::parse();
     match helper.role {
-        HelperRole::Server(command) => storage_server::command::run(
+        HelperRole::Server { command } => storage_server::command::run(
             storage_server::command::Args { command },
             &service::logging::Levels::new(helper.log_level),
         ),

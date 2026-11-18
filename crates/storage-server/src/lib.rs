@@ -49,6 +49,7 @@ mod serve;
 mod sessions;
 mod shoot;
 mod timer;
+mod trace;
 pub mod transfer;
 mod transfers;
 
@@ -272,6 +273,8 @@ pub struct Server {
     /// The cluster directory: this node's reports, and on the leader's node every node's
     /// ([`directory`]).
     directory: directory::Directory,
+    /// The server's trace, while `storage_config.server_trace` names its directory ([`trace`]).
+    trace: trace::Trace,
 }
 
 impl Server {
@@ -312,10 +315,12 @@ impl Server {
             stopping: None,
             programs: programs::Programs::default(),
             directory: directory::Directory::new(host_name()?, &settings)?,
+            trace: trace::Trace::open(settings.server.server_trace.as_deref()),
             settings,
         };
         let trace = server.settings.server.buffer_pool_trace.clone();
         server.watch_pools(trace);
+        server.traced(|_| serde_json::json!({ "kind": "start" }));
         Ok(server)
     }
 
@@ -512,18 +517,28 @@ impl Server {
         if restart_ready {
             self.read_restart();
         }
+        let running: Vec<Arc<OwnedFd>> = self.shootdowns.running_pidfds();
         if self.shootdowns.advance() {
             self.settle_shootdowns();
             self.settle_sessions();
+            self.trace_shot(&running);
         }
         self.kv_storage.process.reap();
+        // The Transfer Server's tasks its lost connection left end once its process exited.
+        let running = self.transfers.process.pid();
         self.transfers.process.reap();
+        let lost = self.transfers.tasks.len();
+        self.settle_lost_tasks();
+        if running.is_some() && self.transfers.process.pid().is_none() {
+            self.traced(|_| serde_json::json!({ "kind": "transfer_reaped" }));
+        } else if self.transfers.tasks.len() < lost {
+            self.traced(|_| serde_json::json!({ "kind": "tasks_settled" }));
+        }
         self.start_children();
         self.step_directory();
         self.step_programs();
         self.take_notices();
         self.settle_lost();
-        self.settle_lost_tasks();
         self.send_events();
         self.serve_queues();
         self.flush_and_reap();
@@ -748,6 +763,7 @@ impl Server {
             }
             None => {}
         }
+        self.trace_hello(id);
         welcome
     }
 
@@ -772,8 +788,14 @@ impl Server {
                 return;
             };
             let started = std::time::Instant::now();
+            let first = self.next_storage;
             let result = self.handle(id, &request, descriptors);
             let handled = started.elapsed();
+            // A request that waits is recorded once its shoot-downs started (below).
+            if !matches!(result, Ok(Handling::Wait(_))) && self.trace.on() {
+                let outcome = trace::outcome(self, &result);
+                self.trace_request(id, &request, first, outcome);
+            }
             match result {
                 Ok(Handling::Response(reply, storages)) => {
                     self.respond(id, request_id, reply, &storages);
@@ -815,10 +837,17 @@ impl Server {
                     self.send_events();
                 }
                 Ok(Handling::Wait(victims)) => {
+                    let outcome = self
+                        .trace
+                        .on()
+                        .then(|| trace::outcome(self, &Ok(Handling::Wait(victims.clone()))));
                     for victim in victims {
                         let gpus = self.gpus_held_by(&victim.pidfd);
                         self.shootdowns
                             .start(victim.pid, Arc::clone(&victim.pidfd), gpus);
+                    }
+                    if let Some(outcome) = outcome {
+                        self.trace_request(id, &request, first, outcome);
                     }
                     // The request is handled again, from the start, once the
                     // shoot-downs end; it changed nothing yet.
@@ -2302,6 +2331,17 @@ impl Server {
                     holder.client = None;
                 }
             }
+        }
+        let role = match &client.role {
+            Some(Role::Head { .. }) if client.pidfd.is_some() => "head",
+            Some(Role::Worker { .. }) => "worker",
+            Some(Role::Transfer) => "transfer",
+            _ => "other",
+        };
+        if role != "other" {
+            self.traced(|_| {
+                serde_json::json!({ "kind": "disconnect", "client": trace::client(id), "role": role })
+            });
         }
         // What the disconnect ended goes out now, not with the next reply:
         // the failures of the Transfer Server's tasks to their submitters,

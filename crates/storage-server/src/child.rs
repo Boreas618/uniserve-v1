@@ -449,6 +449,11 @@ impl Process {
         }
     }
 
+    /// Whether the running process said hello on its channel.
+    pub(super) fn has_connected(&self) -> bool {
+        self.connected
+    }
+
     /// The running process said hello on its channel: a later end restarts it after the first
     /// wait.
     pub(super) fn connected(&mut self) {

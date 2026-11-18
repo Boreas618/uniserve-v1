@@ -376,7 +376,10 @@ impl Server {
         };
         match pending.answer() {
             Answer::Waiting => {}
-            Answer::Agreed(windows) => pending.agreed = Some(windows),
+            Answer::Agreed(windows) => {
+                pending.agreed = Some(windows);
+                self.traced(|_| serde_json::json!({ "kind": "restart_agreed" }));
+            }
             Answer::Refused(reason) => self.give_up(&reason),
         }
     }
@@ -394,6 +397,7 @@ impl Server {
             pending.successor.end();
         }
         self.sessions.thread.send(|pools| pools.thaw());
+        self.traced(|_| serde_json::json!({ "kind": "restart_given_up" }));
     }
 
     /// The protocol versions the clients' connections agreed on, except the server's children's,
@@ -472,6 +476,9 @@ impl Server {
     /// Fails when the handoff socket fails or the successor gives up; the
     /// server's state is gone either way.
     pub fn handoff(mut self, pending: Pending, lock: OwnedFd) -> io::Result<u32> {
+        self.traced(
+            |_| serde_json::json!({ "kind": "handover", "successor": pending.successor.pid }),
+        );
         // The successor starts a connector and a Transfer Server of its own; the channels of
         // these end with them.
         self.kv_storage.process.stop();
@@ -871,6 +878,7 @@ impl Server {
             moves: crate::moves::Moves::default(),
             events: Vec::new(),
             restart: None,
+            trace: crate::trace::Trace::default(),
             sessions,
             readiness: None,
             stopping: None,
@@ -881,6 +889,22 @@ impl Server {
             settings: handoff.settings.clone(),
         };
         server.watch_pools(handoff.settings.server.buffer_pool_trace.clone());
+        // The trace goes on in a file of the successor's: its holders are named after the
+        // clients that connected them, and its first record is the state it resumed with.
+        server.trace = crate::trace::Trace::open(handoff.settings.server.server_trace.as_deref());
+        let named: Vec<(Arc<OwnedFd>, ClientId)> = server
+            .tensors
+            .values()
+            .flat_map(|tensor| tensor.writer.iter().chain(&tensor.standby))
+            .filter_map(|holder| holder.client.map(|id| (Arc::clone(&holder.pidfd), id)))
+            .chain(server.clients.iter().filter_map(|(id, client)| {
+                client.pidfd.as_ref().map(|pidfd| (Arc::clone(pidfd), *id))
+            }))
+            .collect();
+        for (pidfd, id) in named {
+            server.trace.name(&pidfd, id);
+        }
+        server.traced(|_| serde_json::json!({ "kind": "resumed" }));
         tracing::info!(
             clients = server.clients.len(),
             tensors = server.tensors.len(),
@@ -896,6 +920,11 @@ impl Server {
 }
 
 impl Pending {
+    /// Whether the successor said it speaks the versions in use.
+    pub(crate) fn agreed(&self) -> bool {
+        self.agreed.is_some()
+    }
+
     /// A restart of `successor`, to which this server states the versions in use on its end of
     /// the handoff socket, `channel`: `(protocol, runtime)`, the protocol versions its clients'
     /// connections agreed on and the runtime versions its sessions agreed on, with the format of
