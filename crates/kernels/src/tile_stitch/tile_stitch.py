@@ -10,7 +10,7 @@ The fade's arithmetic is in the element type at every step: the position and the
 the element type through FP32, the ratio and its complement round there, each product rounds and
 the sum rounds.
 
-The grid's geometry is two tables of ``[tile, position, seam]`` rows, so the program holds no tile
+The grid's shape is two tables of ``[tile, position, seam]`` rows, so the program holds no tile
 logic: the row's three words are scalars of the program and the columns' are a load per lane.
 """
 

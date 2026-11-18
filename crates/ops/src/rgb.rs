@@ -38,7 +38,7 @@
 //! published once as device weights and held by the layer, so no call re-uploads three floats and a
 //! captured forward sees them as the memory it already has.
 //!
-//! The geometry is the views': the operation is elementwise, so no compiled program depends on the
+//! The shape is the views': the operation is elementwise, so no compiled program depends on the
 //! frame count, the raster's sides or the element count, and all three are launch values, exactly
 //! like `pcm_interleave`'s sample count.
 

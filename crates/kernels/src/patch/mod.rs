@@ -25,10 +25,10 @@ pub(crate) fn register(registry: &mut Registry) {
     registry.kernel::<Patch, _>(crate::PACKAGE, "", PatchTriton);
 }
 
-/// Refuses a geometry no `1×2×2` raster can have: every side nonzero and both of the canvas's
-/// even. An odd side is a model geometry bug, named here rather than arriving as an indexing
+/// Refuses a latent shape no `1×2×2` raster can have: every side nonzero and both of the
+/// canvas's even. An odd side is a model's shape bug, named here rather than arriving as an indexing
 /// fault in the program.
-fn geometry(channels: u32, height: u32, width: u32) -> Result<()> {
+fn even_shape(channels: u32, height: u32, width: u32) -> Result<()> {
     if channels == 0
         || height == 0
         || width == 0
@@ -53,7 +53,7 @@ impl Kernel<Patch> for PatchTriton {
     fn launch(&self, args: Args) -> Result<()> {
         const NAME: &str = Patch::NAME;
 
-        geometry(args.channels, args.height, args.width)?;
+        even_shape(args.channels, args.height, args.width)?;
         if args.frames == 0 {
             return Err(Error::argument(
                 NAME,
@@ -89,7 +89,7 @@ impl Kernel<Patch> for PatchTriton {
                 ),
             ));
         }
-        // The program reads every geometry word as an `i32`.
+        // The program reads every shape word as an `i32`.
         let narrow = |what: &str, value: u64| {
             i32::try_from(value).map_err(|_| {
                 Error::argument(
@@ -143,10 +143,10 @@ mod tests {
     #[test]
     fn an_odd_side_is_refused_before_a_launch() {
         // A canvas side is a multiple of 32 and a latent side is that over 16, so every raster a
-        // request can produce is even. An odd one is a geometry bug, refused by name.
-        assert!(geometry(24, 48, 48).is_ok());
-        assert!(geometry(24, 48, 21).is_err());
-        assert!(geometry(24, 21, 48).is_err());
-        assert!(geometry(0, 48, 48).is_err());
+        // request can produce is even. An odd one is a shape bug, refused by name.
+        assert!(even_shape(24, 48, 48).is_ok());
+        assert!(even_shape(24, 48, 21).is_err());
+        assert!(even_shape(24, 21, 48).is_err());
+        assert!(even_shape(0, 48, 48).is_err());
     }
 }

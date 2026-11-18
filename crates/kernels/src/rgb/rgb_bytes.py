@@ -28,7 +28,7 @@ element rather than three host scalars per launch: they are the checkpoint's
 ImageNet constants, held as device weights by the layer.
 
 ``frames``, ``rows``, ``columns`` and the strides are launch values; nothing about
-the geometry is compiled in, so one module serves every raster.
+the shape is compiled in, so one module serves every raster.
 """
 
 import triton
