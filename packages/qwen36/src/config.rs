@@ -1,0 +1,120 @@
+//! The fields of `config.json` the model reads.
+
+use serde::Deserialize;
+use uniserve::mesh::DeviceMesh;
+
+/// A Qwen3.6 checkpoint's configuration: Hugging Face's `Qwen3_5MoeConfig`, whose language
+/// model's fields are under `text_config`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Config {
+    pub text_config: TextConfig,
+}
+
+/// What a layer mixes its tokens with (`layer_types`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerType {
+    /// A gated delta network over the request's overwritten state.
+    LinearAttention,
+    /// Gated attention over the request's appended keys and values.
+    FullAttention,
+}
+
+/// The rotary embedding's parameters (`rope_parameters`).
+#[derive(Clone, Debug, Deserialize)]
+pub struct RopeParameters {
+    pub rope_theta: f32,
+    /// The share of a head's channels the embedding rotates.
+    #[serde(default = "whole")]
+    pub partial_rotary_factor: f32,
+}
+
+fn whole() -> f32 {
+    1.0
+}
+
+/// The language model's configuration, Hugging Face's `Qwen3_5MoeTextConfig`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TextConfig {
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub layer_types: Vec<LayerType>,
+    pub vocab_size: usize,
+    pub max_position_embeddings: usize,
+    pub rms_norm_eps: f32,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
+
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    /// Whether each attention head's output is gated by a sigmoid of a projection beside its
+    /// query.
+    #[serde(default = "gated")]
+    pub attn_output_gate: bool,
+    pub rope_parameters: RopeParameters,
+
+    pub linear_num_key_heads: usize,
+    pub linear_num_value_heads: usize,
+    pub linear_key_head_dim: usize,
+    pub linear_value_head_dim: usize,
+    pub linear_conv_kernel_dim: usize,
+
+    pub num_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub moe_intermediate_size: usize,
+    pub shared_expert_intermediate_size: usize,
+
+    /// The multi-token-prediction layers the checkpoint carries: its drafter.
+    #[serde(default)]
+    pub mtp_num_hidden_layers: usize,
+}
+
+fn gated() -> bool {
+    true
+}
+
+impl TextConfig {
+    /// The channels of a head the rotary embedding turns.
+    pub fn rotary_dim(&self) -> usize {
+        (self.head_dim as f32 * self.rope_parameters.partial_rotary_factor) as usize
+    }
+
+    /// The decoder layers of `kind`.
+    pub fn layers_of(&self, kind: LayerType) -> usize {
+        self.layer_types
+            .iter()
+            .filter(|layer| **layer == kind)
+            .count()
+    }
+
+    /// The channels a gated delta network's short convolution mixes on a rank that holds
+    /// `parts` shares of the heads: its queries, keys and values.
+    pub fn conv_channels(&self, parts: usize) -> usize {
+        (2 * self.linear_num_key_heads * self.linear_key_head_dim
+            + self.linear_num_value_heads * self.linear_value_head_dim)
+            / parts
+    }
+
+    /// The bytes one token's keys and values take over every attention layer on the rank
+    /// `mesh` places, in elements of `element` bytes.
+    pub fn attention_bytes(&self, mesh: &DeviceMesh, element: usize) -> usize {
+        let kv_heads = self.num_key_value_heads / mesh.tensor.parts as usize;
+
+        self.layers_of(LayerType::FullAttention) * 2 * kv_heads * self.head_dim * element
+    }
+
+    /// The bytes one request's state takes over every gated delta layer on the rank `mesh`
+    /// places: each layer's window of the convolution's last inputs, in elements of `element`
+    /// bytes, and its FP32 matrices, one `key_dim × value_dim` a value head.
+    pub fn gated_delta_bytes(&self, mesh: &DeviceMesh, element: usize) -> usize {
+        let parts = mesh.tensor.parts as usize;
+        let window = (self.linear_conv_kernel_dim - 1) * self.conv_channels(parts) * element;
+        let matrices = self.linear_num_value_heads / parts
+            * self.linear_key_head_dim
+            * self.linear_value_head_dim
+            * 4;
+
+        self.layers_of(LayerType::LinearAttention) * (window + matrices)
+    }
+}

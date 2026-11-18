@@ -16,6 +16,8 @@
 //! `sample` kernel being the runner's selection ([`nn::CausalLm::step`]).
 
 mod host;
+#[cfg(test)]
+mod profile;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

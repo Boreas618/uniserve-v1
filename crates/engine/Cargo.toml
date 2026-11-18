@@ -95,6 +95,9 @@ sha2.workspace = true
 testkit.workspace = true
 # The tiny checkpoints of the `models` crate a rank's tests load (`models::fixtures`).
 models = { workspace = true, features = ["fixtures"] }
+# The released checkpoints and the recorded meta forwards a model package is compared against
+# its native family with (`package::profile`).
+nn-testing.workspace = true
 # The checkpoint shards the weight store's tests write.
 safetensors.workspace = true
 # The policy host's tests assemble their fault modules from the `.wat` files beside
