@@ -71,7 +71,7 @@ use tensor::scalar::Scalar;
 use tensor::{CpuStorage, DType, Layout, Shape};
 
 use crate::storage::CudaStorage;
-use crate::{Error, Result, launch};
+use crate::{Error, Result};
 
 /// The operators only the primitives launch: the generic elementwise, conversion, copy, fill,
 /// gather and reduction operators of the module's table. A product and a convolution are
