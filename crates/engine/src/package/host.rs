@@ -61,25 +61,23 @@ pub(crate) enum Slot {
     Bound(Tensor),
 }
 
-/// What one call of a model's forward is lent: the batch's index columns and the cache its
-/// layers write, as the causal runner states them, and the runner's selection of each row's
-/// token.
-pub(crate) struct Lent<'a> {
-    pub(crate) batch: &'a TokenBatch,
-    pub(crate) cache: &'a [KvCache],
-    /// The runner's selection of each row's token from its logits.
-    pub(crate) sample: &'a mut dyn FnMut(&Tensor) -> nn::Result<Tensor>,
-}
+/// The runner's selection of each row's token from its logits, which the base's `sample`
+/// kernel is.
+pub(crate) type Select<'a> = dyn FnMut(&Tensor) -> nn::Result<Tensor> + 'a;
 
 /// The base's side of a model's instance on a rank.
 pub(crate) struct TensorHost {
     pub(crate) tensors: Handles<Slot>,
     /// The checkpoint's directory, whose files a model reads.
     root: PathBuf,
-    /// The weights a model's `open` reads, lent for that call alone ([`TensorHost::loading`]).
+    /// The weights a model's `open` reads, lent for that call alone
+    /// ([`TensorHost::lend_loader`]).
     loader: Option<*const WeightLoader<'static>>,
-    /// What a forward is lent, for that call alone ([`TensorHost::lending`]).
-    lent: Option<*mut Lent<'static>>,
+    /// The batch's index columns, the cache its layers write and the runner's selection, lent
+    /// for one forward alone ([`TensorHost::lend_step`]).
+    batch: Option<*const TokenBatch>,
+    cache: Option<*const [KvCache]>,
+    select: Option<*mut Select<'static>>,
 }
 
 // SAFETY: the raw pointers are set only for the duration of one call made on the thread that
@@ -94,7 +92,9 @@ impl TensorHost {
             tensors: Handles::new(),
             root,
             loader: None,
-            lent: None,
+            batch: None,
+            cache: None,
+            select: None,
         }
     }
 
@@ -107,21 +107,34 @@ impl TensorHost {
         self.loader = Some(std::ptr::from_ref(loader).cast());
     }
 
-    /// Lends `lent` to the forward the caller makes next, until [`TensorHost::end_lending`].
+    /// Lends `batch`, `cache` and `select` to the forward the caller makes next, until
+    /// [`TensorHost::end_lending`].
     ///
     /// # Safety
     ///
-    /// `lent` outlives every call into the instance before `end_lending`, and nothing else
-    /// borrows it meanwhile.
-    pub(crate) unsafe fn lend_step(&mut self, lent: &mut Lent<'_>) {
-        self.lent = Some(std::ptr::from_mut(lent).cast());
+    /// The three outlive every call into the instance before `end_lending`, and nothing else
+    /// borrows `select` meanwhile.
+    pub(crate) unsafe fn lend_step(
+        &mut self,
+        batch: &TokenBatch,
+        cache: &[KvCache],
+        select: &mut Select<'_>,
+    ) {
+        self.batch = Some(std::ptr::from_ref(batch));
+        self.cache = Some(std::ptr::from_ref(cache));
+        // SAFETY: the lifetime is erased for the duration the caller guarantees.
+        self.select = Some(unsafe {
+            std::mem::transmute::<*mut Select<'_>, *mut Select<'static>>(std::ptr::from_mut(select))
+        });
     }
 
     /// Ends what [`TensorHost::lend_loader`] and [`TensorHost::lend_step`] lent, and every
     /// handle lent for the call that returned.
     pub(crate) fn end_lending(&mut self) {
         self.loader = None;
-        self.lent = None;
+        self.batch = None;
+        self.cache = None;
+        self.select = None;
         self.tensors.end_call();
     }
 
@@ -132,11 +145,22 @@ impl TensorHost {
             .ok_or_else(|| "a checkpoint's tensors are read while the model opens".to_owned())
     }
 
-    fn lent(&mut self) -> Result<&mut Lent<'static>, String> {
-        // SAFETY: set by `lend_step` for the duration of the forward in progress.
-        self.lent
-            .map(|lent| unsafe { &mut *lent })
-            .ok_or_else(|| "no batch is lent outside a forward".to_owned())
+    /// The batch and the cache lent to the forward in progress.
+    fn step(&self) -> Result<(&TokenBatch, &[KvCache]), String> {
+        match (self.batch, self.cache) {
+            // SAFETY: set by `lend_step` for the duration of the forward in progress.
+            (Some(batch), Some(cache)) => Ok(unsafe { (&*batch, &*cache) }),
+            _ => Err("no batch is lent outside a forward".to_owned()),
+        }
+    }
+
+    /// The runner's selection lent to the forward in progress.
+    fn select(&mut self) -> Result<&mut Select<'static>, String> {
+        // SAFETY: set by `lend_step` for the duration of the forward in progress, and borrowed
+        // by nothing else meanwhile.
+        self.select
+            .map(|select| unsafe { &mut *select })
+            .ok_or_else(|| "no selection is lent outside a forward".to_owned())
     }
 
     /// The tensor `handle` names, bound.
@@ -367,9 +391,8 @@ impl TensorHost {
                     self.tensor(*value)?.clone(),
                 );
                 let layer = *layer as usize;
-                let lent = self.lent()?;
-                let cache = lent
-                    .cache
+                let (batch, cache) = self.step()?;
+                let cache = cache
                     .first()
                     .ok_or_else(|| "a forward lent no key/value cache".to_owned())?;
 
@@ -378,13 +401,13 @@ impl TensorHost {
                 // the batch's rows of the query heads.
                 if layer == 0 {
                     let heads = query.dims().get(1).copied().unwrap_or(0) as u32;
-                    f::zero_arrival_counters_(&cache.workspace, lent.batch.rows(), heads)
+                    f::zero_arrival_counters_(&cache.workspace, batch.rows(), heads)
                         .map_err(fail)?;
                 }
-                f::kv_write_(cache, layer, lent.batch, &key, &value).map_err(fail)?;
+                f::kv_write_(cache, layer, batch, &key, &value).map_err(fail)?;
                 let attended = f::paged_attention(
                     &query,
-                    lent.batch,
+                    batch,
                     cache,
                     layer,
                     *scale,
@@ -437,8 +460,7 @@ impl TensorHost {
                 // The runner's selection of each row's token: its sampler over the batch's
                 // parameters and draws.
                 let logits = self.tensor(*logits)?.clone();
-                let lent = self.lent()?;
-                let chosen = (lent.sample)(&logits).map_err(fail)?;
+                let chosen = (self.select()?)(&logits).map_err(fail)?;
                 self.bind(*tokens, chosen)?;
                 Ok(Vec::new())
             }
@@ -552,26 +574,19 @@ fn whole(mesh: &DeviceMesh) -> Result<(), String> {
     }
 }
 
-/// What a model's forward states, read over extents alone ([`ShapeHost`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Stated {
-    /// Each attention layer's keys, `[tokens, kv_heads, head_dim]`, by the layer's index in
-    /// its context.
-    pub(crate) keys: std::collections::BTreeMap<usize, Vec<usize>>,
-    /// The element type of the keys.
-    pub(crate) key_dtype: Option<DType>,
+/// A model's instance over extents alone: a tensor is its extents and element type, a
+/// checkpoint's tensor is what its header states, and the base's kernels compute nothing but
+/// what the forward shows of the keys and values it writes, its embeddings and its logits.
+pub(crate) struct ShapeHost {
+    tensors: Handles<(Vec<usize>, DType)>,
+    checkpoint: nn::Checkpoint,
+    /// Each attention layer's keys, `[tokens, kv_heads, head_dim]` and their element type, by
+    /// the layer's index in its context.
+    pub(crate) keys: std::collections::BTreeMap<usize, (Vec<usize>, DType)>,
     /// The embedding table's `[vocabulary, hidden]` and element type.
     pub(crate) embedding: Option<(Vec<usize>, DType)>,
     /// The vocabulary the logits span.
     pub(crate) vocabulary: Option<usize>,
-}
-
-/// A model's instance over extents alone: a tensor is its extents and element type, a
-/// checkpoint's tensor is what its header states, and the base's kernels compute nothing.
-pub(crate) struct ShapeHost {
-    tensors: Handles<(Vec<usize>, DType)>,
-    checkpoint: nn::Checkpoint,
-    pub(crate) stated: Stated,
 }
 
 impl ShapeHost {
@@ -580,7 +595,9 @@ impl ShapeHost {
         Self {
             tensors: Handles::new(),
             checkpoint,
-            stated: Stated::default(),
+            keys: std::collections::BTreeMap::new(),
+            embedding: None,
+            vocabulary: None,
         }
     }
 
@@ -680,7 +697,7 @@ impl Host for ShapeHost {
                 self.tensors.adopt((vec![*dim as usize / 2], DType::F32)),
             ]),
             ("embedding", [_, Argument::Read(table), _]) => {
-                self.stated.embedding = Some(self.shaped(*table)?.clone());
+                self.embedding = Some(self.shaped(*table)?.clone());
                 Ok(Vec::new())
             }
             (
@@ -695,13 +712,12 @@ impl Host for ShapeHost {
                     ..,
                 ],
             ) => {
-                let (shape, element) = self.shaped(*key)?.clone();
-                self.stated.keys.insert(*layer as usize, shape);
-                self.stated.key_dtype = Some(element);
+                let shaped = self.shaped(*key)?.clone();
+                self.keys.insert(*layer as usize, shaped);
                 Ok(Vec::new())
             }
             ("vocab_unpad", [_, Argument::Integer(vocabulary), _]) => {
-                self.stated.vocabulary = Some(*vocabulary as usize);
+                self.vocabulary = Some(*vocabulary as usize);
                 Ok(Vec::new())
             }
             // Every other kernel writes tensors whose extents the package declared.

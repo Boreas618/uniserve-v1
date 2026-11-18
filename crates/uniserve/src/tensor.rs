@@ -60,9 +60,9 @@ impl Tensor {
         Self { id }
     }
 
-    /// The handle, which the base holds from here on.
-    pub(crate) fn into_handle(self) -> u32 {
-        std::mem::ManuallyDrop::new(self).id
+    /// The handle the base names the tensor by.
+    pub fn handle(&self) -> u32 {
+        self.id
     }
 
     /// A tensor that names no storage yet: the output of a kernel that chooses its shape and

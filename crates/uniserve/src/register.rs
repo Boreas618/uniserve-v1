@@ -42,10 +42,6 @@ pub trait Architecture {
     ) -> Result<Outputs>;
 }
 
-/// The handles of a forward's outputs as they cross to the base: the chosen tokens, the commit
-/// flags, the last hidden states and the named outputs.
-type Handed = (Option<u32>, Option<u32>, Option<u32>, Vec<(String, u32)>);
-
 impl Interface for dyn Architecture {
     const NAME: &'static str = "Model";
 
@@ -75,7 +71,7 @@ impl Interface for dyn Architecture {
             }
 
             // forward(model, function, batch, [ids, positions, offsets, logits, sampling],
-            // contexts) -> the outputs' handles.
+            // contexts) -> the outputs, whose tensors the base holds from here on.
             3 => {
                 type Lent = (u64, String, u32, [u32; 5], Vec<(String, u32, u32)>);
                 let (model, function, id, inputs, contexts): Lent = abi::decode(input)?;
@@ -106,7 +102,10 @@ impl Interface for dyn Architecture {
                     contexts,
                 )?;
 
-                output(&hand(outputs))
+                // The message names each output by its handle; the package's hold of them ends
+                // without releasing them.
+                let outputs = std::mem::ManuallyDrop::new(outputs);
+                output(&*outputs)
             }
 
             other => Err(unknown(Self::NAME, other)),
@@ -119,20 +118,6 @@ fn opened(model: u64) -> &'static dyn Any {
     // SAFETY: the base passes back a handle `open` returned, a leaked `Box<Box<dyn Any>>` that
     // lives as long as the instance.
     unsafe { &**(model as usize as *const Box<dyn Any>) }
-}
-
-/// The outputs' tensors handed to the base, which holds them from here on.
-fn hand(outputs: Outputs) -> Handed {
-    (
-        outputs.tokens.map(Tensor::into_handle),
-        outputs.commit.map(Tensor::into_handle),
-        outputs.hidden.map(Tensor::into_handle),
-        outputs
-            .named
-            .into_iter()
-            .map(|(name, tensor)| (name.into_owned(), tensor.into_handle()))
-            .collect(),
-    )
 }
 
 struct Typed<M>(PhantomData<M>);
