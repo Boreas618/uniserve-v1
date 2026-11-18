@@ -7,7 +7,7 @@
 EXTENDS StorageSafety
 
 \* A new head's claim stands after a shoot-down of a previous claim's process.
-NoClaimAnew == ~(step.kind = "claim" /\ dep[step.d].claim > 1 /\ \E p \in Procs : shot[p] = "done")
+NoClaimAnew == ~(\E d \in Deployments : dep[d].claim > 1 /\ \E p \in Procs : shot[p] = "done")
 \* A standby is promoted over a writer it superseded.
 NoPromotion == ~\E id \in Ids : Exists(id) /\ Cardinality(ten[id].wrote) > 1
 \* A quota's usage reaches its limit.
@@ -15,7 +15,7 @@ NoFullQuota == \A d \in Deployments, g \in Gpus : HasLimit(d, g) => Usage(d, g) 
 \* A task ends after its Transfer Server was lost.
 NoLostTask == ~\E t \in Tasks : task[t].st = "lost"
 \* A restart in place hands over with tensors retained and a reservation kept.
-NoHandover == ~(step.kind = "handover" /\ \E id \in Ids : Exists(id))
+NoHandover == ~(rs.handed > 0 /\ \E id \in Ids : Exists(id))
 \* A cancelled task ends with chunks left.
 NoCancelledEnd == ~\E t \in Tasks : task[t].st = "done" /\ task[t].cancel /\ task[t].left > 0
 \* A lower-priority task waits while a higher one copies.

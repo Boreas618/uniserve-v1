@@ -20,7 +20,7 @@ hazards="
 MC_Tasks EarlyEnd TaskEnd
 MC_Quota ShrinkingLimit QuotaBound
 MC_Quota UnadmittedReplace QuotaBound
-MC_Claims StaleAccess Scoped
+MC_Quota StaleAccess Scoped
 MC_Foreign ForeignRead Scoped
 MC_Restart KeptChildReservation ReservedLive
 MC_Quota NoAdmission QuotaBound
@@ -44,7 +44,8 @@ MC_Restart NoHandover
 # a complete search without a violation, else a pattern of property names.
 run() {
     local label=$1 config=$2 expected=$3 output violated
-    output=$(./tlc.sh "$config" 2>&1)
+    shift 3
+    output=$(./tlc.sh "$config" "$@" 2>&1)
     violated=$(echo "$output" | sed -nE 's/^Error: (Invariant|Temporal properties|Temporal property|Action property) (.*) (is|was) violated.*/\2/p' | head -1)
     [ -z "$violated" ] && echo "$output" | grep -q "^Error: Temporal properties were violated" && violated=TaskFinality
     if [ "$expected" = none ]; then
@@ -84,7 +85,8 @@ for part in $parts; do
                 done
             done <<< "$witnesses" ;;
         finality)
-            TLC_WORKERS=8 TLC_HEAP=16g run MC_Finality MC_Finality none & ;;
+            # Liveness checked once, on the whole state graph.
+            TLC_WORKERS=16 TLC_HEAP=96g run MC_Finality MC_Finality none -- -lncheck final & ;;
     esac
 done
 wait

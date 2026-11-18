@@ -69,6 +69,8 @@ def records(run_dir):
     if not files:
         raise SystemExit(f"no trace in {run_dir}")
     pid = lambda path: int(path.name.split("-")[1])
+    # A server that goes on after an exec keeps its process id: its file is the next number of it.
+    number = lambda path: int(path.stem.split("-")[2])
     firsts = [path for path, lines in files.items() if lines[0]["event"]["kind"] == "start"]
     runs = []
     for first in firsts:
@@ -76,10 +78,11 @@ def records(run_dir):
         while path is not None:
             chain.append(path)
             last = files[path][-1]["event"]
-            path = None
+            current, path = path, None
             if last["kind"] == "handover":
-                successors = [p for p in files if pid(p) == last["successor"] and files[p][0]["event"]["kind"] == "resumed"]
-                path = successors[0] if successors else None
+                successors = [p for p in files if pid(p) == last["successor"] and files[p][0]["event"]["kind"] == "resumed"
+                              and (pid(p) != pid(current) or number(p) > number(current))]
+                path = min(successors, key=number) if successors else None
                 if path is None:
                     raise Outside("a handover whose successor recorded nothing")
         # A server numbers its tasks from 1: a task is named by the server process that ran it.
