@@ -27,6 +27,14 @@ Server there that installs the tree's packages from this repository's path,
 which the second host must mount at the same path. Its Transfer Server reads
 the prefill replica's pages through the NIXL package each host has installed
 (``docs/nixl.md``).
+
+The hybrid case serves Qwen3.6-35B-A3B, whose gated delta layers keep a
+recurrent state beside the attention layers' pages, in the same two replicas:
+the import brings the state's snapshot at the prompt's last block boundary
+with the pages, so the decode replica computes only the prompt's tokens after
+that boundary, fewer than a block, and never the prompt. Its answers are held
+to an undivided deployment's by vLLM's near-tie rule, since the decode
+replica computes those last tokens in a chunk of its own.
 """
 
 from __future__ import annotations
@@ -222,3 +230,78 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
 
     assert decoded == reference
     assert failed == 0
+
+
+# The hybrid case's model and the prompts its handoffs carry: prompts of
+# several blocks, whose tokens past the last block boundary the decode replica
+# computes.
+HYBRID_MODEL = "qwen3.6-prefill-decode"
+HYBRID_OPTIONS: dict[str, Any] = {
+    **OPTIONS,
+    "model": CHECKPOINTS["qwen3.6"].model,
+    "served_model_name": HYBRID_MODEL,
+}
+HYBRID_PROMPTS = (
+    chat.long_prompt(12),
+    chat.long_prompt(25),
+    chat.long_prompt(40),
+)
+
+# The tokens of a block of the KV cache and of the recurrent state's
+# snapshots (`kv_cache_config.block_size`).
+BLOCK = 64
+
+
+def _ranked(base_url: str) -> list[list[tuple[str, set[str]]]]:
+    """Each hybrid prompt's greedy tokens with the tokens ranked beside them."""
+    return [
+        chat.ranked_tokens(
+            chat.complete(
+                base_url,
+                chat.body(
+                    HYBRID_MODEL,
+                    prompt,
+                    MAX_TOKENS,
+                    **chat.GREEDY,
+                    **chat.NO_THINKING,
+                    logprobs=True,
+                    top_logprobs=5,
+                ),
+            )
+        )
+        for prompt in HYBRID_PROMPTS
+    ]
+
+
+@pytest.mark.model("qwen3.6")
+def test_a_hybrid_model_is_handed_off_without_computing_its_prompt(
+    deployments: Deployments,
+):
+    with deployments.serve(HYBRID_OPTIONS, name="hybrid-undivided") as server:
+        reference = _ranked(server.base_url)
+
+    with deployments.serve(
+        merged(HYBRID_OPTIONS, _split(None)),
+        name="hybrid-split",
+        calibration=deployments.calibration(),
+    ) as server:
+        decoded = _ranked(server.base_url)
+        failed = _failed_imports(server, len(HYBRID_PROMPTS))
+        # The decode replica's admissions: the prompt tokens each queried,
+        # all but its last, and those its import held.
+        queried = admin.counter(
+            server, "uniserve_prefix_cache_queried_tokens_total", replica="1"
+        )
+        held = admin.counter(
+            server, "uniserve_prefix_cache_hit_tokens_total", replica="1"
+        )
+
+    assert failed == 0
+    pairs = zip(reference, decoded, strict=True)
+    for index, (expected, actual) in enumerate(pairs):
+        chat.assert_logprobs_close(expected, actual, f"prompt {index}")
+    # Each request computed on the decode replica only the tokens past its
+    # prompt's last block boundary, fewer than a block, and its first token.
+    computed = queried - held
+    assert held > 0
+    assert computed < BLOCK * len(HYBRID_PROMPTS), (queried, held)

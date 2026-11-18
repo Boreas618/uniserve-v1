@@ -34,6 +34,12 @@ use crate::handoff::{self, Page, Placed, Rank};
 /// The spans of an import, by the host whose Transfer Server runs them (`None` for this one).
 type Tasks = BTreeMap<Option<String>, Vec<(Span, Here)>>;
 
+/// The lender's ranks of each region its lent blocks lie in, by part.
+type Sources = BTreeMap<String, BTreeMap<u32, Known>>;
+
+/// One page of an import: its class, the lender's runs and the importing owner's.
+type ImportPage = (u8, Vec<NamedRun>, Vec<NamedRun>);
+
 /// One rank of a side of an import as the server knows it: its host (`None` for this one), its
 /// runs and its layout.
 type Known = (
@@ -82,12 +88,16 @@ impl Server {
             .lender_memory
             .as_deref()
             .ok_or("the lender's owner is gone")?;
-        let region = region_of(work.pages.iter().map(|(.., source)| source))?;
-        let source: BTreeMap<u32, Known> = self
-            .ranks(&session.0, &region, memory)
-            .into_iter()
-            .map(|(part, placed)| (part, placed.clone()))
-            .collect();
+        let mut source: Sources = BTreeMap::new();
+        for (.., runs) in &work.pages {
+            let region = region_of(std::iter::once(runs))?;
+            let ranks = self
+                .ranks(&session.0, &region, memory)
+                .into_iter()
+                .map(|(part, placed)| (part, placed.clone()))
+                .collect();
+            source.insert(region, ranks);
+        }
         let pages: Vec<(u8, Vec<NamedRun>, Vec<NamedRun>)> = work
             .pages
             .iter()
@@ -154,25 +164,22 @@ impl Server {
                     .ok_or_else(|| format!("the lend holds no page {position} of class {class}"))?;
                 pages.push((*class, source, destination.clone()));
             }
-            let region = region_of(pages.iter().map(|(_, source, _)| source))?;
             // A rank the lender's server states without a host is that server's.
-            let source: BTreeMap<u32, Known> = lent
-                .ranks
-                .iter()
-                .filter(|rank| rank.region == region)
-                .map(
-                    |LentRank {
-                         part,
-                         endpoint: at,
-                         runs,
-                         layout,
-                         ..
-                     }| {
-                        let host = at.clone().or_else(|| Some(endpoint.to_owned()));
-                        (*part, (host, runs.clone(), layout.clone()))
-                    },
-                )
-                .collect();
+            let mut source: Sources = BTreeMap::new();
+            for LentRank {
+                region,
+                part,
+                endpoint: at,
+                runs,
+                layout,
+            } in &lent.ranks
+            {
+                let host = at.clone().or_else(|| Some(endpoint.to_owned()));
+                source
+                    .entry(region.clone())
+                    .or_default()
+                    .insert(*part, (host, runs.clone(), layout.clone()));
+            }
             let tasks = self.import_tasks(&session, work, &source, &pages, Some(endpoint))?;
             self.run_import(&session, number, tasks)
         });
@@ -188,35 +195,70 @@ impl Server {
 
     /// The spans of an import, by the host that runs them: a read on each destination's host, a
     /// push on each source's. `pages` are, per page, its class, the lender's runs and the
-    /// importing owner's; `source` the lender's ranks by part; `lender` the host of the
-    /// lender's server, `None` for this one.
+    /// importing owner's; `source` the lender's ranks by region and part; `lender` the host of
+    /// the lender's server, `None` for this one.
+    ///
+    /// The pages of each pair of regions are copied by what the importer's ranks state of them.
+    /// An attention class its layout states is resharded by heads between the two layouts
+    /// ([`handoff::spans`]). A class it does not state, the recurrent-state checkpoints of the
+    /// state region, is copied unit by unit from the lender's rank of the same part, which holds
+    /// the same partition of the state when the two replicas share their layout; another count
+    /// of ranks, or units of other sizes, refuse the import.
     fn import_tasks(
         &self,
         session: &Session,
         work: &ImportWork,
-        source: &BTreeMap<u32, Known>,
+        source: &Sources,
         pages: &[(u8, Vec<NamedRun>, Vec<NamedRun>)],
         lender: Option<&str>,
     ) -> std::result::Result<Tasks, String> {
-        let region = region_of(pages.iter().map(|(.., destination)| destination))?;
-        let destination: BTreeMap<u32, Known> = self
-            .ranks(&session.0, &region, &work.memory)
-            .into_iter()
-            .map(|(part, placed)| (part, placed.clone()))
-            .collect();
-        let (from, to) = (sides(source, "lender")?, sides(&destination, "importer")?);
-        if from.is_empty() || to.is_empty() {
-            return Err("a side of the handoff placed no unit".into());
+        // The pages of each pair of regions, the lender's and the importer's.
+        let mut regions: BTreeMap<(String, String), Vec<&ImportPage>> = BTreeMap::new();
+        for page in pages {
+            let from = region_of(std::iter::once(&page.1))?;
+            let to = region_of(std::iter::once(&page.2))?;
+            regions.entry((from, to)).or_default().push(page);
         }
-        let pages: Vec<Page> = pages
-            .iter()
-            .map(|(class, source, destination)| Page {
-                class: *class,
-                source: units(source),
-                destination: units(destination),
-            })
-            .collect();
-        let placed = handoff::spans(&from, &to, &pages)?;
+
+        let mut placed = Vec::new();
+        for ((from_region, to_region), pages) in regions {
+            let from_ranks = source
+                .get(&from_region)
+                .ok_or_else(|| format!("the lender placed no unit of {from_region}"))?;
+            let to_ranks: BTreeMap<u32, Known> = self
+                .ranks(&session.0, &to_region, &work.memory)
+                .into_iter()
+                .map(|(part, placed)| (part, placed.clone()))
+                .collect();
+            if from_ranks.is_empty() || to_ranks.is_empty() {
+                return Err("a side of the handoff placed no unit".into());
+            }
+            let laid_out = |class: u8| {
+                to_ranks.values().all(|(.., layout)| {
+                    layout
+                        .as_ref()
+                        .is_some_and(|layout| layout.classes.iter().any(|page| page.class == class))
+                })
+            };
+            let (resharded, whole): (Vec<_>, Vec<_>) =
+                pages.into_iter().partition(|(class, ..)| laid_out(*class));
+
+            if !resharded.is_empty() {
+                let (from, to) = (sides(from_ranks, "lender")?, sides(&to_ranks, "importer")?);
+                let resharded: Vec<Page> = resharded
+                    .iter()
+                    .map(|(class, source, destination)| Page {
+                        class: *class,
+                        source: units(source),
+                        destination: units(destination),
+                    })
+                    .collect();
+                placed.extend(handoff::spans(&from, &to, &resharded)?);
+            }
+            for (_, source, destination) in whole {
+                placed.extend(unit_spans(from_ranks, &to_ranks, source, destination)?);
+            }
+        }
 
         let mut tasks = Tasks::new();
         for Placed {
@@ -338,6 +380,47 @@ impl Server {
             Vec::new(),
         ))
     }
+}
+
+/// The spans that copy one page whose class the importer's layout does not state, unit by
+/// unit: from each of the lender's ranks `from` to the importer's rank of the same part in `to`,
+/// the page's units `source` into `destination`, byte for byte. Both sides must have the same
+/// parts and hold the page in the same number of units.
+fn unit_spans(
+    from: &BTreeMap<u32, Known>,
+    to: &BTreeMap<u32, Known>,
+    source: &[NamedRun],
+    destination: &[NamedRun],
+) -> std::result::Result<Vec<Placed>, String> {
+    if from.keys().ne(to.keys()) {
+        return Err(format!(
+            "the lender holds a recurrent state over {} ranks and the importer over {}",
+            from.len(),
+            to.len()
+        ));
+    }
+    let (source, destination) = (units(source), units(destination));
+    if source.len() != destination.len() {
+        return Err(format!(
+            "a page of {} units would fill one of {}",
+            source.len(),
+            destination.len()
+        ));
+    }
+    let mut placed = Vec::new();
+    for (part, (to_host, to_runs, _)) in to {
+        let (from_host, from_runs, _) = &from[part];
+        for (read, write) in source.iter().zip(&destination) {
+            for span in super::spans(from_runs, to_runs, (*read, *write), 1)? {
+                placed.push(Placed {
+                    source: from_host.clone(),
+                    destination: to_host.clone(),
+                    span,
+                });
+            }
+        }
+    }
+    Ok(placed)
 }
 
 /// The ranks of one side of an import as [`handoff::spans`] takes them.

@@ -809,6 +809,175 @@ fn an_import_reshards_a_lent_owner_s_pages_into_its_owner_s_ranks_through_the_tr
     assert_eq!(schedulers[1].ask(again), Completion::Failed);
 }
 
+/// The class of recurrent-state checkpoints in [`hybrid_layout`]: one unit of the state region a
+/// checkpoint, live state in the slot.
+const STATE: u8 = 1;
+
+/// The bytes of one checkpoint: one unit of the state region on a rank.
+const CHECKPOINT: u64 = 16;
+
+/// [`layout`] with a state region of four checkpoints of [`CHECKPOINT`] bytes, the region after
+/// the host region, and the class of checkpoints taken from it by both groups: a hybrid model's
+/// two replicas.
+fn hybrid_layout(epoch: u64) -> Open {
+    let mut open = layout(epoch);
+    open.regions.push(region(
+        "states",
+        Tier::Device,
+        (CHECKPOINT, CHECKPOINT),
+        0,
+        4,
+    ));
+    let states = (open.regions.len() - 1) as u8;
+    open.classes.push(Class {
+        units: 1,
+        host: None,
+        state_in_slot: true,
+        tensors: [0; 32],
+        encoding: [0; 32],
+    });
+    for group in &mut open.groups {
+        group.regions.push(vec![states]);
+    }
+    open
+}
+
+/// Places rank `number` of `group`'s part `part` of the state region in `memory`: a tensor of
+/// four checkpoints, with no layout of its units; with the tensor.
+fn state_rank(
+    socket: &Path,
+    claim: Claim,
+    (group, number, memory, part): (&str, u32, &str, u32),
+) -> (Client, OwnedFd) {
+    let mut rank = rank(socket, group, number, claim);
+    let storage = memfd(&vec![0; 4 * CHECKPOINT as usize]);
+    let name = 60 + number as u8 + if group == "decode" { 10 } else { 0 };
+    let states = tensor(key(name), "states", 0, 0, Access::Exclusive);
+    rank.put(vec![states], &[(host(4 * CHECKPOINT), storage.as_fd())])
+        .unwrap();
+    let runs = vec![UnitRun {
+        field: "prefix_cache.state.values".into(),
+        key: key(name),
+        location: Location::Host { numa_node: None },
+        first: 0,
+        count: 4,
+        offset: 0,
+        bytes: CHECKPOINT,
+    }];
+    rank.place("states".into(), memory.into(), part, runs, None)
+        .unwrap();
+    (rank, OwnedFd::from(storage))
+}
+
+/// A hybrid model's handoff imports the lent recurrent-state checkpoint beside the attention
+/// pages: the pages are resharded by head into the decode ranks as any page is, and the
+/// checkpoint, which no layout states, is copied whole from the lender's rank of each part into
+/// the importer's rank of the same part.
+#[test]
+fn an_import_copies_a_lent_recurrent_state_checkpoint_rank_by_rank() {
+    let server = serving(Gpus::Hidden);
+    let claim = head(&server.socket)
+        .claim(
+            Claimant::Head,
+            0,
+            vec![
+                scope("prefill", 0),
+                scope("prefill", 3),
+                scope("decode", 1),
+                scope("decode", 2),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+    let [(_prefill, lent), (_first, first), (_second, second)] =
+        handoff_ranks(&server.socket, claim);
+    // Each replica's state region over two parts: the prefill's rank 0 holds both, so its
+    // second part is placed by a rank of its own; the decode's two ranks one part each.
+    let (_lender_states, lender_states) =
+        state_rank(&server.socket, claim, ("prefill", 0, "gpu0", 0));
+    let (_lender_second, lender_second) =
+        state_rank(&server.socket, claim, ("prefill", 3, "gpu0", 1));
+    let (_first_states, first_states) = state_rank(&server.socket, claim, ("decode", 1, "gpu1", 0));
+    let (_second_states, second_states) =
+        state_rank(&server.socket, claim, ("decode", 2, "gpu1", 1));
+
+    let mut engine = engine_head(&server.socket, 0);
+    let (opened, descriptors) = engine.open_pool(hybrid_layout(0)).unwrap();
+    let mut schedulers = Scheduler::all(&opened, descriptors);
+
+    // The prefill's owner holds two pages and the checkpoint at position 1, which its ranks
+    // wrote, each part of the checkpoint its own bytes, and lends them.
+    let allocate = |scheduler: &mut Scheduler, class: u8, at: u32, count: u32| {
+        let request = Request::Allocate {
+            owner: OwnerId(1),
+            class,
+            at,
+            count,
+            units: 0,
+        };
+        let Completion::Allocated { runs, .. } = scheduler.ask(request) else {
+            panic!("no units of class {class}");
+        };
+        runs.into_iter()
+            .map(|(_, first, _)| first)
+            .collect::<Vec<u32>>()
+    };
+    attach(&mut schedulers[0], 1, PREFILL);
+    let units = allocate(&mut schedulers[0], KV, 0, 2);
+    write_pages(
+        &std::fs::File::from(lent.try_clone().unwrap()),
+        &units,
+        (0, HEADS),
+    );
+    let unit = allocate(&mut schedulers[0], STATE, 1, 1)[0];
+    let part_bytes = |part: u8| vec![part * 16 + 3; CHECKPOINT as usize];
+    for (part, storage) in [&lender_states, &lender_second].into_iter().enumerate() {
+        let file = std::fs::File::from(storage.try_clone().unwrap());
+        file.write_all_at(&part_bytes(part as u8), u64::from(unit) * CHECKPOINT)
+            .unwrap();
+    }
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 60_000_000_000,
+        after: Vec::new(),
+    };
+    assert_eq!(schedulers[0].ask(lend), Completion::Done);
+    let lender = Lender {
+        endpoint: None,
+        session: opened.session,
+        owner: OwnerId(1),
+    };
+    attach_decode(&mut schedulers[1]);
+
+    let import = Request::Import {
+        owner: OwnerId(2),
+        tables: vec![(KV, 0, 2), (STATE, 1, 1)],
+        lender,
+        push: false,
+        transport: scheduling::kv::Transport::Nixl,
+        trace: 0,
+    };
+    let Completion::Imported { runs, .. } = schedulers[1].ask(import) else {
+        panic!("the import failed");
+    };
+    let (pages, states): (Vec<_>, Vec<_>) = runs
+        .into_iter()
+        .partition(|(region, ..)| usize::from(*region) == UNITS);
+    let pages: Vec<u32> = pages.into_iter().map(|(_, first, _)| first).collect();
+    assert_imported(&[&first, &second], &pages);
+    let [(_, imported, 1)] = states[..] else {
+        panic!("the checkpoint took {states:?}");
+    };
+    for (part, storage) in [&first_states, &second_states].into_iter().enumerate() {
+        let file = std::fs::File::from(storage.try_clone().unwrap());
+        assert_eq!(
+            read(&file, u64::from(imported) * CHECKPOINT, CHECKPOINT as usize),
+            part_bytes(part as u8),
+            "decode part {part} holds the lender's part {part} of the checkpoint"
+        );
+    }
+}
+
 #[test]
 fn a_region_s_storage_is_mapped_writable_by_another_epoch_without_taking_its_writer() {
     let server = Running::with_children(None);

@@ -155,8 +155,8 @@ impl Scheduler {
 
     /// Asks the KV program how request `id`'s lent pages arrive, from what this replica's tiers
     /// hold of them as `cache` sees it ([`kv::Kv::handoff`]); the engine answers with
-    /// [`Self::routed`]. A request that imports nothing (a model that keeps a recurrent state)
-    /// takes a pull of what the tiers hold as its path.
+    /// [`Self::routed`]. A request that imports nothing (a model with no class every request
+    /// reads) takes a pull of what the tiers hold as its path.
     pub(super) fn ask_path(&mut self, id: RequestId) {
         let Some(request) = self.requests.get(&id) else {
             return;
