@@ -543,7 +543,7 @@ impl Update {
     /// epoch form, its targets as spawned and the sets of engines each step waits for, as indices
     /// from 1 into those sequences.
     pub(crate) fn model(&self) -> serde_json::Value {
-        use super::trace::{name_of, scopes};
+        use super::trace::{modules_name, name_of, scopes};
         use serde_json::json;
 
         let node = |node: &Node| {
@@ -577,7 +577,7 @@ impl Update {
             "switchBegan": self.switch_began.is_some(),
             "nodes": nodes(&self.nodes),
             "acked": indices(&self.acknowledged),
-            "tmods": name_of(&(&self.target.modules.kernels, &self.target.modules.policy)),
+            "tmods": modules_name(&self.target.modules.kernels, &self.target.modules.policy),
             "te": 0, "launches": [], "targets": [], "build": "", "parked": [], "tserving": [],
             "draining": false, "drained": [], "tdraining": false, "tleft": [],
             "prevStopped": false, "prevExited": [], "weightsKept": [], "relaunchDue": [],
@@ -609,7 +609,7 @@ impl Update {
             retire.dedup();
             let entries = [
                 ("te", json!(trial.switch.epoch)),
-                ("tmods", json!(name_of(&(&trial.switch.record.kernels, &trial.switch.record.policy)))),
+                ("tmods", json!(modules_name(&trial.switch.record.kernels, &trial.switch.record.policy))),
                 ("launches", json!(launches)),
                 ("targets", json!(nodes(&trial.targets))),
                 ("build", json!(trial.build.clone().unwrap_or_default())),
