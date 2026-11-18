@@ -425,15 +425,15 @@ const HIDDEN: usize = 512;
 const INTERMEDIATE: usize = 256;
 const TOKENS: usize = 64;
 
-/// `[tokens, top]` routes, each token's experts distinct, with the expert `emptied` given no
-/// route and route `[0, 0]` dead (`u32::MAX`), so the sort holds an expert without a tile and
-/// tiles that are partly filled.
-fn routed(draw: &mut Draw, tokens: usize, emptied: u32) -> Vec<u32> {
+/// `[tokens, top]` routes over `experts`, each token's experts distinct, with the expert `emptied`
+/// given no route and route `[0, 0]` dead (`u32::MAX`), so the sort holds an expert without a tile
+/// and tiles that are partly filled.
+fn routed(draw: &mut Draw, tokens: usize, experts: usize, emptied: u32) -> Vec<u32> {
     let mut routes = Vec::with_capacity(tokens * TOP);
     for _ in 0..tokens {
         let mut picked: Vec<u32> = Vec::with_capacity(TOP);
         while picked.len() < TOP {
-            let expert = draw.below(EXPERTS as u32);
+            let expert = draw.below(experts as u32);
             if expert != emptied && !picked.contains(&expert) {
                 picked.push(expert);
             }
@@ -444,14 +444,15 @@ fn routed(draw: &mut Draw, tokens: usize, emptied: u32) -> Vec<u32> {
     routes
 }
 
-/// The sort of `routes` on the CPU, the maps both a device product and the reference read.
-fn cpu_sort(routes: &[u32]) -> (Tensor, Sort) {
+/// The sort of `routes` over `experts` on the CPU, the maps both a device product and the
+/// reference read.
+fn cpu_sort(routes: &[u32], experts: usize) -> (Tensor, Sort) {
     let tokens = routes.len() / TOP;
     let ids = indices(routes.to_vec(), &[tokens, TOP]);
     let weights = Tensor::ones((tokens, TOP), DType::F32, &Device::Cpu).unwrap();
-    let maps =
-        functional::moe_sort(&ids, &weights, EXPERTS as u32, 0..EXPERTS as u32, None).unwrap();
-    (maps, sort_order(routes, TOP, EXPERTS, 0, None))
+    let local = 0..experts as u32;
+    let maps = functional::moe_sort(&ids, &weights, experts as u32, local, None).unwrap();
+    (maps, sort_order(routes, TOP, experts, 0, None))
 }
 
 /// A product's bound over a contraction of `n`: the relative term, held against the output's
@@ -508,7 +509,7 @@ fn the_gated_product_writes_the_live_rows_within_its_bound() {
         return;
     };
     let mut draw = Draw::new(1);
-    let routes = routed(&mut draw, TOKENS, 7);
+    let routes = routed(&mut draw, TOKENS, EXPERTS, 7);
     let hidden = tensor(
         draw.normals(TOKENS * HIDDEN, 0.5),
         &[TOKENS, HIDDEN],
@@ -519,7 +520,7 @@ fn the_gated_product_writes_the_live_rows_within_its_bound() {
         &[EXPERTS, 2 * INTERMEDIATE, HIDDEN],
         DType::BF16,
     );
-    let (maps, sort) = cpu_sort(&routes);
+    let (maps, sort) = cpu_sort(&routes, EXPERTS);
     assert!(
         sort.tile_to_limit
             .iter()
@@ -577,8 +578,8 @@ fn each_route_s_row_holds_its_second_product_within_its_bound() {
         return;
     };
     let mut draw = Draw::new(2);
-    let routes = routed(&mut draw, TOKENS, 11);
-    let (maps, sort) = cpu_sort(&routes);
+    let routes = routed(&mut draw, TOKENS, EXPERTS, 11);
+    let (maps, sort) = cpu_sort(&routes, EXPERTS);
     let rows = maps.dims()[1];
     let gated = tensor(
         draw.normals(rows * INTERMEDIATE, 0.5),
@@ -628,6 +629,140 @@ fn each_route_s_row_holds_its_second_product_within_its_bound() {
             HIDDEN,
             product_bound(INTERMEDIATE),
             &format!("captured {captured}"),
+        );
+    }
+}
+
+/// The encoded products compute on the device what their formula computes on the CPU, over
+/// packed stacks of whole tiles, directly and replayed from a captured graph: each live row within
+/// the dense product's bound and a code one step apart, which the encodings of the CPU's formula
+/// and the device's encoder may differ by. The second product reads the CPU's gated rows, so each
+/// side is held on its own.
+#[test]
+fn the_encoded_products_compute_on_the_device_what_they_compute_on_the_cpu() {
+    use nn::quantization::Nvfp4Stack;
+    use ops::fp4::ScaleLayout;
+    use ops::moe::grouped::WEIGHT_SCALE_LAYOUT;
+
+    // Few experts keep the sort's bound on its rows, and so the CPU formula's work, small.
+    const EXPERTS: usize = 16;
+    const HIDDEN: usize = 2048;
+    const INTERMEDIATE: usize = 256;
+
+    let Some(mut bench) = support::Bench::open() else {
+        return;
+    };
+    let mut draw = Draw::new(3);
+    let routes = routed(&mut draw, TOKENS, EXPERTS, 5);
+    let (maps, sort) = cpu_sort(&routes, EXPERTS);
+
+    // A packed stack of `rows × columns` per expert: random codes, block scales between 2⁻⁴ and
+    // 2⁻¹ in the swizzled table, and tensor scales between one half and three halves.
+    let stack = |draw: &mut Draw, rows: usize, columns: usize, projections: usize| {
+        let values: Vec<u8> = (0..EXPERTS * rows * columns / 2)
+            .map(|_| draw.below(256) as u8)
+            .collect();
+        let [scale_rows, scale_columns] = WEIGHT_SCALE_LAYOUT.shape(rows as u64, columns as u64);
+        let (scale_rows, scale_columns) = (scale_rows as usize, scale_columns as usize);
+        let scales: Vec<u8> = (0..EXPERTS * scale_rows * scale_columns)
+            .map(|_| 0x20 + draw.below(0x18) as u8)
+            .collect();
+        let global: Vec<f32> = (0..projections * EXPERTS)
+            .map(|_| 0.5 + draw.uniform() as f32)
+            .collect();
+        Nvfp4Stack {
+            values: Tensor::from_raw_buffer(
+                &values,
+                DType::U8,
+                &[EXPERTS, rows, columns / 2],
+                &Device::Cpu,
+            )
+            .unwrap(),
+            scales: Tensor::from_raw_buffer(
+                &scales,
+                DType::F8E4M3,
+                &[EXPERTS, scale_rows, scale_columns],
+                &Device::Cpu,
+            )
+            .unwrap(),
+            global_scale: Tensor::from_vec(global, (projections, EXPERTS), &Device::Cpu).unwrap(),
+            layout: ScaleLayout::Swizzled128X4,
+            encode_scale: Tensor::new(&[1.0_f32], &Device::Cpu).unwrap(),
+            input_scale: None,
+            activation_scale: 1.0,
+        }
+    };
+    let up_gate = stack(&mut draw, 2 * INTERMEDIATE, HIDDEN, 2);
+    let down = stack(&mut draw, HIDDEN, INTERMEDIATE, 1);
+    let hidden = tensor(
+        draw.normals(TOKENS * HIDDEN, 0.5),
+        &[TOKENS, HIDDEN],
+        DType::BF16,
+    );
+
+    // The CPU formulas, in route order.
+    let gated =
+        functional::gather_gemm_nvfp4(&hidden, &up_gate, &maps, Activation::Silu, TOP as u32)
+            .unwrap();
+    let product = functional::route_gemm_nvfp4(&gated, &down, &maps, TOKENS, TOP as u32).unwrap();
+    let in_route_order = |out: &[f64], width: usize| -> Vec<f64> {
+        let mut ordered = vec![0.0; TOKENS * TOP * width];
+        for (route, row) in sort.expanded_to_permuted.iter().enumerate() {
+            if *row != ABSENT {
+                let row = *row as usize;
+                ordered[route * width..(route + 1) * width]
+                    .copy_from_slice(&out[row * width..(row + 1) * width]);
+            }
+        }
+        ordered
+    };
+    let expected_gated = in_route_order(&values(&gated), INTERMEDIATE);
+    let expected_product = in_route_order(&values(&product), HIDDEN);
+
+    let upload = |bench: &mut support::Bench, stack: &Nvfp4Stack| Nvfp4Stack {
+        values: bench.upload(&stack.values),
+        scales: bench.upload(&stack.scales),
+        global_scale: bench.upload(&stack.global_scale),
+        layout: stack.layout,
+        encode_scale: bench.upload(&stack.encode_scale),
+        input_scale: None,
+        activation_scale: stack.activation_scale,
+    };
+    let (up_gate, down) = (upload(&mut bench, &up_gate), upload(&mut bench, &down));
+    let (hidden, gated, maps) = (
+        bench.upload(&hidden),
+        bench.upload(&gated),
+        bench.upload(&maps),
+    );
+
+    // A code one step apart moves a product by a step of its block, so each side is held to the
+    // dense bound plus one E2M1 step of the largest block a row reads: a sixteenth of the peak.
+    let first =
+        || functional::gather_gemm_nvfp4(&hidden, &up_gate, &maps, Activation::Silu, TOP as u32);
+    let second = || functional::route_gemm_nvfp4(&gated, &down, &maps, TOKENS, TOP as u32);
+    for captured in [false, true] {
+        let (first, second) = if captured {
+            (bench.run_captured(first), bench.run_captured(second))
+        } else {
+            (bench.run(first), bench.run(second))
+        };
+        let (relative, absolute) = product_bound(HIDDEN);
+        routes_within(
+            &values(&bench.download(&first)),
+            &expected_gated,
+            &sort,
+            INTERMEDIATE,
+            (relative + 1.0 / 16.0, absolute),
+            &format!("gated, captured {captured}"),
+        );
+        let (relative, absolute) = product_bound(INTERMEDIATE);
+        routes_within(
+            &values(&bench.download(&second)),
+            &expected_product,
+            &sort,
+            HIDDEN,
+            (relative + 1.0 / 16.0, absolute),
+            &format!("second, captured {captured}"),
         );
     }
 }
