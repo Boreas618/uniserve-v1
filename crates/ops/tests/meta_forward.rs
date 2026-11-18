@@ -577,7 +577,7 @@ fn operands_a_product_or_a_convolution_cannot_read_in_place_are_made_contiguous_
     });
 
     let gemm = ("gemm", "gemm".to_owned());
-    let conv = ("conv", "input_f32_weight_f32_output_f32".to_owned());
+    let conv = kernel("conv");
     assert_eq!(
         table_of,
         table(&[
@@ -637,8 +637,8 @@ fn convolutions_launch_the_convolution_operator() {
         Ok(())
     });
 
-    // Every rank and direction is one operator of one key: the call carries the rest.
-    let key = "input_f32_weight_f32_output_f32".to_owned();
+    // Every rank and direction is one operator's kernel: the call carries the rest.
+    let key = "conv".to_owned();
     assert_eq!(
         table_of,
         table(&[("conv", key.clone()), ("conv", key.clone()), ("conv", key),])
