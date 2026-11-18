@@ -40,6 +40,47 @@ impl DType {
     }
 }
 
+/// An element type whose values a package computes on the host: what [`Tensor::host`] takes.
+pub trait Element: Copy {
+    /// The element type of a tensor of these values.
+    const DTYPE: DType;
+
+    /// The value's little-endian bytes.
+    fn bytes(self) -> Vec<u8>;
+}
+
+impl Element for f32 {
+    const DTYPE: DType = DType::F32;
+
+    fn bytes(self) -> Vec<u8> {
+        self.to_le_bytes().to_vec()
+    }
+}
+
+impl Element for u32 {
+    const DTYPE: DType = DType::U32;
+
+    fn bytes(self) -> Vec<u8> {
+        self.to_le_bytes().to_vec()
+    }
+}
+
+impl Element for i32 {
+    const DTYPE: DType = DType::I32;
+
+    fn bytes(self) -> Vec<u8> {
+        self.to_le_bytes().to_vec()
+    }
+}
+
+impl Element for u8 {
+    const DTYPE: DType = DType::U8;
+
+    fn bytes(self) -> Vec<u8> {
+        vec![self]
+    }
+}
+
 /// A tensor on the rank's device. The base owns its storage; a package holds this handle for as
 /// long as the base lends it: a weight for the model's life, a temporary until it is dropped,
 /// a batch's input for the call it is lent to.
@@ -102,6 +143,25 @@ impl Tensor {
     /// computing it again.
     pub fn new(shape: &[usize], dtype: DType) -> Self {
         base::tensor_new(shape, dtype)
+    }
+
+    /// A tensor on the host holding `values`, of the extents `shape`: what a model computes on
+    /// the host from a request (positions, gather indices, a schedule's coefficients), which the
+    /// operator `to_device` moves to the device, as `torch.tensor(values)` makes one.
+    ///
+    /// # Errors
+    ///
+    /// Another number of values than the shape holds.
+    pub fn host<T: Element>(values: &[T], shape: &[usize]) -> Result<Self> {
+        if values.len() != shape.iter().product::<usize>() {
+            return Err(crate::Error::new(format!(
+                "{} values for a tensor of {shape:?}",
+                values.len()
+            )));
+        }
+        let bytes: Vec<u8> = values.iter().flat_map(|value| value.bytes()).collect();
+
+        base::tensor_host(&bytes, shape, T::DTYPE)
     }
 
     /// A tensor of the step's workspace. Its storage is made by the first kernel that writes

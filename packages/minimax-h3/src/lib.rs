@@ -1,0 +1,578 @@
+//! MiniMax-H3 and its FastH3 students as a package: the video-and-audio diffusion transformer of
+//! a diffusers `MiniMaxH3ModularPipeline`, as vLLM-Omni's `MiniMaxH3Transformer3DModel` and
+//! `pipeline_minimax_h3.py` compute it.
+//!
+//! A request keeps four contexts on the device ([`H3State`]): the prompt's features as the text
+//! encoder wrote them and the conditioning the network reads, both functions of the request's
+//! inputs alone, and its video and audio latents, which every denoising step overwrites. The model
+//! computes each function of the pipeline the base asks for:
+//!
+//! | Function | Computes |
+//! | --- | --- |
+//! | `encode` | the prompt's features: the text encoder's retained layers over its tokens |
+//! | `initialize` | every level's modulation, once after the weights are read |
+//! | `noise` | the request's initial latents: its seed's normal draws |
+//! | `condition` | the refined prompt rows the network reads |
+//! | `denoise` | one evaluation of the network and the solver's step of both latents |
+//! | `gather_video` | a clip's latent block, its tiles' voxels gathered from the trajectory |
+//! | `decode_video` | a clip's frames from its latent block |
+//! | `decode_audio` | the track's waveform from its latents |
+//! | `splice` | a decoded clip's runs on the timeline, its head faded against its predecessor |
+//!
+//! A checkpoint is the released pipeline (the `transformer` network on its 50-point grid) or a
+//! FastH3 student export, whose `fastvideo_inference.json` states its DMD ladder and its
+//! attention: dense, or video sparse attention with its tile and sparsity.
+
+mod audio;
+mod config;
+mod network;
+mod packing;
+mod splice;
+mod text;
+mod vae;
+
+use uniserve::ops::{
+    EulerStep, EulerStepArgs, PhiloxNormal, PhiloxNormalArgs,
+};
+use uniserve::prelude::*;
+
+use crate::audio::{AudioDecoder, AudioVaeConfig};
+use crate::config::{AUDIO_CHANNELS, DenoiserConfig, FRAMES, LATENT_COMPRESSION, VsaConfig};
+use crate::network::{Modulation, Refiner, Transformer, levels};
+use crate::packing::{Condition, Layout, Role, VideoRequest};
+use crate::text::{TextConfig, TextEncoder};
+use crate::vae::{VideoDecoder, VideoVaeConfig};
+
+/// The pipeline class a checkpoint's `model_index.json` names.
+pub const ARCHITECTURE: &str = "MiniMaxH3ModularPipeline";
+
+/// Registers the model for checkpoints of [`ARCHITECTURE`].
+pub fn register() {
+    register::model::<MinimaxH3>(ARCHITECTURE);
+}
+
+/// The longest video, in seconds, and the largest canvas, in latent cells: the bound of a
+/// request's latents.
+const MAX_SECONDS: u32 = 15;
+const MAX_LATENT_CELLS: u32 = (768 / LATENT_COMPRESSION) * (1344 / LATENT_COMPRESSION);
+
+/// What one request keeps on the device.
+#[derive(State)]
+pub struct H3State {
+    /// The prompt's features as the text encoder wrote them: a position a prompt token, a
+    /// function of the prompt alone.
+    pub text: Context,
+    /// The rows the network reads of the request: the refined prompt and the projected
+    /// conditions, a function of the request's inputs alone.
+    pub conditioning: Context,
+    /// The video latents, overwritten by every step: their snapshots are the trajectory.
+    pub video: Context,
+    /// The audio latents, overwritten with the video's.
+    pub audio: Context,
+}
+
+/// MiniMax-H3 on one rank.
+pub struct MinimaxH3 {
+    config: DenoiserConfig,
+    text_encoder: TextEncoder,
+    transformer: Transformer,
+    refiner: Refiner,
+    modulation: Modulation,
+    video_decoder: VideoDecoder,
+    audio_decoder: AudioDecoder,
+}
+
+/// The field `name` of a request's record, parsed.
+fn field<T: std::str::FromStr>(request: &Request, name: &str) -> Result<T> {
+    request
+        .extra(name)
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| Error::new(format!("the request's record states no `{name}`")))
+}
+
+/// The canvases the network generates, `(width, height)`: the 768-pixel short edge at each named
+/// aspect ratio, 21:9 to 9:16.
+const RESOLUTIONS: [(u32, u32); 6] = [
+    (1536, 672),
+    (1344, 768),
+    (1024, 768),
+    (768, 768),
+    (768, 1024),
+    (768, 1344),
+];
+
+/// The capacities the deployment serves requests in, as the base states them with each request:
+/// the prompt rows of every layout, the condition rows of the request's rung, and the largest
+/// condition rows and timeline of any layout, which bound the rows the attention is compiled for.
+#[derive(Clone, Copy, Debug)]
+struct Capacity {
+    text_rows: u32,
+    condition_rows: u32,
+    condition_capacity: u32,
+    frames: u32,
+}
+
+/// The video `request` asks for, and the capacities of the deployment that serves it.
+fn video_request(request: &Request) -> Result<(VideoRequest, Capacity)> {
+    let conditions = request
+        .extra("conditions")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let parts: Vec<&str> = entry.split(':').collect();
+            let [role, frames, height, width, samples] = parts.as_slice() else {
+                return Err(Error::new(format!("a condition `{entry}`")));
+            };
+            let number = |text: &str| -> Result<u32> {
+                text.parse()
+                    .map_err(|_| Error::new(format!("a condition `{entry}`")))
+            };
+
+            Ok(Condition {
+                role: match *role {
+                    "first" => Role::FirstFrame,
+                    "last" => Role::LastFrame,
+                    _ => Role::Reference,
+                },
+                frames: number(frames)?,
+                height: number(height)?,
+                width: number(width)?,
+                audio_samples: number(samples)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let vision_spans = request
+        .extra("vision_spans")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|span| {
+            let (first, rows) = span.split_once(':')?;
+            Some((first.parse().ok()?, rows.parse().ok()?))
+        })
+        .collect();
+
+    Ok((
+        VideoRequest {
+            width: field(request, "width")?,
+            height: field(request, "height")?,
+            frames: field(request, "frames")?,
+            fps: field(request, "fps")?,
+            text_tokens: field(request, "text_tokens")?,
+            conditions,
+            vision_spans,
+        },
+        Capacity {
+            text_rows: field(request, "text_rows")?,
+            condition_rows: field(request, "condition_rows")?,
+            condition_capacity: field(request, "condition_capacity")?,
+            frames: field(request, "frame_capacity")?,
+        },
+    ))
+}
+
+/// The rows of a tiled layout: whole tiles, and whole kernel blocks of 64 rows.
+fn tiled_layout_rows(layout: &Layout, vsa: &VsaConfig) -> usize {
+    const BLOCK_ROWS: usize = 16;
+    let step = vsa.tile_rows as usize;
+
+    let mut rows = packing::tiled_len(layout, vsa).next_multiple_of(step);
+    while !rows.is_multiple_of(BLOCK_ROWS) {
+        rows += step;
+    }
+    rows
+}
+
+/// The latent extents `(frames, height, width)` of the clip a decode's record states.
+fn latent_clip(request: &Request) -> Result<(usize, usize, usize)> {
+    Ok((
+        field(request, "latent_frames")?,
+        field(request, "latent_height")?,
+        field(request, "latent_width")?,
+    ))
+}
+
+/// The rows of `layout`'s packed sequence: the dense layout's, or the tiled layout's followed by
+/// the fewest empty tiles that make it whole kernel blocks.
+fn layout_rows(layout: &Layout, vsa: Option<&VsaConfig>) -> usize {
+    match vsa {
+        Some(vsa) => tiled_layout_rows(layout, vsa),
+        None => packing::dense_len(layout, 1),
+    }
+}
+
+impl MinimaxH3 {
+    /// The rows of the largest layout of `capacity` at any canvas the network generates and any
+    /// timeline of the frame rule up to the capacity's longest: the bound the attention's kernels
+    /// are compiled for, one for every layout of a deployment.
+    fn max_rows(&self, capacity: &Capacity) -> usize {
+        let mut bound = 0;
+        for (width, height) in RESOLUTIONS {
+            let mut frames = FRAMES.min_frames;
+            while frames <= capacity.frames {
+                let request = VideoRequest {
+                    width,
+                    height,
+                    frames,
+                    fps: config::FPS,
+                    text_tokens: 1,
+                    conditions: Vec::new(),
+                    vision_spans: Vec::new(),
+                };
+                let layout = packing::layout(
+                    &request,
+                    &self.config.transformer,
+                    capacity.text_rows,
+                    capacity.condition_capacity,
+                );
+                bound = bound.max(layout_rows(&layout, self.config.vsa.as_ref()));
+                frames += FRAMES.clip_frames;
+            }
+        }
+        bound
+    }
+
+    /// The request's single batch entry.
+    fn request<'b>(batch: &'b Batch<'_, H3State>) -> Result<&'b Request> {
+        match batch.requests {
+            [request] => Ok(request),
+            requests => Err(Error::new(format!(
+                "a video function computes one request, not {}",
+                requests.len()
+            ))),
+        }
+    }
+
+    /// The request's layout.
+    fn layout(&self, request: &VideoRequest, capacity: &Capacity) -> Layout {
+        packing::layout(
+            request,
+            &self.config.transformer,
+            capacity.text_rows,
+            capacity.condition_rows,
+        )
+    }
+
+    /// Draws the request's initial latents from its seed: one stream, the conditions' draws
+    /// leading it, then the video latent, then the audio latent.
+    fn noise(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
+        let record = Self::request(batch)?;
+        let seed: u64 = field(record, "seed")?;
+        let video_offset: usize = field(record, "condition_elements")?;
+        let (seed_low, seed_high) = (seed as u32 as usize, (seed >> 32) as usize);
+
+        let (_, video) = batch.state.video.split();
+        let video_elements = video.shape().iter().product::<usize>();
+        call::<PhiloxNormal>(PhiloxNormalArgs {
+            out: video,
+            seed_low,
+            seed_high,
+            offset: video_offset,
+        })?;
+
+        let (_, audio) = batch.state.audio.split();
+        call::<PhiloxNormal>(PhiloxNormalArgs {
+            out: audio,
+            seed_low,
+            seed_high,
+            offset: video_offset + video_elements,
+        })?;
+        Ok(Outputs::default())
+    }
+
+    /// Refines the prompt's features into the conditioning's prompt rows.
+    fn condition(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
+        let (request, capacity) = video_request(Self::request(batch)?)?;
+
+        let (source, _) = batch.state.text.split();
+        let features = source
+            .narrow(0, 0, capacity.text_rows as usize)?
+            .to_dtype(self.refiner.dtype())?;
+        let refined = self.refiner.forward(&features, request.text_tokens)?;
+        drop(features);
+
+        let (_, conditioning) = batch.state.conditioning.split();
+        let dtype = conditioning.dtype();
+        conditioning.slice_set(&refined.to_dtype(dtype)?, 0, 0)?;
+        Ok(Outputs::default())
+    }
+
+    /// One evaluation of the network on the request's latents, and the solver's step of each.
+    fn denoise(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
+        let record = Self::request(batch)?;
+        let step = record.generated() as usize;
+        let (request, capacity) = video_request(record)?;
+        let layout = self.layout(&request, &capacity);
+        let max_rows = self.max_rows(&capacity);
+        let transformer = &self.config.transformer;
+        let schedule = &self.config.schedule;
+        if step >= schedule.num_steps() {
+            return Err(Error::new(format!(
+                "step {step} of a schedule of {}",
+                schedule.num_steps()
+            )));
+        }
+
+        // The layout: the document row each packed row holds.
+        let rows = match &self.config.vsa {
+            Some(vsa) => {
+                let mut tiled = packing::tiled_rows(&request, &layout, vsa);
+                let padded = layout_rows(&layout, Some(vsa));
+                let document = packing::document_rows(&request, &layout) as u32;
+                tiled.resize(padded.max(tiled.len()), document);
+                tiled
+            }
+            None => packing::dense_rows(&request, &layout, 1),
+        };
+        if rows.len() > max_rows {
+            return Err(Error::new(format!(
+                "a layout of {} packed rows on a deployment bounded at {max_rows}",
+                rows.len()
+            )));
+        }
+
+        let (conditioning, _) = batch.state.conditioning.split();
+        let (_, video) = batch.state.video.split();
+        let video_dims = video.shape();
+        let video_rows = video_dims.iter().product::<usize>() / transformer.patch_width() as usize;
+        let audio_rows = layout.audio.elements() / transformer.audio_channels as usize;
+        let document = packing::document_rows(&request, &layout);
+        let generated = video_rows + audio_rows;
+        let zero_row = layout.zero_row();
+
+        // The host tables of the layout, on the device: each row's coordinates, modulation row,
+        // timestep group and conditioning row.
+        let upload = |values: &[u32]| -> Result<Tensor> {
+            Tensor::host(values, &[values.len()])?.to_device(video)
+        };
+        let positions = packing::packed(
+            &packing::positions(&request, &layout),
+            &rows,
+            [0.0; 3],
+        );
+        let positions: Vec<f32> = (0..3)
+            .flat_map(|axis| positions.iter().map(move |row| row[axis] as f32))
+            .collect();
+        let positions = Tensor::host(&positions, &[3, rows.len()])?.to_device(video)?;
+
+        let tags = packing::tags(&request, &layout);
+        let groups = packing::groups(&request, &layout);
+        let modulation_rows: Vec<u32> = groups
+            .iter()
+            .zip(&tags)
+            .map(|(group, tag)| group * 3 + tag)
+            .collect();
+        let mut embedded = packing::prefix_index(&request, &layout);
+        embedded.truncate(document - generated);
+        embedded.extend((zero_row + 1..zero_row + 1 + generated).map(|row| row as u32));
+
+        let groups = upload(&packing::packed(&groups, &rows, 0))?;
+        let modulation_rows = upload(&packing::packed(&modulation_rows, &rows, 0))?;
+        let embedded = upload(&packing::packed(&embedded, &rows, zero_row as u32))?;
+        let tables = match &self.config.vsa {
+            None => vec![
+                upload(&[0, rows.len() as u32])?,
+                upload(&[0, document as u32])?,
+            ],
+            Some(vsa) => {
+                let (sizes, segments, keep) =
+                    packing::tile_table(&rows, &request, &layout, vsa);
+                vec![
+                    upload(&sizes)?,
+                    Tensor::host(&segments, &[segments.len()])?.to_device(video)?,
+                    upload(&keep)?,
+                ]
+            }
+        };
+
+        // Where each modality's rows sit in the layout, in the modality's own order.
+        let audio_places = upload(&packing::layout_rows_of(
+            &rows,
+            document - generated,
+            audio_rows,
+        ))?;
+        let video_places = upload(&packing::layout_rows_of(
+            &rows,
+            document - video_rows,
+            video_rows,
+        ))?;
+
+        // The packed rows: each modality's latent rows projected in FP32 and narrowed once into
+        // the stack's type, after the conditioning's rows.
+        let stack = conditioning.dtype();
+        let video_hidden = self
+            .transformer
+            .project_video(&Transformer::patchify(video)?)?
+            .to_dtype(stack)?;
+        let (_, audio) = batch.state.audio.split();
+        let audio_shape = audio.shape();
+        let audio_latent = audio.reshape(&[audio_rows, transformer.audio_channels as usize])?;
+        let audio_hidden = self
+            .transformer
+            .project_audio(&audio_latent)?
+            .to_dtype(stack)?;
+        drop(audio_latent);
+        let hidden = Tensor::concat(&[conditioning, &audio_hidden, &video_hidden], 0)?
+            .take(&embedded, 0)?;
+        drop((audio_hidden, video_hidden));
+
+        // The stack, modulated by the step's levels, over the sequence's rotary factors.
+        let (cos, sin) = self.transformer.rotary_factors(&positions)?;
+        let (_, video) = batch.state.video.split();
+        let entries = self.modulation.entries(step, video)?;
+        let hidden = self.transformer.forward(
+            &self.modulation,
+            &entries,
+            (hidden, &modulation_rows),
+            (&cos, &sin),
+            (&tables, max_rows),
+        )?;
+        let (video_velocity, audio_velocity) =
+            self.transformer
+                .velocities(&self.modulation, &entries, &hidden, &groups)?;
+        drop(hidden);
+
+        // Each modality's velocity rows in its own order, and the Euler step of its latents.
+        let (sigma, sigma_next) = (schedule.video_sigmas[step], schedule.video_sigmas[step + 1]);
+        let velocity = Transformer::unpatchify(&video_velocity.take(&video_places, 0)?, &video_dims)?;
+        let (_, video) = batch.state.video.split();
+        let advanced = euler_step(video, &velocity, (sigma, sigma_next))?;
+        video.slice_set(&advanced, 0, 0)?;
+
+        let (sigma, sigma_next) = (schedule.audio_sigmas[step], schedule.audio_sigmas[step + 1]);
+        let velocity = audio_velocity.take(&audio_places, 0)?.reshape(&audio_shape)?;
+        let (_, audio) = batch.state.audio.split();
+        let advanced = euler_step(audio, &velocity, (sigma, sigma_next))?;
+        audio.slice_set(&advanced, 0, 0)?;
+
+        Ok(Outputs::default())
+    }
+}
+
+/// `sample + velocity · (sigma − sigma_next)` in FP32.
+fn euler_step(sample: &Tensor, velocity: &Tensor, (sigma, sigma_next): (f32, f32)) -> Result<Tensor> {
+    let mut out = Tensor::unbound();
+    call::<EulerStep>(EulerStepArgs {
+        sample,
+        velocity,
+        sigma,
+        sigma_next,
+        out: &mut out,
+    })?;
+    Ok(out)
+}
+
+impl Model for MinimaxH3 {
+    type State = H3State;
+
+    fn open(checkpoint: &Checkpoint, _mesh: &DeviceMesh) -> Result<Self> {
+        let config = DenoiserConfig::read(checkpoint)?;
+        let weights = checkpoint.weights().at(config.network);
+
+        // The released network and the students serve keyframes beside the prompt: their
+        // modulation holds the conditions' levels.
+        let levels = levels(&config.schedule, true);
+        Ok(Self {
+            text_encoder: TextEncoder::new(
+                TextConfig::read(checkpoint)?,
+                &checkpoint.weights().at("text_encoder"),
+            )?,
+            transformer: Transformer::new(&config, weights.clone())?,
+            refiner: Refiner::new(&config.transformer, &weights)?,
+            modulation: Modulation::new(&config.transformer, &weights, &levels)?,
+            video_decoder: VideoDecoder::new(
+                VideoVaeConfig::read(checkpoint)?,
+                &checkpoint.weights().at("vae"),
+            )?,
+            audio_decoder: AudioDecoder::new(
+                AudioVaeConfig::read(checkpoint)?,
+                &checkpoint.weights().at("audio_vae"),
+            )?,
+            config,
+        })
+    }
+
+    fn state(&self) -> H3State {
+        let transformer = &self.config.transformer;
+        let frames = FRAMES.latent_frames(FRAMES.align_up(MAX_SECONDS * config::FPS)) as usize;
+        let steps = (MAX_SECONDS * config::AUDIO_LATENTS_PER_SECOND) as usize + 1;
+        let latents = |channels: usize, cells: usize| channels * cells * DType::F32.size();
+
+        H3State {
+            text: Context::append(transformer.text_dim as usize * DType::Bf16.size()).content(),
+            conditioning: Context::append(transformer.hidden_size as usize * DType::Bf16.size())
+                .content(),
+            video: Context::overwrite(latents(
+                transformer.video_channels as usize,
+                frames * MAX_LATENT_CELLS as usize,
+            )),
+            audio: Context::overwrite(latents(
+                (AUDIO_CHANNELS * transformer.audio_channels) as usize,
+                steps,
+            )),
+        }
+    }
+
+    fn next(&self, request: &Request) -> Option<Call> {
+        // The request's denoising steps: the evaluations of the schedule it has not computed.
+        let steps = self.config.schedule.num_steps() as u32;
+        match steps.saturating_sub(request.generated()) {
+            0 => None,
+            pending => Some(Call::new("denoise", pending)),
+        }
+    }
+
+    fn forward(&self, batch: &mut Batch<H3State>) -> Result<Outputs> {
+        match batch.function() {
+            "encode" => {
+                let (_, features) = batch.state.text.split();
+                self.text_encoder.encode(batch.ids, batch.offsets, features)?;
+                Ok(Outputs::default())
+            }
+            "initialize" => {
+                self.modulation.fill()?;
+                Ok(Outputs::default())
+            }
+            "noise" => self.noise(batch),
+            // The released grid and the DMD ladders start from unit noise.
+            "start" => Ok(Outputs::default()),
+            "condition" => self.condition(batch),
+            "denoise" => self.denoise(batch),
+            "gather_video" => {
+                let record = Self::request(batch)?;
+                let (clip, first) = (latent_clip(record)?, field(record, "first")?);
+                let (trajectory, block) = batch.state.video.split();
+                self.video_decoder.gather(clip, trajectory, first, block)?;
+                Ok(Outputs::default())
+            }
+            "decode_audio" => {
+                let frames = field(Self::request(batch)?, "latent_frames")?;
+                let (latents, waveform) = batch.state.audio.split();
+                self.audio_decoder.decode(frames, latents, waveform)?;
+                Ok(Outputs::default())
+            }
+            "splice" => {
+                let keep: usize = field(Self::request(batch)?, "keep")?;
+                let (previous, clip) = batch.state.video.split();
+                let previous = (previous.handle() != 0).then_some(previous);
+                let runs = splice::splice(previous, clip, keep)?;
+
+                // Each run's destination frame, as a host tensor beside the runs.
+                let places: Vec<u32> = runs.iter().map(|(_, place)| *place).collect();
+                let mut outputs =
+                    Outputs::default().with("places", Tensor::host(&places, &[places.len()])?);
+                for ((run, _), name) in runs.into_iter().zip(["run0", "run1", "run2"]) {
+                    outputs = outputs.with(name, run);
+                }
+                Ok(outputs)
+            }
+            "decode_video" => {
+                let clip = latent_clip(Self::request(batch)?)?;
+                let (latents, raster) = batch.state.video.split();
+                self.video_decoder.decode(clip, latents, raster)?;
+                Ok(Outputs::default())
+            }
+            other => Err(Error::new(format!("MiniMax-H3 computes no function `{other}`"))),
+        }
+    }
+}

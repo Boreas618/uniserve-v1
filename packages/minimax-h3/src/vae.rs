@@ -1,0 +1,561 @@
+//! The video VAE's decoder: a non-causal ViT that turns a clip of latents into frames (the
+//! reference's `ViT3DDecoder`, `vae_vit.py`).
+//!
+//! `post_quant_conv` projects the restored latent channels, `proj_in` embeds each latent voxel as
+//! one token, the learned register tokens and one zero token trail the voxels, the blocks attend
+//! over the whole sequence, and `proj_out` writes each voxel's block of pixels. A raster wider
+//! than one tile is decoded in overlapping 256-pixel tiles, each a sequence of its own, and the
+//! tiles are faded over their seams.
+//!
+//! The reference runs the decoder under FP16 autocast: the projections are FP16, the residual
+//! stream, the register tokens, the norms and their scales FP32, the latents restored in FP32.
+
+use std::ops::Range;
+
+use serde_json::Value;
+use uniserve::nn::{Linear, Rotary};
+use uniserve::ops::{
+    DenseAttentionVarlen, DenseAttentionVarlenArgs, GridPositions, GridPositionsArgs, QkRmsRope,
+    QkRmsRopeArgs, RmsNormAs, RmsNormAsArgs, ScaledResidualLayerNorm, ScaledResidualLayerNormArgs,
+    ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, StitchTiles, StitchTilesArgs,
+    ValueFirstSwiglu, ValueFirstSwigluArgs,
+};
+use uniserve::prelude::*;
+
+/// The decoder's projections compute in FP16, its stream in FP32.
+const ACTIVATION: DType = DType::F16;
+const STREAM: DType = DType::F32;
+
+/// The tiles a raster is decoded in: 256-pixel tiles whose neighbours share at least 64 pixels.
+const TILE: usize = 256;
+const TILE_OVERLAP: usize = 64;
+
+/// A tensor the operator `launch` binds.
+fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
+    let mut out = Tensor::unbound();
+    launch(&mut out)?;
+    Ok(out)
+}
+
+/// The video VAE's configuration, `vae/config.json`: what the decoder reads of it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct VideoVaeConfig {
+    pub(crate) out_channels: u32,
+    pub(crate) latent_channels: u32,
+    pub(crate) spatial: u32,
+    pub(crate) temporal: u32,
+    pub(crate) layers: u32,
+    pub(crate) heads: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) registers: u32,
+    pub(crate) rope_theta: f32,
+    pub(crate) rotated: u32,
+    pub(crate) eps: f32,
+    pub(crate) latents_mean: Vec<f32>,
+    pub(crate) latents_std: Vec<f32>,
+}
+
+impl VideoVaeConfig {
+    pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
+        let file = "vae/config.json";
+        let value: Value = serde_json::from_slice(&checkpoint.file(file)?)?;
+        let count = |name: &str| -> Result<u32> {
+            value
+                .get(name)
+                .and_then(Value::as_u64)
+                .map(|count| count as u32)
+                .ok_or_else(|| Error::new(format!("{file} states no count `{name}`")))
+        };
+        let number = |name: &str| -> Result<f64> {
+            value
+                .get(name)
+                .and_then(Value::as_f64)
+                .ok_or_else(|| Error::new(format!("{file} states no number `{name}`")))
+        };
+        let product = |name: &str| -> u32 {
+            value
+                .get(name)
+                .and_then(Value::as_array)
+                .map_or(1, |factors| {
+                    factors.iter().filter_map(Value::as_u64).product::<u64>() as u32
+                })
+        };
+        let statistics = |name: &str| -> Vec<f32> {
+            value
+                .get(name)
+                .and_then(Value::as_array)
+                .map(|values| values.iter().filter_map(Value::as_f64).map(|v| v as f32).collect())
+                .unwrap_or_default()
+        };
+        let head_dim = count("decoder_attention_head_dim")?;
+
+        Ok(Self {
+            out_channels: count("out_channels")?,
+            latent_channels: count("latent_channels")?,
+            spatial: product("spatial_downsample_factors"),
+            temporal: product("temporal_downsample_factors"),
+            layers: count("decoder_num_layers")?,
+            heads: count("decoder_num_attention_heads")?,
+            head_dim,
+            registers: count("decoder_num_register_tokens")?,
+            rope_theta: number("decoder_rope_theta")? as f32,
+            rotated: (f64::from(head_dim) * f64::from(number("decoder_rope_dim_ratio")? as f32))
+                .round() as u32,
+            eps: number("decoder_norm_eps")? as f32,
+            latents_mean: statistics("latents_mean"),
+            latents_std: statistics("latents_std"),
+        })
+    }
+}
+
+/// The ranges of a tile split of `length` cells into `TILE`-cell tiles aligned to `alignment`:
+/// the fewest tiles whose minimum overlap covers the extent, the slack spread over the seams in
+/// whole alignment steps, the first seams taking one step each.
+fn split_tiles(length: usize, alignment: usize) -> Vec<Range<usize>> {
+    if TILE >= length {
+        return std::iter::once(0..length).collect();
+    }
+    let mut count = length.div_ceil(TILE);
+    while TILE * count - TILE_OVERLAP * (count - 1) < length {
+        count += 1;
+    }
+
+    let seams = count - 1;
+    let mut overlaps = vec![TILE_OVERLAP; seams];
+    let slack = TILE * count - TILE_OVERLAP * seams - length;
+    for index in 0..slack / alignment {
+        overlaps[index % seams] += alignment;
+    }
+
+    let mut tiles: Vec<Range<usize>> = std::iter::once(0..TILE).collect();
+    let mut start = 0;
+    for overlap in overlaps {
+        start += TILE - overlap;
+        tiles.push(start..start + TILE);
+    }
+    tiles
+}
+
+/// The tiles of a raster axis of `pixels`, in units of `unit` pixels.
+pub(crate) fn tile_ranges(pixels: usize, spatial: usize, unit: usize) -> Vec<Range<usize>> {
+    split_tiles(pixels, spatial)
+        .into_iter()
+        .map(|tile| tile.start / unit..tile.end / unit)
+        .collect()
+}
+
+/// The voxel of every cell of a grid's tiles, tile after tile, each tile's frames, rows and
+/// columns in order: a voxel in an overlap has an entry per tile that holds it.
+pub(crate) fn tile_voxels(
+    rows: &[Range<usize>],
+    columns: &[Range<usize>],
+    (frames, height, width): (usize, usize, usize),
+) -> Vec<u32> {
+    let mut voxels = Vec::new();
+    for tile_rows in rows {
+        for tile_columns in columns {
+            for frame in 0..frames {
+                for row in tile_rows.clone() {
+                    for column in tile_columns.clone() {
+                        voxels.push(((frame * height + row) * width + column) as u32);
+                    }
+                }
+            }
+        }
+    }
+    voxels
+}
+
+/// Ranges as an operator's text argument.
+fn ranges_text(ranges: &[Range<usize>]) -> String {
+    ranges
+        .iter()
+        .map(|range| format!("{}..{}", range.start, range.end))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// One block of the decoder: an RMS-normalized bidirectional attention with biased projections,
+/// each head's queries and keys normalized and rotated, and a packed SwiGLU, each update joining
+/// the FP32 stream scaled by the block's learned vector.
+struct DecoderBlock {
+    norm1: Tensor,
+    query: Linear,
+    key: Linear,
+    value: Linear,
+    output: Linear,
+    scale1: Tensor,
+    norm2: Tensor,
+    packed: Linear,
+    down: Linear,
+    scale2: Tensor,
+    heads: usize,
+    head_dim: usize,
+    eps: f32,
+}
+
+impl DecoderBlock {
+    fn new(config: &VideoVaeConfig, weights: &Weights<'_>) -> Result<Self> {
+        let projection = |name: &str| -> Result<Linear> {
+            Linear::biased(weights.at(name), Parallel::None)?.to_dtype(ACTIVATION)
+        };
+        let vector = |name: &str| weights.at(name).tensor(Parallel::None);
+
+        Ok(Self {
+            norm1: vector("norm1.weight")?,
+            query: projection("attn.to_q")?,
+            key: projection("attn.to_k")?,
+            value: projection("attn.to_v")?,
+            output: projection("attn.to_out.0")?,
+            scale1: vector("scale1")?,
+            norm2: vector("norm2.weight")?,
+            packed: projection("ff.net.0.proj")?,
+            down: projection("ff.net.2")?,
+            scale2: vector("scale2")?,
+            heads: config.heads as usize,
+            head_dim: config.head_dim as usize,
+            eps: config.eps,
+        })
+    }
+
+    /// The block over the FP32 stream `hidden`, the update of the block before folded in by its
+    /// scale (`pending`): the stream and the block's feed-forward update.
+    fn forward(
+        &self,
+        hidden: Tensor,
+        pending: Option<(&Tensor, &Tensor)>,
+        (cos, sin): (&Tensor, &Tensor),
+        (offsets, sequence): (&Tensor, usize),
+    ) -> Result<(Tensor, Tensor)> {
+        let rows = hidden.len();
+        let (normalized, hidden) = match pending {
+            None => {
+                let normalized = made(|out| {
+                    uniserve::ops::call::<RmsNormAs>(RmsNormAsArgs {
+                        x: &hidden,
+                        weight: &self.norm1,
+                        eps: self.eps,
+                        dtype: uniserve::abi::dtype_code(ACTIVATION) as usize,
+                        out,
+                    })
+                })?;
+                (normalized, hidden)
+            }
+            Some((update, scale)) => residual(&hidden, update, scale, &self.norm1, self.eps)?,
+        };
+
+        let headed = |projection: &Linear| -> Result<Tensor> {
+            projection
+                .forward(&normalized)?
+                .reshape(&[rows, self.heads, self.head_dim])
+        };
+        let mut query = headed(&self.query)?;
+        let mut key = headed(&self.key)?;
+        let value = headed(&self.value)?;
+        drop(normalized);
+
+        call::<QkRmsRope>(QkRmsRopeArgs {
+            query: &mut query,
+            key: &mut key,
+            cos,
+            sin,
+            eps: self.eps,
+        })?;
+        let attended = made(|out| {
+            call::<DenseAttentionVarlen>(DenseAttentionVarlenArgs {
+                query: &query,
+                key: &key,
+                value: &value,
+                query_offsets: offsets,
+                key_offsets: offsets,
+                max_kv_len: rows,
+                max_seqlen_q: sequence,
+                scale: (self.head_dim as f32).sqrt().recip(),
+                causal: 0,
+                out,
+            })
+        })?;
+        drop((query, key, value));
+        let attended = self
+            .output
+            .forward(&attended.reshape(&[rows, self.heads * self.head_dim])?)?;
+
+        let (normalized, hidden) = residual(&hidden, &attended, &self.scale1, &self.norm2, self.eps)?;
+        drop(attended);
+
+        let packed = self.packed.forward(&normalized)?;
+        let gated = made(|out| {
+            call::<ValueFirstSwiglu>(ValueFirstSwigluArgs {
+                value_gate: &packed,
+                out,
+            })
+        })?;
+        drop(packed);
+        Ok((hidden, self.down.forward(&gated)?))
+    }
+}
+
+/// `hidden + scale · update` and its RMS normalization by `weight`: `(normalized, stream)`.
+fn residual(
+    hidden: &Tensor,
+    update: &Tensor,
+    scale: &Tensor,
+    weight: &Tensor,
+    eps: f32,
+) -> Result<(Tensor, Tensor)> {
+    let mut normalized = Tensor::unbound();
+    let mut stream = Tensor::unbound();
+    call::<ScaledResidualRmsNorm>(ScaledResidualRmsNormArgs {
+        hidden,
+        update,
+        scale,
+        weight,
+        eps,
+        normalized: &mut normalized,
+        residual: &mut stream,
+    })?;
+    Ok((normalized, stream))
+}
+
+/// The video VAE's decoder.
+pub(crate) struct VideoDecoder {
+    latents_mean: Tensor,
+    latents_std: Tensor,
+    post_quant_conv: Tensor,
+    post_quant_bias: Tensor,
+    proj_in: Linear,
+    register_tokens: Tensor,
+    blocks: Vec<DecoderBlock>,
+    norm_out: (Tensor, Tensor),
+    proj_out: Linear,
+    rotary: Rotary,
+    config: VideoVaeConfig,
+}
+
+impl VideoDecoder {
+    /// The decoder at `weights` (the VAE's directory).
+    pub(crate) fn new(config: VideoVaeConfig, weights: &Weights<'_>) -> Result<Self> {
+        let decoder = weights.at("decoder");
+        let channels = config.latent_channels as usize;
+        let width = (config.heads * config.head_dim) as usize;
+
+        // The latent statistics are host values of the configuration, kept on the device.
+        let statistic = |values: &[f32], like: &Tensor| -> Result<Tensor> {
+            Tensor::host(values, &[values.len()])?.to_device(like)
+        };
+        let post_quant = weights.at("post_quant_conv");
+        let post_quant_conv = post_quant
+            .at("weight")
+            .tensor(Parallel::None)?
+            .reshape(&[channels, channels])?
+            .to_dtype(ACTIVATION)?;
+
+        let blocks = (0..config.layers)
+            .map(|index| DecoderBlock::new(&config, &decoder.at("transformer_blocks").at(index)))
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(Self {
+            latents_mean: statistic(&config.latents_mean, &post_quant_conv)?,
+            latents_std: statistic(&config.latents_std, &post_quant_conv)?,
+            post_quant_bias: post_quant
+                .at("bias")
+                .tensor(Parallel::None)?
+                .to_dtype(ACTIVATION)?,
+            post_quant_conv,
+            proj_in: Linear::biased(decoder.at("proj_in"), Parallel::None)?.to_dtype(ACTIVATION)?,
+            register_tokens: decoder
+                .at("register_tokens")
+                .tensor(Parallel::None)?
+                .reshape(&[config.registers as usize, width])?,
+            blocks,
+            norm_out: (
+                decoder.at("norm_out").at("weight").tensor(Parallel::None)?,
+                decoder.at("norm_out").at("bias").tensor(Parallel::None)?,
+            ),
+            proj_out: Linear::biased(decoder.at("proj_out"), Parallel::None)?.to_dtype(ACTIVATION)?,
+            rotary: Rotary::repeated(config.rope_theta, config.rotated as usize, 3)?,
+            config,
+        })
+    }
+
+    /// The latent block of the clip starting at latent frame `first`, gathered from `trajectory`
+    /// (`[channels, voxels]`) into `block` (`[rows, channels]`) in the order of the clip's
+    /// tiles' voxels.
+    pub(crate) fn gather(
+        &self,
+        (frames, height, width): (usize, usize, usize),
+        trajectory: &Tensor,
+        first: usize,
+        block: &mut Tensor,
+    ) -> Result<()> {
+        let spatial = self.config.spatial as usize;
+        let rows = tile_ranges(height * spatial, spatial, spatial);
+        let columns = tile_ranges(width * spatial, spatial, spatial);
+        let base = (first * height * width) as u32;
+        let voxels: Vec<u32> = tile_voxels(&rows, &columns, (frames, height, width))
+            .into_iter()
+            .map(|voxel| voxel + base)
+            .collect();
+
+        let voxels = Tensor::host(&voxels, &[voxels.len()])?.to_device(trajectory)?;
+        let gathered = trajectory.take(&voxels, 1)?.transpose(0, 1)?.contiguous()?;
+        block.slice_set(&gathered, 0, 0)
+    }
+
+    /// Decodes a clip of `(frames, height, width)` latent cells from `latents`, `[rows,
+    /// channels]` FP32 in the order of its tiles' voxels, into `video`, the clip's FP16
+    /// `[channels, frames, height, width]` raster.
+    pub(crate) fn decode(
+        &self,
+        (frames, height, width): (usize, usize, usize),
+        latents: &Tensor,
+        video: &mut Tensor,
+    ) -> Result<()> {
+        let config = &self.config;
+        let (spatial, temporal) = (config.spatial as usize, config.temporal as usize);
+        let out_channels = config.out_channels as usize;
+
+        let rows = tile_ranges(height * spatial, spatial, 1);
+        let columns = tile_ranges(width * spatial, spatial, 1);
+        let tiles = rows.len() * columns.len();
+        let tile = [frames, rows[0].len() / spatial, columns[0].len() / spatial];
+        let voxels = tile.iter().product::<usize>();
+        let suffix = config.registers as usize + 1;
+        let sequence = voxels + suffix;
+
+        // The latents restore in FP32 and round once into the FP16 projections; the
+        // post-quantization product rounds before its bias joins it.
+        let restored = latents
+            .broadcast_mul(&self.latents_std)?
+            .broadcast_add(&self.latents_mean)?
+            .to_dtype(ACTIVATION)?;
+        let quantized = made(|out| {
+            call::<uniserve::ops::Gemm>(uniserve::ops::GemmArgs {
+                x: &restored,
+                weight: &self.post_quant_conv,
+                out,
+            })
+        })?
+        .broadcast_add(&self.post_quant_bias)?;
+        drop(restored);
+        let embedded = self.proj_in.forward(&quantized)?;
+        drop(quantized);
+
+        // A tile's sequence is its voxels, the register tokens and one zero token; the FP32
+        // registers promote the stream to FP32.
+        let hidden_width = self.register_tokens.shape()[1];
+        let registers = suffix - 1;
+        let voxel_rows = embedded
+            .to_dtype(STREAM)?
+            .reshape(&[tiles, voxels, hidden_width])?;
+        let register_rows = self
+            .register_tokens
+            .reshape(&[1, registers, hidden_width])?
+            .broadcast_as(&[tiles, registers, hidden_width])?;
+        let zero_rows = latents.zeros_on(&[tiles, 1, hidden_width], STREAM)?;
+        let mut hidden = Tensor::concat(&[&voxel_rows, &register_rows, &zero_rows], 1)?
+            .reshape(&[tiles * sequence, hidden_width])?;
+        drop((voxel_rows, register_rows, zero_rows, embedded));
+
+        // One tile's token positions (the voxels' cell centres, then zeros) and the row offsets
+        // of the tiles' sequences.
+        let grid = made(|out| {
+            call::<GridPositions>(GridPositionsArgs {
+                frames,
+                height: tile[1],
+                width: tile[2],
+                scale: std::f32::consts::TAU,
+                out,
+            })
+        })?;
+        let trailing = Tensor::host(&vec![0.0_f32; 3 * suffix], &[3, suffix])?;
+        let positions = Tensor::concat(&[&grid, &trailing], 1)?.to_device(latents)?;
+        let offsets: Vec<u32> = (0..=tiles as u32).map(|tile| tile * sequence as u32).collect();
+        let offsets = Tensor::host(&offsets, &[offsets.len()])?.to_device(latents)?;
+
+        // Every tile reads the same positions: one tile's factors, repeated over the tiles.
+        let (cos, sin) = self.rotary.forward(&positions)?;
+        let pairs = cos.shape()[1];
+        let over_tiles = |table: Tensor| -> Result<Tensor> {
+            table
+                .reshape(&[1, sequence, pairs])?
+                .broadcast_as(&[tiles, sequence, pairs])?
+                .reshape(&[tiles * sequence, pairs])
+        };
+        let (cos, sin) = (over_tiles(cos)?, over_tiles(sin)?);
+
+        // Each block folds its predecessor's scaled update into its first normalization, and the
+        // final normalization folds the last block's.
+        let mut pending: Option<(Tensor, &Tensor)> = None;
+        for block in &self.blocks {
+            let (stream, update) = block.forward(
+                hidden,
+                pending.as_ref().map(|(update, scale)| (update, *scale)),
+                (&cos, &sin),
+                (&offsets, sequence),
+            )?;
+            hidden = stream;
+            pending = Some((update, &block.scale2));
+        }
+        let (update, scale) =
+            pending.ok_or_else(|| Error::new("the video decoder has no transformer block"))?;
+        let normalized = made(|out| {
+            call::<ScaledResidualLayerNorm>(ScaledResidualLayerNormArgs {
+                hidden: &hidden,
+                update: &update,
+                scale,
+                weight: &self.norm_out.0,
+                bias: &self.norm_out.1,
+                eps: config.eps,
+                out,
+            })
+        })?;
+        drop((hidden, update));
+
+        // Each voxel token's block of pixels laid out as its tile's raster; the trailing tokens
+        // decode to nothing.
+        let tokens = self.proj_out.forward(&normalized)?;
+        let patch = tokens.width();
+        let tokens = tokens
+            .reshape(&[tiles, sequence, patch])?
+            .narrow(1, 0, voxels)?;
+        let [frames, tile_height, tile_width] = tile;
+        let rasters = tokens
+            .reshape(&[
+                tiles,
+                frames,
+                tile_height * tile_width,
+                out_channels,
+                temporal,
+                spatial * spatial,
+            ])?
+            .permute(&[0, 3, 1, 4, 2, 5])?
+            .reshape(&[
+                tiles * out_channels * frames * temporal,
+                tile_height,
+                tile_width,
+                spatial,
+                spatial,
+            ])?
+            .permute(&[0, 1, 3, 2, 4])?
+            .reshape(&[
+                tiles,
+                out_channels,
+                frames * temporal,
+                tile_height * spatial,
+                tile_width * spatial,
+            ])?;
+
+        // The tiles fade over their seams in FP16 and are set in place.
+        let (rows, columns) = (ranges_text(&rows), ranges_text(&columns));
+        let stitched = made(|out| {
+            call::<StitchTiles>(StitchTilesArgs {
+                rasters: &rasters,
+                rows: &rows,
+                columns: &columns,
+                out,
+            })
+        })?;
+        video.slice_set(&stitched.contiguous()?, 0, 0)
+    }
+}

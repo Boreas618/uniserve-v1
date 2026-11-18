@@ -113,6 +113,10 @@ pub struct Batch<'step, S = ()> {
     pub logits: &'step Tensor,
     /// Each request's sampling parameters and seed, from its record.
     pub sampling: &'step Tensor,
+    /// The batch's requests in its order: what a function reads of their records beyond the
+    /// tensors, such as the steps a request computed ([`Request::generated`]) and the fields its
+    /// client stated ([`Request::extra`]).
+    pub requests: &'step [Request],
     /// The requests' contexts: what earlier steps wrote and what this step writes.
     pub state: &'step mut S,
     pub(crate) function: &'step str,
@@ -128,6 +132,7 @@ impl<S> Batch<'_, S> {
             offsets: self.offsets,
             logits: self.logits,
             sampling: self.sampling,
+            requests: self.requests,
             state: part(self.state),
             function: self.function,
             id: self.id,

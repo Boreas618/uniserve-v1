@@ -1,0 +1,779 @@
+//! The base's kernels of the layer library's tensor and diffusion operators
+//! (`uniserve::ops::tensor`, `uniserve::ops::functional`): each is the tensor library's method or
+//! the `nn::functional` operation today's models launch, so a forward in a package's module
+//! launches what the same forward written natively launches.
+
+use nn::functional::{self as f, Activation};
+use nn::modules::{Precision, RotaryConfig, Spectrum};
+use registry::Argument;
+use tensor::{DType, Device, Shape, Tensor};
+use uniserve::ops::activation;
+
+use super::host::{Slot, TensorHost, dtype};
+
+/// The element type of a boundary code passed as an integer argument.
+fn element(code: u64) -> Result<DType, String> {
+    dtype(u32::try_from(code).map_err(|_| format!("no element type has the code {code}"))?)
+}
+
+/// The activation an [`activation`] constant names.
+fn activation_of(code: u64) -> Result<Activation, String> {
+    match code as usize {
+        activation::SILU => Ok(Activation::Silu),
+        activation::GELU => Ok(Activation::Gelu),
+        activation::GELU_TANH => Ok(Activation::GeluTanh),
+        activation::SIGMOID => Ok(Activation::Sigmoid),
+        other => Err(format!("no activation has the code {other}")),
+    }
+}
+
+/// The extents a text argument writes, `"4,5,2048"`.
+fn extents(key: &str, text: &str) -> Result<Vec<usize>, String> {
+    text.split(',')
+        .map(|extent| {
+            extent
+                .parse::<usize>()
+                .map_err(|_| format!("{key}: extents {text}"))
+        })
+        .collect()
+}
+
+/// The ranges a text argument writes, `"0..256,192..448"`.
+fn ranges(key: &str, text: &str) -> Result<Vec<std::ops::Range<usize>>, String> {
+    text.split(',')
+        .map(|range| {
+            let (start, end) = range
+                .split_once("..")
+                .ok_or_else(|| format!("{key}: ranges {text}"))?;
+            let bound = |value: &str| {
+                value
+                    .parse::<usize>()
+                    .map_err(|_| format!("{key}: ranges {text}"))
+            };
+            Ok(bound(start)?..bound(end)?)
+        })
+        .collect()
+}
+
+/// A host tensor of `shape` and `dtype` holding the little-endian elements `bytes`.
+pub(crate) fn host_tensor(shape: &[usize], dtype: DType, bytes: &[u8]) -> Result<Tensor, String> {
+    let shape = Shape::from(shape.to_vec());
+    let elements = shape.elem_count();
+    let width = dtype
+        .size_in_bytes()
+        .ok_or_else(|| format!("{dtype:?} has no whole bytes an element"))?;
+    if bytes.len() != elements * width {
+        return Err(format!(
+            "{} bytes for {elements} elements of {dtype:?}",
+            bytes.len()
+        ));
+    }
+    let words = |width: usize| bytes.chunks_exact(width);
+
+    let made = match dtype {
+        DType::F32 => Tensor::from_vec(
+            words(4)
+                .map(|word| f32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                .collect::<Vec<_>>(),
+            shape,
+            &Device::Cpu,
+        ),
+        DType::U32 => Tensor::from_vec(
+            words(4)
+                .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                .collect::<Vec<_>>(),
+            shape,
+            &Device::Cpu,
+        ),
+        DType::I32 => Tensor::from_vec(
+            words(4)
+                .map(|word| i32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                .collect::<Vec<_>>(),
+            shape,
+            &Device::Cpu,
+        ),
+        DType::U8 => Tensor::from_vec(bytes.to_vec(), shape, &Device::Cpu),
+        other => return Err(format!("a host tensor of {other:?} values")),
+    };
+    made.map_err(|error| format!("a host tensor: {error}"))
+}
+
+impl TensorHost {
+    /// Binds `tensor` as a new tensor the package holds.
+    fn made(&mut self, tensor: Tensor) -> u32 {
+        self.tensors.adopt(Slot::Bound(tensor))
+    }
+
+    /// The base's kernel at `key` of the layer library's operators, or `None` when `key` names
+    /// none of them with arguments of these kinds.
+    pub(crate) fn launch_layer(
+        &mut self,
+        key: &str,
+        arguments: &[Argument],
+    ) -> Option<Result<Vec<u32>, String>> {
+        use Argument::{Float, Integer, Output, Read, Text, Write};
+
+        let operator = key.split('/').next().unwrap_or(key);
+        let fail = |error: nn::Error| format!("{key}: {error}");
+        let tensor_fail = |error: tensor::Error| format!("{key}: {error}");
+
+        let result = match (operator, arguments) {
+            ("cast", [Read(x), Integer(code), Output]) => (|| {
+                let cast = self
+                    .tensor(*x)?
+                    .to_dtype(element(*code)?)
+                    .map_err(tensor_fail)?;
+                Ok(vec![self.made(cast)])
+            })(),
+
+            ("contiguous", [Read(x), Output]) => (|| {
+                let made = self.tensor(*x)?.contiguous().map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("transpose", [Read(x), Integer(first), Integer(second), Output]) => (|| {
+                let made = self
+                    .tensor(*x)?
+                    .transpose(*first as usize, *second as usize)
+                    .map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("permute", [Read(x), Text(dims), Output]) => (|| {
+                let dims = dims
+                    .split(',')
+                    .map(|axis| axis.parse::<usize>().map_err(|_| format!("{key}: axes {dims}")))
+                    .collect::<Result<Vec<_>, String>>()?;
+                let made = self
+                    .tensor(*x)?
+                    .permute(dims)
+                    .map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("take", [Read(x), Read(indices), Integer(axis), Output]) => (|| {
+                let made = self
+                    .tensor(*x)?
+                    .index_select(self.tensor(*indices)?, *axis as usize)
+                    .map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("concat", [Integer(axis), inputs @ .., Output]) => (|| {
+                let tensors = inputs
+                    .iter()
+                    .map(|input| match input {
+                        Read(handle) => self.tensor(*handle).cloned(),
+                        _ => Err(format!("{key}: an input that is not a tensor read")),
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let made = Tensor::cat(&tensors, *axis as usize).map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("slice_set", [Write(into), Read(src), Integer(axis), Integer(offset)]) => (|| {
+                self.tensor(*into)?
+                    .slice_set(self.tensor(*src)?, *axis as usize, *offset as usize)
+                    .map_err(tensor_fail)?;
+                Ok(Vec::new())
+            })(),
+
+            ("broadcast_add" | "broadcast_sub" | "broadcast_mul", [Read(lhs), Read(rhs), Output]) => {
+                (|| {
+                    let (lhs, rhs) = (self.tensor(*lhs)?, self.tensor(*rhs)?);
+                    let made = match operator {
+                        "broadcast_add" => lhs.broadcast_add(rhs),
+                        "broadcast_sub" => lhs.broadcast_sub(rhs),
+                        _ => lhs.broadcast_mul(rhs),
+                    }
+                    .map_err(tensor_fail)?;
+                    Ok(vec![self.made(made)])
+                })()
+            }
+
+            ("matmul", [Read(lhs), Read(rhs), Output]) => (|| {
+                let made = self
+                    .tensor(*lhs)?
+                    .matmul(self.tensor(*rhs)?)
+                    .map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("to_device", [Read(x), Read(like), Output]) => (|| {
+                let device = self.tensor(*like)?.device().clone();
+                let made = self.tensor(*x)?.to_device(&device).map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("linear", [Read(x), Read(weight), Read(bias), Output]) => (|| {
+                let made = f::linear(
+                    self.tensor(*x)?,
+                    self.tensor(*weight)?,
+                    Some(self.tensor(*bias)?),
+                    f::WeightOrder::NxK,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("silu", [Read(x), Output]) => (|| {
+                let made = f::silu(self.tensor(*x)?).map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            (
+                "act_and_mul",
+                [
+                    Read(gate),
+                    Read(value),
+                    Integer(activation),
+                    Integer(stepwise),
+                    Output,
+                ],
+            ) => (|| {
+                let made = f::act_and_mul(
+                    self.tensor(*gate)?,
+                    self.tensor(*value)?,
+                    activation_of(*activation)?,
+                    *stepwise != 0,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            (
+                "modulated_rms_norm",
+                [
+                    Read(x),
+                    Read(weight),
+                    Read(shift),
+                    Read(scale),
+                    Read(rows),
+                    Float(eps),
+                    Output,
+                ],
+            ) => (|| {
+                let x = self.tensor(*x)?;
+                let made = f::modulated_rms_norm(
+                    x,
+                    self.tensor(*weight)?,
+                    self.tensor(*shift)?,
+                    self.tensor(*scale)?,
+                    self.tensor(*rows)?,
+                    *eps,
+                    x.dtype(),
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            (
+                "modulated_rms_norm_residual",
+                [
+                    Read(update),
+                    Read(hidden),
+                    Read(gate),
+                    Read(weight),
+                    Read(shift),
+                    Read(scale),
+                    Read(rows),
+                    Float(eps),
+                    Output,
+                    Output,
+                ],
+            ) => (|| {
+                let hidden = self.tensor(*hidden)?;
+                let (normalized, residual) = f::modulated_rms_norm_(
+                    self.tensor(*update)?.clone(),
+                    hidden,
+                    self.tensor(*gate)?,
+                    self.tensor(*weight)?,
+                    self.tensor(*shift)?,
+                    self.tensor(*scale)?,
+                    self.tensor(*rows)?,
+                    *eps,
+                    hidden.dtype(),
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(normalized), self.made(residual)])
+            })(),
+
+            (
+                "dense_attention_varlen",
+                [
+                    Read(query),
+                    Read(key),
+                    Read(value),
+                    Read(queries),
+                    Read(keys),
+                    Integer(max_kv_len),
+                    Integer(max_seqlen_q),
+                    Float(scale),
+                    Integer(causal),
+                    Output,
+                ],
+            ) => (|| {
+                let made = f::dense_attention_varlen(
+                    self.tensor(*query)?,
+                    self.tensor(*key)?,
+                    self.tensor(*value)?,
+                    self.tensor(*queries)?,
+                    self.tensor(*keys)?,
+                    (*max_seqlen_q > 0).then_some(*max_seqlen_q as u32),
+                    *max_kv_len as u32,
+                    *scale,
+                    *causal != 0,
+                    None,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            (
+                "philox_normal",
+                [Write(out), Integer(low), Integer(high), Integer(offset)],
+            ) => (|| {
+                let seed = (*high << 32) | (*low & 0xffff_ffff);
+                f::philox_normal(self.tensor(*out)?, seed, 0, 0, *offset).map_err(fail)?;
+                Ok(Vec::new())
+            })(),
+
+            ("rope_frequencies", [Float(theta), Integer(dim), Integer(axes), Output]) => (|| {
+                let config = RotaryConfig {
+                    theta: *theta,
+                    dim: *dim as u32,
+                    spectrum: match *axes {
+                        1 => Spectrum::Default,
+                        axes => Spectrum::Repeated { axes: axes as u32 },
+                    },
+                    precision: Precision::F32,
+                };
+                let frequencies = config.inverse_frequencies().map_err(fail)?;
+                let name = format!("rope_frequencies/{theta}/{dim}/{axes}");
+                let made = self.opened_constant(name, &frequencies)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            (
+                "rotary_factors",
+                [
+                    Read(positions),
+                    Read(inv_freq),
+                    Text(sections),
+                    Integer(interleaved),
+                    Output,
+                    Output,
+                ],
+            ) => (|| {
+                let sections: Vec<u32> = extents(key, sections)?
+                    .into_iter()
+                    .map(|width| width as u32)
+                    .collect();
+                let (cos, sin) = f::rotary_factors(
+                    self.tensor(*positions)?,
+                    self.tensor(*inv_freq)?,
+                    &sections,
+                    *interleaved != 0,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(cos), self.made(sin)])
+            })(),
+
+            ("sinusoidal", [Read(times), Integer(dim), Output]) => (|| {
+                let made =
+                    nn::diffusion::sinusoidal(self.tensor(*times)?, *dim as u32).map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            (
+                "euler_step",
+                [Read(sample), Read(velocity), Float(sigma), Float(sigma_next), Output],
+            ) => (|| {
+                let step = nn::Step {
+                    index: 0,
+                    count: 1,
+                    sigma: *sigma,
+                    sigma_next: *sigma_next,
+                };
+                let made = nn::diffusion::euler_step(
+                    self.tensor(*sample)?,
+                    self.tensor(*velocity)?,
+                    step,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("scale_noise", [Read(sample), Float(sigma), Output]) => (|| {
+                let made =
+                    nn::diffusion::scale_noise(self.tensor(*sample)?, *sigma).map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("add_noise", [Read(sample), Read(noise), Float(t), Output]) => (|| {
+                let made = nn::diffusion::add_noise(
+                    self.tensor(*sample)?,
+                    self.tensor(*noise)?,
+                    *t,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            (
+                "vsa_prepare_tiles",
+                [
+                    Write(query),
+                    Write(key),
+                    Write(value),
+                    Read(query_gain),
+                    Read(key_gain),
+                    Read(cos),
+                    Read(sin),
+                    Read(sizes),
+                    Integer(tile_rows),
+                    Integer(rotated),
+                    Float(eps),
+                    Output,
+                ],
+            ) => (|| {
+                let rows = [
+                    self.tensor(*query)?.clone(),
+                    self.tensor(*key)?.clone(),
+                    self.tensor(*value)?.clone(),
+                ];
+                let ([prepared_query, prepared_key, prepared_value], pooled) =
+                    f::vsa_prepare_tiles_(
+                        rows,
+                        Some((self.tensor(*query_gain)?, self.tensor(*key_gain)?)),
+                        Some((self.tensor(*cos)?, self.tensor(*sin)?)),
+                        self.tensor(*sizes)?,
+                        *tile_rows as u32,
+                        *rotated as u32,
+                        *eps,
+                    )
+                    .map_err(fail)?;
+                self.bind(*query, prepared_query)?;
+                self.bind(*key, prepared_key)?;
+                self.bind(*value, prepared_value)?;
+                Ok(vec![self.made(pooled)])
+            })(),
+
+            ("vsa_scores", [Read(query), Read(key), Output]) => (|| {
+                let made = f::vsa_scores(self.tensor(*query)?, self.tensor(*key)?)
+                    .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            (
+                "vsa_select_tiles",
+                [
+                    Read(scores),
+                    Read(sizes),
+                    Read(segments),
+                    Read(keep),
+                    Integer(offset),
+                    Output,
+                    Output,
+                ],
+            ) => (|| {
+                let (indices, counts) = f::vsa_select_tiles(
+                    self.tensor(*scores)?,
+                    self.tensor(*sizes)?,
+                    self.tensor(*segments)?,
+                    self.tensor(*keep)?,
+                    *offset as usize,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(indices), self.made(counts)])
+            })(),
+
+            (
+                "sparse_attention",
+                [
+                    Read(query),
+                    Read(key),
+                    Read(value),
+                    Read(indices),
+                    Read(counts),
+                    Read(sizes),
+                    Integer(tile_rows),
+                    Integer(max_keys),
+                    Integer(code),
+                    Output,
+                ],
+            ) => (|| {
+                let made = f::sparse_attention(
+                    (
+                        self.tensor(*query)?,
+                        self.tensor(*key)?,
+                        self.tensor(*value)?,
+                    ),
+                    (self.tensor(*indices)?, self.tensor(*counts)?),
+                    self.tensor(*sizes)?,
+                    *tile_rows as u32,
+                    *max_keys as u32,
+                    element(*code)?,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("vsa_zero_padding", [Write(values), Read(sizes), Integer(tile_rows)]) => (|| {
+                let zeroed = f::vsa_zero_padding_(
+                    self.tensor(*values)?.clone(),
+                    self.tensor(*sizes)?,
+                    *tile_rows as u32,
+                )
+                .map_err(fail)?;
+                self.bind(*values, zeroed)?;
+                Ok(Vec::new())
+            })(),
+
+            (
+                "vsa_compress_pooled",
+                [
+                    Read(scores),
+                    Read(values),
+                    Read(sizes),
+                    Integer(max_tiles),
+                    Integer(code),
+                    Output,
+                ],
+            ) => (|| {
+                let made = f::vsa_compress_pooled(
+                    self.tensor(*scores)?,
+                    self.tensor(*values)?,
+                    self.tensor(*sizes)?,
+                    *max_tiles as u32,
+                    element(*code)?,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            (
+                "vsa_add_gated_tiles",
+                [Write(fine), Read(compressed), Read(gate), Integer(tile_rows)],
+            ) => (|| {
+                let folded = f::vsa_add_gated_tiles_(
+                    self.tensor(*fine)?.clone(),
+                    self.tensor(*compressed)?,
+                    self.tensor(*gate)?,
+                    *tile_rows as u32,
+                )
+                .map_err(fail)?;
+                self.bind(*fine, folded)?;
+                Ok(Vec::new())
+            })(),
+
+            ("broadcast_as", [Read(x), Text(shape), Output]) => (|| {
+                let shape = extents(key, shape)?;
+                let made = self
+                    .tensor(*x)?
+                    .broadcast_as(Shape::from(shape))
+                    .map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("zeros", [Read(like), Text(shape), Integer(code), Output]) => (|| {
+                let shape = extents(key, shape)?;
+                let device = self.tensor(*like)?.device().clone();
+                let made = Tensor::zeros(Shape::from(shape), element(*code)?, &device)
+                    .map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("rms_norm_as", [Read(x), Read(weight), Float(eps), Integer(code), Output]) => {
+                (|| {
+                    let made = f::rms_norm(
+                        self.tensor(*x)?,
+                        self.tensor(*weight)?,
+                        *eps,
+                        false,
+                        element(*code)?,
+                    )
+                    .map_err(fail)?;
+                    Ok(vec![self.made(made)])
+                })()
+            }
+
+            (
+                "scaled_residual_rms_norm",
+                [
+                    Read(hidden),
+                    Read(update),
+                    Read(scale),
+                    Read(weight),
+                    Float(eps),
+                    Output,
+                    Output,
+                ],
+            ) => (|| {
+                let (normalized, residual) = f::scaled_residual_rms_norm_(
+                    self.tensor(*hidden)?.clone(),
+                    self.tensor(*update)?,
+                    None,
+                    self.tensor(*scale)?,
+                    self.tensor(*weight)?,
+                    *eps,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(normalized), self.made(residual)])
+            })(),
+
+            (
+                "scaled_residual_layer_norm",
+                [
+                    Read(hidden),
+                    Read(update),
+                    Read(scale),
+                    Read(weight),
+                    Read(bias),
+                    Float(eps),
+                    Output,
+                ],
+            ) => (|| {
+                let made = f::scaled_residual_layer_norm(
+                    self.tensor(*hidden)?,
+                    self.tensor(*update)?,
+                    None,
+                    self.tensor(*scale)?,
+                    self.tensor(*weight)?,
+                    self.tensor(*bias)?,
+                    *eps,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("value_first_swiglu", [Read(packed), Output]) => (|| {
+                let made = f::value_first_swiglu(self.tensor(*packed)?, None).map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            (
+                "qk_rms_rope",
+                [Write(query), Write(key), Read(cos), Read(sin), Float(eps)],
+            ) => (|| {
+                let (turned_query, turned_key) = f::qk_norm_rope(
+                    self.tensor(*query)?,
+                    self.tensor(*key)?,
+                    None,
+                    self.tensor(*cos)?,
+                    self.tensor(*sin)?,
+                    *eps,
+                    false,
+                )
+                .map_err(fail)?;
+                self.bind(*query, turned_query)?;
+                self.bind(*key, turned_key)?;
+                Ok(Vec::new())
+            })(),
+
+            (
+                "grid_positions",
+                [
+                    Integer(frames),
+                    Integer(height),
+                    Integer(width),
+                    Float(scale),
+                    Output,
+                ],
+            ) => (|| {
+                let made = f::grid_positions(
+                    &[*frames as u32, *height as u32, *width as u32],
+                    *scale,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("stitch_tiles", [Read(rasters), Text(rows), Text(columns), Output]) => (|| {
+                let (rows, columns) = (ranges(key, rows)?, ranges(key, columns)?);
+                let rasters = self.tensor(*rasters)?;
+                let blocks = (0..rows.len() * columns.len())
+                    .map(|index| rasters.get(index))
+                    .collect::<tensor::Result<Vec<Tensor>>>()
+                    .map_err(tensor_fail)?;
+                let made = nn::vae::stitch_tiles(&blocks, &rows, &columns).map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            (
+                "conv1d" | "conv_transpose1d",
+                [
+                    Read(x),
+                    Read(weight),
+                    Read(bias),
+                    Integer(stride),
+                    Integer(padding),
+                    Integer(dilation),
+                    Integer(groups),
+                    Output,
+                ],
+            ) => (|| {
+                let bias = match *bias {
+                    0 => None,
+                    bias => Some(self.tensor(bias)?),
+                };
+                let convolve = match operator {
+                    "conv1d" => f::conv1d,
+                    _ => f::conv_transpose1d,
+                };
+                let made = convolve(
+                    self.tensor(*x)?,
+                    self.tensor(*weight)?,
+                    bias,
+                    *stride as u32,
+                    *padding as u32,
+                    *dilation as u32,
+                    *groups as u32,
+                    f::ProductPrecision::Exact,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            (
+                "activation1d",
+                [
+                    Read(x),
+                    Read(alpha),
+                    Read(beta),
+                    Read(filter_up),
+                    Read(filter_down),
+                    Integer(ratio),
+                    Output,
+                ],
+            ) => (|| {
+                let made = f::activation1d(
+                    self.tensor(*x)?,
+                    self.tensor(*alpha)?,
+                    self.tensor(*beta)?,
+                    self.tensor(*filter_up)?,
+                    self.tensor(*filter_down)?,
+                    *ratio as u32,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("blend", [Read(previous), Read(current), Integer(extent), Integer(axis), Output]) => {
+                (|| {
+                    let made = nn::vae::blend(
+                        self.tensor(*previous)?,
+                        self.tensor(*current)?,
+                        *extent as usize,
+                        *axis as usize,
+                    )
+                    .map_err(fail)?;
+                    Ok(vec![self.made(made)])
+                })()
+            }
+
+            _ => return None,
+        };
+        Some(result)
+    }
+}

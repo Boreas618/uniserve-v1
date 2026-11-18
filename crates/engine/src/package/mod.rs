@@ -16,8 +16,10 @@
 //! `sample` kernel being the runner's selection ([`nn::CausalLm::step`]).
 
 mod host;
+mod operators;
 #[cfg(test)]
 mod profile;
+pub(crate) mod video;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -43,6 +45,9 @@ const MODEL: &str = "Model";
 const OPEN: u32 = 0;
 const STATE: u32 = 1;
 const FORWARD: u32 = 3;
+
+/// The requests a causal step lends its model's forward: none, its rows being in its tensors.
+const NO_REQUESTS: &[uniserve::request::Request] = &[];
 
 /// A rank that holds every part of every tensor.
 const WHOLE: DeviceMesh = DeviceMesh {
@@ -138,13 +143,29 @@ fn build(directory: &Path) -> nn::Result<PathBuf> {
         })
 }
 
-/// The architecture the checkpoint states: the first of `architectures` in its `config.json`.
+/// The architecture the checkpoint states (`specs/design.md` §3.4): the first of
+/// `architectures` in its `config.json`, or the class a diffusers pipeline's index names
+/// (`_class_name` of `model_index.json`, or of `modular_model_index.json` for a modular
+/// pipeline).
 ///
 /// # Errors
 ///
-/// A configuration that cannot be read or states none.
+/// A checkpoint that holds none of these files, a file that cannot be read, or one that states
+/// no architecture.
 pub(crate) fn architecture(checkpoint: &nn::Checkpoint) -> nn::Result<String> {
-    let path = checkpoint.root().join("config.json");
+    let stated = [
+        ("config.json", "/architectures/0"),
+        ("model_index.json", "/_class_name"),
+        ("modular_model_index.json", "/_class_name"),
+    ];
+    let (path, pointer) = stated
+        .iter()
+        .map(|(file, pointer)| (checkpoint.root().join(file), *pointer))
+        .find(|(path, _)| path.is_file())
+        .ok_or_else(|| nn::Error::Checkpoint {
+            path: checkpoint.root().to_path_buf(),
+            problem: "it holds no config.json and no pipeline index".to_owned(),
+        })?;
     let text = std::fs::read(&path).map_err(|source| nn::Error::Io {
         path: path.clone(),
         source,
@@ -155,8 +176,9 @@ pub(crate) fn architecture(checkpoint: &nn::Checkpoint) -> nn::Result<String> {
             problem: error.to_string(),
         })?;
 
-    config["architectures"][0]
-        .as_str()
+    config
+        .pointer(pointer)
+        .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| nn::Error::Checkpoint {
             path,
@@ -283,7 +305,7 @@ fn forward_one_token(
         MODEL,
         architecture,
         FORWARD,
-        &(model, "forward", 0u32, inputs, lent),
+        &(model, "forward", 0u32, inputs, lent, NO_REQUESTS),
     );
     instance.host_mut().end_call();
     forward.map_err(refused)?;
@@ -585,7 +607,7 @@ impl PackageModel {
             MODEL,
             &self.architecture,
             FORWARD,
-            &(model, "forward", 0u32, inputs, contexts),
+            &(model, "forward", 0u32, inputs, contexts, NO_REQUESTS),
         );
         let host = instance.host_mut();
         let outputs = forward.map_err(refused).and_then(|outputs| {

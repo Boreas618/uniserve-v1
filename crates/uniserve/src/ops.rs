@@ -84,6 +84,60 @@ pub fn call<O: Op>(arguments: O::Args<'_>) -> Result<()> {
     base::call(&key, (&raw mut arguments) as usize, &entries, count)
 }
 
+/// Declares an operator whose arguments are named fields of one kind each, in the order a
+/// kernel of the base reads them: `read` (`&Tensor`), `write` (`&mut Tensor`), `output` (an
+/// unbound `&mut Tensor` the kernel binds), `float` (`f32`) and `integer` (`usize`).
+///
+/// ```ignore
+/// operator! {
+///     /// `out = silu(x)`.
+///     Silu, SiluArgs = "silu" { x: read, out: output }
+/// }
+/// ```
+macro_rules! operator {
+    (
+        $(#[$meta:meta])*
+        $op:ident, $args:ident = $name:literal {
+            $($(#[$field_meta:meta])* $field:ident: $kind:ident),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        pub struct $op;
+
+        #[doc = concat!("The arguments of [`", stringify!($op), "`].")]
+        pub struct $args<'a> {
+            $($(#[$field_meta])* pub $field: operator!(@type 'a, $kind),)*
+        }
+
+        impl $crate::ops::Op for $op {
+            const NAME: &'static str = $name;
+            type Args<'a> = $args<'a>;
+
+            fn arguments<'a>(arguments: &'a mut $args<'_>) -> Vec<$crate::compute::Arg<'a>> {
+                vec![$(operator!(@arg $kind, arguments.$field)),*]
+            }
+        }
+    };
+
+    (@type $lifetime:lifetime, read) => { &$lifetime $crate::tensor::Tensor };
+    (@type $lifetime:lifetime, write) => { &$lifetime mut $crate::tensor::Tensor };
+    (@type $lifetime:lifetime, output) => { &$lifetime mut $crate::tensor::Tensor };
+    (@type $lifetime:lifetime, float) => { f32 };
+    (@type $lifetime:lifetime, integer) => { usize };
+
+    (@arg read, $value:expr) => { $crate::compute::Arg::Read($value) };
+    (@arg write, $value:expr) => { $crate::compute::Arg::Write(&mut *$value) };
+    (@arg output, $value:expr) => { $crate::compute::Arg::Output(&mut *$value) };
+    (@arg float, $value:expr) => { $crate::compute::Arg::Float($value) };
+    (@arg integer, $value:expr) => { $crate::compute::Arg::Integer($value) };
+}
+
+mod functional;
+mod tensor;
+
+pub use functional::*;
+pub use tensor::*;
+
 /// `into = x + into`.
 pub struct Add;
 

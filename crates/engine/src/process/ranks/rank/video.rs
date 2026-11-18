@@ -325,6 +325,38 @@ impl ModelRunner {
             tiling: VAE_TILING,
             posterior_seed: POSTERIOR_SEED,
         };
+
+        // A model the deployment's module registers for the pipeline's class computes the
+        // denoiser of a rank that places one, in place of the family's.
+        let places_network = placement.stages.as_ref().is_none_or(|stages| {
+            crate::package::video::NETWORKS
+                .iter()
+                .any(|network| stages.contains(*network))
+        });
+        if let Some(package) = &self.engine_config().package
+            && places_network
+        {
+            let module = crate::package::module(package)?;
+            let architecture = crate::package::architecture(&opened)?;
+            if crate::package::serves(&module, &opened, &architecture)? {
+                // The family's pipeline over extents alone states its rules; the package's
+                // model computes every stage of it.
+                let meta = nn::MetaWeights::new();
+                let rules = checkpoint.load(
+                    &opened,
+                    &mut nn::WeightLoader::new(&opened, &meta, None),
+                    &placement,
+                )?;
+
+                return Ok(crate::package::video::load(
+                    &module,
+                    (&architecture, &opened),
+                    &loader,
+                    rules,
+                    placement.capacity,
+                )?);
+            }
+        }
         Ok(checkpoint.load(&opened, &mut loader, &placement)?)
     }
 

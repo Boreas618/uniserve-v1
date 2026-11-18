@@ -628,6 +628,22 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
 
     linker.func_wrap(
         M,
+        "tensor_host",
+        |mut caller: Caller<'_, State<H>>,
+         shape: u32,
+         rank: u32,
+         dtype: u32,
+         bytes: u32,
+         len: u32| {
+            let shape = extents(&mut caller, shape, rank)?;
+            let bytes = read(&mut caller, bytes, len)?;
+            let result = caller.data_mut().host.tensor_host(&shape, dtype, &bytes);
+            Ok(handle(&mut caller, result))
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
         "tensor_release",
         |mut caller: Caller<'_, State<H>>, tensor: u32| {
             caller.data_mut().host.tensor_release(tensor);

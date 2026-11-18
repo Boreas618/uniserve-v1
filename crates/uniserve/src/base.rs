@@ -53,6 +53,13 @@ mod imports {
         pub(super) fn tensor_dtype(tensor: u32) -> u32;
         pub(super) fn tensor_temporary(shape: *const u64, rank: usize, dtype: u32) -> u32;
         pub(super) fn tensor_new(shape: *const u64, rank: usize, dtype: u32) -> u32;
+        pub(super) fn tensor_host(
+            shape: *const u64,
+            rank: usize,
+            dtype: u32,
+            bytes: *const u8,
+            len: usize,
+        ) -> i64;
         pub(super) fn tensor_release(tensor: u32);
         pub(super) fn tensor_reshape(tensor: u32, shape: *const u64, rank: usize) -> i64;
         pub(super) fn tensor_narrow(tensor: u32, axis: u32, start: u64, len: u64) -> i64;
@@ -404,6 +411,35 @@ pub fn tensor_new(shape: &[usize], dtype: DType) -> Tensor {
         Tensor::from_handle(native::expect("tensor_new", |host| {
             host.tensor_new(&shape, code)
         }))
+    }
+}
+
+/// A tensor on the host of `shape` and `dtype` holding `bytes`, its elements in order.
+pub fn tensor_host(bytes: &[u8], shape: &[usize], dtype: DType) -> Result<Tensor> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let shape = extents(shape);
+
+        // SAFETY: the extents and the bytes outlive the call.
+        let id = handle(unsafe {
+            imports::tensor_host(
+                shape.as_ptr(),
+                shape.len(),
+                crate::abi::dtype_code(dtype),
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+        })?;
+        Ok(Tensor::from_handle(id))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let shape: Vec<u64> = shape.iter().map(|&extent| extent as u64).collect();
+        let code = crate::abi::dtype_code(dtype);
+        let id = native::with("tensor_host", |host| host.tensor_host(&shape, code, bytes))?
+            .map_err(Error::new)?;
+        Ok(Tensor::from_handle(id))
     }
 }
 

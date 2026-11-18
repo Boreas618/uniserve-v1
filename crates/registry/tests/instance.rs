@@ -145,6 +145,7 @@ fn forward(
             0u32,
             [lent[0], lent[1], lent[2], lent[3], lent[4]],
             vec![("kv".to_owned(), lent[5], lent[6])],
+            Vec::<uniserve::request::Request>::new(),
         ),
     );
     instance.host_mut().tensors.end_call();

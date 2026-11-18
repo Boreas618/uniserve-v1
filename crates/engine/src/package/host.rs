@@ -89,6 +89,9 @@ pub(crate) struct TensorHost {
     batch: Option<*const TokenBatch>,
     cache: Option<*const [KvCache]>,
     select: Option<*mut Select<'static>>,
+    /// The records of the requests of the call in progress, by their place in its batch
+    /// ([`TensorHost::lend_requests`]).
+    requests: Vec<Record>,
     /// The recurrent state of the overwritten contexts, lent for one forward alone, and how
     /// each context lies in it ([`TensorHost::lend_step`]).
     state: Option<*const RecurrentState>,
@@ -131,6 +134,20 @@ fn expert_slots(experts: usize) -> String {
     format!("expert_slots/{experts}")
 }
 
+/// What a package reads of a request's record: the fields the base resolved from what its
+/// client sent ([`uniserve::request::Request::extra`]), and the tokens its function computed and
+/// the ones that wait.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Record {
+    pub(crate) extra: HashMap<String, String>,
+    pub(crate) generated: u64,
+    pub(crate) pending: u64,
+}
+
+/// The fields of a request record a package reads by number (`uniserve::base::RequestField`).
+const GENERATED: u32 = 3;
+const PENDING: u32 = 4;
+
 // SAFETY: the raw pointers are set only for the duration of one call made on the thread that
 // lent them (`lend_loader`, `lend_step`) and cleared when it returns (`end_lending`); between
 // calls the host holds tensors alone, which are `Send`.
@@ -148,6 +165,7 @@ impl TensorHost {
             batch: None,
             cache: None,
             select: None,
+            requests: Vec::new(),
             state: None,
             overwritten: Vec::new(),
         }
@@ -236,16 +254,34 @@ impl TensorHost {
         });
     }
 
-    /// Ends what [`TensorHost::lend_loader`] and [`TensorHost::lend_step`] lent, and every
-    /// handle lent for the call that returned.
+    /// Lends the records of the requests of the call the caller makes next, in its batch's
+    /// order, until [`TensorHost::end_lending`].
+    pub(crate) fn lend_requests(&mut self, requests: Vec<Record>) {
+        self.requests = requests;
+    }
+
+    /// Ends what [`TensorHost::lend_loader`], [`TensorHost::lend_step`] and
+    /// [`TensorHost::lend_requests`] lent, and every handle lent for the call that returned.
     pub(crate) fn end_lending(&mut self) {
         self.loader = None;
         self.batch = None;
         self.cache = None;
         self.select = None;
+        self.requests.clear();
         self.state = None;
         self.overwritten.clear();
         self.tensors.end_call();
+    }
+
+    /// A constant `open` computes on the host and keeps as long as the model, `values` in FP32,
+    /// read through the loader under `name` the first time.
+    pub(crate) fn opened_constant(&mut self, name: String, values: &[f32]) -> Result<Tensor, String> {
+        self.opened(name.clone(), |loader| {
+            loader
+                .root()
+                .constant(&name, DType::F32, values.len(), values)
+                .map_err(|error| format!("{name}: {error}"))
+        })
     }
 
     fn loader(&self) -> Result<&WeightLoader<'static>, String> {
@@ -303,7 +339,7 @@ impl TensorHost {
     }
 
     /// The tensor `handle` names, bound.
-    fn tensor(&self, handle: u32) -> Result<&Tensor, String> {
+    pub(crate) fn tensor(&self, handle: u32) -> Result<&Tensor, String> {
         match self.tensors.get(handle) {
             Some(Slot::Bound(tensor)) => Ok(tensor),
             Some(Slot::Declared { .. }) => Err(format!(
@@ -314,7 +350,7 @@ impl TensorHost {
     }
 
     /// Binds what a kernel computed to the tensor `handle` the package passed for it.
-    fn bind(&mut self, handle: u32, tensor: Tensor) -> Result<(), String> {
+    pub(crate) fn bind(&mut self, handle: u32, tensor: Tensor) -> Result<(), String> {
         self.tensors
             .rebind(handle, Slot::Bound(tensor))
             .map(drop)
@@ -868,10 +904,12 @@ impl TensorHost {
                 Ok(Vec::new())
             }
 
-            _ => Err(format!(
-                "no kernel of the base covers `{key}` with {} arguments of these kinds",
-                arguments.len()
-            )),
+            _ => self.launch_layer(key, arguments).unwrap_or_else(|| {
+                Err(format!(
+                    "no kernel of the base covers `{key}` with {} arguments of these kinds",
+                    arguments.len()
+                ))
+            }),
         }
     }
 }
@@ -888,18 +926,29 @@ impl Host for TensorHost {
         mesh: &DeviceMesh,
     ) -> Result<u32, String> {
         whole(mesh)?;
-        let tensor = self.opened(name.to_owned(), |loader| {
-            let stored = loader
-                .checkpoint()
-                .tensor(name)
-                .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
-            loader
-                .root()
-                .get(stored.shape.clone(), name)
-                .map_err(|error| format!("loading `{name}`: {error}"))
-        })?;
+        let tensor = self.opened(name.to_owned(), |loader| read_tensor(loader, name))?;
 
         Ok(self.tensors.adopt(Slot::Bound(tensor)))
+    }
+
+    fn tensor_host(&mut self, shape: &[u64], element: u32, bytes: &[u8]) -> Result<u32, String> {
+        let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
+        let made = super::operators::host_tensor(&shape, dtype(element)?, bytes)?;
+
+        Ok(self.tensors.adopt(Slot::Bound(made)))
+    }
+
+    fn request_field(&mut self, request: u64, field: u32) -> u64 {
+        let record = self.requests.get(request as usize);
+        match field {
+            GENERATED => record.map_or(0, |record| record.generated),
+            PENDING => record.map_or(0, |record| record.pending),
+            _ => 0,
+        }
+    }
+
+    fn request_extra(&mut self, request: u64, name: &str) -> Option<String> {
+        self.requests.get(request as usize)?.extra.get(name).cloned()
     }
 
     fn checkpoint_select(
@@ -997,12 +1046,58 @@ impl Host for TensorHost {
     }
 }
 
-/// The file `name` of the checkpoint at `root`.
+/// The file `name` of the checkpoint at `root`: a file of its directory, or of a component's
+/// directory below it (`transformer/config.json`).
 fn checkpoint_file(root: &std::path::Path, name: &str) -> Result<Vec<u8>, String> {
-    if name.contains('/') || name.starts_with('.') {
+    let path = std::path::Path::new(name);
+    let inside = path
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)));
+    if !inside || name.starts_with('.') {
         return Err(format!("`{name}` is no file of the checkpoint's directory"));
     }
-    std::fs::read(root.join(name)).map_err(|error| format!("reading {name}: {error}"))
+    std::fs::read(root.join(path)).map_err(|error| format!("reading {name}: {error}"))
+}
+
+/// The checkpoint's tensor `name` as `loader` reads it. A pipeline's tensor is named by its
+/// component, `transformer.proj_in.weight`: the component's directory, then the tensor's name in
+/// its shards.
+fn read_tensor(loader: &WeightLoader<'_>, name: &str) -> Result<Tensor, String> {
+    let checkpoint = loader.checkpoint();
+    if let Some(stored) = checkpoint.tensor(name) {
+        return loader
+            .root()
+            .get(stored.shape.clone(), name)
+            .map_err(|error| format!("loading `{name}`: {error}"));
+    }
+
+    // A weight PyTorch's weight normalization parametrizes is stored as its direction
+    // (`<name>_v`) and its gain (`<name>_g`): the weight is their product, computed in FP32.
+    let (direction, gain) = (format!("{name}_v"), format!("{name}_g"));
+    if checkpoint.tensor(&direction).is_some() && checkpoint.tensor(&gain).is_some() {
+        return loader
+            .weight_norm(name, &direction, &gain, Some(DType::F32))
+            .map_err(|error| format!("loading `{name}`: {error}"));
+    }
+
+    let (component, tensor) = name
+        .split_once('.')
+        .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+    let stage = checkpoint
+        .stage(component)
+        .map_err(|_| format!("the checkpoint holds no tensor `{name}`"))?;
+    let stored = stage
+        .tensor(tensor)
+        .ok_or_else(|| format!("the checkpoint's {component} holds no tensor `{tensor}`"))?;
+    let shape = stored.shape.clone();
+    let loader = loader
+        .reborrow(stage)
+        .map_err(|error| format!("loading `{name}`: {error}"))?;
+
+    loader
+        .root()
+        .get(shape, tensor)
+        .map_err(|error| format!("loading `{name}`: {error}"))
 }
 
 /// Refuses a part of a tensor other than the whole: a package's tensor-parallel weights are

@@ -1,0 +1,238 @@
+//! The text encoder: Qwen3-VL's language model over the prompt, its first layers' output the
+//! features the denoiser's refiner reads (the reference keeps the stream after layer 50 and
+//! applies no final norm).
+//!
+//! ```text
+//! hidden            = embed_tokens(ids)
+//! layer i:  x, res  = input_layernorm(hidden, res)        the first layer normalizes alone
+//!           hidden  = self_attn(x)       causal over the prompt; q/k RMS norms fused into
+//!                                        interleaved M-RoPE over (time, height, width)
+//!           x, res  = post_attention_layernorm(hidden, res)
+//!           hidden  = mlp(x)             down(silu(gate(x)) · up(x))
+//! features          = hidden + res
+//! ```
+//!
+//! A text prompt's coordinates are its token index on every axis.
+
+use serde_json::Value;
+use uniserve::nn::{Embedding, Linear, Mlp, RmsNorm, Rotary};
+use uniserve::ops::{DenseAttentionVarlen, DenseAttentionVarlenArgs, QkNormRope, QkNormRopeArgs};
+use uniserve::prelude::*;
+
+/// The layers whose output the denoiser reads.
+const RETAINED_LAYERS: usize = 50;
+
+/// What the text encoder reads of `text_encoder/config.json`'s `text_config`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TextConfig {
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    eps: f32,
+    rope_theta: f32,
+    mrope_section: Vec<usize>,
+    max_position_embeddings: usize,
+}
+
+impl TextConfig {
+    pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
+        let file = "text_encoder/config.json";
+        let value: Value = serde_json::from_slice(&checkpoint.file(file)?)?;
+        let text = value.get("text_config").unwrap_or(&value);
+        let count = |name: &str| -> Result<usize> {
+            text.get(name)
+                .and_then(Value::as_u64)
+                .map(|count| count as usize)
+                .ok_or_else(|| Error::new(format!("{file} states no count `{name}`")))
+        };
+        let number = |name: &str| -> Result<f64> {
+            text.get(name)
+                .and_then(Value::as_f64)
+                .ok_or_else(|| Error::new(format!("{file} states no number `{name}`")))
+        };
+        let scaling = text.get("rope_scaling").or_else(|| text.get("rope_parameters"));
+        let mrope_section = scaling
+            .and_then(|scaling| scaling.get("mrope_section"))
+            .and_then(Value::as_array)
+            .map(|widths| {
+                widths
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .map(|width| width as usize)
+                    .collect()
+            })
+            .ok_or_else(|| Error::new(format!("{file} states no mrope_section")))?;
+        let theta = text
+            .get("rope_theta")
+            .or_else(|| scaling.and_then(|scaling| scaling.get("rope_theta")))
+            .and_then(Value::as_f64)
+            .ok_or_else(|| Error::new(format!("{file} states no rope_theta")))?;
+
+        Ok(Self {
+            heads: count("num_attention_heads")?,
+            kv_heads: count("num_key_value_heads")?,
+            head_dim: count("head_dim")?,
+            eps: number("rms_norm_eps")? as f32,
+            rope_theta: theta as f32,
+            mrope_section,
+            max_position_embeddings: count("max_position_embeddings")?,
+        })
+    }
+}
+
+/// One decoder layer's causal attention.
+struct SelfAttention {
+    query: Linear,
+    key: Linear,
+    value: Linear,
+    output: Linear,
+    query_norm: RmsNorm,
+    key_norm: RmsNorm,
+}
+
+/// One decoder layer.
+struct Layer {
+    input_layernorm: RmsNorm,
+    self_attn: SelfAttention,
+    post_attention_layernorm: RmsNorm,
+    mlp: Mlp,
+}
+
+/// The text encoder's language model, its retained layers.
+pub(crate) struct TextEncoder {
+    embed_tokens: Embedding,
+    rotary: Rotary,
+    layers: Vec<Layer>,
+    config: TextConfig,
+}
+
+impl TextEncoder {
+    /// The encoder at `weights` (the text encoder's directory).
+    pub(crate) fn new(config: TextConfig, weights: &Weights<'_>) -> Result<Self> {
+        let model = weights.at("model").at("language_model");
+        let eps = config.eps;
+
+        let layers = (0..RETAINED_LAYERS)
+            .map(|index| {
+                let layer = model.at("layers").at(index);
+                let attention = layer.at("self_attn");
+                let linear = |name: &str| Linear::new(attention.at(name), Parallel::None);
+
+                Ok(Layer {
+                    input_layernorm: RmsNorm::new(layer.at("input_layernorm"), eps)?,
+                    self_attn: SelfAttention {
+                        query: linear("q_proj")?,
+                        key: linear("k_proj")?,
+                        value: linear("v_proj")?,
+                        output: linear("o_proj")?,
+                        query_norm: RmsNorm::new(attention.at("q_norm"), eps)?,
+                        key_norm: RmsNorm::new(attention.at("k_norm"), eps)?,
+                    },
+                    post_attention_layernorm: RmsNorm::new(
+                        layer.at("post_attention_layernorm"),
+                        eps,
+                    )?,
+                    mlp: Mlp::new(layer.at("mlp"), Parallel::None)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(Self {
+            embed_tokens: Embedding::new(model.at("embed_tokens"))?,
+            rotary: Rotary::interleaved(
+                config.rope_theta,
+                config.head_dim,
+                &config.mrope_section,
+            )?,
+            layers,
+            config,
+        })
+    }
+
+    /// The causal attention of `layer` over `x`, the prompt's `[tokens, hidden]` rows.
+    fn attend(
+        &self,
+        attention: &SelfAttention,
+        x: &Tensor,
+        (cos, sin): (&Tensor, &Tensor),
+        offsets: &Tensor,
+    ) -> Result<Tensor> {
+        let TextConfig {
+            heads,
+            kv_heads,
+            head_dim,
+            ..
+        } = self.config;
+        let tokens = x.len();
+
+        let mut query = attention.query.forward(x)?.reshape(&[tokens, heads, head_dim])?;
+        let mut key = attention.key.forward(x)?.reshape(&[tokens, kv_heads, head_dim])?;
+        let value = attention.value.forward(x)?.reshape(&[tokens, kv_heads, head_dim])?;
+
+        call::<QkNormRope>(QkNormRopeArgs {
+            query: &mut query,
+            key: &mut key,
+            query_weight: attention.query_norm.weight(),
+            key_weight: attention.key_norm.weight(),
+            cos,
+            sin,
+            eps: attention.query_norm.eps(),
+            centred: attention.query_norm.is_centred(),
+        })?;
+        let mut attended = Tensor::unbound();
+        call::<DenseAttentionVarlen>(DenseAttentionVarlenArgs {
+            query: &query,
+            key: &key,
+            value: &value,
+            query_offsets: offsets,
+            key_offsets: offsets,
+            max_kv_len: self.config.max_position_embeddings,
+            max_seqlen_q: 0,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+            causal: 1,
+            out: &mut attended,
+        })?;
+        drop((query, key, value));
+
+        attention
+            .output
+            .forward(&attended.reshape(&[tokens, heads * head_dim])?)
+    }
+
+    /// Encodes the prompt `ids` (`[tokens]` U32 on the device, one sequence whose rows
+    /// `offsets` states) into the first rows of `out`, `[rows, hidden]`.
+    pub(crate) fn encode(&self, ids: &Tensor, offsets: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tokens = ids.len();
+
+        // A text prompt's coordinates: its token index on each of the three axes.
+        let coordinates: Vec<i32> = (0..3).flat_map(|_| 0..tokens as i32).collect();
+        let positions = Tensor::host(&coordinates, &[3, tokens])?.to_device(ids)?;
+        let (cos, sin) = self.rotary.forward(&positions)?;
+
+        let mut hidden = self.embed_tokens.forward(ids)?;
+        let mut residual: Option<Tensor> = None;
+        for layer in &self.layers {
+            let normalized = match residual.as_mut() {
+                None => {
+                    let normalized = layer.input_layernorm.forward(&hidden)?;
+                    residual = Some(hidden);
+                    normalized
+                }
+                Some(stream) => layer.input_layernorm.add(&hidden, stream)?,
+            };
+            let stream = residual
+                .as_mut()
+                .ok_or_else(|| Error::new("the residual stream opens at the first layer"))?;
+
+            let mixed = self.attend(&layer.self_attn, &normalized, (&cos, &sin), offsets)?;
+            drop(normalized);
+            let normalized = layer.post_attention_layernorm.add(&mixed, stream)?;
+            drop(mixed);
+            hidden = layer.mlp.forward(&normalized)?;
+        }
+
+        let residual = residual.ok_or_else(|| Error::new("a decoder stack of no layers"))?;
+        let encoded = hidden.broadcast_add(&residual)?;
+        out.slice_set(&encoded, 0, 0)
+    }
+}

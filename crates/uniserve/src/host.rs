@@ -82,6 +82,14 @@ pub trait Host: Send + 'static {
         Err(self.absent("tensor_temporary"))
     }
 
+    /// A tensor on the host of `shape` and `dtype` holding `bytes`, the elements in order, each
+    /// little-endian: values a model computed on the host, which an operator moves to the device
+    /// (`torch.tensor(values)`).
+    fn tensor_host(&mut self, shape: &[u64], dtype: u32, bytes: &[u8]) -> Result<u32, String> {
+        let _ = (shape, dtype, bytes);
+        Err(self.absent("tensor_host"))
+    }
+
     /// A tensor that lives as long as the model.
     fn tensor_new(&mut self, shape: &[u64], dtype: u32) -> Result<u32, String> {
         let _ = (shape, dtype);
