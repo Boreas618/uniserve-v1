@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use crate::compute::{Graph, capture, execute, replay};
 use crate::interface::{Interface, output, unknown};
 use crate::model::{Batch, Call};
+use crate::request::Request;
 use crate::schedule::Bucket;
 use crate::tensor::Tensor;
 use crate::{Error, Result, abi};
@@ -27,10 +28,11 @@ impl Interface for dyn Runner {
         match method {
             0 => output(&runner.warm_up()?),
 
-            // run(call, batch, [ids, positions, offsets, logits, sampling]): the batch's inputs
-            // are lent for the call.
+            // run(call, batch, [ids, positions, offsets, logits, sampling], requests): the
+            // batch's inputs are lent for the call.
             1 => {
-                let (call, id, inputs): (Call, u32, [u32; 5]) = abi::decode(input)?;
+                type Lent = (Call, u32, [u32; 5], Vec<Request>);
+                let (call, id, inputs, requests): Lent = abi::decode(input)?;
                 let [ids, positions, offsets, logits, sampling] = inputs.map(Tensor::from_handle);
                 let function = call.name().to_owned();
 
@@ -42,6 +44,7 @@ impl Interface for dyn Runner {
                         offsets: &offsets,
                         logits: &logits,
                         sampling: &sampling,
+                        requests: &requests,
                         state: &mut (),
                         function: &function,
                         id,

@@ -1,0 +1,401 @@
+//! The operators of the layer library ([`crate::nn`]): projections, activations, normalizations,
+//! attention, rotary embeddings, noise and the solver steps of a diffusion schedule, each named
+//! as the function of today's tensor library that computes it.
+
+operator! {
+    /// `out = x · weightᵀ + bias`.
+    Linear, LinearArgs = "linear" { x: read, weight: read, bias: read, out: output }
+}
+
+operator! {
+    /// `out = x · sigmoid(x)`.
+    Silu, SiluArgs = "silu" { x: read, out: output }
+}
+
+operator! {
+    /// `out = rms_norm(x) · weight · (1 + scale[rows]) + shift[rows]`: each row normalized and
+    /// modulated by the row of the tables `rows` names, in `x`'s type.
+    ModulatedRmsNorm, ModulatedRmsNormArgs = "modulated_rms_norm" {
+        x: read,
+        weight: read,
+        shift: read,
+        scale: read,
+        /// `[rows]` U32: each row's modulation row.
+        rows: read,
+        eps: float,
+        out: output,
+    }
+}
+
+operator! {
+    /// `residual = hidden + gate[rows] · update`, then `normalized = rms_norm(residual) · weight ·
+    /// (1 + scale[rows]) + shift[rows]`: a block's gated update added into the stream and the
+    /// stream normalized for the next half of the block.
+    ModulatedRmsNormResidual, ModulatedRmsNormResidualArgs = "modulated_rms_norm_residual" {
+        update: read,
+        hidden: read,
+        gate: read,
+        weight: read,
+        shift: read,
+        scale: read,
+        rows: read,
+        eps: float,
+        normalized: output,
+        residual: output,
+    }
+}
+
+operator! {
+    /// Bidirectional attention over sequences of variable length: the queries of sequence `i`
+    /// are rows `query_offsets[i]..query_offsets[i + 1]` and its keys
+    /// `key_offsets[i]..key_offsets[i + 1]`, `[rows, heads, head_dim]` each.
+    DenseAttentionVarlen, DenseAttentionVarlenArgs = "dense_attention_varlen" {
+        query: read,
+        key: read,
+        value: read,
+        query_offsets: read,
+        key_offsets: read,
+        /// The most keys a sequence holds: what the kernel is compiled for.
+        max_kv_len: integer,
+        /// The most queries a sequence holds, or zero when the kernel takes the bound itself.
+        max_seqlen_q: integer,
+        scale: float,
+        /// `1` masks each query's later keys.
+        causal: integer,
+        out: output,
+    }
+}
+
+operator! {
+    /// Fills `out` with standard normal draws of the counter-based stream of `seed`, element `i`
+    /// the draw at `offset + i`: a draw is a function of the seed and its place alone.
+    PhiloxNormal, PhiloxNormalArgs = "philox_normal" {
+        out: write,
+        /// The seed's low and high 32 bits.
+        seed_low: integer,
+        seed_high: integer,
+        offset: integer,
+    }
+}
+
+operator! {
+    /// The inverse frequencies of a rotary embedding: `1 / theta^(2i / (dim / axes))` in FP32 for
+    /// each pair of one axis's share of `dim` channels, repeated once per axis, `[dim / 2]` FP32.
+    RopeFrequencies, RopeFrequenciesArgs = "rope_frequencies" {
+        theta: float,
+        dim: integer,
+        axes: integer,
+        out: output,
+    }
+}
+
+/// The rotation factor tables of `positions`, `[axes, tokens]` coordinates: each section of the
+/// rotated channels turns by its own axis's coordinate. `cos` and `sin` are FP32 `[tokens,
+/// pairs]`.
+pub struct RotaryFactors;
+
+/// The arguments of [`RotaryFactors`].
+pub struct RotaryFactorsArgs<'a> {
+    pub positions: &'a crate::tensor::Tensor,
+    pub inv_freq: &'a crate::tensor::Tensor,
+    /// The rotated channels of each axis in axis order, written `"48,40,40"`.
+    pub sections: &'a str,
+    /// `1` when the axes cycle over the frequencies (interleaved M-RoPE), `0` when each owns a
+    /// contiguous block of them.
+    pub interleaved: usize,
+    pub cos: &'a mut crate::tensor::Tensor,
+    pub sin: &'a mut crate::tensor::Tensor,
+}
+
+impl crate::ops::Op for RotaryFactors {
+    const NAME: &'static str = "rotary_factors";
+    type Args<'a> = RotaryFactorsArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut RotaryFactorsArgs<'_>) -> Vec<crate::compute::Arg<'a>> {
+        vec![
+            crate::compute::Arg::Read(arguments.positions),
+            crate::compute::Arg::Read(arguments.inv_freq),
+            crate::compute::Arg::Text(arguments.sections),
+            crate::compute::Arg::Integer(arguments.interleaved),
+            crate::compute::Arg::Output(arguments.cos),
+            crate::compute::Arg::Output(arguments.sin),
+        ]
+    }
+}
+
+operator! {
+    /// The sinusoidal embedding of each time of the host tensor `times`, `[times, dim]` FP32 on
+    /// the host: the cosines of the frequency ladder, then the sines.
+    Sinusoidal, SinusoidalArgs = "sinusoidal" { times: read, dim: integer, out: output }
+}
+
+operator! {
+    /// One Euler step of a flow-matching trajectory: `out = sample + velocity · (sigma −
+    /// sigma_next)`, computed in FP32 and rounded to the sample's type.
+    EulerStep, EulerStepArgs = "euler_step" {
+        sample: read,
+        velocity: read,
+        sigma: float,
+        sigma_next: float,
+        out: output,
+    }
+}
+
+operator! {
+    /// A draw scaled to the level `sigma`: `out = sample + sample · (sigma − 1)`.
+    ScaleNoise, ScaleNoiseArgs = "scale_noise" { sample: read, sigma: float, out: output }
+}
+
+operator! {
+    /// A clean sample noised to the level `t`: `out = t · sample + (1 − t) · noise`.
+    AddNoise, AddNoiseArgs = "add_noise" { sample: read, noise: read, t: float, out: output }
+}
+
+operator! {
+    /// Video sparse attention's tile preparation, in place: each projection's rows
+    /// (`[rows, heads, head_dim]`) past a tile's valid size zeroed, the queries and keys
+    /// normalized by their gains and their first `rotated` channels turned, and `pooled`
+    /// (`[3, tiles, heads, head_dim]`) each tile's mean of the three.
+    VsaPrepareTiles, VsaPrepareTilesArgs = "vsa_prepare_tiles" {
+        query: write,
+        key: write,
+        value: write,
+        query_gain: read,
+        key_gain: read,
+        cos: read,
+        sin: read,
+        /// `[tiles]` U32: each tile's valid rows.
+        sizes: read,
+        tile_rows: integer,
+        rotated: integer,
+        eps: float,
+        pooled: output,
+    }
+}
+
+operator! {
+    /// The scores of each query tile's mean against each key tile's mean, `[heads, query tiles,
+    /// key tiles]` FP32.
+    VsaScores, VsaScoresArgs = "vsa_scores" { pooled_query: read, pooled_key: read, out: output }
+}
+
+operator! {
+    /// The key tiles each query tile attends: the `keep` best of each segment's live tiles by
+    /// score, as the tile indices and their counts.
+    VsaSelectTiles, VsaSelectTilesArgs = "vsa_select_tiles" {
+        scores: read,
+        sizes: read,
+        segments: read,
+        keep: read,
+        query_offset: integer,
+        indices: output,
+        counts: output,
+    }
+}
+
+operator! {
+    /// Attention of each query tile over the key tiles it selected, `[rows, heads, head_dim]` in
+    /// the element type `dtype` (a boundary code).
+    SparseAttention, SparseAttentionArgs = "sparse_attention" {
+        query: read,
+        key: read,
+        value: read,
+        indices: read,
+        counts: read,
+        sizes: read,
+        tile_rows: integer,
+        max_keys: integer,
+        dtype: integer,
+        out: output,
+    }
+}
+
+operator! {
+    /// Zeros the rows of `values` past each tile's valid size, in place.
+    VsaZeroPadding, VsaZeroPaddingArgs = "vsa_zero_padding" {
+        values: write,
+        sizes: read,
+        tile_rows: integer,
+    }
+}
+
+operator! {
+    /// The compressed branch: each query tile's softmax over every live key tile's score,
+    /// applied to the tiles' mean values, `[query tiles, heads, head_dim]` in `dtype`.
+    VsaCompressPooled, VsaCompressPooledArgs = "vsa_compress_pooled" {
+        scores: read,
+        values: read,
+        sizes: read,
+        max_tiles: integer,
+        dtype: integer,
+        out: output,
+    }
+}
+
+operator! {
+    /// `fine += gate · compressed[tile of the row]`, in place: the compressed branch folded into
+    /// the fine attention by the block's gate.
+    VsaAddGatedTiles, VsaAddGatedTilesArgs = "vsa_add_gated_tiles" {
+        fine: write,
+        compressed: read,
+        gate: read,
+        tile_rows: integer,
+    }
+}
+
+operator! {
+    /// `out = rms_norm(x) · weight` written in the element type `dtype` (a boundary code): a
+    /// stream normalized into the type its next projection reads.
+    RmsNormAs, RmsNormAsArgs = "rms_norm_as" {
+        x: read,
+        weight: read,
+        eps: float,
+        dtype: integer,
+        out: output,
+    }
+}
+
+operator! {
+    /// `residual = hidden + scale · update` in the stream's type, then `normalized =
+    /// rms_norm(residual) · weight` in the update's type: a block's scaled update folded into the
+    /// next normalization.
+    ScaledResidualRmsNorm, ScaledResidualRmsNormArgs = "scaled_residual_rms_norm" {
+        hidden: read,
+        update: read,
+        scale: read,
+        weight: read,
+        eps: float,
+        normalized: output,
+        residual: output,
+    }
+}
+
+operator! {
+    /// `out = layer_norm(hidden + scale · update) · weight + bias`.
+    ScaledResidualLayerNorm, ScaledResidualLayerNormArgs = "scaled_residual_layer_norm" {
+        hidden: read,
+        update: read,
+        scale: read,
+        weight: read,
+        bias: read,
+        eps: float,
+        out: output,
+    }
+}
+
+operator! {
+    /// `out = value · silu(gate)` of a packed row holding the value half, then the gate half,
+    /// rounded once.
+    ValueFirstSwiglu, ValueFirstSwigluArgs = "value_first_swiglu" { value_gate: read, out: output }
+}
+
+operator! {
+    /// Each head of `query` and `key`, `[tokens, heads, head_dim]`, normalized by RMS alone and
+    /// its leading channels rotated by the factor tables, in place.
+    QkRmsRope, QkRmsRopeArgs = "qk_rms_rope" {
+        query: write,
+        key: write,
+        cos: read,
+        sin: read,
+        eps: float,
+    }
+}
+
+operator! {
+    /// The coordinates of every cell of a `[frames, height, width]` grid, each axis's cell
+    /// centres spread over `scale`: `[3, cells]` FP32 on the host.
+    GridPositions, GridPositionsArgs = "grid_positions" {
+        frames: integer,
+        height: integer,
+        width: integer,
+        scale: float,
+        out: output,
+    }
+}
+
+/// Joins a grid of overlapping raster tiles: each tile's leading rows and columns faded against
+/// the neighbour it overlaps, and the cells each tile keeps set in place.
+pub struct StitchTiles;
+
+/// The arguments of [`StitchTiles`].
+pub struct StitchTilesArgs<'a> {
+    /// `[tiles, ..., rows, columns]`, row-major over the grid.
+    pub rasters: &'a crate::tensor::Tensor,
+    /// Each grid row's and each grid column's cells in the stitched raster, written
+    /// `"0..256,192..448"`.
+    pub rows: &'a str,
+    pub columns: &'a str,
+    pub out: &'a mut crate::tensor::Tensor,
+}
+
+impl crate::ops::Op for StitchTiles {
+    const NAME: &'static str = "stitch_tiles";
+    type Args<'a> = StitchTilesArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut StitchTilesArgs<'_>) -> Vec<crate::compute::Arg<'a>> {
+        vec![
+            crate::compute::Arg::Read(arguments.rasters),
+            crate::compute::Arg::Text(arguments.rows),
+            crate::compute::Arg::Text(arguments.columns),
+            crate::compute::Arg::Output(arguments.out),
+        ]
+    }
+}
+
+operator! {
+    /// A one-dimensional convolution of `x` (`[batch, channels, length]`) by `weight` (`[out,
+    /// in / groups, taps]`), with `bias` when it is bound, computed exactly in FP32.
+    Conv1d, Conv1dArgs = "conv1d" {
+        x: read,
+        weight: read,
+        /// The bias, or an unbound tensor for none.
+        bias: read,
+        stride: integer,
+        padding: integer,
+        dilation: integer,
+        groups: integer,
+        out: output,
+    }
+}
+
+operator! {
+    /// The transposed one-dimensional convolution of `x` by `weight` (`[in, out / groups,
+    /// taps]`): an upsampling by `stride`.
+    ConvTranspose1d, ConvTranspose1dArgs = "conv_transpose1d" {
+        x: read,
+        weight: read,
+        bias: read,
+        stride: integer,
+        padding: integer,
+        dilation: integer,
+        groups: integer,
+        out: output,
+    }
+}
+
+operator! {
+    /// BigVGAN's anti-aliased periodic activation: `x` upsampled by `ratio` through `filter_up`,
+    /// the snake `x + sin²(x · e^alpha) / e^beta` applied, and downsampled through `filter_down`.
+    Activation1d, Activation1dArgs = "activation1d" {
+        x: read,
+        alpha: read,
+        beta: read,
+        filter_up: read,
+        filter_down: read,
+        ratio: integer,
+        out: output,
+    }
+}
+
+operator! {
+    /// A linear fade of `current`'s first `extent` positions along `axis` against `previous`'s
+    /// last `extent`: position `i` weighs `previous` by `1 − i / extent` and `current` by
+    /// `i / extent`, in the element type.
+    Blend, BlendArgs = "blend" {
+        previous: read,
+        current: read,
+        extent: integer,
+        axis: integer,
+        out: output,
+    }
+}

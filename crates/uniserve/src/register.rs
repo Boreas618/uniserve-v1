@@ -71,10 +71,18 @@ impl Interface for dyn Architecture {
             }
 
             // forward(model, function, batch, [ids, positions, offsets, logits, sampling],
-            // contexts) -> the outputs, whose tensors the base holds from here on.
+            // contexts, requests) -> the outputs, whose tensors the base holds from here on.
             3 => {
-                type Lent = (u64, String, u32, [u32; 5], Vec<(String, u32, u32)>);
-                let (model, function, id, inputs, contexts): Lent = abi::decode(input)?;
+                type Lent = (
+                    u64,
+                    String,
+                    u32,
+                    [u32; 5],
+                    Vec<(String, u32, u32)>,
+                    Vec<Request>,
+                );
+                let (model, function, id, inputs, contexts, requests): Lent =
+                    abi::decode(input)?;
                 let [ids, positions, offsets, logits, sampling] = inputs.map(Tensor::from_handle);
                 let contexts = contexts
                     .into_iter()
@@ -95,6 +103,7 @@ impl Interface for dyn Architecture {
                         offsets: &offsets,
                         logits: &logits,
                         sampling: &sampling,
+                        requests: &requests,
                         state: &mut (),
                         function: &function,
                         id,
@@ -176,6 +185,7 @@ impl<M: Model> Architecture for Typed<M> {
             offsets: batch.offsets,
             logits: batch.logits,
             sampling: batch.sampling,
+            requests: batch.requests,
             state: &mut state,
             function: batch.function,
             id: batch.id,

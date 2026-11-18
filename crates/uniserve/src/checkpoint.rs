@@ -24,6 +24,16 @@ impl Checkpoint {
         )?)?)
     }
 
+    /// The file `name` of the checkpoint's directory, such as a pipeline component's
+    /// `transformer/config.json`.
+    ///
+    /// # Errors
+    ///
+    /// No such file.
+    pub fn file(&self, name: &str) -> Result<Vec<u8>> {
+        base::checkpoint_file(self, name)
+    }
+
     /// The checkpoint's weights, read lazily by name.
     pub fn weights(&self) -> Weights<'_> {
         Weights {

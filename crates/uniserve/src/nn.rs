@@ -11,11 +11,17 @@ use crate::context::Context;
 use crate::mesh::Parallel;
 use crate::ops::{
     AddRmsNorm, AddRmsNormArgs, Embedding as EmbeddingOp, EmbeddingArgs, Gemm, GemmArgs,
-    IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, PagedAttention, PagedAttentionArgs,
-    QkNormRope, QkNormRopeArgs, RmsNorm as RmsNormOp, RmsNormArgs, Rotary as RotaryOp, RotaryArgs,
-    Sample, SampleArgs, SiluAndMul, SiluAndMulArgs, VocabUnpad, VocabUnpadArgs, call,
+    IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, Linear as LinearOp, LinearArgs,
+    PagedAttention, PagedAttentionArgs, QkNormRope, QkNormRopeArgs, RmsNorm as RmsNormOp,
+    RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp, RotaryArgs,
+    RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs, VocabUnpad,
+    VocabUnpadArgs, call,
 };
 use crate::tensor::{DType, Tensor};
+
+mod diffusion;
+
+pub use diffusion::*;
 
 /// A token embedding table.
 pub struct Embedding {
@@ -48,16 +54,30 @@ impl Embedding {
     }
 }
 
-/// A linear map without bias, sharded along the tensor axis as `parallel` states.
+/// A linear map, sharded along the tensor axis as `parallel` states, with a bias when the
+/// checkpoint states one.
 pub struct Linear {
     weight: Tensor,
+    bias: Option<Tensor>,
     parallel: Parallel,
 }
 
 impl Linear {
+    /// The map at `weights` without a bias: its `weight`.
     pub fn new(weights: Weights<'_>, parallel: Parallel) -> Result<Self> {
         Ok(Self {
             weight: weights.at("weight").tensor(parallel)?,
+            bias: None,
+            parallel,
+        })
+    }
+
+    /// The map at `weights` with its `bias`, whole on every rank: a column-parallel or
+    /// unsplit map's.
+    pub fn biased(weights: Weights<'_>, parallel: Parallel) -> Result<Self> {
+        Ok(Self {
+            weight: weights.at("weight").tensor(parallel)?,
+            bias: Some(weights.at("bias").tensor(parallel)?),
             parallel,
         })
     }
@@ -65,11 +85,52 @@ impl Linear {
     /// The map of `weight`, `[out_features, in_features]` as this rank holds it, read by the
     /// caller: a share of a weight that is not one block of it, such as runs of its rows.
     pub fn from_weight(weight: Tensor, parallel: Parallel) -> Self {
-        Self { weight, parallel }
+        Self {
+            weight,
+            bias: None,
+            parallel,
+        }
     }
 
-    /// `x · weightᵀ`, `[rows, out_features]`.
+    /// The same map with its weight and bias in `dtype`, as a model that computes a projection
+    /// in another type than the checkpoint stores it loads it.
+    pub fn to_dtype(self, dtype: DType) -> Result<Self> {
+        let cast = |tensor: Tensor| -> Result<Tensor> {
+            match tensor.dtype() == dtype {
+                true => Ok(tensor),
+                false => tensor.to_dtype(dtype),
+            }
+        };
+
+        Ok(Self {
+            weight: cast(self.weight)?,
+            bias: self.bias.map(cast).transpose()?,
+            parallel: self.parallel,
+        })
+    }
+
+    /// The weight's element type.
+    pub fn dtype(&self) -> DType {
+        self.weight.dtype()
+    }
+
+    /// The weight, as this rank holds it.
+    pub fn weight(&self) -> &Tensor {
+        &self.weight
+    }
+
+    /// `x · weightᵀ + bias`, `[rows, out_features]`.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if let Some(bias) = &self.bias {
+            return crate::ops::made(|out| {
+                call::<LinearOp>(LinearArgs {
+                    x,
+                    weight: &self.weight,
+                    bias,
+                    out,
+                })
+            });
+        }
         let mut out = Tensor::temporary(&[x.len(), self.weight.len()], x.dtype());
 
         call::<Gemm>(GemmArgs {
@@ -168,6 +229,10 @@ impl RmsNorm {
 /// A rotary position embedding: its inverse frequencies, and the factor tables of a batch.
 pub struct Rotary {
     inv_freq: Tensor,
+    /// The rotated channels each coordinate axis owns, and whether the axes cycle over the
+    /// frequencies: none for a sequence's positions.
+    sections: Vec<usize>,
+    interleaved: bool,
 }
 
 impl Rotary {
@@ -181,11 +246,68 @@ impl Rotary {
             out: &mut inv_freq,
         })?;
 
-        Ok(Self { inv_freq })
+        Ok(Self {
+            inv_freq,
+            sections: Vec::new(),
+            interleaved: false,
+        })
     }
 
-    /// The factor tables `(cos, sin)` of `positions`.
+    /// The embedding of `dim` rotated channels over `axes` coordinates (N-d RoPE): one spectrum
+    /// of `dim / axes` channels of base `theta`, computed in FP32, repeated once per axis, each
+    /// axis's block of pairs turned by its own coordinate.
+    pub fn repeated(theta: f32, dim: usize, axes: usize) -> Result<Self> {
+        let inv_freq = crate::ops::made(|out| {
+            call::<RopeFrequencies>(RopeFrequenciesArgs {
+                theta,
+                dim,
+                axes,
+                out,
+            })
+        })?;
+
+        Ok(Self {
+            inv_freq,
+            sections: vec![dim / axes.max(1); axes],
+            interleaved: false,
+        })
+    }
+
+    /// Interleaved M-RoPE (Qwen3-VL): the spectrum of `dim` channels of base `theta`, its
+    /// frequencies dealt to the coordinate axes in turn, `widths` frequencies to each.
+    pub fn interleaved(theta: f32, dim: usize, widths: &[usize]) -> Result<Self> {
+        let Self { inv_freq, .. } = Self::new(theta, dim)?;
+
+        Ok(Self {
+            inv_freq,
+            sections: widths.iter().map(|width| 2 * width).collect(),
+            interleaved: true,
+        })
+    }
+
+    /// The factor tables `(cos, sin)` of `positions`: `[tokens]`, or `[axes, tokens]` for an
+    /// embedding over several coordinates.
     pub fn forward(&self, positions: &Tensor) -> Result<(Tensor, Tensor)> {
+        if !self.sections.is_empty() {
+            let sections = self
+                .sections
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut cos = Tensor::unbound();
+            let mut sin = Tensor::unbound();
+            call::<RotaryFactors>(RotaryFactorsArgs {
+                positions,
+                inv_freq: &self.inv_freq,
+                sections: &sections,
+                interleaved: usize::from(self.interleaved),
+                cos: &mut cos,
+                sin: &mut sin,
+            })?;
+            return Ok((cos, sin));
+        }
+
         let pairs = self.inv_freq.len();
         let mut cos = Tensor::temporary(&[positions.len(), pairs], DType::F32);
         let mut sin = Tensor::temporary(&[positions.len(), pairs], DType::F32);
