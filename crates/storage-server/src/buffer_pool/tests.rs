@@ -1699,6 +1699,39 @@ fn a_prefetch_brings_the_leading_keys_into_the_host_tier_by_its_deadline() {
     );
 }
 
+/// M1 of the data plane's model (`tools/verification/data-plane`): a get by key from the remote
+/// store returns the object's content or fails, and a key whose get failed (its object evicted by
+/// the master, or the connector lost) is not cached: the prefetch is answered without it and its
+/// host unit is free again, so the decode computes the page.
+#[test]
+fn a_prefetch_whose_remote_get_failed_caches_nothing_and_frees_its_unit() {
+    let mut fixture = Fixture::new();
+    let request = Request::Prefetch {
+        group: PREFILL,
+        class: KV,
+        units: 0,
+        keys: vec![key(1), key(2)],
+        deadline: 50,
+    };
+    let id = fixture.submit(QUEUE, request);
+    assert_eq!(fixture.pool.work((QUEUE, id)).len(), 2);
+
+    // The first key's get succeeds; the task then ends failed before the second's.
+    fixture.pool.done((QUEUE, id), 64);
+    fixture.pool.ended((QUEUE, id), false);
+    fixture.checked();
+
+    assert_eq!(
+        fixture.answer(id),
+        Some(Completion::Prefetched {
+            found: 1,
+            evicted: Vec::new()
+        })
+    );
+    assert_eq!(fixture.listing(), [(key(1), KV, 64, 0b010, 0, 0b11)]);
+    assert_eq!(fixture.free(HOST), 1);
+}
+
 #[test]
 fn tasks_past_their_deadlines_at_one_tick_are_answered_in_the_order_of_their_deadlines() {
     // Eight prefetches of one key each, the later submitted with the earlier

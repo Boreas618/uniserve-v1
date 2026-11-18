@@ -3,13 +3,14 @@
 (* stale account makes a pull miss or a move skip, and the decode computes  *)
 (* what was missed; it never stops a handoff. Checked under weak fairness   *)
 (* of each request's own steps, a lease's expiry among them; the            *)
-(* environment, cancellation, eviction, moves and reports need no fairness. *)
+(* environment, cancellation, a transport's failure, eviction, moves and  *)
+(* reports need no fairness.                                               *)
 EXTENDS PlaneSafety
 
 Steps(q) ==
     \/ Compute(q) \/ Reserve(q) \/ Choose(q) \/ Decode(q) \/ Finish(q) \/ Release(q)
     \/ \E i \in ItemsOf(q) : StartPush(q, i) \/ StartRead(q, i) \/ StartGet(q, i) \/ Recompute(q, i)
-    \/ \E t \in xfers : t.q = q /\ (FinishPush(t) \/ FinishRead(t) \/ Ack(t) \/ FinishGet(t))
+    \/ \E t \in xfers : t.q = q /\ (FinishPush(t) \/ Ack(t) \/ FinishGet(t) \/ \E j \in Ranks : Span(t, j))
     \/ \E f \in Frames : Expire(q, f)
 
 (* Moves in flight end, so the pages they hold are given back.              *)

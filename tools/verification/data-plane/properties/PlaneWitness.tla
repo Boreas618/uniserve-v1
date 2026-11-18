@@ -31,4 +31,19 @@ NoRoleDrain == ~\E q \in Requests : phase[q] = "decode" /\ ~Decodes(role[rd[q]])
 (* A request reuses its prefill's cached page of an earlier request.        *)
 NoReuse == ~\E q \in Requests : pstate[q] # "none" /\ \E i \in Full[q] : \E r \in Requests :
                 r # q /\ pf[r][i] = pf[q][i] /\ pf[q][i] # NONE /\ pstate[r] # "none"
+(* A push or a read between replicas of two layouts delivers a page: the    *)
+(* decode's ranks gathered their heads from the prefill's.                  *)
+NoReshard ==
+    ~\E q \in Requests : \E i \in Items :
+        (Decoded(q, i, "push") \/ Decoded(q, i, "read")) /\ fill[q][i] = "ok"
+            /\ ReplicaLayout[rp[q]] # ReplicaLayout[rd[q]]
+
+(* A hybrid model's live state reaches the decode by each of its paths: as  *)
+(* a snapshot pushed or read with the handoff, or computed by the decode.   *)
+NoStatePush == ~\E q \in Requests : Decoded(q, "state", "push") /\ fill[q]["state"] = "ok"
+NoStateRead == ~\E q \in Requests : Decoded(q, "state", "read") /\ fill[q]["state"] = "ok"
+NoStateComputed == ~\E q \in Requests : Decoded(q, "state", "compute") /\ fill[q]["state"] = "redone"
+
+(* A push the transport failed is computed by the decode.                   *)
+NoFailedPush == ~\E q \in Requests : \E i \in Items : Decoded(q, i, "push") /\ fill[q][i] = "redone"
 =============================================================================
