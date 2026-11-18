@@ -27,14 +27,10 @@
 
 use std::ops::Range;
 
-use ops::descriptor::Float;
 use ops::vsa::{
-    AddGatedTilesArgs, AddGatedTilesDescriptor, BLOCK_ROWS, ComposeGatedRowsArgs,
-    ComposeGatedRowsDescriptor, CompressPooledArgs, CompressPooledDescriptor, MAX_MEMBERS,
-    PrepareTilesArgs, PrepareTilesDescriptor, ScoresArgs, ScoresDescriptor, SelectTilesArgs,
-    SelectTilesDescriptor, VsaAddGatedTiles, VsaComposeGatedRows, VsaCompressPooled,
-    VsaPrepareTiles, VsaScores, VsaSelectTiles, VsaZeroPadding, ZeroPaddingArgs,
-    ZeroPaddingDescriptor,
+    AddGatedTilesArgs, BLOCK_ROWS, ComposeGatedRowsArgs, CompressPooledArgs, MAX_MEMBERS,
+    PrepareTilesArgs, ScoresArgs, SelectTilesArgs, VsaAddGatedTiles, VsaComposeGatedRows,
+    VsaCompressPooled, VsaPrepareTiles, VsaScores, VsaSelectTiles, VsaZeroPadding, ZeroPaddingArgs,
 };
 use tensor::{D, DType, Device, Tensor};
 
@@ -86,11 +82,6 @@ fn tile_table(
         ));
     }
     Ok(())
-}
-
-/// `x` as a 32-bit descriptor field.
-fn field(owner: &'static str, x: usize) -> Result<u32> {
-    u32::try_from(x).map_err(|_| Error::shape(owner, format!("an extent of {x}")))
 }
 
 /// Refuses a strided view as the operand `name` a kernel writes in place.
@@ -344,51 +335,27 @@ impl Fused for PrepareTilesCall<'_> {
         } = self;
 
         let pooled = ops::empty((3, tiles, heads, width), DType::F32)?;
-        let (query_rows, key_rows, value_rows) = (
-            ops::operand(&query)?,
-            ops::operand(&key)?,
-            ops::operand(&value)?,
-        );
-        let cosine = factors
-            .map(|(cosine, _)| ops::operand(cosine))
-            .transpose()?;
         let means =
             |index: usize| -> Result<ops::Operand> { Ok(ops::operand(&pooled.get(index)?)?) };
 
-        ops::launch::<VsaPrepareTiles>(
-            // The strides are compiled into the kernel, so they are stated from the layouts the
-            // projections have.
-            &PrepareTilesDescriptor {
-                dtype: query.dtype(),
-                heads: field(Self::OWNER, heads)?,
-                width: field(Self::OWNER, width)?,
-                rotated,
-                tile_rows,
-                block_rows: BLOCK_ROWS,
-                epsilon: Float::from(eps),
-                norm: gains.is_some(),
-                query_row_stride: query_rows.stride(0),
-                query_head_stride: query_rows.stride(1),
-                key_row_stride: key_rows.stride(0),
-                key_head_stride: key_rows.stride(1),
-                value_row_stride: value_rows.stride(0),
-                value_head_stride: value_rows.stride(1),
-                factor_stride: cosine.as_ref().map_or(0, |table| table.stride(0)),
-            },
-            PrepareTilesArgs {
-                query: query_rows,
-                key: key_rows,
-                value: value_rows,
-                query_weight: gains.map(|(query, _)| ops::operand(query)).transpose()?,
-                key_weight: gains.map(|(_, key)| ops::operand(key)).transpose()?,
-                cosine,
-                sine: factors.map(|(_, sine)| ops::operand(sine)).transpose()?,
-                sizes: ops::operand(sizes)?,
-                pooled_query: means(0)?,
-                pooled_key: means(1)?,
-                pooled_value: means(2)?,
-            },
-        )?;
+        ops::call::<VsaPrepareTiles>(PrepareTilesArgs {
+            query: ops::operand(&query)?,
+            key: ops::operand(&key)?,
+            value: ops::operand(&value)?,
+            query_weight: gains.map(|(query, _)| ops::operand(query)).transpose()?,
+            key_weight: gains.map(|(_, key)| ops::operand(key)).transpose()?,
+            cosine: factors
+                .map(|(cosine, _)| ops::operand(cosine))
+                .transpose()?,
+            sine: factors.map(|(_, sine)| ops::operand(sine)).transpose()?,
+            sizes: ops::operand(sizes)?,
+            pooled_query: means(0)?,
+            pooled_key: means(1)?,
+            pooled_value: means(2)?,
+            tile_rows,
+            rotated,
+            eps,
+        })?;
         Ok(([query, key, value], pooled))
     }
 }
@@ -467,18 +434,14 @@ impl Fused for ScoresCall<'_> {
     }
 
     fn launch(self) -> Result<Tensor> {
-        let (query_tiles, tiles, heads, width) = self.extents;
+        let (query_tiles, tiles, heads, _) = self.extents;
         let scores = ops::empty((heads, query_tiles, tiles), DType::F32)?;
-        let width = field(Self::OWNER, width)?;
 
-        ops::launch::<VsaScores>(
-            &ScoresDescriptor::new(field(Self::OWNER, heads)?, width),
-            ScoresArgs {
-                pooled_query: ops::operand(self.pooled_query)?,
-                pooled_key: ops::operand(self.pooled_key)?,
-                out: ops::operand(&scores)?,
-            },
-        )?;
+        ops::call::<VsaScores>(ScoresArgs {
+            pooled_query: ops::operand(self.pooled_query)?,
+            pooled_key: ops::operand(self.pooled_key)?,
+            out: ops::operand(&scores)?,
+        })?;
         Ok(scores)
     }
 }
@@ -648,24 +611,21 @@ impl Fused for SelectTilesCall<'_> {
             keep,
             query_offset,
         } = self;
-        let (heads, query_tiles, tiles) = scores.dims3()?;
+        let (heads, query_tiles, _) = scores.dims3()?;
 
         let indices = ops::empty(scores.shape(), DType::U32)?;
         let counts = ops::empty((heads, query_tiles), DType::U32)?;
         let scores = scores.contiguous()?;
 
-        ops::launch::<VsaSelectTiles>(
-            &SelectTilesDescriptor::new(field(Self::OWNER, tiles)?),
-            SelectTilesArgs {
-                scores: ops::operand(&scores)?,
-                segments: ops::operand(segments)?,
-                sizes: ops::operand(sizes)?,
-                keep: ops::operand(keep)?,
-                indices: ops::operand(&indices)?,
-                counts: ops::operand(&counts)?,
-                query_offset: query_offset as u64,
-            },
-        )?;
+        ops::call::<VsaSelectTiles>(SelectTilesArgs {
+            scores: ops::operand(&scores)?,
+            segments: ops::operand(segments)?,
+            sizes: ops::operand(sizes)?,
+            keep: ops::operand(keep)?,
+            indices: ops::operand(&indices)?,
+            counts: ops::operand(&counts)?,
+            query_offset: query_offset as u64,
+        })?;
         Ok((indices, counts))
     }
 }
@@ -805,17 +765,14 @@ impl Fused for CompressPooledCall<'_> {
 
         let out = ops::empty((heads, query_tiles, width), output)?;
         let scores = scores.contiguous()?;
-        let width = field(Self::OWNER, width)?;
 
-        ops::launch::<VsaCompressPooled>(
-            &CompressPooledDescriptor::new(output, field(Self::OWNER, heads)?, width, max_tiles),
-            CompressPooledArgs {
-                scores: ops::operand(&scores)?,
-                values: ops::operand(values)?,
-                sizes: ops::operand(sizes)?,
-                out: ops::operand(&out)?,
-            },
-        )?;
+        ops::call::<VsaCompressPooled>(CompressPooledArgs {
+            scores: ops::operand(&scores)?,
+            values: ops::operand(values)?,
+            sizes: ops::operand(sizes)?,
+            out: ops::operand(&out)?,
+            max_tiles,
+        })?;
         Ok(out)
     }
 }
@@ -881,22 +838,14 @@ impl Fused for ZeroPaddingCall<'_> {
             values,
             sizes,
             tile_rows,
-            extents: (_, _, heads, width),
+            ..
         } = self;
 
-        ops::launch::<VsaZeroPadding>(
-            &ZeroPaddingDescriptor {
-                dtype: values.dtype(),
-                heads: field(Self::OWNER, heads)?,
-                tile_rows,
-                width: field(Self::OWNER, width)?,
-                block_rows: BLOCK_ROWS,
-            },
-            ZeroPaddingArgs {
-                values: ops::operand(&values)?,
-                sizes: ops::operand(sizes)?,
-            },
-        )?;
+        ops::call::<VsaZeroPadding>(ZeroPaddingArgs {
+            values: ops::operand(&values)?,
+            sizes: ops::operand(sizes)?,
+            tile_rows,
+        })?;
         Ok(values)
     }
 }
@@ -1023,22 +972,15 @@ impl Fused for AddGatedTilesCall<'_> {
             compressed,
             gate,
             tile_rows,
-            extents,
+            ..
         } = self;
 
-        ops::launch::<VsaAddGatedTiles>(
-            &AddGatedTilesDescriptor {
-                dtype: fine.dtype(),
-                tile_rows,
-                width: field(Self::OWNER, extents.3)?,
-                block_rows: BLOCK_ROWS,
-            },
-            AddGatedTilesArgs {
-                output: ops::operand(&fine)?,
-                compressed: ops::operand(compressed)?,
-                gate: ops::operand(gate)?,
-            },
-        )?;
+        ops::call::<VsaAddGatedTiles>(AddGatedTilesArgs {
+            output: ops::operand(&fine)?,
+            compressed: ops::operand(compressed)?,
+            gate: ops::operand(gate)?,
+            tile_rows,
+        })?;
         Ok(fine)
     }
 }
@@ -1170,29 +1112,17 @@ impl Fused for ComposeGatedRowsCall<'_> {
         let members = slots.len();
 
         let payload = ops::empty((members, rows.len(), heads, width), fine.dtype())?;
-        let mut table = [0_u32; MAX_MEMBERS];
-        table[..members].copy_from_slice(slots);
-
-        ops::launch::<VsaComposeGatedRows>(
-            &ComposeGatedRowsDescriptor {
-                dtype: fine.dtype(),
-                heads: field(Self::OWNER, heads)?,
-                tile_rows,
-                width: field(Self::OWNER, width)?,
-                block_rows: BLOCK_ROWS,
-                slots: table,
-                members: members as u32,
-            },
-            ComposeGatedRowsArgs {
-                output: ops::operand(&payload)?,
-                fine: ops::operand(fine)?,
-                compressed: ops::operand(compressed)?,
-                gate: ops::operand(gate)?,
-                owner_rows: owner_rows as u64,
-                start: rows.start as u64,
-                count: rows.len() as u64,
-            },
-        )?;
+        ops::call::<VsaComposeGatedRows>(ComposeGatedRowsArgs {
+            output: ops::operand(&payload)?,
+            fine: ops::operand(fine)?,
+            compressed: ops::operand(compressed)?,
+            gate: ops::operand(gate)?,
+            tile_rows,
+            slots: slots.to_vec(),
+            owner_rows: owner_rows as u64,
+            start: rows.start as u64,
+            count: rows.len() as u64,
+        })?;
         Ok(payload)
     }
 }

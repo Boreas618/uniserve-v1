@@ -2,7 +2,7 @@
 
 Programs add one tile's gated compression to its rows, ``out + compressed[tile] *
 gate``, with the product and the sum each rounded to the storage dtype as two
-eager element-wise operations round them: the package compiles with
+eager element-wise operations round them: the kernel compiles with
 ``enable_fp_fusion = false``, so the compiler does not contract the two into one
 fused multiply-add.
 
