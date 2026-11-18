@@ -112,6 +112,15 @@ pub(crate) fn name_of(value: &impl serde::Serialize) -> String {
     digest
 }
 
+/// The name of the modules an epoch executes, its kernels and its policy: a module set's slots are
+/// no JSON keys, so the kernels are digested as the list of their pairs.
+pub(crate) fn modules_name(
+    kernels: &std::collections::BTreeMap<proto::module::ModuleSlot, proto::module::PackageRevision>,
+    policy: &proto::module::PackageRevision,
+) -> String {
+    name_of(&(kernels.iter().collect::<Vec<_>>(), policy))
+}
+
 /// The scopes `scopes` as the model names them: `group/rank`.
 pub(crate) fn scopes(scopes: &[process::Scope]) -> Value {
     let mut names: Vec<String> = scopes

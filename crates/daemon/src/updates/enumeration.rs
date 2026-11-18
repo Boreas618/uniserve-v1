@@ -202,7 +202,16 @@ impl Deployment {
         updater.seed_retire(&configuration.retire);
         let trace = Trace::memory();
 
-        let serving = Epoch::of(Config::default()).expect("the configuration resolves");
+        // Both epochs pin a kernel package, so that the records the trace states hold kernels.
+        let mut serving = Epoch::of(Config::default()).expect("the configuration resolves");
+        serving.modules.kernels.insert(
+            crate::epoch::KernelKey::all("rms_norm"),
+            PackageRevision {
+                backend: "base".to_owned(),
+                revision: 1,
+                arguments: toml::Table::new(),
+            },
+        );
         let recorded = epochs.record(
             SERVING,
             EpochRecord {
@@ -437,7 +446,6 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
                 for kind in [
                     Kind::Drained(process::Drained {
                         epoch: engine.epoch,
-                        ..Default::default()
                     }),
                     Kind::Serving(process::Serving {
                         generation: 1,
@@ -480,7 +488,6 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
             launch,
             report::Kind::Drained(process::Drained {
                 epoch: engine.epoch,
-                ..Default::default()
             }),
         ));
         inputs.push(Input::Report(
