@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{EncodingId, PageId, PhaseId, RequestId, StageId};
+use crate::ids::{BlockId, PhaseId, RequestId, StageId};
 use crate::time::Nanos;
 
 /// The whole state a policy is instantiated with (`Policy::init`).
@@ -251,7 +251,7 @@ impl Phase {
 /// One page of KV cache: a device page or a host page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PageView {
-    pub id: PageId,
+    pub id: BlockId,
     /// Tokens the page holds.
     pub tokens: u32,
     /// When it was last used; larger is more recent. Free pages use the same
@@ -267,9 +267,20 @@ pub struct PageView {
 /// One encoder cache entry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EncodingView {
-    pub id: EncodingId,
+    pub id: BlockId,
     /// When it was last used; larger is more recent.
     pub last_used: Nanos,
+}
+
+/// One shared block a shortage may take, as the base holds it (`specs/design.md` §5.3): a
+/// block no request holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockView {
+    pub id: BlockId,
+    /// When it was last read; larger is more recent.
+    pub used_at: Nanos,
+    /// The positions it holds.
+    pub positions: u32,
 }
 
 /// One replica of a block, as a `place` decision sees it.

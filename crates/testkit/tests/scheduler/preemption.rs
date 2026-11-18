@@ -794,8 +794,9 @@ fn hybrid_speculating_requests_keep_the_checkpoints_their_decodes_reach() {
 /// checkpoint every 8 decoded tokens beside the one before (`state_interval`), 16 slots, a KV
 /// region that holds every block they take and a state region of 10 checkpoints. The state region
 /// is the only shortage, counted in its own units: admissions wait for them, and a running
-/// request short of a checkpoint takes a request through the policy (`StateUnits`, SD §3.6) or
-/// waits for the region's `available` word, and never a KV page, which frees no checkpoint.
+/// request short of a checkpoint is relieved through the policy (`StateUnits`, SD §3.6) by the
+/// cached checkpoints no request holds, which the shortage states, then by a request, or waits
+/// for the region's `available` word, and never by a KV page, which frees no checkpoint.
 #[test]
 fn hybrid_requests_short_of_checkpoints_wait_or_preempt_and_all_end_at_their_length() {
     let mut harness = Deployment::tokens()
@@ -810,8 +811,16 @@ fn hybrid_requests_short_of_checkpoints_wait_or_preempt_and_all_end_at_their_len
         .build();
     let request = |id: u64| crate::harness::sharing(id, 1000 + id % 16, 32, 64);
     serve_to_their_length(&mut harness, 32, request, 64);
-    assert!(
-        !evicted(&harness),
-        "a shortage of checkpoints evicted KV pages"
-    );
+    let checkpoints: std::collections::HashSet<storage::Key> = harness
+        .taken()
+        .iter()
+        .filter_map(|request| match request {
+            Request::Commit { class: 1, key, .. } => Some(*key),
+            _ => None,
+        })
+        .collect();
+    let pages = harness.taken().into_iter().any(|request| {
+        matches!(request, Request::Evict { keys } if keys.iter().any(|key| !checkpoints.contains(key)))
+    });
+    assert!(!pages, "a shortage of checkpoints evicted KV pages");
 }

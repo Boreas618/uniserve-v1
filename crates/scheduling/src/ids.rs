@@ -12,15 +12,12 @@ use serde::{Deserialize, Serialize};
 #[serde(transparent)]
 pub struct RequestId(pub u64);
 
-/// A KV cache page: one unit of device or host cache storage.
+/// A block of the cache, the one kind of memory the base holds a request's contexts in
+/// (`specs/design.md` §6.1): a page of keys and values, a recurrent state's snapshot, or an
+/// encoder's output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct PageId(pub u64);
-
-/// An encoder cache entry: an encoded input media product.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct EncodingId(pub u64);
+pub struct BlockId(pub u64);
 
 /// A phase: one block's computation for one kind of call, the unit the
 /// scheduler addresses (design §0). The mechanism assigns the ids for an epoch

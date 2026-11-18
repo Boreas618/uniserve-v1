@@ -25,7 +25,7 @@
 //! promotion included.
 
 use crossbeam_channel::Sender;
-use scheduling::ids::PageId;
+use scheduling::ids::BlockId;
 use storage::runtime;
 
 use super::Scheduler;
@@ -54,7 +54,7 @@ impl Scheduler {
         };
         let (_, reply) = self.tails.remove(at);
         let pages = self.kv.undemoted(keys);
-        let ids: Vec<PageId> = pages.iter().map(|(page, _)| *page).collect();
+        let ids: Vec<BlockId> = pages.iter().map(|(page, _)| *page).collect();
         self.offload(&ids);
 
         // The demotion waits for the stores it started, of the keys now stored or storing.

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use crate::batch::{Batch, BatchId, Columns, Extent, Phase, Shape};
 use proto::request::{Event, FinishReason, MigrationCause, RejectionKind, RequestId};
 use scheduling::decision::{Shortage, Storage, Victim};
-use scheduling::ids::{EncodingId, PageId};
+use scheduling::ids::BlockId;
 use scheduling::{Duration as Span, Event as PolicyEvent};
 use service::span::{self, Stage};
 use storage::Key;
@@ -804,7 +804,7 @@ impl Scheduler {
     }
 
     /// The policy's `offload` (SD §3.4): one `Store` to the host per group whose memory holds
-    /// the device copies of the blocks it names, with their keys in its order. A `PageId` that is
+    /// the device copies of the blocks it names, with their keys in its order. A `BlockId` that is
     /// not in `cache`, not on the device, already on the host or being stored there (a block is
     /// offered to the host once, SD §4.4), whose last `Store` stored nothing while nothing that
     /// could change that has happened since (`Kv::store_refused`), or of a class without
@@ -815,7 +815,7 @@ impl Scheduler {
     /// once something that could change that answer has happened, while no request holds it and
     /// it has a device copy and no host copy (SD §4.4 "The write policy"). A step whose values
     /// switch the host tier off offloads nothing (`kv_cache_config.host_tier`).
-    pub(super) fn offload(&mut self, pages: &[PageId]) {
+    pub(super) fn offload(&mut self, pages: &[BlockId]) {
         if !self.budget.host_tier {
             return;
         }
@@ -1457,12 +1457,14 @@ impl Scheduler {
         let shortage = Shortage {
             kind,
             need: u64::from(need),
+            blocks: self.kv.blocks(region, need),
         };
         let victims = match self.policy.preempt(&shortage) {
             Ok(victims) => victims,
             Err(fault) => return self.policy_failed(fault),
         };
         let mut evict = Vec::new();
+        let mut freed = 0;
         let mut named = false;
         // A request running alone gains nothing from giving up its own units: they are all it
         // would free, and it needs them again when it is resubmitted. Named for its own
@@ -1485,12 +1487,15 @@ impl Scheduler {
                         self.finish(victim, migratable(MigrationCause::Drain));
                     }
                 }
-                // A cached block or encoder output no request of this scheduler holds, found by
-                // its id in `cache`, whose eviction frees units of the short region; an id that
-                // names nothing is skipped.
-                Victim::Page(PageId(page)) | Victim::Encoding(EncodingId(page)) => {
-                    if let Some(key) = self.kv.victim(page, region, &self.groups) {
+                // A cached block no request of this scheduler holds, found by its id in `cache`,
+                // whose eviction frees units of the short region, taken until there is room; a
+                // block a request holds, or an id that names nothing, is skipped.
+                Victim::Block(BlockId(block)) => {
+                    if freed < need
+                        && let Some((key, class)) = self.kv.victim(block, region, &self.groups)
+                    {
                         evict.push(key);
+                        freed += self.kv.class_units(class, region).max(1);
                     }
                 }
             }
@@ -1716,7 +1721,7 @@ mod tests {
     use proto::config::{KvCacheConfig, WorkerGroupRole};
     use proto::request::{GenerationFeatures, GenerationLimits, GenerationRequest, RequestId};
     use scheduling::Event as PolicyEvent;
-    use scheduling::ids::PageId;
+    use scheduling::ids::BlockId;
     use scheduling::view::Snapshot;
     use storage::runtime::{self, Completion, OwnerId, Tier};
 
@@ -2231,7 +2236,7 @@ mod tests {
             last_used: 1,
             refused: None,
         };
-        let page = PageId(super::super::kv::Cached::id(&block.key));
+        let page = BlockId(super::super::kv::Cached::id(&block.key));
         bench.scheduler.kv.insert(block);
 
         let store = runtime::Request::Store {
@@ -2275,7 +2280,7 @@ mod tests {
             last_used: 1,
             refused: None,
         };
-        let page = PageId(super::super::kv::Cached::id(&block.key));
+        let page = BlockId(super::super::kv::Cached::id(&block.key));
         bench.scheduler.kv.insert(block);
         let store = runtime::Request::Store {
             group: A,

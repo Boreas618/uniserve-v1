@@ -1,35 +1,13 @@
-//! The policy's record of the cached pages, in one order per storage a shortage takes from.
+//! The policy's record of the cached pages: what it offers the host KV cache.
 //!
-//! A device shortage may take only a device page no running request continues from, and a host
-//! shortage only a page on the host alone (design §4.4). Each kind of victim has its own
-//! least-recently-used order, so a shortage reads the first `need` pages of its order and nothing
-//! else; the device pages running requests hold have an order of their own, which no shortage
-//! reads. Within each order the pages keep the order the whole cache's last uses give them: every
-//! event that moves a page to another order uses it now, so it joins its new order as the most
-//! recently used.
+//! A shortage takes its victims from the blocks the base states with it (`Shortage::blocks`,
+//! `specs/design.md` §5.3), so the record keeps no eviction order: it keeps each page's view, from
+//! the snapshot and the `Cached`, `Hit`, `Released`, `Held` and `Freed` events, and whether the
+//! page waits in the offers a step makes to the host.
 
-use scheduling::{PageId, PageView};
+use std::collections::BTreeMap;
 
-use crate::lru::Lru;
-
-/// The order of the device pages no running request continues from: what a device shortage
-/// takes, and what a step offloads.
-const FREE: usize = 0;
-/// The order of the device pages a running request continues from, which no shortage takes.
-const HELD: usize = 1;
-/// The order of the pages on the host alone: what a host shortage takes.
-const HOST: usize = 2;
-
-/// The order a page belongs to by its view.
-fn order(view: &PageView) -> usize {
-    if view.on_host {
-        HOST
-    } else if view.evictable {
-        FREE
-    } else {
-        HELD
-    }
-}
+use scheduling::{BlockId, PageView};
 
 /// What the policy keeps of a cached page.
 #[derive(Clone, Debug)]
@@ -53,27 +31,19 @@ impl Page {
     /// Whether the page is one a step offloads: a device page no running request continues
     /// from.
     pub(crate) fn offloadable(&self) -> bool {
-        order(&self.view) == FREE
+        !self.view.on_host && self.view.evictable
     }
 }
 
-/// The cached pages, by the storage a shortage may take each from.
-#[derive(Clone, Debug)]
+/// The cached pages, by id.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Pages {
-    orders: Lru<PageId, Page>,
-}
-
-impl Default for Pages {
-    fn default() -> Self {
-        Self {
-            orders: Lru::new(3),
-        }
-    }
+    pages: BTreeMap<BlockId, Page>,
 }
 
 impl Pages {
-    /// The pages a snapshot states, from the least recently used to the most recently used.
-    pub(crate) fn from_least_recent<'a>(views: impl IntoIterator<Item = &'a PageView>) -> Self {
+    /// The pages a snapshot states.
+    pub(crate) fn from_views<'a>(views: impl IntoIterator<Item = &'a PageView>) -> Self {
         let mut pages = Self::default();
         for view in views {
             pages.state(Page::stated(view));
@@ -82,50 +52,34 @@ impl Pages {
     }
 
     /// What the policy keeps of `page`, if the cache holds it.
-    pub(crate) fn get(&self, page: PageId) -> Option<&Page> {
-        self.orders.get(page)
+    pub(crate) fn get(&self, page: BlockId) -> Option<&Page> {
+        self.pages.get(&page)
     }
 
-    /// What the policy keeps of `page`, for the caller to update without moving it: the caller
-    /// changes nothing of its view.
-    pub(crate) fn get_mut(&mut self, page: PageId) -> Option<&mut Page> {
-        self.orders.get_mut(page)
+    /// What the policy keeps of `page`, for the caller to update.
+    pub(crate) fn get_mut(&mut self, page: BlockId) -> Option<&mut Page> {
+        self.pages.get_mut(&page)
     }
 
-    /// Records `page` as the mechanism states it now (`Cached`), as the most recently used of
-    /// the order its view names.
+    /// Records `page` as the mechanism states it now (`Cached`).
     pub(crate) fn state(&mut self, page: Page) {
-        let order = order(&page.view);
-        self.orders.insert(page.view.id, page, order);
+        self.pages.insert(page.view.id, page);
     }
 
-    /// Records `page` as used just now, with its view changed by `change` (a hit, a release, a
-    /// hold): it is the most recently used of the order its view now names. `None`, and no
-    /// change, for a page the cache does not hold.
+    /// Records `page` with its view changed by `change` (a hit, a release, a hold). `None`, and
+    /// no change, for a page the cache does not hold.
     pub(crate) fn used(
         &mut self,
-        page: PageId,
+        page: BlockId,
         change: impl FnOnce(&mut PageView),
     ) -> Option<&mut Page> {
-        self.orders.touch(page, |kept| {
-            change(&mut kept.view);
-            order(&kept.view)
-        })
+        let kept = self.pages.get_mut(&page)?;
+        change(&mut kept.view);
+        Some(kept)
     }
 
     /// Takes `page` out of the record (`Freed`).
-    pub(crate) fn remove(&mut self, page: PageId) {
-        self.orders.remove(page);
-    }
-
-    /// The `need` least recently used device pages no running request continues from, or as
-    /// many as there are.
-    pub(crate) fn free_victims(&self, need: usize) -> impl Iterator<Item = PageId> + '_ {
-        self.orders.iter(FREE).take(need).map(|(page, _)| page)
-    }
-
-    /// The `need` least recently used pages on the host alone, or as many as there are.
-    pub(crate) fn host_victims(&self, need: usize) -> impl Iterator<Item = PageId> + '_ {
-        self.orders.iter(HOST).take(need).map(|(page, _)| page)
+    pub(crate) fn remove(&mut self, page: BlockId) {
+        self.pages.remove(&page);
     }
 }

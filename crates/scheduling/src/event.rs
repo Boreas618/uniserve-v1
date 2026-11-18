@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{PageId, PhaseId, RequestId};
+use crate::ids::{BlockId, PhaseId, RequestId};
 use crate::time::{Duration, Nanos};
 use crate::view::{EncodingView, PageView, RequestView};
 
@@ -87,9 +87,9 @@ pub enum Event {
     /// A device page was used again by one more request; whether a request
     /// holds it did not change. The page is one the snapshot or a `Cached`
     /// stated.
-    Hit { page: PageId },
+    Hit { page: BlockId },
     /// A page was freed.
-    Freed { page: PageId },
+    Freed { page: BlockId },
     /// An encoder product entered the encoder cache.
     Encoded { entry: EncodingView },
     /// Pages no request holds any more, in the order they joined the eviction
@@ -98,20 +98,20 @@ pub enum Event {
     /// snapshot or a `Cached` stated. One event lists every page that
     /// consecutive releases gave up, so a request that ends holding many blocks
     /// costs one event rather than one restated page per block.
-    Released { pages: Vec<PageId> },
+    Released { pages: Vec<BlockId> },
     /// Pages no request held and a request holds again, in the order they
     /// were taken: each leaves the eviction order, is not evictable from now
     /// on and was used just now, and nothing else of it changed. Each is a page
     /// the snapshot or a `Cached` stated. The opposite of [`Event::Released`]:
     /// an admission that reuses many cached blocks costs one event rather than
     /// one restated page per block.
-    Held { pages: Vec<PageId> },
+    Held { pages: Vec<BlockId> },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::EncodingId;
+    use crate::ids::BlockId;
     use crate::view::{RequestClass, RequestStatus};
     use crate::wire;
 
@@ -143,7 +143,7 @@ mod tests {
 
     fn page(id: u64, evictable: bool) -> PageView {
         PageView {
-            id: PageId(id),
+            id: BlockId(id),
             tokens: 64,
             last_used: Nanos(41),
             on_host: false,
@@ -180,19 +180,19 @@ mod tests {
             Event::Cached {
                 page: page(u64::MAX, true),
             },
-            Event::Hit { page: PageId(43) },
-            Event::Freed { page: PageId(47) },
+            Event::Hit { page: BlockId(43) },
+            Event::Freed { page: BlockId(47) },
             Event::Encoded {
                 entry: EncodingView {
-                    id: EncodingId(53),
+                    id: BlockId(53),
                     last_used: Nanos(59),
                 },
             },
             Event::Released {
-                pages: vec![PageId(61), PageId(u64::MAX)],
+                pages: vec![BlockId(61), BlockId(u64::MAX)],
             },
             Event::Held {
-                pages: vec![PageId(71)],
+                pages: vec![BlockId(71)],
             },
         ]
     }

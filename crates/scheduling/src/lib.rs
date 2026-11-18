@@ -49,7 +49,7 @@
 /// The version of the scheduling policy interface: the calls of [`wire`] and
 /// what their messages mean. Every change to a call, a message or what one of
 /// its fields means raises it.
-pub const INTERFACE_VERSION: u32 = 8;
+pub const INTERFACE_VERSION: u32 = 9;
 
 pub mod abi;
 pub mod control;
@@ -70,11 +70,11 @@ pub mod wire;
 pub use abi::*;
 pub use decision::{DispatchOutput, Inflight, Room, Shortage, Storage, Victim, Work};
 pub use event::{End, Event};
-pub use ids::{EncodingId, PageId, PhaseId, RequestId, StageId};
+pub use ids::{BlockId, PhaseId, RequestId, StageId};
 pub use limits::{Limits, Parameters, QueueOrder, Unstated, stated};
 pub use policy::{Instantiation, Policy};
 pub use time::{Duration, Nanos};
 pub use view::{
-    CallView, EncodingView, PageView, Phase, PhaseClass, PhaseView, ReplicaView, RequestClass,
-    RequestStatus, RequestView, Snapshot,
+    BlockView, CallView, EncodingView, PageView, Phase, PhaseClass, PhaseView, ReplicaView,
+    RequestClass, RequestStatus, RequestView, Snapshot,
 };

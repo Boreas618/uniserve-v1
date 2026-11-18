@@ -22,7 +22,7 @@ use engine::scheduler::{Message, Output, policy};
 use proto::report::SchedulerStats;
 use proto::request::{Event, FinishReason, MigrationCause, RequestId};
 use scheduling::decision::{DispatchOutput, Work};
-use scheduling::ids::{PageId, RequestId as PolicyRequest};
+use scheduling::ids::{BlockId, RequestId as PolicyRequest};
 use scheduling::limits::{Limits, Parameters};
 use scheduling::wire;
 use storage::Key;
@@ -355,9 +355,9 @@ fn next_report(harness: &mut Harness) -> SchedulerStats {
 
 /// The policy's id of the block under `key`, and how its view begins in a snapshot: the leading
 /// eight bytes of the key (SD §4.5).
-fn page(key: Key) -> (PageId, String) {
+fn page(key: Key) -> (BlockId, String) {
     let id = u64::from_be_bytes(key.0[..8].try_into().unwrap());
-    (PageId(id), format!(r#"{{"id":{id},"tokens":{BLOCK},"#))
+    (BlockId(id), format!(r#"{{"id":{id},"tokens":{BLOCK},"#))
 }
 
 /// The policy is called `init` and `limits` once per instance, and `observe` and `dispatch` once
@@ -666,7 +666,7 @@ fn ids_in_the_wrong_state_are_skipped() {
     );
     decision.refill = vec![PolicyRequest(1), PolicyRequest(2)];
     decision.prefetch = vec![PolicyRequest(1), PolicyRequest(99)];
-    decision.offload = vec![PageId(42)];
+    decision.offload = vec![BlockId(42)];
     let skipping = Script {
         replies: vec![decision],
         ..Script::serving(&[])
@@ -868,8 +868,8 @@ fn the_policys_offload_is_stored_per_group_by_key() {
     // The policy names a block of B, then one of A, then another of B, then a page `cache` does
     // not hold.
     let named = [on_b[0], on_a[0], on_b[1]];
-    let mut pages: Vec<PageId> = named.iter().map(|key| page(*key).0).collect();
-    pages.push(PageId(42));
+    let mut pages: Vec<BlockId> = named.iter().map(|key| page(*key).0).collect();
+    pages.push(BlockId(42));
     let offload = Script {
         replies: vec![
             DispatchOutput {
