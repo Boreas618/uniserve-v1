@@ -72,10 +72,7 @@ impl RankModel {
         let config = &mut Arc::make_mut(&mut model_runner.launch).engine_config;
         config.model.model = target.checkpoint.to_string_lossy().into_owned();
         config.speculative.num_draft_tokens = target.drafts;
-        config.package = target
-            .package
-            .as_ref()
-            .map(|package| package.to_string_lossy().into_owned());
+        config.package.clone_from(&target.package);
         model_runner
     }
 }
@@ -825,7 +822,7 @@ impl ModelRunner {
         // A model the deployment's module registers for the checkpoint's architecture covers the
         // engine's own family of it.
         if let Some(package) = &self.engine_config().package {
-            let module = crate::package::module(std::path::Path::new(package))?;
+            let module = crate::package::module(package)?;
             let architecture = crate::package::architecture(&opened)?;
             if crate::package::serves(&module, &opened, &architecture)? {
                 let loader = nn::WeightLoader::new(&opened, weights, None);

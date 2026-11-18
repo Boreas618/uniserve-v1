@@ -135,9 +135,9 @@ pub(crate) struct Target {
     /// drafter for drafts above zero, and a model whose state holds a window per request sizes
     /// it by them.
     pub drafts: u32,
-    /// The deployment's root crate whose module's model the rank loads, by its directory;
-    /// `None` for the engine's own family (`package`).
-    pub package: Option<PathBuf>,
+    /// The deployment's root package whose module's model the rank loads; `None` for the
+    /// engine's own family.
+    pub package: Option<proto::config::Package>,
 }
 
 /// How a rank loads its model: the model crates are the executable's, so this crate reaches them

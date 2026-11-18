@@ -45,7 +45,7 @@ pub mod migration;
 pub mod observation;
 pub mod observe;
 pub(crate) mod origins;
-pub mod policy;
+pub mod package;
 pub mod profiling;
 pub(crate) mod programs;
 pub mod restart;

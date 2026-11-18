@@ -271,6 +271,8 @@ const EVENTS: &str = "SELECT CAST(time AS BIGINT) AS time, kind, labels, fields,
 /// processes, and the environment and directory a change's command runs in.
 pub struct Deployment {
     pub admin_socket: Option<PathBuf>,
+    /// The deployment's executable, which a package change runs as `serve <package>`.
+    pub executable: Option<PathBuf>,
     pub pids: Arc<dyn Fn() -> Vec<u32> + Send + Sync>,
     pub working_directory: PathBuf,
     pub environment: BTreeMap<String, String>,
@@ -866,24 +868,19 @@ async fn act(
         return signal_on_host(change, host, timeout_s).await;
     }
     let deployment = deployment.context("no deployment to change")?;
-    if let Some(package) = &change.policy {
-        let socket = deployment
-            .admin_socket
+    if let Some(package) = &change.package {
+        // The update is the deployment's command run again on the next package: it ends once
+        // the change converged (status 0), was refused or rolled back.
+        let executable = deployment
+            .executable
             .as_ref()
-            .context("the deployment reports no admin socket")?;
-        let applied = tokio::time::timeout(
-            Duration::from_secs_f64(timeout_s),
-            crate::admin::apply(socket, Path::new(package), change.force),
-        )
-        .await
-        .map_err(|_| anyhow!("PUT /admin/policy outlived {timeout_s}s"))??;
-        let mut answer = Map::new();
-        answer.insert("status".into(), applied.status.into());
-        answer.insert("answer".into(), applied.answer);
-        if !(200..300).contains(&applied.status) {
-            answer.insert("error".into(), format!("HTTP {}", applied.status).into());
-        }
-        return Ok(answer);
+            .context("the deployment states no executable to run again")?;
+        let command = vec![
+            executable.to_string_lossy().into_owned(),
+            "serve".to_owned(),
+            package.clone(),
+        ];
+        return run_command(&command, deployment, timeout_s).await;
     }
     if let Some(signal) = &change.signal {
         let target = match target {
@@ -901,11 +898,20 @@ async fn act(
         answer.insert("cmdline".into(), target.1.into());
         return Ok(answer);
     }
-    // A command runs as the deployment's processes do: in their directory, with
-    // their environment.
-    let mut command = tokio::process::Command::new(&change.command[0]);
+    run_command(&change.command, deployment, timeout_s).await
+}
+
+/// Runs `argv` as the deployment's processes run, in their directory and with their
+/// environment, within `timeout_s`: its exit status and output, with an error unless it
+/// succeeded.
+async fn run_command(
+    argv: &[String],
+    deployment: &Deployment,
+    timeout_s: f64,
+) -> Result<Map<String, Value>> {
+    let mut command = tokio::process::Command::new(&argv[0]);
     command
-        .args(&change.command[1..])
+        .args(&argv[1..])
         .current_dir(&deployment.working_directory)
         .envs(&deployment.environment)
         .stdin(std::process::Stdio::null())

@@ -55,7 +55,8 @@ fn refused(error: impl std::fmt::Display) -> nn::Error {
     nn::Error::Unsupported(format!("the deployment's model package: {error}"))
 }
 
-/// The deployment's module built from the root crate in `directory`, compiled once per process.
+/// The deployment's module built from the root package `package`, compiled once per process for
+/// each digest of its source, so an edit in the same directory builds and loads again.
 ///
 /// The base builds the crate itself (`specs/design.md` §3.1): cargo builds its binary for
 /// wasm32 into the base's cache, which keeps every crate's build and so rebuilds only what
@@ -64,17 +65,17 @@ fn refused(error: impl std::fmt::Display) -> nn::Error {
 /// # Errors
 ///
 /// A crate that does not build, or a module that does not compile.
-pub(crate) fn module(directory: &Path) -> nn::Result<Module> {
-    static MODULES: OnceLock<Mutex<HashMap<PathBuf, Module>>> = OnceLock::new();
+pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
+    static MODULES: OnceLock<Mutex<HashMap<proto::config::Package, Module>>> = OnceLock::new();
 
     let mut modules = lock(MODULES.get_or_init(Mutex::default));
-    if let Some(module) = modules.get(directory) {
+    if let Some(module) = modules.get(package) {
         return Ok(module.clone());
     }
-    let file = build(directory)?;
+    let file = build(Path::new(&package.directory))?;
     let bytes = std::fs::read(&file).map_err(|source| nn::Error::Io { path: file, source })?;
     let module = Module::new(&bytes).map_err(refused)?;
-    modules.insert(directory.to_path_buf(), module.clone());
+    modules.insert(package.clone(), module.clone());
     Ok(module)
 }
 

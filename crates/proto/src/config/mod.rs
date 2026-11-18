@@ -1011,11 +1011,11 @@ pub struct GraphOptions {
     pub max_logprobs: u32,
     pub num_draft_tokens: u32,
     pub graph_pc_sampling: bool,
-    /// The deployment's root crate the model computes with ([`EngineConfig::package`]): another
-    /// crate builds another module, which computes another forward, so every graph is captured
-    /// again.
+    /// The deployment's root package the model computes with ([`EngineConfig::package`]):
+    /// another source builds another module, which computes another forward, so every graph is
+    /// captured again.
     #[serde(default)]
-    pub package: Option<String>,
+    pub package: Option<Package>,
 }
 
 /// The sizes of a wire catalog: `sizes` when `stated`, every one nonzero, and the worker's own
@@ -1057,7 +1057,15 @@ impl From<&GraphOptions> for crate::process::GraphOptions {
             max_logprobs: options.max_logprobs,
             num_draft_tokens: options.num_draft_tokens,
             graph_pc_sampling: options.graph_pc_sampling,
-            package: options.package.clone(),
+            package: options
+                .package
+                .as_ref()
+                .map(|package| package.directory.clone()),
+            package_digest: options
+                .package
+                .as_ref()
+                .map(|package| package.digest.clone())
+                .unwrap_or_default(),
         }
     }
 }
@@ -1083,7 +1091,10 @@ impl TryFrom<crate::process::GraphOptions> for GraphOptions {
             max_logprobs: wire.max_logprobs,
             num_draft_tokens: wire.num_draft_tokens,
             graph_pc_sampling: wire.graph_pc_sampling,
-            package: wire.package,
+            package: wire.package.map(|directory| Package {
+                directory,
+                digest: wire.package_digest,
+            }),
         })
     }
 }
@@ -1100,6 +1111,7 @@ impl From<&GraphOptions> for crate::request::wire::GraphOptions {
             num_draft_tokens: process.num_draft_tokens,
             graph_pc_sampling: process.graph_pc_sampling,
             package: process.package,
+            package_digest: process.package_digest,
         }
     }
 }
@@ -1118,6 +1130,7 @@ impl TryFrom<crate::request::wire::GraphOptions> for GraphOptions {
             num_draft_tokens: wire.num_draft_tokens,
             graph_pc_sampling: wire.graph_pc_sampling,
             package: wire.package,
+            package_digest: wire.package_digest,
         })
     }
 }
@@ -2089,12 +2102,22 @@ pub struct EngineConfig {
     pub profiling: ProfilingConfig,
     /// The KV events the schedulers publish, a step value ([`Tuning::kv_events`]).
     pub kv_events: KvEventsConfig,
-    /// The deployment's root crate (`package`), by its directory: the base builds it into the
-    /// deployment's module, and a model the module registers for the checkpoint's architecture
-    /// serves in place of the engine's own family of it. `None` serves the engine's families
-    /// alone.
+    /// The deployment's root package, when it depends on the interface crate: the base builds
+    /// it into the deployment's module, and a model the module registers for the checkpoint's
+    /// architecture serves in place of the engine's own family of it. `None` serves the engine's
+    /// families alone.
     #[serde(default)]
-    pub package: Option<String>,
+    pub package: Option<Package>,
+}
+
+/// The deployment's root package as the engines build it: its directory, and the digest of what
+/// its module is built from (its lockfile and every path package it depends on), which a module
+/// built from it is kept under, so an edit of the source in the same directory builds again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    pub directory: String,
+    pub digest: String,
 }
 
 impl EngineConfig {

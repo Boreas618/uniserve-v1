@@ -325,9 +325,10 @@ impl Restarter {
         then: Option<Then>,
         leader: &Arc<Leader>,
         jobs: &Arc<VideoJobs>,
+        image: Option<&std::path::Path>,
     ) -> anyhow::Result<u32> {
         self.in_flight.store(true, Ordering::Release);
-        let result = self.hand_over(config, then, leader, jobs).await;
+        let result = self.hand_over(config, then, leader, jobs, image).await;
         // The restart is concluded however it ended: a daemon waiting to exit
         // stops waiting here, and a successor that adopted the deployment is the
         // only case in which this one may let go of it. The decision is stated
@@ -357,6 +358,7 @@ impl Restarter {
         then: Option<Then>,
         leader: &Arc<Leader>,
         jobs: &Arc<VideoJobs>,
+        image: Option<&std::path::Path>,
     ) -> anyhow::Result<u32> {
         // No epoch change, rollback or relaunch replaces the engine meanwhile.
         let _quiet = leader.quiesce().await;
@@ -369,7 +371,12 @@ impl Restarter {
         // The successor serves with the daemon's options the change
         // states, over the configuration the engine serves.
         let options = config.unwrap_or_else(|| handoff[0].config.clone());
-        let image = std::path::PathBuf::from(crate::supervision::RUNNING_IMAGE);
+        // The successor runs the executable the command that submitted the change runs, or this
+        // daemon's own image.
+        let image = image.map_or_else(
+            || std::path::PathBuf::from(crate::supervision::RUNNING_IMAGE),
+            std::path::Path::to_path_buf,
+        );
         let (ours, theirs) = UnixStream::pair().context("creating the handoff socket")?;
         // The persistent reply reader must yield to the continuations it
         // wakes, including when the handoff channel has no further traffic.
@@ -993,8 +1000,8 @@ async fn prepared_successor(
     .context("resuming the node's daemon service")?;
     // The deployment's revisions and its observation store, which the adopted engines' processes
     // and reports write from the first one on.
-    let revisions = Arc::new(crate::policy::revision::Revisions::open(
-        crate::policy::revision::directory(&prepare.deployment)?,
+    let revisions = Arc::new(crate::package::revision::Revisions::open(
+        crate::package::revision::directory(&prepare.deployment)?,
     )?);
     let recorder = crate::observation::record::Recorder::new(
         crate::observation::Store::new(

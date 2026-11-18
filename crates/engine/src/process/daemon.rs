@@ -406,7 +406,7 @@ pub(crate) fn read_commands(
         move |message: proto::process::Downstream, _| match message.kind {
             Some(downstream::Kind::Event(proto::process::Event {
                 kind: Some(proto::process::event::Kind::Command(command)),
-            })) => inbox.send(Input::Command(Some(command))).is_ok(),
+            })) => inbox.send(Input::Command(Some(Box::new(command)))).is_ok(),
             // An exit names a group this process does not supervise, and this process sends no
             // request after its claim.
             Some(other) => {
