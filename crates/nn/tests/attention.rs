@@ -217,26 +217,26 @@ fn dense_attention_varlen_keeps_each_sequence_to_its_own_keys() {
 }
 
 #[test]
-fn dense_attention_states_one_kernel_per_sequence_form() {
+fn dense_attention_states_its_kernel_by_the_queries_element_type() {
     let query = meta((16, 32, 128), DType::BF16);
     let key = meta((16, 4, 128), DType::BF16);
     let offsets = meta(3, DType::U32);
 
+    // FP32 activations are the FP32 kernel's, with or without sequence tables.
     let (single, Recording { launches: one, .. }) = record(&[], || {
-        functional::dense_attention(&query, &key, &key, 0.088, false, None)
+        functional::dense_attention(
+            &meta((16, 8, 64), DType::F32),
+            &meta((16, 8, 64), DType::F32),
+            &meta((16, 8, 64), DType::F32),
+            0.125,
+            false,
+            None,
+        )
     });
-    assert_eq!(single.unwrap().dims(), [16, 32, 128]);
-    assert_eq!(
-        one,
-        [(
-            "dense_attention",
-            "dtype_bf16_kv_bf16_out_bf16_head_dim_128_q_heads_32_kv_heads_4_mask_dense_window_false\
-             _cu_seq_lens_false"
-                .to_owned()
-        )]
-    );
+    assert_eq!(single.unwrap().dims(), [16, 8, 64]);
+    assert_eq!(one, [("dense_attention", "dense_attention/f32".to_owned())]);
 
-    // Sequence tables select another kernel, whose key the scheduled batch path always had.
+    // BF16 sequences named by their tables are FlashAttention-4's.
     let (packed, Recording { launches: two, .. }) = record(&[], || {
         functional::dense_attention_varlen(
             &query,
@@ -248,18 +248,20 @@ fn dense_attention_states_one_kernel_per_sequence_form() {
             16,
             0.088,
             true,
-            Some(1_024),
+            None,
         )
     });
     packed.unwrap();
     assert_eq!(
         two,
-        [(
-            "dense_attention",
-            "dtype_bf16_kv_bf16_out_bf16_head_dim_128_q_heads_32_kv_heads_4_mask_causal_window_true"
-                .to_owned()
-        )]
+        [("dense_attention", "dense_attention/bf16".to_owned())]
     );
+
+    // FlashAttention-4's pass reads the tables: a BF16 call without them is refused.
+    let (unpacked, _) = record(&[], || {
+        functional::dense_attention(&query, &key, &key, 0.088, false, None)
+    });
+    assert!(unpacked.unwrap_err().to_string().contains("offsets"));
 
     // Query heads that do not group the key heads are refused before a launch.
     let odd = meta((16, 5, 128), DType::BF16);
@@ -781,9 +783,7 @@ fn the_cache_writes_key_the_plane_type_and_the_reads_key_the_phase() {
             ("kv_write", "kv_write".to_owned()),
             (
                 "paged_attention",
-                "phase_prefill_dtype_bf16_kv_bf16_out_bf16_head_dim_128_page_64_q_heads_32\
-                 _kv_heads_4_mask_causal_window_false_len_40960"
-                    .to_owned()
+                "paged_attention/prefill/bf16/bf16/128/64".to_owned()
             ),
         ]
     );
@@ -793,7 +793,7 @@ fn the_cache_writes_key_the_plane_type_and_the_reads_key_the_phase() {
     let converted = paged_launches(Phase::Prefill, 8, DType::F16);
     assert_eq!(converted[0], ("kv_write", "kv_write".to_owned()));
     assert_eq!(converted.len(), 2);
-    assert!(converted[1].1.contains("_dtype_bf16_kv_f16_out_bf16_"));
+    assert_eq!(converted[1], ("paged_attention", "paged_attention".to_owned()));
 
     // An E4M3 cache is the quantizing write, one launch per plane, and another attention
     // kernel.
@@ -804,23 +804,30 @@ fn the_cache_writes_key_the_plane_type_and_the_reads_key_the_phase() {
         [
             ("kv_write_scaled", scaled.to_owned()),
             ("kv_write_scaled", scaled.to_owned()),
-            (
-                "paged_attention",
-                "phase_prefill_dtype_bf16_kv_f8e4m3_out_bf16_head_dim_128_page_64_q_heads_32\
-                 _kv_heads_4_mask_causal_window_false_len_40960"
-                    .to_owned()
-            ),
+            ("paged_attention", "paged_attention".to_owned()),
         ]
     );
 
     // A prefill reads a whole sequence and a decode one token: one attention kernel each.
     let decode = paged_launches(Phase::Decode, 1, DType::BF16);
-    assert_eq!(
-        decode[1].1,
-        "phase_decode_dtype_bf16_kv_bf16_out_bf16_head_dim_128_page_64_q_heads_32_kv_heads_4\
-         _mask_causal_window_false_len_40960"
-    );
+    assert_eq!(decode[1].1, "paged_attention/decode/bf16/bf16/128/64");
     assert_eq!(decode[0], plain[0]);
+}
+
+/// A call no paged kernel computes is refused by name before anything launches: a history
+/// window, which neither trtllm-gen's kernel nor the Triton programs are compiled for.
+#[test]
+fn a_windowed_paged_call_is_refused_by_its_kernel() {
+    let (batch, cache) = (
+        meta_batch(Phase::Decode, 1),
+        meta_cache(DType::BF16, 4, 128),
+    );
+    let query = meta((1, 32, 128), DType::BF16);
+    let (refused, _) = record(&[], || {
+        functional::paged_attention(&query, &batch, &cache, 0, 0.088, Some(128), 40_960)
+    });
+    let message = refused.unwrap_err().to_string();
+    assert!(message.contains("window"), "{message}");
 }
 
 #[test]
@@ -1161,7 +1168,11 @@ fn each_qk_norm_form_launches_its_own_kernels() {
             loader.root().pp("attn"),
         )
         .unwrap();
-        let (out, Recording { launches, .. }) = record(&[], || attention.forward(&hidden, rope));
+        // One sequence of six rows, named by its offsets as a BF16 attention reads them.
+        let offsets = meta(2, DType::U32);
+        let (out, Recording { launches, .. }) = record(&[], || {
+            attention.forward_varlen(&hidden, rope, &offsets, &offsets, Some(6), 6)
+        });
         assert_eq!(out.unwrap().dims(), [6, HIDDEN]);
 
         let mut expected = vec!["gemm", "gemm", "gemm"];
@@ -1184,10 +1195,7 @@ fn each_qk_norm_form_launches_its_own_kernels() {
     };
     let (packed, Recording { launches, .. }) = varlen(6);
     packed.unwrap();
-    assert_eq!(
-        launches[4].1,
-        "dtype_bf16_kv_bf16_out_bf16_head_dim_8_q_heads_4_kv_heads_2_mask_dense_window_false"
-    );
+    assert_eq!(launches[4].1, "dense_attention/bf16");
     assert!(varlen(2_048).0.is_err(), "a bound above the module's");
     assert!(varlen(4).0.is_err(), "a bound below the keys passed");
 
@@ -1201,7 +1209,10 @@ fn each_qk_norm_form_launches_its_own_kernels() {
         loader.root().pp("attn"),
     )
     .unwrap();
-    let (out, Recording { launches, .. }) = record(&[], || attention.forward(&hidden, rope));
+    let offsets = meta(2, DType::U32);
+    let (out, Recording { launches, .. }) = record(&[], || {
+        attention.forward_varlen(&hidden, rope, &offsets, &offsets, Some(6), 6)
+    });
     assert_eq!(out.unwrap().dims(), [6, HIDDEN]);
     assert_eq!(
         operators(&launches),
@@ -1263,11 +1274,8 @@ fn a_paged_forward_writes_its_layers_planes_then_reads_them() {
             "gemm"
         ]
     );
-    assert_eq!(
-        launches[5].1,
-        "phase_prefill_dtype_bf16_kv_bf16_out_bf16_head_dim_8_page_64_q_heads_4_kv_heads_2\
-         _mask_causal_window_false_len_1024"
-    );
+    // A head of eight is no head width of trtllm-gen's library: the Triton programs'.
+    assert_eq!(launches[5].1, "paged_attention");
 
     // Rank 1 of 2 holds two query heads over one key head, and its output projection is a
     // partial sum the group reduces.
@@ -1279,11 +1287,7 @@ fn a_paged_forward_writes_its_layers_planes_then_reads_them() {
     let forward = || attention.forward_paged(&hidden, Some((&cos, &sin)), &batch, &cache, 0);
     let (out, Recording { launches, .. }) = record(&[Split::new(2, 1).unwrap()], forward);
     assert_eq!(out.unwrap().dims(), [tokens, HIDDEN]);
-    assert_eq!(
-        launches[5].1,
-        "phase_prefill_dtype_bf16_kv_bf16_out_bf16_head_dim_8_page_64_q_heads_2_kv_heads_1\
-         _mask_causal_window_false_len_1024"
-    );
+    assert_eq!(launches[5], ("paged_attention", "paged_attention".to_owned()));
 
     let (alone, _) = record(&[], forward);
     assert!(alone.unwrap_err().to_string().contains("no group"));
@@ -1336,13 +1340,9 @@ fn a_sequence_split_member_attends_its_heads_of_every_row_and_returns_its_own_ro
             launches.iter().any(|(operator, _)| *operator == "kv_write"),
             "{launches:?}"
         );
-        let attended = launches
-            .iter()
-            .find(|(operator, _)| *operator == "paged_attention")
-            .unwrap();
         assert!(
-            attended.1.contains("_q_heads_2_kv_heads_1_"),
-            "{attended:?}"
+            launches.iter().any(|(operator, _)| *operator == "paged_attention"),
+            "{launches:?}"
         );
 
         // The member's rows are its share of the batch's, and its group is its split.

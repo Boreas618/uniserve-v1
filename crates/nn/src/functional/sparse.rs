@@ -15,7 +15,7 @@
 //! follows the selection and not the sequence length, and one captured call serves any
 //! selection of the same shape.
 
-use ops::attention::sparse::{SparseArgs, SparseAttention, SparseDescriptor};
+use ops::attention::{SparseArgs, SparseAttention};
 use tensor::{DType, Device, Tensor};
 
 use super::{Fused, compute};
@@ -74,6 +74,13 @@ pub fn sparse_attention(
         ));
     }
 
+    if key_rows > keys as usize {
+        return Err(Error::shape(
+            OWNER,
+            format!("{key_rows} key rows past the {keys}-row bound the deployment serves"),
+        ));
+    }
+
     let (query_tiles, key_blocks) = (query_rows / tile, key_rows / tile);
     let tables = [
         (
@@ -107,7 +114,6 @@ pub fn sparse_attention(
         counts,
         valid,
         block,
-        keys,
         output,
         heads,
         head_dim,
@@ -127,7 +133,6 @@ struct SparseAttentionCall<'t> {
     counts: &'t Tensor,
     valid: &'t Tensor,
     block: u32,
-    keys: u32,
     output: DType,
     heads: usize,
     head_dim: usize,
@@ -227,36 +232,23 @@ impl Fused for SparseAttentionCall<'_> {
             counts,
             valid,
             block,
-            keys,
             output,
-            head_dim,
             scale,
             ..
         } = self;
         let out = ops::empty(query.shape(), output)?;
-        ops::launch::<SparseAttention>(
-            &SparseDescriptor {
-                block,
-                dtype: query.dtype(),
-                output,
-                head_dim: u32::try_from(head_dim).map_err(|_| {
-                    Error::shape(Self::OWNER, format!("heads of {head_dim} elements"))
-                })?,
-                lse: false,
-                keys,
-            },
-            SparseArgs {
-                query: ops::operand(query)?,
-                key: ops::operand(key)?,
-                value: ops::operand(value)?,
-                indices: ops::operand(indices)?,
-                counts: ops::operand(counts)?,
-                valid: ops::operand(valid)?,
-                lse: None,
-                out: ops::operand(&out)?,
-                scale,
-            },
-        )?;
+        ops::call::<SparseAttention>(SparseArgs {
+            query: ops::operand(query)?,
+            key: ops::operand(key)?,
+            value: ops::operand(value)?,
+            indices: ops::operand(indices)?,
+            counts: ops::operand(counts)?,
+            valid: ops::operand(valid)?,
+            lse: None,
+            out: ops::operand(&out)?,
+            block,
+            scale,
+        })?;
         Ok(out)
     }
 }

@@ -17,10 +17,7 @@
 //! `rows[t]` names the table row of token `t`, which is the token's own row in a batch of one
 //! token per row and its request's row in a prefill.
 
-use ops::attention::{
-    IndexScores, IndexScoresArgs, IndexScoresDescriptor, IndexedAttention, IndexedAttentionArgs,
-    IndexedAttentionDescriptor,
-};
+use ops::attention::{IndexScores, IndexScoresArgs, IndexedAttention, IndexedAttentionArgs};
 use tensor::{DType, Device, Tensor};
 
 use super::{ACCUMULATE, Fused, compute};
@@ -112,7 +109,6 @@ pub fn index_scores(
         rows,
         visible,
         tokens,
-        heads,
         width,
         groups,
         columns,
@@ -127,7 +123,6 @@ struct IndexScoresCall<'t> {
     rows: &'t Tensor,
     visible: &'t Tensor,
     tokens: usize,
-    heads: usize,
     width: usize,
     groups: usize,
     columns: usize,
@@ -200,29 +195,18 @@ impl Fused for IndexScoresCall<'_> {
             rows,
             visible,
             tokens,
-            heads,
-            width,
-            groups,
             columns,
+            ..
         } = self;
         let out = ops::empty((tokens, columns), DType::F32)?;
-        ops::launch::<IndexScores>(
-            &IndexScoresDescriptor::new(
-                query.dtype(),
-                keys.dtype(),
-                heads as u32,
-                width as u32,
-                groups as u32,
-            ),
-            IndexScoresArgs {
-                query: ops::operand(query)?,
-                keys: ops::operand(keys)?,
-                page_table: ops::operand(&cache.block_tables)?,
-                rows: ops::operand(rows)?,
-                visible: ops::operand(visible)?,
-                out: ops::operand(&out)?,
-            },
-        )?;
+        ops::call::<IndexScores>(IndexScoresArgs {
+            query: ops::operand(query)?,
+            keys: ops::operand(keys)?,
+            page_table: ops::operand(&cache.block_tables)?,
+            rows: ops::operand(rows)?,
+            visible: ops::operand(visible)?,
+            out: ops::operand(&out)?,
+        })?;
         Ok(out)
     }
 }
@@ -326,7 +310,6 @@ pub fn indexed_attention(
         pages,
         page,
         kv_heads,
-        columns,
     })
 }
 
@@ -345,7 +328,6 @@ struct IndexedAttentionCall<'t> {
     pages: usize,
     page: usize,
     kv_heads: usize,
-    columns: usize,
 }
 
 impl IndexedAttentionCall<'_> {
@@ -439,32 +421,19 @@ impl Fused for IndexedAttentionCall<'_> {
             tokens,
             heads,
             head_dim,
-            kv_heads,
-            columns,
             ..
         } = self;
         let out = ops::empty((tokens, heads, head_dim), query.dtype())?;
-        ops::launch::<IndexedAttention>(
-            &IndexedAttentionDescriptor {
-                dtype: query.dtype(),
-                cache: key.dtype(),
-                heads: heads as u32,
-                kv_heads: kv_heads as u32,
-                head_dim: head_dim as u32,
-                page: cache.page_size,
-                columns: columns as u32,
-                scale: scale.into(),
-            },
-            IndexedAttentionArgs {
-                query: ops::operand(query)?,
-                key: ops::operand(key)?,
-                value: ops::operand(value)?,
-                page_table: ops::operand(&cache.block_tables)?,
-                rows: ops::operand(rows)?,
-                selection: ops::operand(selection)?,
-                out: ops::operand(&out)?,
-            },
-        )?;
+        ops::call::<IndexedAttention>(IndexedAttentionArgs {
+            query: ops::operand(query)?,
+            key: ops::operand(key)?,
+            value: ops::operand(value)?,
+            page_table: ops::operand(&cache.block_tables)?,
+            rows: ops::operand(rows)?,
+            selection: ops::operand(selection)?,
+            out: ops::operand(&out)?,
+            scale,
+        })?;
         Ok(out)
     }
 }

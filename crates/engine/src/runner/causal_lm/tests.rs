@@ -481,8 +481,10 @@ fn config() -> CausalLmConfig {
     }
 }
 
-/// A runner of [`Tiny`] over graphs that hold no device, with nothing captured.
+/// A runner of [`Tiny`] over graphs that hold no device, with nothing captured, whose generation
+/// resolves its calls in the built-in kernels.
 fn runner(stateful: bool) -> CausalLmRunner {
+    crate::modules::kernels::ensure_base();
     let config = config();
     let graphs = Graphs::meta(
         Arc::new(Generation::new(0, [])),
@@ -883,8 +885,15 @@ fn a_profile_run_states_the_launches_of_every_bucket_and_the_runner_s_memory() {
 
         attention.unwrap().1.clone()
     };
-    assert!(phase(&Bucket::decode(4, Variant::DecodeGreedy)).contains("phase_decode"));
-    assert!(phase(&Bucket::prefill(4, 8, Variant::PrefillWrite)).contains("phase_prefill"));
+    // Heads of eight are the Triton programs': one kernel whose decode and prefill are two
+    // modules.
+    let (decode, prefill) = (
+        phase(&Bucket::decode(4, Variant::DecodeGreedy)),
+        phase(&Bucket::prefill(4, 8, Variant::PrefillWrite)),
+    );
+    assert!(decode.starts_with("paged_attention "), "{decode}");
+    assert!(prefill.starts_with("paged_attention "), "{prefill}");
+    assert_ne!(decode, prefill);
 
     let keys = runner.graphs().keys();
     assert!(!keys.is_empty());

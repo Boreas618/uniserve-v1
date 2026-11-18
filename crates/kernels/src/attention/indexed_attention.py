@@ -1,0 +1,174 @@
+"""Attention over the tokens a selection names.
+
+The Triton program of ``indexed_attention``. One program attends one query
+head of one token over the positions of the token's selection row::
+
+    o[t, i] = sum_n p_n * v[n, i // GROUP]
+    p_n     = softmax_n(q[t, i] . k[n, i // GROUP] * scale)
+
+over the entries ``n`` of ``selection[t]`` that are not negative.
+
+Position ``n`` of the token's request lies at row ``n % PAGE`` of page
+``page_table[rows[t], n // PAGE]`` of the ``[pages, PAGE, KV_HEADS,
+HEAD_DIM]`` planes; a negative entry names no position.
+
+The scores, the softmax and the sum are FP32. Each probability is rounded
+into the values' element type before it multiplies its value, as the
+operator states, and that needs the normalized probability: the program walks
+the selection twice, once for the scores' maximum and normaliser and once for
+the weighted sum, reading the keys again. A row that names no position
+writes zeros.
+"""
+
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _scores(
+    query,
+    key,
+    page_table,
+    selection,
+    row,
+    token,
+    start,
+    columns,
+    max_pages,
+    scale,
+    kv_head,
+    lanes,
+    KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PAGE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """The scores of ``BLOCK_N`` selection columns from ``start``, ``-inf``
+    where a column names no position, and the cache rows of those positions.
+    """  # noqa: D205
+    column = start + tl.arange(0, BLOCK_N)
+    position = tl.load(
+        selection + token * columns + column, mask=column < columns, other=-1
+    )
+    named = position >= 0
+    page = tl.load(
+        page_table + row * max_pages + position // PAGE, mask=named, other=0
+    ).to(tl.int64)
+    slot = page * PAGE + position % PAGE
+    rows = (slot * KV_HEADS + kv_head) * HEAD_DIM
+
+    keys = tl.load(
+        key + rows[:, None] + lanes[None, :],
+        mask=named[:, None] & (lanes[None, :] < HEAD_DIM),
+        other=0.0,
+    ).to(tl.float32)
+    scores = tl.sum(keys * query[None, :], axis=1) * scale
+    return tl.where(named, scores, float("-inf")), named, rows
+
+
+@triton.jit
+def _indexed_attention_kernel(
+    query,
+    key,
+    value,
+    page_table,
+    rows,
+    selection,
+    out,
+    max_pages,
+    columns,
+    scale,
+    HEADS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    DIM_PAD: tl.constexpr,
+    PAGE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Attend query head ``program_id(0)`` of token ``program_id(1)``.
+
+    ``query`` and ``out`` are ``[tokens, HEADS, HEAD_DIM]``, ``key`` and
+    ``value`` ``[pages, PAGE, KV_HEADS, HEAD_DIM]``, ``selection`` ``[tokens,
+    columns]`` i32, all contiguous; ``page_table`` is ``[rows, max_pages]`` and
+    ``rows`` ``[tokens]``.
+    """
+    head = tl.program_id(0)
+    token = tl.program_id(1).to(tl.int64)
+    kv_head = head // (HEADS // KV_HEADS)
+    row = tl.load(rows + token).to(tl.int64)
+
+    lanes = tl.arange(0, DIM_PAD)
+    within = lanes < HEAD_DIM
+    head_row = (token * HEADS + head) * HEAD_DIM
+    q = tl.load(query + head_row + lanes, mask=within, other=0.0).to(tl.float32)
+
+    # The scores' maximum and normaliser, online.
+    running_max = tl.full([], float("-inf"), tl.float32)
+    normaliser = tl.full([], 0.0, tl.float32)
+    for start in range(0, columns, BLOCK_N):
+        scores, named, _ = _scores(
+            q,
+            key,
+            page_table,
+            selection,
+            row,
+            token,
+            start,
+            columns,
+            max_pages,
+            scale,
+            kv_head,
+            lanes,
+            KV_HEADS,
+            HEAD_DIM,
+            PAGE,
+            BLOCK_N,
+        )
+        block_max = tl.max(scores, axis=0)
+        new_max = tl.maximum(running_max, block_max)
+        # Nothing named yet leaves both maxima at -inf, whose difference is
+        # not a number; the normaliser is then zero and stays zero.
+        rescale = tl.where(
+            new_max == float("-inf"), 1.0, tl.exp(running_max - new_max)
+        )
+        weights = tl.where(named, tl.exp(scores - new_max), 0.0)
+        normaliser = normaliser * rescale + tl.sum(weights, axis=0)
+        running_max = new_max
+
+    # The weighted sum, each normalized probability rounded into the values'
+    # type before its product.
+    inverse = tl.where(normaliser > 0.0, 1.0 / normaliser, 0.0)
+    accumulator = tl.zeros([DIM_PAD], tl.float32)
+    for start in range(0, columns, BLOCK_N):
+        scores, named, cached = _scores(
+            q,
+            key,
+            page_table,
+            selection,
+            row,
+            token,
+            start,
+            columns,
+            max_pages,
+            scale,
+            kv_head,
+            lanes,
+            KV_HEADS,
+            HEAD_DIM,
+            PAGE,
+            BLOCK_N,
+        )
+        weights = tl.where(named, tl.exp(scores - running_max) * inverse, 0.0)
+        weights = weights.to(value.dtype.element_ty).to(tl.float32)
+        values = tl.load(
+            value + cached[:, None] + lanes[None, :],
+            mask=named[:, None] & within[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        accumulator += tl.sum(weights[:, None] * values, axis=0)
+
+    tl.store(
+        out + head_row + lanes,
+        accumulator.to(out.dtype.element_ty),
+        mask=within,
+    )

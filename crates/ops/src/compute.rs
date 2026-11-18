@@ -173,6 +173,31 @@ pub fn device() -> Result<Option<platform::DeviceId>> {
     Ok(context.stream().map(platform::Stream::device))
 }
 
+/// The GPU target the installed context's generation compiles its modules for, such as
+/// `sm_100a`, whose facts say which instructions a kernel's source may use; `None` when the
+/// generation's build names no GPU target, as a build that only keys a meta forward's modules.
+///
+/// A kernel whose sources are written for different architectures launches the one the target
+/// runs.
+///
+/// # Errors
+///
+/// [`Error::NoContext`] when no context is installed; [`Error::Compile`] when the context's
+/// generation states no build.
+pub fn target() -> Result<Option<compile::Target>> {
+    let context = context::current("a module's target")?;
+    let generation = context.state().kernels.clone();
+    let build = generation
+        .as_ref()
+        .and_then(|generation| generation.build().cloned())
+        .ok_or_else(|| {
+            Error::Compile(
+                "the context's generation states no device a module is compiled for".to_owned(),
+            )
+        })?;
+    Ok(compile::Target::named(&build.target).ok())
+}
+
 /// What every module key this process computed stands for: its source and constants. A key is a
 /// digest of them, so the map is a function and never goes stale; it is how the base turns the
 /// keys a profile run's launch tables name into what compile jobs compile.

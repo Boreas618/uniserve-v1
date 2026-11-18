@@ -19,7 +19,7 @@ use cbindgen::{Builder, Config, DocumentationStyle, ItemType, Language, RenameRu
 use expect_test::{ExpectFile, expect_file};
 
 use ops::abi::Layout;
-use ops::{attention, kernel, moe};
+use ops::{kernel, moe};
 
 /// The committed header `$name`: a file of the kernel-source library in this crate's tree,
 /// named from the crate's directory so the comparison reads this tree's file wherever the
@@ -287,25 +287,25 @@ fn headers() -> Vec<Header> {
         .item("Normalization", "uniserve_normalization"),
         Header::new(
             committed!("uniserve_paged_attention.h"),
-            "../ops/src/attention/mod.rs",
-            "The call structure of `paged_attention`'s packages, and the phases it numbers",
+            "src/attention/paged.rs",
+            "The call structure of `paged_attention`'s trtllm-gen kernel, and the phases it numbers",
         )
-        .structure::<attention::Call>("uniserve_paged_attention_call")
+        .structure::<crate::attention::Call>("uniserve_paged_attention_call")
         .item("Phase", "uniserve_phase"),
         Header::new(
             committed!("uniserve_dense_attention.h"),
-            "../ops/src/attention/mod.rs",
-            "The call structure of `dense_attention`'s packages, and the masks a module is \
+            "src/attention/dense.rs",
+            "The call structure of `dense_attention`'s native kernels, and the masks a module is \
              compiled for",
         )
-        .structure::<attention::dense::DenseCall>("uniserve_dense_attention_call")
+        .structure::<crate::attention::DenseCall>("uniserve_dense_attention_call")
         .item("Mask", "uniserve_mask"),
         Header::new(
             committed!("uniserve_sparse_attention.h"),
-            "../ops/src/attention/sparse.rs",
-            "The call structure of `sparse_attention`'s packages",
+            "src/attention/sparse.rs",
+            "The call structure of `sparse_attention`'s kernel",
         )
-        .structure::<attention::sparse::SparseCall>("uniserve_sparse_attention_call"),
+        .structure::<crate::attention::SparseCall>("uniserve_sparse_attention_call"),
         Header::new(
             committed!("uniserve_moe_sort.h"),
             "src/moe/sort/mod.rs",
@@ -377,8 +377,10 @@ fn a_key_spells_the_enumerators_of_its_fields() {
         }
     }
 
-    spelled(&[attention::Mask::Causal, attention::Mask::Dense]);
-    spelled(&[attention::Phase::Prefill, attention::Phase::Decode]);
+    spelled(&[
+        crate::attention::Mask::Causal,
+        crate::attention::Mask::Dense,
+    ]);
     spelled(&[
         moe::exchange::Mode::Dispatch,
         moe::exchange::Mode::Combine,
