@@ -464,7 +464,6 @@ impl Fused for ModulatedRmsNormCall<'_> {
             self.rows,
             self.eps,
             x.dtype(),
-            epsilon: self.eps,
         )?;
 
         Ok(modulated.to_dtype(self.output)?)
@@ -485,6 +484,7 @@ impl Fused for ModulatedRmsNormCall<'_> {
             out: ops::operand(&out)?,
             output_scale: None,
             retain: None,
+            epsilon: self.eps,
         };
         ops::call::<ModulatedRmsNorm>(args)?;
         Ok(out)
@@ -604,7 +604,6 @@ impl Fused for ModulatedRmsNormUpdateCall<'_> {
             activation,
         )?;
 
-            epsilon: self.eps,
         update.slice_set(&sum.to_dtype(activation)?, 0, 0)?;
         Ok((modulated.to_dtype(self.output)?, sum.to_dtype(self.output)?))
     }
@@ -625,6 +624,7 @@ impl Fused for ModulatedRmsNormUpdateCall<'_> {
             out: ops::operand(&out)?,
             output_scale: None,
             retain: Some(ops::operand(&sum)?),
+            epsilon: self.eps,
         };
         ops::call::<ModulatedRmsNorm>(args)?;
         Ok((out, sum))
