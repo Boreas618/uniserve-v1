@@ -32,8 +32,7 @@
 //! The element types of the tensors decide the kernel, so an FP32 attention is the same function
 //! over FP32 tensors; the widths and head counts are the tensors' own extents.
 
-use ops::attention::dense::{DenseArgs, DenseAttention, DenseDescriptor};
-use ops::attention::{Args, Descriptor, Mask, PagedAttention, Phase};
+use ops::attention::{Args, DenseArgs, DenseAttention, PagedAttention, Phase};
 use ops::fp8::E4M3_MAX;
 use ops::kv::{self, KvWrite, KvWriteScaled};
 use tensor::{D, DType, Device, Shape, Tensor};
@@ -301,24 +300,19 @@ fn dense(
     compute(DenseCall {
         heads: (query, key, value),
         sequences,
-        max_kv_len,
         softmax_scale,
         causal,
         window,
-        extents: (heads, kv_heads, head_dim),
     })
 }
 
-/// A checked call of [`dense_attention`] or [`dense_attention_varlen`]: `extents` are the query
-/// heads, the key heads and their width.
+/// A checked call of [`dense_attention`] or [`dense_attention_varlen`].
 struct DenseCall<'t> {
     heads: (&'t Tensor, &'t Tensor, &'t Tensor),
     sequences: Option<(&'t Tensor, &'t Tensor, Option<u32>)>,
-    max_kv_len: u32,
     softmax_scale: f32,
     causal: bool,
     window: Option<u32>,
-    extents: (u32, u32, u32),
 }
 
 impl DenseCall<'_> {
@@ -369,47 +363,30 @@ impl Fused for DenseCall<'_> {
         let Self {
             heads: (query, key, value),
             sequences,
-            max_kv_len,
             softmax_scale,
             causal,
             window,
-            extents: (heads, kv_heads, head_dim),
         } = self;
 
         let out = ops::empty(query.shape(), query.dtype())?;
-        ops::launch::<DenseAttention>(
-            // The widths are the tensors' and the key bound the call's; whether offset tables
-            // are read selects one of two kernels, so a launch never reads a table at a null
-            // address.
-            &DenseDescriptor {
-                query: query.dtype(),
-                key_value: key.dtype(),
-                output: out.dtype(),
-                head_dim,
-                q_heads: heads,
-                kv_heads,
-                mask: if causal { Mask::Causal } else { Mask::Dense },
-                windowed: window.is_some(),
-                max_kv_len,
-                cu_seq_lens: sequences.is_some(),
-            },
-            DenseArgs {
-                query: ops::operand(query)?,
-                key: ops::operand(key)?,
-                value: ops::operand(value)?,
-                cu_seq_lens_q: sequences
-                    .map(|(queries, _, _)| ops::operand(queries))
-                    .transpose()?,
-                cu_seq_lens_k: sequences
-                    .map(|(_, keys, _)| ops::operand(keys))
-                    .transpose()?,
-                out: ops::operand(&out)?,
-                scale: softmax_scale,
-                window_left: window_left(window),
-                causal,
-                longest: sequences.and_then(|(_, _, longest)| longest).map(u64::from),
-            },
-        )?;
+        // Whether offset tables are read selects one of two programs, so a launch never reads a
+        // table at a null address.
+        ops::call::<DenseAttention>(DenseArgs {
+            query: ops::operand(query)?,
+            key: ops::operand(key)?,
+            value: ops::operand(value)?,
+            cu_seq_lens_q: sequences
+                .map(|(queries, _, _)| ops::operand(queries))
+                .transpose()?,
+            cu_seq_lens_k: sequences
+                .map(|(_, keys, _)| ops::operand(keys))
+                .transpose()?,
+            out: ops::operand(&out)?,
+            scale: softmax_scale,
+            window_left: window_left(window),
+            causal,
+            longest: sequences.and_then(|(_, _, longest)| longest).map(u64::from),
+        })?;
         Ok(out)
     }
 }
@@ -555,9 +532,8 @@ fn page_scale<'t>(plane: &Tensor, scale: Option<&'t Tensor>) -> Result<Option<&'
 /// tokens of its `seq_lens` keys; a decode has one query per row, its row's last token. The
 /// mask is causal, and a `window` bounds how many keys before its own a query sees.
 ///
-/// `max_kv_len` is the longest key reduction the deployment serves. It enters the descriptor,
-/// so it is one value for every batch of a deployment, and the page table addresses no more
-/// keys than it.
+/// `max_kv_len` is the longest key reduction the deployment serves, one value for every batch
+/// of a deployment, at least one page.
 ///
 /// # Errors
 ///
@@ -638,15 +614,12 @@ pub fn paged_attention(
         phase,
         softmax_scale,
         window,
-        max_kv_len,
         scales: (key_scale, value_scale),
-        geometry: (page, heads, kv_heads, head_dim),
     })
 }
 
-/// A checked call of [`paged_attention`]: `planes` are the layer's, `scales` their page scales
-/// when they are E4M3, and `geometry` the page size, the query heads, the key heads and their
-/// width.
+/// A checked call of [`paged_attention`]: `planes` are the layer's, and `scales` their page
+/// scales when they are E4M3.
 struct PagedAttentionCall<'t> {
     query: &'t Tensor,
     batch: &'t TokenBatch,
@@ -655,9 +628,7 @@ struct PagedAttentionCall<'t> {
     phase: Phase,
     softmax_scale: f32,
     window: Option<u32>,
-    max_kv_len: u32,
     scales: (Option<&'t Tensor>, Option<&'t Tensor>),
-    geometry: (u32, u32, u32, u32),
 }
 
 impl PagedAttentionCall<'_> {
@@ -696,45 +667,29 @@ impl Fused for PagedAttentionCall<'_> {
             phase,
             softmax_scale,
             window,
-            max_kv_len,
             scales: (key_scale, value_scale),
-            geometry: (page, heads, kv_heads, head_dim),
         } = self;
 
         let out = ops::empty(query.shape(), query.dtype())?;
-        ops::launch::<PagedAttention>(
-            // The phase is the batch's, because a prefill reads a whole sequence and a decode
-            // one token; the three element types are the query's, the planes' and the
-            // output's, because the kernel is compiled for the combination.
-            &Descriptor {
-                phase,
-                query: query.dtype(),
-                key_value: planes.key.dtype(),
-                output: out.dtype(),
-                head_dim,
-                page_size: page,
-                q_heads: heads,
-                kv_heads,
-                mask: Mask::Causal,
-                windowed: window.is_some(),
-                max_kv_len,
-            },
-            Args {
-                query: ops::operand(query)?,
-                key: ops::operand(&planes.key)?,
-                value: ops::operand(&planes.value)?,
-                key_scale: key_scale.map(ops::operand).transpose()?,
-                value_scale: value_scale.map(ops::operand).transpose()?,
-                page_table: ops::operand(&cache.block_tables)?,
-                seq_lens: ops::operand(&batch.seq_lens)?,
-                cum_seq_lens_q: ops::operand(&batch.query_offsets)?,
-                out: ops::operand(&out)?,
-                workspace: ops::operand(&cache.workspace)?,
-                scale: softmax_scale,
-                window_left: window_left(window),
-                causal: true,
-            },
-        )?;
+        // The phase is the batch's, because a prefill reads a whole sequence and a decode one
+        // token; the call's key names it with the element types, the head and the page, which
+        // a kernel is compiled for.
+        ops::call::<PagedAttention>(Args {
+            query: ops::operand(query)?,
+            key: ops::operand(&planes.key)?,
+            value: ops::operand(&planes.value)?,
+            key_scale: key_scale.map(ops::operand).transpose()?,
+            value_scale: value_scale.map(ops::operand).transpose()?,
+            page_table: ops::operand(&cache.block_tables)?,
+            seq_lens: ops::operand(&batch.seq_lens)?,
+            cum_seq_lens_q: ops::operand(&batch.query_offsets)?,
+            out: ops::operand(&out)?,
+            workspace: ops::operand(&cache.workspace)?,
+            phase,
+            scale: softmax_scale,
+            window_left: window_left(window),
+            causal: true,
+        })?;
         Ok(out)
     }
 }

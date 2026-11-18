@@ -6,16 +6,16 @@
 // `flashinfer::trtllm_cubin_loader::getCubin(name, sha256)`, which the module defines. `name` is
 // the cubin's file name prefixed by the directory the library's cubin-path definition states
 // (`TLLM_GEN_FMHA_CUBIN_PATH`, `TLLM_GEN_GEMM_CUBIN_PATH`): the module's `cubins` directory, where
-// the build published the cubins its descriptor can select (`uniserve_build_server.trtllm`).
+// the build published the cubins its compilation can select (`uniserve_compile.trtllm`).
 //
 // Where the module's files are is the loader's to state, not the module's to guess: `ops` calls the
-// module's load entry, `uniserve_trtllm_load` (the `load` entry of the package's manifest), once
+// module's load entry, `uniserve_load` (`ops::compute::LOAD_ENTRY`), once
 // it has opened the library and before any launch, with the directory the module's files were
 // published in, and every cubin is read from there.
 //
 // `sha256` is the hash the library's table states for the cubin. The build publishes a cubin only
-// after verifying it against that hash (`uniserve_build_server.trtllm.publish`), and the module
-// store publishes a module's files together and unchanged, so the loader reads the file as the
+// after verifying it against that hash (`uniserve_compile.trtllm.publish`), and the compile
+// cache publishes a module's files together and unchanged, so the loader reads the file as the
 // build published it.
 //
 // The header defines the loader and the load entry: exactly one translation unit of a module, its
@@ -72,7 +72,7 @@ std::string getCubin(const std::string& name, const std::string& /* sha256 */) {
   }
   if (path.empty()) {
     throw std::runtime_error(
-        "the module was handed no directory: its loader calls uniserve_trtllm_load before a "
+        "the module was handed no directory: its loader calls uniserve_load before a "
         "launch");
   }
   const std::string cubin = path + "/" + name;
@@ -87,13 +87,13 @@ std::string getCubin(const std::string& name, const std::string& /* sha256 */) {
 
 // The load entry: records the directory of the module's files. It issues no device work, so
 // `stream` is unused; it returns 0, or 1 with a message in `call->error`.
-extern "C" int32_t uniserve_trtllm_load(uniserve_load_call* call, void* /* stream */) {
+extern "C" int32_t uniserve_load(uniserve_load_call* call, void* /* stream */) {
   if (call == nullptr) {
     return 1;
   }
   if (call->directory == nullptr || call->directory[0] == '\0') {
     std::snprintf(call->error, sizeof(call->error), "%s",
-                  "uniserve_trtllm_load needs the directory of the module's files");
+                  "uniserve_load needs the directory of the module's files");
     return 1;
   }
   auto& stated = uniserve::trtllm::directory();

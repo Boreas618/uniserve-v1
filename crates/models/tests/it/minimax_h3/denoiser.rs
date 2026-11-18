@@ -413,14 +413,16 @@ fn a_request_of_a_task_the_network_does_not_serve_is_refused_by_name() {
 /// split returns each member's attended rows to it interval by interval, under either
 /// projection.
 ///
-/// The network has the released network's 56 heads, so each member attends seven, and is
-/// loaded in BF16 from its checkpoint's header; the step runs on meta tensors, which check
-/// every operand a launch takes on the device without computing it.
+/// The network has the released network's 56 heads of 128, so each member attends seven, and
+/// is loaded in BF16 from its checkpoint's header; the step runs on meta tensors, which check
+/// every operand a launch takes on the device without computing it, the head width the sparse
+/// attention's kernel is compiled for among them.
 #[test]
 fn an_eight_way_ulysses_rank_steps_the_largest_profiled_layout() {
     let directory = tempfile::tempdir().unwrap();
     let network = TransformerConfig {
         num_attention_heads: 56,
+        head_dim: 128,
         ..transformer()
     };
     write_checkpoint(directory.path(), &network);
