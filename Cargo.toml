@@ -63,6 +63,7 @@ members = [
     "tests/deployments/disaggregation",
     "tests/deployments/prefill-share",
     "tests/deployments/priority",
+    "tests/deployments/qwen3-trap",
     "tests/deployments/reclaim",
     "tests/deployments/shortest-first",
     "tests/deployments/speculation",

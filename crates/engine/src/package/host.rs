@@ -10,6 +10,7 @@
 //!   model's forward states of the keys and values it writes, its hidden width, its element
 //!   type and its vocabulary.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use nn::functional::{self as f, Activation, WeightOrder};
@@ -73,6 +74,14 @@ pub(crate) struct TensorHost {
     /// The weights a model's `open` reads, lent for that call alone
     /// ([`TensorHost::lend_loader`]).
     loader: Option<*const WeightLoader<'static>>,
+    /// What every `open` read through the loader, by name: the checkpoint's tensors and the
+    /// constants it made. They are the base's (`specs/design.md` §5.1): a model opened again in
+    /// a new instance of its module, after a trap ended the one before, maps the same device
+    /// memory and reads nothing again ([`TensorHost::reopened`]).
+    opened: HashMap<String, Tensor>,
+    /// The base's kernels the call in progress launched: whether a forward that trapped left
+    /// work on the stream.
+    pub(crate) launched: u64,
     /// The batch's index columns, the cache its layers write and the runner's selection, lent
     /// for one forward alone ([`TensorHost::lend_step`]).
     batch: Option<*const TokenBatch>,
@@ -92,10 +101,42 @@ impl TensorHost {
             tensors: Handles::new(),
             root,
             loader: None,
+            opened: HashMap::new(),
+            launched: 0,
             batch: None,
             cache: None,
             select: None,
         }
+    }
+
+    /// The host of a model opened again from the checkpoint at `root`, in a new instance of its
+    /// module: it holds what the earlier host's `open` read (`opened`), so the new `open` needs
+    /// no loader and binds the same device memory.
+    pub(crate) fn reopened(root: PathBuf, opened: HashMap<String, Tensor>) -> Self {
+        Self {
+            opened,
+            ..Self::new(root)
+        }
+    }
+
+    /// What every `open` of this host read through the loader, by name, for the host a model is
+    /// opened again in.
+    pub(crate) fn take_opened(&mut self) -> HashMap<String, Tensor> {
+        std::mem::take(&mut self.opened)
+    }
+
+    /// The tensor `open` read under `name`, read through the loader by `read` the first time.
+    fn opened(
+        &mut self,
+        name: String,
+        read: impl FnOnce(&WeightLoader<'static>) -> Result<Tensor, String>,
+    ) -> Result<Tensor, String> {
+        if let Some(tensor) = self.opened.get(&name) {
+            return Ok(tensor.clone());
+        }
+        let tensor = read(self.loader()?)?;
+        self.opened.insert(name, tensor.clone());
+        Ok(tensor)
     }
 
     /// Lends `loader` to the `open` the caller makes next, until [`TensorHost::end_lending`].
@@ -120,6 +161,7 @@ impl TensorHost {
         cache: &[KvCache],
         select: &mut Select<'_>,
     ) {
+        self.launched = 0;
         self.batch = Some(std::ptr::from_ref(batch));
         self.cache = Some(std::ptr::from_ref(cache));
         // SAFETY: the lifetime is erased for the duration the caller guarantees.
@@ -198,6 +240,7 @@ impl TensorHost {
 
     /// The base's kernel at `key` on `arguments`.
     fn launch(&mut self, key: &str, arguments: &[Argument]) -> Result<Vec<u32>, String> {
+        self.launched += 1;
         let operator = key.split('/').next().unwrap_or(key);
         let fail = |error: nn::Error| format!("{key}: {error}");
 
@@ -223,12 +266,13 @@ impl TensorHost {
                     precision: Precision::F32,
                 };
                 let frequencies = config.inverse_frequencies().map_err(fail)?;
-                let tensor = self
-                    .loader()?
-                    .root()
-                    .pp("rotary_emb")
-                    .constant("inv_freq", DType::F32, frequencies.len(), &frequencies)
-                    .map_err(fail)?;
+                let tensor = self.opened(format!("inv_freq/{theta}/{dim}"), |loader| {
+                    loader
+                        .root()
+                        .pp("rotary_emb")
+                        .constant("inv_freq", DType::F32, frequencies.len(), &frequencies)
+                        .map_err(fail)
+                })?;
                 Ok(vec![self.tensors.adopt(Slot::Bound(tensor))])
             }
 
@@ -485,15 +529,16 @@ impl Host for TensorHost {
         mesh: &DeviceMesh,
     ) -> Result<u32, String> {
         whole(mesh)?;
-        let loader = self.loader()?;
-        let stored = loader
-            .checkpoint()
-            .tensor(name)
-            .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
-        let tensor = loader
-            .root()
-            .get(stored.shape.clone(), name)
-            .map_err(|error| format!("loading `{name}`: {error}"))?;
+        let tensor = self.opened(name.to_owned(), |loader| {
+            let stored = loader
+                .checkpoint()
+                .tensor(name)
+                .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+            loader
+                .root()
+                .get(stored.shape.clone(), name)
+                .map_err(|error| format!("loading `{name}`: {error}"))
+        })?;
 
         Ok(self.tensors.adopt(Slot::Bound(tensor)))
     }

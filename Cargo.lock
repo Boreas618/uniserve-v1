@@ -2194,6 +2194,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "deployment-qwen3-trap"
+version = "2.0.0"
+dependencies = [
+ "qwen3",
+ "uniserve",
+]
+
+[[package]]
 name = "deployment-reclaim"
 version = "2.0.0"
 dependencies = [
