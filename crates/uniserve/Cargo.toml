@@ -1,0 +1,19 @@
+[package]
+name = "uniserve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The interface crate of UniServe packages: the one mechanism of interfaces, the standard interfaces, the calls a package makes to the base, and the layer library models are written with."
+
+[dependencies]
+# What crosses the module boundary between the base and a package: the values of the
+# standard interfaces' calls, encoded in buffers of the instance's linear memory.
+postcard.workspace = true
+serde.workspace = true
+# A checkpoint's `config.json`, which a model reads as its own configuration type.
+serde_json.workspace = true
+uniserve-macros.workspace = true
+
+[lints]
+workspace = true

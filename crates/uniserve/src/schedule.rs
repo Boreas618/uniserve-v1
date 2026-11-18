@@ -1,0 +1,306 @@
+//! The schedule interface: who computes, on which group, how much.
+
+use std::borrow::Cow;
+
+use serde::{Deserialize, Serialize};
+
+use crate::base;
+use crate::interface;
+use crate::model::Call;
+use crate::options::Options;
+use crate::request::{Request, RequestId};
+use crate::stats::Series;
+use crate::time::Instant;
+
+/// A group: one data-parallel copy of the model's ranks.
+pub type GroupId = usize;
+
+/// A schedule. A step's work is a set of (request, group, tokens): once those are decided,
+/// nothing else about the step is open.
+#[interface]
+pub trait Schedule {
+    /// Every step: the batch of each group.
+    fn pick(&mut self, queue: &Queue, budget: &Budget) -> Vec<Batch>;
+
+    /// When a group is short of memory: what gives way, private contexts of requests and
+    /// shared blocks alike, in the order the base takes them.
+    fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim>;
+}
+
+/// The work of one group in one step.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Batch {
+    pub group: GroupId,
+    pub work: Vec<Work>,
+    /// The tokens of the batch that belong to requests still in prefill.
+    prefill: u32,
+}
+
+impl Batch {
+    /// An empty batch for `group`.
+    pub fn new(group: &Group) -> Self {
+        Self {
+            group: group.id,
+            work: Vec::new(),
+            prefill: 0,
+        }
+    }
+
+    /// Computes `tokens` tokens of `request` in this batch.
+    pub fn push(&mut self, request: &Request, tokens: u32) {
+        if request.generated() == 0 {
+            self.prefill += tokens;
+        }
+
+        self.work.push(Work {
+            request: request.id(),
+            tokens,
+        });
+    }
+
+    /// The tokens the batch computes for requests that have generated nothing yet.
+    pub fn prefill_tokens(&self) -> u32 {
+        self.prefill
+    }
+
+    /// The tokens the batch computes.
+    pub fn tokens(&self) -> u32 {
+        self.work.iter().map(|work| work.tokens).sum()
+    }
+}
+
+/// The tokens one request computes in one step.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Work {
+    pub request: RequestId,
+    pub tokens: u32,
+}
+
+/// The capacity of a step: the most tokens and the most requests of one batch, and the shapes
+/// the runner prepared.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Budget {
+    /// `max_num_batched_tokens`.
+    pub tokens: u32,
+    /// `max_running_requests`.
+    pub requests: u32,
+    /// Each prepared shape with the step time the base measured for it.
+    pub buckets: Vec<Bucket>,
+}
+
+/// A shape a runner prepared: a function at a number of tokens and requests.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Bucket {
+    pub function: Cow<'static, str>,
+    pub tokens: u32,
+    pub requests: u32,
+    /// The step time the base measured at this shape, in microseconds.
+    pub micros: u64,
+}
+
+impl Bucket {
+    /// The call that fills the bucket.
+    pub fn call(&self) -> Call {
+        match &self.function {
+            Cow::Borrowed(function) => Call::new(function, self.tokens),
+            Cow::Owned(function) => Call::named(function.clone(), self.tokens),
+        }
+    }
+
+    /// The smallest of `buckets` that holds `call`; `None` when none is that large.
+    pub fn fit(buckets: &[Self], call: &Call) -> Option<Self> {
+        buckets
+            .iter()
+            .filter(|bucket| bucket.function == call.name() && bucket.tokens >= call.tokens())
+            .min_by_key(|bucket| bucket.tokens)
+            .cloned()
+    }
+}
+
+/// What a schedule reads: read-only views of state the base holds.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Queue {
+    pub(crate) running: Vec<Request>,
+    pub(crate) waiting: Vec<Request>,
+    pub(crate) groups: Vec<Group>,
+    pub(crate) now: Instant,
+}
+
+impl Queue {
+    /// The view the base hands a schedule at `now`.
+    pub fn new(
+        running: Vec<Request>,
+        waiting: Vec<Request>,
+        groups: Vec<Group>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            running,
+            waiting,
+            groups,
+            now,
+        }
+    }
+
+    /// The requests that hold contexts on a group, in arrival order.
+    pub fn running(&self) -> impl Iterator<Item = &Request> + Clone {
+        self.running.iter()
+    }
+
+    /// The requests that wait for their first step, in arrival order.
+    pub fn waiting(&self) -> impl Iterator<Item = &Request> + Clone {
+        self.waiting.iter()
+    }
+
+    /// The deployment's groups, indexed by [`GroupId`].
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+
+    /// The instant of this step.
+    pub fn now(&self) -> Instant {
+        self.now
+    }
+
+    /// The options that serve.
+    pub fn options(&self) -> Options {
+        base::queue_options(self)
+    }
+
+    /// The time series named `name`.
+    pub fn stats(&self, name: &str) -> Series {
+        base::series(name)
+    }
+}
+
+/// One group's resources.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Group {
+    pub(crate) id: GroupId,
+    pub(crate) free: u32,
+    pub(crate) running: Vec<Request>,
+}
+
+impl Group {
+    /// Group `id`, with room for `free` more positions, computing `running`.
+    pub fn new(id: GroupId, free: u32, running: Vec<Request>) -> Self {
+        Self { id, free, running }
+    }
+
+    /// The group's index.
+    pub fn id(&self) -> GroupId {
+        self.id
+    }
+
+    /// The positions the group's free device memory still holds.
+    pub fn free(&self) -> u32 {
+        self.free
+    }
+
+    /// The requests whose private contexts the group holds.
+    pub fn running(&self) -> impl Iterator<Item = &Request> + Clone {
+        self.running.iter()
+    }
+
+    /// How many of the positions `request` reads next the group already holds: what a routing
+    /// decision gains by choosing it.
+    pub fn hit(&self, request: &Request) -> u32 {
+        base::group_hit(self, request)
+    }
+}
+
+/// A group's shortage of device memory.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Shortage {
+    pub(crate) group: GroupId,
+    pub(crate) positions: u32,
+    pub(crate) blocks: Vec<Block>,
+}
+
+impl Shortage {
+    /// Group `group`'s shortage of `positions`, over the shared blocks it holds.
+    pub fn new(group: GroupId, positions: u32, blocks: Vec<Block>) -> Self {
+        Self {
+            group,
+            positions,
+            blocks,
+        }
+    }
+
+    /// The group that is short.
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// How many positions it is short of.
+    pub fn positions(&self) -> u32 {
+        self.positions
+    }
+
+    /// The shared blocks the group holds, on its devices and in its host's memory.
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+}
+
+/// What gives way in a shortage, in the order a schedule returns them.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum Victim {
+    /// A request gives up its private contexts; it continues from the shared blocks later.
+    Request(RequestId),
+    /// A shared block is dropped; a request that reads it later computes it again.
+    Block(BlockId),
+}
+
+impl From<&Request> for Victim {
+    fn from(request: &Request) -> Self {
+        Self::Request(request.id())
+    }
+}
+
+impl From<&Block> for Victim {
+    fn from(block: &Block) -> Self {
+        Self::Block(block.id)
+    }
+}
+
+/// The identifier of a shared block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BlockId(pub u64);
+
+/// A shared block of contexts, as a schedule sees it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Block {
+    pub(crate) id: BlockId,
+    pub(crate) holders: u32,
+    pub(crate) used_at: Instant,
+    pub(crate) positions: u32,
+}
+
+impl Block {
+    /// Block `id`, referred to by `holders` records, last read at `used_at`, of `positions`.
+    pub fn new(id: BlockId, holders: u32, used_at: Instant, positions: u32) -> Self {
+        Self {
+            id,
+            holders,
+            used_at,
+            positions,
+        }
+    }
+
+    /// The records that still refer to the block: requests that run, and requests a handler
+    /// keeps open after their last step because the client will continue them.
+    pub fn holders(&self) -> u32 {
+        self.holders
+    }
+
+    /// When a step last read the block.
+    pub fn used_at(&self) -> Instant {
+        self.used_at
+    }
+
+    /// The positions the block holds.
+    pub fn positions(&self) -> u32 {
+        self.positions
+    }
+}

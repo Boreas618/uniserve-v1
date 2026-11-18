@@ -1,0 +1,251 @@
+//! The byte layout at the module boundary: how the base and a package's module call each other.
+//!
+//! A deployment builds into one WebAssembly module (wasm32). The base instantiates it, runs its
+//! `main` (the export [`MAIN`]), and from then on the two sides call each other through the
+//! functions below and nothing else.
+//!
+//! # Values
+//!
+//! - **Handles.** An object the base holds and a package names (a tensor, a checkpoint, a
+//!   request, a compiled module, a graph, a time series, a span) crosses as a `u32` handle of
+//!   the instance's table; `0` names nothing. A handle the base lends for one call is valid until
+//!   the call returns; a handle the package made ([`crate::tensor::Tensor::temporary`], a weight)
+//!   is valid until the package releases it.
+//! - **Bytes.** A string or a byte buffer crosses as a pointer and a length in the instance's
+//!   linear memory. A buffer one side hands the other is allocated in the module's memory by
+//!   [`ALLOC`] and its ownership moves with it; the receiver frees it ([`FREE`]). A function that
+//!   returns bytes returns them packed as `(pointer << 32) | length` ([`pack`]).
+//! - **Messages.** The arguments and the result of a call of an interface that the base makes
+//!   ([`INVOKE`]) are one buffer each: the [`postcard`] encoding of the arguments as a tuple, and
+//!   of the result as `Result<T, String>`.
+//! - **Status.** A base function that may fail returns an `i32` status ([`OK`] or [`FAILED`]) or a
+//!   negative `i64`; the text of the failure is then read with the import `error`.
+//!
+//! # Calls
+//!
+//! - **The package registers** an implementation of an interface with the import `register`:
+//!   the interface's name, the key, a pointer to the implementation (`entry`) and the function
+//!   that dispatches calls to it (`dispatch`, a [`Dispatch`] as an index of the module's
+//!   function table).
+//! - **The base calls** an implementation through the export [`INVOKE`]: `dispatch`, `entry`,
+//!   the method's index in the interface's declaration order and the message of its arguments.
+//! - **An operator call** ([`crate::ops::call`]) is the import `call`: the call's key, a pointer
+//!   to the typed arguments in the module's memory (which a kernel registered in the module
+//!   reads), and the arguments as a list of [`ArgEntry`] (which a kernel of the base reads).
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::tensor::DType;
+use crate::{Error, Result};
+
+/// The module the base's functions are imported from.
+pub const IMPORTS: &str = "uniserve";
+
+/// The export that allocates `len` bytes in the module's memory: `(len: i32) -> i32`.
+pub const ALLOC: &str = "uniserve_alloc";
+
+/// The export that frees what [`ALLOC`] allocated: `(pointer: i32, len: i32)`.
+pub const FREE: &str = "uniserve_free";
+
+/// The export that calls a method of a registered implementation:
+/// `(dispatch: i32, entry: i32, method: i32, pointer: i32, len: i32) -> i64`, the result's
+/// message packed ([`pack`]).
+pub const INVOKE: &str = "uniserve_invoke";
+
+/// The deployment's `main`, which the base runs once in each instance: `(argc: i32, argv: i32)
+/// -> i32`.
+pub const MAIN: &str = "main";
+
+/// A base function succeeded.
+pub const OK: i32 = 0;
+
+/// A base function failed; the import `error` returns why.
+pub const FAILED: i32 = -1;
+
+/// The function a registration names to dispatch the base's calls to its implementation:
+/// `entry` is the implementation, `method` the method's index in the interface's declaration
+/// order, and `input` the message of its arguments, which the function frees. It returns the
+/// message of the result, packed ([`pack`]).
+pub type Dispatch = extern "C" fn(entry: usize, method: u32, input: usize, len: usize) -> u64;
+
+/// `pointer` and `len` as one `u64`, the pointer in the high half.
+pub fn pack(pointer: u32, len: u32) -> u64 {
+    (u64::from(pointer) << 32) | u64::from(len)
+}
+
+/// The pointer and the length [`pack`] joined.
+pub fn unpack(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
+}
+
+/// The message of `value`.
+///
+/// # Errors
+///
+/// A value postcard cannot encode.
+pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
+    postcard::to_allocvec(value).map_err(|error| Error::new(format!("encoding a message: {error}")))
+}
+
+/// The value of the message `bytes`.
+///
+/// # Errors
+///
+/// Bytes that are not the message of a `T`.
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    postcard::from_bytes(bytes).map_err(|error| Error::new(format!("decoding a message: {error}")))
+}
+
+/// The kind of an operator call's argument, the first field of its [`ArgEntry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ArgKind {
+    /// A tensor the kernel reads: the value is its handle.
+    Read = 0,
+    /// A tensor the kernel writes: the value is its handle.
+    Write = 1,
+    /// An `f32`: the value holds its bits.
+    Float = 2,
+    /// An unsigned integer.
+    Integer = 3,
+    /// A tensor the kernel makes: the value is the address of the `u32` in the module's memory
+    /// the base writes the new tensor's handle to.
+    Output = 4,
+    /// A string: the value is its pointer and length, packed ([`pack`]).
+    Text = 5,
+}
+
+impl ArgKind {
+    /// The kind `value` encodes.
+    pub fn of(value: u32) -> Option<Self> {
+        Some(match value {
+            0 => Self::Read,
+            1 => Self::Write,
+            2 => Self::Float,
+            3 => Self::Integer,
+            4 => Self::Output,
+            5 => Self::Text,
+            _ => return None,
+        })
+    }
+}
+
+/// One argument of an operator call as the import `call` lists it: 16 bytes, little-endian.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct ArgEntry {
+    /// An [`ArgKind`].
+    pub kind: u32,
+    /// Zero.
+    pub reserved: u32,
+    /// The argument, as its kind states.
+    pub value: u64,
+}
+
+/// The bytes of one [`ArgEntry`].
+pub const ARG_ENTRY: usize = 16;
+
+/// The code of an element type at the boundary.
+pub fn dtype_code(dtype: DType) -> u32 {
+    match dtype {
+        DType::Bf16 => 0,
+        DType::F16 => 1,
+        DType::F32 => 2,
+        DType::Fp8 => 3,
+        DType::I32 => 4,
+        DType::U32 => 5,
+        DType::U8 => 6,
+    }
+}
+
+/// The element type of a code [`dtype_code`] gave.
+pub fn dtype_of(code: u32) -> Option<DType> {
+    Some(match code {
+        0 => DType::Bf16,
+        1 => DType::F16,
+        2 => DType::F32,
+        3 => DType::Fp8,
+        4 => DType::I32,
+        5 => DType::U32,
+        6 => DType::U8,
+        _ => return None,
+    })
+}
+
+/// The exports of a package's module, and the functions the rest of this crate uses to move
+/// buffers across the boundary. They exist in a module only.
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod guest {
+    use std::alloc::{Layout, alloc, dealloc};
+
+    use super::{Dispatch, pack, unpack};
+
+    /// The layout of a buffer of `len` bytes; one byte aligned, so any length is valid.
+    fn layout(len: usize) -> Layout {
+        // SAFETY: an alignment of one is a power of two, and any size is a multiple of it.
+        unsafe { Layout::from_size_align_unchecked(len.max(1), 1) }
+    }
+
+    /// Allocates `len` bytes for the base to write a buffer into.
+    #[unsafe(no_mangle)]
+    extern "C" fn uniserve_alloc(len: usize) -> usize {
+        // SAFETY: the layout's size is not zero.
+        unsafe { alloc(layout(len)) as usize }
+    }
+
+    /// Frees a buffer [`uniserve_alloc`] allocated.
+    #[unsafe(no_mangle)]
+    extern "C" fn uniserve_free(pointer: usize, len: usize) {
+        // SAFETY: the base frees only what it allocated with `uniserve_alloc` of this length.
+        unsafe { dealloc(pointer as *mut u8, layout(len)) }
+    }
+
+    /// Calls the method `method` of the implementation `entry` through `dispatch`.
+    #[unsafe(no_mangle)]
+    extern "C" fn uniserve_invoke(
+        dispatch: usize,
+        entry: usize,
+        method: u32,
+        input: usize,
+        len: usize,
+    ) -> u64 {
+        // SAFETY: the base passes a `dispatch` the module registered, an index of its function
+        // table whose type is `Dispatch`.
+        let dispatch: Dispatch = unsafe { std::mem::transmute::<usize, Dispatch>(dispatch) };
+
+        dispatch(entry, method, input, len)
+    }
+
+    /// Takes a buffer the base allocated with [`uniserve_alloc`] and handed over packed.
+    pub(crate) fn take(packed: u64) -> Vec<u8> {
+        let (pointer, len) = unpack(packed);
+        let (pointer, len) = (pointer as usize, len as usize);
+        if len == 0 {
+            if pointer != 0 {
+                uniserve_free(pointer, 0);
+            }
+            return Vec::new();
+        }
+
+        // SAFETY: the base wrote `len` bytes into a buffer `uniserve_alloc(len)` made, whose
+        // ownership it handed over; it is copied out and freed with its own layout.
+        let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, len) }.to_vec();
+        uniserve_free(pointer, len);
+        bytes
+    }
+
+    /// Reads and frees the message of a dispatch's input.
+    pub(crate) fn input(pointer: usize, len: usize) -> Vec<u8> {
+        take(pack(pointer as u32, len as u32))
+    }
+
+    /// Hands `bytes` to the base, which frees them.
+    pub(crate) fn give(bytes: &[u8]) -> u64 {
+        let pointer = uniserve_alloc(bytes.len());
+
+        // SAFETY: `pointer` holds `bytes.len()` writable bytes, fresh from the allocator.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer as *mut u8, bytes.len()) };
+        pack(pointer as u32, bytes.len() as u32)
+    }
+}

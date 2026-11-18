@@ -1,0 +1,490 @@
+//! Operators and kernels: the interface between a model and device code.
+//!
+//! An operator is a name and its arguments. A kernel is one implementation of it on a device.
+//! A model calls [`call`]; the base finds the kernel registered for the operator's key and
+//! launches it. Any crate declares an operator, and any package registers a kernel for it; the
+//! base holds a kernel of its own for each operator this module declares.
+
+use crate::compute::Arg;
+use crate::interface::{Interface, output, unknown};
+use crate::tensor::Tensor;
+use crate::{Result, abi, base};
+
+/// An operator.
+pub trait Op: 'static {
+    /// The operator's name, the first segment of its kernels' keys.
+    const NAME: &'static str;
+
+    /// What a call passes: tensors read by `&`, tensors written by `&mut`, and scalars.
+    type Args<'a>;
+
+    /// The path under [`Self::NAME`] that one call resolves its kernel at: what the operator's
+    /// kernels specialize on, such as the element type of a weight. `NAME` and this path, joined
+    /// by `/`, are the call's whole key; an operator that does not specialize returns nothing
+    /// and its key is its name. A kernel registered at a shorter path covers the call unless
+    /// one at a longer path matches.
+    fn key(_arguments: &Self::Args<'_>) -> String {
+        String::new()
+    }
+
+    /// The arguments in the order a kernel of the base reads them: what crosses the module
+    /// boundary when the kernel that covers the call is the base's.
+    fn arguments<'a>(arguments: &'a mut Self::Args<'_>) -> Vec<Arg<'a>>;
+}
+
+/// An implementation of the operator `O` on a device.
+pub trait Kernel<O: Op>: 'static {
+    /// Computes the operator on `arguments`.
+    fn launch(&self, arguments: O::Args<'_>) -> Result<()>;
+}
+
+impl<O: Op> Interface for dyn Kernel<O> {
+    const NAME: &'static str = "Kernel";
+
+    /// `launch` (method 0): the input is the address of the call's typed arguments in the
+    /// module's memory, which [`call`] made and the base passed on.
+    fn dispatch(kernel: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
+        if method != 0 {
+            return Err(unknown(Self::NAME, method));
+        }
+        let typed: u64 = abi::decode(input)?;
+
+        // SAFETY: `typed` is the address of the `Option<O::Args>` that `call::<O>` holds on its
+        // stack for the duration of the call, which resolved to this kernel of `O`; it is taken
+        // once.
+        let arguments = unsafe { (*(typed as usize as *mut Option<O::Args<'_>>)).take() };
+        let arguments =
+            arguments.ok_or_else(|| crate::Error::new("a call's arguments were taken twice"))?;
+
+        kernel.launch(arguments)?;
+        output(&())
+    }
+}
+
+/// Calls the operator `O`: the base resolves the call's key to the kernel registered at its
+/// longest matching path and launches it.
+///
+/// # Errors
+///
+/// No kernel covers the key, or the kernel fails.
+pub fn call<O: Op>(arguments: O::Args<'_>) -> Result<()> {
+    let key = match O::key(&arguments).as_str() {
+        "" => O::NAME.to_owned(),
+        path => format!("{}/{path}", O::NAME),
+    };
+    let mut arguments = Some(arguments);
+
+    // The list a kernel of the base reads, encoded before the call so no borrow of the
+    // arguments outlives it: a kernel of the module takes them by their address instead.
+    let (entries, count) = match arguments.as_mut() {
+        Some(typed) => base::entries(&mut O::arguments(typed)),
+        None => (Vec::new(), 0),
+    };
+
+    base::call(&key, (&raw mut arguments) as usize, &entries, count)
+}
+
+/// `into = x + into`.
+pub struct Add;
+
+pub struct AddArgs<'a> {
+    pub x: &'a Tensor,
+    pub into: &'a mut Tensor,
+}
+
+impl Op for Add {
+    const NAME: &'static str = "scaled_add";
+    type Args<'a> = AddArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut AddArgs<'_>) -> Vec<Arg<'a>> {
+        vec![Arg::Read(arguments.x), Arg::Write(arguments.into)]
+    }
+}
+
+/// `out = [left, right]` along the last axis.
+pub struct Cat;
+
+pub struct CatArgs<'a> {
+    pub left: &'a Tensor,
+    pub right: &'a Tensor,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for Cat {
+    const NAME: &'static str = "cat";
+    type Args<'a> = CatArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut CatArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.left),
+            Arg::Read(arguments.right),
+            Arg::Write(arguments.out),
+        ]
+    }
+}
+
+/// `out[i] = table[ids[i]]`.
+pub struct Embedding;
+
+pub struct EmbeddingArgs<'a> {
+    pub ids: &'a Tensor,
+    pub table: &'a Tensor,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for Embedding {
+    const NAME: &'static str = "embedding";
+    type Args<'a> = EmbeddingArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut EmbeddingArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.ids),
+            Arg::Read(arguments.table),
+            Arg::Write(arguments.out),
+        ]
+    }
+}
+
+/// `out = x · weightᵀ`.
+pub struct Gemm;
+
+pub struct GemmArgs<'a> {
+    pub x: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for Gemm {
+    const NAME: &'static str = "gemm";
+    type Args<'a> = GemmArgs<'a>;
+
+    /// A weight's element type selects the kernel: `gemm/bf16`, `gemm/f16`.
+    fn key(arguments: &GemmArgs<'_>) -> String {
+        arguments.weight.dtype().name().to_owned()
+    }
+
+    fn arguments<'a>(arguments: &'a mut GemmArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.weight),
+            Arg::Write(arguments.out),
+        ]
+    }
+}
+
+/// `out[i] = x[indices[i]]` along the first axis.
+pub struct IndexSelect;
+
+pub struct IndexSelectArgs<'a> {
+    pub x: &'a Tensor,
+    pub indices: &'a Tensor,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for IndexSelect {
+    const NAME: &'static str = "index_select";
+    type Args<'a> = IndexSelectArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut IndexSelectArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.indices),
+            Arg::Write(arguments.out),
+        ]
+    }
+}
+
+/// Brings one tensor of a checkpoint onto the device as the model computes with it. The
+/// kernel makes `loaded`; a kernel at a narrower key may give it another representation than
+/// the checkpoint's, and the operators that read it resolve their kernels by its element type.
+pub struct Load;
+
+pub struct LoadArgs<'a> {
+    /// The tensor as the checkpoint stores it.
+    pub stored: &'a Tensor,
+    /// An unbound tensor ([`Tensor::unbound`]) the kernel binds.
+    pub loaded: &'a mut Tensor,
+}
+
+impl Op for Load {
+    const NAME: &'static str = "load";
+    type Args<'a> = LoadArgs<'a>;
+
+    fn key(arguments: &LoadArgs<'_>) -> String {
+        arguments.stored.dtype().name().to_owned()
+    }
+
+    fn arguments<'a>(arguments: &'a mut LoadArgs<'_>) -> Vec<Arg<'a>> {
+        vec![Arg::Read(arguments.stored), Arg::Output(arguments.loaded)]
+    }
+}
+
+/// Chooses each request's next token from its logits, under its sampling parameters and seed.
+pub struct Sample;
+
+pub struct SampleArgs<'a> {
+    pub logits: &'a Tensor,
+    /// Each request's temperature, top-p, top-k and seed, from its record.
+    pub sampling: &'a Tensor,
+    pub tokens: &'a mut Tensor,
+}
+
+impl Op for Sample {
+    const NAME: &'static str = "sample";
+    type Args<'a> = SampleArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut SampleArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.logits),
+            Arg::Read(arguments.sampling),
+            Arg::Write(arguments.tokens),
+        ]
+    }
+}
+
+/// A probe point on the device. When a probe attaches to a function that runs on the device,
+/// the base inserts this call at the function's entry and exit as it captures the function.
+/// The kernel writes one record into a slot of a ring of pinned host memory, which the base
+/// reads after the step and hands to the probe with the call's span.
+///
+/// The built-in kernel writes the device's timer. A probe's package registers its own kernel
+/// under the function's path (`range_marker/<function>`) to record something else of `tensors`.
+pub struct RangeMarker;
+
+pub struct RangeMarkerArgs<'a> {
+    /// The function the point belongs to.
+    pub function: &'a str,
+    /// The tensors the function was called with or returned.
+    pub tensors: &'a [&'a Tensor],
+    pub record: &'a mut Tensor,
+}
+
+impl Op for RangeMarker {
+    const NAME: &'static str = "range_marker";
+    type Args<'a> = RangeMarkerArgs<'a>;
+
+    fn key(arguments: &RangeMarkerArgs<'_>) -> String {
+        arguments.function.to_owned()
+    }
+
+    fn arguments<'a>(arguments: &'a mut RangeMarkerArgs<'_>) -> Vec<Arg<'a>> {
+        let mut list = vec![Arg::Text(arguments.function)];
+        list.extend(arguments.tensors.iter().map(|tensor| Arg::Read(tensor)));
+        list.push(Arg::Write(arguments.record));
+        list
+    }
+}
+
+/// `residual = x + residual`, then `out = rms_norm(residual) · weight`.
+pub struct AddRmsNorm;
+
+pub struct AddRmsNormArgs<'a> {
+    pub x: &'a Tensor,
+    pub residual: &'a mut Tensor,
+    pub weight: &'a Tensor,
+    pub eps: f32,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for AddRmsNorm {
+    const NAME: &'static str = "add_rms_norm";
+    type Args<'a> = AddRmsNormArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut AddRmsNormArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Write(arguments.residual),
+            Arg::Read(arguments.weight),
+            Arg::Float(arguments.eps),
+            Arg::Write(arguments.out),
+        ]
+    }
+}
+
+/// `out = rms_norm(x) · weight`.
+pub struct RmsNorm;
+
+pub struct RmsNormArgs<'a> {
+    pub x: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub eps: f32,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for RmsNorm {
+    const NAME: &'static str = "rms_norm";
+    type Args<'a> = RmsNormArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut RmsNormArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.weight),
+            Arg::Float(arguments.eps),
+            Arg::Write(arguments.out),
+        ]
+    }
+}
+
+/// `out = silu(gate) · up`: vLLM's `SiluAndMul` over two projections.
+pub struct SiluAndMul;
+
+pub struct SiluAndMulArgs<'a> {
+    pub gate: &'a Tensor,
+    pub up: &'a Tensor,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for SiluAndMul {
+    const NAME: &'static str = "silu_and_mul";
+    type Args<'a> = SiluAndMulArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut SiluAndMulArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.gate),
+            Arg::Read(arguments.up),
+            Arg::Write(arguments.out),
+        ]
+    }
+}
+
+/// The inverse frequencies of a rotary embedding over `dim` channels of base `theta`:
+/// `1 / theta^(2i / dim)`, FP32 `[dim / 2]`, computed in FP64 as transformers does.
+pub struct InvFreq;
+
+pub struct InvFreqArgs<'a> {
+    pub theta: f32,
+    pub dim: usize,
+    /// An unbound tensor the kernel binds.
+    pub out: &'a mut Tensor,
+}
+
+impl Op for InvFreq {
+    const NAME: &'static str = "inv_freq";
+    type Args<'a> = InvFreqArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut InvFreqArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Float(arguments.theta),
+            Arg::Integer(arguments.dim),
+            Arg::Output(arguments.out),
+        ]
+    }
+}
+
+/// The rotation factor tables of a batch's positions: `cos` and `sin`, FP32 `[tokens, dim / 2]`.
+pub struct Rotary;
+
+pub struct RotaryArgs<'a> {
+    pub positions: &'a Tensor,
+    pub inv_freq: &'a Tensor,
+    pub cos: &'a mut Tensor,
+    pub sin: &'a mut Tensor,
+}
+
+impl Op for Rotary {
+    const NAME: &'static str = "rotary";
+    type Args<'a> = RotaryArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut RotaryArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.positions),
+            Arg::Read(arguments.inv_freq),
+            Arg::Write(arguments.cos),
+            Arg::Write(arguments.sin),
+        ]
+    }
+}
+
+/// Each head of `query` and `key`, `[tokens, heads, head_dim]`, normalized by RMS with its
+/// weight and rotated by the factor tables, in place.
+pub struct QkNormRope;
+
+pub struct QkNormRopeArgs<'a> {
+    pub query: &'a mut Tensor,
+    pub key: &'a mut Tensor,
+    pub query_weight: &'a Tensor,
+    pub key_weight: &'a Tensor,
+    pub cos: &'a Tensor,
+    pub sin: &'a Tensor,
+    pub eps: f32,
+}
+
+impl Op for QkNormRope {
+    const NAME: &'static str = "qk_norm_rope";
+    type Args<'a> = QkNormRopeArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut QkNormRopeArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Write(arguments.query),
+            Arg::Write(arguments.key),
+            Arg::Read(arguments.query_weight),
+            Arg::Read(arguments.key_weight),
+            Arg::Read(arguments.cos),
+            Arg::Read(arguments.sin),
+            Arg::Float(arguments.eps),
+        ]
+    }
+}
+
+/// Causal attention of a step's queries over a request's keys and values: the ones earlier
+/// steps wrote (`past`) and the ones this step writes (`present`), of which `key` and `value`
+/// are written at the step's positions.
+pub struct PagedAttention;
+
+pub struct PagedAttentionArgs<'a> {
+    /// `[tokens, heads, head_dim]`.
+    pub query: &'a Tensor,
+    /// `[tokens, kv_heads, head_dim]`.
+    pub key: &'a Tensor,
+    /// `[tokens, kv_heads, head_dim]`.
+    pub value: &'a Tensor,
+    pub past: &'a Tensor,
+    pub present: &'a mut Tensor,
+    /// Which of the context's layers these keys and values are.
+    pub layer: usize,
+    /// The softmax scale.
+    pub scale: f32,
+    /// `[tokens, heads, head_dim]`.
+    pub out: &'a mut Tensor,
+}
+
+impl Op for PagedAttention {
+    const NAME: &'static str = "paged_attention";
+    type Args<'a> = PagedAttentionArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut PagedAttentionArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.query),
+            Arg::Read(arguments.key),
+            Arg::Read(arguments.value),
+            Arg::Read(arguments.past),
+            Arg::Write(arguments.present),
+            Arg::Integer(arguments.layer),
+            Arg::Float(arguments.scale),
+            Arg::Write(arguments.out),
+        ]
+    }
+}
+
+/// The logits of a head's projection over the vocabulary, FP32 `[rows, vocabulary]`: the
+/// columns of `projected` beyond the vocabulary (the padding of a split head) dropped.
+pub struct VocabUnpad;
+
+pub struct VocabUnpadArgs<'a> {
+    pub projected: &'a Tensor,
+    pub vocabulary: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for VocabUnpad {
+    const NAME: &'static str = "vocab_unpad";
+    type Args<'a> = VocabUnpadArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut VocabUnpadArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.projected),
+            Arg::Integer(arguments.vocabulary),
+            Arg::Write(arguments.out),
+        ]
+    }
+}
