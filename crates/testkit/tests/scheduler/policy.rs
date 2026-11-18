@@ -484,44 +484,75 @@ fn a_fault_of_the_serving_policy_rolls_back_to_the_one_it_replaced() {
     }
 }
 
+/// The positions each call of request `id` computed, in order: its first cache position and its
+/// tokens.
+fn computed(harness: &Harness, id: RequestId) -> Vec<(i32, u32)> {
+    harness
+        .batches_of(id)
+        .iter()
+        .filter_map(|batch| {
+            let row = batch.requests.iter().position(|of| *of == id)?;
+            let rows = &batch.columns.rows;
+            let first = rows.query_offsets[rows.calls[row].rows.start as usize];
+            let position = *rows.cache_positions.get(usize::try_from(first).ok()?)?;
+            Some((position, call_tokens(batch, row)))
+        })
+        .collect()
+}
+
 /// A fault of the serving policy with no policy kept to roll back to restarts it: a fresh
 /// instance of the serving module, on a fresh snapshot, serves on and is reported as
 /// `Output::PolicyRolledBack` (SD §5.2 "Faults"). Here the policy traps on the step that tells it
 /// of an arrival; the fresh instance learns of that request from its snapshot, admits it and
-/// serves it to its end, and the request running before serves on.
+/// serves it to its end, and the request running before serves on from the contexts the base
+/// holds for it: each of its calls starts where the one before ended, so no position is computed
+/// twice, for a model of attention alone and for one that keeps a recurrent state.
 #[test]
 fn a_fault_of_the_serving_policy_with_none_kept_restarts_it_on_a_fresh_snapshot() {
-    let mut harness = Deployment::tokens().build();
-    let first = harness.submit(token(1, 6, 20));
-    harness.run_until(30, |harness| harness.tokens(first).len() >= 2);
+    for deployment in [Deployment::tokens(), Deployment::tokens().cache(&HYBRID)] {
+        let mut harness = deployment.build();
+        let first = harness.submit(token(1, 6, 20));
+        harness.run_until(30, |harness| harness.tokens(first).len() >= 2);
 
-    let arrival_traps = Script {
-        observe: Some((r#"{"arrived":"#.to_owned(), 1)),
-        ..Script::serving(&[1, 2])
-    };
-    set_policy(&mut harness, arrival_traps.module(), Parameters::default()).unwrap();
-    harness.apply(Message::CommitPolicy);
-    harness.step();
-    assert!(rolled_back(&harness).is_empty());
+        let arrival_traps = Script {
+            observe: Some((r#"{"arrived":"#.to_owned(), 1)),
+            ..Script::serving(&[1, 2])
+        };
+        set_policy(&mut harness, arrival_traps.module(), Parameters::default()).unwrap();
+        harness.apply(Message::CommitPolicy);
+        harness.step();
+        assert!(rolled_back(&harness).is_empty());
 
-    let second = harness.submit(token(2, 6, 4));
-    harness.settle(200);
-    assert_eq!(harness.failure(), None);
-    let rolled = rolled_back(&harness);
-    assert!(
-        rolled.len() == 1 && rolled[0].starts_with("it trapped in `observe`"),
-        "{rolled:?}"
-    );
-    assert_eq!(
-        harness.tokens(first).len(),
-        20,
-        "the running request runs on"
-    );
-    assert_eq!(
-        harness.tokens(second).len(),
-        4,
-        "the request the faulted policy was told of is served"
-    );
+        let second = harness.submit(token(2, 6, 4));
+        harness.settle(200);
+        assert_eq!(harness.failure(), None);
+        let rolled = rolled_back(&harness);
+        assert!(
+            rolled.len() == 1 && rolled[0].starts_with("it trapped in `observe`"),
+            "{rolled:?}"
+        );
+        assert_eq!(
+            harness.tokens(first).len(),
+            20,
+            "the running request runs on"
+        );
+        assert_eq!(
+            harness.tokens(second).len(),
+            4,
+            "the request the faulted policy was told of is served"
+        );
+
+        let calls = computed(&harness, first);
+        assert_eq!(calls.first().map(|call| call.0), Some(0));
+        for pair in calls.windows(2) {
+            let ((start, tokens), (next, _)) = (pair[0], pair[1]);
+            assert_eq!(
+                next,
+                start + tokens as i32,
+                "a call computes no position an earlier one computed: {calls:?}"
+            );
+        }
+    }
 }
 
 /// A serving policy that a fault restarted, and that faults again before it decides a step, fails
