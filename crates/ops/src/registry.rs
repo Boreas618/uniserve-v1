@@ -191,7 +191,12 @@ pub fn call<'t, O: Operator>(arguments: O::Args<'t>) -> Result<()> {
     }
     let launched = kernel.launch(arguments).map_err(refused);
     if recording {
-        record(&context, O::NAME, path, identity);
+        // A refused call computes nothing, so the table states no entry for it.
+        if launched.is_ok() {
+            record(&context, O::NAME, path, identity);
+        } else {
+            context.state().reached = None;
+        }
     }
     launched
 }
