@@ -31,7 +31,7 @@ def _logprob_gather_kernel(
     """Store the selected token's log-probability and rank of one row per program.
 
     ``logprobabilities`` is ``[rows, columns]`` FP32, ``tokens`` the per-row
-    selected token in the descriptor's id dtype, ``out`` ``[rows]`` FP32 and
+    selected token as an i32 id, ``out`` ``[rows]`` FP32 and
     ``ranks`` ``[rows]`` i32. Grid: (rows,).
     """
     dependent_launch.prologue(PDL)
@@ -57,15 +57,3 @@ def _logprob_gather_kernel(
     tl.store(out_ptr + row, tl.where(inside, value, 0.0))
     tl.store(ranks_ptr + row, tl.where(inside, above + 1, 0))
 
-
-#: The most lanes a program holds in registers in one step: a wider tile walks
-#: the row in more steps, not in a wider block.
-LANES = 4096
-
-
-def derive(fields, parameters, target):
-    """The lanes of one step of the rank's count, for the launch table.
-
-    ``step`` is the descriptor's tile up to :data:`LANES`.
-    """
-    return {"step": min(fields["tile"], LANES)}

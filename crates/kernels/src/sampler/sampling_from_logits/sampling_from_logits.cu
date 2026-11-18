@@ -37,16 +37,16 @@
 // nucleus alone. Otherwise the selection continues digit by digit over the
 // row, and the draw is one more pass.
 //
-// The module is a cubin: the package's manifest defines the warps of a block
-// (`UNISERVE_WARPS`), and the kernel reads its arguments in the operator's
-// packed order. Launches synchronize nothing, so CUDA graphs capture them.
+// The module is a cubin: its build module defines the warps of a block
+// (`UNISERVE_WARPS`), and the kernel reads its arguments in the order its Rust
+// kernel launches them. Launches synchronize nothing, so CUDA graphs capture them.
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
 #if !defined(UNISERVE_WARPS)
-#error "the package's manifest defines UNISERVE_WARPS"
+#error "the build module defines UNISERVE_WARPS"
 #endif
 
 namespace {

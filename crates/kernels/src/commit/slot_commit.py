@@ -4,7 +4,7 @@ A request slot's continuation state is what the next call of the request reads
 on the device, without a host round trip: its next input token, its
 continuation predicate, its logical and sampling positions, its verified cache
 length and its penalty counts. This program is that commit, one program for the
-whole step, with the descriptor naming the state's element types.
+whole step, compiled for the state's element types.
 
 Each row names its slot, a mode and, when it sampled, the task whose selection
 it installs:
@@ -153,23 +153,3 @@ def _slot_commit_kernel(
         mask=sampled & dedicated & token_valid & (counts_penalty != 0),
     )
 
-
-#: The Triton type of each element type a descriptor may name for the state.
-ELEMENTS = {
-    "i64": tl.int64,
-    "i32": tl.int32,
-    "u8": tl.uint8,
-}
-
-
-def derive(fields, parameters, target):
-    """The state's element types as Triton types, for the launch table.
-
-    ``index_type``, ``verified_type`` and ``penalties_type`` are the Triton
-    types of the descriptor's ``index``, ``verified`` and ``penalties``.
-    """
-    return {
-        "index_type": ELEMENTS[fields["index"]],
-        "verified_type": ELEMENTS[fields["verified"]],
-        "penalties_type": ELEMENTS[fields["penalties"]],
-    }

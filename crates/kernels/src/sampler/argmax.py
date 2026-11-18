@@ -3,7 +3,7 @@
 One program reads one row and stores the index of its largest value, the lowest index among equals. A
 row without a positive temperature selects this way.
 
-The width is a descriptor value but not a program's vector length: a vocabulary (151936) is not a
+The width is compiled in but is not a program's vector length: a vocabulary (151936) is not a
 power of two, and ``tl.arange`` builds power-of-two ranges only. The row is walked in tiles of
 ``BLOCK``, with the running answer kept across tiles -- a later tile replaces it only when its largest
 value is strictly greater, which is what keeps the lowest index among equals.
@@ -25,7 +25,7 @@ def _argmax_kernel(
 ):
     """Store the index of one row's largest value.
 
-    ``values`` is ``[rows, WIDTH]`` and ``out`` ``[rows]`` in the descriptor's id dtype. Grid: (rows,).
+    ``values`` is ``[rows, WIDTH]`` and ``out`` ``[rows]`` i32. Grid: (rows,).
     """
     dependent_launch.prologue(PDL)
 

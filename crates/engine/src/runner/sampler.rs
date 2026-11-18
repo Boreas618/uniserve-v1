@@ -1634,9 +1634,10 @@ mod tests {
     }
 
     /// The same forwards over meta tensors are a profile run: each selection states its
-    /// operators in launch order, with their keys.
+    /// operators in launch order, with the paths their kernels are registered at.
     #[test]
     fn each_forward_states_its_launch_sequence_under_a_meta_context() {
+        crate::modules::kernels::ensure_base();
         let config = SamplerConfig {
             vocabulary: 1000,
             slots: 8,
@@ -1684,16 +1685,13 @@ mod tests {
         let launches = context.take_launches();
         let stated: Vec<(&str, &str)> = launches
             .iter()
-            .map(|(operator, key, ..)| (*operator, key.as_str()))
+            .map(|(operator, entry, ..)| (*operator, entry.split(' ').next().unwrap_or_default()))
             .collect();
         assert_eq!(
             stated,
             [
-                (
-                    "logits_shape",
-                    "dtype_f32_vocabulary_1000_block_1024_extras_0_divide_true_pdl_false"
-                ),
-                ("sampling_from_logits", "logits_f32_tokens_i32"),
+                ("logits_shape", "logits_shape"),
+                ("sampling_from_logits", "sampling_from_logits"),
             ]
         );
 
@@ -1737,13 +1735,11 @@ mod tests {
             .unwrap();
         let launches = context.take_launches();
         assert_eq!(launches.len(), 1);
-        assert_eq!(
-            (launches[0].0, launches[0].1.as_str()),
-            (
-                "slot_commit",
-                "index_i32_verified_i32_penalties_i32_stride_16_future_stride_1_vocab_1000_\
-                 block_16"
-            )
+        assert_eq!(launches[0].0, "slot_commit");
+        assert!(
+            launches[0].1.starts_with("slot_commit "),
+            "{}",
+            launches[0].1
         );
     }
 
