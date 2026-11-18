@@ -14,15 +14,17 @@
 //! at a time.
 //!
 //! [`change`] holds a configuration change's request and what applying it did;
-//! [`trial`] the thresholds of `update_config.rollback`.
+//! [`trial`] the thresholds of `update_config.rollback`; [`trace`] the trace of every input the
+//! updater acts on, in the terms of the convergence model (`update_config.trace`).
 
 pub(crate) mod change;
 pub(crate) mod entry;
+pub(crate) mod trace;
 pub(crate) mod trial;
 pub(crate) mod update;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use proto::admin::{Failure, Phase, StepTime, Unavailable, UpdateReport};
@@ -82,6 +84,9 @@ pub(crate) struct Updater {
     rooms: tokio::sync::mpsc::UnboundedSender<RoomWanted>,
     /// The asks' end, taken once by the leader.
     asked: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<RoomWanted>>>,
+    /// The trace of convergence every input is recorded in, once one is attached
+    /// ([`Self::trace_to`]).
+    trace: OnceLock<Arc<trace::Trace>>,
 }
 
 struct State {
@@ -107,6 +112,10 @@ struct State {
 /// How many ended updates the updater remembers the final phase of: more
 /// than can end before the follower of the first reads it.
 const ENDED_KEPT: usize = 16;
+
+/// What is left to publish of an update that ended: its number, its report, the phases it
+/// entered since they were last published and its targets' asks for room.
+type Ended = (u64, UpdateReport, Vec<Phase>, Vec<RoomWanted>);
 
 impl State {
     /// `report` with what the update's trial and transfers read.
@@ -150,7 +159,76 @@ impl Updater {
             entered: Mutex::new(Some(entered)),
             rooms,
             asked: Mutex::new(Some(asked)),
+            trace: OnceLock::new(),
         }
+    }
+
+    /// Records every input from now on in `trace`, starting with the state the updater is in; a
+    /// trace attached already stays.
+    pub(crate) fn trace_to(&self, trace: Arc<trace::Trace>) {
+        let mut state = self.lock();
+        if self.trace.set(trace).is_ok() {
+            state.processes.journal();
+            self.record(&mut state, serde_json::json!({"k": "open"}));
+        }
+    }
+
+    /// The updater in the terms of the convergence model (`tools/verification/convergence`, the
+    /// state `d` of `Updater.tla` without the revisions): the update in flight (`null` for
+    /// none), how the last updates ended, the marks of rolled-back targets, the epochs waiting to
+    /// be retired, whether a trial reads thresholds, and the epoch records.
+    fn model(&self, state: &State) -> serde_json::Value {
+        let records: serde_json::Map<String, serde_json::Value> = self
+            .epochs
+            .records()
+            .into_iter()
+            .map(|(epoch, record)| {
+                let previous = record.previous.as_ref().map_or_else(
+                    || "none".to_owned(),
+                    |previous| trace::name_of(&(&previous.kernels, &previous.policy)),
+                );
+                let status = match record.status {
+                    proto::admin::EpochState::Preparing => "preparing",
+                    proto::admin::EpochState::Serving => "serving",
+                    proto::admin::EpochState::Trial => "trial",
+                    proto::admin::EpochState::Released => "released",
+                };
+                let fields = serde_json::json!({
+                    "status": status,
+                    "mods": trace::name_of(&(&record.kernels, &record.policy)),
+                    "prev": previous,
+                    "gen": record.generation.unwrap_or(0),
+                });
+                (epoch.to_string(), fields)
+            })
+            .collect();
+        let mut retire = state.retire.clone();
+        retire.sort_unstable();
+        retire.dedup();
+        serde_json::json!({
+            "active": state.update.is_some(),
+            "u": state.update.as_ref().map(Update::model),
+            "ended": state
+                .ended
+                .iter()
+                .map(|(number, phase)| serde_json::json!([number, phase.name()]))
+                .collect::<Vec<_>>(),
+            "unavailable": state.unavailable.keys().collect::<Vec<_>>(),
+            "retire": retire,
+            "recs": records,
+            "trial": state.trial.is_some(),
+        })
+    }
+
+    /// Records `input` in the trace with what was sent since the last record and the state the
+    /// updater is in, and goes on recording what is sent; nothing without a trace.
+    fn record(&self, state: &mut State, input: serde_json::Value) {
+        let Some(trace) = self.trace.get() else {
+            return;
+        };
+        let out = state.processes.sent();
+        state.processes.journal();
+        trace.record(&serde_json::json!({"input": input, "out": out, "daemon": self.model(state)}));
     }
 
     /// The deployment's name, which names it at every node's daemon and servers.
@@ -180,6 +258,10 @@ impl Updater {
     /// target was stopped.
     pub(crate) fn room_made(&self, wanted: &RoomWanted, made: Result<(), String>) {
         let mut state = self.lock();
+        let input = serde_json::json!({
+            "k": "room_made", "n": wanted.update, "host": wanted.host, "launch": wanted.launch,
+            "id": wanted.id, "ok": made.is_ok(),
+        });
         let State {
             processes, update, ..
         } = &mut *state;
@@ -189,7 +271,7 @@ impl Updater {
         {
             update.room_made(processes, wanted, made);
         }
-        self.settle(&mut state);
+        self.settle(&mut state, input);
     }
 
     /// The number and phase of the update in flight, as they change.
@@ -218,12 +300,6 @@ impl Updater {
         }
     }
 
-    /// The epochs an earlier update dropped, for the update that starts next
-    /// to retire with its first claim.
-    pub(crate) fn take_retire(&self) -> Vec<u64> {
-        std::mem::take(&mut self.lock().retire)
-    }
-
     /// Starts `update`: its `Preparing` begins, and its acknowledgements
     /// arrive through [`Self::advance`].
     ///
@@ -238,10 +314,16 @@ impl Updater {
         }
         state.trial = None;
         state.transfers = None;
+        // The epoch form retires with its first claim what earlier updates dropped.
+        update.take_retire(&mut state.retire);
+        let mut input = update.model();
+        if let Some(fields) = input.as_object_mut() {
+            fields.insert("k".to_owned(), serde_json::json!("apply"));
+        }
         update.start(&mut state.processes);
         let report = update.report();
         state.update = Some(update);
-        self.settle(&mut state);
+        self.settle(&mut state, input);
         Ok(report)
     }
 
@@ -254,12 +336,19 @@ impl Updater {
         let State {
             processes, update, ..
         } = &mut *state;
+        let events = processes.events();
+        let input = (!events.is_empty()).then(|| {
+            serde_json::json!({
+                "k": "advance",
+                "events": events.iter().map(trace::event).collect::<Vec<_>>(),
+            })
+        });
         match update.as_mut() {
-            Some(update) => update.advance(processes),
+            Some(update) => update.advance(processes, events),
             // A start that asks for room with no update in flight is no target beside a serving
             // epoch: it is told no room is made, and fails as it would for want of room.
             None => {
-                for event in processes.events() {
+                for event in events {
                     if let crate::supervision::processes::Event::Report {
                         host,
                         generation,
@@ -275,14 +364,27 @@ impl Updater {
                 }
             }
         }
-        self.settle(&mut state);
+        match input {
+            Some(input) => self.settle(&mut state, input),
+            None => self.publish(&mut state),
+        }
     }
 
-    /// Publishes the phases the update entered, and frees the slot of one
-    /// that ended: its report stays as the last update's, a rollback marks
-    /// its target unavailable, and the epochs it dropped wait for the next
-    /// claim.
-    fn settle(&self, state: &mut State) {
+    /// Frees the slot of an update that ended (its report stays as the last update's, a rollback
+    /// marks its target unavailable, and the epochs it dropped wait for the next claim), records
+    /// `input` in the trace, and publishes the phases the update entered.
+    fn settle(&self, state: &mut State, input: serde_json::Value) {
+        let ended = self.free(state);
+        self.record(state, input);
+        if let Some(ended) = ended {
+            self.publish_ended(ended);
+        } else {
+            self.publish(state);
+        }
+    }
+
+    /// Publishes the phases the update in flight entered.
+    fn publish(&self, state: &mut State) {
         let Some(update) = state.update.as_mut() else {
             return;
         };
@@ -304,14 +406,39 @@ impl Updater {
                 },
             });
         }
-        if !phase.ended() {
-            self.phase.send_replace(Some((number, phase)));
-            return;
-        }
+        self.phase.send_replace(Some((number, phase)));
+    }
 
-        let Some(update) = state.update.take() else {
-            return;
-        };
+    /// Publishes the phases an update entered up to its end, which `free` took from it.
+    fn publish_ended(&self, (number, report, entered, rooms): Ended) {
+        for wanted in rooms {
+            let _ = self.rooms.send(wanted);
+        }
+        for phase in entered {
+            let _ = self.transitions.send(Transition {
+                update: number,
+                phase,
+                report: UpdateReport {
+                    phase,
+                    ..report.clone()
+                },
+            });
+        }
+        self.phase.send_replace(None);
+    }
+
+    /// Frees the slot of the update in flight once it ended, and returns what is left to publish
+    /// of it; `None` while it runs, or when none is in flight.
+    fn free(&self, state: &mut State) -> Option<Ended> {
+        let phase = state.update.as_ref()?.phase();
+        if !phase.ended() {
+            return None;
+        }
+        let mut update = state.update.take()?;
+        let rooms = update.take_room_wanted();
+        let entered = update.take_entered();
+        let number = update.number();
+        let report = state.completed(update.report());
         if phase == Phase::RolledBack
             && let Some(failure) = update.failure()
         {
@@ -333,10 +460,10 @@ impl Updater {
             state.ended.pop_front();
         }
         state.ended.push_back((number, phase));
-        state.last = Some(report);
+        state.last = Some(report.clone());
         state.trial = None;
         state.transfers = None;
-        self.phase.send_replace(None);
+        Some((number, report, entered, rooms))
     }
 
     /// Commits the update in flight, and returns it as it stands; `None` when
@@ -351,7 +478,7 @@ impl Updater {
             return None;
         }
         let report = update.report();
-        self.settle(&mut state);
+        self.settle(&mut state, serde_json::json!({"k": "commit"}));
         Some(report)
     }
 
@@ -365,7 +492,7 @@ impl Updater {
         let update = update.as_mut()?;
         update.rollback(processes, failure);
         let report = update.report();
-        self.settle(&mut state);
+        self.settle(&mut state, serde_json::json!({"k": "rollback"}));
         Some(report)
     }
 
@@ -388,7 +515,7 @@ impl Updater {
             .filter(|update| update.number() == number && update.phase() == Phase::Trial)?;
         let failure = trial.as_mut()?.read(counts)?;
         update.rollback(processes, failure.clone());
-        self.settle(&mut state);
+        self.settle(&mut state, serde_json::json!({"k": "threshold"}));
         Some(failure)
     }
 
@@ -426,7 +553,22 @@ impl Updater {
             return false;
         };
         state.trial = Some(begin(switch));
+        self.record(&mut state, serde_json::json!({"k": "begin_trial"}));
         true
+    }
+
+    /// Takes `retire` as epochs earlier updates dropped, which the next epoch update's first
+    /// claim retires.
+    #[cfg(test)]
+    pub(crate) fn seed_retire(&self, retire: &[u64]) {
+        self.lock().retire.extend_from_slice(retire);
+    }
+
+    /// The epochs earlier updates dropped whose storage the next epoch update's first claim
+    /// retires.
+    #[cfg(test)]
+    pub(crate) fn retiring(&self) -> Vec<u64> {
+        self.lock().retire.clone()
     }
 
     /// `steps` holds the serving epoch's steps against their baseline while
@@ -455,7 +597,8 @@ impl Updater {
         if let Some(update) = update.as_mut() {
             update.relaunched(processes, previous, launch);
         }
-        self.settle(&mut state);
+        let input = serde_json::json!({"k": "relaunched", "previous": previous, "launch": launch});
+        self.settle(&mut state, input);
     }
 
     /// Promotes the parked engine of launch generation `generation` on
@@ -468,6 +611,8 @@ impl Updater {
         state
             .processes
             .command(host, generation, update::promote(false, false));
+        let input = serde_json::json!({"k": "promote", "host": host, "launch": generation});
+        self.record(&mut state, input);
     }
 
     /// Why `target` may not be applied without `force`: a rollback marked it
@@ -505,5 +650,7 @@ impl Updater {
     }
 }
 
+#[cfg(test)]
+mod enumeration;
 #[cfg(test)]
 mod tests;

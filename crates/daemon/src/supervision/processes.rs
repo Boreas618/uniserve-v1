@@ -120,6 +120,10 @@ pub(crate) struct Processes {
     /// Events raised here, ahead of the ones still on the link.
     queued: VecDeque<Event>,
     next_request: u64,
+    /// What the daemon sends while a trace of convergence records it
+    /// ([`crate::updates::trace`]): each command, each request with whether the node refused it,
+    /// and each epoch requests are routed to, in the order sent; `None` while nothing records.
+    journal: Option<Vec<serde_json::Value>>,
 }
 
 impl Processes {
@@ -140,6 +144,25 @@ impl Processes {
             stopping: BTreeSet::new(),
             queued: VecDeque::new(),
             next_request: 1,
+            journal: None,
+        }
+    }
+
+    /// Records what is sent from now on until [`Self::sent`] takes it.
+    pub(crate) fn journal(&mut self) {
+        self.journal.get_or_insert_with(Vec::new);
+    }
+
+    /// What was sent since [`Self::journal`], oldest first, which stops the recording; empty when
+    /// nothing recorded.
+    pub(crate) fn sent(&mut self) -> Vec<serde_json::Value> {
+        self.journal.take().unwrap_or_default()
+    }
+
+    /// Records `output` while a trace records what is sent.
+    pub(crate) fn note(&mut self, output: impl FnOnce() -> serde_json::Value) {
+        if let Some(journal) = self.journal.as_mut() {
+            journal.push(output());
         }
     }
 
@@ -312,7 +335,24 @@ impl Processes {
             epoch,
             retire: retire.to_vec(),
             release: release.to_vec(),
-        }))?;
+        }));
+        let refused = reply.as_ref().map_or(true, |reply| !reply.error.is_empty());
+        self.note(|| {
+            let epochs = |epochs: &[u64]| {
+                let mut epochs = epochs.to_vec();
+                epochs.sort_unstable();
+                epochs.dedup();
+                epochs
+            };
+            serde_json::json!({
+                "k": "claim", "host": host, "epoch": epoch,
+                "scopes": crate::updates::trace::scopes(scopes),
+                "retire": epochs(retire),
+                "release": crate::updates::trace::scopes(release),
+                "refused": refused,
+            })
+        });
+        let reply = reply?;
         if reply.error.is_empty() {
             Ok(())
         } else {
@@ -330,7 +370,18 @@ impl Processes {
                 deployment: self.deployment.clone(),
                 epochs: epochs.to_vec(),
             },
-        ))?;
+        ));
+        let published = matches!(
+            &reply,
+            Ok(reply) if reply.error.is_empty()
+                && matches!(reply.kind, Some(process::reply::Kind::EpochsPublished(_)))
+        );
+        for epoch in epochs {
+            self.note(|| {
+                serde_json::json!({"k": "publish", "host": host, "epoch": epoch, "refused": !published})
+            });
+        }
+        let reply = reply?;
         if !reply.error.is_empty() {
             return Err(reply.error);
         }
@@ -376,7 +427,16 @@ impl Processes {
             },
         );
 
-        let reply = self.request(process::request::Kind::Spawn(spawn))?;
+        let reply = self.request(process::request::Kind::Spawn(spawn));
+        let spawned = matches!(
+            &reply,
+            Ok(reply) if reply.error.is_empty()
+                && matches!(reply.kind, Some(process::reply::Kind::Spawned(_)))
+        );
+        self.note(|| serde_json::json!({"k": "spawn", "launch": generation, "refused": !spawned}));
+        let reply = reply.inspect_err(|_| {
+            self.launches.remove(&generation);
+        })?;
         if !reply.error.is_empty() {
             self.launches.remove(&generation);
             return Err(reply.error);
@@ -405,6 +465,7 @@ impl Processes {
                     .map(|(generation, _)| *generation),
             );
         }
+        self.note(|| serde_json::json!({"k": "stop", "launch": generation.unwrap_or(0)}));
         let reply = self.request(process::request::Kind::Stop(process::Stop {
             group: group.to_owned(),
             generation,
@@ -423,6 +484,7 @@ impl Processes {
         if launch.host != host {
             return;
         }
+        self.note(|| crate::updates::trace::command_of(generation, &command));
         if let Err(error) = self.link.commands.send(generation, command) {
             tracing::warn!(%host, generation, %error, "a command did not reach the engine");
         }
@@ -444,6 +506,7 @@ impl Processes {
     /// States that `epoch` serves from now on: the record every request path of this daemon
     /// follows.
     pub(crate) fn serve(&mut self, epoch: u64) {
+        self.note(|| serde_json::json!({"k": "serve", "epoch": epoch}));
         self.epochs.announce_serve(epoch);
     }
 
@@ -462,7 +525,18 @@ impl Processes {
             epochs: vec![epoch],
             to_host,
             cache_keys: Vec::new(),
-        }))?;
+        }));
+        let kept = matches!(
+            &reply,
+            Ok(reply) if reply.error.is_empty()
+                && matches!(reply.kind, Some(process::reply::Kind::WeightsKept(_)))
+        );
+        self.note(|| {
+            serde_json::json!({
+                "k": "keep", "host": host, "epoch": epoch, "toHost": to_host, "refused": !kept,
+            })
+        });
+        let reply = reply?;
         if !reply.error.is_empty() {
             return Err(reply.error);
         }

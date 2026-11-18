@@ -23,6 +23,7 @@
 //! user's session.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use anyhow::{Context as _, ensure};
@@ -116,6 +117,9 @@ pub struct Stored {
 #[derive(Debug)]
 pub struct Revisions {
     root: PathBuf,
+    /// The trace of convergence each change of the revisions is recorded in, once one is attached
+    /// ([`Self::trace_to`]).
+    trace: OnceLock<Arc<crate::updates::trace::Trace>>,
 }
 
 /// The persistent state directory of `deployment` on this node: `uniserve/deployments/<name>`
@@ -146,7 +150,56 @@ impl Revisions {
             .with_context(|| format!("creating the state directory {}", root.display()))?;
         std::fs::create_dir_all(root.join(PROGRAM_STATE))
             .with_context(|| format!("creating the state directory {}", root.display()))?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            trace: OnceLock::new(),
+        })
+    }
+
+    /// Records every change of the revisions from now on in `trace`, starting with the
+    /// revisions as they are; a trace attached already stays.
+    pub(crate) fn trace_to(&self, trace: Arc<crate::updates::trace::Trace>) {
+        if self.trace.set(trace).is_ok() {
+            self.traced(serde_json::json!({"k": "open"}));
+        }
+    }
+
+    /// Records that a start brings up revision `number`, the current one, with the lock its
+    /// apply fixed (`locked`), or resolving its modules again without one.
+    pub(crate) fn started(&self, number: u64, locked: bool) {
+        self.traced(serde_json::json!({"k": "start", "rev": number, "locked": locked}));
+    }
+
+    /// The revisions in the terms of the convergence model (`tools/verification/convergence`,
+    /// `cur` and `revs` of `Updater.tla`): the revision `current` names (0 for none), and each
+    /// stored revision's result and whether its lock is written.
+    fn model(&self) -> anyhow::Result<serde_json::Value> {
+        let mut revisions = serde_json::Map::new();
+        for number in self.numbers()? {
+            let result = match self.record(number)?.result {
+                Outcome::Converging => "converging",
+                Outcome::Converged => "converged",
+                Outcome::RolledBack => "rolled_back",
+                Outcome::Abandoned => "abandoned",
+            };
+            let locked = self.path(number).join(LOCK).is_file();
+            revisions.insert(
+                number.to_string(),
+                serde_json::json!({"result": result, "locked": locked}),
+            );
+        }
+        Ok(serde_json::json!({"cur": self.current()?.unwrap_or(0), "revs": revisions}))
+    }
+
+    /// Records `input` in the trace with the revisions it left; nothing without a trace.
+    fn traced(&self, input: serde_json::Value) {
+        let Some(trace) = self.trace.get() else {
+            return;
+        };
+        match self.model() {
+            Ok(revisions) => trace.record(&serde_json::json!({"input": input, "revisions": revisions})),
+            Err(error) => tracing::warn!("the convergence trace could not read the revisions: {error:#}"),
+        }
     }
 
     /// Records every revision that never got a result as abandoned: it was converging when its
@@ -165,6 +218,7 @@ impl Revisions {
                 self.write_record(&record)?;
             }
         }
+        self.traced(serde_json::json!({"k": "abandon"}));
         Ok(())
     }
 
@@ -328,6 +382,7 @@ impl Revisions {
         std::fs::rename(&staging, &path)
             .with_context(|| format!("renaming {} into place", staging.display()))?;
         sync_directory(&self.root.join(REVISIONS))?;
+        self.traced(serde_json::json!({"k": "begin", "rev": number}));
         Ok(number)
     }
 
@@ -339,7 +394,9 @@ impl Revisions {
     /// Fails when the lock cannot be written.
     pub fn lock(&self, number: u64, modules: &ModuleSet) -> anyhow::Result<()> {
         let text = toml::to_string_pretty(modules).context("printing the lock")?;
-        write_synced(&self.path(number).join(LOCK), text.as_bytes())
+        write_synced(&self.path(number).join(LOCK), text.as_bytes())?;
+        self.traced(serde_json::json!({"k": "lock", "rev": number}));
+        Ok(())
     }
 
     /// Records that the deployment converged to revision `number` after `seconds`, and makes it
@@ -365,7 +422,9 @@ impl Revisions {
         std::fs::rename(&staging, self.root.join(CURRENT))
             .with_context(|| format!("replacing {}", self.root.join(CURRENT).display()))?;
         sync_directory(&self.root)?;
-        self.prune(kept)
+        self.prune(kept)?;
+        self.traced(serde_json::json!({"k": "converged", "rev": number}));
+        Ok(())
     }
 
     /// Records that revision `number`'s change ended as `outcome` after `seconds`, for
@@ -385,7 +444,15 @@ impl Revisions {
         record.result = outcome;
         record.reason = Some(reason);
         record.seconds = Some(seconds);
-        self.write_record(&record)
+        self.write_record(&record)?;
+        let outcome = match outcome {
+            Outcome::Converging => "converging",
+            Outcome::Converged => "converged",
+            Outcome::RolledBack => "rolled_back",
+            Outcome::Abandoned => "abandoned",
+        };
+        self.traced(serde_json::json!({"k": "ended", "rev": number, "outcome": outcome}));
+        Ok(())
     }
 
     /// Removes the revisions older than the newest `kept`, beside `current` and every revision

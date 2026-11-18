@@ -719,6 +719,11 @@ pub struct UpdateConfig {
     /// engine promoted before it, after which it ends the ones still running
     /// as migratable: it bounds the time two epochs share each GPU.
     pub drain_s: f64,
+    /// A directory the leader's daemon records its trace of convergence in: every input its
+    /// updater and the deployment's revisions act on, with what it sent and the state it left,
+    /// one file per daemon process (`crate::updates::trace`), which
+    /// `tools/verification/convergence` checks against its model. Unset, nothing is recorded.
+    pub trace: Option<PathBuf>,
 }
 
 /// The default `update_config.trial`: half a minute of serving on the new, within which a fault
@@ -748,6 +753,7 @@ impl Default for UpdateConfig {
             baseline: BASELINE,
             baseline_batches: BASELINE_BATCHES,
             drain_s: DRAIN_S,
+            trace: None,
         }
     }
 }
