@@ -48,6 +48,7 @@ members = [
     "crates/testkit",
     "crates/uniserve",
     "crates/uniserve/macros",
+    "packages/qwen3",
     "tools/eval",
     "tools/profile",
 ]

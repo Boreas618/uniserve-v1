@@ -373,7 +373,7 @@ impl Leader {
         {
             Effect::Generation
         } else {
-            return self.record_pins(target, &current, stated, revision).await;
+            return Box::pin(self.record_pins(target, &current, stated, revision)).await;
         };
         if !force && let Some(mark) = self.updates.unavailable(&next) {
             return Err(UpdateError::Refused(format!(

@@ -30,6 +30,7 @@ pub mod batch;
 pub mod executor;
 pub mod memory;
 pub mod modules;
+mod package;
 mod parallel;
 mod process;
 mod profiling;

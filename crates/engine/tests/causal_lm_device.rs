@@ -1014,6 +1014,7 @@ fn options(decode: &[u32], prefill: &[u32], candidates: u32, drafts: u32) -> Gra
         buckets: Buckets::causal_lm(decode, prefill, true),
         candidates,
         drafts,
+        package: None,
     }
 }
 

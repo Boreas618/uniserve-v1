@@ -1,6 +1,7 @@
-//! The model a kernel generation of other drafts serves its shapes with (`docs/admin.md`,
-//! "Updates"): the serving checkpoint loaded again beside the weights that serve, at the
-//! generation's drafts, with its drafter loaded for drafts above zero or released for none.
+//! The model a kernel generation of other drafts or of another deployment module serves its
+//! shapes with (`docs/admin.md`, "Updates"): the serving checkpoint loaded again beside the
+//! weights that serve, at the generation's drafts, with its drafter loaded for drafts above zero
+//! or released for none, or opened in the generation's module.
 //!
 //! A rank's model loads its drafter only when the deployment speculates
 //! (`nn::family::TextPlacement::drafter`), and a model whose layers keep a recurrent state lays
@@ -29,6 +30,7 @@ use service::lock;
 
 use super::{Target, WeightBinding};
 use crate::memory::reload::MetaWeights;
+use crate::runner::GraphOptions;
 use crate::worker::{Error, Result, Worker};
 
 /// The model a kernel generation serves a rank's shapes with, loaded over meta weights, and the
@@ -52,17 +54,20 @@ pub(super) struct Drafting {
 }
 
 impl WeightBinding {
-    /// Whether a kernel generation that drafts `drafts` tokens a step serves its shapes with a
-    /// model other than the serving one: its drafts differ from the serving ones, which load or
-    /// release the drafter and lay the model's recurrent state out (module documentation).
-    pub(crate) fn loads_model(&self, drafts: u32) -> bool {
-        lock(&self.target).drafts != drafts
+    /// Whether a kernel generation of `options` serves its shapes with a model other than the
+    /// serving one: its drafts differ from the serving ones, which load or release the drafter
+    /// and lay the model's recurrent state out, or it names another deployment module, whose
+    /// model computes another forward (module documentation).
+    pub(crate) fn loads_model(&self, options: &GraphOptions) -> bool {
+        let target = lock(&self.target);
+        target.drafts != options.drafts || target.package != options.package
     }
 
-    /// The target the ranks serve, at `drafts`.
-    fn drafting(&self, drafts: u32) -> Target {
+    /// The target the ranks serve, at the drafts and the module of `options`.
+    fn drafting(&self, options: &GraphOptions) -> Target {
         Target {
-            drafts,
+            drafts: options.drafts,
+            package: options.package.clone(),
             ..self.target()
         }
     }
@@ -77,8 +82,8 @@ impl WeightBinding {
         })
     }
 
-    /// For each of `workers`, in their order, the model a kernel generation that drafts `drafts`
-    /// tokens a step serves its shapes with, loaded over meta weights, and the device bytes the
+    /// For each of `workers`, in their order, the model a kernel generation of `options` serves
+    /// its shapes with, loaded over meta weights, and the device bytes the
     /// weights its load adds to the rank's take ([`crate::memory::weights::WeightStore::added_bytes`]);
     /// `None` for a worker of no text rank of this process, and for every worker when the
     /// generation serves the serving model ([`Self::loads_model`]).
@@ -90,12 +95,12 @@ impl WeightBinding {
     pub(crate) fn meta_models(
         &self,
         workers: &[Arc<Worker>],
-        drafts: u32,
+        options: &GraphOptions,
     ) -> Result<Vec<Option<MetaModel>>> {
-        if !self.loads_model(drafts) {
+        if !self.loads_model(options) {
             return Ok(vec![None; workers.len()]);
         }
-        let target = self.drafting(drafts);
+        let target = self.drafting(options);
 
         workers
             .iter()
@@ -123,7 +128,7 @@ impl WeightBinding {
     }
 
     /// Loads, on each rank of this process whose worker is one of `workers`, the model kernel
-    /// generation `generation`, which drafts `drafts` tokens a step, serves its shapes with,
+    /// generation `generation` of `options` serves its shapes with,
     /// through the rank's store beside the weights that serve, and returns each worker's, in
     /// their order (`None` as [`Self::meta_models`] states it). The generation's commit or its
     /// release ends what the loads published.
@@ -136,9 +141,9 @@ impl WeightBinding {
         &self,
         workers: &[Arc<Worker>],
         generation: u64,
-        drafts: u32,
+        options: &GraphOptions,
     ) -> Result<Vec<Option<Arc<dyn TextModel>>>> {
-        if !self.loads_model(drafts) {
+        if !self.loads_model(options) {
             return Ok(vec![None; workers.len()]);
         }
         let mut held = lock(&self.models);
@@ -149,7 +154,7 @@ impl WeightBinding {
                 "another generation's models are held"
             }));
         }
-        let target = self.drafting(drafts);
+        let target = self.drafting(options);
 
         let mut drafting = Drafting {
             generation,

@@ -586,6 +586,10 @@ pub(crate) fn post_json(path: &str, body: &serde_json::Value) -> Request<Body> {
 /// node (boxed, as a request is far larger than a command), or a command it sent the engine of a
 /// launch generation.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a command is held as the engine received it, which the tests match on"
+)]
 pub(crate) enum Seen {
     Request(Box<proto::process::request::Kind>),
     Command(u64, proto::process::command::Kind),

@@ -17,6 +17,15 @@ pub enum DType {
 }
 
 impl DType {
+    /// The bytes of one element.
+    pub fn size(self) -> usize {
+        match self {
+            Self::Fp8 | Self::U8 => 1,
+            Self::Bf16 | Self::F16 => 2,
+            Self::F32 | Self::I32 | Self::U32 => 4,
+        }
+    }
+
     /// The type's name as a key path writes it.
     pub fn name(self) -> &'static str {
         match self {

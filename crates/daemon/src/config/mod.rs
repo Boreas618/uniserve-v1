@@ -122,6 +122,7 @@ impl Config {
             quantization: Every,
             mm_processor_kwargs: Every,
             kernels: Every,
+            package: Every,
             build_config: Every,
             executable: Every,
             max_running_requests: Every,
@@ -311,6 +312,15 @@ pub struct Config {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     #[reload(generation)]
     pub kernels: proto::module::Kernels,
+    /// The deployment's root crate (`package`), by its absolute directory: a program whose
+    /// `main` registers the packages the deployment is composed of. The engines build it into
+    /// the deployment's module, and a model it registers for the checkpoint's architecture
+    /// serves in place of the engine's own family of it. A change to another crate is a kernel
+    /// generation: the serving engines open the model in the new module beside the serving
+    /// one, capture every graph with it, and switch to it whole at a step boundary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[reload(generation)]
+    pub package: Option<PathBuf>,
     /// The deployment's Build Server on each node (`build_config`): the settings the node's
     /// daemon starts it with, which prepares the epochs' modules (§5.1, §6.3) in the
     /// deployment's own directories. The daemon reads it alone: a change of it is a hot restart,
@@ -491,6 +501,7 @@ impl Default for Config {
             quantization: proto::config::Quantization::default(),
             mm_processor_kwargs: serde_json::Map::new(),
             kernels: std::collections::BTreeMap::new(),
+            package: None,
             build_config: build_server::command::Settings::default(),
             executable: None,
             max_running_requests: positive(128),
@@ -812,6 +823,10 @@ impl Config {
             video: self.video_config.clone(),
             profiling: self.profiling_config.clone(),
             kv_events: self.kv_events_config.clone(),
+            package: self
+                .package
+                .as_ref()
+                .map(|package| package.to_string_lossy().into_owned()),
         })
     }
 
@@ -888,6 +903,13 @@ impl Config {
     /// table's operators are ones the deployment's engine launches is the engine revision's to
     /// state, which the apply fixes (`engine::control::with_store_modules`), not this build's.
     pub fn validate(&self, stated: &Stated) -> anyhow::Result<()> {
+        if let Some(package) = &self.package {
+            anyhow::ensure!(
+                package.is_absolute(),
+                "`package` names the deployment's root crate by an absolute directory, not {}",
+                package.display()
+            );
+        }
         anyhow::ensure!(
             self.states_model(),
             "the package names no model: set `model` or `model_dir` in its `config.toml`"

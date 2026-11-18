@@ -29,6 +29,11 @@ impl Embedding {
         })
     }
 
+    /// The element type of the table, which the embeddings take.
+    pub fn dtype(&self) -> DType {
+        self.table.dtype()
+    }
+
     /// The rows of `ids`, `[tokens, hidden]` in the table's element type.
     pub fn forward(&self, ids: &Tensor) -> Result<Tensor> {
         let mut out = Tensor::temporary(&[ids.len(), self.table.width()], self.table.dtype());
@@ -171,7 +176,7 @@ impl Rotary {
     }
 }
 
-/// The shape of an attention's heads on this rank.
+/// The shape of an attention's heads on this rank, and the most keys a row reads.
 #[derive(Clone, Copy, Debug)]
 pub struct Heads {
     /// Query heads.
@@ -180,6 +185,8 @@ pub struct Heads {
     pub kv_heads: usize,
     /// Channels of one head.
     pub head_dim: usize,
+    /// The context length the model was built for (`max_position_embeddings`).
+    pub max_kv_len: usize,
 }
 
 /// Causal self-attention whose keys and values are a request's appended context: separate
@@ -232,6 +239,7 @@ impl Attention {
             heads,
             kv_heads,
             head_dim,
+            max_kv_len,
         } = self.heads;
 
         let mut query = self.query.forward(x)?.reshape(&[tokens, heads, head_dim])?;
@@ -265,6 +273,7 @@ impl Attention {
             present,
             layer,
             scale: self.scale,
+            max_kv_len,
             out: &mut attended,
         })?;
         drop((query, key, value));
