@@ -129,7 +129,7 @@ VARIABLES
     ver,      \* the version of the declaration the serving packages make
     faults, moves, preempts,
     ever,     \* every token prefix some request committed (history)
-    seen      \* the behaviours reached (history, for the witnesses)
+    seen      \* the behaviours reached, some by request (history, for the witnesses)
 
 vars == <<phase, rec, n, grp, tab, live, step, bstate, bkey, bval, bgrp, ver,
           faults, moves, preempts, ever, seen>>
@@ -423,8 +423,8 @@ Commit(r) ==
               \cup (IF done THEN {"done"} ELSE {})
               \cup (IF \E c \in Appended, k \in Indices : unheld(c, k) THEN {"window"} ELSE {})
               \cup (IF \E c \in Appended, k \in Indices : dup(c, k) THEN {"deduplicated"} ELSE {})
-              \cup (IF "moved" \in seen THEN {"movedCommit"} ELSE {})
-              \cup (IF "faultKept" \in seen THEN {"faultCommit"} ELSE {})
+              \cup (IF ("moved" \o r) \in seen THEN {"movedCommit"} ELSE {})
+              \cup (IF ("faultKept" \o r) \in seen THEN {"faultCommit"} ELSE {})
     /\ UNCHANGED <<grp, ver, faults, moves, preempts>>
 
 (***************************************************************************)
@@ -491,7 +491,7 @@ Fault ==
     /\ n' = [r \in Requests |-> IF r \in invalid THEN 0 ELSE n[r]]
     /\ step' = [r \in Requests |-> IF r \in lost THEN NoStep ELSE step[r]]
     /\ faults' = faults + 1
-    /\ seen' = seen \cup (IF \E r \in kept : n[r] > 0 THEN {"faultKept"} ELSE {})
+    /\ seen' = seen \cup {("faultKept" \o r) : r \in {r \in kept : n[r] > 0}}
     /\ UNCHANGED <<rec, grp, ver, moves, preempts, ever>>
 
 \* The deployment's packages are replaced at a step boundary by ones whose
@@ -551,7 +551,7 @@ Move(r, g2) ==
                    /\ bgrp' = [b \in Blocks |-> IF isNew(b) THEN g2
                                   ELSE IF b \in S THEN None ELSE bgrp[b]]
             /\ UNCHANGED <<phase, n>>
-            /\ seen' = seen \cup (IF n[r] > 0 THEN {"moved"} ELSE {})
+            /\ seen' = seen \cup (IF n[r] > 0 THEN {("moved" \o r)} ELSE {})
     /\ UNCHANGED <<rec, step, ver, faults, preempts, ever>>
 
 (***************************************************************************)

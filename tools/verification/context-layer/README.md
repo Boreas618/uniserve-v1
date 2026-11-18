@@ -44,6 +44,21 @@ The model of the context layer of `specs/design.md` §6.2 to §6.4: the operatio
 | `MC_Window` | A sliding-window context (two positions) beside one declared `content`; two requests of different prefixes; a lost step and a preemption |
 | `MC_Content` | One context declared `content` alone; two requests of different prefixes whose blocks share inputs |
 | `MC_Handoff` | The hybrid declaration, one request, two groups, up to two changes of group, a lost step |
+| `MC_Groups` | The hybrid declaration, two requests whose prompts share a block, each on a group of its own, one change of group: the blocks a request brings meet those the other published there |
+
+## The model's actions in the tree
+
+| Action | Where the tree performs it |
+| --- | --- |
+| `Admit` | The scheduler's admission: the deepest boundary every class accepts (`crates/engine/src/scheduler/kv/tables.rs`, `lookup`, `admission_requests`), a recurrent state restored from the checkpoint its prefix ends at (`restored`, `holds_state`) |
+| `Pick` | The blocks of a call's positions (`first_call_asks`, `units_asked`), allocated by the buffer pool (`Allocate`) |
+| `Forward` | The runner's forward over the slot's tables and the live state (`crates/engine/src/runner/causal_lm.rs`) |
+| `Commit` | `commit_filled` and `give_up_behind` (`tables.rs`): full blocks and the checkpoint the call kept published under their keys, what left a window released; a verification's accepted tokens alone advance the recurrent state |
+| `Preempt` | `Victim::Request`: the request ends as migratable and is submitted again with its tokens (`crates/engine/src/scheduler/schedule.rs`, `preempt`) |
+| `Reclaim` | `Victim::Block`: a block of the shortage's blocks, evicted by key only while no request holds it (`Kv::blocks`, `Kv::victim`, `crates/engine/src/scheduler/kv/cache.rs`) |
+| `Fault` | A scheduling policy that traps is instantiated again and its requests keep their blocks (`policy_failed`); a lost engine ends its requests as migratable, which resume from what they committed |
+| `Replace` | A generation or an epoch whose layout differs: its requests look their prefix up by the new keys (`crates/storage/src/key.rs` roots a key at the weights' and layout's seed) |
+| `Move` | The handoff: `Lend` of the prefill's owner, `Import` of its pages and of its state's checkpoint into the decode's owner (`crates/engine/src/scheduler/kv/handoff.rs`, `crates/storage-server/src/sessions/imports.rs`) |
 
 ## Running the checks
 
@@ -55,14 +70,14 @@ HAZARDS=KeepLive tools/verification/context-layer/scripts/tlc.sh MC_Hybrid
 ONLY="NoSnapshotHit" tools/verification/context-layer/scripts/tlc.sh MC_Hybrid
 ```
 
-The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21, in `TLA_TOOLS` (default `/workspace/dev/tools/tla`). `TLC_WORKERS` and `TLC_HEAP` set TLC's workers and Java heap (defaults 32 and 32g); TLC's states and logs go to `$TLC_LOGS`, by default `artifacts/verification/context-layer/` under the repository, and the states are removed when a run ends. The whole suite takes under two minutes on 64 cores.
+The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21, in `TLA_TOOLS` (default `/workspace/dev/tools/tla`). `TLC_WORKERS` and `TLC_HEAP` set TLC's workers and Java heap (defaults 32 and 32g); TLC's states and logs go to `$TLC_LOGS`, by default `artifacts/verification/context-layer/` under the repository, and the states are removed when a run ends. The whole suite takes about 11 minutes on 64 cores, `MC_Groups` the longest.
 
 ## What is established
 
 Terms. Checked: no violation in a complete search of a stated configuration. Nothing in this model is proved. `log.md` holds each claim's runs and figures.
 
-- **Checked (TLC).** Every invariant and both action properties hold in `MC_Text` (744,147 distinct states), `MC_Hybrid` (488,086), `MC_Window` (29,640), `MC_Handoff` (9,636) and `MC_Content` (622) (`log.md` entries 2 and 3).
-- **Each guard is needed.** Each hazard violates the property stated for it (entry 3).
-- **Not vacuous.** Every witness is violated: a request maps another's blocks by prefix and by content alone, starts an overwritten value from a snapshot, has a draft rejected, deduplicates a filled block, keeps its positions over a lost step and commits after it, commits after a change of group, and reaches its length; a block nobody holds is reclaimed; a window drops positions; the declaration changes.
+- **Checked (TLC).** Every invariant and both action properties hold in `MC_Text` (1,340,658 distinct states), `MC_Hybrid` (729,773), `MC_Groups` (58,727), `MC_Window` (41,125), `MC_Handoff` (9,636) and `MC_Content` (622) (`log.md` entry 6, the whole suite).
+- **Each guard is needed.** Each hazard violates the property stated for it (entries 3 and 6).
+- **Not vacuous.** Every witness is violated: a request maps another's blocks by prefix and by content alone, starts an overwritten value from a snapshot, has a draft rejected, deduplicates a filled block, keeps its positions over a lost step and commits after it, commits after its own change of group, and reaches its length; a block nobody holds is reclaimed; a window drops positions; the declaration changes.
 - **Abstracted.** The buffer pool is its contract: P1 to P3 of `tools/verification/buffer-pool` (one holder of a private block, a block committed only after the batch that wrote it, conservation of units) are what the model takes as atomic allocation, release and copy; the stamps, deferred work, tiers, regions, trial and the transfer of a move are that model's. Snapshots are taken at the deepest boundary a step commits, one per step. A lost step's overwritten value is invalid as a whole and the request starts again from what it can map; a request whose contexts are all appended loses only the positions it was given.
 - **Not established.** The implementation against this model: no trace of the context layer is checked against it. Liveness is not stated.

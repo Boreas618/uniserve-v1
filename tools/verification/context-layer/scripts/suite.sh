@@ -13,7 +13,7 @@ results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design, each searched completely, with the TLC
 # workers each takes.
-design="MC_Text:16 MC_Hybrid:16 MC_Window:8 MC_Content:4 MC_Handoff:8"
+design="MC_Text:16 MC_Hybrid:16 MC_Window:8 MC_Content:4 MC_Handoff:8 MC_Groups:32"
 
 # configuration, hazard switched on, the properties one of which is reported.
 hazards="
@@ -37,6 +37,7 @@ MC_Hybrid NoSnapshotHit NoFaultCommit
 MC_Window NoWindow NoHit
 MC_Content NoHit
 MC_Handoff NoMovedCommit
+MC_Groups NoMovedCommit
 "
 
 # Runs one configuration and records whether it ended as `expected`: "none" for
