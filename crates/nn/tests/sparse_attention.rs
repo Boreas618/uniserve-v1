@@ -657,7 +657,10 @@ fn an_attend_prepares_scores_selects_attends_and_compresses() {
             "vsa_add_gated_tiles",
         ]
     );
-    assert_eq!(launches[3].1, "sparse_attention");
+    assert_eq!(
+        launches[3].1,
+        "block_64_dtype_bf16_output_bf16_head_dim_128_lse_false"
+    );
 
     // Rows that are not whole tiles are refused before any launch.
     let (ragged, Recording { launches, .. }) = record(&[], || attend(rows + 1));
