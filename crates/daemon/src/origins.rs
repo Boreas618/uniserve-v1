@@ -91,12 +91,7 @@ impl Origins {
 
 /// Every package of `modules` a replica runs, with the interface it fills.
 fn packages(modules: &ModuleSet) -> impl Iterator<Item = (&str, &PackageRevision)> {
-    [
-        (proto::module::ENGINE, &modules.engine),
-        (proto::module::PROGRAM, &modules.policy),
-    ]
-    .into_iter()
-    .chain(
+    std::iter::once((proto::module::PROGRAM, &modules.policy)).chain(
         modules
             .kernels
             .iter()

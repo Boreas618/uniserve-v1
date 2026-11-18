@@ -78,7 +78,6 @@ impl Deployment {
             SERVING,
             EpochRecord {
                 config: serving.engine.clone(),
-                engine: serving.modules.engine.clone(),
                 kernels: serving.modules.kernels.clone(),
                 policy: serving.modules.policy.clone(),
                 processing: serving.modules.processing.clone(),
@@ -290,7 +289,7 @@ impl Deployment {
         targets: Vec<proto::config::EngineArgs>,
         complete: bool,
     ) -> Update {
-        let sides = Sides::of(serving, targets, &self.target.modules);
+        let sides = Sides::of(serving, targets);
         let mut switch = self.switch(Vec::new());
         switch.complete = complete;
         switch.launches = sides

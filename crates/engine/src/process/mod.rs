@@ -503,22 +503,12 @@ impl MainProcess {
     }
 
     /// Relays the start's ask for `devices`'s room to the daemon as `RoomWanted`, its answer to
-    /// go to `answer` once the daemon's `Room` names it. A daemon whose agreed version of the
-    /// engine interface precedes `proto::ROOM` leaves such an ask unanswered, so the start is
-    /// told at once that no room is made, and fails as it fails for want of room otherwise.
+    /// go to `answer` once the daemon's `Room` names it.
     fn want_room(
         &mut self,
         devices: Vec<crate::memory::room::DeviceRoom>,
         answer: Sender<std::result::Result<(), String>>,
     ) {
-        if self.agreed.0 < proto::ROOM {
-            let _ = answer.send(Err(format!(
-                "the daemon speaks version {} of the engine interface, which makes no room for \
-                 a start",
-                self.agreed.0
-            )));
-            return;
-        }
         let id = self.next_room;
         self.next_room += 1;
         tracing::info!(id, devices = ?devices, "the start asks the daemon for room in its GPUs' quotas");

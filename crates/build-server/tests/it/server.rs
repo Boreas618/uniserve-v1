@@ -745,19 +745,6 @@ fn resolve_refuses_a_descriptor_the_revision_does_not_cover() {
     ));
 }
 
-/// An executable that fills a whole interface with one module, built for
-/// the host's platform under the one key.
-const SAMPLER: &str = r#"
-op = "sampler"
-backend = "process"
-interface_version = 1
-
-[source]
-kind = "executable"
-files = ["bin/sampler"]
-binary = "bin/sampler"
-"#;
-
 /// A module set resolves from a store a release shipped: the server serves
 /// the store's package revisions and their modules read-only, selects among
 /// them, builds nothing, writes nothing into the shipped store, and numbers
@@ -767,19 +754,10 @@ fn a_module_set_resolves_from_a_shipped_store() {
     let _exclusive = support::exclusive();
     let temporary = tempfile::tempdir().unwrap();
 
-    // What a release ships: a store build of a kernel key and of a
-    // single-module package.
+    // What a release ships: a store build of a kernel key.
     let shipped = temporary.path().join("shipped");
     let tree = temporary.path().join("kernels");
     package(&tree.join("rms_norm/vendor"));
-    let sampler = temporary.path().join("sampler");
-    write(
-        &sampler,
-        &[
-            ("package.toml", SAMPLER.as_bytes()),
-            ("bin/sampler", b"#!/bin/sh\nexit 0\n"),
-        ],
-    );
     let mut store = support::config(&shipped);
     store.cache = temporary.path().join("cache");
     let failures = build_server::build::build(
@@ -787,7 +765,7 @@ fn a_module_set_resolves_from_a_shipped_store() {
         &tree,
         &[("rms_norm".to_owned(), "dtype_bf16".to_owned())],
         Some(&arch()),
-        std::slice::from_ref(&sampler),
+        &[],
         &mut |_, _, _| {},
     )
     .unwrap();
@@ -817,10 +795,8 @@ fn a_module_set_resolves_from_a_shipped_store() {
             .collect::<Vec<_>>()
     };
     assert_eq!(candidates("rms_norm"), ["vendor 1"]);
-    assert_eq!(candidates("sampler"), ["process 1"]);
 
-    // Each module of the set resolves from the shipped store; nothing is
-    // built.
+    // The set's module resolves from the shipped store; nothing is built.
     let mut progress = Vec::new();
     let kernel = server
         .resolve(
@@ -835,16 +811,7 @@ fn a_module_set_resolves_from_a_shipped_store() {
         support::file_of(&kernel, "module.cubin"),
         support::cubin("dtype_bf16")
     );
-    let executable = server
-        .resolve(
-            "sampler",
-            &support::revision("process", 1),
-            &Target::host(),
-            SINGLE_KEY,
-            &mut |step| progress.push(step),
-        )
-        .expect("the shipped executable resolves");
-    assert!(executable.files[0].path.starts_with(&shipped));
+    assert!(kernel.files[0].path.starts_with(&shipped));
     assert!(progress.is_empty(), "a module the store holds is not built");
 
     // The host's own store root stays empty.

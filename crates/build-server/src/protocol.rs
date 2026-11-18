@@ -13,9 +13,8 @@
 //! Build Server and its clients of one release speak it.
 //!
 //! [`Client`] is the half the daemon and the main process use: the daemon
-//! reads the operators of the engine revision it fixes a module set over from
-//! [`Client::list`] and calls [`Client::prepare`] before a deployment starts
-//! and before an update, and the main process calls [`Client::resolve`] when it
+//! calls [`Client::prepare`] before a deployment starts and before an update,
+//! and the main process calls [`Client::resolve`] when it
 //! starts and when a package revision changes, and [`Client::cover`] to learn
 //! which installed package builds each descriptor key of an operator the
 //! deployment does not name.
@@ -122,8 +121,7 @@ pub struct ModuleFile {
     pub file: std::fs::File,
     /// The file in the server's store. A module is never replaced, so the
     /// path names these bytes for as long as the store holds them: a process
-    /// of the server's host that runs the file as an executable starts it
-    /// from here. A module that is loaded is read from [`Self::file`].
+    /// of the server's host that loads a native library loads it from here.
     pub path: std::path::PathBuf,
 }
 
@@ -144,10 +142,6 @@ pub struct Module {
     /// store recorded them when the module was built. Its loader compares them
     /// with the versions it speaks and refuses a module that shares none.
     pub interface: service::Versions,
-    /// An executable module's entry: the name among [`Self::files`] of the
-    /// executable its process runs as, which the package's manifest names
-    /// (`[source] binary`); `None` for every other form.
-    pub executable: Option<String>,
     /// Where the module's package revision came from: the commit of the tree
     /// it was installed from and whether that tree was clean.
     pub origin: Origin,
@@ -160,11 +154,6 @@ pub struct PackageEntry {
     /// Where the revision's sources came from: the commit of the tree it was installed from and
     /// whether that tree was clean.
     pub origin: Origin,
-    /// The operators whose kernel packages the revision launches, in its vocabulary's order,
-    /// each with the version of its interface the revision launches (`Manifest::operators`): an
-    /// engine revision's, which the daemon fixes an epoch's kernel packages over; empty for every
-    /// other package.
-    pub operators: Vec<crate::manifest::Operator>,
     /// The revision's committed modules.
     pub modules: Vec<ModuleEntry>,
 }
@@ -200,12 +189,11 @@ pub struct CoverRequest {
     /// daemon asks when it fixes a module set.
     pub fixed: Vec<(String, u32)>,
     /// The version of the operator's interface the requester launches: the
-    /// version the engine revision a module set is fixed for states in its
-    /// vocabulary, or the version the engine's own build launches. Only a
-    /// revision that implements it is a candidate, and a revision `pins` or
-    /// `fixed` names of another version is refused. `None` considers every
-    /// revision, for an interface whose packages state no version in their
-    /// manifests (the engine, a program).
+    /// version the build of the daemon and its engines launches
+    /// (`proto::module::operator::version`). Only a revision that implements
+    /// it is a candidate, and a revision `pins` or `fixed` names of another
+    /// version is refused. `None` considers every revision, for an interface
+    /// whose packages state no version in their manifests (a program).
     pub interface_version: Option<u32>,
 }
 
@@ -270,7 +258,6 @@ impl From<ModuleForm> for wire::ModuleForm {
             ModuleForm::Cubin => wire::ModuleForm::Cubin,
             ModuleForm::Native => wire::ModuleForm::Native,
             ModuleForm::Wasm => wire::ModuleForm::Wasm,
-            ModuleForm::Executable => wire::ModuleForm::Executable,
         }
     }
 }
@@ -283,7 +270,6 @@ impl TryFrom<wire::ModuleForm> for ModuleForm {
             wire::ModuleForm::Cubin => Ok(ModuleForm::Cubin),
             wire::ModuleForm::Native => Ok(ModuleForm::Native),
             wire::ModuleForm::Wasm => Ok(ModuleForm::Wasm),
-            wire::ModuleForm::Executable => Ok(ModuleForm::Executable),
             wire::ModuleForm::Unspecified => Err(Error::Protocol("a module has no form".into())),
         }
     }
@@ -672,8 +658,6 @@ impl Client {
                             resolved.interface_oldest,
                             resolved.interface_version,
                         )?,
-                        executable: (!resolved.executable.is_empty())
-                            .then_some(resolved.executable),
                         origin: Origin {
                             commit: resolved.commit,
                             clean: resolved.clean,
@@ -688,8 +672,7 @@ impl Client {
         }
     }
 
-    /// Lists every installed package revision with its origin, the operators it launches and its
-    /// modules.
+    /// Lists every installed package revision with its origin and its modules.
     pub fn list(&mut self) -> Result<Vec<PackageEntry>> {
         self.send(&wire::Request {
             request: Some(wire::request::Request::List(wire::List {})),
@@ -718,28 +701,6 @@ impl Client {
                             )?,
                         });
                     }
-                    // A revision lists the interface version of every operator it names, or of
-                    // none: an engine revision whose vocabulary is of format 1, or any revision a
-                    // Build Server of a build before format 2 lists, states no versions
-                    // (`manifest::VOCABULARY_FORMATS`), and none is assumed for it.
-                    let versioned = !package.interface_versions.is_empty();
-                    let mut operators = Vec::with_capacity(package.operators.len());
-                    for name in package.operators {
-                        let interface_version = match package.interface_versions.get(&name) {
-                            Some(0) | None if versioned => {
-                                return Err(Error::Protocol(format!(
-                                    "the listing of {} {} revision {} states the interface \
-                                     versions of its operators but not a positive one of {name}",
-                                    package.op, package.backend, package.revision
-                                )));
-                            }
-                            version => version.copied(),
-                        };
-                        operators.push(crate::manifest::Operator {
-                            name,
-                            interface_version,
-                        });
-                    }
                     packages.push(PackageEntry {
                         package: Package {
                             op: package.op,
@@ -750,7 +711,6 @@ impl Client {
                             commit: package.commit,
                             clean: package.clean,
                         },
-                        operators,
                         modules,
                     });
                 }

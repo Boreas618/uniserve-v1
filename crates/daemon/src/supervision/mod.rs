@@ -27,10 +27,10 @@ mod supervisor;
 
 pub(crate) use service::{ServiceHandoff, readable};
 
-/// The kernel's name of the executable image this process runs. The servers a daemon starts for
-/// its deployment (the Build Server and the Storage Server) are commands of the running build, so the daemon
-/// starts them from its own image: the path names that image even after the file it was loaded
-/// from is replaced or removed.
+/// The kernel's name of the executable image this process runs. The engines and the servers a
+/// daemon starts for its deployment (the Build Server and the Storage Server) are commands of the
+/// running build, so the daemon starts them from its own image: the path names that image even
+/// after the file it was loaded from is replaced or removed.
 pub(crate) const RUNNING_IMAGE: &str = "/proc/self/exe";
 
 use std::net::IpAddr;
@@ -123,6 +123,10 @@ pub struct DaemonOptions {
     /// (`Config::storage_settings`). The leader gives them to every claim of the
     /// deployment, so the Storage Server a node starts for it serves with them.
     pub storage: storage::Settings,
+    /// The executable image the node's engines run, as its `engine` command
+    /// (`proto::ENGINE_COMMAND`): the running `uniserve`'s own ([`RUNNING_IMAGE`]), so every engine
+    /// a daemon starts runs the build the daemon runs.
+    pub image: PathBuf,
 }
 
 /// The daemon's downward path to the engines its service supervises, and the
@@ -676,6 +680,7 @@ fn local(
                     options.gpus.display()
                 )
             })?,
+            options.image.clone(),
         )
         .context("creating the daemon's lifeline")?
         .with_build_server(options.build_server.clone()),
@@ -891,6 +896,7 @@ mod tests {
                 join_timeout: JOIN_TIMEOUT,
                 build_server: build_server::command::Settings::default(),
                 storage: storage::Settings::default(),
+                image: PathBuf::from(RUNNING_IMAGE),
             },
             join.map(|(listener, _)| listener),
         )
@@ -1002,6 +1008,7 @@ mod tests {
                 join_timeout: JOIN_TIMEOUT,
                 build_server: settings(3),
                 storage: storage::Settings::default(),
+                image: PathBuf::from(RUNNING_IMAGE),
             },
             None,
         )
@@ -1040,7 +1047,6 @@ mod tests {
             arguments: toml::Table::new(),
         };
         let modules = proto::module::ModuleSet {
-            engine: package("uniserve", 3),
             policy: package("fcfs", 2),
             kernels: [(
                 proto::module::ModuleSlot::all("rms_norm"),

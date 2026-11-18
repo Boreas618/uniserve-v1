@@ -8,8 +8,9 @@ while it serves. They share:
   modules' numbers describe one deployment;
 - :func:`derived`, a revision of a serving package that a checked-in
   mutation of ``tests/python/e2e/packages`` declares, and
-  :func:`engine_revision`, a new revision of the tree's engine built at the
-  run's Build Server, which changes an epoch's engine and nothing else;
+  :func:`processing_revision`, a new revision of the tree's processing
+  program built at the run's Build Server, which changes an epoch's request
+  side and nothing it computes;
   :func:`modules`, what that Build Server built;
 - :class:`Stream`, a streamed completion read on a thread of its own that
   wakes its waiters at each frame, so a case acts a number of tokens into a
@@ -85,20 +86,20 @@ def derived(
     )
 
 
-def engine_revision(
+def processing_revision(
     build_server: BuildServer, repository: Path
 ) -> dict[str, Any]:
-    """The options that select a new revision of the tree's engine.
+    """The options that select a new revision of the processing program.
 
-    The revision is installed and its executable built now, at
-    `build_server`. It runs the same code as the serving one under another
-    revision, which is a change of the epoch's engine and of nothing else,
-    and an update to it builds nothing while it prepares: a request started
-    after this still streams when the switch comes.
+    The revision is installed and its module built now, at `build_server`.
+    It runs the same code as the serving one under another revision, which
+    is an epoch that changes nothing the engines compute, and an update to it
+    builds nothing while it prepares: a request started after this still
+    streams when the switch comes.
     """
-    installed = build_server.install(repository / builds.ENGINE_PACKAGE)
+    installed = build_server.install(repository / builds.PROCESSING_PACKAGE)
     build_server.resolve(installed.op, installed.backend, installed.revision)
-    return {"worker_config": {"engine_revision": installed.revision}}
+    return {"worker_config": {"processing_revision": installed.revision}}
 
 
 def listing(uniserve: Path, runtime: Path) -> dict[str, Any]:

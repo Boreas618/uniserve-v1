@@ -75,7 +75,6 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
         arguments: Default::default(),
     };
     let modules = proto::module::ModuleSet {
-        engine: package("uniserve"),
         policy: package("arrival"),
         kernels: Default::default(),
         programs: Default::default(),

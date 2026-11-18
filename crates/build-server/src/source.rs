@@ -1,7 +1,7 @@
 //! A package's source: how its files become a module (design sections 5.2,
 //! 5.3 and 6.2).
 //!
-//! The Build Server drives five kinds of source:
+//! The Build Server drives three kinds of source:
 //!
 //! - [`ModuleSource`]: a Triton, CuTe DSL or CUDA package, compiled through
 //!   the Python environment. The Build Server compiles one descriptor by
@@ -15,11 +15,8 @@
 //!   the server checked. The request is the whole interface; a compilation
 //!   reads no environment variable.
 //! - [`CubinSource`]: a vendor cubin the package carries, stored as it is.
-//! - [`WasmSource`]: a scheduling policy, a crate built for wasm32 from the
-//!   revision's whole-workspace snapshot (`crate::snapshot`).
-//! - [`CargoSource`]: a crate cargo builds to an executable from the
-//!   revision's whole-workspace snapshot, the engine.
-//! - [`ExecutableSource`]: an executable, stored as it is.
+//! - [`WasmSource`]: a program, a crate built for wasm32 from the revision's
+//!   whole-workspace snapshot (`crate::snapshot`).
 //!
 //! A source builds one descriptor into a [`Workspace`] and returns the names
 //! of the files it wrote; the store publishes them (design section 5.3).
@@ -47,48 +44,15 @@ pub const MODULE_SO: &str = "module.so";
 /// section 5.3).
 pub const MODULE_WASM: &str = "module.wasm";
 
-/// The section of a cargo source's executable that states the versions of the
-/// interface it implements: its oldest and its newest, each as four
-/// little-endian bytes, what a build records with the module
-/// ([`stated_interface`]). The executable defines it with
-/// [`crate::interface_section!`], whose section name is this one.
-pub const INTERFACE_SECTION: &str = ".uniserve.interface";
-
-/// Defines the [`INTERFACE_SECTION`] of the executable it expands in: the
-/// window of versions of the interface the executable implements, `$versions`
-/// (a `service::Versions` constant of the interface's owner, such as
-/// `proto::ENGINE_INTERFACE`). A cargo package's build reads it from the
-/// executable it built, so the interface's own constant is the one statement of
-/// the versions its modules record. The section is retained in the executable
-/// whether or not anything reads the static (`#[used]`).
-#[macro_export]
-macro_rules! interface_section {
-    ($versions:expr) => {
-        #[used]
-        #[unsafe(link_section = ".uniserve.interface")]
-        static UNISERVE_INTERFACE_SECTION: [u8; 8] = {
-            let versions: ::service::Versions = $versions;
-            let oldest = u32::to_le_bytes(versions.oldest());
-            let newest = u32::to_le_bytes(versions.newest());
-            [
-                oldest[0], oldest[1], oldest[2], oldest[3], newest[0], newest[1], newest[2],
-                newest[3],
-            ]
-        };
-    };
-}
-
 /// The versions of its interface the module a build of `manifest`'s package
-/// wrote into `workspace` implements: the one the manifest states; for a
+/// wrote into `workspace` implements: the one the manifest states, or, for a
 /// wasm source, the one its program module states in its own section
-/// (`program::kind`); for a cargo source, the window its executable states in
-/// its [`INTERFACE_SECTION`] (the manifest's validation leaves exactly one).
+/// (`program::kind`); the manifest's validation leaves exactly one.
 ///
 /// # Errors
 ///
-/// Why no version was read: the module or executable cannot be read, or
-/// states none there, or states 0 or a window whose oldest lies above its
-/// newest.
+/// Why no version was read: the module cannot be read, or states none, or
+/// states 0.
 pub fn stated_interface(
     manifest: &Manifest,
     workspace: &Path,
@@ -96,45 +60,16 @@ pub fn stated_interface(
     if let Some(version) = manifest.interface_version {
         return Ok(service::Versions::one(version.get()));
     }
-    if manifest.source.kind == SourceKind::Wasm {
-        let bytes = std::fs::read(workspace.join(MODULE_WASM))
-            .map_err(|error| format!("reading the built {MODULE_WASM}: {error}"))?;
-        let (_, version) =
-            program::kind(&bytes).map_err(|error| format!("the built {MODULE_WASM}: {error}"))?;
-        return match version {
-            0 => Err(format!(
-                "the built {MODULE_WASM} states interface version 0; versions start at 1"
-            )),
-            version => Ok(service::Versions::one(version)),
-        };
+    let bytes = std::fs::read(workspace.join(MODULE_WASM))
+        .map_err(|error| format!("reading the built {MODULE_WASM}: {error}"))?;
+    let (_, version) =
+        program::kind(&bytes).map_err(|error| format!("the built {MODULE_WASM}: {error}"))?;
+    match version {
+        0 => Err(format!(
+            "the built {MODULE_WASM} states interface version 0; versions start at 1"
+        )),
+        version => Ok(service::Versions::one(version)),
     }
-
-    let binary = manifest
-        .source
-        .binary
-        .as_deref()
-        .ok_or("the package names no [source] binary")?;
-    let bytes = std::fs::read(workspace.join(binary))
-        .map_err(|error| format!("reading the built {binary}: {error}"))?;
-    let stated = platform::NativeLibrary::section(&bytes, INTERFACE_SECTION)
-        .and_then(|section| <[u8; 8]>::try_from(section).ok())
-        .ok_or_else(|| {
-            format!(
-                "the built {binary} states no interface versions in an eight-byte \
-                 {INTERFACE_SECTION} section (`build_server::interface_section!`)"
-            )
-        })?;
-    let (oldest, newest) = stated.split_at(4);
-    let version = |bytes: &[u8]| u32::from_le_bytes(<[u8; 4]>::try_from(bytes).unwrap_or_default());
-    let (oldest, newest) = (version(oldest), version(newest));
-    service::Versions::stated(oldest, newest)
-        .filter(|_| newest != 0)
-        .ok_or_else(|| {
-            format!(
-                "the built {binary} states interface versions {oldest} to {newest}; versions start \
-             at 1 and a window's oldest lies at or below its newest"
-            )
-        })
 }
 
 /// The file a build's compiler writes its output to, inside the build's
@@ -249,8 +184,6 @@ pub fn open(manifest: &Manifest, root: &Path) -> Box<dyn Source> {
         }
         SourceKind::Cubin => Box::new(CubinSource(package)),
         SourceKind::Wasm => Box::new(WasmSource(package)),
-        SourceKind::Executable => Box::new(ExecutableSource(package)),
-        SourceKind::Cargo => Box::new(CargoSource(package)),
     }
 }
 
@@ -666,43 +599,17 @@ impl Source for CubinSource {
     }
 }
 
-/// An executable, stored as it is (design section 5.1): the package revision
-/// was built with its own toolchain, outside the Build Server, and this source
-/// only publishes the bytes under the revision's path.
-#[derive(Clone, Debug)]
-pub struct ExecutableSource(PackageSource);
-
-impl Source for ExecutableSource {
-    fn build(&self, build: &Build<'_>) -> Result<Vec<String>> {
-        let package = &self.0;
-        let (key, target) = (build.key, build.target);
-        for relative in package.manifest.source.files_for(key) {
-            let source = package.file(&relative);
-            if !source.is_file() {
-                return Err(package.failure(
-                    key,
-                    target,
-                    format!("the package carries no {relative}"),
-                ));
-            }
-            copy_file(&source, &build.workspace.path().join(&relative))?;
-        }
-        package.copy_tuning(key, target, build.workspace)?;
-        collect(build.workspace.path())
-    }
-}
-
-/// A scheduling policy: a crate built for wasm32 from the revision's
-/// whole-workspace snapshot (design section 5.3). The module is the crate's
-/// wasm32 binary, which the engine's wasmtime compiles under its own
-/// configuration when it loads it.
+/// A program: a crate built for wasm32 from the revision's whole-workspace
+/// snapshot (design section 5.3). The module is the crate's wasm32 binary,
+/// which the engine's wasmtime compiles under its own configuration when it
+/// loads it.
 #[derive(Clone, Debug)]
 pub struct WasmSource(PackageSource);
 
 impl Source for WasmSource {
     fn build(&self, build: &Build<'_>) -> Result<Vec<String>> {
         let package = &self.0;
-        let built = cargo_build(package, build, CargoArtifact::Wasm)?;
+        let built = cargo_build(package, build)?;
         let output = build.workspace.path().join(MODULE_WASM);
         copy_file(&built, &output)?;
         let mut files = vec![MODULE_WASM.to_owned()];
@@ -711,54 +618,19 @@ impl Source for WasmSource {
     }
 }
 
-/// A crate cargo builds to an executable from the revision's whole-workspace
-/// snapshot: the engine.
+/// Builds the library of the package's crate of its revision's workspace
+/// snapshot for wasm32 with cargo, and returns the module cargo reports it
+/// wrote.
 ///
 /// The build is `cargo build --release --locked --offline` in the snapshot,
 /// against the registry sources the installation vendored for its lockfile:
-/// no crate is fetched and no version is chosen, so the executable is a
-/// function of the revision and the toolchain. What cargo compiled stays in
-/// the Build Server's cargo target directory, where the next revision finds
-/// the dependencies it shares.
-#[derive(Clone, Debug)]
-pub struct CargoSource(PackageSource);
-
-impl Source for CargoSource {
-    fn build(&self, build: &Build<'_>) -> Result<Vec<String>> {
-        let package = &self.0;
-        let binary = package.manifest.source.binary.as_deref().ok_or_else(|| {
-            package.failure(
-                build.key,
-                build.target,
-                "the package names no [source] binary to build",
-            )
-        })?;
-        let built = cargo_build(package, build, CargoArtifact::Binary(binary))?;
-        copy_file(&built, &build.workspace.path().join(binary))?;
-        package.copy_tuning(build.key, build.target, build.workspace)?;
-        collect(build.workspace.path())
-    }
-}
-
-/// What a cargo build of a package's crate produces.
-enum CargoArtifact<'a> {
-    /// The crate's library for wasm32.
-    Wasm,
-    /// One of the crate's binaries, for this host.
-    Binary(&'a str),
-}
-
-/// Builds the package's crate of its revision's workspace snapshot with cargo,
-/// and returns the artifact cargo reports it wrote.
-///
-/// The crate is the workspace member whose `package.toml` states this
-/// package's operator and backend; the artifact is read from cargo's JSON
-/// messages, not guessed under the target directory.
-fn cargo_build(
-    package: &PackageSource,
-    build: &Build<'_>,
-    artifact: CargoArtifact<'_>,
-) -> Result<PathBuf> {
+/// no crate is fetched and no version is chosen, so the module is a function
+/// of the revision and the toolchain. What cargo compiled stays in the Build
+/// Server's cargo target directory, where the next revision finds the
+/// dependencies it shares. The crate is the workspace member whose
+/// `package.toml` states this package's operator and backend; the module is
+/// read from cargo's JSON messages, not guessed under the target directory.
+fn cargo_build(package: &PackageSource, build: &Build<'_>) -> Result<PathBuf> {
     let (key, target) = (build.key, build.target);
     let log = build_log(build.workspace);
     let workspace = package.root.join(crate::snapshot::WORKSPACE);
@@ -784,15 +656,8 @@ fn cargo_build(
         .arg("--target-dir")
         .arg(build.cache.cargo())
         .arg("--config")
-        .arg(vendor);
-    match artifact {
-        CargoArtifact::Wasm => {
-            command.args(["--lib", "--target", crate::target::WASM]);
-        }
-        CargoArtifact::Binary(binary) => {
-            command.args(["--bin", binary]);
-        }
-    }
+        .arg(vendor)
+        .args(["--lib", "--target", crate::target::WASM]);
     // The messages are cargo's standard output; its standard error, with the
     // compiler's rendered diagnostics, is the build's log.
     let errors = std::fs::File::create(&log)?;
@@ -819,16 +684,13 @@ fn cargo_build(
         .filter(|message| {
             message["reason"] == "compiler-artifact" && message["package_id"] == member.id.as_str()
         })
-        .find_map(|message| match &artifact {
-            CargoArtifact::Wasm => message["filenames"]
+        .find_map(|message| {
+            message["filenames"]
                 .as_array()?
                 .iter()
                 .filter_map(serde_json::Value::as_str)
                 .find(|file| file.ends_with(".wasm"))
-                .map(PathBuf::from),
-            CargoArtifact::Binary(binary) => (message["target"]["name"] == *binary)
-                .then(|| message["executable"].as_str().map(PathBuf::from))
-                .flatten(),
+                .map(PathBuf::from)
         });
     written.ok_or_else(|| {
         package.failure(
@@ -846,51 +708,6 @@ fn cargo_build(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // This test executable states interface versions 6 to 7, as a cargo package's executable
-    // states its own.
-    crate::interface_section!(service::Versions::new(6, 7));
-
-    /// The manifest of a cargo package whose executable is `binary`.
-    fn cargo_manifest(binary: &str) -> Manifest {
-        toml::from_str(&format!(
-            r#"
-op = "engine"
-backend = "test"
-
-[toolchain]
-kind = "cargo"
-
-[module]
-form = "executable"
-
-[source]
-kind = "cargo"
-files = []
-binary = "{binary}"
-"#
-        ))
-        .unwrap()
-    }
-
-    /// The interface versions a cargo package's module records are the window its executable
-    /// states in its interface section, read from the built file; a file that states none is
-    /// refused, naming the section.
-    #[test]
-    fn a_cargo_executable_states_its_interface_versions_in_its_section() {
-        let executable = std::env::current_exe().unwrap();
-        let name = executable.file_name().unwrap().to_str().unwrap();
-        let manifest = cargo_manifest(name);
-        assert_eq!(
-            stated_interface(&manifest, executable.parent().unwrap()),
-            Ok(service::Versions::new(6, 7))
-        );
-
-        let workspace = tempfile::tempdir().unwrap();
-        std::fs::write(workspace.path().join(name), b"not an executable").unwrap();
-        let refused = stated_interface(&manifest, workspace.path()).unwrap_err();
-        assert!(refused.contains(INTERFACE_SECTION), "{refused}");
-    }
 
     /// A vendor package carrying one cubin and one metadata JSON per descriptor, as
     /// `CubinSource` reads it (design 5.3), with or without its metadata.

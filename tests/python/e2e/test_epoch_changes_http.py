@@ -582,14 +582,14 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
         for item in EPOCH_ITEMS:
             assert _epochs_of(quotas, item) == {(serving,)}, quotas
 
-        change = updates.engine_revision(server.build_server, repository)
+        change = updates.processing_revision(server.build_server, repository)
         streaming = Streaming(server)
         streaming.wait_for(EARLY_TOKENS)
         _query_reported(
             server, 0, "the original request's cache query was not reported"
         )
         counters = _counters(server)
-        # A change of the engine alone keeps the layout.
+        # A change of the processing program alone keeps the layout.
         with _on_trial(server, change) as trial:
             streaming.mark()
             assert trial.epoch != serving
@@ -618,8 +618,8 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
         assert _executing(server) == trial.epoch
         configured = admin.policy(server).config["worker_config"]
         assert (
-            configured["engine_revision"]
-            == change["worker_config"]["engine_revision"]
+            configured["processing_revision"]
+            == change["worker_config"]["processing_revision"]
         ), configured
         # The commit released everything only the previous epoch held: the
         # segments the target mapped are its own on the quota now, and the
@@ -646,7 +646,7 @@ def test_a_target_continues_a_request_from_its_predecessors_device_blocks(
     with _serve(
         deployments, {"kv_cache_config": {"host_tier": False}}, SHORT_TRIAL
     ) as server:
-        change = updates.engine_revision(server.build_server, repository)
+        change = updates.processing_revision(server.build_server, repository)
         streaming = Streaming(server)
         streaming.wait_for(EARLY_TOKENS)
         _query_reported(
@@ -740,9 +740,9 @@ def test_a_change_of_the_engine_alone_invalidates_nothing(
         _, host_before = _found(server, lambda: _chat(server, CACHED_PROMPT))
         assert host_before["host_hits"] > 0, host_before
 
-        # Another engine revision changes none of the weights or keys: the
+        # Another processing revision changes none of the weights or keys: the
         # target maps every weight the serving epoch holds.
-        change = updates.engine_revision(server.build_server, repository)
+        change = updates.processing_revision(server.build_server, repository)
         with _on_trial(server, change) as trial:
             weights = _epochs_of(_quotas(server, trial.began), "weights")
             assert weights == {(serving, trial.epoch)}, weights

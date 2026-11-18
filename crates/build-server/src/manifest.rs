@@ -5,11 +5,9 @@
 //! what is particular to the package:
 //!
 //! - the operator and backend names, and the interface version it implements;
-//! - for the engine, the vocabulary of the operators it launches and of the
-//!   version of each one's interface it launches;
 //! - the kind of source (a Triton kernel with its launch table, CUDA C++ with
 //!   its declared compilation or a build module, CuTe DSL with a build module,
-//!   a vendor cubin, a crate cargo builds, an executable);
+//!   a vendor cubin, a program crate cargo builds for wasm32);
 //! - what it requires of a target, and the descriptors it covers;
 //! - its parameters and their defaults, and its tuning data;
 //! - and only where it differs from what its source kind fixes: the toolchain,
@@ -75,14 +73,10 @@ pub enum ModuleForm {
     /// host code builds the launches, the TMA descriptors and the grid.
     Native,
     /// A wasm32 module, which the engine's wasmtime compiles under its own
-    /// configuration when it loads it. A scheduling policy is such a package
-    /// revision (design section 5.3); it is a flat byte blob, not a kernel, so
-    /// it has neither launch metadata nor a C entry.
+    /// configuration when it loads it. A program is such a package revision
+    /// (design section 5.3); it is a flat byte blob, not a kernel, so it has
+    /// neither launch metadata nor a C entry.
     Wasm,
-    /// An executable the main process runs as its own process, rather
-    /// than loading into itself. It is stored as it is, so it has neither
-    /// launch metadata nor a C entry.
-    Executable,
 }
 
 /// A kind of source: what compiles a package's files into a module.
@@ -111,16 +105,10 @@ pub enum SourceKind {
     CuteDsl,
     /// A vendor cubin the package carries, stored as it is.
     Cubin,
-    /// A program (control, routing, KV or scheduling): a crate of a Cargo
-    /// workspace, built for wasm32 from the snapshot an installation takes of
-    /// the whole workspace.
+    /// A program (control, routing, KV, scheduling or processing): a crate of
+    /// a Cargo workspace, built for wasm32 from the snapshot an installation
+    /// takes of the whole workspace.
     Wasm,
-    /// An executable: stored as it is.
-    Executable,
-    /// A crate of a Cargo workspace, built by cargo to the executable
-    /// [`SourceSpec::binary`] names, from the snapshot an installation takes
-    /// of the whole workspace: the engine.
-    Cargo,
 }
 
 impl SourceKind {
@@ -136,27 +124,25 @@ impl SourceKind {
             Self::Cuda => ToolchainKind::Nvcc,
             Self::Triton => ToolchainKind::Triton,
             Self::CuteDsl => ToolchainKind::CuteDsl,
-            Self::Wasm | Self::Cargo => ToolchainKind::Cargo,
-            Self::Cubin | Self::Executable => ToolchainKind::None,
+            Self::Wasm => ToolchainKind::Cargo,
+            Self::Cubin => ToolchainKind::None,
         }
     }
 
     /// The form of the module a source of this kind compiles to unless its
     /// manifest names another: a Triton kernel is a cubin, a CuTe DSL or CUDA
-    /// package a native library, a policy a wasm32 module and a crate an
-    /// executable.
+    /// package a native library and a program a wasm32 module.
     pub fn module_form(self) -> ModuleForm {
         match self {
             Self::Triton | Self::Cubin => ModuleForm::Cubin,
             Self::Cuda | Self::CuteDsl => ModuleForm::Native,
             Self::Wasm => ModuleForm::Wasm,
-            Self::Cargo | Self::Executable => ModuleForm::Executable,
         }
     }
 
     /// Whether the source is a crate cargo builds from a workspace snapshot.
     pub fn builds_with_cargo(self) -> bool {
-        matches!(self, Self::Wasm | Self::Cargo)
+        matches!(self, Self::Wasm)
     }
 
     /// The toolchains a source of this kind builds with: what a manifest's
@@ -168,8 +154,8 @@ impl SourceKind {
                 ToolchainKind::Triton,
                 ToolchainKind::CuteDsl,
             ],
-            Self::Wasm | Self::Cargo => &[ToolchainKind::Cargo],
-            Self::Cubin | Self::Executable => &[ToolchainKind::None],
+            Self::Wasm => &[ToolchainKind::Cargo],
+            Self::Cubin => &[ToolchainKind::None],
         }
     }
 }
@@ -190,8 +176,8 @@ pub enum ToolchainKind {
     /// snapshot, for the host or for wasm32, with the lockfile and vendored
     /// registry sources, offline.
     Cargo,
-    /// Nothing: a source that compiles nothing, such as a vendor cubin or an
-    /// executable, has no toolchain version to match.
+    /// Nothing: a source that compiles nothing, a vendor cubin, has no
+    /// toolchain version to match.
     None,
 }
 
@@ -331,13 +317,6 @@ pub fn launch_entry(op: &str) -> String {
 #[serde(deny_unknown_fields)]
 pub struct SourceSpec {
     pub kind: SourceKind,
-    /// The files an executable source stores as its module, relative to the
-    /// package root. An entry may hold the placeholder `{descriptor}`, which a
-    /// build replaces with the descriptor key of the module it builds. No
-    /// other kind names files: an installation holds the package's whole tree,
-    /// and its compilation names the files it reads.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<String>,
     /// The C++ translation unit that defines a native module's C entries, for
     /// a source whose driver compiles it (a CuTe DSL kernel's, or a shared
     /// build's such as the routed trtllm-gen products'); relative to the
@@ -353,22 +332,6 @@ pub struct SourceSpec {
     /// under [`ModuleSpec::metadata`]; it may hold [`DESCRIPTOR_PLACEHOLDER`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<String>,
-    /// The executable an executable module's process runs as: for a cargo source the binary
-    /// target of the package's crate it builds, such as `uniserve-engine`; for an executable
-    /// source the one of its files that is the executable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binary: Option<String>,
-}
-
-impl SourceSpec {
-    /// The files of one module's build: the declared files with the
-    /// descriptor placeholder replaced by `key`.
-    pub fn files_for(&self, key: &str) -> Vec<String> {
-        self.files
-            .iter()
-            .map(|file| file.replace(DESCRIPTOR_PLACEHOLDER, key))
-            .collect()
-    }
 }
 
 /// The placeholder a source file's name may hold for a module's descriptor
@@ -376,8 +339,7 @@ impl SourceSpec {
 pub const DESCRIPTOR_PLACEHOLDER: &str = "{descriptor}";
 
 /// The key of the one module a package without a `[kernel]` section builds:
-/// a scheduling policy and the engine each fill a whole interface, not a set
-/// of shapes. No descriptor key is it: a key is `dimension_value` pairs.
+/// a program fills a whole interface, not a set of shapes. No descriptor key is it: a key is `dimension_value` pairs.
 pub const SINGLE_KEY: &str = "default";
 
 /// The descriptors a package covers (design section 4.2 and 5.2).
@@ -717,145 +679,6 @@ fn admits_bits(bits: u32, text: &str) -> bool {
         && (digits == "0" || !digits.starts_with('0'))
 }
 
-/// The formats of the operator vocabulary this build reads ([`read_operators`]), of which the
-/// tree's own vocabulary (`crates/proto/src/module/operators.toml`) is in the newest.
-///
-/// Format 1 names the operators alone. Format 2 adds `interface_versions`, the version of each
-/// operator's interface the engine revision launches; a vocabulary that states that table is of
-/// format 2, and one that does not is of format 1. The window keeps format 1 readable, so a
-/// deployment's Build Server moves to this build over a package root whose engine revisions
-/// were installed by the previous release: such a revision states no versions, and its
-/// operators' packages are selected as format 1 selected them, at each backend's latest
-/// revision whatever version it implements.
-///
-/// Format 1 leaves the window (`docs/architecture.md`, Interface versions) no earlier than the
-/// release after the first that reads format 2, and only once no deployment's epoch runs an
-/// engine revision of format 1. The change that raises the oldest format to 2 deletes the
-/// reading of format 1 and that unversioned selection ([`Operator::interface_version`] becomes
-/// required) with their tests. A package root keeps every revision installed into it, and a
-/// server reads each engine revision's vocabulary whenever it starts, so that change keeps a
-/// server starting over a root that still holds revisions of format 1, refusing to fix an epoch
-/// from one rather than refusing to start.
-pub const VOCABULARY_FORMATS: service::Versions = service::Versions::new(1, 2);
-
-/// One operator an engine revision launches, as its vocabulary states it ([`read_operators`]).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Operator {
-    /// The operator's name, which its kernel packages are filed under.
-    pub name: String,
-    /// The version of the operator's interface the engine revision launches, at least 1: the
-    /// only version of its packages' `interface_version` whose modules the revision loads.
-    /// `None` for a vocabulary of format 1 ([`VOCABULARY_FORMATS`]), which states no versions:
-    /// the operator's packages are then selected whatever version they implement, as that
-    /// format's revisions were.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub interface_version: Option<u32>,
-}
-
-/// The operators the vocabulary at `path` names, in its order, each with the version of its
-/// interface the vocabulary states ([`Manifest::operators`]).
-///
-/// The vocabulary is a TOML table of `operators`, an array of names, and, in format 2
-/// ([`VOCABULARY_FORMATS`]), `interface_versions`, a table of the version of each operator's
-/// interface past its first, by name, which states every other operator at version 1. A name is
-/// a lowercase ASCII letter followed by lowercase letters, digits and `_`, so it is one path
-/// segment of the module store, and each name is listed once; a version names a listed operator
-/// and is positive. A vocabulary without the table is of format 1 and states no version of any
-/// operator. The engine's build compiles the tree's own file, which is of the newest format, by
-/// the same rules (`crates/proto/build.rs`).
-///
-/// # Errors
-///
-/// Fails when the file cannot be read, is no such table, is of a format this build does not
-/// read, names an operator by no such name or twice, or states a version of 0 or of an operator
-/// it does not list.
-pub fn read_operators(path: &Path) -> Result<Vec<Operator>, ManifestError> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Vocabulary {
-        operators: Vec<String>,
-        interface_versions: Option<BTreeMap<String, u32>>,
-    }
-
-    let text = std::fs::read_to_string(path).map_err(|source| ManifestError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let vocabulary: Vocabulary = toml::from_str(&text).map_err(|source| ManifestError::Parse {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    let format = if vocabulary.interface_versions.is_some() {
-        2
-    } else {
-        1
-    };
-    if !VOCABULARY_FORMATS.speaks(format) {
-        return Err(ManifestError::Invalid(format!(
-            "{}: the vocabulary is of format {format} and this build reads formats \
-             {VOCABULARY_FORMATS}: state the version of each operator's interface past its \
-             first in `interface_versions`",
-            path.display()
-        )));
-    }
-
-    let mut listed = std::collections::BTreeSet::new();
-    for name in &vocabulary.operators {
-        let spelled = name.starts_with(|first: char| first.is_ascii_lowercase())
-            && name
-                .chars()
-                .all(|char| char.is_ascii_lowercase() || char.is_ascii_digit() || char == '_');
-        if !spelled {
-            return Err(ManifestError::Invalid(format!(
-                "{}: `{name}` is no operator name: a lowercase letter, then lowercase letters, \
-                 digits and `_`",
-                path.display()
-            )));
-        }
-        if !listed.insert(name.as_str()) {
-            return Err(ManifestError::Invalid(format!(
-                "{}: `{name}` is listed twice",
-                path.display()
-            )));
-        }
-    }
-
-    // Format 1 states no versions: every operator is read without one.
-    let Some(versions) = vocabulary.interface_versions else {
-        return Ok(vocabulary
-            .operators
-            .into_iter()
-            .map(|name| Operator {
-                name,
-                interface_version: None,
-            })
-            .collect());
-    };
-    for (name, version) in &versions {
-        if !listed.contains(name.as_str()) {
-            return Err(ManifestError::Invalid(format!(
-                "{}: `interface_versions` states `{name}`, which the vocabulary does not list",
-                path.display()
-            )));
-        }
-        if *version == 0 {
-            return Err(ManifestError::Invalid(format!(
-                "{}: `{name}` states interface version 0; versions start at 1",
-                path.display()
-            )));
-        }
-    }
-    Ok(vocabulary
-        .operators
-        .into_iter()
-        .map(|name| Operator {
-            interface_version: Some(versions.get(&name).copied().unwrap_or(1)),
-            name,
-        })
-        .collect())
-}
-
 /// The kernel package a package provides: the architectures it supports and
 /// the descriptors it covers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -891,21 +714,6 @@ pub struct Manifest {
     pub op: String,
     /// The backend's name, which the configuration field selects.
     pub backend: String,
-    /// The vocabulary of the operators whose kernel packages the package launches: a file of the
-    /// package's snapshot that names them with the version of each one's interface the package
-    /// launches ([`read_operators`]), by its path relative to the root
-    /// of the workspace for a package cargo builds, whose snapshot is its workspace, and to the
-    /// package's directory for any other. Every engine package states it, and no other package
-    /// does.
-    ///
-    /// The tree's engine executable compiles its operators' names from that same file
-    /// (`proto::module::operator`), so the vocabulary an installed revision's snapshot holds is
-    /// the one the revision launches. The Build Server reads it from the snapshot, lists it with
-    /// the revision, and the daemon fixes an epoch's kernel packages over the vocabulary of the
-    /// epoch's engine revision, each operator's among the revisions of the interface version the
-    /// vocabulary states, and refuses a `[kernels]` pin of an operator outside it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operators: Option<String>,
     /// The version of the interface the package implements: its operator's
     /// descriptor and argument layout, or the scheduling policy's decisions.
     /// Versions start at 1 and an interface raises its own with any change
@@ -913,13 +721,9 @@ pub struct Manifest {
     /// the package builds, and a loader built for another version refuses the
     /// module.
     ///
-    /// A cargo source (the engine) states none: its executable states the
-    /// version of the interface it was compiled to implement in its
-    /// [`crate::source::INTERFACE_SECTION`] ([`crate::interface_section!`]),
-    /// which the build reads, so the interface's own constant is the one
-    /// statement of it. Neither does a wasm source (a program): its module
-    /// states its kind and version in its `uniserve.program` section
-    /// (`scheduling::program::SECTION`), which the build reads.
+    /// A wasm source (a program) states none: its module states its kind and
+    /// version in its `uniserve.program` section (`scheduling::program::SECTION`),
+    /// which the build reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface_version: Option<NonZeroU32>,
     /// The package's place among its operator's backends: of the packages
@@ -939,9 +743,9 @@ pub struct Manifest {
     /// A CUDA package's declared compilation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compile: Option<Compile>,
-    /// The kernel package's requirements and descriptors. A scheduling policy
-    /// has no kernel package: it requires nothing of a GPU and has one key,
-    /// [`SINGLE_KEY`]; neither does the engine.
+    /// The kernel package's requirements and descriptors. A program has no
+    /// kernel package: it requires nothing of a GPU and has one key,
+    /// [`SINGLE_KEY`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kernel: Option<KernelSpec>,
     /// The package revision's parameters and their default values (design section
@@ -959,8 +763,6 @@ pub struct Manifest {
 struct Declared {
     op: String,
     backend: String,
-    #[serde(default)]
-    operators: Option<String>,
     #[serde(default)]
     interface_version: Option<NonZeroU32>,
     #[serde(default)]
@@ -1016,7 +818,6 @@ impl TryFrom<Declared> for Manifest {
         Ok(Manifest {
             op: declared.op,
             backend: declared.backend,
-            operators: declared.operators,
             interface_version: declared.interface_version,
             priority: declared.priority,
             toolchain,
@@ -1055,28 +856,6 @@ impl Manifest {
         Ok(manifest)
     }
 
-    /// The name of the package's operator vocabulary ([`Self::operators`]) among the files of its
-    /// snapshot, and so inside each of its installed revisions: below the snapshot's workspace
-    /// ([`crate::snapshot::WORKSPACE`]) for a package cargo builds, and the stated path for any
-    /// other. `None` for a package that names none.
-    pub fn operators_file(&self) -> Option<String> {
-        let path = self.operators.as_ref()?;
-        Some(if self.source.kind.builds_with_cargo() {
-            format!("{}/{path}", crate::snapshot::WORKSPACE)
-        } else {
-            path.clone()
-        })
-    }
-
-    /// An executable module's entry: the file its process runs as, which `[source] binary`
-    /// names (the binary a cargo source builds, or the file of an executable source that is
-    /// the executable); `None` for every other form.
-    pub fn executable(&self) -> Option<&str> {
-        (self.module.form == ModuleForm::Executable)
-            .then_some(self.source.binary.as_deref())
-            .flatten()
-    }
-
     /// Checks the manifest against the package's files.
     pub fn validate(&self, root: &Path) -> Result<(), ManifestError> {
         if self.op.is_empty() || self.backend.is_empty() {
@@ -1084,46 +863,7 @@ impl Manifest {
                 "the operator and backend names must not be empty".into(),
             ));
         }
-        // The engine is the one package that launches kernel packages, so it alone names the
-        // vocabulary of the operators it launches, a file inside its snapshot.
-        match (self.op == proto::module::ENGINE, self.operators.as_deref()) {
-            (true, None) => {
-                return Err(ManifestError::Invalid(
-                    "an engine package names the vocabulary of the operators it launches in \
-                     `operators`, a file of its snapshot"
-                        .into(),
-                ));
-            }
-            (false, Some(_)) => {
-                return Err(ManifestError::Invalid(format!(
-                    "only an engine package names the operators it launches: a {} package \
-                     states no `operators`",
-                    self.op
-                )));
-            }
-            (true, Some(path))
-                if path.is_empty()
-                    || !Path::new(path)
-                        .components()
-                        .all(|component| matches!(component, std::path::Component::Normal(_))) =>
-            {
-                return Err(ManifestError::Invalid(format!(
-                    "`operators` names {path:?}: a file by its path inside the package, \
-                     relative to its workspace's root for a package cargo builds and to its \
-                     directory otherwise"
-                )));
-            }
-            (true, Some(_)) | (false, None) => {}
-        }
         match (self.source.kind, self.interface_version) {
-            (SourceKind::Cargo, Some(_)) => {
-                return Err(ManifestError::Invalid(
-                    "a cargo source's executable states the interface version it implements in \
-                     its interface section (`build_server::interface_section!`): its manifest \
-                     states no `interface_version`"
-                        .into(),
-                ));
-            }
             (SourceKind::Wasm, Some(_)) => {
                 return Err(ManifestError::Invalid(
                     "a wasm source's module states its kind of program and the interface version \
@@ -1132,7 +872,7 @@ impl Manifest {
                         .into(),
                 ));
             }
-            (SourceKind::Cargo | SourceKind::Wasm, None) | (_, Some(_)) => {}
+            (SourceKind::Wasm, None) | (_, Some(_)) => {}
             (_, None) => {
                 return Err(ManifestError::Invalid(
                     "state the version of the interface the package implements in \
@@ -1153,11 +893,11 @@ impl Manifest {
                         .into(),
                 ));
             }
-            (Some(_), _) | (None, ModuleForm::Wasm | ModuleForm::Executable) => {}
+            (Some(_), _) | (None, ModuleForm::Wasm) => {}
             (None, _) => {
                 return Err(ManifestError::Invalid(
-                    "only a package that fills a whole interface with one module, a wasm policy \
-                     or an executable, may omit its [kernel] section"
+                    "only a package that fills a whole interface with one module, a wasm \
+                     program, may omit its [kernel] section"
                         .into(),
                 ));
             }
@@ -1170,21 +910,12 @@ impl Manifest {
                 self.toolchain.kind
             )));
         }
-        if self.source.kind.builds_with_cargo()
-            && (!self.source.files.is_empty() || !self.tuning.is_empty())
-        {
+        if self.source.kind.builds_with_cargo() && !self.tuning.is_empty() {
             return Err(ManifestError::Invalid(
-                "a crate's files are the ones cargo packages of its workspace: a cargo or wasm \
-                 source names no [source] files and no tuning"
+                "a crate's files are the ones cargo packages of its workspace: a wasm source \
+                 names no tuning"
                     .into(),
             ));
-        }
-        if !self.source.files.is_empty() && self.source.kind != SourceKind::Executable {
-            return Err(ManifestError::Invalid(format!(
-                "a {:?} source names no [source] files: an installation holds the package's whole \
-                 tree, and only an executable source stores files as its module",
-                self.source.kind
-            )));
         }
         match (self.source.kind, &self.launch) {
             (SourceKind::Triton, None) => {
@@ -1244,42 +975,6 @@ impl Manifest {
                     .into(),
             ));
         }
-        if self.source.kind == SourceKind::Cargo {
-            if self.module.form != ModuleForm::Executable || self.kernel.is_some() {
-                return Err(ManifestError::Invalid(
-                    "a cargo source builds one executable for the host's platform: its module's \
-                     form is `executable` and it names no [kernel]"
-                        .into(),
-                ));
-            }
-            if self.source.binary.as_deref().is_none_or(str::is_empty) {
-                return Err(ManifestError::Invalid(
-                    "a cargo source names the executable it builds in [source] binary".into(),
-                ));
-            }
-        }
-        // An executable module names the file its process runs as: the binary a cargo source
-        // builds, or one of an executable source's files.
-        if self.module.form == ModuleForm::Executable {
-            match self.source.binary.as_deref() {
-                None | Some("") => {
-                    return Err(ManifestError::Invalid(
-                        "an executable module names the file its process runs as in [source] \
-                         binary"
-                            .into(),
-                    ));
-                }
-                Some(binary)
-                    if self.source.kind == SourceKind::Executable
-                        && !self.source.files.iter().any(|file| file == binary) =>
-                {
-                    return Err(ManifestError::Invalid(format!(
-                        "the executable {binary} is none of the package's [source] files"
-                    )));
-                }
-                Some(_) => {}
-            }
-        }
         for shape in self.descriptors() {
             for (name, dimension) in &shape.dimensions {
                 if let Dimension::Constraint(constraint) = dimension
@@ -1293,19 +988,11 @@ impl Manifest {
         }
         let mut named: Vec<String> = self
             .source
-            .files
+            .unit
             .iter()
-            .chain(self.source.unit.iter())
             .chain(self.source.cubin.iter())
             .chain(self.source.metadata.iter())
             .chain(self.tuning.iter())
-            // A cargo package's vocabulary is a file of its workspace, which the installation
-            // finds in the snapshot; any other package's lies in its own directory.
-            .chain(
-                self.operators
-                    .iter()
-                    .filter(|_| !self.source.kind.builds_with_cargo()),
-            )
             .cloned()
             .collect();
         if self.has_build_module() {
@@ -1333,7 +1020,7 @@ impl Manifest {
             // Resolution gives a native module its launch entry and a cubin
             // module its metadata file when the manifest names none.
             ModuleForm::Native => {}
-            ModuleForm::Cubin | ModuleForm::Wasm | ModuleForm::Executable => {
+            ModuleForm::Cubin | ModuleForm::Wasm => {
                 if self.module.form != ModuleForm::Cubin && self.module.metadata.is_some() {
                     return Err(ManifestError::Invalid(
                         "only a cubin module carries launch metadata".into(),
@@ -1505,14 +1192,10 @@ impl Manifest {
         }
     }
 
-    /// The one target a package without a `[kernel]` section builds for: what
-    /// its module form runs on, wasm32 for a scheduling policy's module and
-    /// this host's Rust target triple for an executable.
+    /// The one target a package without a `[kernel]` section, a program,
+    /// builds for: wasm32, which its module runs on.
     pub fn single_target(&self) -> crate::target::Target {
-        match self.module.form {
-            ModuleForm::Wasm => crate::target::Target::wasm(),
-            _ => crate::target::Target::host(),
-        }
+        crate::target::Target::wasm()
     }
 
     /// The source of this package in `root`, ready to build its descriptors:

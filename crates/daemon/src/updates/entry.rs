@@ -10,8 +10,8 @@
 //!
 //! - the daemon's own options: a hot restart of the daemon, whose successor applies what else
 //!   the change states;
-//! - an epoch (the engine package or revision, the processing program, the build configuration,
-//!   the checkpoint) or a replaced Storage Server: an update in its epoch form, target engines
+//! - an epoch (engines of another build than the daemon's image, the processing program, the
+//!   build configuration, the checkpoint) or a replaced Storage Server: an update in its epoch form, target engines
 //!   started beside the serving ones;
 //! - kernel or program modules: an update in its generation form, inside the serving engines,
 //!   once the target's module set is fixed at the Build Servers, so a kernel or program revision
@@ -217,22 +217,18 @@ pub(crate) struct Sides {
 
 impl Sides {
     /// The sides of an epoch change from the deployment's `serving` replicas to `targets`, the
-    /// launch of each target replica, running `modules`.
+    /// launch of each target replica.
     ///
     /// A target of another number of replicas than the deployment serves, whatever their
     /// engines' structure (an expert union is one replica of several schedulers), pairs with no
     /// serving replica: every serving replica moves, its engines drain and its epoch retires at
     /// the commit, and every target replica starts. A target of as many replicas pairs target
     /// replica `i` with serving replica `i`, and the change moves each replica whose launch it
-    /// touches: one that serves no launch, runs another engine package, or whose build part
-    /// ([`EngineConfig::build_part`], which holds the replica's parallel configuration and its
-    /// model) the target's differs from. A change that touches none, a change of the module
-    /// set's build alone, moves them all.
-    pub(crate) fn of(
-        serving: Vec<Serving>,
-        targets: Vec<proto::config::EngineArgs>,
-        modules: &crate::epoch::ModuleSet,
-    ) -> Self {
+    /// touches: one that serves no launch, or whose build part ([`EngineConfig::build_part`],
+    /// which holds the build its engines run, the replica's parallel configuration and its model)
+    /// the target's differs from. A change that touches none, a change of the module set alone,
+    /// moves them all.
+    pub(crate) fn of(serving: Vec<Serving>, targets: Vec<proto::config::EngineArgs>) -> Self {
         let paired = serving.len() == targets.len();
         let touched: Vec<usize> = if paired {
             serving
@@ -241,9 +237,7 @@ impl Sides {
                 .enumerate()
                 .filter(|(_, (replica, target))| {
                     replica.launch.as_ref().is_none_or(|served| {
-                        served.modules.engine != modules.engine
-                            || served.engine_config.build_part()
-                                != target.engine_config.build_part()
+                        served.engine_config.build_part() != target.engine_config.build_part()
                     })
                 })
                 .map(|(index, _)| index)
@@ -336,11 +330,11 @@ impl Leader {
         let current = service::lock(&replicas[0].config).clone();
         // The one selection of an apply: every interface's revision is fixed at the Build
         // Servers before anything is compared, so a kernel or program revision installed since
-        // the serving epoch was applied is a change. An engine or processing revision either
-        // configuration leaves unset is the serving epoch's (`Epochs::kept`): one installed
-        // since runs only once a configuration names it, and stating the serving one changes
-        // nothing. The daemon's own options change first, by a hot restart whose successor
-        // applies the change again, so nothing is selected for them.
+        // the serving epoch was applied is a change. A processing revision either configuration
+        // leaves unset is the serving epoch's (`Epochs::kept`): one installed since runs only
+        // once a configuration names it, and stating the serving one changes nothing. The
+        // daemon's own options change first, by a hot restart whose successor applies the change
+        // again, so nothing is selected for them.
         let epochs = self.updates.epochs();
         let named = crate::epoch::change(
             &crate::leader::deployment(&epochs.kept(&current))?,
@@ -359,8 +353,11 @@ impl Leader {
         // graphs' capture, and the other options a generation takes. A `[kernels]` table that
         // pins the packages the serving kernels select changes none of these and asks the
         // engines for nothing.
+        // Engines of another build than this daemon's image are an epoch: the daemon starts
+        // the target's engines from its own image, beside the serving ones, which run the build
+        // of the image that started them (the slow path).
         let form = if named == Change::Epoch
-            || record.engine != next.modules.engine
+            || record.config.executable != next.engine.executable
             || record.processing != next.modules.processing
         {
             Effect::Epoch
@@ -471,9 +468,11 @@ impl Leader {
     /// Whether `target`, the current configuration again, selects other module revisions than
     /// the serving epoch runs: a kernel `latest`, or an installed kernel or program package, the
     /// Build Servers resolve to a revision installed since the serving epoch's apply. Such a
-    /// target is a change though no option changed (`specs/configuration.md` §8). An engine or
-    /// processing revision it leaves unset stays the serving epoch's ([`Self::fix_modules`]), so a
-    /// later engine or processing revision installed meanwhile reselects nothing.
+    /// target is a change though no option changed (`specs/configuration.md` §8), and so is a
+    /// serving epoch whose engines run another build than this daemon's image ([`proto::BUILD`]),
+    /// as after the daemon moved to a new image: the target's engines run this one. A processing
+    /// revision it leaves unset stays the serving epoch's ([`Self::fix_modules`]), so a later
+    /// processing revision installed meanwhile reselects nothing.
     ///
     /// # Errors
     ///
@@ -487,7 +486,7 @@ impl Leader {
         let Some((_, record)) = self.updates.epochs().serving() else {
             return Ok(false);
         };
-        Ok(record.engine != modules.engine
+        Ok(record.config.executable != proto::BUILD
             || record.policy != modules.policy
             || record.processing != modules.processing
             || !self
@@ -819,7 +818,7 @@ impl Leader {
             draining: nodes,
             bystanders,
             targets: starting,
-        } = Sides::of(found, launches, &next.modules);
+        } = Sides::of(found, launches);
         // A target replica succeeds the epoch the deployment's replica of its index serves, and
         // the serving epoch where the deployment has fewer replicas.
         let predecessors: Vec<u64> = starting
@@ -897,7 +896,6 @@ impl Leader {
             .expect("a recorded epoch's record is never removed");
         let mut record = serving_record;
         record.config = next.engine.clone();
-        record.engine = next.modules.engine.clone();
         record.kernels = next.modules.kernels.clone();
         record.policy = next.modules.policy.clone();
         record.processing = next.modules.processing.clone();
@@ -1503,12 +1501,11 @@ mod tests {
     /// latest, refusing one it does not hold; a pinned key covered by its pin and every other key
     /// by the first candidate, every package covering every key), `list` with what it holds, and
     /// `prepare` with the revisions it was asked for, as a store that holds every module does. It
-    /// keeps the engine revision of every `prepare`, which is what the apply has every host build
-    /// before anything starts from the target.
+    /// counts the `prepare`s it answered: an apply fixes its module set by one.
     struct BuildServer {
         socket: std::path::PathBuf,
         installed: Arc<std::sync::Mutex<Vec<Installed>>>,
-        prepared: Arc<std::sync::Mutex<Vec<u32>>>,
+        prepared: Arc<std::sync::Mutex<usize>>,
     }
 
     impl BuildServer {
@@ -1517,7 +1514,7 @@ mod tests {
             let socket = directory.join("build-server.sock");
             let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
             let installed = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let prepared = Arc::new(std::sync::Mutex::new(0));
             let (held, built) = (Arc::clone(&installed), Arc::clone(&prepared));
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
@@ -1540,9 +1537,9 @@ mod tests {
             service::lock(&self.installed).push((op.to_owned(), backend.to_owned(), revision));
         }
 
-        /// The engine revision of every `prepare` so far, in order.
-        fn prepared(&self) -> Vec<u32> {
-            service::lock(&self.prepared).clone()
+        /// The `prepare`s answered so far.
+        fn prepared(&self) -> usize {
+            *service::lock(&self.prepared)
         }
     }
 
@@ -1550,7 +1547,7 @@ mod tests {
     fn answer(
         stream: std::os::unix::net::UnixStream,
         installed: &std::sync::Mutex<Vec<Installed>>,
-        prepared: &std::sync::Mutex<Vec<u32>>,
+        prepared: &std::sync::Mutex<usize>,
     ) {
         use build_server::protocol::wire::{self, request::Request, server_message::Message};
 
@@ -1560,37 +1557,8 @@ mod tests {
         while let Ok(request) = connection.recv_next::<wire::Request>() {
             let message = match request.request {
                 Some(Request::Cover(cover)) => cover_of(&service::lock(installed), &cover),
-                Some(Request::List(_)) => {
-                    let installed = service::lock(installed);
-                    // An engine revision launches every kernel operator installed here, at no
-                    // stated interface version (a vocabulary of the previous format).
-                    let mut operators: Vec<String> = installed
-                        .iter()
-                        .filter(|(op, _, _)| {
-                            op != proto::module::ENGINE && op != proto::module::PROGRAM
-                        })
-                        .map(|(op, _, _)| op.clone())
-                        .collect();
-                    operators.sort();
-                    operators.dedup();
-                    Message::Listing(wire::ListResponse {
-                        packages: installed
-                            .iter()
-                            .map(|(op, backend, revision)| wire::PackageEntry {
-                                op: op.clone(),
-                                backend: backend.clone(),
-                                revision: *revision,
-                                operators: if op == proto::module::ENGINE {
-                                    operators.clone()
-                                } else {
-                                    Vec::new()
-                                },
-                                ..Default::default()
-                            })
-                            .collect(),
-                    })
-                }
                 Some(Request::Prepare(prepare)) => {
+                    *service::lock(prepared) += 1;
                     let mut packages = Vec::new();
                     for requested in prepare.packages {
                         let Some(wire::package_request::Selector::Package(package)) =
@@ -1598,9 +1566,6 @@ mod tests {
                         else {
                             continue;
                         };
-                        if requested.op == proto::module::ENGINE {
-                            service::lock(prepared).push(package.revision);
-                        }
                         packages.push(wire::SlotPackage {
                             op: requested.op,
                             key: requested.key,
@@ -1611,7 +1576,7 @@ mod tests {
                     Message::Prepared(wire::PrepareResponse { packages })
                 }
                 _ => Message::Refused(wire::Refusal {
-                    reason: "the test's Build Server answers cover, list and prepare".to_owned(),
+                    reason: "the test's Build Server answers cover and prepare".to_owned(),
                     upstream: String::new(),
                 }),
             };
@@ -1713,26 +1678,24 @@ mod tests {
     }
 
     /// A leader that serves epoch 1 of the test engine's configuration, whose module set its
-    /// start fixed at its Build Server, which held the engine package, the scheduling program
-    /// and the processing program at revision 1 each; and that Build Server, at which a later
-    /// tree's engine and processing program, revision 2 of each, are installed since.
+    /// start fixed at its Build Server, which held the scheduling program and the processing
+    /// program at revision 1 each; and that Build Server, at which a later processing program,
+    /// revision 2, is installed since.
     async fn serving_with_later_revisions_installed(
         directory: &std::path::Path,
     ) -> (Leader, BuildServer) {
         let build_server = BuildServer::serve(directory);
         let leader = serving_at(directory, &build_server).await;
-        build_server.install(proto::module::ENGINE, proto::config::DEFAULT_ENGINE, 2);
         build_server.install(proto::module::PROGRAM, proto::config::DEFAULT_PROCESSING, 2);
         (leader, build_server)
     }
 
     /// A leader that serves epoch 1 of the test engine's configuration, whose module set its
-    /// start fixed at `build_server`, which holds the engine package, the scheduling program and
-    /// the processing program at revision 1 each beside what the test installed there.
+    /// start fixed at `build_server`, which holds the scheduling program and the processing
+    /// program at revision 1 each beside what the test installed there.
     async fn serving_at(directory: &std::path::Path, build_server: &BuildServer) -> Leader {
         let leader = crate::test_support::served_engine(crate::test_support::CHAT);
         let config = service::lock(&leader.replicas()[0].config).clone();
-        build_server.install(proto::module::ENGINE, proto::config::DEFAULT_ENGINE, 1);
         build_server.install(proto::module::PROGRAM, proto::config::DEFAULT_SCHEDULING, 1);
         build_server.install(proto::module::PROGRAM, proto::config::DEFAULT_PROCESSING, 1);
 
@@ -1759,12 +1722,14 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(started.engine.revision, 1);
+        assert_eq!(
+            started.processing.as_ref().map(|package| package.revision),
+            Some(1)
+        );
         leader.updates.epochs().record(
             1,
             crate::epoch::EpochRecord {
                 config: config.engine_config().unwrap(),
-                engine: started.engine,
                 kernels: started.kernels,
                 policy: started.policy,
                 processing: started.processing,
@@ -1789,10 +1754,10 @@ mod tests {
         Box::pin(leader.apply(target, stated, false, 2, 2, BTreeMap::new())).await
     }
 
-    /// The deployment's own package again, once a later engine and processing program were
-    /// installed at its Build Server, selects nothing new and converges unchanged: no epoch
-    /// moves the deployment onto the later revisions, which run only once a package names them.
-    /// A change of another option that takes an epoch runs the serving engine revision too.
+    /// The deployment's own package again, once a later processing program was installed at its
+    /// Build Server, selects nothing new and converges unchanged: no epoch moves the deployment
+    /// onto the later revision, which runs only once a package names it. A change of another
+    /// option that takes an epoch fixes its modules once more.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unchanged_package_keeps_the_serving_revisions_installed_later_ones_aside() {
         let directory = tempfile::tempdir().unwrap();
@@ -1807,9 +1772,8 @@ mod tests {
         let applied = apply(&leader, current).await.unwrap();
         assert_eq!(applied, Applied::Unchanged);
         assert!(leader.updates.in_flight().is_none(), "no update started");
-        assert_eq!(build_server.prepared(), vec![1, 1]);
+        assert_eq!(build_server.prepared(), 2);
 
-        // An epoch for another option builds the serving engine revision, not the later one.
         let fewer = changed(&leader, |config| {
             config.max_running_requests = std::num::NonZeroUsize::new(3).unwrap();
         });
@@ -1818,45 +1782,68 @@ mod tests {
             !matches!(moved, Ok(Applied::Unchanged | Applied::InPlace)),
             "a change of the slot count is an epoch: {moved:?}"
         );
-        assert_eq!(build_server.prepared(), vec![1, 1, 1]);
+        assert_eq!(build_server.prepared(), 3);
     }
 
-    /// A package that comes to state the engine and processing revisions the serving epoch
-    /// runs changes nothing.
+    /// A package that comes to state the processing revision the serving epoch runs changes
+    /// nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn stating_the_serving_revisions_changes_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let (leader, build_server) = serving_with_later_revisions_installed(directory.path()).await;
         let stated = changed(&leader, |config| {
-            config.worker_config.engine_revision = Some(1);
             config.worker_config.processing_revision = Some(1);
         });
 
         let applied = apply(&leader, stated.clone()).await.unwrap();
         assert_eq!(applied, Applied::Unchanged);
         assert!(leader.updates.in_flight().is_none(), "no update started");
-        assert_eq!(build_server.prepared(), vec![1]);
+        assert_eq!(build_server.prepared(), 1);
         // The replica serves the package as it states it.
         assert_eq!(*service::lock(&leader.replicas()[0].config), stated);
     }
 
-    /// A package that states another engine revision moves the deployment to it, an epoch: the
-    /// apply has the stated revision built before anything starts from it, and takes nothing in
-    /// place.
+    /// A package that states another processing revision moves the deployment to it, an epoch,
+    /// and takes nothing in place.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stated_later_revision_is_an_epoch() {
         let directory = tempfile::tempdir().unwrap();
-        let (leader, build_server) = serving_with_later_revisions_installed(directory.path()).await;
+        let (leader, _build_server) =
+            serving_with_later_revisions_installed(directory.path()).await;
         let later = changed(&leader, |config| {
-            config.worker_config.engine_revision = Some(2);
+            config.worker_config.processing_revision = Some(2);
         });
 
         let applied = apply(&leader, later).await;
         assert!(
             !matches!(applied, Ok(Applied::Unchanged | Applied::InPlace)),
-            "another engine revision is an epoch: {applied:?}"
+            "another processing revision is an epoch: {applied:?}"
         );
-        assert_eq!(build_server.prepared(), vec![2]);
+    }
+
+    /// The serving epoch's engines run another build than this daemon's image, as after the
+    /// daemon moved to a new image: the deployment's own package again is an epoch, whose
+    /// engines this daemon starts from its image, and takes nothing in place.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn engines_of_another_build_than_the_daemons_image_are_an_epoch() {
+        let directory = tempfile::tempdir().unwrap();
+        let (leader, _build_server) =
+            serving_with_later_revisions_installed(directory.path()).await;
+        let epochs = leader.updates.epochs();
+        let (serving, mut record) = epochs.serving().unwrap();
+        record.config.executable = "1.0.0+0123456789abcdef".to_owned();
+        epochs.record(serving.number(), record);
+
+        let current = changed(&leader, |_| {});
+        assert!(
+            leader.reselects(&current, BTreeMap::new()).await.unwrap(),
+            "the package again moves the engines to this daemon's build"
+        );
+        let applied = apply(&leader, current).await;
+        assert!(
+            !matches!(applied, Ok(Applied::Unchanged | Applied::InPlace)),
+            "engines of another build are an epoch: {applied:?}"
+        );
     }
 
     /// The descriptor key of `rms_norm` the tests pin.

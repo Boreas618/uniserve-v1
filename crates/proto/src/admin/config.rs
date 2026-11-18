@@ -19,11 +19,9 @@ pub enum InFlight {
     Recompute,
 }
 
-/// A module set: the engine package, the kernel package of each slot and the scheduling
-/// policy package.
+/// A module set: the kernel package of each slot and the scheduling policy package.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Modules {
-    pub engine: PackageRevision,
     pub kernels: Vec<KernelPackage>,
     pub policy: PackageRevision,
 }
@@ -117,7 +115,6 @@ pub struct NodeUsage {
 pub struct EpochStatus {
     pub epoch: u64,
     pub engine_config: crate::config::EngineConfig,
-    pub engine: PackageRevision,
     pub kernels: Vec<KernelPackage>,
     pub policy: PackageRevision,
     /// The kernel packages a generation's trial keeps for a rollback.

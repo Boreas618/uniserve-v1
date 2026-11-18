@@ -16,7 +16,7 @@ use proto::request::wire;
 use service::{Cancel, Connection};
 
 use crate::support::{
-    BuildServerStandIn, DEPLOYMENT, Engine, engine_args, launch, package, single_node,
+    BuildServerStandIn, DEPLOYMENT, Engine, engine_args, launch, model, single_node,
 };
 
 /// How long a wait whose end has come may take to return. Its end is immediate; the bound only
@@ -28,8 +28,8 @@ struct Leader {
     control: Arc<EngineControl>,
     requests: PathBuf,
     daemon: Daemon,
-    build_server: BuildServerStandIn,
-    _directory: tempfile::TempDir,
+    _build_server: BuildServerStandIn,
+    directory: tempfile::TempDir,
 }
 
 impl Leader {
@@ -56,13 +56,30 @@ impl Leader {
             control: Arc::new(control),
             requests,
             daemon,
-            build_server,
-            _directory: directory,
+            _build_server: build_server,
+            directory,
         }
     }
 
     fn host(&self) -> String {
         self.control.host().to_owned()
+    }
+
+    /// Waits until a stand-in engine stated its start beside the node's process socket, for at
+    /// most `timeout`; whether one did.
+    fn started(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            let stated = std::fs::read_dir(self.directory.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().starts_with("started."));
+            if stated {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
     }
 
     /// Dials the request socket as engine `engine` of this build, as an engine does first, and
@@ -104,7 +121,7 @@ fn spawn<T: Send + 'static>(wait: impl FnOnce() -> T + Send + 'static) -> mpsc::
 fn an_update_target_that_exits_before_it_dials_ends_its_join_with_the_update() {
     let leader = Leader::start();
     let mut updater = Engine::connect(leader.daemon.address().unwrap());
-    updater.spawn(launch(&leader.host(), "engine", 0, 5, package::FAILS));
+    updater.spawn(launch(&leader.host(), "engine", 0, 5, model::FAILS));
     let exit = updater.exit();
     assert_eq!(
         (exit.generation, exit.status.as_str()),
@@ -221,16 +238,15 @@ fn a_wait_takes_its_engine_whatever_other_engines_dial_first() {
 fn a_start_ends_when_the_daemon_ends_the_process_it_awaits() {
     let mut leader = Leader::start();
     let control = Arc::clone(&leader.control);
-    // The stand-in runs until its daemon ends it, and never dials; a launch names its model.
-    let mut args = engine_args(package::FOLLOWS_LIFELINE);
-    args.engine_config.model.model = "model".to_owned();
+    // The stand-in runs until its daemon ends it, and never dials.
+    let args = engine_args(model::FOLLOWS_LIFELINE);
     let started = spawn(move || control.start(args, Box::new(|_| {})).map(drop));
 
-    // The node resolves the engine package as it serves the spawn, which it then answers before
-    // it serves the stop.
+    // The stand-in states its start beside the process socket once the node started it, which
+    // the node does as it serves the spawn, before it serves the stop.
     assert!(
-        leader.build_server.resolved(RETURNS),
-        "the node resolved no engine package: the start ended {:?}",
+        leader.started(RETURNS),
+        "the node started no engine: the start ended {:?}",
         started.try_recv()
     );
     leader.daemon.stop().unwrap();

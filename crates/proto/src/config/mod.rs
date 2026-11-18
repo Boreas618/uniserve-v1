@@ -1126,25 +1126,15 @@ impl TryFrom<crate::request::wire::GraphOptions> for GraphOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
-    /// The engine package the deployment's main processes run as: the name of an implementation
-    /// of the engine interface installed at the Build Server.
+    /// The processing program the leader daemon serves the epoch's requests through: the name
+    /// of a program package installed at the Build Server, which a source tree installs
+    /// (`crates/processing/program/package.toml`).
     #[reload(epoch)]
-    pub engine: String,
-    /// The revision of the engine package to run. Unset, a start fixes the latest installed
+    pub processing: String,
+    /// The revision of the processing program to run. Unset, a start fixes the latest installed
     /// one, and every later apply keeps the serving epoch's, so a revision installed later runs
     /// only once a configuration names it. Its change, compared as the deployment runs it, is
     /// an epoch: stating the serving revision changes nothing.
-    #[reload(epoch)]
-    pub engine_revision: Option<u32>,
-    /// The processing program the leader daemon serves the epoch's requests through: the name
-    /// of a program package installed at the Build Server, which a source tree installs beside
-    /// its engine (`crates/processing/program/package.toml`).
-    #[reload(epoch)]
-    pub processing: String,
-    /// The revision of the processing program to run, unset as `engine_revision` is: a start
-    /// fixes the latest installed one, and every later apply keeps the serving epoch's. A tree
-    /// installs its processing program and its engine together, so the latest revisions of both
-    /// are one tree's, and an epoch keeps both of its tree.
     #[reload(epoch)]
     pub processing_revision: Option<u32>,
     /// Time a job of a rank's worker may stay in flight before it is reported `Stalled`, which
@@ -1230,8 +1220,6 @@ pub struct WorkerConfig {
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
-            engine: DEFAULT_ENGINE.to_owned(),
-            engine_revision: None,
             processing: DEFAULT_PROCESSING.to_owned(),
             processing_revision: None,
             watchdog_timeout: DEFAULT_WATCHDOG_TIMEOUT,
@@ -1286,10 +1274,6 @@ pub const DEFAULT_COMPARE_TIMEOUT: Duration = Duration::from_secs(300);
 /// once every host prepared the epoch's modules, and each process registers before it loads
 /// anything) and below what an operator waits before replacing a start by hand.
 pub const DEFAULT_JOIN_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// The engine package a deployment runs when its configuration names none: the implementation
-/// of the engine interface this tree holds (`crates/engine/package.toml`).
-pub const DEFAULT_ENGINE: &str = "uniserve";
 
 /// The processing program a deployment serves its requests through when its configuration names
 /// none: the one this tree holds (`crates/processing/program/package.toml`).
@@ -2068,8 +2052,10 @@ pub struct ParallelConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
-    /// The build of the engine executable the epoch runs: a replaced executable is a new epoch
-    /// even at the same configuration.
+    /// The build the epoch's engines run ([`crate::BUILD`]): the build of the daemon image that
+    /// started them, which every engine reports at its hello. A daemon that moved to an image of
+    /// another build serves the epoch on, and its next update is an epoch, whose engines it starts
+    /// from its own image (`docs/admin.md`, Updates).
     pub executable: String,
     /// The model and its numerical representation.
     pub model: ModelConfig,
@@ -2180,8 +2166,6 @@ impl EngineConfig {
             expert_order: _,
         } = moe;
         let WorkerConfig {
-            engine,
-            engine_revision,
             // The leader daemon's, not the engines': the epoch's module set fixes it.
             processing: _,
             processing_revision: _,
@@ -2231,8 +2215,6 @@ impl EngineConfig {
             kv_cache,
             expert_parallel: *expert_parallel,
             beside_rows: *beside_rows,
-            engine,
-            engine_revision: *engine_revision,
             mesh,
             standby: *standby,
             standby_storage: *standby_storage,
@@ -2299,8 +2281,6 @@ pub struct BuildPart<'a> {
     pub expert_parallel: bool,
     /// The expert union's middle capture class, which the captured graphs are shaped for.
     pub beside_rows: NonZeroU32,
-    pub engine: &'a str,
-    pub engine_revision: Option<u32>,
     pub mesh: &'a Option<String>,
     pub standby: bool,
     pub standby_storage: StandbyStorage,
@@ -2408,9 +2388,9 @@ pub struct EngineArgs {
     /// The Build Server's socket.
     pub build_server: String,
     /// The epoch's module set, as the daemon fixed it through the Build Server's `cover` when the
-    /// epoch's configuration was applied: the node's daemon starts the engine package it names,
-    /// and the engine resolves the kernel and policy packages it names, at the revisions it
-    /// names, for every key its profile runs state, before it serves or parks.
+    /// epoch's configuration was applied: the engine resolves the kernel and policy packages it
+    /// names, at the revisions it names, for every key its profile runs state, before it serves or
+    /// parks.
     pub modules: crate::module::ModuleSet,
     /// The devices this rank serves, as CUDA ordinals.
     pub devices: Vec<u32>,

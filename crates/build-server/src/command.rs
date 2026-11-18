@@ -22,7 +22,7 @@
 //!   its source outside a build ([`state_launches`]).
 //! - `build --keys <file> --packages <dir> --package <dir>`: fills a store
 //!   directory with the modules of descriptor key lists and of single-module
-//!   packages (a policy, the engine), with a Build Server of its own for the
+//!   packages (a program), with a Build Server of its own for the
 //!   length of the build ([`crate::build`]). The store's `packages` and
 //!   `modules` are then a `serve`'s package root and store root, or the
 //!   read-only store a release ships.
@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::builder::Limits;
 use crate::launch::Launch;
-use crate::manifest::{ModuleForm, Operator, SOURCE_DIRECTORY, ToolchainKind};
+use crate::manifest::{ModuleForm, SOURCE_DIRECTORY, ToolchainKind};
 use crate::protocol::Client;
 use crate::server::{BuildServer, ServerConfig};
 use crate::store::Root;
@@ -93,7 +93,7 @@ pub enum Command {
     Resolve {
         #[command(flatten)]
         server: Address,
-        /// The interface the package implements, such as `engine`.
+        /// The interface the package implements, such as `program` or an operator's name.
         op: String,
         /// The package's implementation name.
         backend: String,
@@ -153,7 +153,7 @@ pub struct BuildArgs {
     #[arg(long = "keys", value_name = "FILE")]
     pub keys: Vec<PathBuf>,
     /// The directory of a package that fills a whole interface with one
-    /// module, a scheduling policy or the engine: it is installed and its
+    /// module, a program: it is installed and its
     /// module built for its own target; repeatable.
     #[arg(long = "package", value_name = "DIR")]
     pub package: Vec<PathBuf>,
@@ -532,7 +532,6 @@ pub fn run(args: Args, host: HostTargets<'_>, levels: &service::logging::Levels)
                         revision: entry.package.revision,
                         commit: entry.origin.commit.as_deref(),
                         clean: entry.origin.clean,
-                        operators: &entry.operators,
                         modules: entry
                             .modules
                             .iter()
@@ -603,11 +602,6 @@ pub fn run(args: Args, host: HostTargets<'_>, levels: &service::logging::Levels)
                             .iter()
                             .map(|file| file.path.as_path())
                             .collect(),
-                        executable: module
-                            .executable
-                            .as_deref()
-                            .and_then(|name| module.files.iter().find(|file| file.name == name))
-                            .map(|file| file.path.as_path()),
                         commit: module.origin.commit.as_deref(),
                         clean: module.origin.clean,
                     },
@@ -848,8 +842,7 @@ pub struct InstalledPackage<'a> {
 }
 
 /// One element of what `list --json` prints: an installed package revision, the commit of the
-/// tree it was installed from and whether that tree was clean, the operators an engine revision
-/// launches with the version of each one's interface, and the modules its store holds.
+/// tree it was installed from and whether that tree was clean, and the modules its store holds.
 #[derive(Serialize)]
 pub struct ListedPackage<'a> {
     pub op: &'a str,
@@ -857,8 +850,6 @@ pub struct ListedPackage<'a> {
     pub revision: u32,
     pub commit: Option<&'a str>,
     pub clean: bool,
-    #[serde(skip_serializing_if = "<[Operator]>::is_empty")]
-    pub operators: &'a [Operator],
     pub modules: Vec<ListedModule<'a>>,
 }
 
@@ -875,13 +866,12 @@ pub struct ListedModule<'a> {
 }
 
 /// What `resolve --json` prints: the module's form, the path of each of its files in the store,
-/// for an executable module the file its process runs as, and the commit of the tree its package
-/// revision was installed from with whether that tree was clean.
+/// and the commit of the tree its package revision was installed from with whether that tree was
+/// clean.
 #[derive(Serialize)]
 pub struct ResolvedModule<'a> {
     pub form: ModuleForm,
     pub files: Vec<&'a Path>,
-    pub executable: Option<&'a Path>,
     pub commit: Option<&'a str>,
     pub clean: bool,
 }

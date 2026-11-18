@@ -55,9 +55,9 @@ COUNT = chat.body(
     **chat.NO_THINKING,
 )
 
-#: The program of a main process, whose name the second host's process list
-#: shows (``crates/engine/package.toml``).
-ENGINE_PROGRAM = "uniserve-engine"
+#: The command line of a main process, which the second host's daemon starts
+#: as the ``engine`` command of its own image.
+ENGINE_COMMAND = "engine --launch"
 
 #: How long the standby epoch over both hosts takes to park, in seconds
 #: (scaled): it starts as the deployment's engines did, but maps the weights
@@ -75,9 +75,9 @@ def _kill_serving_peer(host: RemoteHost) -> None:
     of the user there, since the standby beside it started after it served.
 
     The leader's admin API lists its own node's processes alone, so the
-    process is named by its program on the second host.
+    process is named by its command line on the second host.
     """  # noqa: D205
-    host.run("pkill", "-KILL", "--oldest", "--exact", ENGINE_PROGRAM)
+    host.run("pkill", "-KILL", "--oldest", "--full", ENGINE_COMMAND)
 
 
 def test_a_group_over_two_hosts_promotes_its_standby_when_a_hosts_rank_is_lost(

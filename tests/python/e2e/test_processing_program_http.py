@@ -2,14 +2,13 @@
 
 A deployment's request side (which classes a family claims, how a chat request
 becomes a prompt, how its completion is parsed) is the processing program its
-epoch's module set fixes (``worker_config.processing``), built from the same
-source tree as the epoch's engine. The case serves Qwen3-MoE on a program
-revision installed from a tree whose families omit Qwen3.5-MoE
-(``Qwen3_5MoeForConditionalGeneration``): a change to a checkpoint of that
-family, Qwen3.6-35B-A3B, is refused, its class unserved. The tree's own
-program, installed as a later revision with a later engine revision, carries
-the family: ``PUT /admin/policy`` of the Qwen3.6 checkpoint with both revisions
-starts the target epoch beside the serving one, which runs every request it
+epoch's module set fixes (``worker_config.processing``). The case serves
+Qwen3-MoE on a program revision installed from a tree whose families omit
+Qwen3.5-MoE (``Qwen3_5MoeForConditionalGeneration``): a change to a checkpoint
+of that family, Qwen3.6-35B-A3B, is refused, its class unserved. The tree's
+own program, installed as a later revision, carries the family: ``PUT
+/admin/policy`` of the Qwen3.6 checkpoint with that revision starts the target
+epoch beside the serving one, which runs every request it
 holds to its end (the checkpoints process requests otherwise), while every new
 request is processed by the target's program. Requests run against the
 deployment throughout, a long count streaming across the switch: none fails,
@@ -28,7 +27,7 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat, updates
+from uniserve_testing import admin, chat
 from uniserve_testing.assets import CHECKPOINTS
 from uniserve_testing.deployments import Deployments
 from uniserve_testing.packages import Config
@@ -236,13 +235,13 @@ def test_a_later_program_serves_a_family_the_earlier_one_did_not(
             refused.text
         )
 
-        # The tree's program, a later revision, carries the family, as does
-        # the later engine revision installed beside it.
+        # The tree's program, a later revision, carries the family.
         current = _processing(server, repository / PROCESSING_PACKAGE)
         assert current > earlier
-        change = updates.engine_revision(server.build_server, repository)
-        change["model"] = later
-        change["worker_config"]["processing_revision"] = current
+        change = {
+            "model": later,
+            "worker_config": {"processing_revision": current},
+        }
 
         load = Load(server)
         with ThreadPoolExecutor(max_workers=1) as pool:

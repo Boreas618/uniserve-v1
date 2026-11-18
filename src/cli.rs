@@ -5,11 +5,12 @@
 //! `storage-server` (a deployment's Storage Server on a node) and `build-server`
 //! (a deployment's Build Server on a node); their commands are their crates' own
 //! (`storage_server::command`, `build_server::command`). `engine` (a node's
-//! main process for one epoch) is started by the daemon and hidden from the
-//! help. The binary's own options, its log levels, are global; each command
-//! declares its own. `serve` takes a policy package, a directory whose
-//! `config.toml` is the deployment's whole configuration
-//! (`daemon::policy::Package`); no option comes from the command line.
+//! main process for one epoch, `engine::command`) is started by the daemon from
+//! its own image and hidden from the help. The binary's own options, its log
+//! levels, are global; each command declares its own. `serve` takes a policy
+//! package, a directory whose `config.toml` is the deployment's whole
+//! configuration (`daemon::policy::Package`); no option comes from the command
+//! line.
 
 use std::path::PathBuf;
 
@@ -62,6 +63,10 @@ pub(crate) enum Command {
     /// package lists none) applies the package and serves the OpenAI API, and every other node
     /// joins it. While it serves, `PUT /admin/policy` applies another package.
     Serve(Box<ServeArgs>),
+    /// A node's main process for one epoch, which the node's daemon starts from its own image
+    /// with the launch and the lifeline it passes (`proto::ENGINE_COMMAND`).
+    #[command(hide = true)]
+    Engine(Box<engine::command::Args>),
     /// The Storage Server of this host and the operator's commands against
     /// it.
     StorageServer(Box<storage_server::command::Args>),
@@ -130,6 +135,19 @@ mod tests {
             (
                 vec![
                     "uniserve",
+                    "engine",
+                    "--launch",
+                    "3",
+                    "--log-level",
+                    "info",
+                    "--lifeline",
+                    "4",
+                ],
+                "engine",
+            ),
+            (
+                vec![
+                    "uniserve",
                     "storage-server",
                     "list",
                     "--deployment",
@@ -145,6 +163,7 @@ mod tests {
             let cli = Cli::try_parse_from(args).expect("parses");
             let name = match cli.command {
                 Command::Serve(_) => "serve",
+                Command::Engine(_) => "engine",
                 Command::StorageServer(_) => "storage-server",
                 Command::BuildServer(_) => "build-server",
             };

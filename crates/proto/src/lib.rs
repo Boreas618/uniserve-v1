@@ -70,8 +70,9 @@ pub mod handoff {
 /// both windows (`process::refusal::Reason::Version`, `request::wire::refusal::Reason::Version`).
 /// An engine process speaks the version its first hello agreed on every link for its whole life
 /// ([`Agreed`]), so a hot restart's successor that speaks it serves on with the same processes.
-/// The engine package's executable states the window (`build_server::interface_section!`), and a
-/// daemon starts only an engine whose window shares a version with its own.
+/// A daemon starts its engines from its own image, so an engine it starts speaks its window; an
+/// engine a daemon of an earlier image started goes on speaking the version its hello agreed,
+/// which a daemon that moved to a new image must speak to serve on with it.
 ///
 /// The window's versions are one schema: every version changes the messages only by additions,
 /// as Protobuf's rules for compatible changes state them (a new field number, oneof member or
@@ -86,13 +87,14 @@ pub mod handoff {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(14, ROOM);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, IMAGE);
 
-/// The version of the engine interface that added a target's ask for room in its GPUs' quotas
-/// (`process::RoomWanted`, answered by `process::Command`'s `Room`): an epoch update's target asks
-/// only on a process link agreed on this version or a later one, since a daemon of an earlier
-/// version would leave the ask unanswered.
-pub const ROOM: u32 = 15;
+/// The version of the engine interface whose records name no engine package: a daemon starts
+/// every engine from its own image, so an epoch's module set, its launch and the configuration it
+/// hands a successor state no `engine` and no `worker_config.engine` or `engine_revision`. The
+/// change removed fields a receiver of an earlier version's record refuses, so this version is the
+/// window's oldest as well as its newest.
+pub const IMAGE: u32 = 16;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the
@@ -340,6 +342,11 @@ envelopes!(
     request::wire::Artifact,
     request::wire::MediaPart,
 );
+
+/// The command of the `uniserve` executable that serves an engine process: a node's daemon starts
+/// every engine as this command of its own image, followed by the engine's launch
+/// ([`LAUNCH_OPTION`]) and its lifeline ([`LIFELINE_OPTION`]).
+pub const ENGINE_COMMAND: &str = "engine";
 
 /// The command-line option that names a supervised process's lifeline: the
 /// descriptor number, inherited from the daemon that supervises the process, of

@@ -78,6 +78,10 @@ fn main() -> anyhow::Result<()> {
             join_timeout: daemon::JOIN_TIMEOUT,
             build_server: build_server::command::Settings::default(),
             storage: storage::Settings::default(),
+            // The node's engines are the test crate's stand-in engine, beside this binary.
+            image: std::env::current_exe()
+                .context("locating this binary")?
+                .with_file_name("stand-in-engine"),
         },
         listener,
     )

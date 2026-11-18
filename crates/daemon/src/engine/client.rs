@@ -309,6 +309,9 @@ pub struct EngineClient {
     /// The version of the engine interface the engine's request link agreed on, which the
     /// engine speaks on every link; `None` for a client made without a hello.
     interface: Option<u32>,
+    /// The build the engine runs, as its hello stated it, when this daemon adopted it: an engine
+    /// a daemon of another image started runs that image's build.
+    build: Option<String>,
 }
 
 impl EngineClient {
@@ -358,6 +361,7 @@ impl EngineClient {
             host: None,
             peers: Vec::new(),
             interface: None,
+            build: None,
         })
     }
 
@@ -387,6 +391,18 @@ impl EngineClient {
     /// The version of the engine interface the engine speaks, when its hello was answered here.
     pub fn interface(&self) -> Option<u32> {
         self.interface
+    }
+
+    /// The client of an engine whose hello stated that it runs build `build`.
+    #[must_use]
+    pub fn built(mut self, build: &str) -> Self {
+        self.build = Some(build.to_owned());
+        self
+    }
+
+    /// The build the engine runs, when this daemon adopted it.
+    pub fn build(&self) -> Option<&str> {
+        self.build.as_deref()
     }
 
     /// The versions of the engine interface this engine and its peers speak: what a hot

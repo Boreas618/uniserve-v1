@@ -1,11 +1,13 @@
 //! A stand-in for an engine process, which the daemon's supervision tests have a node start.
 //!
-//! A node starts it exactly as it starts an engine: it is the executable of the engine package a
-//! launch's module set names, resolved at the node's Build Server (the tests' stand-in Build
-//! Server answers every engine package with this binary), and its command line is an engine's:
-//! `--launch FD` (`proto::LAUNCH_OPTION`, the inherited sealed launch), the daemon's log level
-//! options and `--lifeline FD` (`proto::LIFELINE_OPTION`). What it does is what the engine
-//! package its launch names (`modules.engine.backend`) stands for:
+//! A node starts it exactly as it starts an engine: it is the image the tests' nodes run their
+//! engines from (`DaemonOptions::image`), and its command line is an engine's: the command
+//! `engine` (`proto::ENGINE_COMMAND`), `--launch FD` (`proto::LAUNCH_OPTION`, the inherited sealed
+//! launch), the daemon's log level options and `--lifeline FD` (`proto::LIFELINE_OPTION`). As it
+//! starts it creates the file `started.<engine>` beside the Unix process socket its launch names,
+//! when it names one, with the engine number its launch states, which a test reads as the node
+//! having served the spawn. What it does then is what the model its launch names
+//! (`engine_config.model.model`) stands for:
 //!
 //! - `fails`: exits with status 1 and the error [`FAILURE`], as an engine that fails at its start;
 //!   like the engine, it states the error it ends with as its exit reason
@@ -23,8 +25,8 @@ use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
 
 use anyhow::Context as _;
 
-/// The error the `fails` package ends with, as an engine that cannot read its launch does: the
-/// tests' `package::FAILURE`.
+/// The error the `fails` model ends with, as an engine that cannot read its launch does: the
+/// tests' `model::FAILURE`.
 const FAILURE: &str = "reading the launch at descriptor 3: unknown field `boundary_interval`";
 
 /// The value of option `name` on this process's command line, as a descriptor number.
@@ -56,7 +58,7 @@ fn main() -> anyhow::Result<()> {
     ended
 }
 
-/// What the engine package the launch names stands for.
+/// What the model the launch names stands for.
 fn act() -> anyhow::Result<()> {
     let arguments: Vec<String> = std::env::args().collect();
     let mut text = String::new();
@@ -66,8 +68,20 @@ fn act() -> anyhow::Result<()> {
     let launch: proto::config::EngineArgs =
         serde_json::from_str(&text).context("reading the launch as an engine's")?;
     let lifeline = inherited(descriptor(&arguments, proto::LIFELINE_OPTION)?);
+    anyhow::ensure!(
+        arguments.get(1).map(String::as_str) == Some(proto::ENGINE_COMMAND),
+        "the command line names no `{}` command",
+        proto::ENGINE_COMMAND
+    );
 
-    match launch.modules.engine.backend.as_str() {
+    // A launch an engine control made names the node's Unix process socket, whose directory
+    // holds the file; a launch a test wrote by hand names none.
+    if let Ok(service::Endpoint::Unix(socket)) = launch.processes.parse() {
+        let started = socket.with_file_name(format!("started.{}", launch.engine));
+        std::fs::write(&started, launch.engine.to_string()).context("stating the start")?;
+    }
+
+    match launch.engine_config.model.model.as_str() {
         "fails" => anyhow::bail!(FAILURE),
         "succeeds" => Ok(()),
         "follows-lifeline" => {
@@ -87,6 +101,6 @@ fn act() -> anyhow::Result<()> {
             peer.write_all(format!("served {}\n", launch.engine).as_bytes())
                 .context("answering the store's peer")
         }
-        other => anyhow::bail!("no stand-in engine package {other}"),
+        other => anyhow::bail!("no stand-in engine of model {other}"),
     }
 }

@@ -359,8 +359,9 @@ impl Processes {
         let mut launch = launch.clone();
         launch.engine = generation;
         // The node that starts the process writes its launch file (`Spawn::launch`) and runs the
-        // engine package's executable with `--launch` naming it, which is the whole command line
-        // of a main process: the spawn's own arguments are left as the caller stated them.
+        // `engine` command of its daemon's image with `--launch` naming it, which is the whole
+        // command line of a main process: the spawn's own arguments are left as the caller stated
+        // them.
         spawn.launch = serde_json::to_vec(&launch)
             .map_err(|error| format!("encoding the launch of engine {generation}: {error}"))?;
         self.launches.insert(

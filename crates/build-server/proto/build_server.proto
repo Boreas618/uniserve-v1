@@ -193,6 +193,8 @@ message KeyPin {
 
 // The form of a compiled module (design section 5.3).
 enum ModuleForm {
+  reserved 4;
+  reserved "MODULE_FORM_EXECUTABLE";
   MODULE_FORM_UNSPECIFIED = 0;
   // A cubin with a metadata JSON: loaded with `cuLibraryLoadData` and
   // launched with `cuLaunchKernelEx`.
@@ -204,9 +206,6 @@ enum ModuleForm {
   // program of any kind, which the module's own section states (design
   // section 5.3). A flat blob, with neither launch metadata nor a C entry.
   MODULE_FORM_WASM = 3;
-  // An executable, stored as it is and run as its own process: it is
-  // not loaded into the main process (design section 5.1).
-  MODULE_FORM_EXECUTABLE = 4;
 }
 
 // The state of one module's build.
@@ -238,7 +237,7 @@ message ModuleFile {
   string name = 1;
   uint64 size = 2;
   // The file's path in the server's store, for a process of the server's host
-  // that runs the file as an executable.
+  // that loads a native library from it.
   string path = 3;
 }
 
@@ -251,8 +250,8 @@ message PrepareResponse {
 }
 
 message ResolveResponse {
-  reserved 3;
-  reserved "entry";
+  reserved 3, 7;
+  reserved "entry", "executable";
   ModuleForm form = 1;
   repeated ModuleFile files = 2;
   // A native module's C entry symbols by role (design section 4.2): `launch`
@@ -269,10 +268,6 @@ message ResolveResponse {
   // The oldest version of that interface the module implements; unset, it
   // implements `interface_version` alone.
   uint32 interface_oldest = 10;
-  // The name among the files of the executable an executable module's process
-  // runs as, which its package's manifest names (`[source] binary`); empty for
-  // every other form.
-  string executable = 7;
   // The git commit of the tree the module's package revision was installed
   // from; absent for a revision of files from no repository.
   optional string commit = 8;
@@ -291,6 +286,8 @@ message ModuleEntry {
 }
 
 message PackageEntry {
+  reserved 7, 8;
+  reserved "operators", "interface_versions";
   string op = 1;
   string backend = 2;
   uint32 revision = 3;
@@ -298,17 +295,6 @@ message PackageEntry {
   // The revision's origin, as `ResolveResponse` states it.
   optional string commit = 5;
   bool clean = 6;
-  // The operators whose kernel packages the revision launches, in the order of
-  // the vocabulary its snapshot holds (`operators` of its manifest): an engine
-  // revision's, over which the daemon fixes an epoch's kernel packages; empty
-  // for every other package.
-  repeated string operators = 7;
-  // The version of each of `operators`' interfaces the revision launches, by
-  // operator, at least 1: an entry for every operator listed, among whose
-  // packages the daemon fixes the revisions of that version alone, or none for
-  // an engine revision whose vocabulary is of format 1, which states no
-  // versions (`manifest::VOCABULARY_FORMATS`).
-  map<string, uint32> interface_versions = 8;
 }
 
 message ListResponse {

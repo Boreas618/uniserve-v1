@@ -3,9 +3,8 @@
 //! may run another build than the daemon it replaces.
 //!
 //! A change of the daemon's own options (`proto::reload::Effect::Daemon`) starts the successor
-//! from the base executable the deployment names (`executable`), or by re-executing the daemon's
-//! own image when it names none (`IMAGE serve --predecessor FD`), which inherits one end of a
-//! socket pair at the descriptor the argument names. They talk over it:
+//! by re-executing the daemon's own image (`IMAGE serve --predecessor FD`), which inherits one end
+//! of a socket pair at the descriptor the argument names. They talk over it:
 //!
 //! 1. The daemon sends its options, the window of versions of the engine interface it speaks,
 //!    the versions of the engine interface its connections agreed on (its engines' links,
@@ -47,7 +46,7 @@
 //! build within the window reads them; the configuration records they carry refuse a field
 //! they do not know, which is why the successor reads them before the handover. A test reads
 //! the handoff of the window's oldest version as that version's build wrote it
-//! (`tests/fixtures/engine-interface-14/`). A connection that arrives
+//! (`tests/fixtures/engine-interface-16/`). A connection that arrives
 //! meanwhile waits in the listener's queue until one of the two accepts it. Until the successor
 //! serves, a failure leaves the daemon serving as before, except after the service thread
 //! stopped, which then fails the restart and the daemon with it: every check a successor of
@@ -313,9 +312,8 @@ impl Restarter {
     }
 
     /// Restarts the daemon as a successor, as the module describes, up to the successor serving;
-    /// returns its process id. The successor runs the base executable `config` names
-    /// (`executable`), or this daemon's own image. Video job changes go on to the successor until
-    /// this daemon exits.
+    /// returns its process id. The successor runs this daemon's own image. Video job changes go on
+    /// to the successor until this daemon exits.
     ///
     /// # Errors
     ///
@@ -371,10 +369,7 @@ impl Restarter {
         // The successor serves with the daemon's options the change
         // states, over the configuration the engine serves.
         let options = config.unwrap_or_else(|| handoff[0].config.clone());
-        let image = options
-            .executable
-            .clone()
-            .unwrap_or_else(|| std::path::PathBuf::from(RUNNING_IMAGE));
+        let image = std::path::PathBuf::from(crate::supervision::RUNNING_IMAGE);
         let (ours, theirs) = UnixStream::pair().context("creating the handoff socket")?;
         // The persistent reply reader must yield to the continuations it
         // wakes, including when the handoff channel has no further traffic.
@@ -539,7 +534,6 @@ impl Restarter {
                     admissions_paused: leader.paused(),
                     modules: leader.epochs().serving().map(|(_, record)| {
                         proto::module::ModuleSet {
-                            engine: record.engine,
                             kernels: record.kernels,
                             policy: record.policy,
                             programs: Default::default(),
@@ -636,11 +630,6 @@ impl Restarter {
         Ok(pid)
     }
 }
-
-/// The running process's own executable image, as the kernel holds it: what the successor of a
-/// hot restart executes when the deployment names no `executable`, so it is the running build
-/// even when the file it was started from was replaced since.
-const RUNNING_IMAGE: &str = "/proc/self/exe";
 
 /// Starts the successor, `serve --predecessor FD` of the base executable `image`, inheriting
 /// `socket` at the descriptor `FD` names; returns its process id. The successor is not this
@@ -1058,6 +1047,7 @@ async fn prepared_successor(
         adopted.next().context("the takeover names no replicas")?;
     let served_epoch = served.epoch;
     let interface = client.interface();
+    let build = client.build().map(str::to_owned);
     let leader = Arc::new(
         Leader::finish(
             &config,
@@ -1075,7 +1065,7 @@ async fn prepared_successor(
     {
         let (record, process) = adopted_epoch(
             served_epoch,
-            (handoff.engine, interface),
+            (handoff.engine, interface, build.as_deref()),
             adopted_pids.get(&handoff.engine).copied(),
             &options,
             modules.clone(),
@@ -1112,6 +1102,7 @@ async fn prepared_successor(
     }
     for (index, (handoff, options, served, observer, client)) in adopted.enumerate() {
         let interface = client.interface();
+        let build = client.build().map(str::to_owned);
         let replica = crate::leader::Replica::new(
             &options,
             Arc::new(client),
@@ -1126,7 +1117,7 @@ async fn prepared_successor(
         if epoch_records.recorded(served.epoch).is_none() {
             let (record, process) = adopted_epoch(
                 served.epoch,
-                (handoff.engine, interface),
+                (handoff.engine, interface, build.as_deref()),
                 adopted_pids.get(&handoff.engine).copied(),
                 &options,
                 modules.clone(),
@@ -1308,9 +1299,11 @@ async fn prepared_successor(
 /// The epoch record and the process row of an epoch a restarting daemon
 /// adopts: the build config and the modules the adopted configuration
 /// fills, serving, at the launch generation the engine reported (which is the
-/// identity it runs under) with the version of the engine interface it attached in, `(engine,
-/// interface)`, with the process id `pid` the service handed over for that launch on this
-/// node. The record's own generation stays `None`:
+/// identity it runs under) with the version of the engine interface it attached in and the build
+/// its hello stated, `(engine, interface, build)`, with the process id `pid` the service handed
+/// over for that launch on this node. The engine runs the build of the daemon image that started
+/// it, which a successor of another image does not run: the record states the engine's, so the
+/// next update of the deployment is an epoch to engines of the successor's image. The record's own generation stays `None`:
 /// that field is the MODEL generation the adopted engine numbers for its
 /// modules, and a daemon that adopted it never saw that number — the launch
 /// generation belongs to the process row alone.
@@ -1320,16 +1313,18 @@ async fn prepared_successor(
 /// under a live engine's generation.
 fn adopted_epoch(
     epoch: u64,
-    (engine, interface): (u64, Option<u32>),
+    (engine, interface, build): (u64, Option<u32>, Option<&str>),
     pid: Option<u32>,
     options: &crate::config::Config,
     modules: Option<proto::module::ModuleSet>,
 ) -> anyhow::Result<(crate::epoch::EpochRecord, proto::admin::ManagedProcess)> {
-    let deployment = crate::epoch::Epoch::of(options.clone())?;
+    let mut deployment = crate::epoch::Epoch::of(options.clone())?;
+    if let Some(build) = build {
+        build.clone_into(&mut deployment.engine.executable);
+    }
     let modules = modules.unwrap_or_else(|| deployment.modules.clone());
     let record = crate::epoch::EpochRecord {
         config: deployment.engine.clone(),
-        engine: modules.engine,
         kernels: modules.kernels,
         policy: modules.policy,
         processing: modules.processing,
@@ -1496,25 +1491,27 @@ mod tests {
         assert_eq!(decoded, report);
     }
 
-    /// The adopted epoch states the configuration it serves, and its process
-    /// row the launch generation its engine reported, so a later switch
-    /// compares against it and numbers its engines above it. The record's
-    /// generation is the model generation, which the adopting daemon did not
-    /// see and does not invent.
+    /// The adopted epoch states the configuration it serves with the build its engine runs, and
+    /// its process row the launch generation its engine reported, so a later switch compares
+    /// against it and numbers its engines above it. The record's generation is the model
+    /// generation, which the adopting daemon did not see and does not invent.
     #[test]
     fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() {
         let options = crate::config::Config::default();
-        let (record, process) = adopted_epoch(7, (12, Some(14)), Some(4321), &options, None)
-            .expect("the configuration resolves");
+        let earlier = "1.0.0+0123456789abcdef";
+        let (record, process) =
+            adopted_epoch(7, (12, Some(14), Some(earlier)), Some(4321), &options, None)
+                .expect("the configuration resolves");
+        assert_eq!(record.config.executable, earlier);
+        assert_eq!(process.build, earlier);
         assert_eq!(record.status, proto::admin::EpochState::Serving);
         assert_eq!(
             record.generation, None,
             "the model generation is not the launch generation the engine reported"
         );
-        assert_eq!(
-            record.config,
-            options.engine_config().expect("the configuration resolves")
-        );
+        let mut stated = options.engine_config().expect("the configuration resolves");
+        earlier.clone_into(&mut stated.executable);
+        assert_eq!(record.config, stated);
         assert_eq!(process.generation, 12);
         assert_eq!(process.interface, Some(14));
         assert_eq!(process.pid, Some(4321));

@@ -11,7 +11,7 @@ use proto::process::{
 };
 
 use crate::support::{
-    BuildServerStandIn, Engine, StorageServerStandIn, launch, module_set, package, sleeper,
+    BuildServerStandIn, Engine, StorageServerStandIn, launch, module_set, model, sleeper,
 };
 
 /// A leader on host `leader` and a member on host `member`, each host with its stand-in Build
@@ -64,6 +64,7 @@ impl Deployment {
                 leader.settings()
             },
             storage: storage::Settings::default(),
+            image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
         };
 
         // The leader's start returns once every member joined, and a
@@ -103,7 +104,7 @@ fn the_leader_routes_each_node_s_requests_to_its_daemon() {
 
     // The member's exit comes back through the leader, naming the node and the error the
     // process stated as it ended.
-    engine.spawn(launch("member", "group", 1, 2, package::FAILS));
+    engine.spawn(launch("member", "group", 1, 2, model::FAILS));
     assert_eq!(
         engine.exit(),
         Exit {
@@ -112,7 +113,7 @@ fn the_leader_routes_each_node_s_requests_to_its_daemon() {
             rank: 1,
             generation: 2,
             status: "exit status: 1".into(),
-            reason: package::FAILURE.into(),
+            reason: model::FAILURE.into(),
         }
     );
 
@@ -177,6 +178,7 @@ fn a_node_joins_a_running_deployment_and_the_next_engine_runs_processes_there() 
         join_timeout: daemon::JOIN_TIMEOUT,
         build_server: build_server.settings(),
         storage: storage::Settings::default(),
+        image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
     };
 
     // A leader of one node that names its address serves at once.
@@ -219,7 +221,7 @@ fn a_node_joins_a_running_deployment_and_the_next_engine_runs_processes_there() 
         .map(|node| (node.node_rank, node.host.as_str()))
         .collect();
     assert_eq!(nodes, [(0, "leader"), (1, "member")]);
-    engine.spawn(launch("member", "group", 1, 0, package::FAILS));
+    engine.spawn(launch("member", "group", 1, 0, model::FAILS));
     assert_eq!(engine.exit().host, "member");
 
     drop(engine);

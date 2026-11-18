@@ -1,0 +1,17 @@
+#!/bin/bash
+# `uniserve` under compute-sanitizer's memcheck: the executable the sanitizer
+# suite starts its deployments from (`just test-python-sanitizer`, pytest's
+# `--uniserve`). It runs the repository environment's `uniserve` with every
+# process it starts under memcheck: a daemon starts its engines from its own
+# image, so the engines run under it too. Each process writes its memory errors
+# to `artifacts/sanitizer/memcheck-<pid>.log` of the repository and exits with
+# status 86 on one; $COMPUTE_SANITIZER names the sanitizer (`compute-sanitizer`
+# on the search path by default).
+set -u
+repository=$(cd "$(dirname "$(readlink -f "$0")")/../../.." && pwd)
+logs="$repository/artifacts/sanitizer"
+mkdir -p "$logs"
+exec "${COMPUTE_SANITIZER:-compute-sanitizer}" --tool memcheck \
+  --target-processes all --error-exitcode 86 \
+  --log-file "$logs/memcheck-%p.log" \
+  "$repository/.venv/bin/uniserve" "$@"

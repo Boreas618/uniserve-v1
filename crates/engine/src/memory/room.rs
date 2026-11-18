@@ -22,9 +22,8 @@ pub(crate) trait RoomAsk: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Why the room was not made: the serving engines could not give it back, the daemon does not
-    /// make room for this process (one of an interface version before `proto::ROOM`), or the
-    /// process ends first. The start fails with it, as it fails for want of room otherwise.
+    /// Why the room was not made: the serving engines could not give it back, or the process ends
+    /// first. The start fails with it, as it fails for want of room otherwise.
     fn ask(&self, devices: &[DeviceRoom]) -> Result<(), String>;
 }
 

@@ -1,10 +1,11 @@
 //! The processes a daemon starts on its node and supervises.
 //!
 //! A node's processes are engines: a spawn (`Spawn`) carries an engine's launch, and the node runs
-//! the engine package its module set names, resolved at the node's own Build Server, with the
-//! launch inherited and its lifeline. Each becomes a child of the daemon's service thread and
-//! leads a process group of its own, so the Storage Server's shoot-down of a previous writer ends
-//! the processes it started and never the daemon. The daemon reaps each child and reports its exit
+//! it as the `engine` command of the daemon's own image (`proto::ENGINE_COMMAND`), with the launch
+//! inherited and its lifeline, so every engine a daemon starts is of the daemon's build. Each
+//! becomes a child of the daemon's service thread and leads a process group of its own, so the
+//! Storage Server's shoot-down of a previous writer ends the processes it started and never the
+//! daemon. The daemon reaps each child and reports its exit
 //! to the asker of its launch. A process writes its own log, to the standard error it inherits
 //! from the daemon; how it ended travels as its exit status, a failure it observed as its report
 //! on the process interface, and the error it ended with as its exit reason: every process
@@ -24,9 +25,9 @@
 //! process ends. Each process's exit reason file goes with it.
 //!
 //! An engine starts from its launch, which the spawn carries (`Spawn::launch`): the daemon of the
-//! node it runs on states its own node's Build Server in it and passes it as a sealed memfd
-//! (`crate::engine::launch`), so the leader starts an engine on any node of the deployment the
-//! same way.
+//! node it runs on states its own node's Build Server in it, which the engine resolves its kernel
+//! and policy modules at, and passes it as a sealed memfd (`crate::engine::launch`), so the leader
+//! starts an engine on any node of the deployment the same way.
 //!
 //! A worker group's first rank serves the group's collective store. The
 //! daemon of that rank's node binds the store's socket when the engine
@@ -179,8 +180,11 @@ pub(crate) struct Supervisor {
     /// before it starts.
     gpus: super::gpus::Gpus,
     /// The deployment whose processes these are: its Build Server on this node resolves their
-    /// engine package.
+    /// modules.
     deployment: String,
+    /// The executable image every engine runs as its `engine` command: the running `uniserve`'s
+    /// own ([`super::RUNNING_IMAGE`]) in a daemon, so the engines it starts run the build it runs.
+    image: PathBuf,
     /// The pipe every process inherits the read end of.
     lifeline: Lifeline,
     children: HashMap<Key, Child>,
@@ -197,66 +201,6 @@ pub(crate) struct Supervisor {
     /// yet, and its socket is the one the launch file names. `None` keeps the socket the launch
     /// states.
     build_server: Option<build_server::command::Settings>,
-}
-
-/// The executable an engine started from `launch` runs as: the module of the engine
-/// package the launch's module set names, at the Build Server the launch names.
-///
-/// Every host of the epoch prepared the module set before any of its processes was spawned
-/// (`Request::PrepareModules`), so this is a read of the node's store, within the reply time of a spawn;
-/// a store that lost the module builds it again first. A module whose versions of the engine
-/// interface (its executable's window, as the Build Server recorded it) share none with this
-/// daemon's ([`proto::ENGINE_INTERFACE`]) is refused here, before a process starts: its process
-/// would be refused at its hello.
-fn engine_executable(launch: &proto::config::EngineArgs) -> Result<PathBuf, String> {
-    let engine = &launch.modules.engine;
-    let named = format!(
-        "the engine package {} revision {}",
-        engine.backend, engine.revision
-    );
-
-    let mut client = build_server::Client::connect(std::path::Path::new(&launch.build_server))
-        .map_err(|error| {
-            format!(
-                "connecting to the Build Server at {} for {named}: {error}",
-                launch.build_server
-            )
-        })?;
-    let module = client
-        .resolve(
-            proto::module::ENGINE,
-            engine,
-            &build_server::Target::host(),
-            proto::module::SINGLE_KEY,
-            &mut |progress| {
-                tracing::info!(
-                    path = %progress.path,
-                    state = ?progress.state,
-                    "the Build Server is building the engine's module"
-                );
-            },
-        )
-        .map_err(|error| format!("resolving {named}: {error}"))?;
-    if module.interface.agree(proto::ENGINE_INTERFACE).is_none() {
-        return Err(format!(
-            "{named} implements versions {} of the engine interface and this daemon speaks \
-             versions {}, which share none",
-            module.interface,
-            proto::ENGINE_INTERFACE
-        ));
-    }
-
-    // The module holds the executable its manifest names, with any tuning data its package
-    // carries beside it.
-    let entry = module
-        .executable
-        .ok_or_else(|| format!("the module of {named} names no executable"))?;
-    module
-        .files
-        .into_iter()
-        .find(|file| file.name == entry)
-        .map(|file| file.path)
-        .ok_or_else(|| format!("the module of {named} holds no file {entry}, its executable"))
 }
 
 /// A daemon's lifeline: both ends of the pipe, close-on-exec in the
@@ -285,7 +229,8 @@ impl Lifeline {
 
 impl Supervisor {
     /// The supervisor of the processes of `deployment` on host `host`, whose runtime directory
-    /// is `runtime`, claiming the GPUs its engines run on in `gpus`.
+    /// is `runtime`, claiming the GPUs its engines run on in `gpus` and running each engine as the
+    /// `engine` command of `image`.
     ///
     /// # Errors
     ///
@@ -295,12 +240,14 @@ impl Supervisor {
         runtime: ::service::RuntimeDirectory,
         deployment: String,
         gpus: super::gpus::Gpus,
+        image: PathBuf,
     ) -> std::io::Result<Self> {
         Ok(Self {
             host,
             runtime,
             gpus,
             deployment,
+            image,
             lifeline: Lifeline::new()?,
             children: HashMap::new(),
             reservations: HashMap::new(),
@@ -335,13 +282,9 @@ impl Supervisor {
         &self.runtime
     }
 
-    /// The executable of the engine `spawn` starts and the launch it reads
-    /// ([`crate::engine::launch::memfd`]), with this node's facts stated in it.
-    ///
-    /// The executable is the engine package the launch's module set names, resolved at this
-    /// node's Build Server: every node runs the revision the epoch fixed, built for its own
-    /// platform.
-    fn main_process(&mut self, spawn: &Spawn) -> Result<(PathBuf, OwnedFd), String> {
+    /// The launch the engine `spawn` starts reads ([`crate::engine::launch::memfd`]), with this
+    /// node's facts stated in it: its claimed GPUs and the node's Build Server.
+    fn main_process(&mut self, spawn: &Spawn) -> Result<OwnedFd, String> {
         let mut launch: proto::config::EngineArgs =
             serde_json::from_slice(&spawn.launch).map_err(|error| {
                 format!("reading the launch of engine {}: {error}", spawn.generation)
@@ -368,11 +311,8 @@ impl Supervisor {
             .map_err(|error| format!("starting this node's Build Server: {error:#}"))?;
             launch.build_server = socket.display().to_string();
         }
-        let executable = engine_executable(&launch)?;
-        let launch = crate::engine::launch::memfd(&launch).map_err(|error| {
-            format!("writing the launch of engine {}: {error}", spawn.generation)
-        })?;
-        Ok((executable, launch))
+        crate::engine::launch::memfd(&launch)
+            .map_err(|error| format!("writing the launch of engine {}: {error}", spawn.generation))
     }
 
     /// Starts the process `spawn` describes for `owner`, as `asker` asked, as a child of this
@@ -419,13 +359,15 @@ impl Supervisor {
             });
         }
 
-        // The process runs as the engine package its launch names, with the launch inherited, at
-        // this daemon's log level, and with its lifeline last on its command line. It inherits an
-        // exit reason file of its own, which this daemon keeps to read when it reaps the process.
-        let (executable, launch) = self.main_process(spawn)?;
+        // The process runs as the `engine` command of this daemon's image, with the launch
+        // inherited, at this daemon's log level, and with its lifeline last on its command line.
+        // It inherits an exit reason file of its own, which this daemon keeps to read when it
+        // reaps the process.
+        let launch = self.main_process(spawn)?;
         let reason = ::service::exit_reason::create()
             .map_err(|error| format!("creating the process's exit reason file: {error}"))?;
-        let mut command = Command::new(&executable);
+        let mut command = Command::new(&self.image);
+        command.arg(proto::ENGINE_COMMAND);
         crate::engine::launch::inherit(&mut command, launch);
         ::service::exit_reason::inherit(&mut command, &reason);
         command.args(::service::logging::arguments());
@@ -442,7 +384,7 @@ impl Supervisor {
         }
 
         let child = Child::spawn(&mut command, reason)
-            .map_err(|error| format!("spawning {}: {error}", executable.display()))?;
+            .map_err(|error| format!("spawning {}: {error}", self.image.display()))?;
         let pid = child.id();
         tracing::info!(group = %spawn.group, rank = spawn.rank, generation = spawn.generation, pid, "started a process");
         if let Some(mut previous) = self.children.insert(key, child) {
@@ -750,11 +692,13 @@ impl Supervisor {
                 )
             })
         };
+        // The engines the successor starts run its own image, of the build it runs.
         let mut supervisor = Self::new(
             host,
             handoff.runtime,
             handoff.deployment,
             super::gpus::Gpus::adopt(handoff.gpus, registration),
+            PathBuf::from(super::RUNNING_IMAGE),
         )?;
         supervisor.build_server = handoff.build_server;
         let mut adopted = Vec::with_capacity(handoff.processes.len());

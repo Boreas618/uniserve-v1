@@ -2,9 +2,8 @@
 //!
 //! A module's directory in the store has one more name after the revision, the
 //! target (design section 5.3): the GPU architecture a kernel's cubin or native
-//! library is compiled for, such as `sm_100a`; `wasm32-unknown-unknown` for a
-//! scheduling policy's module; and the Rust target triple of this host for the
-//! engine's executable.
+//! library is compiled for, such as `sm_100a`; and `wasm32-unknown-unknown` for
+//! a program's module.
 //!
 //! The GPU targets and their hardware facts are described once, in the Build
 //! Server's Python package (`python/src/uniserve_build_server/targets.toml`),
@@ -191,10 +190,10 @@ impl Target {
         &self.0
     }
 
-    /// This host's Rust target triple, such as `aarch64-unknown-linux-gnu`:
-    /// the target of a module that runs on the host's CPU as its own process,
-    /// the engine's. It is the triple this crate was compiled for, which its
-    /// build script records.
+    /// This host's Rust target triple, such as `aarch64-unknown-linux-gnu`: the
+    /// target the host's own code runs on, which a wasm32 module is compiled
+    /// for when its runtime loads it. It is the triple this crate was compiled
+    /// for, which its build script records.
     pub fn host() -> Self {
         Self(env!("BUILD_SERVER_HOST_TARGET").to_owned())
     }

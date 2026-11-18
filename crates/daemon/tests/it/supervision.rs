@@ -9,7 +9,7 @@ use daemon::Daemon;
 use proto::process::{Exit, reply, request};
 
 use crate::support::{
-    BuildServerStandIn, Engine, engine_args, launch, package, single_node, sleeper,
+    BuildServerStandIn, Engine, engine_args, launch, model, single_node, sleeper,
 };
 
 /// A single-node daemon on `host` whose process socket lies in `directory`, with the stand-in
@@ -47,7 +47,7 @@ fn exits_arrive_unasked_and_name_their_launch_and_error() {
     let node = Node::start(&directory, "node");
     let mut engine = Engine::connect(node.address());
 
-    engine.spawn(launch("node", "first", 0, 3, package::FAILS));
+    engine.spawn(launch("node", "first", 0, 3, model::FAILS));
 
     // No further request is sent: the report comes from the daemon's own
     // observation of its children. It names the generation the spawn carried,
@@ -61,7 +61,7 @@ fn exits_arrive_unasked_and_name_their_launch_and_error() {
             rank: 0,
             generation: 3,
             status: "exit status: 1".into(),
-            reason: package::FAILURE.into(),
+            reason: model::FAILURE.into(),
         }
     );
 }
@@ -75,7 +75,7 @@ fn a_launch_sent_with_the_hello_reports_its_exit_to_its_connection() {
     let node = Node::start(&directory, "node");
     let (mut engine, reply) = Engine::connect_asking(
         node.address(),
-        request::Kind::Spawn(launch("node", "first", 0, 3, package::FAILS)),
+        request::Kind::Spawn(launch("node", "first", 0, 3, model::FAILS)),
     );
     assert!(
         matches!(reply.kind, Some(reply::Kind::Spawned(_))),
@@ -99,7 +99,7 @@ fn an_exit_goes_to_the_connection_that_asked_for_the_launch() {
     // Both clients' launches are the deployment's, so the report cannot be
     // routed by owner: a client waiting for its own process must not read
     // another client's exit as that process's.
-    asker.spawn(launch("node", "first", 0, 0, package::FAILS));
+    asker.spawn(launch("node", "first", 0, 0, model::FAILS));
     assert_eq!(asker.exit().group, "first");
 
     // The exit was sent before this answer, so a report for `other` is
@@ -121,7 +121,7 @@ fn the_first_rank_serves_its_store_on_the_reserved_socket() {
     assert_ne!(store.address, other.address);
 
     // A reservation is its group's: another group's process cannot take it.
-    let mut stolen = launch("node", "other", 0, 0, package::SUCCEEDS);
+    let mut stolen = launch("node", "other", 0, 0, model::SUCCEEDS);
     stolen.inherit = vec![store.reservation];
     let refused = engine.request(request::Kind::Spawn(stolen));
     assert!(
@@ -132,7 +132,7 @@ fn the_first_rank_serves_its_store_on_the_reserved_socket() {
     // The stand-in rank accepts one peer on the store it inherits at the number the reservation
     // reported, which its launch's world states as an engine's does, and answers it with the
     // engine number its launch states.
-    let mut args = engine_args(package::SERVES_STORE);
+    let mut args = engine_args(model::SERVES_STORE);
     args.engine = 4;
     args.world = Some(proto::config::World {
         scheduler: 4,
@@ -144,7 +144,7 @@ fn the_first_rank_serves_its_store_on_the_reserved_socket() {
             store: store.descriptor,
         }),
     });
-    let mut rank = launch("node", "group", 0, 4, package::SERVES_STORE);
+    let mut rank = launch("node", "group", 0, 4, model::SERVES_STORE);
     rank.launch = serde_json::to_vec(&args).unwrap();
     rank.inherit = vec![channel.reservation, store.reservation];
     engine.spawn(rank);
@@ -161,7 +161,7 @@ fn the_first_rank_serves_its_store_on_the_reserved_socket() {
 
     // The daemon handed the socket over and holds it no longer: a second launch cannot inherit
     // it.
-    let mut again = launch("node", "group", 0, 5, package::SUCCEEDS);
+    let mut again = launch("node", "group", 0, 5, model::SUCCEEDS);
     again.inherit = vec![store.reservation];
     let refused = engine.request(request::Kind::Spawn(again));
     assert!(
@@ -181,7 +181,7 @@ fn a_reservation_serves_a_launch_another_connection_sends() {
     let reserved = first.reserve("node", "group", false);
 
     let mut second = Engine::connect(node.address());
-    let mut rank = launch("node", "group", 0, 1, package::SUCCEEDS);
+    let mut rank = launch("node", "group", 0, 1, model::SUCCEEDS);
     rank.inherit = vec![reserved.reservation];
     second.spawn(rank);
     assert_eq!(second.exit().status, "exit status: 0");

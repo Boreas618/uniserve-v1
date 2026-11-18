@@ -8,7 +8,7 @@ directory (``store/packages`` and ``store/modules``, the layout of a
 ``build-server build --store`` store), with the repository as its source tree
 (``--source``): its Build Server environment compiles, and the server installs
 the tree's serving packages (every kernel package of the operator tree, the
-scheduling policy, the processing program and the engine) before it serves, as
+scheduling policy and the processing program) before it serves, as
 a kernel check that loads a built module needs. Every deployment of the run
 reads that store as a read-only store (``build_config.read_only_stores``,
 :func:`deployment_config`), so its own Build Server finds the tree's packages
@@ -47,15 +47,15 @@ DEPLOYMENT = "checks"
 #: How long a Build Server takes to serve, in seconds: uv brings its
 #: environment to the tree's lock, it describes its toolchains, which imports
 #: the compilers of the environment, and it installs the tree's packages,
-#: which snapshots the engine's whole workspace.
+#: whose programs snapshot their whole workspace.
 START_S = 300.0
 
 #: The tree's packages, relative to the repository, that tests install or
 #: read themselves: the kernel packages' tree, the scheduling policy and the
-#: engine.
+#: processing program.
 KERNEL_TREE = Path("crates", "ops", "kernels")
 POLICY_PACKAGE = Path("crates", "scheduling", "policies", "arrival")
-ENGINE_PACKAGE = Path("crates", "engine")
+PROCESSING_PACKAGE = Path("crates", "processing", "program")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -69,13 +69,12 @@ class Installed:
 
 @dataclasses.dataclass(frozen=True)
 class Resolved:
-    """A module a Build Server resolved: its form, its files in the store,
-    and for an executable module the file its process runs as.
+    """A module a Build Server resolved: its form and its files in the
+    store.
     """  # noqa: D205
 
     form: str
     files: tuple[Path, ...]
-    executable: Path | None
 
     @property
     def directory(self) -> Path:
@@ -150,8 +149,8 @@ class BuildServer:
     ) -> Resolved:
         """The module of descriptor `key` (a single-module package's when
         unset) of a package revision, built for `target` (this host's
-        platform when unset, which an executable package is built for),
-        which the server builds first when its store misses it.
+        devices' when unset), which the server builds first when its store
+        misses it.
 
         Raises:
             RuntimeError: With the server's reason, when it cannot build or
@@ -162,11 +161,9 @@ class BuildServer:
         resolved = self._command(
             "resolve", op, backend, str(revision), *keyed, *targeted
         )
-        executable = resolved["executable"]
         return Resolved(
             form=resolved["form"],
             files=tuple(Path(file) for file in resolved["files"]),
-            executable=Path(executable) if executable is not None else None,
         )
 
     def list(self) -> list[dict]:

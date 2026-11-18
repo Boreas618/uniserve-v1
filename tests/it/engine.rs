@@ -1,8 +1,9 @@
-//! The engine executable started as a daemon starts it, end to end on the meta device.
+//! The engine process started as a daemon starts it, the `engine` command of the `uniserve`
+//! executable, end to end on the meta device.
 //!
 //! The test plays the daemon on two Unix sockets (the request interface and the process
 //! interface) and runs a Storage Server and a Build Server on threads of its own process, the
-//! Build Server holding the tree's `arrival` policy package. It starts the built `uniserve-engine`
+//! Build Server holding the tree's `arrival` policy package. It starts the built `uniserve engine`
 //! with a launch of the Qwen3-MoE fixture on one rank of one group, `device = "meta"`: the
 //! engine says hello and `Starting`, claims the node's Storage Server, starts its rank, opens
 //! its session, resolves its policy and serves; it states its metrics, takes a request while
@@ -18,8 +19,6 @@
 //! of this host, its kernels and policy from the host's `device-cases` Build Server, that sleeps
 //! and is shut down asleep. Otherwise the Build Server builds the `arrival` module for wasm32 from
 //! its installed snapshot of the workspace, and the engine compiles the module when it loads it.
-#![cfg(test)]
-
 use std::net::TcpListener;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt as _;
@@ -216,7 +215,7 @@ struct Daemon {
     _claim: storage::ClaimClient,
 }
 
-/// Starts the built `uniserve-engine` with `launch`, written into `directory` and passed as the
+/// Starts the built `uniserve engine` with `launch`, written into `directory` and passed as the
 /// inherited descriptor of that file (`proto::LAUNCH_OPTION`), and plays its daemon up to the
 /// claim, which it makes at `storage` for the engine and answers with: the engine says hello and
 /// `Starting` on its request interface, says hello on its process interface and claims. The process also inherits the
@@ -236,8 +235,9 @@ fn started(
     // once the child is spawned.
     let launch_file = std::fs::File::open(&launch_file).unwrap();
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_uniserve-engine"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_uniserve"));
     command
+        .arg(proto::ENGINE_COMMAND)
         .arg(proto::LAUNCH_OPTION)
         .arg(launch_file.as_raw_fd().to_string());
     let mut inherited = inherited.to_vec();

@@ -90,7 +90,7 @@ mod tests {
     /// with. An answer that names no ask is dropped.
     #[test]
     fn an_ask_waits_for_the_daemons_room_of_its_number() {
-        let (mut main, _requests, mut daemon) = main_process(proto::ROOM);
+        let (mut main, _requests, mut daemon) = main_process(proto::ENGINE_INTERFACE.newest());
         let (first, made) = crossbeam_channel::bounded(1);
         let (second, refused) = crossbeam_channel::bounded(1);
         main.want_room(vec![(GPU, 8 << 30)], first);
@@ -132,18 +132,5 @@ mod tests {
             refused.try_recv().unwrap(),
             Err("even the tail leaves too little room".to_owned())
         );
-    }
-
-    /// A daemon of a version before `proto::ROOM` would leave an ask unanswered: the start is
-    /// told at once that no room is made, and nothing is sent.
-    #[test]
-    fn a_daemon_of_an_earlier_version_is_asked_for_no_room() {
-        let (mut main, _requests, mut daemon) = main_process(proto::ROOM - 1);
-        let (answer, answered) = crossbeam_channel::bounded(1);
-        main.want_room(vec![(GPU, 8 << 30)], answer);
-
-        let refusal = answered.try_recv().unwrap().unwrap_err();
-        assert!(refusal.contains("makes no room"), "{refusal}");
-        assert!(asks(&mut daemon).is_empty());
     }
 }

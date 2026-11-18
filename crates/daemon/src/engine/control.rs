@@ -215,8 +215,8 @@ impl EngineControl {
     /// Starts an engine process with `args` and returns its client once it reports that it
     /// serves, or, for arguments that name the process it succeeds ([`EngineArgs::standby`]), once
     /// it reports that it stands by; `stats` receives its schedulers' statistics. The process runs
-    /// the engine package its launch's module set names, which the node that starts it resolves at
-    /// its own Build Server. This control states the process's place and interfaces in the launch
+    /// as the `engine` command of the image of the daemon of the node that starts it. This control
+    /// states the process's place and interfaces in the launch
     /// ([`place_world`]). Blocks for the engine's whole start, its workers' loading included.
     ///
     /// # Errors
@@ -555,6 +555,7 @@ impl EngineControl {
                         .numbered(engine)
                         .on_host(&self.host)
                         .speaking(version)
+                        .built(&hello.build)
                 });
             }
         }
@@ -907,8 +908,8 @@ impl EngineControl {
     /// Has the daemon of `host` prepare the module set `filled` at its own Build Server
     /// (`Request::PrepareModules`), and returns the set as that Build Server prepared it.
     ///
-    /// The wait has no deadline: a store that misses the engine's executable builds it for
-    /// minutes, and the node's Build Server reports each module's build as it goes. It ends with
+    /// The wait has no deadline: the node's Build Server reports each module's build as it goes.
+    /// It ends with
     /// the node's reply, which the leader's service gives with a failure when the node's daemon is
     /// lost first, or with this connection's end when this daemon's service ends.
     ///
@@ -995,8 +996,8 @@ impl EngineControl {
                     rank: launch.rank,
                     generation: engine,
                     inherit,
-                    // The node that starts the process resolves the engine package its launch
-                    // names at its own Build Server and passes it the launch.
+                    // The node that starts the process runs it from its daemon's image and passes
+                    // it the launch.
                     launch: serde_json::to_vec(launch).context("encoding the launch file")?,
                 })),
             })),
@@ -1464,9 +1465,8 @@ pub fn prepare_epoch(
         "preparing the epoch's modules at every host's Build Server"
     );
 
-    // Every other host prepares on a thread of its own while this one prepares here: a cold store
-    // builds the engine's executable for minutes on each host, and the hosts do not wait on one
-    // another.
+    // Every other host prepares on a thread of its own while this one prepares here: the hosts do
+    // not wait on one another.
     let (pinned, remote) = std::thread::scope(|scope| {
         let waits: Vec<_> = others
             .iter()
@@ -1549,36 +1549,30 @@ pub(crate) fn prepare_node(
 
 /// `filled` as a fixed module set: every package it names at the revision `server`, the leader
 /// daemon's own host's Build Server, selects for it, and every installed kernel package of every
-/// operator of the fixed engine revision at its selected revision.
+/// operator of this build at its selected revision.
 ///
 /// This is the one selection of an apply. The daemon asks `cover` for each interface the
-/// deployment uses: the engine, the scheduling policy and every kernel operator the fixed engine
-/// revision launches, as the Build Server lists that revision's vocabulary ([`engine_operators`])
-/// rather than as this daemon's build knows operators, so the packages of an operator a later
-/// engine revision adds are fixed, pinned and moved by a newer revision like any other's. Each
-/// operator is asked at the version of its interface the vocabulary states, so only the package
-/// revisions that implement it are candidates: a revision of another version, installed for
-/// another engine revision, would be refused by this revision's engines when they load it, and
-/// is fixed for no epoch of this one. An engine revision whose vocabulary is of format 1
-/// (`build_server::manifest::VOCABULARY_FORMATS`) states no versions, and its operators are
-/// asked at none, so their candidates are each backend's latest revisions as that format's
-/// were. A package the deployment names, the engine, the policy or a
-/// pin of its `[kernels]` table, takes the revision it states, else its latest installed one (of
-/// the operator's version, for a pin); a pin of an operator the engine revision does not launch,
-/// or of a revision of another version, is refused. Every candidate of an operator is
-/// recorded as well, one slot per package with the package as its part, a pinned backend at its
-/// pinned revision: for each descriptor key the engine later asks `cover` to select among exactly
-/// these revisions, so a package or a revision installed after this call is run by nobody until
-/// a configuration is applied again, and a later revision of one of them is a package change a
-/// configuration comparison sees. Every other host is then asked for exactly these revisions
+/// deployment uses: the scheduling policy, the processing program and every kernel operator of
+/// this build's vocabulary ([`proto::module::operator::ALL`]), which is the engines' too: every
+/// engine a daemon starts runs its own image. Each operator is asked at the version of its
+/// interface this build launches ([`proto::module::operator::version`]), so only the package
+/// revisions that implement it are candidates. A package the deployment names, the policy or a pin
+/// of its `[kernels]` table, takes the revision it states, else its latest installed one (of the
+/// operator's version, for a pin); a pin of an operator this build does not launch, or of a
+/// revision of another version, is refused. Every candidate of an operator is recorded as well,
+/// one slot per package with the package as its part, a pinned backend at its pinned revision: for
+/// each descriptor key the engine later asks `cover` to select among exactly these revisions, so a
+/// package or a revision installed after this call is run by nobody until a configuration is
+/// applied again, and a later revision of one of them is a package change a configuration
+/// comparison sees. Every other host is then asked for exactly these revisions
 /// ([`prepare_epoch`]).
 ///
 /// # Errors
 ///
 /// Fails when the Build Server cannot be reached, or holds no package, or not the revision, the
 /// deployment names for an interface, or refuses the pins of an operator, and when the
-/// deployment pins an operator the engine revision does not launch or a revision of another
-/// version of the operator's interface than the engine revision launches.
+/// deployment pins an operator this build does not launch or a revision of another version of the
+/// operator's interface than this build launches.
 pub fn with_store_modules(
     server: &BuildServer,
     filled: &crate::epoch::ModuleSet,
@@ -1592,15 +1586,8 @@ pub fn with_store_modules(
     })?;
 
     let mut complete = filled.clone();
-    // The engine and the programs state the versions of their interfaces in their modules, which
-    // their loaders check; their manifests state none to select by.
-    fix_revision(
-        &mut client,
-        proto::module::ENGINE,
-        None,
-        &mut complete.engine,
-    )?;
-    let operators = engine_operators(&mut client, &complete.engine)?;
+    // The programs state the versions of their interfaces in their modules, which their loader
+    // checks; their manifests state none to select by.
     fix_revision(
         &mut client,
         proto::module::PROGRAM,
@@ -1610,38 +1597,28 @@ pub fn with_store_modules(
     if let Some(processing) = complete.processing.as_mut() {
         fix_revision(&mut client, proto::module::PROGRAM, None, processing)?;
     }
-    let engine = &complete.engine;
     for (slot, package) in &mut complete.kernels {
-        let operator = operators
-            .iter()
-            .find(|operator| operator.name == slot.op)
-            .with_context(|| {
-                format!(
-                    "`kernels.{}` names no operator engine {} revision {} launches",
-                    slot.op, engine.backend, engine.revision
-                )
-            })?;
-        fix_revision(&mut client, &slot.op, operator.interface_version, package).with_context(
-            || match operator.interface_version {
-                Some(version) => format!(
-                    "`kernels.{}` of engine {} revision {}, which launches version {version} of \
-                     the operator's interface",
-                    slot.op, engine.backend, engine.revision
-                ),
-                None => format!(
-                    "`kernels.{}` of engine {} revision {}",
-                    slot.op, engine.backend, engine.revision
-                ),
-            },
-        )?;
+        let operator = proto::module::operator::named(&slot.op).with_context(|| {
+            format!(
+                "`kernels.{}` names no operator this build launches",
+                slot.op
+            )
+        })?;
+        let version = proto::module::operator::version(operator);
+        fix_revision(&mut client, operator, Some(version), package).with_context(|| {
+            format!(
+                "`kernels.{operator}`, of which this build launches version {version} of the \
+                 interface"
+            )
+        })?;
     }
-    for operator in &operators {
+    for &operator in proto::module::operator::ALL {
         // The operator's pins, at their fixed revisions: a pinned backend is the operator's
         // candidate at the revision its pins state.
         let pins = complete
             .kernels
             .iter()
-            .filter(|(slot, _)| slot.op == operator.name)
+            .filter(|(slot, _)| slot.op == operator)
             .filter_map(|(slot, package)| {
                 let pin = proto::module::Pin {
                     backend: package.backend.clone(),
@@ -1652,8 +1629,8 @@ pub fn with_store_modules(
             .collect();
         let selected = candidates(
             &mut client,
-            &operator.name,
-            operator.interface_version,
+            operator,
+            Some(proto::module::operator::version(operator)),
             pins,
             Vec::new(),
         )?;
@@ -1673,37 +1650,6 @@ pub fn with_store_modules(
         }
     }
     Ok(complete)
-}
-
-/// The operators whose kernel packages the engine package revision `engine` launches, each with
-/// the version of its interface the revision launches, as the Build Server lists them with the
-/// revision: the vocabulary of the revision's own snapshot (`operators` of its manifest), which
-/// names every operator its executable was compiled with and the version it launches, whether
-/// or not this daemon's build knows the operator.
-///
-/// # Errors
-///
-/// Fails when the Build Server does not list its packages, or lists no such engine revision.
-fn engine_operators(
-    client: &mut build_server::Client,
-    engine: &proto::module::PackageRevision,
-) -> anyhow::Result<Vec<build_server::manifest::Operator>> {
-    client
-        .list()
-        .context("listing the Build Server's packages")?
-        .into_iter()
-        .find(|entry| {
-            entry.package.op == proto::module::ENGINE
-                && entry.package.backend == engine.backend
-                && entry.package.revision == engine.revision
-        })
-        .map(|entry| entry.operators)
-        .with_context(|| {
-            format!(
-                "the Build Server lists no engine package {} revision {}",
-                engine.backend, engine.revision
-            )
-        })
 }
 
 /// The candidates the Build Server selects among for `op`: every installed package of the
@@ -1864,7 +1810,7 @@ fn selected(
             pins,
             fixed,
             // The candidates are the set's own revisions, which its fixing held to the interface
-            // version its engine revision launches.
+            // version this build launches.
             interface_version: None,
         })
         .with_context(|| format!("asking the Build Server which packages cover {op}'s keys"))?;
@@ -1915,8 +1861,7 @@ fn prepare_at(
     filled: &crate::epoch::ModuleSet,
 ) -> anyhow::Result<crate::epoch::ModuleSet> {
     let policy_slot = proto::module::ModuleSlot::all(proto::module::PROGRAM);
-    let engine_slot = proto::module::ModuleSlot::all(proto::module::ENGINE);
-    let mut requests = Vec::with_capacity(filled.kernels.len() + 2);
+    let mut requests = Vec::with_capacity(filled.kernels.len() + 1);
     for (slot, package) in &filled.kernels {
         requests.push(build_server::PackageRequest {
             slot: slot.clone(),
@@ -1927,22 +1872,12 @@ fn prepare_at(
         slot: policy_slot.clone(),
         selector: build_server::Selector::Fixed(filled.policy.clone()),
     });
-    requests.push(build_server::PackageRequest {
-        slot: engine_slot.clone(),
-        selector: build_server::Selector::Fixed(filled.engine.clone()),
-    });
-    // The engine's one module is built here, on every host, before any node
-    // starts an engine from it: a host whose store misses it builds the
-    // executable for its own platform now, while nothing waits on a start.
-    // The kernels' modules are built for the keys each engine's profile runs
-    // name, which an engine resolves when it starts.
+    // The kernels' modules are built for the keys each engine's profile runs name, which an
+    // engine resolves when it starts, so nothing is built here.
     let request = build_server::PrepareRequest {
         targets: server.targets.clone(),
         packages: requests,
-        descriptors: vec![build_server::Descriptors {
-            slot: engine_slot.clone(),
-            keys: vec![proto::module::SINGLE_KEY.to_owned()],
-        }],
+        descriptors: Vec::new(),
     };
     // Before the connect, not after it: a daemon that blocks opening the
     // socket names the host it was reaching from this line alone, and the
@@ -2005,18 +1940,14 @@ fn prepare_at(
     );
     let mut kernels = BTreeMap::new();
     let mut policy = None;
-    let mut engine = None;
     for (slot, package) in prepared {
         if slot == policy_slot {
             policy = Some(package);
-        } else if slot == engine_slot {
-            engine = Some(package);
         } else {
             kernels.insert(slot, package);
         }
     }
     let policy = policy.context("the Build Server selected no scheduling policy package")?;
-    let engine = engine.context("the Build Server selected no engine package")?;
     anyhow::ensure!(
         kernels.len() == filled.kernels.len(),
         "the Build Server of {} selected modules for {} of the {} slots asked",
@@ -2025,7 +1956,6 @@ fn prepare_at(
         filled.kernels.len()
     );
     Ok(crate::epoch::ModuleSet {
-        engine,
         kernels,
         policy,
         // The programs were fixed before the set: the Build Servers prepare the engines' modules,

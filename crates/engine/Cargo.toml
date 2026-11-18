@@ -10,15 +10,10 @@ publish = false
 # worker thread per device with the runners, captured graphs, sampler and device
 # memory it serves from, and the generation update between them
 # (`engine → nn → ops → platform`, beside the tensor library). The library
-# dispatches by computational capability and names no concrete model; the
-# package's executable, `uniserve-engine` (`src/main.rs`), registers the model
-# families it loads.
-#
-# The crate is the engine package (`package.toml`): the Build Server builds
-# the executable from a snapshot of this crate and the crates it depends on.
-[[bin]]
-name = "uniserve-engine"
-path = "src/main.rs"
+# dispatches by computational capability and names no concrete model; its
+# `command` is the `engine` command of the `uniserve` executable, which loads
+# the model families `models` registers and which a node's daemon starts from
+# its own image.
 
 [dependencies]
 anyhow.workspace = true
@@ -31,6 +26,7 @@ kernels.workspace = true
 arc-swap.workspace = true
 # Byte views of plain numeric slices handed to device copies.
 bytemuck.workspace = true
+# The `engine` command's arguments (`command::Args`), a command of the `uniserve` executable.
 clap.workspace = true
 crossbeam-channel.workspace = true
 # A shadow comparison reads 16-bit floating elements as the tensor library does.
@@ -40,8 +36,7 @@ libc.workspace = true
 # The encoders, muxers and readers a media rank's host work runs on (`media::MediaRunner`), one
 # per process.
 media.workspace = true
-mimalloc.workspace = true
-# The model families the executable loads.
+# The model families the `engine` command loads.
 models.workspace = true
 service.workspace = true
 nn.workspace = true
@@ -100,8 +95,6 @@ sha2.workspace = true
 testkit.workspace = true
 # The tiny checkpoints of the `models` crate a rank's tests load (`models::fixtures`).
 models = { workspace = true, features = ["fixtures"] }
-# The pidfd the start test waits on for the engine process's exit.
-rustix = { workspace = true, features = ["process"] }
 # The checkpoint shards the weight store's tests write.
 safetensors.workspace = true
 # The policy host's tests assemble their fault modules from the `.wat` files beside

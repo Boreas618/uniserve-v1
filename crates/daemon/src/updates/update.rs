@@ -223,7 +223,7 @@ enum Form {
     /// Kernel or policy packages: the serving engines prepare the next
     /// generation and switch to it at a batch boundary.
     Generation,
-    /// The engine package, the build configuration or the checkpoint: target
+    /// The engines' build, the build configuration or the checkpoint: target
     /// engines start beside the serving ones and service moves to them.
     Epoch(Box<EpochTrial>),
 }
@@ -775,8 +775,8 @@ impl Update {
                 group: self.group.clone(),
                 rank: launch.rank,
                 generation: launch.engine,
-                // The node's daemon resolves the engine package the launch
-                // names and writes the launch file for this process.
+                // The node's daemon writes the launch file for this process
+                // and starts it from its own image.
                 inherit,
                 launch: Vec::new(),
             };

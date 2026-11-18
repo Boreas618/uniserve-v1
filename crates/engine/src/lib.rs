@@ -9,8 +9,10 @@
 //! the control thread, one scheduler per DP rank and one worker per device,
 //! and serves until its daemon commands it down or the epoch fails. [`serve`]
 //! is the same control thread over two given connections and a [`Start`], the
-//! function that builds the started epoch ([`Engine`]): the binary's loads
-//! ranks, a test's builds fakes.
+//! function that builds the started epoch ([`Engine`]): the process's loads
+//! ranks, a test's builds fakes. The process itself is the `engine` command of
+//! the `uniserve` executable ([`command`]), which a node's daemon starts from its
+//! own image.
 //!
 //! ## The modules, by the thread that runs them
 //!
@@ -27,6 +29,7 @@
 //! | [`modules`] | Resolution of packages at the Build Server and the load of their modules | start, jobs |
 
 pub mod batch;
+pub mod command;
 pub mod executor;
 pub mod memory;
 pub mod modules;

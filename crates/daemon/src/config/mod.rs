@@ -124,7 +124,6 @@ impl Config {
             kernels: Every,
             package: Every,
             build_config: Every,
-            executable: Every,
             max_running_requests: Every,
             max_num_batched_tokens: Of(Kind::Chat),
             max_logprobs: Every,
@@ -328,14 +327,6 @@ pub struct Config {
     /// handover committed; a restart it gives up leaves the server as it was.
     #[reload(daemon)]
     pub build_config: build_server::command::Settings,
-    /// The base executable (`uniserve`) the daemon's hot restart starts its successor from, as
-    /// an absolute path; unset, the running daemon's own image. A change restarts the daemon
-    /// into it: the successor takes the deployment over when it speaks the versions of the
-    /// engine interface its engines and connections agreed on and the Storage Server protocol
-    /// version of its claim, and refuses with the reason otherwise while this daemon serves on.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[reload(daemon)]
-    pub executable: Option<PathBuf>,
     /// Concurrently resident requests, clamped to what the workers hold.
     #[reload(epoch)]
     pub max_running_requests: NonZeroUsize,
@@ -503,7 +494,6 @@ impl Default for Config {
             kernels: std::collections::BTreeMap::new(),
             package: None,
             build_config: build_server::command::Settings::default(),
-            executable: None,
             max_running_requests: positive(128),
             max_num_batched_tokens: None,
             // The most the OpenAI API admits per position (`top_logprobs` lies in 0..=20), so
@@ -765,10 +755,9 @@ impl Default for UpdateConfig {
 impl Config {
     /// The configuration this deployment's epoch engines are built from.
     ///
-    /// The executable's identity is this crate's [`proto::BUILD`]: today the
-    /// daemon and the engine process are one binary, so a deployment cannot
-    /// run them at different builds. A daemon that starts an engine of
-    /// another build compares that executable's identity instead (§7.4).
+    /// The engines' build is this daemon's own, [`proto::BUILD`]: a daemon starts every engine
+    /// from its own image. An epoch a daemon of another image started states the build its
+    /// engines reported, so a configuration of this build differs from it (`epoch::change`).
     pub fn engine_config(&self) -> anyhow::Result<proto::config::EngineConfig> {
         let engine_host = self
             .engine_host
@@ -900,8 +889,8 @@ impl Config {
     /// `video_config.max_seconds` lies outside the durations the video API
     /// admits, a program's name is not one plain name or its period is zero, or the `[kernels]`
     /// table pins an empty key or one backend of an operator at two revisions. Whether the
-    /// table's operators are ones the deployment's engine launches is the engine revision's to
-    /// state, which the apply fixes (`engine::control::with_store_modules`), not this build's.
+    /// table's operators are ones this build launches, at which versions of their interfaces, the
+    /// apply checks (`engine::control::with_store_modules`).
     pub fn validate(&self, stated: &Stated) -> anyhow::Result<()> {
         if let Some(package) = &self.package {
             anyhow::ensure!(
@@ -1179,14 +1168,6 @@ impl Config {
                  place their own ranks"
             );
         }
-        // A successor's image is started by its path from whatever directory the daemon runs in.
-        if let Some(executable) = &self.executable {
-            anyhow::ensure!(
-                executable.is_absolute(),
-                "`executable` {} is no absolute path of a `uniserve` executable",
-                executable.display()
-            );
-        }
         // A stated key is the token itself: an empty one would admit an empty bearer token.
         anyhow::ensure!(
             self.server_config
@@ -1266,6 +1247,7 @@ impl Config {
             join_timeout: crate::supervision::JOIN_TIMEOUT,
             build_server: self.build_config.clone(),
             storage: self.storage_settings(),
+            image: PathBuf::from(crate::supervision::RUNNING_IMAGE),
         }
     }
 

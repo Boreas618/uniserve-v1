@@ -13,8 +13,9 @@ Options:
   (``tests/python/kernels``) run.
 - ``--e2e-devices``: the GPUs an end-to-end run may lease, as device indices;
   every GPU the driver reports by default (:mod:`uniserve_testing.devices`).
-- ``--engine``: the engine package every test deployment runs, by its backend
-  name; the tree's own engine package by default.
+- ``--uniserve``: the executable every UniServe process of the run starts
+  from; the environment's ``uniserve`` by default, or a wrapper that runs it
+  under a tool, such as the sanitizer suite's.
 - ``--serve-config``: a TOML file of options every test deployment's
   ``config.toml`` states over its own, such as a run under compute-sanitizer
   states.
@@ -63,10 +64,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "device indices; every GPU the driver reports when unset",
     )
     e2e.addoption(
-        "--engine",
+        "--uniserve",
+        type=Path,
         default=None,
-        help="the engine package every test deployment runs, by its backend "
-        "name; the tree's own engine package when unset",
+        metavar="PATH",
+        help="the executable every UniServe process of the run starts from, "
+        "the environment's `uniserve` when unset: a wrapper that runs it "
+        "under a tool",
     )
     e2e.addoption(
         "--serve-config",
@@ -167,9 +171,17 @@ def environment_program(name: str) -> Path:
 
 
 @pytest.fixture(scope="session")
-def uniserve() -> Path:
-    """The ``uniserve`` executable of the environment."""
-    return environment_program(EXECUTABLE)
+def uniserve(pytestconfig: pytest.Config) -> Path:
+    """The ``uniserve`` executable the run starts its processes from:
+    ``--uniserve``, else the environment's. A daemon starts its engines from
+    its own image, so they run what the daemon runs.
+    """  # noqa: D205
+    stated = pytestconfig.getoption("uniserve")
+    return (
+        stated.resolve()
+        if stated is not None
+        else environment_program(EXECUTABLE)
+    )
 
 
 @pytest.fixture(scope="session")
@@ -187,7 +199,6 @@ def e2e_settings(pytestconfig: pytest.Config) -> Settings:
     return Settings(
         time_scale=pytestconfig.getoption("time_scale"),
         config=tomllib.loads(path.read_text()) if path is not None else {},
-        engine=pytestconfig.getoption("engine"),
     )
 
 

@@ -7,8 +7,8 @@
 //! `src/`, so they count towards the build identity like every other source.
 //!
 //! The build identity is a digest of the workspace sources every artifact of
-//! a build is compiled from. The engine process, a node's daemon and the rank
-//! runtime library are installed as separate artifacts and exchange the engine
+//! a build is compiled from. A node's daemon and the engine processes of the
+//! epochs it serves may run different builds of `uniserve` and exchange the engine
 //! interface's messages in a positional encoding, so each registration
 //! states the build it runs and the engine refuses any other; the package
 //! version cannot tell two builds of one version apart, the digest does.
@@ -38,9 +38,7 @@ const DIGEST_HEX_DIGITS: usize = 16;
 
 /// The operator vocabulary, relative to this crate: the one statement of the
 /// operators' names, which [`emit_operators`] compiles into
-/// `proto::module::operator` and the engine package names as the vocabulary
-/// its revisions record at the Build Server (`operators` in
-/// `crates/engine/package.toml`).
+/// `proto::module::operator`.
 const OPERATORS: &str = "src/module/operators.toml";
 
 /// The workspace root, as Cargo itself locates it: the directory of the
@@ -93,8 +91,7 @@ fn emit_source_digest() -> io::Result<()> {
     }
     // The workspace's root package is the `uniserve` executable: its manifest
     // is the workspace manifest (`ROOT_FILES`) and its sources are the root
-    // `src/`. The snapshot an engine package is built from is a workspace
-    // without a root package, so it has none.
+    // `src/`.
     let root_sources = PathBuf::from("src");
     if root.join(&root_sources).is_dir() {
         watched.push(root_sources.clone());
@@ -147,11 +144,7 @@ fn emit_source_digest() -> io::Result<()> {
 /// digits and `_`, so it is one path segment of the module store and its upper
 /// case one Rust identifier, and each name is listed once; a version names a
 /// listed operator and is a positive integer. Anything else fails the build,
-/// naming the file. The Build Server reads the same file of an engine revision
-/// by the same rules (`build_server::manifest::read_operators`), and also an
-/// installed revision's vocabulary of the previous format, without
-/// `interface_versions`, which this build never compiles
-/// (`build_server::manifest::VOCABULARY_FORMATS`).
+/// naming the file.
 fn emit_operators(manifest: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let path = manifest.join(OPERATORS);
     println!("cargo:rerun-if-changed={}", path.display());

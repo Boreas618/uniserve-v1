@@ -11,8 +11,8 @@
 //! covers is prepared for one target, and each key is resolved to the module
 //! it names. A key is built when one installed backend resolves it; a second
 //! backend that cannot is not a failure, because the operator is served. A
-//! package that fills a whole interface with one module, a scheduling policy
-//! or the engine, is named by its directory: it is installed and its one
+//! package that fills a whole interface with one module, a program, is named
+//! by its directory: it is installed and its one
 //! module is built for its own target.
 //!
 //! The store is a directory with the two roots a Build Server serves:
