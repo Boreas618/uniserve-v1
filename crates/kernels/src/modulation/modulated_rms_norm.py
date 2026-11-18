@@ -1,14 +1,14 @@
 """Indexed RMS modulation: the Triton source of the ``modulated_rms_norm`` operator.
 
 One program normalizes one contiguous activation row with FP32 statistics and rounds every
-intermediate to the activation dtype, as the eager expression does. The descriptor bakes the row
+intermediate to the activation dtype, as the eager expression does. The kernel compiles in the row
 width, the lane block (the width rounded up to a power of two), the epsilon, and whether the block
 folds a gated update in, writes an E4M3 output with a per-row scale, and retains the normalized
 source; the row count comes from the grid. The three modulation row strides are launch arguments,
 because one parameter table serves many activation rows and its layout is the model's.
 
-The kernel body imports nothing but Triton: the launch-time wrapper, its operand checks and its
-torch types stay with the operator's Rust side.
+The kernel body imports nothing but Triton: the operand checks and the constants stay with its Rust
+kernel.
 """
 
 import triton

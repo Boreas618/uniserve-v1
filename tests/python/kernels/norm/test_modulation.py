@@ -77,7 +77,7 @@ E4M3_MAX = 448.0
 #: The relative bound a recomputed dequantization scale is held to.
 SCALE_RTOL = 2.0**-20
 
-#: The block `gated_residual` walks, the `BLOCK` its launch table binds.
+#: The block `gated_residual` walks, the `BLOCK` its kernel compiles in.
 GATED_BLOCK = 1024
 
 #: Whether the floor of the terms decides an element type: an FP32 row whose
@@ -174,7 +174,7 @@ def launch_modulated(kernels, operands, strides, width, block, eps, flags):
         HAS_UPDATE=flags["update"],
         FP8_OUTPUT=flags["fp8"],
         RETAIN=flags["retain"],
-        # The launch table's warps and options: no rounding fuses away.
+        # The kernel's warps and options: no rounding fuses away.
         num_warps=8 if width >= 2048 else 4,
         enable_fp_fusion=False,
     )
@@ -197,7 +197,7 @@ def launch_gated(kernels, hidden, update, gate, indices, stride, width):
         rows,
         WIDTH=width,
         BLOCK=GATED_BLOCK,
-        # The launch table's options: the gated product rounds before the sum.
+        # The kernel's options: the gated product rounds before the sum.
         enable_fp_fusion=False,
     )
 

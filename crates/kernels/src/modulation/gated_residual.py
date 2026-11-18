@@ -2,12 +2,12 @@
 
 Elementwise over the flat ``[rows, width]`` activation: each element recovers its row to select the
 gate row, so the row width is not bounded by one program's register budget, and the result
-overwrites ``update``. The descriptor bakes the element count one launch walks (``rows × width``,
-like the kernel's own tile mask), the row width and the tile block; the gate row stride is a launch
-argument, because one parameter table serves many activation rows.
+overwrites ``update``. The kernel compiles in the row width and the tile block; the row count and
+the gate row stride are launch arguments, because a request changes the first and one parameter
+table serves many activation rows.
 
-The kernel body imports nothing but Triton: the launch-time wrapper, its operand checks and its
-torch types stay with the operator's Rust side.
+The kernel body imports nothing but Triton: the operand checks and the constants stay with its Rust
+kernel.
 """
 
 import triton

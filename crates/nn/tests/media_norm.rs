@@ -377,18 +377,12 @@ fn the_fused_normalizations_state_their_kernels() {
         (&[3, 16][..], &[3, 16][..])
     );
 
-    let key = |gate_stride: u32, fused: bool| {
-        format!(
-            "dtype_bf16_output_bf16_indices_u32_width_16_block_16_epsilon_0x358637bd_\
-             gate_stride_{gate_stride}_shift_stride_48_scale_stride_48_update_{fused}_\
-             retain_{fused}"
-        )
-    };
+    // Both calls resolve to the built-in kernel at the operator's name.
     assert_eq!(
         launches,
         [
-            ("modulated_rms_norm", key(0, false)),
-            ("modulated_rms_norm", key(48, true)),
+            ("modulated_rms_norm", "modulated_rms_norm".to_owned()),
+            ("modulated_rms_norm", "modulated_rms_norm".to_owned()),
         ]
     );
 }
