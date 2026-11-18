@@ -62,6 +62,12 @@ impl Linear {
         })
     }
 
+    /// The map of `weight`, `[out_features, in_features]` as this rank holds it, read by the
+    /// caller: a share of a weight that is not one block of it, such as runs of its rows.
+    pub fn from_weight(weight: Tensor, parallel: Parallel) -> Self {
+        Self { weight, parallel }
+    }
+
     /// `x · weightᵀ`, `[rows, out_features]`.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let mut out = Tensor::temporary(&[x.len(), self.weight.len()], x.dtype());
@@ -90,6 +96,8 @@ impl Linear {
 pub struct RmsNorm {
     weight: Tensor,
     eps: f32,
+    /// Whether the weight is stored zero-centred, so a row is scaled by one plus it.
+    centred: bool,
 }
 
 impl RmsNorm {
@@ -97,6 +105,16 @@ impl RmsNorm {
         Ok(Self {
             weight: weights.at("weight").tensor(Parallel::None)?,
             eps,
+            centred: false,
+        })
+    }
+
+    /// A normalization whose weight the checkpoint stores zero-centred (Gemma's and Qwen3.5's
+    /// `RMSNorm`): a row is scaled by one plus the weight.
+    pub fn centred(weights: Weights<'_>, eps: f32) -> Result<Self> {
+        Ok(Self {
+            centred: true,
+            ..Self::new(weights, eps)?
         })
     }
 
@@ -108,6 +126,7 @@ impl RmsNorm {
             x,
             weight: &self.weight,
             eps: self.eps,
+            centred: self.centred,
             out: &mut out,
         })?;
 
@@ -123,6 +142,7 @@ impl RmsNorm {
             residual,
             weight: &self.weight,
             eps: self.eps,
+            centred: self.centred,
             out: &mut out,
         })?;
 
@@ -137,6 +157,11 @@ impl RmsNorm {
     /// The variance floor.
     pub fn eps(&self) -> f32 {
         self.eps
+    }
+
+    /// Whether the weight is stored zero-centred.
+    pub fn is_centred(&self) -> bool {
+        self.centred
     }
 }
 
@@ -260,6 +285,7 @@ impl Attention {
             cos: rope.0,
             sin: rope.1,
             eps: self.query_norm.eps(),
+            centred: self.query_norm.is_centred(),
         })?;
 
         let (past, present) = context.split();

@@ -41,6 +41,13 @@ mod imports {
             mesh: *const u8,
             mesh_len: usize,
         ) -> i64;
+        pub(super) fn checkpoint_select(
+            checkpoint: u32,
+            name: *const u8,
+            len: usize,
+            selection: *const u8,
+            selection_len: usize,
+        ) -> i64;
 
         pub(super) fn tensor_shape(tensor: u32) -> u64;
         pub(super) fn tensor_dtype(tensor: u32) -> u32;
@@ -239,6 +246,40 @@ pub fn checkpoint_file(checkpoint: &Checkpoint, name: &str) -> Result<Vec<u8>> {
             host.checkpoint_file(checkpoint.id, name)
         })?
         .map_err(Error::new)
+    }
+}
+
+/// The entries of the checkpoint's tensor `name` that `selection` names: along each axis it
+/// lists, the runs of that axis in their order, every other axis whole.
+pub fn checkpoint_select(
+    checkpoint: &Checkpoint,
+    name: &str,
+    selection: &[(u32, Vec<(u64, u64)>)],
+) -> Result<Tensor> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let selection = crate::abi::encode(&selection)?;
+
+        // SAFETY: both buffers outlive the call.
+        let id = handle(unsafe {
+            imports::checkpoint_select(
+                checkpoint.id,
+                name.as_ptr(),
+                name.len(),
+                selection.as_ptr(),
+                selection.len(),
+            )
+        })?;
+        Ok(Tensor::from_handle(id))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let id = native::with("checkpoint_select", |host| {
+            host.checkpoint_select(checkpoint.id, name, selection)
+        })?
+        .map_err(Error::new)?;
+        Ok(Tensor::from_handle(id))
     }
 }
 

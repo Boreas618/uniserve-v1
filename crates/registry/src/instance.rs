@@ -552,6 +552,27 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
 
     linker.func_wrap(
         M,
+        "checkpoint_select",
+        |mut caller: Caller<'_, State<H>>,
+         checkpoint: u32,
+         name: u32,
+         len: u32,
+         selection: u32,
+         selection_len: u32| {
+            let name = text(&mut caller, name, len)?;
+            let selection: Vec<(u32, Vec<(u64, u64)>)> =
+                abi::decode(&read(&mut caller, selection, selection_len)?)
+                    .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
+            let result = caller
+                .data_mut()
+                .host
+                .checkpoint_select(checkpoint, &name, &selection);
+            Ok(handle(&mut caller, result))
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
         "tensor_shape",
         |mut caller: Caller<'_, State<H>>, tensor: u32| {
             let shape = caller

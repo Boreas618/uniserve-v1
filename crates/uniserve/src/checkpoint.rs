@@ -1,5 +1,7 @@
 //! The checkpoint a model is opened from.
 
+use std::ops::Range;
+
 use serde::de::DeserializeOwned;
 
 use crate::mesh::{DeviceMesh, Parallel};
@@ -82,6 +84,37 @@ impl Weights<'_> {
         };
 
         let stored = base::checkpoint_tensor(self.checkpoint, &self.path, &mesh)?;
+        self.load(stored)
+    }
+
+    /// The tensor at this position read in part, as `torch.cat` of its slices would hold it:
+    /// along each axis `selection` lists, the runs of that axis in their order, every other axis
+    /// whole. A rank's share of a weight split in several runs, and a stored tensor whose blocks
+    /// a kernel reads in another order, are read this way; at most the last axis listed may be
+    /// the innermost one, and then with one run. The `load` operator brings it onto the device
+    /// as [`Weights::tensor`] does.
+    ///
+    /// # Errors
+    ///
+    /// No tensor of this name, a selection outside its extents, or a kernel that loads nothing.
+    pub fn select(&self, selection: &[(usize, &[Range<usize>])]) -> Result<Tensor> {
+        let selection: Vec<(u32, Vec<(u64, u64)>)> = selection
+            .iter()
+            .map(|(axis, runs)| {
+                let runs = runs
+                    .iter()
+                    .map(|run| (run.start as u64, run.len() as u64))
+                    .collect();
+                (*axis as u32, runs)
+            })
+            .collect();
+
+        let stored = base::checkpoint_select(self.checkpoint, &self.path, &selection)?;
+        self.load(stored)
+    }
+
+    /// `stored` brought onto the device by the kernel of the `load` operator.
+    fn load(&self, stored: Tensor) -> Result<Tensor> {
         let mut loaded = Tensor::unbound();
 
         call::<Load>(LoadArgs {

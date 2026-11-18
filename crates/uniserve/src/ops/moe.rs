@@ -1,0 +1,217 @@
+//! The operators of a mixture-of-experts block: the router's top-k, the sort of the routes by
+//! expert, the two grouped products over the expert stacks and the weighted sum of each token's
+//! routes, and the shared expert's gated addition.
+//!
+//! ```text
+//! ids, weights = topk_softmax(router(x))           each token's experts and their weights
+//! maps         = moe_sort(ids, weights)            the routes grouped by expert, in tiles
+//! gated        = gather_gemm(x, up_gate, maps)     act(gate_e · x) · (up_e · x) per route
+//! products     = route_gemm(gated, down, maps)     down_e · gated per route
+//! out          = moe_unpermute(products, weights)  Σ_routes weight · product per token
+//! ```
+//!
+//! A route names the slot its expert is held in. Where each expert is held is the base's: the
+//! base reads the block's expert order, writes each route as its slot, and counts the routes of
+//! the block's live tokens into its expert load, by the block's name.
+
+use crate::compute::Arg;
+use crate::ops::Op;
+use crate::tensor::Tensor;
+
+/// Each token's `top` experts and their weights: the softmax of its router scores over the
+/// experts, the largest `top` kept and, with `renormalize`, scaled to sum to one.
+pub struct TopkSoftmax;
+
+pub struct TopkSoftmaxArgs<'a> {
+    /// `[tokens, experts]`: the router's scores.
+    pub scores: &'a Tensor,
+    pub top: usize,
+    pub renormalize: bool,
+    /// The block's name among the model's routed layers (`layers.<i>.mlp.experts`), by which
+    /// the base keeps its expert order and counts its load; empty for a block outside the
+    /// decoder stack, held in the checkpoint's order and counted nowhere.
+    pub block: &'a str,
+    /// `[tokens, top]` U32: the slot of each route's expert.
+    pub ids: &'a mut Tensor,
+    /// `[tokens, top]` FP32: each route's weight.
+    pub weights: &'a mut Tensor,
+}
+
+impl Op for TopkSoftmax {
+    const NAME: &'static str = "topk_softmax";
+    type Args<'a> = TopkSoftmaxArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut TopkSoftmaxArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.scores),
+            Arg::Integer(arguments.top),
+            Arg::Integer(usize::from(arguments.renormalize)),
+            Arg::Text(arguments.block),
+            Arg::Write(arguments.ids),
+            Arg::Write(arguments.weights),
+        ]
+    }
+}
+
+/// The routes `ids` grouped by expert slot, in the tiles the grouped products read: the maps
+/// from each permuted row to its route and back. Routes to the `experts` slots outside the
+/// `held` slots from `first` on, which this rank holds, take no row.
+pub struct MoeSort;
+
+pub struct MoeSortArgs<'a> {
+    /// `[tokens, top]` U32.
+    pub ids: &'a Tensor,
+    /// `[tokens, top]` FP32.
+    pub weights: &'a Tensor,
+    /// The slots of the block.
+    pub experts: usize,
+    /// The first slot this rank holds.
+    pub first: usize,
+    /// The slots this rank holds.
+    pub held: usize,
+    /// An unbound tensor the kernel binds: the maps, laid out as the sort's tiles need.
+    pub maps: &'a mut Tensor,
+}
+
+impl Op for MoeSort {
+    const NAME: &'static str = "moe_sort";
+    type Args<'a> = MoeSortArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut MoeSortArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.ids),
+            Arg::Read(arguments.weights),
+            Arg::Integer(arguments.experts),
+            Arg::Integer(arguments.first),
+            Arg::Integer(arguments.held),
+            Arg::Output(arguments.maps),
+        ]
+    }
+}
+
+/// The first product of the routed experts: for each permuted row of `maps`, of token `t` and
+/// expert slot `e`, `act(gate_e · hidden[t]) · (up_e · hidden[t])`, accumulated in FP32 and
+/// rounded once.
+pub struct GatherGemm;
+
+pub struct GatherGemmArgs<'a> {
+    /// `[tokens, hidden]`.
+    pub hidden: &'a Tensor,
+    /// `[held, 2 · intermediate, hidden]`: each held expert's up rows, then its gate rows.
+    pub up_gate: &'a Tensor,
+    pub ids: &'a Tensor,
+    pub maps: &'a Tensor,
+    /// One of [`super::activation`].
+    pub activation: usize,
+    /// An unbound tensor the kernel binds: `[permuted rows, intermediate]`.
+    pub out: &'a mut Tensor,
+}
+
+impl Op for GatherGemm {
+    const NAME: &'static str = "gather_gemm";
+    type Args<'a> = GatherGemmArgs<'a>;
+
+    /// A stack's element type selects the kernel.
+    fn key(arguments: &GatherGemmArgs<'_>) -> String {
+        arguments.up_gate.dtype().name().to_owned()
+    }
+
+    fn arguments<'a>(arguments: &'a mut GatherGemmArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.hidden),
+            Arg::Read(arguments.up_gate),
+            Arg::Read(arguments.ids),
+            Arg::Read(arguments.maps),
+            Arg::Integer(arguments.activation),
+            Arg::Output(arguments.out),
+        ]
+    }
+}
+
+/// The second product of the routed experts: `down_e · gated[p]` for each permuted row `p`.
+pub struct RouteGemm;
+
+pub struct RouteGemmArgs<'a> {
+    /// `[permuted rows, intermediate]`.
+    pub gated: &'a Tensor,
+    /// `[held, hidden, intermediate]`.
+    pub down: &'a Tensor,
+    pub ids: &'a Tensor,
+    pub maps: &'a Tensor,
+    /// An unbound tensor the kernel binds: `[permuted rows, hidden]`.
+    pub out: &'a mut Tensor,
+}
+
+impl Op for RouteGemm {
+    const NAME: &'static str = "route_gemm";
+    type Args<'a> = RouteGemmArgs<'a>;
+
+    /// A stack's element type selects the kernel.
+    fn key(arguments: &RouteGemmArgs<'_>) -> String {
+        arguments.down.dtype().name().to_owned()
+    }
+
+    fn arguments<'a>(arguments: &'a mut RouteGemmArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.gated),
+            Arg::Read(arguments.down),
+            Arg::Read(arguments.ids),
+            Arg::Read(arguments.maps),
+            Arg::Output(arguments.out),
+        ]
+    }
+}
+
+/// Each token's routes summed back: `out[t] = Σ_k weights[t, k] · products[row(t, k)]`, in FP32
+/// and rounded once.
+pub struct MoeUnpermute;
+
+pub struct MoeUnpermuteArgs<'a> {
+    /// `[permuted rows, hidden]`.
+    pub products: &'a Tensor,
+    pub maps: &'a Tensor,
+    /// `[tokens, top]` FP32.
+    pub weights: &'a Tensor,
+    /// `[tokens, hidden]` in the products' type.
+    pub out: &'a mut Tensor,
+}
+
+impl Op for MoeUnpermute {
+    const NAME: &'static str = "moe_unpermute";
+    type Args<'a> = MoeUnpermuteArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut MoeUnpermuteArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.products),
+            Arg::Read(arguments.maps),
+            Arg::Read(arguments.weights),
+            Arg::Write(arguments.out),
+        ]
+    }
+}
+
+/// `target += sigmoid(gate) · update`, one gate logit a row: a shared expert's output added
+/// into the routed block's.
+pub struct SigmoidGatedAdd;
+
+pub struct SigmoidGatedAddArgs<'a> {
+    /// `[rows, width]`.
+    pub update: &'a Tensor,
+    /// `[rows, 1]`.
+    pub gate: &'a Tensor,
+    /// `[rows, width]`, added into in place.
+    pub target: &'a mut Tensor,
+}
+
+impl Op for SigmoidGatedAdd {
+    const NAME: &'static str = "sigmoid_gated_add";
+    type Args<'a> = SigmoidGatedAddArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut SigmoidGatedAddArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.update),
+            Arg::Read(arguments.gate),
+            Arg::Write(arguments.target),
+        ]
+    }
+}

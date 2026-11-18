@@ -275,7 +275,8 @@ impl Op for RangeMarker {
     }
 }
 
-/// `residual = x + residual`, then `out = rms_norm(residual) · weight`.
+/// `residual = x + residual`, then `out = rms_norm(residual) · weight`, or `· (1 + weight)` for
+/// a weight stored zero-centred.
 pub struct AddRmsNorm;
 
 pub struct AddRmsNormArgs<'a> {
@@ -283,6 +284,8 @@ pub struct AddRmsNormArgs<'a> {
     pub residual: &'a mut Tensor,
     pub weight: &'a Tensor,
     pub eps: f32,
+    /// Whether the weight is stored zero-centred, so a row is scaled by one plus it.
+    pub centred: bool,
     pub out: &'a mut Tensor,
 }
 
@@ -296,18 +299,21 @@ impl Op for AddRmsNorm {
             Arg::Write(arguments.residual),
             Arg::Read(arguments.weight),
             Arg::Float(arguments.eps),
+            Arg::Integer(usize::from(arguments.centred)),
             Arg::Write(arguments.out),
         ]
     }
 }
 
-/// `out = rms_norm(x) · weight`.
+/// `out = rms_norm(x) · weight`, or `· (1 + weight)` for a weight stored zero-centred.
 pub struct RmsNorm;
 
 pub struct RmsNormArgs<'a> {
     pub x: &'a Tensor,
     pub weight: &'a Tensor,
     pub eps: f32,
+    /// Whether the weight is stored zero-centred, so a row is scaled by one plus it.
+    pub centred: bool,
     pub out: &'a mut Tensor,
 }
 
@@ -320,6 +326,7 @@ impl Op for RmsNorm {
             Arg::Read(arguments.x),
             Arg::Read(arguments.weight),
             Arg::Float(arguments.eps),
+            Arg::Integer(usize::from(arguments.centred)),
             Arg::Write(arguments.out),
         ]
     }
@@ -397,7 +404,8 @@ impl Op for Rotary {
 }
 
 /// Each head of `query` and `key`, `[tokens, heads, head_dim]`, normalized by RMS with its
-/// weight and rotated by the factor tables, in place.
+/// weight and rotated by the factor tables, in place. Tables narrower than a head rotate its
+/// leading channels alone (a partial rotary embedding).
 pub struct QkNormRope;
 
 pub struct QkNormRopeArgs<'a> {
@@ -408,6 +416,8 @@ pub struct QkNormRopeArgs<'a> {
     pub cos: &'a Tensor,
     pub sin: &'a Tensor,
     pub eps: f32,
+    /// Whether the weights are stored zero-centred, so a head is scaled by one plus them.
+    pub centred: bool,
 }
 
 impl Op for QkNormRope {
@@ -423,6 +433,7 @@ impl Op for QkNormRope {
             Arg::Read(arguments.cos),
             Arg::Read(arguments.sin),
             Arg::Float(arguments.eps),
+            Arg::Integer(usize::from(arguments.centred)),
         ]
     }
 }
@@ -492,3 +503,103 @@ impl Op for VocabUnpad {
         ]
     }
 }
+
+/// `out = x` with its elements in row-major order.
+pub struct Contiguous;
+
+pub struct ContiguousArgs<'a> {
+    pub x: &'a Tensor,
+    /// An unbound tensor the kernel binds.
+    pub out: &'a mut Tensor,
+}
+
+impl Op for Contiguous {
+    const NAME: &'static str = "contiguous";
+    type Args<'a> = ContiguousArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut ContiguousArgs<'_>) -> Vec<Arg<'a>> {
+        vec![Arg::Read(arguments.x), Arg::Output(arguments.out)]
+    }
+}
+
+/// The activations [`ActAndMul`] applies: its `activation` argument.
+pub mod activation {
+    /// `x · sigmoid(x)`.
+    pub const SILU: usize = 0;
+    /// The exact GELU.
+    pub const GELU: usize = 1;
+    /// GELU's tanh approximation.
+    pub const GELU_TANH: usize = 2;
+    /// The logistic sigmoid.
+    pub const SIGMOID: usize = 3;
+}
+
+/// `out = activation(gate) · value`; with `stepwise` the activation rounds to the operands' type
+/// before the product, as a reference that computes the two in two steps does.
+pub struct ActAndMul;
+
+pub struct ActAndMulArgs<'a> {
+    pub gate: &'a Tensor,
+    pub value: &'a Tensor,
+    /// One of [`activation`].
+    pub activation: usize,
+    /// `1` rounds after the activation, `0` once at the end.
+    pub stepwise: usize,
+    /// An unbound tensor the kernel binds, of `value`'s extents.
+    pub out: &'a mut Tensor,
+}
+
+impl Op for ActAndMul {
+    const NAME: &'static str = "act_and_mul";
+    type Args<'a> = ActAndMulArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut ActAndMulArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.gate),
+            Arg::Read(arguments.value),
+            Arg::Integer(arguments.activation),
+            Arg::Integer(arguments.stepwise),
+            Arg::Output(arguments.out),
+        ]
+    }
+}
+
+/// `out = rms_norm(x) · weight · act(gate)` over each row of `x`, `act` SiLU or, with
+/// `sigmoid`, the logistic sigmoid: the gated output norm of a gated delta network, one row a
+/// value head.
+pub struct GatedRmsNorm;
+
+pub struct GatedRmsNormArgs<'a> {
+    /// `[rows, width]`.
+    pub x: &'a Tensor,
+    /// `[rows, width]`: the gate of each row.
+    pub gate: &'a Tensor,
+    /// `[width]`.
+    pub weight: &'a Tensor,
+    pub eps: f32,
+    pub sigmoid: bool,
+    /// `[rows, width]` in `x`'s type.
+    pub out: &'a mut Tensor,
+}
+
+impl Op for GatedRmsNorm {
+    const NAME: &'static str = "gated_rms_norm";
+    type Args<'a> = GatedRmsNormArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut GatedRmsNormArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.gate),
+            Arg::Read(arguments.weight),
+            Arg::Float(arguments.eps),
+            Arg::Integer(usize::from(arguments.sigmoid)),
+            Arg::Write(arguments.out),
+        ]
+    }
+}
+
+mod moe;
+mod recurrent;
+
+pub use moe::*;
+pub use recurrent::*;
