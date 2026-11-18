@@ -21,7 +21,9 @@ state everything the list does not, by the names Triton's launch takes them by
 - each compile-time parameter's value; a value stated as a type
   (``{"type": "fp32"}``) is that Triton type;
 - ``triton.compile``'s options by their own names (``num_warps``,
-  ``num_stages``, ``num_ctas``, ``maxnreg``).
+  ``num_stages``, ``num_ctas``, ``maxnreg``, and ``enable_fp_fusion``, false
+  for a kernel whose products and sums round separately as eager operations
+  round them).
 
 The kernel's ``PDL`` parameter is its programmatic dependent launch: the
 module's launch carries the attribute exactly when the constant is true and the
@@ -50,7 +52,9 @@ DEPENDENT_LAUNCH_PARAMETER = "PDL"
 ALIGNMENT = 16
 
 #: The options of ``triton.compile`` a constant may state, by Triton's names.
-OPTIONS = frozenset({"num_warps", "num_stages", "num_ctas", "maxnreg"})
+OPTIONS = frozenset(
+    {"num_warps", "num_stages", "num_ctas", "maxnreg", "enable_fp_fusion"}
+)
 
 
 def recorded(value: Any) -> Any:
