@@ -1,12 +1,14 @@
 //! The recurrent mixers of a gated delta network: the causal convolution and the gated delta
 //! rule on CPU tensors against their recurrences written out in loops, the state they leave in
-//! the slots' buffers, and the kernels they and the `GatedDeltaNet` module state under a meta
+//! the slots' buffers, and the operators they and the `GatedDeltaNet` module call under a meta
 //! context.
 //!
 //! Nothing here touches a GPU.
 
 // The helpers below unwrap; clippy's test detection needs the crate to say it is a test crate.
 #![cfg(test)]
+
+use std::sync::{Arc, Mutex};
 
 use nn::collective::Split;
 use nn::family::{StateField, StateRows, StateShape};
@@ -19,6 +21,8 @@ use nn::{
 use nn_testing::{
     Recording, assert_close, checkpoint, meta, operators, record, sequence, tensor, values,
 };
+use ops::recurrent::{CausalConv1d, CausalConv1dArgs, GatedDeltaRule, GatedDeltaRuleArgs};
+use ops::{Kernel, Registry};
 
 /// The tolerance of an FP32 result against a reference accumulated in another order.
 const F32_TOLERANCE: f32 = 2e-5;
@@ -511,15 +515,78 @@ fn config(value_dim: u32) -> GatedDeltaNetConfig {
     }
 }
 
+/// A kernel package that computes nothing and keeps what each call stated: the path its kernel
+/// is registered at and what the call's arguments say of its form. Registered over the built-in
+/// kernels, it stands for a package that covers the operators.
+#[derive(Clone)]
+struct Package {
+    path: &'static str,
+    stated: Arc<Mutex<Vec<String>>>,
+}
+
+impl Kernel<CausalConv1d> for Package {
+    fn launch(&self, args: CausalConv1dArgs) -> ops::Result<()> {
+        self.stated.lock().unwrap().push(format!(
+            "{} dilation {} activation {} stepwise {} window {} slots {}",
+            self.path,
+            args.dilation,
+            args.activation,
+            args.stepwise,
+            args.state.dim(1),
+            args.slots.map_or(1, |slots| slots.state_indices.dim(1)),
+        ));
+        Ok(())
+    }
+}
+
+impl Kernel<GatedDeltaRule> for Package {
+    fn launch(&self, args: GatedDeltaRuleArgs) -> ops::Result<()> {
+        self.stated.lock().unwrap().push(format!(
+            "{} {:?} {:?} slots {}",
+            self.path,
+            args.form,
+            args.axes,
+            args.slots.map_or(1, |slots| slots.state_indices.dim(1)),
+        ));
+        Ok(())
+    }
+}
+
+/// Runs `forward` under a meta context whose calls resolve in a registry of [`Package`], with a
+/// kernel at the convolution and at each phase of the rule, and returns what it returned with
+/// what each call stated, in call order.
+fn stated<T>(forward: impl FnOnce() -> nn::Result<T>) -> (nn::Result<T>, Vec<String>) {
+    let stated = Arc::new(Mutex::new(Vec::new()));
+    let package = |path| Package {
+        path,
+        stated: Arc::clone(&stated),
+    };
+    let mut registry = Registry::new();
+    registry.kernel::<CausalConv1d, _>("package", "", package("causal_conv1d"));
+    registry.kernel::<GatedDeltaRule, _>("package", "decode", package("gated_delta_rule/decode"));
+    registry.kernel::<GatedDeltaRule, _>("package", "prefill", package("gated_delta_rule/prefill"));
+
+    let context = ops::Context::meta(None);
+    context.set_kernels(Arc::new(
+        ops::Generation::new(0, []).with_registry(Arc::new(registry)),
+    ));
+    let output = {
+        let _guard = context.enter();
+        forward()
+    };
+    let stated = stated.lock().unwrap().clone();
+    (output, stated)
+}
+
 #[test]
-fn the_recurrent_functions_state_their_kernels() {
+fn the_recurrent_functions_call_their_operators() {
     let config = config(4);
     let channels = config.conv_channels() as usize;
     let tokens = 8;
 
-    // The convolution's key names its channels and taps.
+    // The plain convolution: adjacent taps, its SiLU, a window that is its history.
     let state = meta_state(&config, tokens, false);
-    let (mixed, Recording { launches, .. }) = record(&[], || {
+    let convolution = || {
         functional::causal_conv1d(
             &meta((tokens, channels), DType::BF16),
             &meta((channels, 4), DType::BF16),
@@ -530,18 +597,18 @@ fn the_recurrent_functions_state_their_kernels() {
             0,
             0,
         )
-    });
+    };
+    let (mixed, Recording { launches, .. }) = record(&[], convolution);
     assert_eq!(mixed.unwrap().dims(), [tokens, channels]);
+    assert_eq!(launches, [("causal_conv1d", "causal_conv1d".to_owned())]);
+    let (_, calls) = stated(convolution);
     assert_eq!(
-        launches,
-        [(
-            "causal_conv1d",
-            "dtype_bf16_channels_32_width_4_block_32".to_owned()
-        )]
+        calls,
+        ["causal_conv1d dilation 1 activation true stepwise false window 3 slots 1"]
     );
 
-    // A decode advances token by token and any other batch in chunks: two kernels. The
-    // queries, keys and values are three runs of heads of one convolved row.
+    // A decode advances token by token and any other batch in chunks: the call's key is its
+    // phase. The queries, keys and values are three runs of heads of one convolved row.
     let rule = |phase, state: &RecurrentState| {
         let batch = batch(phase, 64, true);
         let row = meta((tokens, channels), DType::BF16)
@@ -549,44 +616,50 @@ fn the_recurrent_functions_state_their_kernels() {
             .unwrap();
         let heads = |first, heads| row.narrow(1, first, heads).unwrap();
 
-        record(&[], || {
-            functional::gated_delta_rule(
-                &heads(0, 2),
-                &heads(2, 2),
-                &heads(4, 4),
-                &meta((tokens, 4), DType::BF16),
-                &meta((tokens, 4), DType::BF16),
-                &meta(4, DType::BF16),
-                &meta(4, DType::BF16),
-                functional::StateAxes::KeyValue,
-                &batch,
-                state,
-                0,
-                1,
-            )
-        })
+        functional::gated_delta_rule(
+            &heads(0, 2),
+            &heads(2, 2),
+            &heads(4, 4),
+            &meta((tokens, 4), DType::BF16),
+            &meta((tokens, 4), DType::BF16),
+            &meta(4, DType::BF16),
+            &meta(4, DType::BF16),
+            functional::StateAxes::KeyValue,
+            &batch,
+            state,
+            0,
+            1,
+        )
     };
-    let base = "dtype_bf16_key_heads_2_value_heads_4_key_dim_4_value_dim_4_block_4";
 
-    let (out, Recording { launches, .. }) = rule(Phase::Decode, &meta_state(&config, tokens, true));
+    let trailed = meta_state(&config, tokens, true);
+    let (out, Recording { launches, .. }) = record(&[], || rule(Phase::Decode, &trailed));
     assert_eq!(out.unwrap().dims(), [tokens, 4, 4]);
     assert_eq!(
         launches,
-        [("gated_delta_rule", format!("{base}_form_recurrent_chunk_1"))]
+        [("gated_delta_rule", "gated_delta_rule".to_owned())]
+    );
+    let (_, calls) = stated(|| rule(Phase::Decode, &trailed));
+    assert_eq!(
+        calls,
+        ["gated_delta_rule/decode Recurrent KeyValue slots 1"]
     );
 
-    let (out, Recording { launches, .. }) = rule(Phase::Prefill, &state);
+    let (out, Recording { launches, .. }) = record(&[], || rule(Phase::Prefill, &state));
     out.unwrap();
     assert_eq!(
         launches,
-        [("gated_delta_rule", format!("{base}_form_chunked_chunk_64"))]
+        [("gated_delta_rule", "gated_delta_rule".to_owned())]
     );
+    let (_, calls) = stated(|| rule(Phase::Prefill, &state));
+    assert_eq!(calls, ["gated_delta_rule/prefill Chunked KeyValue slots 1"]);
 }
 
 /// A state that lends request slots: the convolution's window holds a row per draft and the
-/// rule a slot per row of a step, and each key names what the plain operator's does not.
+/// rule a slot per row of a step, which each call states to the kernel that covers it; the
+/// built-in kernels compute neither.
 #[test]
-fn request_slots_name_their_window_and_their_slots() {
+fn request_slots_state_their_window_and_their_slots() {
     let drafted = GatedDeltaNetConfig {
         axes: functional::StateAxes::ValueKey,
         draft_tokens: 3,
@@ -623,7 +696,7 @@ fn request_slots_name_their_window_and_their_slots() {
                 ..state.clone()
             }
         };
-        let (mixed, Recording { launches, .. }) = record(&[], || {
+        let (mixed, calls) = stated(|| {
             functional::causal_conv1d(
                 &meta((tokens, channels), DType::BF16),
                 &meta((channels, 4), DType::BF16),
@@ -636,27 +709,26 @@ fn request_slots_name_their_window_and_their_slots() {
             )
         });
         mixed.unwrap();
-        launches[0].1.clone()
+        calls[0].clone()
     };
-    let base = "dtype_bf16_channels_32_width_4_block_32";
     assert_eq!(
         convolution(Phase::Decode, 1, true),
-        format!("{base}_dilation_1_activation_silu_window_6_stepwise_true")
+        "causal_conv1d dilation 1 activation true stepwise true window 6 slots 4"
     );
     assert_eq!(
         convolution(Phase::Prefill, 1, true),
-        format!("{base}_dilation_1_activation_silu_window_6_stepwise_false")
+        "causal_conv1d dilation 1 activation true stepwise false window 6 slots 4"
     );
     assert_eq!(
         convolution(Phase::Decode, 3, false),
-        format!("{base}_dilation_3_activation_none_window_12_stepwise_true")
+        "causal_conv1d dilation 3 activation false stepwise true window 12 slots 4"
     );
 
     let row = meta((tokens, channels), DType::BF16)
         .reshape((tokens, channels / 4, 4))
         .unwrap();
     let heads = |first, heads| row.narrow(1, first, heads).unwrap();
-    let (out, Recording { launches, .. }) = record(&[], || {
+    let rule = || {
         functional::gated_delta_rule(
             &heads(0, 2),
             &heads(2, 2),
@@ -671,17 +743,17 @@ fn request_slots_name_their_window_and_their_slots() {
             0,
             1,
         )
-    });
+    };
+    let (out, calls) = stated(rule);
     out.unwrap();
     assert_eq!(
-        launches,
-        [(
-            "gated_delta_rule",
-            "dtype_bf16_key_heads_2_value_heads_4_key_dim_4_value_dim_4_block_4_form_recurrent_\
-             chunk_1_axes_value_key_slots_4"
-                .to_owned()
-        )]
+        calls,
+        ["gated_delta_rule/decode Recurrent ValueKey slots 4"]
     );
+
+    // The built-in kernels refuse what they do not compute rather than compute the plain form.
+    let (refused, _) = record(&[], rule);
+    assert!(refused.is_err());
 
     // A trail and request slots are two ways to keep a step's states: not both.
     let both = RecurrentState {
@@ -960,10 +1032,7 @@ fn a_gated_delta_net_states_its_fields_and_its_kernels() {
             "gemm"
         ]
     );
-    assert_eq!(
-        launches[5].1,
-        "dtype_bf16_key_heads_2_value_heads_4_key_dim_4_value_dim_4_block_4_form_chunked_chunk_64"
-    );
+    assert_eq!(launches[5].1, "gated_delta_rule");
 
     // A state whose layer holds another number of fields is not this network's.
     let mut short = meta_state(&config, tokens, false);
