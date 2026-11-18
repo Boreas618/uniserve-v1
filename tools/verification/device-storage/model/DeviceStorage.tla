@@ -71,7 +71,7 @@ NoTask == [st |-> "free", owner |-> None, prio |-> 0, regions |-> {}, cancel |->
            deadline |-> FALSE, left |-> 0, inflight |-> FALSE, reaped |-> FALSE]
 
 (***************************************************************************)
-(* Hazards. The first seven are the code as it was built; the model found  *)
+(* Hazards. The first eight are the code as it was built; the model found  *)
 (* each of them wrong (`log.md`, entries 1 and 2). The others take a guard *)
 (* of the design away.                                                     *)
 (***************************************************************************)
@@ -92,6 +92,8 @@ ForeignRead == H("ForeignRead")
 KeptChildReservation == H("KeptChildReservation")
 \* A process of an epoch its deployment does not hold reaches the deployment's tensors.
 UnheldEpoch == H("UnheldEpoch")
+\* A promotion takes a standby's tensor whether or not the standby still sees it.
+BlindPromote == H("BlindPromote")
 \* A new device storage is retained without admission against the quota.
 NoAdmission == H("NoAdmission")
 \* A write takes over an exclusive tensor without shooting its writer down.
@@ -524,9 +526,9 @@ Put(p, puts, news) ==
     /\ step' = [kind |-> "grant", p |-> p, ids |-> {idOf(pt) : pt \in puts}]
     /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs>>
 
-(* `promote`: a standby of an exclusive tensor becomes its writer once its  *)
-(* writer is out; a live writer of the current claim of another scope keeps *)
-(* it.                                                                      *)
+(* `promote`: a standby of an exclusive tensor it still sees becomes its    *)
+(* writer once its writer is out; a live writer of the current claim of    *)
+(* another scope keeps it.                                                  *)
 PromoteVictims(p, id) ==
     LET w == ten[id].writer IN
     IF w = None \/ w = p \/ shot[w] = "done" THEN {} ELSE {w}
@@ -536,7 +538,7 @@ PromoteBlocked(p, id) ==
 
 PromoteWait(p, id) ==
     /\ Connected(p) /\ Held(p)
-    /\ Exists(id) /\ p \in ten[id].standby
+    /\ Exists(id) /\ p \in ten[id].standby /\ (Sees(p, ten[id]) \/ BlindPromote)
     /\ ~UnfencedWriter
     /\ ~PromoteBlocked(p, id)
     /\ PromoteVictims(p, id) # {}
@@ -546,7 +548,7 @@ PromoteWait(p, id) ==
 
 Promote(p, id) ==
     /\ Connected(p) /\ Held(p)
-    /\ Exists(id) /\ p \in ten[id].standby
+    /\ Exists(id) /\ p \in ten[id].standby /\ (Sees(p, ten[id]) \/ BlindPromote)
     /\ UnfencedWriter \/ PromoteVictims(p, id) = {}
     /\ ten' = [ten EXCEPT ![id].writer = p, ![id].standby = @ \ {p}, ![id].wrote = @ \cup {p}]
     /\ step' = [kind |-> "grant", p |-> p, ids |-> {id}]

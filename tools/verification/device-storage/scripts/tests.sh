@@ -25,7 +25,7 @@ check() {
     name=$(basename "$run")
     TLC_WORKERS=1 TLC_HEAP=2g python3 "$here/trace.py" "$run" --work "$out/$name" > "$out/$name.txt" 2>&1
     case $? in
-        0) verdict="accepted   $(grep '^accepted: ' "$out/$name.txt" | sed 's/^accepted: [^:]*: //' | paste -sd';')" ;;
+        0) verdict="accepted   $(grep '^accepted: [^0-9]' "$out/$name.txt" | sed 's/^accepted: [^:]*: //' | paste -sd';')" ;;
         2) verdict="outside    $(grep -m1 '^outside the model: ' "$out/$name.txt" | sed 's/^outside the model: [^:]*: //')" ;;
         *) verdict="REJECTED   $(grep -m1 -A1 'does not take' "$out/$name.txt" | tr '\n' ' ')" ;;
     esac
