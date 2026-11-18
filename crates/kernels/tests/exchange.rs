@@ -1,0 +1,629 @@
+#![cfg(test)]
+
+//! The expert exchanges' transports over two devices, one rank on each, as threads of one
+//! process the way a main process holds its ranks; their host collectives are a barrier and an
+//! all-gather between the threads (`ops::moe::exchange::HostGroup`).
+//!
+//! The alltoall transport runs its whole life: each rank routes rows through a dispatch,
+//! stands in for its experts by writing each received row's weighted sum of a per-expert factor
+//! into the transport's `combined` view, and compares the combine with that sum computed on the
+//! host, within 2% of the largest value plus `1e-3`. It meets what a served step meets: a rank
+//! with no tokens, a step whose capacity is below the transport's, a live count below the
+//! launch's extent (whose rows past the count come back zero), and a suspend and restore that
+//! keep the views' addresses, since a captured graph holds them. The DeepEP and MegaMoE
+//! transports are compiled, created over the same group, state their footprint and are
+//! released.
+
+use std::ffi::{c_char, c_void};
+use std::path::Path;
+use std::sync::{Arc, Barrier, Mutex};
+
+use compile::{Build, Cache, Jobs, Key, Limits, Target};
+use nn::{DType, Device, Tensor};
+use ops::abi::MESSAGE;
+use ops::moe::ExpertExchange;
+use ops::moe::exchange::{
+    ExchangeArgs, HostGroup, Lifecycle, Mode, Transport, TransportShape, TransportViews,
+};
+use ops::{Context, Generation, Image, Operand, Registry};
+use platform::{DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Stream};
+
+/// The ranks, one per device, and the exchange's extents: the hidden width, the routes per
+/// token, the experts and the transport's rows per rank.
+const RANKS: u32 = 2;
+const HIDDEN: usize = 2048;
+const TOP: usize = 8;
+const EXPERTS: usize = 128;
+const CAPACITY: usize = 64;
+
+/// The bytes of the region each rank's forwards allocate in.
+const REGION: usize = 1 << 28;
+
+/// The trials, each the rows a rank sends and the live count among them: the transport's
+/// capacity, a step below it with a live count below its extent, and a step of four rows.
+const TRIALS: [(usize, usize); 3] = [(CAPACITY, CAPACITY), (CAPACITY / 2, CAPACITY / 4), (4, 3)];
+
+/// The meeting point of the group's threads: a barrier and one slot of bytes per rank.
+struct Channel {
+    meeting: Barrier,
+    slots: Mutex<Vec<Vec<u8>>>,
+}
+
+/// What a rank's `HostGroup` handle points at: the channel and the rank's place in it.
+struct Member {
+    channel: Arc<Channel>,
+    rank: usize,
+}
+
+/// `HostGroup::all_gather`: every rank's `bytes` bytes at `mine`, in rank order at `peers`.
+unsafe extern "C" fn all_gather(
+    handle: *mut c_void,
+    mine: *const c_void,
+    peers: *mut c_void,
+    bytes: i64,
+) -> i32 {
+    // SAFETY: the handle is the rank's `Member`, alive while its transport is.
+    let member = unsafe { &*handle.cast::<Member>() };
+    let bytes = bytes as usize;
+    // SAFETY: the module hands `bytes` readable bytes at `mine`.
+    let own = unsafe { std::slice::from_raw_parts(mine.cast::<u8>(), bytes) }.to_vec();
+    member.channel.slots.lock().unwrap()[member.rank] = own;
+    member.channel.meeting.wait();
+    let slots = member.channel.slots.lock().unwrap().clone();
+    for (rank, slot) in slots.iter().enumerate() {
+        // SAFETY: the module hands `ranks · bytes` writable bytes at `peers`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                slot.as_ptr(),
+                peers.cast::<u8>().add(rank * bytes),
+                bytes,
+            );
+        }
+    }
+    member.channel.meeting.wait();
+    0
+}
+
+/// `HostGroup::barrier`: returns once every rank has called it.
+unsafe extern "C" fn barrier(handle: *mut c_void) -> i32 {
+    // SAFETY: as in `all_gather`.
+    let member = unsafe { &*handle.cast::<Member>() };
+    member.channel.meeting.wait();
+    0
+}
+
+/// The compile jobs of the tree's compile environment, for the devices' target, and the
+/// built-in registry.
+fn jobs() -> Option<(Jobs, Arc<Build>, Arc<Registry>)> {
+    if DeviceId::count().unwrap_or(0) < RANKS as i32 {
+        eprintln!("skipped: the exchange needs {RANKS} CUDA devices");
+        return None;
+    }
+    let id = DeviceId(0);
+    let target = Target::arch(id.compute_capability().unwrap()).unwrap();
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kernels");
+    let cache = Cache::new(Vec::new(), scratch.join("modules")).unwrap();
+    let jobs = Jobs::new(
+        cache,
+        Some(&tree),
+        Limits {
+            max_jobs: 8,
+            ..Limits::new(scratch.join("slots"))
+        },
+        scratch.join("pins"),
+        target,
+        id.name().unwrap(),
+    )
+    .unwrap();
+    let build = Arc::new(jobs.build().clone());
+    let mut registry = Registry::new();
+    kernels::register(&mut registry);
+    Some((jobs, build, Arc::new(registry)))
+}
+
+/// The shape of rank `rank`'s transport over a group of `attention` leading ranks without
+/// experts.
+fn shape(rank: u32, attention: u32) -> TransportShape {
+    TransportShape {
+        ranks: RANKS,
+        rank,
+        experts: EXPERTS as u32,
+        hidden: HIDDEN as u32,
+        intermediate: 768,
+        max_tokens: CAPACITY as u32,
+        top: TOP as u32,
+        dtype: DType::BF16,
+        device: rank as i32,
+        multiprocessors: DeviceId(rank as i32).multiprocessors().unwrap(),
+        attention_ranks: attention,
+    }
+}
+
+/// The module the exchange's kernel launches for transports of `shape` in `mode`, compiled once
+/// and loaded on every device: what the generation of each rank holds.
+fn generations(
+    (jobs, build, registry): &(Jobs, Arc<Build>, Arc<Registry>),
+    shape: &TransportShape,
+    mode: Mode,
+) -> Vec<Arc<Generation>> {
+    let base = || {
+        Generation::new(1, [])
+            .with_registry(Arc::clone(registry))
+            .with_build(Arc::clone(build))
+    };
+    let context = Context::meta(None);
+    context.set_kernels(Arc::new(base()));
+    context.record_launches();
+    {
+        let _guard = context.enter();
+        ops::call::<ExpertExchange>(shape.args(mode)).unwrap();
+    }
+    let launches = context.take_launches();
+    let key = Key::parse(launches[0].1.split(' ').nth(2).unwrap()).unwrap();
+    let request = ops::compute::request(&key).unwrap();
+    let directory = jobs.ensure(&[request]).unwrap().remove(0);
+
+    (0..RANKS as i32)
+        .map(|rank| {
+            let device = platform::Device::new(DeviceId(rank)).unwrap();
+            let image = ops::compute::load(&device, &directory).unwrap();
+            Arc::new(base().with_modules([(key.clone(), Arc::new(image))]))
+        })
+        .collect()
+}
+
+/// A rank's device: its stream, its region and the device memory its tensors hold.
+struct Rank {
+    id: DeviceId,
+    stream: Stream,
+    region: DeviceAllocation,
+    held: Vec<DeviceAllocation>,
+}
+
+impl Rank {
+    fn new(rank: u32) -> Self {
+        let id = DeviceId(rank as i32);
+        Self {
+            id,
+            stream: Stream::new(id).unwrap(),
+            region: DeviceAllocation::linear(id, REGION).unwrap(),
+            held: Vec::new(),
+        }
+    }
+
+    /// `host` copied to device memory the rank keeps, as a tensor of its device.
+    fn upload(&mut self, host: &Tensor) -> Tensor {
+        let host = host.contiguous().unwrap();
+        let mut bytes = Vec::new();
+        host.write_bytes(&mut bytes).unwrap();
+        let allocation = DeviceAllocation::linear(self.id, bytes.len().max(1)).unwrap();
+        self.write(allocation.address(), &bytes);
+        let tensor = ops::retained(
+            allocation.address(),
+            host.dims(),
+            host.dtype(),
+            &ops::cuda(self.id.0 as usize),
+        )
+        .unwrap();
+        self.held.push(allocation);
+        tensor
+    }
+
+    /// `bytes` written at the device address `address`, waited for.
+    fn write(&self, address: u64, bytes: &[u8]) {
+        // SAFETY: the destination holds `bytes.len()` bytes of this device, and the stream is
+        // waited for before the source goes.
+        unsafe {
+            platform::memcpy_async(address, bytes.as_ptr() as u64, bytes.len(), &self.stream)
+                .unwrap();
+        }
+        self.stream.synchronize().unwrap();
+    }
+
+    /// The bytes of `operand`, once the stream has passed what wrote them.
+    fn read(&self, operand: &Operand) -> Vec<u8> {
+        let length = operand.byte_len().unwrap() as usize;
+        let mut bytes = vec![0_u8; length];
+        // SAFETY: the source is the operand's bytes and the destination this vector, which
+        // outlives the synchronization.
+        unsafe {
+            platform::memcpy_async(
+                bytes.as_mut_ptr() as u64,
+                operand.ptr.address(),
+                length,
+                &self.stream,
+            )
+            .unwrap();
+        }
+        self.stream.synchronize().unwrap();
+        bytes
+    }
+
+    /// Runs `forward` under a launching context of this rank over `generation`.
+    fn run<T>(&self, generation: &Arc<Generation>, forward: impl FnOnce() -> ops::Result<T>) -> T {
+        let context = Context::new(
+            self.id.0 as usize,
+            self.stream.clone(),
+            Arc::clone(generation),
+            DeviceRange::new(DevicePtr::from_address(self.region.address()), REGION),
+        );
+        let _guard = context.enter();
+        let value = forward().unwrap();
+        self.stream.synchronize().unwrap();
+        value
+    }
+}
+
+/// A generator of fixed seed (xorshift): uniform values in `[0, 1)`, normals and integers.
+struct Draw(u64);
+
+impl Draw {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    fn uniform(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 11) as f64 + 0.5) / (1_u64 << 53) as f64
+    }
+
+    fn normal(&mut self) -> f64 {
+        let (u, v) = (self.uniform(), self.uniform());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    }
+
+    fn below(&mut self, below: usize) -> usize {
+        ((self.uniform() * below as f64) as usize).min(below - 1)
+    }
+}
+
+/// FP32 values of little-endian bytes.
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| f32::from_le_bytes(*word))
+        .collect()
+}
+
+/// `u32` values of little-endian bytes.
+fn words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect()
+}
+
+/// BF16 values of little-endian bytes, as FP32.
+fn halves(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|half| f32::from_bits(u32::from(u16::from_le_bytes(*half)) << 16))
+        .collect()
+}
+
+/// The BF16 bytes of FP32 values, rounded to nearest even.
+fn bf16_bytes(values: &[f32]) -> Vec<u8> {
+    let tensor = Tensor::from_vec(values.to_vec(), values.len(), &Device::Cpu)
+        .unwrap()
+        .to_dtype(DType::BF16)
+        .unwrap();
+    let mut bytes = Vec::new();
+    tensor.write_bytes(&mut bytes).unwrap();
+    bytes
+}
+
+/// The lifecycle call of `transport` of `shape` over `group`, as the module's entries read it.
+fn lifecycle(transport: &Transport, shape: &TransportShape, group: *const HostGroup) -> Lifecycle {
+    Lifecycle {
+        transport: transport.handle().handle(),
+        group,
+        ranks: i64::from(shape.ranks),
+        rank: i64::from(shape.rank),
+        experts: i64::from(shape.experts),
+        hidden: i64::from(shape.hidden),
+        max_tokens: i64::from(shape.max_tokens),
+        top: i64::from(shape.top),
+        dtype: ops::abi::code(shape.dtype).unwrap(),
+        device: i64::from(shape.device),
+        intermediate: i64::from(shape.intermediate),
+        capacity: 0,
+        attention_ranks: i64::from(shape.attention_ranks),
+        error: [0; MESSAGE],
+    }
+}
+
+/// One rank's alltoall lifecycle: create, the trials, suspend, restore, release.
+fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) {
+    let mut device = Rank::new(rank);
+    let shape = shape(rank, 0);
+    let module = Transport::module(&generation, &shape, Mode::Dispatch).unwrap();
+    let mut member = Box::new(Member {
+        channel,
+        rank: rank as usize,
+    });
+    let group = Box::new(HostGroup {
+        handle: std::ptr::from_mut(member.as_mut()).cast(),
+        communicator: std::ptr::null_mut(),
+        ranks: i64::from(RANKS),
+        rank: i64::from(rank),
+        device: i64::from(rank),
+        all_gather,
+        barrier,
+        error: [0 as c_char; MESSAGE],
+    });
+
+    let mut transport =
+        Transport::create(Arc::clone(&module), &*group, shape, &device.stream).unwrap();
+    let views: TransportViews = transport.views().unwrap();
+    let local = EXPERTS / RANKS as usize;
+    let factor: Vec<f32> = (1..=EXPERTS)
+        .map(|expert| expert as f32 / EXPERTS as f32)
+        .collect();
+
+    for (trial, (extent, live)) in TRIALS.into_iter().enumerate() {
+        // Ranks send different counts, and the last rank nothing on the first trial: the step's
+        // capacity is the largest count, and a rank with no tokens still joins.
+        let silent = trial == 0 && rank == RANKS - 1;
+        let tokens = if silent { 0 } else { extent };
+        let count = if silent {
+            0
+        } else {
+            live.saturating_sub(rank as usize).max(1)
+        };
+        let rows = tokens.max(1);
+        let mut draw = Draw::new(1000 * trial as u64 + u64::from(rank));
+        let hidden: Vec<f32> = (0..rows * HIDDEN).map(|_| draw.normal() as f32).collect();
+        let mut routes = Vec::with_capacity(rows * TOP);
+        for _ in 0..rows {
+            let mut picked: Vec<u32> = Vec::with_capacity(TOP);
+            while picked.len() < TOP {
+                let expert = draw.below(EXPERTS) as u32;
+                if !picked.contains(&expert) {
+                    picked.push(expert);
+                }
+            }
+            routes.extend(picked);
+        }
+        let weights: Vec<f32> = (0..rows * TOP).map(|_| draw.uniform() as f32).collect();
+
+        let hidden_host = Tensor::from_vec(hidden, (rows, HIDDEN), &Device::Cpu)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap();
+        let exact_hidden = halves(&{
+            let mut bytes = Vec::new();
+            hidden_host.write_bytes(&mut bytes).unwrap();
+            bytes
+        });
+        let state = device.upload(&hidden_host);
+        let ids =
+            device.upload(&Tensor::from_vec(routes.clone(), (rows, TOP), &Device::Cpu).unwrap());
+        let route_weights =
+            device.upload(&Tensor::from_vec(weights.clone(), (rows, TOP), &Device::Cpu).unwrap());
+        let live_word =
+            device.upload(&Tensor::from_vec(vec![count as u32], 1, &Device::Cpu).unwrap());
+        let out = device.upload(
+            &Tensor::from_vec(vec![f32::NAN; rows * HIDDEN], (rows, HIDDEN), &Device::Cpu)
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap(),
+        );
+
+        transport.step(live.max(1) as u32, &device.stream).unwrap();
+        let operand = |tensor: &Tensor| ops::operand(tensor).unwrap();
+        let args = |mode| ExchangeArgs {
+            transport: Some(transport.handle()),
+            tokens: tokens as u32,
+            state: operand(&state).narrow(0, 0, tokens as u64).unwrap(),
+            ids: operand(&ids).narrow(0, 0, tokens as u64).unwrap(),
+            weights: operand(&route_weights).narrow(0, 0, tokens as u64).unwrap(),
+            live: Some(operand(&live_word)),
+            out: operand(&out).narrow(0, 0, tokens as u64).unwrap(),
+            ..shape.args(mode)
+        };
+        let dispatch = ExchangeArgs {
+            out: Operand::unread(),
+            ..args(Mode::Dispatch)
+        };
+        device.run(&generation, || ops::call::<ExpertExchange>(dispatch));
+
+        // Stand in for the experts: each received row sums weight · factor over the routes to
+        // this rank's experts, times the row.
+        let received = words(&device.read(&views.live))[0] as usize;
+        let states = halves(&device.read(&views.states));
+        let received_ids = words(&device.read(&views.ids));
+        let received_weights = floats(&device.read(&views.weights));
+        let mut combined = vec![0.0_f32; received * HIDDEN];
+        for row in 0..received {
+            let mut taken = 0.0_f32;
+            for slot in 0..TOP {
+                let expert = received_ids[row * TOP + slot] as usize;
+                if expert / local == rank as usize && expert < EXPERTS {
+                    taken += received_weights[row * TOP + slot] * factor[expert];
+                }
+            }
+            for column in 0..HIDDEN {
+                combined[row * HIDDEN + column] = states[row * HIDDEN + column] * taken;
+            }
+        }
+        if received > 0 {
+            device.write(views.combined.ptr.address(), &bf16_bytes(&combined));
+        }
+        let combine = ExchangeArgs {
+            state: Operand::unread(),
+            ids: Operand::unread(),
+            weights: Operand::unread(),
+            ..args(Mode::Combine)
+        };
+        device.run(&generation, || ops::call::<ExpertExchange>(combine));
+
+        if tokens > 0 {
+            let got = halves(&device.read(&operand(&out)));
+            let mut expected = vec![0.0_f64; count * HIDDEN];
+            for row in 0..count {
+                let sum: f64 = (0..TOP)
+                    .map(|slot| {
+                        f64::from(weights[row * TOP + slot])
+                            * f64::from(factor[routes[row * TOP + slot] as usize])
+                    })
+                    .sum();
+                for column in 0..HIDDEN {
+                    expected[row * HIDDEN + column] =
+                        f64::from(exact_hidden[row * HIDDEN + column]) * sum;
+                }
+            }
+            let peak = expected
+                .iter()
+                .fold(0.0_f64, |peak, value| peak.max(value.abs()));
+            let bound = 0.02 * peak + 1e-3;
+            for (at, want) in expected.iter().enumerate() {
+                let error = (f64::from(got[at]) - want).abs();
+                assert!(
+                    !error.is_nan() && error <= bound,
+                    "rank {rank} trial {trial}: element {at}: {} for {want}",
+                    got[at]
+                );
+            }
+            assert!(
+                got[count * HIDDEN..tokens * HIDDEN]
+                    .iter()
+                    .all(|value| *value == 0.0),
+                "rank {rank} trial {trial}: a row past the live count {count} of {tokens} is not zero"
+            );
+        }
+    }
+
+    // A transport that cannot suspend refuses the call and keeps its storage; one that suspends
+    // keeps the views' addresses through the restore, since a captured graph holds them.
+    let before = (views.states.ptr.address(), views.combined.ptr.address());
+    let mut call = lifecycle(&transport, &shape, &*group);
+    type Entry = unsafe extern "C" fn(*mut Lifecycle, *mut c_void) -> i32;
+    // SAFETY: the symbols are the module's lifecycle entries, of the signature the header states.
+    let (suspend, restore) = unsafe {
+        (
+            module
+                .native_symbol::<Entry>("uniserve_expert_exchange_suspend")
+                .unwrap(),
+            module
+                .native_symbol::<Entry>("uniserve_expert_exchange_restore")
+                .unwrap(),
+        )
+    };
+    // SAFETY: the call has the header's layout and the transport is live; nothing launches.
+    let suspended = device
+        .stream
+        .with_context(|| unsafe { suspend(&mut call, std::ptr::null_mut()) })
+        .unwrap();
+    if suspended == 0 {
+        // SAFETY: as above.
+        let restored = device
+            .stream
+            .with_context(|| unsafe { restore(&mut call, std::ptr::null_mut()) })
+            .unwrap();
+        assert_eq!(
+            restored,
+            0,
+            "rank {rank}: {:?}",
+            ops::abi::message(&call.error)
+        );
+        let after = transport.views().unwrap();
+        assert_eq!(
+            (after.states.ptr.address(), after.combined.ptr.address()),
+            before,
+            "rank {rank}: restore moved the views, which a captured graph addresses"
+        );
+    }
+    transport.release().unwrap();
+    drop(group);
+    drop(member);
+}
+
+/// Runs `body` on one thread per rank, each with the group's channel.
+fn on_every_rank(body: impl Fn(u32, Arc<Channel>) + Send + Sync + 'static) {
+    let channel = Arc::new(Channel {
+        meeting: Barrier::new(RANKS as usize),
+        slots: Mutex::new(vec![Vec::new(); RANKS as usize]),
+    });
+    let body = Arc::new(body);
+    let threads: Vec<_> = (0..RANKS)
+        .map(|rank| {
+            let (channel, body) = (Arc::clone(&channel), Arc::clone(&body));
+            std::thread::spawn(move || body(rank, channel))
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}
+
+#[test]
+fn two_ranks_dispatch_combine_suspend_and_restore_over_alltoall() {
+    let Some(setup) = jobs() else {
+        return;
+    };
+    let generations = Arc::new(generations(&setup, &shape(0, 0), Mode::Dispatch));
+    on_every_rank(move |rank, channel| {
+        alltoall_rank(rank, Arc::clone(&generations[rank as usize]), channel);
+    });
+}
+
+/// Creates the transport `kernel_key` names for every rank of a group with `attention` leading
+/// ranks without experts, in `mode`, states its footprint, and releases it.
+fn created_and_released(attention: u32, mode: Mode) {
+    let Some(setup) = jobs() else {
+        return;
+    };
+    let generations = Arc::new(generations(&setup, &shape(0, attention), mode));
+    on_every_rank(move |rank, channel| {
+        let device = Rank::new(rank);
+        let shape = shape(rank, attention);
+        let generation = &generations[rank as usize];
+        let module: Arc<Image> = Transport::module(generation, &shape, mode).unwrap();
+        let footprint = Transport::footprint(&module, &shape).unwrap();
+        assert!(footprint > 0, "rank {rank}: a transport of no bytes");
+
+        let mut member = Box::new(Member {
+            channel,
+            rank: rank as usize,
+        });
+        let group = Box::new(HostGroup {
+            handle: std::ptr::from_mut(member.as_mut()).cast(),
+            communicator: std::ptr::null_mut(),
+            ranks: i64::from(RANKS),
+            rank: i64::from(rank),
+            device: i64::from(rank),
+            all_gather,
+            barrier,
+            error: [0 as c_char; MESSAGE],
+        });
+        let transport = Transport::create(module, &*group, shape, &device.stream).unwrap();
+        let views = transport.views().unwrap();
+        assert_ne!(
+            views.states.ptr.address(),
+            0,
+            "rank {rank}: the transport laid out no rows"
+        );
+        transport.release().unwrap();
+        drop(group);
+        drop(member);
+    });
+}
+
+#[test]
+fn a_deepep_transport_over_an_attention_rank_is_created_and_released() {
+    created_and_released(1, Mode::Dispatch);
+}
+
+#[test]
+fn a_megamoe_transport_is_created_and_released() {
+    created_and_released(0, Mode::Fused);
+}
