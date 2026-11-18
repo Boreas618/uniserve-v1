@@ -118,10 +118,9 @@ VARIABLES
     wonly,   \* SUBSET (Deployments \X Epochs): epochs kept as their weights alone
     ts,      \* the Transfer Server: [st, conn, alive, res, starts]
     task,    \* [Tasks -> task record]: `NoTask` for a number not in use
-    rs,      \* the restart in place: [st, n]
-    step     \* what the last step granted or retired, and its chunk (for the properties)
+    rs       \* the restart in place: [st, n, handed]
 
-vars == <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs, step>>
+vars == <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
 
 (* What a restart in place hands over: the server's state, and the clients' *)
 (* connections, which it passes on.                                         *)
@@ -130,7 +129,6 @@ carried == <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly>>
 Dep(p) == ProcOf[p].d
 Scope(p) == ProcOf[p].s
 Retainer(p) == <<Dep(p), Scope(p), proc[p].e>>
-NoStep == [kind |-> "other"]
 
 (***************************************************************************)
 (* Sums and maxima.                                                        *)
@@ -207,8 +205,7 @@ Init ==
     /\ wonly = {}
     /\ ts = [st |-> "down", conn |-> FALSE, alive |-> FALSE, res |-> [x \in Slots |-> 0], starts |-> 0]
     /\ task = [t \in Tasks |-> NoTask]
-    /\ rs = [st |-> "none", n |-> 0]
-    /\ step = NoStep
+    /\ rs = [st |-> "none", n |-> 0, handed |-> 0]
 
 (***************************************************************************)
 (* Retention: the tensors left with no retainer are released, and with     *)
@@ -233,7 +230,6 @@ Settle(tens) ==
 HeadConnect(h) ==
     /\ ~hconn[h]
     /\ hconn' = [hconn EXCEPT ![h] = TRUE]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
 
 (* The head's connection closes: the deployment keeps its claim, with no   *)
@@ -244,7 +240,6 @@ HeadDisconnect(h) ==
     /\ dep' = [dep EXCEPT ![HeadOf[h]].head = IF @ = h THEN None ELSE @]
     /\ task' = [t \in Tasks |-> IF task[t].owner = h /\ task[t].st \in {"run", "lost"}
                                 THEN [task[t] EXCEPT !.cancel = TRUE] ELSE task[t]]
-    /\ step' = NoStep
     /\ UNCHANGED <<proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
 
 Holders(d) ==
@@ -271,7 +266,6 @@ ClaimWait(h) ==
     /\ dep[d].head # h
     /\ ClaimVictims(d) # {}
     /\ shot' = [p \in Procs |-> IF p \in ClaimVictims(d) /\ shot[p] = "none" THEN "killing" ELSE shot[p]]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
 
 (* `claim`: head h claims for claimant `cl` the scopes S of epoch e and     *)
@@ -301,7 +295,6 @@ Claim(h, cl, S, e, R) ==
     /\ lost' = [x \in DOMAIN lost |-> IF x[1] = d /\ (~held \/ x[3] \in retired)
                                       THEN [y \in Slots |-> 0] ELSE lost[x]]
     /\ wonly' = {x \in wonly : x[1] # d \/ (held /\ x[2] \notin retired)}
-    /\ step' = [kind |-> "claim", d |-> d, retired |-> retired]
     /\ UNCHANGED <<hconn, proc, shot, res, ts, task, rs>>
 
 IsHead(h) == hconn[h] /\ dep[HeadOf[h]].head = h
@@ -313,7 +306,6 @@ Unclaim(h, e, S) ==
     /\ IsHead(h)
     /\ dep' = [dep EXCEPT ![d].named[e] = IF e \in dep[d].epochs THEN [c \in Claimants |-> @[c] \ S] ELSE @]
     /\ Settle(Drop(LAMBDA id, r : r[1] = d /\ r[3] = e /\ r[2] \in S))
-    /\ step' = NoStep
     /\ UNCHANGED <<hconn, proc, shot, limits, res, lost, wonly, ts, task, rs>>
 
 (* `publish`: the committed epochs E become readable by every epoch.        *)
@@ -322,7 +314,6 @@ Publish(h, E) ==
     /\ IsHead(h)
     /\ E \subseteq dep[d].epochs
     /\ dep' = [dep EXCEPT ![d].pub = @ \cup E]
-    /\ step' = NoStep
     /\ UNCHANGED <<hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
 
 (* `keep_weights`: the epochs E keep their read-only tensors and the        *)
@@ -334,7 +325,6 @@ KeepWeights(h, E, C) ==
     /\ Settle(Drop(LAMBDA id, r : r[1] = d /\ r[3] \in E /\ ten[id].acc = "x" /\ id[1] \notin C))
     /\ lost' = [x \in DOMAIN lost |-> IF x[1] = d /\ x[3] \in E THEN [y \in Slots |-> 0] ELSE lost[x]]
     /\ wonly' = wonly \cup ({d} \X E)
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, ts, task, rs>>
 
 (***************************************************************************)
@@ -349,19 +339,16 @@ Launch(p, e, c) ==
     /\ proc[p].st = "idle"
     /\ c <= dep[Dep(p)].claim
     /\ proc' = [proc EXCEPT ![p] = [st |-> "launched", e |-> e, c |-> c, alive |-> TRUE]]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
 
 Connect(p) ==
     /\ proc[p].st = "launched" /\ proc[p].alive
     /\ proc' = [proc EXCEPT ![p].st = "connected"]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
 
 Die(p) ==
     /\ proc[p].alive
     /\ proc' = [proc EXCEPT ![p].alive = FALSE]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
 
 (* The server sees p's connection close (`disconnect`): what p reserved and *)
@@ -384,7 +371,6 @@ Disconnect(p) ==
                ELSE lost
     /\ task' = [t \in Tasks |-> IF task[t].owner = p /\ task[t].st \in {"run", "lost"}
                                 THEN [task[t] EXCEPT !.cancel = TRUE] ELSE task[t]]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, shot, ten, sto, limits, wonly, ts, rs>>
 
 (* A shoot-down finishes once its process left every GPU.                   *)
@@ -395,7 +381,6 @@ ShootDone(p) ==
     /\ ten' = [id \in Ids |->
                 IF ~Exists(id) THEN NoTensor
                 ELSE [ten[id] EXCEPT !.writer = IF @ = p THEN None ELSE @, !.standby = @ \ {p}]]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, sto, limits, res, lost, wonly, ts, task, rs>>
 
 (* SIGKILL: a process being shot down dies.                                 *)
@@ -425,7 +410,6 @@ Retain(p, K) ==
                 ELSE IF id \in listed THEN [ten[id] EXCEPT !.ret = @ \cup {r}]
                 ELSE IF ten[id].ret = {r} THEN NoTensor
                 ELSE [ten[id] EXCEPT !.ret = @ \ {r}]])
-    /\ step' = [kind |-> "grant", p |-> p, ids |-> listed]
     /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs>>
 
 (* A writer that may be shot down for p: it is of a previous claim, its     *)
@@ -451,7 +435,6 @@ GetWait(p, K) ==
     /\ ~WriteBlocked(p, found)
     /\ WriteVictims(p, found) # {}
     /\ shot' = [q \in Procs |-> IF q \in WriteVictims(p, found) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
 
 (* `get` in `mode`: the tensors of K that p sees, mapped and retained for   *)
@@ -473,7 +456,6 @@ Get(p, K, mode) ==
                         !.writer = IF mode = "write" /\ ten[id].acc = "x" THEN p ELSE @,
                         !.wrote = IF mode = "write" /\ ten[id].acc = "x" THEN @ \cup {p} ELSE @,
                         !.standby = IF mode = "standby" /\ ten[id].acc = "x" THEN @ \cup {p} ELSE @]]
-    /\ step' = [kind |-> "grant", p |-> p, ids |-> found]
     /\ UNCHANGED <<dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs>>
 
 (* `put`: p retains the tensors `puts`, pairs of a key and a storage of     *)
@@ -523,7 +505,6 @@ Put(p, puts, news) ==
     /\ admitted
     /\ ten' = tens1
     /\ sto' = [s \in Storages |-> IF \E id \in Ids : tens1[id].on /\ tens1[id].sto = s THEN sto1[s] ELSE NoStorage]
-    /\ step' = [kind |-> "grant", p |-> p, ids |-> {idOf(pt) : pt \in puts}]
     /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs>>
 
 (* `promote`: a standby of an exclusive tensor it still sees becomes its    *)
@@ -543,7 +524,6 @@ PromoteWait(p, id) ==
     /\ ~PromoteBlocked(p, id)
     /\ PromoteVictims(p, id) # {}
     /\ shot' = [q \in Procs |-> IF q \in PromoteVictims(p, id) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
 
 Promote(p, id) ==
@@ -551,7 +531,6 @@ Promote(p, id) ==
     /\ Exists(id) /\ p \in ten[id].standby /\ (Sees(p, ten[id]) \/ BlindPromote)
     /\ UnfencedWriter \/ PromoteVictims(p, id) = {}
     /\ ten' = [ten EXCEPT ![id].writer = p, ![id].standby = @ \ {p}, ![id].wrote = @ \cup {p}]
-    /\ step' = [kind |-> "grant", p |-> p, ids |-> {id}]
     /\ UNCHANGED <<dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs>>
 
 (* `release`: p gives up write access to the copies of the keys C.          *)
@@ -559,7 +538,6 @@ ReleaseWrite(p, C) ==
     /\ Connected(p)
     /\ ten' = [id \in Ids |-> IF id[1] \in C /\ Exists(id) /\ ten[id].writer = p
                               THEN [ten[id] EXCEPT !.writer = None, !.wrote = @ \ {p}] ELSE ten[id]]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs>>
 
 (***************************************************************************)
@@ -589,7 +567,6 @@ Reserve(p, g, lim, R) ==
     /\ res' = res1
     /\ lost' = lost1
     /\ wonly' = IF \E y \in R : y[2] > 0 THEN wonly \ {<<d, proc[p].e>>} ELSE wonly
-    /\ step' = [kind |-> "reserve", p |-> p]
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, ts, task, rs>>
 
 (***************************************************************************)
@@ -600,7 +577,6 @@ TsStart ==
     /\ ts.st = "down" /\ ~ts.conn
     /\ ts.starts < MaxTsStarts
     /\ ts' = [st |-> "up", conn |-> TRUE, alive |-> TRUE, res |-> [x \in Slots |-> 0], starts |-> ts.starts + 1]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, task, rs>>
 
 (* The Transfer Server reserves on g the bytes R names, in every quota of g. *)
@@ -610,7 +586,6 @@ TsReserve(g, R) ==
     /\ \A y \in R : y[1] \in TransferItems
     /\ \A d \in Deployments : HasLimit(d, g) => ~Overrun(Usage(d, g), UsageOf(d, g, res, lost, res1), Limit(d, g))
     /\ ts' = [ts EXCEPT !.res = res1]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, task, rs>>
 
 (* The Transfer Server's process ends: its copies stop.                    *)
@@ -618,7 +593,6 @@ TsDie ==
     /\ ts.alive
     /\ ts' = [ts EXCEPT !.alive = FALSE]
     /\ task' = [t \in Tasks |-> [task[t] EXCEPT !.inflight = FALSE]]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
 
 (* The server sees the Transfer Server's connection close: its             *)
@@ -632,7 +606,6 @@ TsClose ==
                                 THEN [task[t] EXCEPT !.st = IF EarlyEnd THEN "done" ELSE "lost",
                                                      !.reaped = ts.st = "down"]
                                 ELSE task[t]]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
 
 (* The server reaps the Transfer Server's process, and its lost tasks end.  *)
@@ -640,14 +613,12 @@ TsReap ==
     /\ ts.st = "up" /\ ~ts.alive
     /\ ts' = [ts EXCEPT !.st = "down"]
     /\ task' = [t \in Tasks |-> IF task[t].st = "lost" THEN [task[t] EXCEPT !.st = "done"] ELSE task[t]]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
 
 (* The tasks a connection's close found after its process was reaped end.  *)
 TsSettle ==
     /\ \E t \in Tasks : task[t].st = "lost" /\ task[t].reaped
     /\ task' = [t \in Tasks |-> IF task[t].st = "lost" /\ task[t].reaped THEN [task[t] EXCEPT !.st = "done"] ELSE task[t]]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
 
 (* The deployment of a client: a worker's, or the one a head serves.         *)
@@ -669,7 +640,6 @@ Submit(c, t, srcs, dsts, prio, dl) ==
     /\ task' = [task EXCEPT ![t] = [st |-> "run", owner |-> c, prio |-> prio, regions |-> srcs \cup dsts,
                                     cancel |-> FALSE, deadline |-> dl, left |-> Chunks, inflight |-> FALSE,
                                     reaped |-> FALSE]]
-    /\ step' = IF c \in Procs THEN [kind |-> "submit", p |-> c, ids |-> srcs \cup dsts] ELSE NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
 
 (* `cancel` of t by a client of its owner's deployment, and a deadline that *)
@@ -679,13 +649,11 @@ Cancel(c, t) ==
     /\ task[t].st \in {"run", "lost"} /\ ~task[t].cancel
     /\ DepOf(task[t].owner) = DepOf(c)
     /\ task' = [task EXCEPT ![t].cancel = TRUE]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
 
 Expire(t) ==
     /\ task[t].st = "run" /\ task[t].deadline /\ ~task[t].cancel
     /\ task' = [task EXCEPT ![t].cancel = TRUE]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
 
 (* A task the running Transfer Server process holds: one it runs, or one    *)
@@ -701,7 +669,6 @@ StartChunk(t) ==
     /\ Queued(t) /\ ~task[t].inflight
     /\ PriorityBlind \/ \A u \in Tasks : Queued(u) => task[u].prio <= task[t].prio
     /\ task' = [task EXCEPT ![t].inflight = TRUE]
-    /\ step' = [kind |-> "chunk", t |-> t]
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
 
 (* The host sees the chunk complete.                                        *)
@@ -709,7 +676,6 @@ EndChunk(t) ==
     /\ ts.alive
     /\ task[t].inflight
     /\ task' = [task EXCEPT ![t].inflight = FALSE, ![t].left = @ - 1]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
 
 (* The Transfer Server reports t's end once no chunk of it is in flight:    *)
@@ -719,7 +685,6 @@ TsReport(t) ==
     /\ ts.conn /\ ts.alive
     /\ task[t].st = "run" /\ ~task[t].inflight
     /\ task' = [task EXCEPT ![t].st = "done"]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
 
 (***************************************************************************)
@@ -728,20 +693,17 @@ TsReport(t) ==
 BeginRestart ==
     /\ rs.st = "none" /\ rs.n < MaxRestarts
     /\ rs' = [rs EXCEPT !.st = "pending"]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task>>
 
 (* The successor speaks the versions in use.                                *)
 Agree ==
     /\ rs.st = "pending"
     /\ rs' = [rs EXCEPT !.st = "agreed"]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task>>
 
 GiveUp ==
     /\ rs.st \in {"pending", "agreed"}
     /\ rs' = [rs EXCEPT !.st = "none", !.n = @ + 1]
-    /\ step' = NoStep
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task>>
 
 (* Nothing in flight: no shoot-down runs and the Transfer Server runs no    *)
@@ -760,8 +722,7 @@ Handover ==
     \* A task in flight would be carried by no one: its owner never learns its end.
     /\ task' = [t \in Tasks |-> [task[t] EXCEPT !.inflight = FALSE,
                                   !.st = IF @ \in {"run", "lost"} THEN "orphan" ELSE @]]
-    /\ rs' = [st |-> "none", n |-> rs.n + 1]
-    /\ step' = [kind |-> "handover"]
+    /\ rs' = [st |-> "none", n |-> rs.n + 1, handed |-> rs.handed + 1]
     /\ UNCHANGED carried
 
 (***************************************************************************)

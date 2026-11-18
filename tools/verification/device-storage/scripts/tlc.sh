@@ -24,7 +24,10 @@ if [ -n "${HAZARDS:-}" ]; then
 fi
 if [ -n "${ONLY:-}" ]; then
     name="$name-$(echo $ONLY | tr ' ' '-')"
-    awk -v only="$ONLY" '/^INVARIANTS/ { print; print "    TypeOK " only; skip = 1; next }
+    # A name the configuration states among its PROPERTIES stays there; the others become its
+    # invariants beside TypeOK.
+    invariants=$(for word in $ONLY; do grep -A3 '^PROPERTIES' "$cfg" | grep -qw "$word" || echo -n "$word "; done)
+    awk -v only="$invariants" '/^INVARIANTS/ { print; print "    TypeOK " only; skip = 1; next }
                          skip && /^    / { next } { skip = 0; print }' "$cfg" > "$logs/$name.cfg.tmp"
     mv "$logs/$name.cfg.tmp" "$logs/$name.cfg"; cfg="$logs/$name.cfg"
 fi

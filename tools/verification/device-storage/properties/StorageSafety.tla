@@ -2,8 +2,8 @@
 (***************************************************************************)
 (* The properties of the Storage Server's device storage and of its        *)
 (* Transfer Server (`properties.toml` lists them with their status), as    *)
-(* formulas over `DeviceStorage`. A step's grants, retirements and chunks  *)
-(* are read from `step`, which every step sets to what it did.             *)
+(* formulas over `DeviceStorage`: invariants, and properties of the steps  *)
+(* that grant, retire or copy (`Scoped`, `Retired`, `PriorityOrder`).       *)
 (***************************************************************************)
 EXTENDS DeviceStorage
 
@@ -17,19 +17,29 @@ TypeOK ==
 (* S1 Quota: usage never exceeds a quota.                                   *)
 QuotaBound == \A d \in Deployments, g \in Gpus : Fits(d, g)
 
-(* S2 Claim: a claim's storage is reached only through its claim. Every     *)
-(* tensor a request maps or retains, every task's region and every          *)
-(* reservation is granted to a process of the deployment's current claim;   *)
-(* a tensor is granted only to a process of its deployment, and one an      *)
-(* epoch keeps private only to that epoch.                                  *)
-Scoped ==
-    step.kind \in {"grant", "submit", "reserve"} =>
-        /\ Current(step.p)
-        /\ step.kind = "grant" => Held(step.p)
-        /\ step.kind \in {"grant", "submit"} =>
-             \A id \in step.ids : Exists(id) =>
-                /\ ten[id].pub[1] = Dep(step.p)
-                /\ ten[id].pub = <<Dep(step.p), proc[step.p].e>> \/ ten[id].pub[2] \notin Private(Dep(step.p))
+(* S2 Claim: a claim's storage is reached only through its claim. Stated of *)
+(* each step by what it grants: a retainer a tensor gains is borne by a     *)
+(* process of the current claim and of an epoch its deployment holds, of    *)
+(* the tensor's deployment, that reads the tensor (its own epoch published  *)
+(* it, or an epoch no longer private); so is a new writer or standby of an  *)
+(* exclusive tensor; a reservation grows and a task starts only for a       *)
+(* process of the current claim.                                            *)
+Reads(q, t) ==
+    /\ t.pub[1] = Dep(q)
+    /\ t.pub = <<Dep(q), proc[q].e>> \/ t.pub[2] \notin Private(Dep(q))
+(* The design's `Held`, whatever hazard is switched on.                      *)
+Holds(q) == Current(q) /\ proc[q].e \in dep[Dep(q)].epochs
+GrantOK(q, t) == Holds(q) /\ Reads(q, t)
+ScopedStep ==
+    /\ \A id \in Ids : ten'[id].on =>
+          LET t == ten'[id]
+              before == IF ten[id].on THEN ten[id] ELSE NoTensor
+          IN /\ \A r \in t.ret \ before.ret : \E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)
+             /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
+             /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
+    /\ \A p \in Procs : (\E x \in Slots : res'[p][x] > res[p][x]) => Current(p)
+    /\ \A t \in Tasks : (task[t].st = "free" /\ task'[t].st = "run" /\ task'[t].owner \in Procs) => Current(task'[t].owner)
+Scoped == [][ScopedStep]_vars
 
 (* S2, its consequence for exclusive tensors: one live process writes one. *)
 OneWriter == \A id \in Ids : Exists(id) => Cardinality({q \in ten[id].wrote : proc[q].alive}) <= 1
@@ -47,15 +57,23 @@ HandsOver == [][Handover => UNCHANGED carried]_vars
 (* starts after it (`StartChunk` takes only a task still held).             *)
 TaskEnd == \A t \in Tasks : task[t].st = "done" => ~task[t].inflight
 
-(* S5 Retirement: an epoch's retirement releases its storage.               *)
-Retired ==
-    step.kind = "claim" =>
-        \A id \in Ids : Exists(id) => \A r \in ten[id].ret : ~(r[1] = step.d /\ r[3] \in step.retired)
+(* S5 Retirement: an epoch's retirement releases its storage: an epoch a  *)
+(* step takes out of its deployment's epochs, other than a committed epoch  *)
+(* a new head's claim leaves to it, retains no tensor after the step.       *)
+RetiredStep ==
+    \A d \in Deployments, e \in Epochs :
+        (e \in dep[d].epochs /\ e \notin dep'[d].epochs /\ (dep'[d].claim = dep[d].claim \/ e \notin dep[d].pub)) =>
+            \A id \in Ids : ten'[id].on => \A r \in ten'[id].ret : ~(r[1] = d /\ r[3] = e)
+Retired == [][RetiredStep]_vars
 
-(* S6 Priority: the Transfer Server copies a chunk of a task of the highest *)
+(* S6 Priority: the Transfer Server takes a chunk of a task of the highest  *)
 (* priority among those it holds with chunks to copy.                       *)
-PriorityOrder ==
-    step.kind = "chunk" => \A u \in Tasks : Queued(u) => task[u].prio <= task[step.t].prio
+PriorityStep ==
+    \A t \in Tasks : (~task[t].inflight /\ task'[t].inflight) =>
+        \A u \in Tasks : Queued(u) => task[u].prio <= task[t].prio
+PriorityOrder == [][PriorityStep]_vars
 
-Safety == QuotaBound /\ Scoped /\ OneWriter /\ ReservedLive /\ TaskEnd /\ Retired /\ PriorityOrder
+(* The invariants; `Scoped`, `Retired`, `PriorityOrder` and `HandsOver` are *)
+(* stated of steps.                                                         *)
+Safety == QuotaBound /\ OneWriter /\ ReservedLive /\ TaskEnd
 =============================================================================
