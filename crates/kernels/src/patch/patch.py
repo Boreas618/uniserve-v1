@@ -42,7 +42,7 @@ def _patch_kernel(
     """Read one packed row's ``BLOCK`` columns from the latent and store them.
 
     ``frames`` and ``rows`` are the launch's words — a request's frame count varies while the
-    geometry is the model's, so one program serves every request of a geometry. ``block`` is a
+    shape is the model's, so one program serves every request of a shape. ``block`` is a
     launching decision: the grid already names the row and the column slice, and the
     block width is ``BLOCK``.
     """

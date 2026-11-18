@@ -18,7 +18,7 @@
 //! element type at every step: `position / extent`
 //! rounds, `1 - that` rounds, each product rounds and their sum rounds.
 //!
-//! The grid's geometry arrives as two tables, one row per pixel of each axis: the tile of that
+//! The grid's shape arrives as two tables, one row per pixel of each axis: the tile of that
 //! position along the axis, the position inside that tile, and the width of the seam the position
 //! lies in, zero outside one. A table is the model's arithmetic on its canvas, so the kernel holds no
 //! tile logic and one module serves every canvas of one element type, channel count and patch.

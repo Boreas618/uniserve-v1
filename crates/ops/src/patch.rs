@@ -16,10 +16,10 @@
 //! once per evaluation before the denoiser reads it. The inverse — the sampler's result or a
 //! decoder's raster — is `unpatchify_video` at `1×2×2`, the generic operator both rasters use, so
 //! there is one inverse in the tree rather than a `2×2`-only one beside it. The arguments carry the
-//! geometry and no index table, so a captured step replays it and no host-side permutation is
+//! shape and no index table, so a captured step replays it and no host-side permutation is
 //! needed. The move is elementwise and exact.
 //!
-//! The geometry is a launch value: `channels`, `height`, `width` and `frames` are words, so one
+//! The shape is a launch value: `channels`, `height`, `width` and `frames` are words, so one
 //! compiled module serves every request of every raster. `rows` — the packed row count — is the
 //! derived value `frames · height/2 · width/2`.
 

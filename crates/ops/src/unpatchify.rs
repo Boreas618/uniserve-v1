@@ -82,7 +82,7 @@ impl Args {
     ///
     /// The channels are the **outer** axis and the width the **innermost**, so the contiguous row a
     /// launch may write is `width · patch_width` values — not `channels`. The two differ in every
-    /// geometry this operator serves (`24` against `84` for the transformer's latents, `3` against
+    /// shape this operator serves (`24` against `84` for the transformer's latents, `3` against
     /// `160` for the decoder's raster), and a launch check that reads the outer axis for the row
     /// refuses each of them.
     pub fn raster(&self) -> [u64; 4] {
@@ -180,7 +180,7 @@ mod tests {
         assert_eq!(decoded.raster(), [3, 36, 128, 160]);
         assert_eq!(decoded.raster_row(), 160);
 
-        // Neither geometry has a raster row equal to its channel count, which is why a launch check
+        // Neither shape has a raster row equal to its channel count, which is why a launch check
         // reading the outer axis refuses every real raster instead of admitting it.
         assert_ne!(decoded.raster_row(), u64::from(decoded.channels));
     }

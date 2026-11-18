@@ -98,7 +98,7 @@ fn snake_matches_the_cpu() {
     }
 }
 
-/// `adaptive_pool` against its CPU computation, over the encoder's geometry, a width the output
+/// `adaptive_pool` against its CPU computation, over the encoder's shape, a width the output
 /// does not divide and a widening pool.
 #[test]
 fn adaptive_pool_matches_the_cpu() {

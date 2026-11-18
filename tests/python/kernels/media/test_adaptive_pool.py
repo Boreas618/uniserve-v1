@@ -9,7 +9,7 @@ two-dimensional input as (channels, length), exactly the row and width here.
 The head count, the width and the pooled width are compile-time values of the
 launched kernel, and the longest window is the one the kernel's launch compiles
 (``crates/kernels/src/adaptive_pool/mod.rs``, ``window``), so a case may choose
-any geometry. The geometries are chosen for what they break:
+any shape. The shapes are chosen for what they break:
 
 - the checkpoint's own (8 heads of 256 pooled to 32) and a width the output
   divides (256 to 64), where every window has one length;
@@ -24,7 +24,7 @@ any geometry. The geometries are chosen for what they break:
 The bound is the operator's, ``rounding(heads · window, f32, dtype)`` (one FP32
 accumulation rounded once into the output) with the absolute envelope
 ``64 · u_out`` an element near zero needs when a window's terms cancel. Over
-the geometries it is held against the output's largest magnitude in FP32; over
+the shapes it is held against the output's largest magnitude in FP32; over
 every element type it is held element by element. A BF16 store on Triton's
 interpreter truncates where a device rounds, a whole unit in the last place
 instead of half of one, which the element-type comparison allows there.
@@ -50,9 +50,9 @@ TORCH_TYPES = {
 #: `ops::tolerance::unit_roundoff` of each element type.
 UNIT_ROUNDOFF = {"f16": 2.0**-11, "bf16": 2.0**-8, "f32": 2.0**-24}
 
-#: (heads, width, output, rows, block): the geometries above, in the order in
+#: (heads, width, output, rows, block): the shapes above, in the order in
 #: which they break things.
-GEOMETRIES = [
+SHAPES = [
     (8, 256, 32, 2, 64),
     (8, 256, 64, 3, 64),
     (8, 8, 16, 2, 64),
@@ -118,10 +118,10 @@ def two_reductions(x, output):
 
 @pytest.mark.parametrize(
     ("heads", "width", "output", "rows", "block"),
-    GEOMETRIES,
-    ids=[f"{h}x{w}to{o}" for h, w, o, _, _ in GEOMETRIES],
+    SHAPES,
+    ids=[f"{h}x{w}to{o}" for h, w, o, _, _ in SHAPES],
 )
-def test_every_geometry_pools_within_the_operators_bound(
+def test_every_shape_pools_within_the_operators_bound(
     heads, width, output, rows, block, torch_device, kernel_source
 ):
     generator = np.random.default_rng(heads * 1000 + width)
