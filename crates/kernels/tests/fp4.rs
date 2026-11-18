@@ -65,7 +65,11 @@ impl Draw {
 /// One E2M1 code's value.
 fn e2m1(nibble: u8) -> f64 {
     let magnitude = E2M1[usize::from(nibble & 0x7)];
-    if nibble & 0x8 == 0 { magnitude } else { -magnitude }
+    if nibble & 0x8 == 0 {
+        magnitude
+    } else {
+        -magnitude
+    }
 }
 
 /// One E4M3 byte's value: four exponent bits biased by 7 over three mantissa bits; the NaN bytes
@@ -120,7 +124,13 @@ fn bytes_of(tensor: &Tensor) -> Vec<u8> {
 
 /// The FP32 values of a CPU tensor.
 fn floats(tensor: &Tensor) -> Vec<f32> {
-    tensor.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap()
+    tensor
+        .to_dtype(DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1()
+        .unwrap()
 }
 
 /// What one encode wrote: the packed codes, the block scales in its layout and the rows'
@@ -134,9 +144,19 @@ struct Encoded {
 impl Encoded {
     /// Element `[row, column]` of the encoding: its code's value, its block's scale and the row's
     /// factor.
-    fn element(&self, layout: ScaleLayout, columns: usize, row: usize, column: usize) -> (f64, f64) {
+    fn element(
+        &self,
+        layout: ScaleLayout,
+        columns: usize,
+        row: usize,
+        column: usize,
+    ) -> (f64, f64) {
         let byte = self.values[row * columns / 2 + column / 2];
-        let code = e2m1(if column % 2 == 0 { byte & 0xf } else { byte >> 4 });
+        let code = e2m1(if column.is_multiple_of(2) {
+            byte & 0xf
+        } else {
+            byte >> 4
+        });
         let scale = e4m3(self.scales[offset(layout, row, column / BLOCK, columns / BLOCK)]);
         (code, scale * f64::from(self.factors[row]))
     }
@@ -155,7 +175,11 @@ fn encode(
     let scale_dims = [scale_rows as usize, scale_columns as usize];
 
     let input = bench.upload(source);
-    let values = bench.upload(&raw(&vec![UNWRITTEN; rows * columns / 2], DType::U8, &[rows, columns / 2]));
+    let values = bench.upload(&raw(
+        &vec![UNWRITTEN; rows * columns / 2],
+        DType::U8,
+        &[rows, columns / 2],
+    ));
     let scales = bench.upload(&raw(
         &vec![UNWRITTEN; scale_bytes(layout, rows, columns)],
         DType::U8,
@@ -191,7 +215,9 @@ const GLOBAL_SCALE: f32 = 50.0;
 /// The producer's BF16 tile: normal values of a standard deviation of 0.05.
 fn producer_source(zero_last_row: bool) -> Tensor {
     let mut draw = Draw::new(7);
-    let mut data: Vec<f32> = (0..ROWS * COLUMNS).map(|_| (draw.normal() * 0.05) as f32).collect();
+    let mut data: Vec<f32> = (0..ROWS * COLUMNS)
+        .map(|_| (draw.normal() * 0.05) as f32)
+        .collect();
     if zero_last_row {
         data[(ROWS - 1) * COLUMNS..].fill(0.0);
     }
@@ -205,7 +231,11 @@ fn producer_source(zero_last_row: bool) -> Tensor {
 /// interval starts at the largest code at or below `|unit|`, and a quotient at or past the last
 /// code is in the last interval, `[4, 6]`.
 fn half_step(unit: f64) -> f64 {
-    let lower = E2M1.iter().rposition(|code| *code <= unit.abs()).unwrap_or(0).min(E2M1.len() - 2);
+    let lower = E2M1
+        .iter()
+        .rposition(|code| *code <= unit.abs())
+        .unwrap_or(0)
+        .min(E2M1.len() - 2);
     0.5 * (E2M1[lower + 1] - E2M1[lower])
 }
 
@@ -235,8 +265,8 @@ fn the_encoders_bytes_decode_to_its_input_within_half_a_step() {
                 let unit = if scale == 0.0 { 0.0 } else { input / scale };
                 let bound = (half_step(unit) + quotient_error() * unit.abs()) * scale.abs();
                 let deviation = (code * scale - input).abs();
-                // `!(deviation <= bound)`: the comparison must fail on a NaN.
-                if !(deviation <= bound) {
+                // A NaN deviation fails, as a deviation past the bound does.
+                if deviation.is_nan() || deviation > bound {
                     outside.push((row, column, input, code * scale, bound));
                 }
             }
@@ -264,12 +294,18 @@ fn a_row_of_zeros_encodes_to_zeros_with_a_finite_factor() {
     for layout in [ScaleLayout::Linear, ScaleLayout::Swizzled128X4] {
         let (encoded, _) = encode(&mut bench, &source, GLOBAL_SCALE, layout);
 
-        assert!(encoded.factors.iter().all(|factor| factor.is_finite()), "{layout}");
+        assert!(
+            encoded.factors.iter().all(|factor| factor.is_finite()),
+            "{layout}"
+        );
         for row in 0..ROWS {
             for column in 0..COLUMNS {
                 let (code, scale) = encoded.element(layout, COLUMNS, row, column);
                 let decoded = code * scale;
-                assert!(decoded.is_finite(), "{layout}: [{row}, {column}] decodes to {decoded}");
+                assert!(
+                    decoded.is_finite(),
+                    "{layout}: [{row}, {column}] decodes to {decoded}"
+                );
                 if row == ROWS - 1 {
                     assert_eq!(decoded, 0.0, "{layout}: the zero row decoded to {decoded}");
                 }
@@ -291,15 +327,23 @@ fn reference(
         for row in 0..rows {
             for column in 0..k {
                 let byte = values[row * k / 2 + column / 2];
-                let code = e2m1(if column % 2 == 0 { byte & 0xf } else { byte >> 4 });
-                let scale =
-                    e4m3(scales[offset(ScaleLayout::Swizzled128X4, row, column / BLOCK, k / BLOCK)]);
+                let code = e2m1(if column.is_multiple_of(2) {
+                    byte & 0xf
+                } else {
+                    byte >> 4
+                });
+                let scale = e4m3(
+                    scales[offset(ScaleLayout::Swizzled128X4, row, column / BLOCK, k / BLOCK)],
+                );
                 decoded[row * k + column] = code * scale;
             }
         }
         decoded
     };
-    let (a, b) = (decode(input, input_scales, m), decode(weight, weight_scales, n));
+    let (a, b) = (
+        decode(input, input_scales, m),
+        decode(weight, weight_scales, n),
+    );
     let mut product = vec![0.0; m * n];
     for row in 0..m {
         for column in 0..n {
@@ -313,11 +357,14 @@ fn reference(
 /// Random packed codes of `rows × k` elements, and block scale bytes in `[low, high)` laid out in
 /// the swizzled table, its padding zero.
 fn packed(draw: &mut Draw, rows: usize, k: usize, (low, high): (u32, u32)) -> (Vec<u8>, Vec<u8>) {
-    let values = (0..rows * k / 2).map(|_| draw.below(0, 256) as u8).collect();
+    let values = (0..rows * k / 2)
+        .map(|_| draw.below(0, 256) as u8)
+        .collect();
     let mut scales = vec![0_u8; scale_bytes(ScaleLayout::Swizzled128X4, rows, k)];
     for row in 0..rows {
         for block in 0..k / BLOCK {
-            scales[offset(ScaleLayout::Swizzled128X4, row, block, k / BLOCK)] = draw.below(low, high) as u8;
+            scales[offset(ScaleLayout::Swizzled128X4, row, block, k / BLOCK)] =
+                draw.below(low, high) as u8;
         }
     }
     (values, scales)
@@ -364,8 +411,9 @@ fn within_bound(out: &[f32], exact: &[f64], k: usize, what: &str) {
         .zip(exact)
         .enumerate()
         .filter(|(_, (actual, exact))| {
-            // `!(error <= bound)`: the comparison must fail on a NaN.
-            !((f64::from(**actual) - **exact).abs() <= UNDERFLOW_BF16 + rtol * exact.abs())
+            // A NaN error fails, as an error past the bound does.
+            let error = (f64::from(**actual) - **exact).abs();
+            error.is_nan() || error > UNDERFLOW_BF16 + rtol * exact.abs()
         })
         .map(|(index, (actual, exact))| (index, *actual, *exact))
         .collect();
@@ -394,7 +442,13 @@ fn the_product_multiplies_the_encoders_bytes_within_its_bound() {
     let (weight, weight_scales) = packed(&mut Draw::new(8), n, k, (0x30, 0x60));
     let alpha = factors.narrow(0, 0, 1).unwrap();
 
-    let out = product(&mut bench, (&values, &scales), (&weight, &weight_scales), &alpha, (ROWS, n, k));
+    let out = product(
+        &mut bench,
+        (&values, &scales),
+        (&weight, &weight_scales),
+        &alpha,
+        (ROWS, n, k),
+    );
     let exact = reference(
         (&encoded.values, &encoded.scales, ROWS),
         (&weight, &weight_scales, n),
@@ -428,8 +482,19 @@ fn the_product_of_random_codes_is_within_its_bound() {
     ));
     let device_alpha = bench.upload(&Tensor::new(&[alpha], &Device::Cpu).unwrap());
 
-    let out = product(&mut bench, (&values, &scales), (&weight, &weight_scales), &device_alpha, (m, n, k));
-    let exact = reference((&input, &input_scales, m), (&weight, &weight_scales, n), k, f64::from(alpha));
+    let out = product(
+        &mut bench,
+        (&values, &scales),
+        (&weight, &weight_scales),
+        &device_alpha,
+        (m, n, k),
+    );
+    let exact = reference(
+        (&input, &input_scales, m),
+        (&weight, &weight_scales, n),
+        k,
+        f64::from(alpha),
+    );
     within_bound(&out, &exact, k, "random codes");
 }
 

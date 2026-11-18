@@ -2,7 +2,7 @@
 
 // The route_gemm_nvfp4 entry: trtllm-gen's routed block-scaled second matrix behind the routed
 // products' shared entry (`uniserve_trtllm/routed_gemm.h`). This unit states what is the second
-// matrix's own: its runner, the rows it sizes its tactics by (the routes it reads), the counts a
+// matrix's own: its runner, the rows it sizes its tactics by (the tokens whose routes it reads), the counts a
 // call must satisfy and the operands the runner takes.
 
 #include <uniserve_route_gemm_nvfp4.h>
@@ -37,11 +37,14 @@ struct SecondMatrix {
     return one;
   }
 
-  // The second matrix's tactics are sized by the routes it reads.
-  static int32_t rows(Call const* call) { return static_cast<int32_t>(call->routes); }
+  // The second matrix's tactics and its grid are sized by the tokens whose routes it reads, as
+  // the first matrix's are: the sort's tiles of `tokens · top` routes are what it launches for.
+  static int32_t rows(Call const* call) { return static_cast<int32_t>(call->tokens); }
 
-  // A call reads at least one token's routes.
-  static bool counts(Call const* call) { return call->routes >= call->top; }
+  // A call reads at least one token's routes, and its rows hold every route.
+  static bool counts(Call const* call) {
+    return call->tokens > 0 && call->routes >= call->tokens * call->top;
+  }
 
   static void run(Runner& runner, Call* call, routed::Problem const& problem,
                   int32_t* padded_routes, void* workspace, int device, cudaStream_t order,

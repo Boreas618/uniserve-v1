@@ -938,7 +938,7 @@ fn the_packed_products_multiply_the_encoded_rows_by_the_experts_decoded_weights(
     }
 
     // The second: each permuted row of the first, encoded, through its expert's down.
-    let products = functional::route_gemm_nvfp4(&gated, &down, &maps, top as u32).unwrap();
+    let products = functional::route_gemm_nvfp4(&gated, &down, &maps, tokens, top as u32).unwrap();
     assert_eq!(products.dims(), [2 * TILE, hidden]);
     let product_rows = values(&products);
     for (route, row) in rows.iter().enumerate() {
@@ -1437,7 +1437,8 @@ fn the_packed_products_each_read_rows_encoded_before_them() {
             Activation::Silu,
             top as u32,
         )?;
-        let products = functional::route_gemm_nvfp4(&gated, &down, &maps, top as u32)?;
+        let products =
+            functional::route_gemm_nvfp4(&gated, &down, &maps, ids.dims()[0], top as u32)?;
         functional::moe_unpermute(&products, &maps, &weights, None)
     });
 
@@ -1487,7 +1488,7 @@ fn a_calibrated_block_runs_the_packed_products_over_its_stacks() {
     let (ids, weights) = block.route(&x).unwrap();
     let maps = functional::moe_sort(&ids, &weights, 2, 0..2, None).unwrap();
     let gated = functional::gather_gemm_nvfp4(&x, &up_gate, &maps, Activation::Silu, 2).unwrap();
-    let products = functional::route_gemm_nvfp4(&gated, &down, &maps, 2).unwrap();
+    let products = functional::route_gemm_nvfp4(&gated, &down, &maps, x.dims()[0], 2).unwrap();
     let expected = functional::moe_unpermute(&products, &maps, &weights, None).unwrap();
 
     let out = block.forward(&x, None, None).unwrap();

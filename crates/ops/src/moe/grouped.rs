@@ -122,14 +122,9 @@ pub const fn packed_width(intermediate: u32) -> u32 {
     intermediate.next_multiple_of(rows / a * atoms)
 }
 
-/// The bytes an encoded product's entry writes before the kernel's workspace: a header that
-/// holds the padded route count.
-const ENTRY_PREAMBLE: u64 = 16;
-
 /// The workspace an encoded product of `routes` permuted rows and `width` output columns asks
 /// for, in bytes: the kernel's own sizing of its row-maximum planes and tile bars at the products'
-/// tile and cluster, each padded to a kibibyte, its scheduler's counter, and the entry's preamble
-/// before them.
+/// tile and cluster, each padded to a kibibyte, and its scheduler's counter.
 ///
 /// The size follows from a bucket's worst-case route count, so every replay of a captured bucket
 /// takes the same bytes.
@@ -143,7 +138,7 @@ fn packed_workspace(routes: u64, width: u64) -> u64 {
     // One half-word of tile bars per (token tile, width tile) pair.
     let bars = (padded / token_tile) * width.div_ceil(u64::from(TILE.1)) / 2 * 4;
 
-    ENTRY_PREAMBLE + kibibytes(row_maxima) + kibibytes(bars) + 4
+    kibibytes(row_maxima) + kibibytes(bars) + 4
 }
 
 /// The arguments of one encoded FC1 launch.
@@ -177,6 +172,9 @@ pub struct GatherGemmNvfp4Args {
     pub permuted_to_token: Operand,
     /// `[1]` u32: the number of tiles that have work.
     pub num_non_exiting_tiles: Operand,
+    /// `[1]` u32: the permuted rows of the tiles that have work, as the sort wrote it: what the
+    /// product bounds its rows by, read on the device at each replay.
+    pub total_padded_tokens: Operand,
     /// `[routes, intermediate]` the gated product.
     #[written]
     pub out: Operand,
@@ -251,6 +249,9 @@ pub struct RouteGemmNvfp4Args {
     pub permuted_to_expanded: Operand,
     /// `[1]` u32: the number of tiles that have work.
     pub num_non_exiting_tiles: Operand,
+    /// `[1]` u32: the permuted rows of the tiles that have work, as the sort wrote it: what the
+    /// product bounds its rows by, read on the device at each replay.
+    pub total_padded_tokens: Operand,
     /// `[routes, hidden]` the contracted rows, one per route: the `top` repeats are combined by
     /// `moe_unpermute`, not here.
     #[written]
@@ -259,6 +260,9 @@ pub struct RouteGemmNvfp4Args {
     /// [`RouteGemmNvfp4::workspace_bytes`].
     #[written]
     pub workspace: Operand,
+    /// The token rows whose routes were sorted: with `top`, the bound of the tiles the sort can
+    /// produce, which the product launches for.
+    pub tokens: u32,
     /// Routes per token.
     pub top: u32,
 }
@@ -305,14 +309,13 @@ mod tests {
 
     /// The workspaces follow the kernels' arithmetic over a bucket's route count: 15 tokens over
     /// 128 experts are 120 tiles of 128 permuted rows, for which the gated product (1536 columns)
-    /// asks 16 + 740 356 bytes and the second (2048 columns) 16 + 987 140; a bucket of a single
-    /// tile still carries the entry's preamble.
+    /// asks 740 356 bytes and the second (2048 columns) 987 140.
     #[test]
     fn a_workspace_is_sized_from_the_route_count() {
-        assert_eq!(GatherGemmNvfp4::workspace_bytes(768, 15_360), 740_372);
-        assert_eq!(RouteGemmNvfp4::workspace_bytes(2048, 15_360), 987_156);
-        assert_eq!(GatherGemmNvfp4::workspace_bytes(768, 8), 7_188);
-        assert_eq!(RouteGemmNvfp4::workspace_bytes(2048, 8), 9_236);
+        assert_eq!(GatherGemmNvfp4::workspace_bytes(768, 15_360), 740_356);
+        assert_eq!(RouteGemmNvfp4::workspace_bytes(2048, 15_360), 987_140);
+        assert_eq!(GatherGemmNvfp4::workspace_bytes(768, 8), 7_172);
+        assert_eq!(RouteGemmNvfp4::workspace_bytes(2048, 8), 9_220);
 
         // The size grows with the routes and stays far below a fixed floor of mebibytes.
         assert!(

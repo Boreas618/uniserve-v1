@@ -46,6 +46,8 @@ struct uniserve_gather_gemm_nvfp4_call {
   const int32_t *permuted_to_token;
   /// `[1]` u32: the number of tiles that have work.
   const int32_t *num_non_exiting_tiles;
+  /// `[1]` u32: the permuted rows of the tiles that have work, the product's bound on its rows.
+  const int32_t *total_padded_tokens;
   /// `[routes, intermediate]`: the gated product.
   void *out;
   /// The scratch the kernel uses; the entry refuses a short one.
@@ -76,7 +78,7 @@ struct uniserve_gather_gemm_nvfp4_call {
   char error[UNISERVE_MESSAGE];
 };
 
-static_assert(sizeof(uniserve_gather_gemm_nvfp4_call) == 712, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(sizeof(uniserve_gather_gemm_nvfp4_call) == 720, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
 static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, hidden) == 0, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
 static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, hidden_scale) == 8, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
 static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, hidden_token_scale) == 16, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
@@ -88,18 +90,19 @@ static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, tile_to_expert) == 56, "
 static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, tile_to_limit) == 64, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
 static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, permuted_to_token) == 72, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
 static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, num_non_exiting_tiles) == 80, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, out) == 88, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, workspace) == 96, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, workspace_bytes) == 104, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, tokens) == 112, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, routes) == 120, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, hidden_size) == 128, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, intermediate) == 136, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, experts) == 144, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, top) == 152, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, tile_m) == 160, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, tile_n) == 168, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, cluster_m) == 176, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, cluster_n) == 184, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, dtype) == 192, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
-static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, error) == 200, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, total_padded_tokens) == 88, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, out) == 96, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, workspace) == 104, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, workspace_bytes) == 112, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, tokens) == 120, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, routes) == 128, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, hidden_size) == 136, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, intermediate) == 144, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, experts) == 152, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, top) == 160, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, tile_m) == 168, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, tile_n) == 176, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, cluster_m) == 184, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, cluster_n) == 192, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, dtype) == 200, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");
+static_assert(offsetof(uniserve_gather_gemm_nvfp4_call, error) == 208, "the operator crate's layout of uniserve_gather_gemm_nvfp4_call");

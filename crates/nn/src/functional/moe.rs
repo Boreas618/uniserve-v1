@@ -907,6 +907,7 @@ impl Fused for GatherGemmNvfp4Call<'_> {
             tile_to_limit: map_operand(maps, TILE_TO_LIMIT, tiles)?,
             permuted_to_token: map_operand(maps, PERMUTED_TO_TOKEN, rows)?,
             num_non_exiting_tiles: map_operand(maps, NUM_NON_EXITING_TILES, 1)?,
+            total_padded_tokens: map_operand(maps, TOTAL_PADDED_TOKENS, 1)?,
             out: ops::operand(&out)?,
             workspace: ops::operand(&workspace)?,
             top,
@@ -926,7 +927,8 @@ impl Fused for GatherGemmNvfp4Call<'_> {
 ///
 /// `gated` is the `[permuted rows, intermediate]` rows of [`gather_gemm_nvfp4`]. `down` holds
 /// the experts of the sort's window with its packed rows shuffled as the product reads them and
-/// its block scales swizzled; `top` is the routes of a token. The result is
+/// its block scales swizzled; `tokens` is the token rows whose routes were sorted and `top` the
+/// routes of a token, which bound the tiles the sort can produce. The result is
 /// `[permuted rows, hidden]` in `gated`'s element type.
 ///
 /// The CPU formula encodes as [`nvfp4_quantize`](super::nvfp4_quantize)'s formula does and
@@ -941,6 +943,7 @@ pub fn route_gemm_nvfp4(
     gated: &Tensor,
     down: &Nvfp4Stack,
     maps: &Tensor,
+    tokens: usize,
     top: u32,
 ) -> Result<Tensor> {
     const OWNER: &str = RouteGemmNvfp4Call::OWNER;
@@ -981,6 +984,7 @@ pub fn route_gemm_nvfp4(
         gated,
         down,
         maps,
+        tokens,
         top,
         intermediate,
         width,
@@ -995,6 +999,7 @@ struct RouteGemmNvfp4Call<'t> {
     gated: &'t Tensor,
     down: &'t Nvfp4Stack,
     maps: &'t Tensor,
+    tokens: usize,
     top: u32,
     intermediate: u32,
     width: usize,
@@ -1045,6 +1050,7 @@ impl Fused for RouteGemmNvfp4Call<'_> {
             gated,
             down,
             maps,
+            tokens,
             top,
             intermediate,
             width,
@@ -1087,8 +1093,11 @@ impl Fused for RouteGemmNvfp4Call<'_> {
             tile_to_limit: map_operand(maps, TILE_TO_LIMIT, tiles)?,
             permuted_to_expanded: map_operand(maps, PERMUTED_TO_EXPANDED, rows)?,
             num_non_exiting_tiles: map_operand(maps, NUM_NON_EXITING_TILES, 1)?,
+            total_padded_tokens: map_operand(maps, TOTAL_PADDED_TOKENS, 1)?,
             out: ops::operand(&out)?,
             workspace: ops::operand(&workspace)?,
+            tokens: u32::try_from(tokens)
+                .map_err(|_| Error::shape(Self::OWNER, format!("{tokens} token rows")))?,
             top,
         })?;
         Ok(out)
