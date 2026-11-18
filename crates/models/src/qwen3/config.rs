@@ -170,7 +170,10 @@ pub struct Config {
 }
 
 /// The model classes [`Config::parse`] reads.
-pub const CLASSES: [&str; 3] = [QWEN3_MOE, QWEN3_5_MOE, QWEN3_VL];
+pub const CLASSES: [&str; 4] = [QWEN3, QWEN3_MOE, QWEN3_5_MOE, QWEN3_VL];
+
+/// `Qwen3ForCausalLM`, as request processing claims it.
+pub const QWEN3: &str = processing::qwen::QWEN3_CLASS;
 
 /// `Qwen3MoeForCausalLM`, as request processing claims it.
 pub const QWEN3_MOE: &str = processing::qwen::QWEN3_MOE_CLASS;
@@ -210,12 +213,28 @@ impl Config {
     /// FP32, a drafter with its own embedding).
     pub fn parse(fields: &Fields<'_>) -> Result<Self> {
         let config = match fields.class(&CLASSES)? {
+            QWEN3 => Self::qwen3(fields)?,
             QWEN3_MOE => Self::qwen3_moe(fields)?,
             QWEN3_5_MOE => Self::qwen3_5_moe(fields)?,
             _ => Self::qwen3_vl(fields)?,
         };
         config.check()?;
         Ok(config)
+    }
+
+    /// `Qwen3ForCausalLM`: a text root of dense layers, every one attending.
+    fn qwen3(fields: &Fields<'_>) -> Result<Self> {
+        if let Some(kinds) = fields.optional_texts("layer_types")?
+            && kinds.iter().any(|kind| *kind != "full_attention")
+        {
+            return Err(
+                ID.config("layer_types other than full_attention are not served".to_owned())
+            );
+        }
+
+        let text = TextConfig::read(fields, fields.count("intermediate_size")?, Some(1.0))?;
+
+        Ok(Self::of(QWEN3, text, None, None, 0))
     }
 
     /// `Qwen3MoeForCausalLM`: a text root, every layer attending, the experts at the root.
@@ -861,7 +880,7 @@ mod tests {
     #[test]
     fn another_class_sliding_windows_and_layer_scales_are_refused() {
         let mut class = moe();
-        class["architectures"] = serde_json::json!(["Qwen3ForCausalLM"]);
+        class["architectures"] = serde_json::json!(["Qwen2ForCausalLM"]);
         assert!(parse(&class).is_err());
 
         let mut window = moe();
