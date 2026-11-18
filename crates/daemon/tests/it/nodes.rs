@@ -11,7 +11,7 @@ use proto::process::{
 };
 
 use crate::support::{
-    BuildServerStandIn, Engine, StorageServerStandIn, launch, module_set, model, sleeper,
+    BuildServerStandIn, Engine, StorageServerStandIn, launch, model, module_set, sleeper,
 };
 
 /// A leader on host `leader` and a member on host `member`, each host with its stand-in Build
