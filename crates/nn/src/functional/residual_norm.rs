@@ -26,7 +26,7 @@
 //! intermediate into the activation's element type, as the eager expression they replace does,
 //! and only the mean square accumulates in FP32.
 
-use ops::modulation::{self, ModulatedRmsNorm, ModulatedRmsNormDescriptor};
+use ops::modulation::{self, ModulatedRmsNorm};
 use ops::residual::{
     ScaledResidualLayerNorm, ScaledResidualLayerNormArgs, ScaledResidualLayerNormDescriptor,
     ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, ScaledResidualRmsNormDescriptor,
@@ -464,6 +464,7 @@ impl Fused for ModulatedRmsNormCall<'_> {
             self.rows,
             self.eps,
             x.dtype(),
+            epsilon: self.eps,
         )?;
 
         Ok(modulated.to_dtype(self.output)?)
@@ -485,7 +486,7 @@ impl Fused for ModulatedRmsNormCall<'_> {
             output_scale: None,
             retain: None,
         };
-        ops::launch::<ModulatedRmsNorm>(&ModulatedRmsNormDescriptor::of(&args, self.eps)?, args)?;
+        ops::call::<ModulatedRmsNorm>(args)?;
         Ok(out)
     }
 }
@@ -603,6 +604,7 @@ impl Fused for ModulatedRmsNormUpdateCall<'_> {
             activation,
         )?;
 
+            epsilon: self.eps,
         update.slice_set(&sum.to_dtype(activation)?, 0, 0)?;
         Ok((modulated.to_dtype(self.output)?, sum.to_dtype(self.output)?))
     }
@@ -624,7 +626,7 @@ impl Fused for ModulatedRmsNormUpdateCall<'_> {
             output_scale: None,
             retain: Some(ops::operand(&sum)?),
         };
-        ops::launch::<ModulatedRmsNorm>(&ModulatedRmsNormDescriptor::of(&args, self.eps)?, args)?;
+        ops::call::<ModulatedRmsNorm>(args)?;
         Ok((out, sum))
     }
 }
