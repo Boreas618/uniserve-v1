@@ -1412,11 +1412,12 @@ impl Scheduler {
     /// beyond the region's `available`, less the region's retiring units, which come back once
     /// the batches that may read them end, are relieved in this order until covered: draft
     /// tables of idle requests, admissions under way, the policy's victims (a running request
-    /// ends as migratable, but `id` itself while it runs alone, an unpinned cached block or
-    /// encoder output that lies in the region is evicted by key); and when the policy named no
-    /// request and every running token request is short, the latest of the lowest priority is
-    /// preempted. A short state region, one checkpoint a unit, is stated to the policy as
-    /// `StateUnits`, which no page relieves. The request then waits for the region's `available`
+    /// ends as migratable, but `id` itself while it runs alone; a block of the shortage's blocks,
+    /// the region's cached blocks no request holds, is evicted by key until the region has room);
+    /// and when the policy named no request and every running token request is short, the latest
+    /// of the lowest priority is preempted. A short state region, one checkpoint a unit, is
+    /// stated to the policy as `StateUnits` with its checkpoints no request holds. The request
+    /// then waits for the region's `available`
     /// word to show the units it needs, and asks again; until its blocks arrive it is not
     /// scheduled.
     pub(super) fn preempt(&mut self, id: RequestId, region: u8) {
