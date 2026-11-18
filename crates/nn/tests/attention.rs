@@ -793,7 +793,10 @@ fn the_cache_writes_key_the_plane_type_and_the_reads_key_the_phase() {
     let converted = paged_launches(Phase::Prefill, 8, DType::F16);
     assert_eq!(converted[0], ("kv_write", "kv_write".to_owned()));
     assert_eq!(converted.len(), 2);
-    assert_eq!(converted[1], ("paged_attention", "paged_attention".to_owned()));
+    assert_eq!(
+        converted[1],
+        ("paged_attention", "paged_attention".to_owned())
+    );
 
     // An E4M3 cache is the quantizing write, one launch per plane, and another attention
     // kernel.
@@ -1287,7 +1290,10 @@ fn a_paged_forward_writes_its_layers_planes_then_reads_them() {
     let forward = || attention.forward_paged(&hidden, Some((&cos, &sin)), &batch, &cache, 0);
     let (out, Recording { launches, .. }) = record(&[Split::new(2, 1).unwrap()], forward);
     assert_eq!(out.unwrap().dims(), [tokens, HIDDEN]);
-    assert_eq!(launches[5], ("paged_attention", "paged_attention".to_owned()));
+    assert_eq!(
+        launches[5],
+        ("paged_attention", "paged_attention".to_owned())
+    );
 
     let (alone, _) = record(&[], forward);
     assert!(alone.unwrap_err().to_string().contains("no group"));
@@ -1341,7 +1347,9 @@ fn a_sequence_split_member_attends_its_heads_of_every_row_and_returns_its_own_ro
             "{launches:?}"
         );
         assert!(
-            launches.iter().any(|(operator, _)| *operator == "paged_attention"),
+            launches
+                .iter()
+                .any(|(operator, _)| *operator == "paged_attention"),
             "{launches:?}"
         );
 
