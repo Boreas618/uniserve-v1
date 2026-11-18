@@ -27,15 +27,16 @@ use super::{Request, RequestStatus, Scheduler, WorkerGroup, monotonic_nanos};
 ///
 /// - `state`: a request admitting (`WaitingForRemoteKvs` in the waiting queue) still waits; one
 ///   waiting for its transfer runs. `waiting_transfer` is `WaitingForRemoteKvs`.
-/// - `phase`: the first phase the request is ready for; `next_tokens` what that call takes from
-///   the step (one for a decode, one and its drafts for a verification, nothing for a prefill
-///   chunk, which the policy sizes, or a media call).
+/// - `phase`: the first phase the request is ready for, none for a token call the step cannot
+///   form for want of its blocks or its consumer's window ([`Request::callable`]); `next_tokens`
+///   what that call takes from the step (one for a decode, one and its drafts for a
+///   verification, nothing for a prefill chunk, which the policy sizes, or a media call).
 /// - Token counts: `prompt_tokens` is the prompt the request was submitted with, which its usage
 ///   charges; `prefill_tokens` the prompt it computes (a resumed request's generated tokens
 ///   included); `generated_tokens` every token it generated, on this engine and before;
 ///   `prefilled_tokens` where its next prompt chunk starts; `cached_pages` the blocks its cache
 ///   groups' tables hold; `refill_tokens` the draft cache's gap a refill can close, when one
-///   is ready and can be given its blocks ([`refill_writable`]), which a step of `tokens`
+///   is ready and its blocks are held ([`refill_writable`]), which a step of `tokens`
 ///   tokens at most sizes its next chunk by; with `tokens` `None` no refill is offered.
 /// - `admitted_at` is the request's arrival once it is admitted: the row keeps no admission
 ///   instant, and arrival orders admitted requests as admission does but where the queue put a
@@ -62,9 +63,16 @@ pub(super) fn view(request: &Request, groups: &[WorkerGroup], tokens: Option<u32
         RequestStatus::WaitingForRemoteKvs | RequestStatus::Running => Standing::Running,
         RequestStatus::Finished => Standing::Finished,
     };
+    // A token call the step cannot form is not stated: a policy that gave the step to it, as the
+    // `arrival` policy gives a step to the prompt chunks it is told of and to nothing else, or
+    // spent the step's calls on it, would form no batch while the requests that are ready wait
+    // (`Request::callable`). A refill is offered apart (`refill_tokens`).
     let phase = match request.status {
         RequestStatus::Finished => None,
-        _ => request.ready_phases(groups).next(),
+        _ => request
+            .ready_phases(groups)
+            .next()
+            .filter(|&phase| !super::request::writes_tokens(phase) || request.callable),
     };
     let next_tokens = match phase {
         Some(Phase::Decode) => 1,
@@ -140,14 +148,13 @@ pub(super) fn view_of(request: &Request, groups: &[WorkerGroup]) -> RequestView 
     view(request, groups, None)
 }
 
-/// Whether the scheduler can form `request`'s refill once the blocks it asked for arrive (SD
-/// §3.4, §3.6, §7.1): the refill starts at the draft cache's end, and its draft table holds or
-/// has asked for every block of its next chunk, which a step of `tokens` tokens sizes as
-/// `Scheduler::charge` and `allocate_ahead` do. Draft blocks take only the units the regions
-/// have free, so a table given up under a shortage, or one whose next chunk lies beyond what it
-/// was given, asks for nothing until units are free: a refill offered then could not be formed,
-/// and a policy that runs a refill as the only work of its step would form nothing while the
-/// shortage lasts. A drafter that keeps no cache of its own writes no draft block.
+/// Whether the scheduler can form `request`'s refill now (SD §3.4, §3.6, §7.1): the refill
+/// starts at the draft cache's end, and its draft table holds every block of its next chunk,
+/// which a step of `tokens` tokens sizes as `Scheduler::charge` and `allocate_ahead` do. A refill
+/// offered before its blocks arrive could not be formed, and a policy that runs a refill as the
+/// only work of its request and of its step would form nothing until they did; so would one
+/// offered under a shortage, since draft blocks take only the units the regions have free. A
+/// drafter that keeps no cache of its own writes no draft block.
 fn refill_writable(request: &Request, groups: &[WorkerGroup], tokens: u32) -> bool {
     let placed = request.placement[Phase::Refill.index()];
     let Some(group) = groups.iter().find(|group| Some(group.id()) == placed) else {
@@ -168,12 +175,12 @@ fn refill_writable(request: &Request, groups: &[WorkerGroup], tokens: u32) -> bo
     let Some(draft) = shapes.iter().position(|(kind, _)| kind.is_draft()) else {
         return true;
     };
-    // Positions are logical block indices: the table covers the tokens before `asked` blocks.
+    // Positions are logical block indices: the table holds the tokens before `end` blocks.
     let block = shapes[draft].1;
     request
         .blocks
         .get(draft)
-        .is_some_and(|table| table.asked.saturating_mul(block) >= end)
+        .is_some_and(|table| table.end.saturating_mul(block) >= end)
 }
 
 /// The call a `place` decision is about: `request`'s first call of `phase` on a group.
@@ -440,6 +447,7 @@ pub(super) mod tests {
             draft_limit: 0,
             last_progress: now,
             dirty: false,
+            callable: true,
             path: None,
         }
     }

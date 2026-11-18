@@ -34,7 +34,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use proto::config::SchedulerConfig;
 use storage::Key;
-use storage::runtime::{self, Tier};
+use storage::runtime::{self, Completion, Tier};
 
 use super::events::Events;
 use super::{Budget, ENCODER_IDENTITIES, Error, WorkerGroup, agreed, differ};
@@ -97,8 +97,21 @@ pub(crate) struct Kv {
     bounds: Vec<Option<u32>>,
     /// Per region, the units an allocation of the scheduler can take: the buffer pool's word,
     /// less the units of the requests the scheduler has not seen answered, and with the units of
-    /// `order` beyond the head it installed ([`Kv::read_capacity`]).
+    /// `order` beyond the head it installed while its view of the region agrees with the buffer
+    /// pool's ([`Kv::read_capacity`]).
     available: Vec<u32>,
+    /// Per region, whether its view is stale: a request the scheduler asked within the region's
+    /// `available` was answered `Full`, so `order` holds blocks the buffer pool cannot evict for
+    /// this queue pair (blocks another queue pair evicted or pins, which no answer to this one
+    /// names). From then on, for the rest of the session, `available` is the buffer pool's word
+    /// alone and the whole order is installed, as far as a record holds it, so the word counts
+    /// every block of `order` the buffer pool can evict for it and none it cannot (SD §4.5 "A
+    /// stale view"). No answer shows such a block gone: an `Allocated` the free units served
+    /// says nothing of them.
+    stale: Vec<bool>,
+    /// Per region, the `Full` answers read in the step: what the step's trace states of the
+    /// stale view ([`Kv::observed`]).
+    fulls: Vec<u32>,
     /// Per region, the units of retired blocks the buffer pool reclaims once the batches that may
     /// read them have ended.
     retiring: Vec<u32>,
@@ -117,6 +130,9 @@ pub(crate) struct Kv {
     /// Per region, the numbers of the keys of the last `Victims` the scheduler submitted there:
     /// the head of `order` it installed.
     installed: Vec<Vec<u64>>,
+    /// Per region, the numbers of the keys of the last `Victims` the buffer pool answered there:
+    /// the head the buffer pool holds while a later `Victims` is unanswered.
+    answered: Vec<Vec<u64>>,
     /// The blocks a request gave up before the buffer pool answered their `Commit`, by
     /// [`Cached::id`] of the key: the last use each enters the eviction order with once its
     /// `Committed` is read, as `unpin` ranked it among its request's blocks then. An entry leaves
@@ -216,6 +232,8 @@ impl Kv {
             used,
             record,
             available: capacity.clone(),
+            stale: vec![false; count],
+            fulls: vec![0; count],
             capacity,
             bounds: vec![None; count],
             retiring: vec![0; count],
@@ -224,6 +242,7 @@ impl Kv {
             order: vec![BTreeSet::new(); count],
             ordered: vec![0; count],
             installed: vec![Vec::new(); count],
+            answered: vec![Vec::new(); count],
             given_up: HashMap::new(),
             committing: HashMap::new(),
             stores: vec![0; count],
@@ -447,17 +466,27 @@ impl Kv {
     }
 
     /// Sets each used region's `available` and `retiring` from the words last read
-    /// ([`Kv::set_words`]): `available` is the buffer pool's word raised by the units of `order`
-    /// beyond the installed head, which the buffer pool may evict once a later `Victims` names
-    /// them, and lowered by the units past the region's bound (its shrink's to take, so no
-    /// allocation holds units past the bound) and by `asked`, per region the units the
-    /// scheduler's requests not yet answered take, which the buffer pool's word may not show yet.
+    /// ([`Kv::set_words`]): `available` is the buffer pool's word raised, while the region's view
+    /// is not stale ([`Kv::judge_view`]), by the units of `order` beyond the installed head, which
+    /// the buffer pool may evict once a later `Victims` names them, lowered by the units of the
+    /// installed head that `order` no longer holds ([`Kv::left_head`]), and lowered by the units
+    /// past the region's bound (its shrink's to take, so no allocation holds units past the bound)
+    /// and by `asked`, per region the units the scheduler's requests not yet answered take, which
+    /// the buffer pool's word may not show yet.
     pub(crate) fn read_capacity(&mut self, asked: &[(usize, u32)]) {
         for at in 0..self.used.len() {
             let (_, region) = self.used[at];
             let [available, retiring, _] = self.words[region];
+            // A stale view counts nothing beyond the head: the units there may be blocks the
+            // buffer pool cannot evict for this queue pair.
+            let beyond = if self.stale[region] {
+                0
+            } else {
+                self.beyond_head(region)
+            };
             self.available[region] = available
-                .saturating_add(self.beyond_head(region))
+                .saturating_add(beyond)
+                .saturating_sub(self.left_head(region))
                 .saturating_sub(self.excess(region));
             self.retiring[region] = retiring;
         }
@@ -485,6 +514,91 @@ impl Kv {
         self.ordered.get(region).map_or(0, |units| {
             units.saturating_sub(head.fold(0, u32::saturating_add))
         })
+    }
+
+    /// What an answer shows of the scheduler's view of a region (SD §4.5 "A stale view"): a
+    /// `Full` to an `Allocate`, a `Load` or a `Clone`, which the scheduler asks only within the
+    /// region's `available`, shows that the view counted units the buffer pool cannot give this
+    /// queue pair, and the region's view is stale for the rest of the session. Every other
+    /// answer shows nothing of it.
+    pub(crate) fn judge_view(&mut self, (request, completion): (&runtime::Request, &Completion)) {
+        use runtime::Request as R;
+
+        let asked = matches!(
+            request,
+            R::Allocate { .. } | R::Load { .. } | R::Clone { .. }
+        );
+        if let (true, Completion::Full { region }) = (asked, completion)
+            && let Some(region) = self.region_index(*region)
+        {
+            self.stale[region] = true;
+            self.fulls[region] = self.fulls[region].saturating_add(1);
+        }
+    }
+
+    /// Whether the scheduler's view of region `region` (an index) is stale ([`Kv::judge_view`]).
+    pub(crate) fn stale(&self, region: usize) -> bool {
+        self.stale.get(region).copied().unwrap_or(false)
+    }
+
+    /// The step's view of each region it has capacity words of, as its trace states it
+    /// (`schedule::STEPS`): `index:available/word/stale/fulls` per region, where `available` is
+    /// what the step's allocations could take, `word` the buffer pool's `available` word as
+    /// read, `stale` 1 while the view is stale and `fulls` the `Full` answers read in the step.
+    /// Resets the count of `Full` answers for the next step.
+    pub(crate) fn observed(&mut self) -> String {
+        let regions: Vec<String> = self
+            .used
+            .iter()
+            .map(|&(_, region)| {
+                format!(
+                    "{region}:{}/{}/{}/{}",
+                    self.available[region],
+                    self.words[region][0],
+                    u8::from(self.stale[region]),
+                    self.fulls[region]
+                )
+            })
+            .collect();
+        self.fulls.fill(0);
+        regions.join(",")
+    }
+
+    /// The units of the head installed in region `region` (an index) that `order` no longer
+    /// holds: blocks a request of this scheduler pinned since, or that left `cache` (an answer
+    /// named them evicted, a `Listing` did not state them). The buffer pool's word counts those
+    /// it can still evict, such as a block another queue pair cached again under an evicted key,
+    /// and a `Victims` written ahead of the step's requests takes them out of the head. The head
+    /// the buffer pool holds is the last `Victims` it took: the one last submitted, or, while that
+    /// one is unanswered, the last answered; both are counted. A block that left `cache` is
+    /// counted as one unit.
+    pub(crate) fn left_head(&self, region: usize) -> u32 {
+        let (Some(order), Some(installed), Some(answered)) = (
+            self.order.get(region),
+            self.installed.get(region),
+            self.answered.get(region),
+        ) else {
+            return 0;
+        };
+        let heads: HashSet<u64> = installed.iter().chain(answered).copied().collect();
+        heads
+            .into_iter()
+            .map(|id| match self.cache.get(&id) {
+                Some(row) if order.contains(&(row.last_used, id)) => 0,
+                Some(row) => self.class_units(row.class, region).max(1),
+                None => 1,
+            })
+            .fold(0, u32::saturating_add)
+    }
+
+    /// The buffer pool answered a `Victims` of region `number` naming `keys`: the head it holds
+    /// until it takes a later one.
+    pub(crate) fn victims_answered(&mut self, number: u8, keys: &[Key]) {
+        if let Some(region) = self.region_index(number)
+            && let Some(answered) = self.answered.get_mut(region)
+        {
+            *answered = keys.iter().map(Cached::id).collect();
+        }
     }
 
     /// Bounds region `region` (an index) to `units` from here on, as the engine resized it.

@@ -55,6 +55,8 @@ arc-swap.workspace = true
 # (`nn::pipeline`).
 models.workspace = true
 nn.workspace = true
+# The scheduler's records in a case's output, filtered by `RUST_LOG`: its step trace.
+tracing-subscriber.workspace = true
 # The policy modules the scheduler's suite states as WebAssembly text.
 wasmtime = { workspace = true, features = ["wat"] }
 

@@ -374,6 +374,15 @@ impl Deployment {
     ///
     /// When the buffer pool refuses the layout or the scheduler refuses the deployment.
     pub(crate) fn build(self) -> Harness {
+        // The scheduler's records go to the case's output, filtered by `RUST_LOG`. With
+        // `engine::scheduler::steps=debug` they are its step trace, which
+        // `tools/verification/scheduler/scripts/steps.py` checks against the scheduler's model.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_ansi(false)
+            .with_test_writer()
+            .try_init();
+
         let layout = self.layout();
         let ids: Vec<GroupId> = (0..self.groups.len()).map(group_id).collect();
 
