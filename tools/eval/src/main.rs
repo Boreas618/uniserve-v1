@@ -4,9 +4,10 @@
 //! `run` measures the points a profile (`--config`, which the caller composes at
 //! use) selects, each into a bundle; `plan` and `list` show what a profile
 //! states; `compare` holds a GSM8K candidate to its reference; `check-change`,
-//! `check-faults` and `check-stop` compute the heavy cases' passes from bundles.
+//! `check-faults` and `check-stop` compute the heavy cases' passes from bundles,
+//! and `check-case` the bar under every case study.
 
-use eval::{bundle, check, compare, load, pipeline, server, spec, stops};
+use eval::{bundle, case, check, compare, load, pipeline, server, spec, stops};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -94,6 +95,31 @@ enum Command {
         replay: PathBuf,
         #[arg(long)]
         result: Option<PathBuf>,
+    },
+    /// The bar under every case study of a timeline run against its control:
+    /// writes `result.md` and `case.json` (every stream's longest gap) into the
+    /// run's bundle and prints the report without the streams. Exits 2 when an
+    /// item fails.
+    CheckCase {
+        run: PathBuf,
+        #[arg(long)]
+        control: PathBuf,
+        /// The control of a configuration a change moves to, as `NAME=PATH`.
+        #[arg(long = "control-of", value_parser = named_path)]
+        control_of: Vec<(String, PathBuf)>,
+        /// Marked change windows: JSON lines `{"name", "start", "end"}` in
+        /// wall-clock seconds.
+        #[arg(long)]
+        windows: Option<PathBuf>,
+        /// The buffer pool's check-failure counter in `server_metrics.json`.
+        #[arg(long)]
+        check_metric: Option<String>,
+        /// The goodput's time-to-first-token target, in milliseconds.
+        #[arg(long, requires = "tpot_ms")]
+        ttft_ms: Option<f64>,
+        /// The goodput's time-per-output-token target, in milliseconds.
+        #[arg(long, requires = "ttft_ms")]
+        tpot_ms: Option<f64>,
     },
     /// Case E6's pass of a timeline run of faults against its rows served alone.
     CheckFaults {
@@ -293,6 +319,50 @@ async fn dispatch(command: Command) -> Result<ExitCode> {
                 check::render_change,
                 "check-change",
             )
+        }
+        Command::CheckCase {
+            run,
+            control,
+            control_of,
+            windows,
+            check_metric,
+            ttft_ms,
+            tpot_ms,
+        } => {
+            let controls: BTreeMap<String, PathBuf> = control_of.iter().cloned().collect();
+            anyhow::ensure!(
+                controls.len() == control_of.len(),
+                "a configuration has one control"
+            );
+            let options = case::Options {
+                control,
+                controls,
+                windows,
+                check_metric,
+                ttft_ms,
+                tpot_ms,
+            };
+            let mut report = match case::case_report(&run, &options) {
+                Ok(report) => report,
+                Err(error) => {
+                    eprintln!("uniserve-eval check-case: {error:#}");
+                    return Ok(ExitCode::from(1));
+                }
+            };
+            std::fs::write(run.join("result.md"), case::render(&report))?;
+            std::fs::write(
+                run.join("case.json"),
+                serde_json::to_string_pretty(&bundle::sorted(&report))?,
+            )?;
+            if let Some(report) = report.as_object_mut() {
+                report.remove("streams");
+            }
+            println!("{}", serde_json::to_string(&bundle::sorted(&report))?);
+            Ok(if report["pass"] == true {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
         }
         Command::CheckFaults {
             run,

@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod bundle;
+pub mod case;
 pub mod check;
 pub mod compare;
 pub mod dataset;

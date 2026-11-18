@@ -222,6 +222,7 @@ fn hub_file(repository: &str, file: &str, revision: Option<&str>) -> Result<Path
 /// The optional fields a JSON Lines row may carry beside `id` and `prompt`.
 const JSONL_OPTIONAL: &[&str] = &[
     "messages",
+    "tools",
     "prompt_len",
     "output_len",
     "max_tokens",
