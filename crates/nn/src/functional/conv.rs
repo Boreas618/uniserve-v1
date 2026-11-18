@@ -31,7 +31,7 @@
 //! ([`frame_norm_pad`](super::frame_norm_pad)).
 
 pub use ops::conv::ProductPrecision;
-use ops::conv::{Args, Conv, Descriptor};
+use ops::conv::{Args, Conv};
 use ops::frame::is_channels_last;
 use tensor::{DType, Device, Tensor};
 
@@ -357,14 +357,19 @@ impl Fused for ConvolveCall<'_> {
             ops::empty(out, x.dtype())?
         };
 
-        let args = Args {
+        let [stride, padding, dilation] = window;
+        ops::call::<Conv>(Args {
             input: ops::operand(&input)?,
             weight: ops::operand(&weight)?,
             bias: bias.map(ops::operand).transpose()?,
             out: ops::operand(&result)?,
-        };
-        let descriptor = Descriptor::of(&args, transposed, window, groups, precision)?;
-        ops::launch::<Conv>(&descriptor, args)?;
+            transposed,
+            stride,
+            padding,
+            dilation,
+            groups,
+            precision,
+        })?;
         Ok(result)
     }
 }

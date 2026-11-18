@@ -13,11 +13,7 @@
 //! ([`causal_pad`](super::causal_pad)), so the second launch writes all three steps: two reads of
 //! the frame where the composition makes five.
 
-use ops::descriptor::Float;
-use ops::frame::{
-    FrameMoments, FrameMomentsArgs, FrameMomentsDescriptor, FrameNormPad, FrameNormPadArgs,
-    FrameNormPadDescriptor, frame_reduction_class,
-};
+use ops::frame::{FrameMoments, FrameMomentsArgs, FrameNormPad, FrameNormPadArgs};
 use tensor::{DType, Device, Tensor};
 
 use super::conv::{Padding, causal_pad, packed};
@@ -183,8 +179,6 @@ impl Fused for FrameNormPadCall<'_> {
         } = self;
         let (batches, channels, frames, height, width) = x.dims5()?;
         let group_count = groups as usize;
-        let group_channels = channels / group_count;
-        let pixels = height * width;
 
         let [top, bottom, left, right] = spatial;
         let values = packed(x)?;
@@ -202,45 +196,26 @@ impl Fused for FrameNormPadCall<'_> {
             DType::F32,
         )?;
 
-        // Both launches take the same reduction: a group's channels by a frame's pixels,
-        // padded to the power of two the kernel's tolerance is stated for.
-        let reduction = frame_reduction_class(group_channels as u64, pixels as u64);
-
-        ops::launch::<FrameMoments>(
-            &FrameMomentsDescriptor {
-                dtype: x.dtype(),
-                reduction,
-                epsilon: Float::from(eps),
-            },
-            FrameMomentsArgs {
-                values: ops::operand(&values)?,
-                mean: ops::operand(&mean)?,
-                rstd: ops::operand(&rstd)?,
-                groups: u64::from(groups),
-            },
-        )?;
-        ops::launch::<FrameNormPad>(
-            &FrameNormPadDescriptor {
-                dtype: x.dtype(),
-                reduction,
-                channels_last: false,
-                centered: affine.is_none(),
-                single_pixel: pixels == 1,
-            },
-            FrameNormPadArgs {
-                values: ops::operand(&values)?,
-                mean: ops::operand(&mean)?,
-                rstd: ops::operand(&rstd)?,
-                weight: affine.map(|(weight, _)| ops::operand(weight)).transpose()?,
-                bias: affine.map(|(_, bias)| ops::operand(bias)).transpose()?,
-                out: ops::operand(&out)?,
-                groups: u64::from(groups),
-                top: top as u64,
-                left: left as u64,
-                front: front as u64,
-                reflect: padding == Padding::Reflect,
-            },
-        )?;
+        ops::call::<FrameMoments>(FrameMomentsArgs {
+            values: ops::operand(&values)?,
+            mean: ops::operand(&mean)?,
+            rstd: ops::operand(&rstd)?,
+            groups: u64::from(groups),
+            eps,
+        })?;
+        ops::call::<FrameNormPad>(FrameNormPadArgs {
+            values: ops::operand(&values)?,
+            mean: ops::operand(&mean)?,
+            rstd: ops::operand(&rstd)?,
+            weight: affine.map(|(weight, _)| ops::operand(weight)).transpose()?,
+            bias: affine.map(|(_, bias)| ops::operand(bias)).transpose()?,
+            out: ops::operand(&out)?,
+            groups: u64::from(groups),
+            top: top as u64,
+            left: left as u64,
+            front: front as u64,
+            reflect: padding == Padding::Reflect,
+        })?;
         Ok(out)
     }
 }

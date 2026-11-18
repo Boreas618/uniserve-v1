@@ -19,7 +19,7 @@ use cbindgen::{Builder, Config, DocumentationStyle, ItemType, Language, RenameRu
 use expect_test::{ExpectFile, expect_file};
 
 use ops::abi::Layout;
-use ops::{attention, conv, fp4, frame, gemm, kernel, moe};
+use ops::{attention, fp4, gemm, kernel, moe};
 
 /// The committed header `$name`: a file of the kernel-source library in this crate's tree,
 /// named from the crate's directory so the comparison reads this tree's file wherever the
@@ -255,10 +255,10 @@ fn headers() -> Vec<Header> {
         .structure::<kernel::LoadCall>("uniserve_load_call"),
         Header::new(
             committed!("uniserve_conv.h"),
-            "../ops/src/conv.rs",
-            "The call structure of `conv`'s packages",
+            "src/conv/mod.rs",
+            "The call structure of `conv`'s cuDNN kernel",
         )
-        .structure::<conv::Call>("uniserve_conv_call"),
+        .structure::<crate::conv::Call>("uniserve_conv_call"),
         Header::new(
             committed!("uniserve_gemm.h"),
             "../ops/src/gemm.rs",
@@ -276,16 +276,17 @@ fn headers() -> Vec<Header> {
         .structure::<fp4::Call>("uniserve_nvfp4_gemm_call"),
         Header::new(
             committed!("uniserve_frame_moments.h"),
-            "../ops/src/frame.rs",
-            "The call structure of `frame_moments`'s packages",
+            "src/frame/mod.rs",
+            "The call structure of `frame_moments`'s native kernel",
         )
-        .structure::<frame::FrameMomentsCall>("uniserve_frame_moments_call"),
+        .structure::<crate::frame::FrameMomentsCall>("uniserve_frame_moments_call"),
         Header::new(
             committed!("uniserve_frame_norm_pad.h"),
-            "../ops/src/frame.rs",
-            "The call structure of `frame_norm_pad`'s packages, and the normalizations it numbers",
+            "src/frame/mod.rs",
+            "The call structure of `frame_norm_pad`'s native kernel, and the normalizations it \
+             numbers",
         )
-        .structure::<frame::FrameNormPadCall>("uniserve_frame_norm_pad_call")
+        .structure::<crate::frame::FrameNormPadCall>("uniserve_frame_norm_pad_call")
         .item("Normalization", "uniserve_normalization"),
         Header::new(
             committed!("uniserve_paged_attention.h"),
