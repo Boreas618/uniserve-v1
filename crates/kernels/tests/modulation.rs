@@ -6,6 +6,9 @@
 //! the mean square's FP32 sum is added in another order, so a value is held to the reference
 //! within a few BF16 roundings of itself.
 
+// The checks unwrap; clippy's test detection needs the crate to say it is a test crate.
+#![cfg(test)]
+
 mod support;
 
 use nn::{DType, Device, Tensor};

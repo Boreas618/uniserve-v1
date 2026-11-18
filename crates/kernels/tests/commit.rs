@@ -1,6 +1,9 @@
 //! The commit's kernel on the device: one step's rows of every mode leave the slots' state as the
 //! CPU's computation of the same commit does, element for element.
 
+// The checks unwrap; clippy's test detection needs the crate to say it is a test crate.
+#![cfg(test)]
+
 mod support;
 
 use nn::{Device, Tensor};

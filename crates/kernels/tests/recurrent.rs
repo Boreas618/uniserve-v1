@@ -2,6 +2,9 @@
 //! recurrent walk and its chunked form, against the CPU's computation of the same functions over
 //! the same slots, checkpoints and trail.
 
+// The checks unwrap; clippy's test detection needs the crate to say it is a test crate.
+#![cfg(test)]
+
 mod support;
 
 use nn::{DType, Device, NO_SLOT, Phase, RecurrentState, Tensor, TokenBatch};
@@ -30,10 +33,13 @@ fn column(values: &[u32]) -> Tensor {
     Tensor::from_slice(values, values.len(), &Device::Cpu).unwrap()
 }
 
+/// A batch's state rows: their packed offsets, lengths, slots and checkpoints.
+type Rows<'a> = [&'a [u32]; 4];
+
 /// The CPU state of one layer over [`SLOTS`] slots: the rows' offsets, lengths, slots and
 /// checkpoints, the window and the matrix fields with the slots' prior contents, and a trail of
 /// `trail` tokens when the batch keeps one.
-fn state(rows: [&[u32]; 4], trail: Option<usize>) -> RecurrentState {
+fn state(rows: Rows<'_>, trail: Option<usize>) -> RecurrentState {
     let fields = |leading: usize, phase: f32| {
         vec![
             values(
@@ -152,7 +158,7 @@ fn the_convolution_continues_each_row_as_the_cpu_does() {
     // Seven tokens: a row of three that starts its sequence in slot 1 and keeps a checkpoint
     // after its second token, a row of two that continues slot 0, a padding row of one, and the
     // bucket's last token, which no row names; the batch keeps a trail.
-    let rows: [&[u32]; 4] = [&[0, 3, 5, 6], &[3, 9, 1], &[1, 0, NO_SLOT], &[2, 0, 0]];
+    let rows: Rows<'_> = [&[0, 3, 5, 6], &[3, 9, 1], &[1, 0, NO_SLOT], &[2, 0, 0]];
     let tokens = 7;
     let x = values(tokens * CHANNELS, 2.0, (tokens, CHANNELS));
     let weight = values(CHANNELS * WIDTH, 3.0, (CHANNELS, WIDTH));
@@ -217,7 +223,7 @@ fn the_rule_walks_a_decode_and_solves_a_prefill_as_the_cpu_does() {
     // A decode of three rows of one or two tokens, one of them padding, keeping a trail; and a
     // prefill of a row of 70 tokens from the start of its sequence, checkpointed at the page
     // boundary 64, and a row of 10 continuing slot 0 at position 64.
-    let cases: [(Phase, [&[u32]; 4], Option<usize>, f32); 2] = [
+    let cases: [(Phase, Rows<'_>, Option<usize>, f32); 2] = [
         (
             Phase::Decode,
             [&[0, 2, 3, 4], &[6, 1, 9], &[1, 0, NO_SLOT], &[0, 0, 0]],

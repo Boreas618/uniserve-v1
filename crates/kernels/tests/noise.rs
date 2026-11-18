@@ -4,6 +4,9 @@
 //! Philox is integer arithmetic; the normal's logarithm, square root and angle are the device
 //! library's, so a value is held to the reference within four FP32 roundings of itself.
 
+// The checks unwrap; clippy's test detection needs the crate to say it is a test crate.
+#![cfg(test)]
+
 mod support;
 
 use nn::{DType, Device, Tensor};
@@ -15,12 +18,16 @@ use nn::{DType, Device, Tensor};
 fn within(got: &Tensor, expected: &Tensor) -> bool {
     let read = |tensor: &Tensor| tensor.flatten_all().unwrap().to_vec1::<f32>().unwrap();
     let expected = read(expected);
-    let largest = expected.iter().fold(0.0_f32, |largest, value| largest.max(value.abs()));
+    let largest = expected
+        .iter()
+        .fold(0.0_f32, |largest, value| largest.max(value.abs()));
     let bound = 4.0 * f32::EPSILON / 2.0 * largest;
     let worst = read(got)
         .iter()
         .zip(&expected)
-        .fold(0.0_f32, |worst, (got, expected)| worst.max((got - expected).abs()));
+        .fold(0.0_f32, |worst, (got, expected)| {
+            worst.max((got - expected).abs())
+        });
     worst <= bound
 }
 
