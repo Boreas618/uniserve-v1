@@ -1395,17 +1395,17 @@ pub trait CausalLm {
     /// through [`Self::embed_input_ids`], [`Self::forward`] and [`Self::compute_logits`]: the
     /// batch's token ids `ids` in, the last hidden states and each logits row's chosen token
     /// out. The model chooses its tokens with `sample`, which execution supplies over `sampling`,
-    /// the batch's sampling parameters, and the rows of [`TokenBatch::logits_rows`]. `None` for a
-    /// model of the three methods.
+    /// the batch's sampling parameters, and the rows of [`TokenBatch::logits_rows`]; `state` is
+    /// the recurrent state of a model that keeps one ([`crate::family::TextModel::state_layers`]).
+    /// `None` for a model of the three methods.
     fn step(
         &self,
         batch: &TokenBatch,
-        ids: &Tensor,
-        sampling: &Tensor,
-        cache: &[KvCache],
+        (ids, sampling): (&Tensor, &Tensor),
+        (cache, state): (&[KvCache], Option<&RecurrentState>),
         sample: &mut dyn FnMut(&Tensor) -> Result<Tensor>,
     ) -> Option<Result<(Tensor, Tensor)>> {
-        let _ = (batch, ids, sampling, cache, sample);
+        let _ = (batch, ids, sampling, cache, state, sample);
         None
     }
 
