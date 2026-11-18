@@ -1704,9 +1704,9 @@ mod tests {
         let shortage = Shortage {
             kind: Storage::KvUnits,
             need: BLOCKS,
+            blocks: scheduler.kv.blocks(0, BLOCKS as u32),
         };
         let victims = scheduler.policy.preempt(&shortage).unwrap();
-            blocks: scheduler.kv.blocks(0, BLOCKS as u32),
         assert!(
             !victims
                 .iter()
@@ -1779,9 +1779,9 @@ mod tests {
         let shortage = Shortage {
             kind: Storage::KvUnits,
             need: 16,
+            blocks: scheduler.kv.blocks(0, 16),
         };
         let victims: Vec<u64> = scheduler
-            blocks: scheduler.kv.blocks(0, 16),
             .policy
             .preempt(&shortage)
             .unwrap()
