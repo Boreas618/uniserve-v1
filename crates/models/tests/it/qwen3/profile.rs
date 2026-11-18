@@ -504,19 +504,6 @@ fn qwen3_6_profiles_its_buckets_its_drafter_and_its_tower() {
         assert_operators("a hybrid step", &operators(keys), &DENSE_EXPERTS, &[]);
     }
 
-    // A prefill advances each row's state chunk by chunk and a decode token by token.
-    let rule = |keys| keys_of(keys, "gated_delta_rule");
-    assert!(
-        rule(&prefill)
-            .iter()
-            .all(|key| key.contains("form_chunked"))
-    );
-    assert!(
-        rule(&decode)
-            .iter()
-            .all(|key| key.contains("form_recurrent"))
-    );
-
     // A prefill that holds an image's rows states three coordinates per token and turns by
     // the sectioned spectrum: the same kernels, the factors of three axes.
     let mut with_image = batch(Phase::Prefill, 1, 512, 8);

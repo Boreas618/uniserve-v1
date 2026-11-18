@@ -47,8 +47,8 @@ use std::ops::Range;
 
 pub use ops::recurrent::StateAxes;
 use ops::recurrent::{
-    CausalConv1d, CausalConv1dArgs, CausalConv1dDescriptor, DELTA_RULE_CHUNK, Form, GatedDeltaRule,
-    GatedDeltaRuleArgs, GatedDeltaRuleDescriptor, RequestSlots, RowColumns, Trail,
+    CausalConv1d, CausalConv1dArgs, DELTA_RULE_CHUNK, Form, GatedDeltaRule, GatedDeltaRuleArgs,
+    RequestSlots, RowColumns,
 };
 use proto::module::Phase;
 use tensor::{D, DType, Device, Tensor};
@@ -152,11 +152,8 @@ fn row_columns(state: &RecurrentState) -> Result<RowColumns> {
 }
 
 /// The trail argument of a launch.
-fn trail_operand(trail: Option<&Tensor>) -> Result<Option<Trail>> {
-    Ok(trail
-        .map(ops::operand)
-        .transpose()?
-        .map(|bank| Trail { bank }))
+fn trail_operand(trail: Option<&Tensor>) -> Result<Option<ops::Operand>> {
+    Ok(trail.map(ops::operand).transpose()?)
 }
 
 /// The values of `column`, a U32 index column of a CPU state.
@@ -396,20 +393,18 @@ pub fn causal_conv1d(
         x,
         weight,
         form: (dilation, activation, stepwise),
-        window,
         state,
         buffers: (live, checkpoint, trail),
     })
 }
 
 /// A checked call of [`causal_conv1d`]: `form` is the taps' dilation, whether the sum is
-/// activated and whether the window is left for a step that chooses, `window` the rows of a
-/// slot's window, and `buffers` the field's live, checkpoint and trail buffers.
+/// activated and whether the window is left for a step that chooses, and `buffers` the field's
+/// live, checkpoint and trail buffers.
 struct CausalConv1dCall<'t> {
     x: &'t Tensor,
     weight: &'t Tensor,
     form: (u32, bool, bool),
-    window: usize,
     state: &'t RecurrentState,
     buffers: (&'t Tensor, &'t Tensor, Option<&'t Tensor>),
 }
@@ -442,35 +437,25 @@ impl Fused for CausalConv1dCall<'_> {
             x,
             weight,
             form: (dilation, activation, stepwise),
-            window,
             state,
             buffers: (live, checkpoint, trail),
         } = self;
         let (tokens, channels) = x.dims2()?;
-        let width = weight.dims()[1];
 
         let out = ops::empty((tokens, channels), x.dtype())?;
-        ops::launch::<CausalConv1d>(
-            &CausalConv1dDescriptor::new(
-                x.dtype(),
-                channels as u32,
-                width as u32,
-                dilation,
-                activation,
-                window as u32,
-                stepwise,
-            ),
-            CausalConv1dArgs {
-                x: ops::operand(x)?,
-                weight: ops::operand(weight)?,
-                out: ops::operand(&out)?,
-                rows: row_columns(state)?,
-                state: ops::operand(live)?,
-                checkpoint: ops::operand(checkpoint)?,
-                trail: trail_operand(trail)?,
-                slots: slots_operand(state.verify.as_ref())?,
-            },
-        )?;
+        ops::call::<CausalConv1d>(CausalConv1dArgs {
+            x: ops::operand(x)?,
+            weight: ops::operand(weight)?,
+            out: ops::operand(&out)?,
+            rows: row_columns(state)?,
+            state: ops::operand(live)?,
+            checkpoint: ops::operand(checkpoint)?,
+            trail: trail_operand(trail)?,
+            slots: slots_operand(state.verify.as_ref())?,
+            dilation,
+            activation,
+            stepwise,
+        })?;
         Ok(out)
     }
 }
@@ -804,8 +789,10 @@ impl Fused for GatedDeltaRuleCall<'_> {
             trail: trail_operand(trail)?,
             out: ops::operand(&out)?,
             slots: slots_operand(state.verify.as_ref())?,
+            form,
+            axes,
         };
-        ops::launch::<GatedDeltaRule>(&GatedDeltaRuleDescriptor::of(&args, form, axes)?, args)?;
+        ops::call::<GatedDeltaRule>(args)?;
         Ok(out)
     }
 }
