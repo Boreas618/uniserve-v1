@@ -17,18 +17,18 @@ A program is one block of ``QUERIES`` query tiles of one head: it holds their
 rows and walks the key tiles ``KEY_TILES`` at a time as one matrix step of
 Triton's ``tf32x3`` product, at an eighth of the time of the FP32 step. Its
 three TF32 passes keep each product within ``(20 + 2⁻⁷)·2⁻²⁴`` of exact rather
-than FP32's ``2⁻²⁴``, an excess the operator's tolerance counts
-(``ops::tolerance::tf32x3``). A key row is read once per block of queries. The
-destination is the contiguous ``[heads, query tiles, key tiles]`` matrix the
-selection reads, which the operator requires and nothing else may be.
+than FP32's ``2⁻²⁴``, an excess a comparison's bound counts. A key row is read
+once per block of queries. The destination is the contiguous
+``[heads, query tiles, key tiles]`` matrix the selection reads, which the
+operator requires and nothing else may be.
 """
 
 import triton
 import triton.language as tl
 from uniserve_kernels import dependent_launch
 
-#: Key tiles one program reduces per step. It is a register tile, not a descriptor field: the
-#: contraction is the descriptor's `width`, and how many keys a step holds changes no result.
+#: Key tiles one program reduces per step. It is a register tile: the contraction is
+#: `WIDTH`, and how many keys a step holds changes no result.
 KEY_BLOCK = tl.constexpr(16)
 
 
@@ -47,7 +47,7 @@ def _vsa_scores_kernel(
 ):
     """Write ``QUERIES`` (head, query tile) rows of scores.
 
-    ``WIDTH`` is the contraction and ``BLOCK`` the lanes it uses, both the descriptor's; ``KEY_TILES``
+    ``WIDTH`` is the contraction and ``BLOCK`` the lanes it uses, both compiled in; ``KEY_TILES``
     is the key tiles one step reduces and ``QUERIES`` the query tiles a program holds.
     ``query_tiles`` and ``key_tiles`` are the launch's words: the grid names the block of query tiles
     and the head.

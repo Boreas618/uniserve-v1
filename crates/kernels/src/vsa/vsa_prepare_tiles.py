@@ -9,7 +9,7 @@ means of the stored rows to the contiguous ``[tiles, heads, width]`` pooled
 outputs, in the summation order of
 ``rows.view(tiles, tile, heads, width).sum(1, dtype=torch.float32)``.
 
-The routine that normalizes and rotates a row block travels with this package
+The routine that normalizes and rotates a row block travels with this source
 because it is the arithmetic the operator must reproduce: the word-level
 rounding of the stepwise path, not a formula. Both parts import nothing but
 Triton: the launch-time wrappers, their operand checks and their torch types

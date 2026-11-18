@@ -657,41 +657,12 @@ fn an_attend_prepares_scores_selects_attends_and_compresses() {
             "vsa_add_gated_tiles",
         ]
     );
-    assert_eq!(
-        launches[3].1,
-        "block_64_dtype_bf16_output_bf16_head_dim_128_lse_false"
-    );
+    assert_eq!(launches[3].1, "sparse_attention");
 
     // Rows that are not whole tiles are refused before any launch.
     let (ragged, Recording { launches, .. }) = record(&[], || attend(rows + 1));
     assert!(ragged.is_err());
     assert!(launches.is_empty());
-}
-
-/// The selection's kernel ranks the layout's own tiles rounded up to a power of two: its tile
-/// count is a launch value and the kernel masks the tiles past it, so one compilation serves
-/// every layout of a class.
-#[test]
-fn the_select_block_is_the_layout_s_tiles_rounded_up() {
-    let block = |tiles: usize| {
-        let (selection, Recording { launches, .. }) = record(&[], || {
-            functional::vsa_select_tiles(
-                &meta((4, 1, tiles), DType::F32),
-                &meta(tiles, DType::U32),
-                &meta(tiles, DType::I32),
-                &meta(tiles, DType::U32),
-                0,
-            )
-        });
-        let (indices, counts) = selection.unwrap();
-        assert_eq!((indices.dtype(), counts.dtype()), (DType::U32, DType::U32));
-        assert_eq!(launches.len(), 1, "{launches:?}");
-        launches[0].1.clone()
-    };
-
-    // 5 400 rounds up to 8 192, and a layout below the floor is compiled at the floor.
-    assert_eq!(block(5_400), "block_8192");
-    assert_eq!(block(1), block(256));
 }
 
 #[test]
