@@ -19,7 +19,7 @@ use cbindgen::{Builder, Config, DocumentationStyle, ItemType, Language, RenameRu
 use expect_test::{ExpectFile, expect_file};
 
 use ops::abi::Layout;
-use ops::{attention, fp4, gemm, kernel, moe};
+use ops::{attention, kernel, moe};
 
 /// The committed header `$name`: a file of the kernel-source library in this crate's tree,
 /// named from the crate's directory so the comparison reads this tree's file wherever the
