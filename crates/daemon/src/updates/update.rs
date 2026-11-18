@@ -1252,6 +1252,15 @@ impl Update {
             return;
         };
         self.nodes[node].launch = launch;
+        // The update commands the engine at its new launch generation from now on: its growth
+        // into what the targets' release frees among the first. The owner's notice of its start
+        // may not have reached the processes yet, which would drop those commands.
+        processes.adopt(
+            &self.nodes[node].host,
+            &self.group,
+            self.nodes[node].rank,
+            launch,
+        );
         // A relaunched scheduler node is its world's at its new launch generation: what the
         // update sends the world from now on reaches it there.
         for other in &mut self.nodes {
