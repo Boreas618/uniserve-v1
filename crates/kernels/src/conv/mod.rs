@@ -272,7 +272,11 @@ fn check(args: &Args) -> Result<usize> {
         ("dilation", args.dilation, 1),
         ("padding", args.padding, 0),
     ] {
-        if values.iter().take(rank).any(|&value| value < least || value > i32::MAX as u32) {
+        if values
+            .iter()
+            .take(rank)
+            .any(|&value| value < least || value > i32::MAX as u32)
+        {
             return Err(Error::argument(
                 NAME,
                 format!("a {name} of {values:?} along {rank} axes"),
@@ -359,7 +363,11 @@ impl Kernel<Conv> for Cudnn {
             channels_last: i32::from(channels_last(&args.input)),
             error: [0; MESSAGE],
         };
-        compute::launch(&module, LaunchGrid::linear(1)?, &mut [Arg::Native(&mut call)])
+        compute::launch(
+            &module,
+            LaunchGrid::linear(1)?,
+            &mut [Arg::Native(&mut call)],
+        )
     }
 }
 
@@ -412,7 +420,10 @@ mod tests {
     #[test]
     fn a_channels_last_input_refuses_a_channel_first_output() {
         let shape = [1, 4, 2, 2, 2];
-        let args = volume(stored_last(&shape), view(&[1, 8, 2, 2, 2], &[64, 8, 4, 2, 1]));
+        let args = volume(
+            stored_last(&shape),
+            view(&[1, 8, 2, 2, 2], &[64, 8, 4, 2, 1]),
+        );
         assert!(
             refusal(&args).contains("the out's channel axis has stride 8"),
             "{}",

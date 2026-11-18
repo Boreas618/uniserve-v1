@@ -14,6 +14,8 @@
 //! tensor-core engines on sm_100, which an exact FP32 call may not take: the module serves it from
 //! cuDNN's fallback list.
 
+#![cfg(test)]
+
 mod support;
 
 use nn::{DType, Device, Tensor};
@@ -156,7 +158,9 @@ fn reference(case: &Case, x: &[f64], weight: &[f64], bias: &[f64], selected: &[u
                         let mut input = 0;
                         let mut inside = true;
                         for axis in 0..rank {
-                            match (axes[axis] * case.stride + tap_axes[axis]).checked_sub(case.padding) {
+                            match (axes[axis] * case.stride + tap_axes[axis])
+                                .checked_sub(case.padding)
+                            {
                                 Some(source) if source < length => input = input * length + source,
                                 _ => inside = false,
                             }
@@ -178,7 +182,10 @@ fn reference(case: &Case, x: &[f64], weight: &[f64], bias: &[f64], selected: &[u
 fn compare(bench: &mut Bench, case: &Case, selected: &[usize]) {
     let rank = case.pass.rank();
     let spatial = vec![case.length; rank];
-    let input_dims: Vec<usize> = [case.batch, case.channels].into_iter().chain(spatial).collect();
+    let input_dims: Vec<usize> = [case.batch, case.channels]
+        .into_iter()
+        .chain(spatial)
+        .collect();
     let mut weight_dims = match case.pass {
         Pass::Transposed1d => vec![case.channels, case.out_channels],
         _ => vec![case.out_channels, case.channels],
@@ -254,16 +261,26 @@ fn compare(bench: &mut Bench, case: &Case, selected: &[usize]) {
     };
     let products = (case.channels * reaching.pow(rank as u32)) as f64;
     let terms = products * 2_f64.powi(-24);
-    let unit = if case.dtype == DType::BF16 { 2_f64.powi(-8) } else { 2_f64.powi(-24) };
+    let unit = if case.dtype == DType::BF16 {
+        2_f64.powi(-8)
+    } else {
+        2_f64.powi(-24)
+    };
     let relative = 2.0 * terms / (1.0 - terms) * products.sqrt() + unit;
 
-    let largest = expected.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+    let largest = expected
+        .iter()
+        .fold(0.0_f64, |most, value| most.max(value.abs()));
     let worst = got
         .iter()
         .zip(&expected)
         .map(|(got, expected)| {
             let difference = (got - expected).abs();
-            if difference.is_nan() { f64::INFINITY } else { difference }
+            if difference.is_nan() {
+                f64::INFINITY
+            } else {
+                difference
+            }
         })
         .fold(0.0_f64, f64::max);
     assert!(
@@ -295,7 +312,11 @@ fn every_convolution_matches_its_definition_within_the_operators_bound() {
                         stride,
                         padding: 1,
                     };
-                    compare(&mut bench, &case, &(0..case.out_channels).collect::<Vec<_>>());
+                    compare(
+                        &mut bench,
+                        &case,
+                        &(0..case.out_channels).collect::<Vec<_>>(),
+                    );
                 }
             }
         }

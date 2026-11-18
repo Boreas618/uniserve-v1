@@ -416,7 +416,11 @@ impl Kernel<FrameMoments> for MomentsNative {
                 rstd: args.rstd.ptr.address() + sample * sample_statistics,
                 error: [0; MESSAGE],
             };
-            compute::launch(&module, LaunchGrid::linear(1)?, &mut [Arg::Native(&mut call)])?;
+            compute::launch(
+                &module,
+                LaunchGrid::linear(1)?,
+                &mut [Arg::Native(&mut call)],
+            )?;
         }
         Ok(())
     }
@@ -665,7 +669,11 @@ impl Kernel<FrameNormPad> for NormPadNative {
                 normalization: normalization as i32,
                 error: [0; MESSAGE],
             };
-            compute::launch(&module, LaunchGrid::linear(1)?, &mut [Arg::Native(&mut call)])?;
+            compute::launch(
+                &module,
+                LaunchGrid::linear(1)?,
+                &mut [Arg::Native(&mut call)],
+            )?;
         }
         Ok(())
     }

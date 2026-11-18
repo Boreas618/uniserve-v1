@@ -1,10 +1,10 @@
 """Causal frame padding: the Triton source of the ``frame_pad`` operator.
 
 Programs write one row segment of the padded output through its strides, so
-channel-first, channels-last and permuted sources all work, and the output equals
-the two-step ``F.pad`` result element for element: every element is a copy of one
-source element or zero. Output frames before ``pad_front`` are zero; every other
-output pixel copies the reflected or replicated source pixel.
+channel-first, channels-last and permuted sources all work, and the output
+equals the two-step ``F.pad`` result element for element: every element is a
+copy of one source element or zero. Output frames before ``pad_front`` are
+zero; every other output pixel copies the reflected or replicated source pixel.
 
 The kernel body imports nothing but Triton: the launch-time wrapper, its operand
 checks and its torch types stay with the operator's Rust side.
