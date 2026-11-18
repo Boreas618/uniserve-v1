@@ -3,11 +3,11 @@
 # completes with no violation, every hazard violates the property stated for
 # it, and every witness of reachability is violated. Prints one line per run
 # and exits non-zero when a run differs from what is stated here.
-#   suite.sh [design|hazards|witnesses|finality]...      (all by default)
+#   suite.sh [design|hazards|witnesses|finality|executor]...      (all by default)
 set -u
 cd "$(dirname "$0")"
 export TLC_LOGS=${TLC_LOGS:-$(cd ../../../.. && pwd)/artifacts/verification/scheduler/suite}
-parts=${*:-design hazards witnesses finality}
+parts=${*:-design hazards witnesses finality executor}
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
@@ -79,6 +79,15 @@ for part in $parts; do
             TLC_WORKERS=8 TLC_HEAP=16g run "MC_StarveFinality" MC_StarveFinality none &
             # With `Reads` alone among the invariants, so that the stall reports as itself.
             TLC_WORKERS=8 TLC_HEAP=16g HAZARDS=ViewUnheld ONLY=Reads run "MC_StarveFinality ViewUnheld" MC_StarveFinality Progress & ;;
+        executor)
+            # The executor (`KvExecutor`): the design, each hazard with the guarantee
+            # it breaks, and with that guarantee left out, the isolation it gives.
+            TLC_WORKERS=32 TLC_HEAP=32g run "MC_Executor" MC_Executor none &
+            for entry in LargestWord:Completed LaunchReport:Completed EndedStamp:Stamped; do
+                hazard=${entry%:*}; expected=${entry#*:}
+                TLC_WORKERS=8 TLC_HEAP=16g HAZARDS=$hazard run "MC_Executor $hazard" MC_Executor "$expected" &
+                TLC_WORKERS=8 TLC_HEAP=16g HAZARDS=$hazard ONLY=Isolated run "MC_Executor $hazard Isolated" MC_Executor Isolated &
+            done ;;
     esac
 done
 wait
