@@ -36,7 +36,7 @@ CLAMP_MIN = tl.constexpr(-30.0)
 CLAMP_MAX = tl.constexpr(20.0)
 
 
-# Every integer argument is a launch word, read at run time as the launch table compiles it:
+# Every integer argument is a launch word, read at run time as the kernel compiles it:
 # a JIT launch must not fold a word equal to 1 into a constant, which leaves no tensor to cast.
 @triton.jit(
     do_not_specialize=[
