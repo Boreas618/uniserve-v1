@@ -713,6 +713,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cache-aware"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
+]
+
+[[package]]
 name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -809,6 +817,14 @@ checksum = "a6139a8597ed92cf816dfb33f5dd6cf0bb93a6adc938f11039f371bc5bcd26c3"
 dependencies = [
  "chrono",
  "phf",
+]
+
+[[package]]
+name = "chunked-prefill"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
 ]
 
 [[package]]
@@ -2138,6 +2154,70 @@ dependencies = [
 ]
 
 [[package]]
+name = "deployment-cache-aware"
+version = "2.0.0"
+dependencies = [
+ "cache-aware",
+ "uniserve",
+]
+
+[[package]]
+name = "deployment-chunked-prefill"
+version = "2.0.0"
+dependencies = [
+ "chunked-prefill",
+ "uniserve",
+]
+
+[[package]]
+name = "deployment-disaggregation"
+version = "2.0.0"
+dependencies = [
+ "disaggregation",
+ "uniserve",
+]
+
+[[package]]
+name = "deployment-prefill-share"
+version = "2.0.0"
+dependencies = [
+ "prefill-share",
+ "uniserve",
+]
+
+[[package]]
+name = "deployment-priority"
+version = "2.0.0"
+dependencies = [
+ "priority",
+ "uniserve",
+]
+
+[[package]]
+name = "deployment-reclaim"
+version = "2.0.0"
+dependencies = [
+ "reclaim",
+ "uniserve",
+]
+
+[[package]]
+name = "deployment-shortest-first"
+version = "2.0.0"
+dependencies = [
+ "shortest-first",
+ "uniserve",
+]
+
+[[package]]
+name = "deployment-speculation"
+version = "2.0.0"
+dependencies = [
+ "speculation",
+ "uniserve",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2207,6 +2287,14 @@ dependencies = [
  "option-ext",
  "redox_users",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "disaggregation"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
 ]
 
 [[package]]
@@ -4787,6 +4875,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "prefill-share"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
+]
+
+[[package]]
 name = "prettyplease"
 version = "0.2.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4794,6 +4890,14 @@ checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "priority"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
 ]
 
 [[package]]
@@ -5332,6 +5436,14 @@ name = "reborrow"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
+
+[[package]]
+name = "reclaim"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
+]
 
 [[package]]
 name = "redox_syscall"
@@ -5945,6 +6057,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "shortest-first"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6023,6 +6143,14 @@ dependencies = [
  "byteorder",
  "libc",
  "winapi",
+]
+
+[[package]]
+name = "speculation"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
 ]
 
 [[package]]
@@ -6952,6 +7080,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "uniserve-testing"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
 ]
 
 [[package]]

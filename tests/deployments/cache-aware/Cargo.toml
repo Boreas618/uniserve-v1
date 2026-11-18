@@ -1,0 +1,14 @@
+[package]
+name = "deployment-cache-aware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A deployment whose schedule is the package `cache-aware`, which the end-to-end cases serve as `package`."
+
+[dependencies]
+cache-aware = { path = "../../../packages/cache-aware" }
+uniserve.workspace = true
+
+[lints]
+workspace = true

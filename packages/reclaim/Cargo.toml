@@ -1,0 +1,17 @@
+[package]
+name = "reclaim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Preemption and reclamation as a schedule package: in a shortage every shared block, unheld and least recently used first, before the lowest-priority, latest requests."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base the unit tests answer the schedule's calls from.
+uniserve-testing.workspace = true
+
+[lints]
+workspace = true

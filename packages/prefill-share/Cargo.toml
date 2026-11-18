@@ -1,0 +1,17 @@
+[package]
+name = "prefill-share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The share of prefill and decode in a step as a schedule package: decodes first, prompts bounded to a share of the step's token budget."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base the unit tests answer the schedule's calls from.
+uniserve-testing.workspace = true
+
+[lints]
+workspace = true

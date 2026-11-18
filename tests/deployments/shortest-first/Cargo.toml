@@ -1,0 +1,14 @@
+[package]
+name = "deployment-shortest-first"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A deployment whose schedule is the package `shortest-first`, which the end-to-end cases serve as `package`."
+
+[dependencies]
+shortest-first = { path = "../../../packages/shortest-first" }
+uniserve.workspace = true
+
+[lints]
+workspace = true
