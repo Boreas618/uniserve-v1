@@ -1,0 +1,14 @@
+[package]
+name = "registry-deployment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A deployment the registry's tests build into a module: a model, two kernels of an operator it declares at nested keys, and a schedule."
+
+[dependencies]
+serde_json.workspace = true
+uniserve.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,159 @@
+//! A deployment of the registry's tests: what each of the core's five things is shown on.
+//!
+//! - `Toy` (`ToyForCausalLM`): a model of one appended context whose `forward` calls the
+//!   operator `double` and the base's `sample`, and whose function `trap` panics and `spin`
+//!   never returns.
+//! - Two kernels of `double`, at `double` and at the narrower `double/fast`: each calls a
+//!   different kernel of the base, so a test sees which one a call resolved to.
+//! - `Fifo`: a schedule that takes every waiting request whole into group 0.
+
+use uniserve::compute::Arg;
+use uniserve::ops::{Add, AddArgs, Cat, CatArgs};
+use uniserve::prelude::*;
+use uniserve::schedule::{Batch as Work, Budget, Queue, Schedule, Shortage, Victim};
+
+/// `out = 2 x`, by one of two kernels.
+struct Double;
+
+struct DoubleArgs<'a> {
+    x: &'a Tensor,
+    out: &'a mut Tensor,
+    fast: bool,
+}
+
+impl Op for Double {
+    const NAME: &'static str = "double";
+    type Args<'a> = DoubleArgs<'a>;
+
+    fn key(arguments: &DoubleArgs<'_>) -> String {
+        match arguments.fast {
+            true => "fast".to_owned(),
+            false => String::new(),
+        }
+    }
+
+    fn arguments<'a>(arguments: &'a mut DoubleArgs<'_>) -> Vec<Arg<'a>> {
+        vec![Arg::Read(arguments.x), Arg::Write(arguments.out)]
+    }
+}
+
+/// `double` as two additions of the base's `scaled_add`.
+struct Adding;
+
+impl Kernel<Double> for Adding {
+    fn launch(&self, arguments: DoubleArgs<'_>) -> Result<()> {
+        call::<Add>(AddArgs {
+            x: arguments.x,
+            into: arguments.out,
+        })?;
+        call::<Add>(AddArgs {
+            x: arguments.x,
+            into: arguments.out,
+        })
+    }
+}
+
+/// `double` as one `cat` of the base, at the narrower key.
+struct Concatenating;
+
+impl Kernel<Double> for Concatenating {
+    fn launch(&self, arguments: DoubleArgs<'_>) -> Result<()> {
+        call::<Cat>(CatArgs {
+            left: arguments.x,
+            right: arguments.x,
+            out: arguments.out,
+        })
+    }
+}
+
+#[derive(State)]
+struct ToyState {
+    kv: Context,
+}
+
+struct Toy {
+    width: usize,
+}
+
+impl Model for Toy {
+    type State = ToyState;
+
+    fn open(checkpoint: &Checkpoint, _mesh: &DeviceMesh) -> Result<Self> {
+        let config: serde_json::Value = checkpoint.config()?;
+        let width = config["hidden_size"]
+            .as_u64()
+            .ok_or_else(|| Error::new("no hidden_size"))? as usize;
+
+        Ok(Self { width })
+    }
+
+    fn state(&self) -> ToyState {
+        ToyState {
+            kv: Context::append(self.width * 4),
+        }
+    }
+
+    fn next(&self, request: &Request) -> Option<Call> {
+        match request.pending() {
+            0 => None,
+            tokens => Some(Call::new("forward", tokens)),
+        }
+    }
+
+    fn forward(&self, batch: &mut Batch<ToyState>) -> Result<Outputs> {
+        match batch.function() {
+            "trap" => panic!("the toy model traps on purpose"),
+            "spin" => loop {
+                std::hint::black_box(&batch.ids);
+            },
+            _ => {}
+        }
+
+        let fast = batch.function() == "fast";
+        let (past, present) = batch.state.kv.split();
+        let mut doubled = past.like();
+        call::<Double>(DoubleArgs {
+            x: past,
+            out: &mut doubled,
+            fast,
+        })?;
+        call::<Add>(AddArgs {
+            x: &doubled,
+            into: present,
+        })?;
+
+        let tokens = uniserve::nn::sample(&doubled, batch.sampling)?;
+        Ok(Outputs::tokens(tokens).with("doubled", doubled))
+    }
+}
+
+/// Every waiting request whole into group 0.
+struct Fifo;
+
+impl Schedule for Fifo {
+    fn pick(&mut self, queue: &Queue, _budget: &Budget) -> Vec<Work> {
+        let Some(group) = queue.groups().first() else {
+            return Vec::new();
+        };
+        let mut batch = Work::new(group);
+        for request in queue.waiting() {
+            batch.work.push(uniserve::schedule::Work {
+                request: request.id(),
+                tokens: 1,
+            });
+        }
+
+        vec![batch]
+    }
+
+    fn preempt(&mut self, queue: &Queue, _shortage: &Shortage) -> Vec<Victim> {
+        queue.running().map(Victim::from).collect()
+    }
+}
+
+fn main() {
+    register::model::<Toy>("ToyForCausalLM");
+    register::kernel::<Double>("", Adding);
+    register::kernel::<Double>("fast", Concatenating);
+    register::schedule(Fifo);
+}
