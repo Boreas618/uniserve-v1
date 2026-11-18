@@ -57,7 +57,7 @@ def post_sse(
 
 def layout(groups: list[Mapping[str, Any]]) -> dict[str, Any]:
     """The options of a deployment layout: each entry of `groups` is one
-    ``[[worker_groups]]`` table of the package's ``config.toml``, such as
+    ``[[worker_groups]]`` table of the package's options, such as
     ``{"id": "model", "ranks": ["cuda:0-1"], "queue_depth": 2, "blocks":
     {"model": {"tensor_parallel_size": 2}}}``.
     """  # noqa: D205

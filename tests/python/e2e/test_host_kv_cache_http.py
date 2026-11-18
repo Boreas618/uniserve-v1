@@ -22,7 +22,7 @@ many tokens as the same prompt asked again on it, once its own answer put
 every block on the device.
 
 Each case starts one deployment twice under one runtime directory: a
-deployment is its policy package's name, and one that comes down without
+deployment is its package's name, and one that comes down without
 ``retire`` keeps its Storage Server and the storage it holds there, so the
 restarted daemon finds the Storage Server the first start left, which the
 case stops at its end. A second deployment on the same GPU would instead

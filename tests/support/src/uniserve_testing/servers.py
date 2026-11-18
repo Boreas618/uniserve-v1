@@ -100,7 +100,16 @@ class Server:
         self.log_path = log_path
         self.scale = scale
         self.record: dict[str, Any] = {}
-        #: The policy package a daemon serves, its directory, as its starter
+        #: The executable the server runs (its command's first word), which
+        #: runs again to update a daemon's deployment.
+        args = process.args
+        self.executable: Path | None = (
+            Path(args[0]) if isinstance(args, list) else None
+        )
+        #: The environment the server runs with, which a run of its command
+        #: again shares (its runtime and state directories).
+        self.environment: dict[str, str] = {}
+        #: The package a daemon serves, its directory, as its starter
         #: wrote it (:meth:`uniserve_testing.deployments.Deployments.serve`);
         #: ``None`` for another server.
         self.package: Path | None = None
@@ -288,4 +297,6 @@ def launch(
         # The child holds the write end now: the read end sees the end of
         # file once the child closed it or ended.
         os.close(ready)
-    return Server(process, records, log_path, scale=scale)
+    server = Server(process, records, log_path, scale=scale)
+    server.environment = dict(env)
+    return server

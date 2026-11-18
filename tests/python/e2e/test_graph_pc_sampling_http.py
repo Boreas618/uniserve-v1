@@ -63,8 +63,8 @@ def test_collectors_cupti_cannot_run_beside_it_are_refused(
             }
         },
     )
-    assert response.status_code == 400, response.text
-    assert "profiling_config.graph_pc_sampling" in response.text
+    assert response.code != 0, response.output
+    assert "profiling_config.graph_pc_sampling" in response.output
 
 
 def test_pc_samples_name_the_kernels_graphs_launch(

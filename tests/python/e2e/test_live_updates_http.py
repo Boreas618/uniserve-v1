@@ -23,7 +23,7 @@ directory it serves under (the ``runtime`` fixture).
 - A target that finds no storage, a lost main process, a fault on trial and
   a regression on trial leave the requests in flight whole.
 
-Every change is a policy package ``PUT /admin/policy`` applies
+Every change is a package ``uniserve serve`` run again applies
 (:mod:`uniserve_testing.admin`): the options a case changes over the
 deployment's current package. What the deployment executes and owns a case
 reads from its observation store (``/admin/query``): the leader's gauges of
@@ -302,15 +302,13 @@ def _change_epoch(server: Server, changes: Config) -> dict:
     return update
 
 
-def _restarted(response: httpx.Response) -> dict:
+def _restarted(applied: admin.Applied) -> dict:
     """The record of a change whose daemon options a hot restart applies:
-    answered ``202`` once the restart began, its successor converging the
-    rest.
+    the command follows the change into the successor, which converges the
+    rest, and ends with the converged record.
     """  # noqa: D205
-    assert response.status_code == 202, response.text
-    record = response.json()
+    record = admin.revision(applied)
     assert record["effect"] == "daemon", record
-    assert record["result"] == "converging", record
     return record
 
 
@@ -361,7 +359,7 @@ def _restart(server: Server, successors: list[int]) -> tuple[int, dict]:
     """  # noqa: D205
     previous = admin.daemon_pid(server)
     after = admin.now(server)
-    logging = admin.policy(server).config.get("logging_config", {})
+    logging = admin.current(server).config.get("logging_config", {})
     stated = logging.get("log_requests", False)
     record = _restarted(
         admin.change(server, {"logging_config": {"log_requests": not stated}})
@@ -678,7 +676,7 @@ def _restart_while_streaming(
     # the successor serves the package the old process served rather than a
     # command line of its own (design 7.5).
     assert build_server is not None
-    inherited = admin.policy(server).config
+    inherited = admin.current(server).config
     assert (
         inherited["build_config"]["package_root"]
         == build_server.settings["package_root"]
@@ -790,10 +788,10 @@ def _restart_while_streaming(
     updates.wait_for_end(previous)
     with pytest.raises(httpx.ConnectError):
         httpx.get(f"{server.base_url}/health", timeout=5)
-    served = admin.policy(server).config["admin_config"]
+    served = admin.current(server).config["admin_config"]
     assert served["host"] == "localhost", served
     server.wait_until(
-        lambda: admin.policy(server).revision == moved["revision"],
+        lambda: admin.current(server).revision == moved["revision"],
         TAKEOVER_S,
         "the successor did not record the address's revision converged",
     )
@@ -827,7 +825,7 @@ def _restart_while_streaming(
     # The revision becomes current once the deployment converged to it, and
     # the update the successor started is numbered by it.
     server.wait_until(
-        lambda: admin.policy(server).revision == both["revision"],
+        lambda: admin.current(server).revision == both["revision"],
         TAKEOVER_S,
         "the successor did not record the change's revision converged",
     )
@@ -846,7 +844,7 @@ def _restart_while_streaming(
     # The configuration is the target's from then on: its request slots and
     # its address, the port it named on the default host (`127.0.0.1`),
     # which the policy read back leaves out.
-    served = admin.policy(server).config
+    served = admin.current(server).config
     assert served["max_running_requests"] == 64, served
     address = served["admin_config"]
     assert address.get("host", "127.0.0.1") == "127.0.0.1", served
@@ -1029,7 +1027,7 @@ def test_a_target_that_finds_no_storage_leaves_the_serving_epoch_serving(
     with _serve(deployments, name, options=SIZED_OPTIONS) as server:
         before = _ask(server.base_url, name, prompt, 32)
         serving = admin.replica(server).epoch
-        current = admin.policy(server).revision
+        current = admin.current(server).revision
         cache = _bytes_of(server, "cache_segment", serving)
         stream = _streaming(server, name)
         with updates.ballast(lease, leave=TARGET_ROOM) as held:
@@ -1037,7 +1035,7 @@ def test_a_target_that_finds_no_storage_leaves_the_serving_epoch_serving(
             # The change answers once the update ended: abandoned, with 409
             # and its reason.
             response = admin.change(server, CHANGE)
-            assert response.status_code == 409, response.text
+            assert response.code != 0, response.output
             update = admin.logs(server, "update")[-1].fields
             print("epoch switch under pressure:", json.dumps(update))
             # The target's start failed before it joined: a failed
@@ -1050,7 +1048,7 @@ def test_a_target_that_finds_no_storage_leaves_the_serving_epoch_serving(
         # and its revision is still the current one.
         ended = admin.now(server)
         assert admin.replica(server).epoch == serving
-        assert admin.policy(server).revision == current
+        assert admin.current(server).revision == current
         assert _bytes_of(server, "cache_segment", serving, ended) >= cache, (
             "the abandoned update shrank the serving epoch's KV regions"
         )
@@ -1071,7 +1069,7 @@ def test_a_sleeping_deployment_gives_back_its_cache_and_graph_storage(
 
         slept = admin.revision(admin.change(server, {"asleep": True}))
         assert slept["effect"] == "step", slept
-        assert admin.policy(server).config["asleep"] is True
+        assert admin.current(server).config["asleep"] is True
         # The workers give back every segment of the KV cache, which the
         # GPU's quota reserves no more.
         asleep_at = admin.now(server)
@@ -1106,7 +1104,7 @@ def test_a_sleeping_deployment_gives_back_its_cache_and_graph_storage(
         assert _ask(server.base_url, name, prompt, 32) == before
         # The policy read back leaves an option at its default out, so the
         # woken deployment's states neither.
-        config = admin.policy(server).config
+        config = admin.current(server).config
         assert config.get("asleep", False) is False, config
         assert config.get("paused", False) is False, config
 
@@ -1314,12 +1312,12 @@ def _fail_the_target(server: Server, after: int) -> dict:
     ).fields
 
 
-def _rolled_back(response: httpx.Response) -> None:
-    """The answer of a change its trial rolled back: refused, with the
-    reason, and no revision converged.
+def _rolled_back(applied: admin.Applied) -> None:
+    """The end of a change its trial rolled back: the command failed, with
+    the reason, and no revision converged.
     """  # noqa: D205
-    assert response.status_code == 409, response.text
-    print("rolled back:", response.text)
+    assert applied.code != 0, applied.output
+    print("rolled back:", applied.output)
 
 
 def test_a_relaunched_epoch_hands_its_own_storage_to_the_next_target(
@@ -1544,7 +1542,7 @@ def test_a_regression_of_the_epoch_on_trial_rolls_it_back(
     with _serve(deployments, name, options=thresholds) as server:
         slower = _slower_target(server.build_server, repository, tmp_path)
         answer = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
-        current = admin.policy(server).revision
+        current = admin.current(server).revision
         # The stream runs through the preparation, the switch, a whole window
         # of the trial and the rollback's drain, which the count outlasts only
         # when it starts with the update. The preparation's own seconds give
@@ -1564,7 +1562,7 @@ def test_a_regression_of_the_epoch_on_trial_rolls_it_back(
         assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
             answer
         )
-        assert admin.policy(server).revision == current
+        assert admin.current(server).revision == current
 
         # The rollback marked the target unavailable: applying it again is
         # refused without `force`, as a target a rollback marked unavailable

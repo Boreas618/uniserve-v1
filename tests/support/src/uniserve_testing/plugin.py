@@ -17,7 +17,7 @@ Options:
   from; the environment's ``uniserve`` by default, or a wrapper that runs it
   under a tool, such as the sanitizer suite's.
 - ``--serve-config``: a TOML file of options every test deployment's
-  ``config.toml`` states over its own, such as a run under compute-sanitizer
+  package states over its own, such as a run under compute-sanitizer
   states.
 - ``--time-scale``: the factor every wait of an end-to-end case is stretched
   by, for a run whose processes run under a tool.
@@ -77,7 +77,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         type=Path,
         default=None,
         metavar="FILE",
-        help="a TOML file of options every test deployment's config.toml "
+        help="a TOML file of options every test deployment's package "
         "states over its own",
     )
     e2e.addoption(

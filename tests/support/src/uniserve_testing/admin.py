@@ -1,14 +1,16 @@
-"""A daemon's admin API (``docs/admin.md``), through its admin socket.
+"""A deployment's updates and its admin API (``docs/admin.md``).
 
-The daemon serves two admin routes on a Unix socket of its own, which its
+The deployment changes one way: ``uniserve serve <package>`` run again
+while its name serves (:func:`apply`), which ends once the change converged,
+rolled back or was refused, and prints the revision's record. Every write a
+case makes is an option of the package: :func:`change` applies options over
+the current revision's, and :func:`changing` does so beside the case. The
+current revision is read from the deployment's state directory
+(:func:`current`).
+
+The daemon serves its admin route on a Unix socket of its own, which its
 readiness record states (:attr:`uniserve_testing.servers.Server.admin_socket`):
 
-- ``/admin/policy``, the deployment's configuration, its policy package:
-  ``GET`` reads the current revision's (:func:`policy`) and ``PUT``
-  replaces it whole (:func:`apply`), answering once the change converged,
-  rolled back or failed with the revision's record. Every write a case makes
-  is an option of the package: :func:`change` applies options over the
-  current package, and :func:`changing` does so beside the case.
 - ``/admin/query``, the deployment's observation store, read with SQL
   (:func:`query`): the table ``stats`` holds one value of each metric series
   per second, and ``events`` every request, revision, process, span and log
@@ -28,9 +30,13 @@ launched (:func:`processes`) and the main process that serves
 from __future__ import annotations
 
 import json
+import re
+import signal
 import socket
 import struct
+import subprocess
 import time
+import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -42,9 +48,6 @@ import httpx
 from uniserve_testing import packages
 from uniserve_testing.packages import Config, merged, without
 from uniserve_testing.servers import Server, log_tail
-
-#: The admin route of the deployment's policy package.
-POLICY = "/admin/policy"
 
 #: The admin route of the deployment's observation store.
 QUERY = "/admin/query"
@@ -104,63 +107,108 @@ def request(
         )
 
 
-class Policy(NamedTuple):
-    """A revision of the deployment's policy package: its configuration and
-    its number (the ``ETag`` of ``GET /admin/policy``).
-    """  # noqa: D205
+class Revision(NamedTuple):
+    """A revision of the deployment: its options and its number."""
 
     config: dict[str, Any]
     revision: int
 
 
-def policy(server: Server, revision: int | None = None) -> Policy:
-    """``GET /admin/policy[?revision=N]``: the current revision's package,
-    or revision `revision`'s, with its number.
+def state_directory(server: Server) -> Path:
+    """The persistent state directory of `server`'s deployment
+    (``XDG_STATE_HOME/uniserve/deployments/<name>``).
     """  # noqa: D205
-    response = request(
-        server,
-        "GET",
-        POLICY,
-        params={"revision": revision} if revision is not None else None,
-        timeout_s=60,
+    assert server.package is not None, "the server serves no package"
+    state = Path(server.environment["XDG_STATE_HOME"])
+    return state / "uniserve" / "deployments" / server.package.name
+
+
+def current(server: Server, revision: int | None = None) -> Revision:
+    """The current revision of `server`'s deployment, or revision
+    `revision`: its options, as its stored package states them, and its
+    number.
+    """  # noqa: D205
+    state = state_directory(server)
+    number = (
+        revision
+        if revision is not None
+        else int((state / "current").readlink().name)
     )
-    response.raise_for_status()
-    return Policy(
-        packages.unpacked(response.content),
-        int(response.headers["etag"].strip('"')),
+    source = state / "revisions" / str(number) / "source"
+    return Revision(packages.read(source), number)
+
+
+class Applied(NamedTuple):
+    """How a run of ``uniserve serve`` that updates a deployment ended: its
+    exit status, the revision's record it printed, or the reason the change
+    was refused, and everything it printed.
+    """  # noqa: D205
+
+    code: int
+    record: dict[str, Any] | None
+    refused: str | None
+    output: str
+
+
+#: The record line the command prints last: ``uniserve: revision N <result>``.
+RECORD_LINE = re.compile(
+    r"^uniserve: revision (\d+) (converged|rolled back|abandoned|converging)"
+)
+
+
+def run(
+    server: Server,
+    *,
+    timeout_s: float | None = None,
+    interrupt_after_s: float | None = None,
+) -> Applied:
+    """Run ``uniserve serve`` again on `server`'s package directory, as the
+    operator updates the deployment: once it ends, or once `interrupt_after_s`
+    passed, when it is interrupted (``SIGINT``), which rolls the change back.
+    """  # noqa: D205
+    assert server.package is not None and server.executable is not None
+    process = subprocess.Popen(
+        [str(server.executable), "serve", str(server.package)],
+        env=dict(server.environment),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
     )
+    try:
+        output, _ = process.communicate(timeout=interrupt_after_s or timeout_s)
+    except subprocess.TimeoutExpired:
+        if interrupt_after_s is None:
+            raise
+        process.send_signal(signal.SIGINT)
+        output, _ = process.communicate(timeout=timeout_s)
+    refused = None
+    record: dict[str, Any] | None = None
+    for line in output.splitlines():
+        if line.startswith("uniserve: refused: "):
+            refused = line.removeprefix("uniserve: refused: ")
+        matched = RECORD_LINE.match(line)
+        if matched:
+            number = int(matched.group(1))
+            stored = state_directory(server) / "revisions" / str(number)
+            record = tomllib.loads((stored / "revision.toml").read_text())
+    return Applied(process.returncode, record, refused, output)
 
 
 def apply(
     server: Server,
     config: Config,
     *,
-    programs: Path | None = None,
-    force: bool = False,
-    revision: int | None = None,
-) -> httpx.Response:
-    """``PUT /admin/policy`` of the package of `config` and the program
-    sources under `programs`, which replaces the deployment's target whole:
-    what it does not state takes its default. With `force` it applies a
-    target a rollback marked unavailable; with `revision` it applies only
-    while the current revision is that one (``If-Match``), answered ``412``
-    otherwise.
-
-    Answered once the change converged (``200``), its daemon restart's
-    successor converges the rest (``202``), or it rolled back or was refused
-    (an error status with the reason); a converged or converging answer is
-    the revision's record (``revision``, ``writer``, ``effect``, ``result``,
-    ``changes``, ...).
+    interrupt_after_s: float | None = None,
+) -> Applied:
+    """Write the package of `config` into `server`'s package directory and
+    run the command again: the deployment's next package, which replaces
+    its options whole (what it does not state takes its default). With
+    `interrupt_after_s` the command is interrupted then.
     """  # noqa: D205
-    headers = {"if-match": f'"{revision}"'} if revision is not None else None
-    return request(
-        server,
-        "PUT",
-        POLICY,
-        content=packages.archive(config, programs),
-        headers=headers,
-        params={"force": "true"} if force else None,
-    )
+    assert server.package is not None
+    packages.write(server.package, config)
+    return run(server, interrupt_after_s=interrupt_after_s)
 
 
 def change(
@@ -168,51 +216,50 @@ def change(
     changes: Config,
     *,
     removed: Iterable[str] = (),
-    force: bool = False,
-) -> httpx.Response:
-    """Apply `changes` over the deployment's current package: the package
-    :func:`policy` reads less the options `removed` names (dotted paths,
+    interrupt_after_s: float | None = None,
+) -> Applied:
+    """Apply `changes` over the deployment's current options: the options
+    :func:`current` reads less the options `removed` names (dotted paths,
     such as ``profiling_config.session``, which then take their defaults)
-    and with `changes` merged over it
-    (:func:`uniserve_testing.packages.merged`), applied only while that
-    revision is current (:func:`apply`).
+    and with `changes` merged over them
+    (:func:`uniserve_testing.packages.merged`) (:func:`apply`).
     """  # noqa: D205
-    current = policy(server)
     return apply(
         server,
-        merged(without(current.config, *removed), changes),
-        force=force,
-        revision=current.revision,
+        merged(without(current(server).config, *removed), changes),
+        interrupt_after_s=interrupt_after_s,
     )
 
 
 @contextmanager
 def changing(
-    server: Server, changes: Config, *, force: bool = False
-) -> Iterator[Future[httpx.Response]]:
+    server: Server, changes: Config, *, interrupt_after_s: float | None = None
+) -> Iterator[Future[Applied]]:
     """:func:`change` on a thread of its own while the block runs: the
-    future of its answer, which arrives once the change converged or ended,
+    future of its end, which arrives once the change converged or ended,
     so the case acts on the deployment while it changes (a stream across a
-    switch, a fault during a trial). The block's end waits for the answer.
+    switch, a fault during a trial). The block's end waits for it.
     """  # noqa: D205
     with ThreadPoolExecutor(max_workers=1) as pool:
-        applied = pool.submit(change, server, changes, force=force)
+        applied = pool.submit(
+            change, server, changes, interrupt_after_s=interrupt_after_s
+        )
         try:
             yield applied
         finally:
-            # A failed block still waits for the change, whose answer bounds
+            # A failed block still waits for the change, whose end bounds
             # the thread's life.
             applied.exception()
 
 
-def revision(response: httpx.Response) -> dict[str, Any]:
-    """The revision record of a change the deployment converged to: its
-    answer is ``200`` with the record.
+def revision(applied: Applied) -> dict[str, Any]:
+    """The revision record of a change the deployment converged to: the
+    command ended normally with the record.
     """  # noqa: D205
-    assert response.status_code == 200, response.text
-    record = response.json()
-    assert record["result"] == "converged", record
-    return record
+    assert applied.code == 0, applied.output
+    assert applied.record is not None, applied.output
+    assert applied.record["result"] == "converged", applied.record
+    return applied.record
 
 
 def flush(server: Server) -> dict[str, Any]:
@@ -220,7 +267,7 @@ def flush(server: Server) -> dict[str, Any]:
     of the package's ``flush`` number, answered once it converged; the
     revision's record.
     """  # noqa: D205
-    stated = policy(server).config.get("flush", 0)
+    stated = current(server).config.get("flush", 0)
     return revision(change(server, {"flush": stated + 1}))
 
 

@@ -1,26 +1,22 @@
-"""The policy packages a test serves and applies.
+"""The packages a test serves and runs again.
 
-A deployment's whole configuration is a policy package
-(``docs/configuration.md``): a directory holding ``config.toml``, the tree
-of options, and optionally ``programs/``. ``uniserve serve <package>``
-starts the deployment it states, the directory's name naming the
-deployment, and ``PUT /admin/policy`` takes the next package as a tar
-archive of such a directory (:mod:`uniserve_testing.admin`).
+A deployment is a package (``docs/configuration.md``): a Rust crate whose
+``Cargo.toml`` states the package's name, which is the deployment's, and
+the deployment's options in ``[package.metadata.uniserve]``.
+``uniserve serve <package>`` starts the deployment it states; running the
+same command again while the name serves is the deployment's update
+(:func:`uniserve_testing.admin.apply`).
 
-A test states a configuration as the tree ``config.toml`` holds: nested
-mappings for its tables, lists for its arrays (an array of tables a list of
-mappings), and strings, numbers and booleans for its values, as
-:mod:`tomllib` reads the file and :mod:`tomli_w` writes it. :func:`merged`
-composes such trees and :func:`without` removes options from one,
-:func:`write` writes one as a package directory and :func:`archive` as the
-archive a ``PUT`` carries.
+A test states the options as the tree that table holds: nested mappings for
+its tables, lists for its arrays (an array of tables a list of mappings),
+and strings, numbers and booleans for its values, as :mod:`tomllib` reads
+the file and :mod:`tomli_w` writes it. :func:`merged` composes such trees
+and :func:`without` removes options from one, and :func:`write` writes one
+as a package directory.
 """
 
 from __future__ import annotations
 
-import io
-import os
-import tarfile
 import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -28,14 +24,16 @@ from typing import Any
 
 import tomli_w
 
-#: The file of a package that holds its configuration.
-CONFIG = "config.toml"
+#: The package's manifest.
+MANIFEST = "Cargo.toml"
 
-#: The directory of a package that holds its programs' sources.
-PROGRAMS = "programs"
-
-#: A configuration tree: what a package's ``config.toml`` states.
+#: A configuration tree: what a package's ``[package.metadata.uniserve]``
+#: states.
 Config = Mapping[str, Any]
+
+#: The ``main`` of a package that registers nothing: every package it runs
+#: is built in.
+EMPTY_MAIN = "fn main() {}\n"
 
 
 def merged(*configs: Config) -> dict[str, Any]:
@@ -74,59 +72,61 @@ def without(config: Config, *removed: str) -> dict[str, Any]:
     return result
 
 
-def text(config: Config) -> str:
-    """`config` as the text of a ``config.toml``."""
-    return tomli_w.dumps(dict(config))
+def manifest(
+    name: str,
+    config: Config,
+    dependencies: Mapping[str, Any] | None = None,
+) -> str:
+    """The ``Cargo.toml`` of the package `name` whose options are `config`
+    and whose ``[dependencies]`` are `dependencies`; a repository of its
+    own, outside any workspace that encloses its directory.
+    """  # noqa: D205
+    package: dict[str, Any] = {
+        "name": name,
+        "version": "0.1.0",
+        "edition": "2024",
+        "publish": False,
+        "metadata": {"uniserve": dict(config)},
+    }
+    tree: dict[str, Any] = {"package": package}
+    if dependencies:
+        tree["dependencies"] = dict(dependencies)
+    tree["workspace"] = {}
+    return tomli_w.dumps(tree)
 
 
 def read(package: Path) -> dict[str, Any]:
-    """The configuration of the package in the directory `package`."""
-    return tomllib.loads((package / CONFIG).read_text())
+    """The options of the package in the directory `package`."""
+    tree = tomllib.loads((package / MANIFEST).read_text())
+    metadata = tree["package"].get("metadata", {})
+    return dict(metadata.get("uniserve", {}))
 
 
-def write(package: Path, config: Config) -> Path:
-    """Write `config` as the ``config.toml`` of the package directory
-    `package`, created when missing; the directory.
+def write(
+    package: Path,
+    config: Config,
+    *,
+    dependencies: Mapping[str, Any] | None = None,
+    main: str | None = None,
+) -> Path:
+    """Write the package of `config`'s options into the directory
+    `package`, created when missing, its name the directory's: its
+    manifest, with `dependencies` as its ``[dependencies]`` when given, and
+    its ``src/main.rs``, `main` when given and kept as it is otherwise. The
+    directory.
     """  # noqa: D205
     package.mkdir(parents=True, exist_ok=True)
-    (package / CONFIG).write_text(text(config))
+    stated = dependencies
+    if stated is None and (package / MANIFEST).exists():
+        # A package written again keeps the dependencies it had.
+        written = tomllib.loads((package / MANIFEST).read_text())
+        stated = written.get("dependencies")
+    (package / MANIFEST).write_text(manifest(package.name, config, stated))
+    source = package / "src" / "main.rs"
+    if main is not None or not source.exists():
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(main if main is not None else EMPTY_MAIN)
     return package
-
-
-def archive(config: Config, programs: Path | None = None) -> bytes:
-    """The package of `config` and the program sources under the directory
-    `programs` as the tar archive ``PUT /admin/policy`` carries: its
-    ``config.toml`` and every file under its ``programs/``.
-    """  # noqa: D205
-    buffer = io.BytesIO()
-    with tarfile.open(
-        fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT
-    ) as tar:
-        encoded = text(config).encode()
-        entry = tarfile.TarInfo(CONFIG)
-        entry.size = len(encoded)
-        entry.mode = 0o644
-        tar.addfile(entry, io.BytesIO(encoded))
-        if programs is not None:
-            for root, _, files in os.walk(programs):
-                for name in sorted(files):
-                    path = Path(root, name)
-                    relative = path.relative_to(programs)
-                    tar.add(path, arcname=str(Path(PROGRAMS, relative)))
-    return buffer.getvalue()
-
-
-def unpacked(archive_bytes: bytes) -> dict[str, Any]:
-    """The configuration of the package the tar archive `archive_bytes`
-    holds, as ``GET /admin/policy`` answers it.
-    """  # noqa: D205
-    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r") as tar:
-        for member in tar.getmembers():
-            if Path(member.name) == Path(CONFIG):
-                extracted = tar.extractfile(member)
-                assert extracted is not None, "config.toml is no file"
-                return tomllib.loads(extracted.read().decode())
-    raise ValueError(f"the package archive holds no {CONFIG}")
 
 
 def on_hosts(config: Config, hosts: Sequence[str]) -> dict[str, Any]:
