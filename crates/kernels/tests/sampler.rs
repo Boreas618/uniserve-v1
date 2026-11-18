@@ -9,6 +9,9 @@
 //! equal logits, rows that are not 16-byte aligned, a vocabulary narrower than one chunk, and the
 //! rows that keep nothing usable.
 
+// The checks unwrap; clippy's test detection needs the crate to say it is a test crate.
+#![cfg(test)]
+
 mod support;
 
 use nn::{Device, Tensor};
@@ -75,8 +78,11 @@ fn tied(vocabulary: usize) -> Vec<f32> {
     row
 }
 
+/// A row's top-k width, nucleus threshold and min-p threshold.
+type Filters = (f32, f32, f32);
+
 /// The request parameters of one row stating `(top_k, top_p, min_p)`, at a temperature of one.
-fn parameters((top_k, top_p, min_p): (f32, f32, f32)) -> [f32; PARAMETER_COLUMNS] {
+fn parameters((top_k, top_p, min_p): Filters) -> [f32; PARAMETER_COLUMNS] {
     let mut row = [0.0; PARAMETER_COLUMNS];
     row[0] = 1.0;
     row[TOP_K] = top_k;
@@ -93,7 +99,7 @@ fn matrix(rows: &[Vec<f32>]) -> Tensor {
 }
 
 /// The CPU tensor of one row of parameters for each of `filters`.
-fn parameter_rows(filters: &[(f32, f32, f32)]) -> Tensor {
+fn parameter_rows(filters: &[Filters]) -> Tensor {
     let flat: Vec<f32> = filters
         .iter()
         .flat_map(|filter| parameters(*filter))
@@ -106,7 +112,7 @@ fn parameter_rows(filters: &[(f32, f32, f32)]) -> Tensor {
 fn drawn(
     bench: &mut support::Bench,
     logits: &[Vec<f32>],
-    filters: &[(f32, f32, f32)],
+    filters: &[Filters],
     draws: &[f32],
 ) -> [(Vec<u32>, Vec<i32>); 2] {
     let (logits, parameters) = (matrix(logits), parameter_rows(filters));
@@ -140,7 +146,7 @@ fn every_row_draws_the_rules_token() {
 
     // The rows' logits (a language model's at a temperature, or tied rows), their filters, and
     // the path through the kernel they take.
-    let cases: [(&str, Option<f64>, (f32, f32, f32)); 12] = [
+    let cases: [(&str, Option<f64>, Filters); 12] = [
         (
             "the defaults, top-k 20 and top-p 0.95",
             Some(0.6),
@@ -242,7 +248,7 @@ fn a_row_that_keeps_nothing_usable_reports_it() {
 /// The distribution vLLM's sampler draws from, in FP64: the top-k mask of the sorted logits, the
 /// top-p mask of their ascending cumulative softmax (a token is dropped when the mass at or below
 /// it is at most `1 − top_p`), then min-p against the largest probability.
-fn reference(row: &[f32], (top_k, top_p, min_p): (f32, f32, f32)) -> Vec<f64> {
+fn reference(row: &[f32], (top_k, top_p, min_p): Filters) -> Vec<f64> {
     let mut logits: Vec<f64> = row.iter().map(|&value| f64::from(value)).collect();
     if top_k > 0.0 {
         let mut sorted = logits.clone();

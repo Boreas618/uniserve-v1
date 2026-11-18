@@ -1,6 +1,9 @@
 //! The posterior kernel on the device: the moments to the sample through its FP16 round trip, in
 //! both physical layouts of the moments, against the chain written out.
 
+// The checks unwrap; clippy's test detection needs the crate to say it is a test crate.
+#![cfg(test)]
+
 mod support;
 
 use nn::{DType, Device, Tensor};
