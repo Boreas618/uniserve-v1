@@ -2308,9 +2308,11 @@ dependencies = [
  "build-server",
  "bytemuck",
  "clap",
+ "compile",
  "crossbeam-channel",
  "half",
  "indexmap 2.14.0",
+ "kernels",
  "libc",
  "media",
  "mimalloc",
@@ -2324,11 +2326,9 @@ dependencies = [
  "registry",
  "rmp-serde",
  "rusqlite",
- "compile",
  "rustix",
  "safetensors",
  "scheduling",
- "kernels",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -3543,6 +3543,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernels"
+version = "2.0.0"
+dependencies = [
+ "cbindgen",
+ "compile",
+ "expect-test",
+ "nn",
+ "ops",
+ "platform",
+ "tensor",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3557,19 +3570,6 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 [[package]]
 name = "lexical-core"
 version = "1.0.6"
-[[package]]
-name = "kernels"
-version = "2.0.0"
-dependencies = [
- "cbindgen",
- "compile",
- "expect-test",
- "nn",
- "ops",
- "platform",
- "tensor",
-]
-
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8d125a277f807e55a77304455eb7b1cb52f2b18c143b60e766c120bd64a594"
 dependencies = [
@@ -4130,7 +4130,9 @@ dependencies = [
 name = "nn-testing"
 version = "2.0.0"
 dependencies = [
+ "compile",
  "hf-hub 0.5.0",
+ "kernels",
  "nn",
  "ops",
  "processing",
@@ -4145,9 +4147,7 @@ name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
- "compile",
 dependencies = [
- "kernels",
  "memchr",
  "minimal-lexical",
 ]
