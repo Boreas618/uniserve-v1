@@ -1146,6 +1146,30 @@ fn a_rollback_grows_the_previous_epoch_into_what_the_targets_release_freed() {
     assert!(seen_at(&timeline, retiring(HOST, TARGET)) < seen_at(&timeline, grow_to(RELAUNCHED)));
 }
 
+/// A rollback whose target left before the previous epoch's owner started it again ends at that
+/// start, and the engine started is sent `Grow` at its new launch generation at once, before the
+/// owner's notice of its start reached the updater: what the target's release freed is its.
+#[test]
+fn a_relaunch_that_ends_the_rollback_grows_the_engine_it_started() {
+    const RELAUNCHED: u64 = 12;
+
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    deployment.apply(update);
+    // The trial stopped the previous epoch's engine; then the target is lost.
+    deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
+    deployment.run();
+    deployment.engines.exit(HOST, SPAWNED, "signal: 9");
+    deployment.run();
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+
+    deployment.engines.start_controlled(HOST, RELAUNCHED, BUILD);
+    deployment.updater.relaunched(PREVIOUS, RELAUNCHED);
+    assert_eq!(deployment.status()["phase"], "rolled_back");
+    deployment.run();
+    assert_eq!(names(&deployment.engines.received(RELAUNCHED)), ["grow"]);
+}
+
 /// An epoch an abandoned update dropped, whose storage a node could not retire when the update
 /// ended, keeps it until the next epoch update's first claim retires it; that release grows the
 /// serving engine, which serves on while the next target prepares beside it.
