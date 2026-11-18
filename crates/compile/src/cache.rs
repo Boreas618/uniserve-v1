@@ -107,10 +107,15 @@ impl Cache {
     ///
     /// [`Error::Io`] when the record cannot be written.
     pub fn record_toolchain(&self, identity: &str) -> Result<()> {
+        // Each record stages its own file: two threads of one process may record at once, and a
+        // staged file another record renamed away would leave this one nothing to rename.
+        static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.writable.join(TOOLCHAIN);
-        let staged = self
-            .writable
-            .join(format!("{TOOLCHAIN}.{}", std::process::id()));
+        let staged = self.writable.join(format!(
+            "{TOOLCHAIN}.{}.{}",
+            std::process::id(),
+            STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::write(&staged, identity)
             .and_then(|()| std::fs::rename(&staged, &path))
             .map_err(|error| Error::io(&path, error))
