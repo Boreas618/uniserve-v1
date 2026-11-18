@@ -634,8 +634,8 @@ fn a_resnet_block_adds_its_input_or_its_projection() {
             "elementwise_binary",
         ]
     );
-    assert_eq!(launches[0].1, "dtype_f32");
-    assert_eq!(launches[1].1, "dtype_f32");
+    assert_eq!(launches[0].1, "frame_moments");
+    assert_eq!(launches[1].1, "frame_norm_pad");
 
     let (out, Recording { launches, .. }) =
         record(&[], || same.forward(&meta((1, 8, 3, 6, 6), DType::F32)));

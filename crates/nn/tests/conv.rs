@@ -17,8 +17,8 @@ use nn_testing::{
 /// The tolerance of an FP32 result against a reference accumulated in another order.
 const F32_TOLERANCE: f32 = 2e-5;
 
-/// The key of a convolution over FP32 operands: the element types and nothing of the window.
-const F32_KEY: &str = "input_f32_weight_f32_output_f32";
+/// The path a convolution's kernel is registered at, whatever its element types and window.
+const F32_KEY: &str = "conv";
 
 /// The arguments of a one-dimensional convolution, as torch names them.
 #[derive(Clone, Copy)]

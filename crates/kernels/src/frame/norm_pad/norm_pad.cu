@@ -11,7 +11,7 @@
 // ActivationSiluKernel.cu. The module compiles without fast math, as PyTorch does,
 // so the composition is bit for bit PyTorch's.
 //
-// The package's entry launches the kernel from the call's stream.
+// The module's entry, `uniserve_launch`, launches the kernel on the call's stream.
 
 #include <cuda_runtime.h>
 
@@ -218,7 +218,7 @@ int32_t refuse(const uniserve_frame_norm_pad_call* call, const char* message) {
 
 }  // namespace
 
-extern "C" int32_t uniserve_frame_norm_pad(const uniserve_frame_norm_pad_call* call, void* stream) {
+extern "C" int32_t uniserve_launch(const uniserve_frame_norm_pad_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

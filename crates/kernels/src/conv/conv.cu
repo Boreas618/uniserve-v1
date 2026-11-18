@@ -4,7 +4,7 @@
 // engine and then executed on the caller's stream.
 //
 // The module is compiled against the cuDNN headers and linked against the
-// library of the distribution the Build Server's toolchain description names,
+// library of the distribution the compile environment's toolchain description names,
 // which the serving process's loader finds by the same default search.
 //
 // The engine is chosen as PyTorch's cuDNN convolution chooses it with
@@ -25,7 +25,7 @@
 // `cudnnBackendExecute` and nothing else. The workspace comes from the stream's
 // pool, so a captured graph records it like any other work.
 //
-// `ops::conv::Call` carries three spatial axes for every convolution, so this
+// The call structure (`crates/kernels/src/conv/mod.rs`, `uniserve_conv_call`) carries three spatial axes for every convolution, so this
 // module always describes three spatial dimensions: a 1-d convolution passes
 // `[l, 1, 1]`, whose filters and strides are trivial along the other two, and
 // cuDNN's arithmetic with them is the 1-d convolution's.
@@ -43,10 +43,9 @@
 // because a checkpoint stores it packed. The bias is the one thing outside cuDNN that reads the
 // output's order, so it is told it.
 //
-// The element types are the descriptor's, known when the descriptor's module is
-// compiled: the package's manifest defines `UNISERVE_CONV_INPUT`,
-// `UNISERVE_CONV_WEIGHT` and `UNISERVE_CONV_OUTPUT` as cuDNN's data types of the
-// descriptor's fields. cuDNN computes every convolution here in FP32, which keeps
+// The element types are the module's, known when it is compiled: the kernel's constants
+// define `UNISERVE_CONV_INPUT`, `UNISERVE_CONV_WEIGHT` and `UNISERVE_CONV_OUTPUT` as
+// cuDNN's data types of the operands' element types (`crates/kernels/src/conv/mod.rs`). cuDNN computes every convolution here in FP32, which keeps
 // the video VAE's precision and lets the engine use its tensor cores for it.
 //
 // **The bias is added to the FP32 sum, and the output is rounded once.** The bias kernel reads the
@@ -79,7 +78,7 @@
 
 #if !defined(UNISERVE_CONV_INPUT) || !defined(UNISERVE_CONV_WEIGHT) || \
     !defined(UNISERVE_CONV_OUTPUT)
-#error "the package's manifest defines UNISERVE_CONV_INPUT, _WEIGHT and _OUTPUT"
+#error "the kernel's constants define UNISERVE_CONV_INPUT, _WEIGHT and _OUTPUT"
 #endif
 
 namespace {
@@ -747,7 +746,7 @@ std::string executable_key(const uniserve_conv_call& call, int32_t device) {
 
 }  // namespace
 
-extern "C" int32_t uniserve_conv(const uniserve_conv_call* call, void* stream) {
+extern "C" int32_t uniserve_launch(const uniserve_conv_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

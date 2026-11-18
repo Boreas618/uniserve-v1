@@ -492,8 +492,8 @@ impl CudaStorage {
     /// states a two-dimensional convolution as the three-dimensional one over a depth of one,
     /// and every operand then gains that axis. The tensor library splits a grouped convolution
     /// into convolutions of one group, and the precision of FP32 products is a model's
-    /// numerical declaration, which a tensor operation does not carry: the descriptor
-    /// ([`conv::Descriptor::of`]) states one group and exact FP32 products.
+    /// numerical declaration, which a tensor operation does not carry: the call states one group
+    /// and exact FP32 products.
     ///
     /// # Errors
     ///
@@ -546,15 +546,19 @@ impl CudaStorage {
             operand.operand(&Layout::contiguous_with_offset(dims, start))
         };
 
-        let args = conv::Args {
+        let [stride, padding, dilation] = window;
+        crate::call::<Conv>(conv::Args {
             input: view(input, layout.dims(), input_start)?,
             weight: view(kernel, kernel_layout.dims(), kernel_start)?,
             bias: None,
             out: view(&storage, dims, 0)?,
-        };
-        let descriptor =
-            conv::Descriptor::of(&args, transposed, window, 1, conv::ProductPrecision::Exact)?;
-        launch::<Conv>(&descriptor, args)?;
+            transposed,
+            stride,
+            padding,
+            dilation,
+            groups: 1,
+            precision: conv::ProductPrecision::Exact,
+        })?;
 
         Ok(storage)
     }

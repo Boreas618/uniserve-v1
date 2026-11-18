@@ -10,10 +10,11 @@
 // for bit PyTorch's, which is what the embedding that consumes it relies on.
 //
 // The Welford operator and the warp and block reductions are ATen's own, from the headers
-// of the torch distribution the Build Server's environment locks
+// of the torch distribution the compile environment locks
 // (`ATen/native/SharedReduceOps.h`, `ATen/native/cuda/block_reduce.cuh`). They are templates
 // defined in their headers, so the module compiles them and links nothing of torch: the
-// serving process loads it without one. The kernel launches on the call's stream.
+// serving process loads it without one. The entry, `uniserve_launch`, launches the kernel on the
+// call's stream.
 
 #include <ATen/native/SharedReduceOps.h>
 #include <ATen/native/cuda/block_reduce.cuh>
@@ -117,7 +118,7 @@ int32_t refuse(const uniserve_frame_moments_call* call, const char* message) {
 
 }  // namespace
 
-extern "C" int32_t uniserve_frame_moments(const uniserve_frame_moments_call* call, void* stream) {
+extern "C" int32_t uniserve_launch(const uniserve_frame_moments_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
