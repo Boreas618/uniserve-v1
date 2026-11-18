@@ -37,6 +37,23 @@ from uniserve_testing.builds import BuildServer
 from uniserve_testing.servers import environment
 
 
+def package_source(tree: Path, name: str) -> ModuleType | None:
+    """The kernel source ``name`` of the kernel package ``tree`` (``crates/kernels/src``), whose
+    sources lie beside their kernels, one directory per operator module, imported from its
+    directory as ``source_module`` imports one; ``None`` when no directory of the package holds
+    it.
+    """  # noqa: D205
+    found = sorted(tree.glob(f"*/{name}.py"))
+    if not found:
+        return None
+    spec = importlib.machinery.PathFinder.find_spec(name, [str(found[0].parent)])
+    if spec is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def source_module(package: Path, name: str) -> ModuleType:
     """The module ``name`` of a package's source directory, imported from it.
 

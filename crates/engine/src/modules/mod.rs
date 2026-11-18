@@ -6,6 +6,7 @@
 //! Build Server: a rank's start and a generation update use them, and so do the device tests,
 //! which hand the resulting kernels to `ops::Generation`.
 
+pub(crate) mod kernels;
 pub mod load;
 pub(crate) mod select;
 

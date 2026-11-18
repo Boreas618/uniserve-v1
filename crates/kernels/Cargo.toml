@@ -1,0 +1,29 @@
+[package]
+name = "kernels"
+description = "The built-in kernel package: a kernel of the CUDA backend for every operator, each with its source"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# A kernel package depends on the operators it implements (`ops`) and on nothing of the base: its
+# kernels compile their sources through `ops::compute::module` and launch them through
+# `ops::compute::launch`.
+[dependencies]
+# What a module's key is computed against, which the process's base states.
+compile.workspace = true
+ops.workspace = true
+# The element type of an operand, which a kernel compiles for.
+tensor.workspace = true
+
+[dev-dependencies]
+# The C ABI headers of the native kernels are generated from their call structures by cbindgen
+# (`headers`) and compared with the committed files, which `UPDATE_EXPECT=1` rewrites.
+cbindgen.workspace = true
+expect-test.workspace = true
+# The device checks run the layers' functions on device tensors and compare them with the CPU's.
+nn.workspace = true
+platform.workspace = true
+
+[lints]
+workspace = true

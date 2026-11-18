@@ -69,7 +69,6 @@ use anyhow::{Context as _, Result, bail};
 use arc_swap::ArcSwap;
 use build_server::Target;
 use crossbeam_channel::{Receiver, Sender};
-use ops::KernelEntry;
 use platform::DeviceId;
 use proto::config::{
     DeviceKind, EngineArgs, EngineConfig, SchedulerConfig, Tuning, WorkerGroupConfig,
@@ -80,7 +79,7 @@ use storage::QueuePair;
 use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::ranks::{
-    Backing, FIRST_GENERATION, LoadedRank, Meeting, Place, Resolve, bind, capacities,
+    Backing, FIRST_GENERATION, LoadedRank, Meeting, Place, Resolve, Resolved, bind, capacities,
     group_numbers, keep_warm_slots, kept_regions, layout, load_ranks, open_ranks, spawn,
 };
 use super::{epoch, operations};
@@ -569,6 +568,10 @@ pub(crate) fn start(
     let model_runner = ModelRunner::of(launch, family)?;
     let meta = launch.engine_config.device.device == DeviceKind::Meta;
 
+    // The built-in kernels as the base every generation resolves its calls in, keyed for the
+    // start's devices, and the compile jobs of what their profile runs name.
+    let compiler = crate::modules::kernels::start(launch, meta)?;
+
     // CUPTI accepts one subscriber per process, and what it observes begins at the subscription,
     // so a process that serves on devices subscribes before it loads a module
     // (`docs/profiling.md`).
@@ -606,12 +609,23 @@ pub(crate) fn start(
         model_runner.targets()?
     };
     let build = build.map(|client| (client, targets));
-    let resolve = |device: DeviceId, keys: &Keys| -> Result<Vec<KernelEntry>> {
+    let resolve = |device: DeviceId, keys: &Keys| -> Result<Resolved> {
+        // The calls the base registry's kernels compute name the modules they reached, which the
+        // compile cache compiles and the device loads; the Build Server selects the rest.
+        let (keys, module_keys) = crate::modules::kernels::module_keys(keys)?;
+        let modules = match &compiler {
+            Some(compiler) if !module_keys.is_empty() => compiler.load(device, &module_keys)?,
+            _ => Vec::new(),
+        };
+        if keys.is_empty() {
+            return Ok((Vec::new(), modules));
+        }
+
         let (build, targets) = build
             .as_ref()
             .context("the start holds no Build Server client to resolve a device's kernels")?;
         let mut by_operator: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (operator, key) in keys {
+        for (operator, key) in &keys {
             by_operator
                 .entry((*operator).to_owned())
                 .or_default()
@@ -623,7 +637,7 @@ pub(crate) fn start(
             load::select(&mut client, targets, &launch.modules.kernels, &by_operator)?;
         let entries = load::install(&mut client, device, &packages, &routes)?;
         service::lock(&selections).push(packages);
-        Ok(entries)
+        Ok((entries, modules))
     };
     let backing = if meta {
         // The ranks are placed on this host's CUDA devices whatever they load onto: a member of

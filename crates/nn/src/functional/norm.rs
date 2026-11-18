@@ -18,7 +18,7 @@
 //! sum the stream holds from here on. The normalization reads the unrounded sum.
 
 use ops::norm::{
-    AddRmsNorm, AddRmsNormArgs, AddRmsNormDescriptor, GatedRmsNorm, GatedRmsNormArgs,
+    AddRmsNorm, AddRmsNormArgs, GatedRmsNorm, GatedRmsNormArgs,
     GatedRmsNormDescriptor, LayerNorm, LayerNormArgs, LayerNormDescriptor, RmsNorm, RmsNormArgs,
     RmsNormDescriptor,
 };
@@ -242,23 +242,20 @@ impl Fused for AddRmsNormCall<'_> {
 
     fn launch(self) -> Result<(Tensor, Tensor)> {
         let Self { x, residual, .. } = self;
-        let width = columns(Self::OWNER, x)?;
         let rows = as_rows(Self::OWNER, x)?;
         let residual_rows = as_rows(Self::OWNER, residual)?;
         let out = ops::empty(rows.shape(), x.dtype())?;
         let sum = ops::empty(rows.shape(), x.dtype())?;
 
-        ops::launch::<AddRmsNorm>(
-            &AddRmsNormDescriptor::new(x.dtype(), width, self.centred),
-            AddRmsNormArgs {
-                x: ops::operand(&rows)?,
-                residual: ops::operand(&residual_rows)?,
-                weight: ops::operand(self.weight)?,
-                out: ops::operand(&out)?,
-                residual_out: ops::operand(&sum)?,
-                eps: self.eps,
-            },
-        )?;
+        ops::call::<AddRmsNorm>(AddRmsNormArgs {
+            x: ops::operand(&rows)?,
+            residual: ops::operand(&residual_rows)?,
+            weight: ops::operand(self.weight)?,
+            out: ops::operand(&out)?,
+            residual_out: ops::operand(&sum)?,
+            eps: self.eps,
+            centred: self.centred,
+        })?;
         Ok((like_rows(out, x)?, like_rows(sum, x)?))
     }
 }

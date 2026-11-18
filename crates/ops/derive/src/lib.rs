@@ -1,4 +1,5 @@
-//! The derive of `ops::abi::Layout`: a call structure's layout as Rust gives it.
+//! The derives of the operator crate: a call structure's layout as Rust gives it
+//! (`ops::abi::Layout`), and which tensors an operator's call writes (`ops::Args`).
 //!
 //! A native kernel package receives its call as a `#[repr(C)]` structure of the operator crate,
 //! and the package's C header is generated from that definition (`ops::abi`). The header asserts
@@ -14,8 +15,8 @@ use syn::{Data, DeriveInput, Error, Fields, parse_macro_input};
 /// Implements `crate::abi::Layout` for a `#[repr(C)]` structure with named fields: its name, and
 /// each field's name with its byte offset (`core::mem::offset_of!`), in declaration order.
 ///
-/// The implementation names `crate::abi`, so the derive serves the operator crate's own call
-/// structures. A structure without `#[repr(C)]` has no layout a C declaration can share, and a
+/// The implementation names `::ops::abi`, so the derive serves the call structures of the
+/// operator crate and of every kernel package. A structure without `#[repr(C)]` has no layout a C declaration can share, and a
 /// tuple or unit structure no field names a declaration can carry; both are refused.
 #[proc_macro_derive(Layout)]
 pub fn layout(input: TokenStream) -> TokenStream {
@@ -69,11 +70,66 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         .collect();
 
     Ok(quote! {
-        impl crate::abi::Layout for #name {
+        impl ::ops::abi::Layout for #name {
             const NAME: &'static str = ::core::stringify!(#name);
             const FIELDS: &'static [(&'static str, usize)] = &[
                 #( (::core::stringify!(#fields), ::core::mem::offset_of!(#name, #fields)) ),*
             ];
+        }
+    })
+}
+
+/// Implements `ops::Args` for the arguments of an operator's call: every field marked
+/// `#[written]` is a tensor the call writes, an output or an operand it updates in place, and
+/// `written` lends them in field order. A field is an `Operand`, an `Option` of one, or a `Vec` or
+/// an array of them.
+#[proc_macro_derive(Args, attributes(written))]
+pub fn args(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand_args(&input) {
+        Ok(expanded) => expanded.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+fn expand_args(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+    let name = &input.ident;
+    let Data::Struct(data) = &input.data else {
+        return Err(Error::new_spanned(name, "an operator's arguments are a structure"));
+    };
+    let Fields::Named(fields) = &data.fields else {
+        return Err(Error::new_spanned(
+            name,
+            "an operator's arguments name their fields",
+        ));
+    };
+
+    let mut lends = Vec::new();
+    for field in &fields.named {
+        if !field.attrs.iter().any(|attribute| attribute.path().is_ident("written")) {
+            continue;
+        }
+        let ident = field.ident.as_ref();
+        let outer = match &field.ty {
+            syn::Type::Path(path) => path.path.segments.last().map(|segment| segment.ident.to_string()),
+            syn::Type::Array(_) => Some("array".to_owned()),
+            _ => None,
+        };
+        lends.push(match outer.as_deref() {
+            Some("Option") => quote! { if let Some(tensor) = self.#ident.as_mut() { written.push(tensor); } },
+            Some("Vec" | "array") => quote! { written.extend(self.#ident.iter_mut()); },
+            _ => quote! { written.push(&mut self.#ident); },
+        });
+    }
+
+    let (implementation, types, clause) = input.generics.split_for_impl();
+    Ok(quote! {
+        impl #implementation ::ops::Args for #name #types #clause {
+            fn written(&mut self) -> ::std::vec::Vec<&mut ::ops::Operand> {
+                let mut written = ::std::vec::Vec::new();
+                #( #lends )*
+                written
+            }
         }
     })
 }

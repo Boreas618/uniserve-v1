@@ -1,0 +1,327 @@
+//! Operators, the kernels packages register for them, and the call that resolves one by its path
+//! (`specs/design.md` §5.1).
+//!
+//! An operator is a name and the arguments of one call ([`Operator`]); a kernel is one
+//! implementation of it on a device ([`Kernel`]). A package registers its kernels in a
+//! [`Registry`] at paths under the operator's name, and a model calls [`call`]: the call's key is
+//! the operator's name followed by the path its arguments specialize on ([`Operator::key`]), and
+//! the kernel registered at the most specific path that covers the key computes it. At one path a
+//! later registration replaces an earlier one, so a package registered after the built-in kernels
+//! covers them where it registers.
+//!
+//! A kernel's `launch` compiles its source through the cache ([`crate::compute::module`]) and
+//! launches the module ([`crate::compute::launch`]). The registry a call resolves in is the
+//! generation's that the installed context holds, so two registries switch at a step boundary
+//! with the generations that carry them.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::context::{self, Context};
+use crate::{Error, Result, profiler};
+
+/// An operator: its name and the arguments of one call.
+pub trait Operator: 'static {
+    /// The operator's name, the first segment of its kernels' keys.
+    const NAME: &'static str;
+
+    /// The tensors and values of one call. A call's arguments are cloned when two kernels compute
+    /// the same call, as an update's comparison does, and the tensors it writes are marked
+    /// (`#[derive(ops::Args)]`, `#[written]`) so the comparison lends the second kernel others.
+    type Args<'a>: Args;
+
+    /// The path under [`Self::NAME`] one call resolves its kernel at: what the operator's kernels
+    /// specialize on, such as the phase of an attention or the element type of a weight. `NAME`
+    /// and this path, joined by `/`, are the call's whole key; an operator that does not
+    /// specialize returns nothing and its key is its name.
+    fn key(_arguments: &Self::Args<'_>) -> String {
+        String::new()
+    }
+}
+
+/// The arguments of an operator's call: the tensors it writes.
+///
+/// Derived (`#[derive(ops::Args)]`) with every output, and every operand the call updates in
+/// place, marked `#[written]`: a kernel's launch writes exactly those, so two kernels compute one
+/// call on the same inputs when the second is lent other tensors in their place.
+pub trait Args: Clone {
+    /// Every tensor the call writes, in field order.
+    fn written(&mut self) -> Vec<&mut crate::Operand>;
+}
+
+/// An implementation of the operator `O` on a device.
+pub trait Kernel<O: Operator>: Send + Sync + 'static {
+    /// Computes the operator on `arguments`: checks them, compiles the source it launches for the
+    /// constants they fix, and launches it.
+    ///
+    /// # Errors
+    ///
+    /// Arguments the kernel does not compute, a module the cache does not hold, or a launch's
+    /// failure.
+    fn launch(&self, arguments: O::Args<'_>) -> Result<()>;
+}
+
+/// One registration: the kernel, type-erased, and what it is.
+struct Registered {
+    /// What registered it and which implementation it is: two registrations of the same
+    /// implementation at the same path state the same text, so a call whose kernel kept its
+    /// text kept its kernel.
+    identity: String,
+    /// The kernel as `Arc<dyn Kernel<O>>` of its operator `O`.
+    kernel: Box<dyn Any + Send + Sync>,
+}
+
+/// The kernels registered for every operator, by their full paths.
+#[derive(Default)]
+pub struct Registry {
+    kernels: HashMap<String, Registered>,
+}
+
+impl Registry {
+    /// A registry that holds no kernel.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers `kernel` of `package` for operator `O` at `path` under the operator's name
+    /// (`""` registers at the name). A registration at a path covers every key below it, and
+    /// one at a path another holds replaces that one.
+    pub fn kernel<O: Operator, K: Kernel<O>>(&mut self, package: &str, path: &str, kernel: K) {
+        let full = join(O::NAME, path);
+        let identity = format!("{package}:{}", std::any::type_name::<K>());
+        let kernel: Arc<dyn Kernel<O>> = Arc::new(kernel);
+        self.kernels.insert(
+            full,
+            Registered {
+                identity,
+                kernel: Box::new(kernel),
+            },
+        );
+    }
+
+    /// The kernel of operator `O` registered at the most specific path that covers `key`, with
+    /// the path it is registered at and its identity.
+    fn resolve<O: Operator>(&self, key: &str) -> Option<(&str, &str, Arc<dyn Kernel<O>>)> {
+        let mut path = key;
+        loop {
+            if let Some((full, registered)) = self.kernels.get_key_value(path) {
+                let kernel = registered.kernel.downcast_ref::<Arc<dyn Kernel<O>>>()?;
+                return Some((full, &registered.identity, Arc::clone(kernel)));
+            }
+            path = &path[..path.rfind('/')?];
+        }
+    }
+
+    /// Whether a kernel is registered for operator `operator` at any path.
+    pub fn covers(&self, operator: &str) -> bool {
+        self.kernels.keys().any(|path| {
+            path == operator
+                || path
+                    .strip_prefix(operator)
+                    .is_some_and(|below| below.starts_with('/'))
+        })
+    }
+
+    /// Every registered path with the identity of its kernel, in path order.
+    pub fn paths(&self) -> Vec<(&str, &str)> {
+        let mut paths: Vec<(&str, &str)> = self
+            .kernels
+            .iter()
+            .map(|(path, registered)| (path.as_str(), registered.identity.as_str()))
+            .collect();
+        paths.sort_unstable();
+        paths
+    }
+}
+
+/// `name` and `path` joined by `/`, or `name` alone for an empty path.
+fn join(name: &str, path: &str) -> String {
+    if path.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}/{path}")
+    }
+}
+
+/// Calls the operator `O`: the kernel registered at the most specific path that covers the call's
+/// key, in the registry of the installed context's generation, computes it.
+///
+/// While the context records a launch table, the call adds one entry: the operator's name and the
+/// call's kernel, as the path it resolved to, its kernel's identity and the key of every module
+/// its launch reached, under the innermost profiler range. Two generations whose tables hold the
+/// same entries for a bucket launch the same kernels for it.
+///
+/// # Errors
+///
+/// [`Error::NoContext`] when no context is installed; [`Error::Launch`], naming the operator and
+/// the key, when no kernel covers the key or the kernel fails.
+pub fn call<'t, O: Operator>(arguments: O::Args<'t>) -> Result<()> {
+    let key = join(O::NAME, &O::key(&arguments));
+    let refused = |source| Error::Launch {
+        operator: O::NAME,
+        key: key.clone(),
+        source: Box::new(source),
+    };
+
+    let context = context::current("a call")?;
+    let (registry, recording) = {
+        let state = context.state();
+        let registry = state
+            .kernels
+            .as_ref()
+            .map(|generation| Arc::clone(generation.registry()));
+        (registry, state.launches.is_some())
+    };
+    let registry = registry.ok_or_else(|| {
+        refused(Error::Unsupported {
+            operation: "a call",
+            reason: "the context holds no generation, whose registry resolves a kernel".to_owned(),
+        })
+    })?;
+    let (path, identity, kernel) = registry.resolve::<O>(&key).ok_or_else(|| {
+        refused(Error::Unsupported {
+            operation: "a call",
+            reason: "no kernel is registered at its key or any path above it".to_owned(),
+        })
+    })?;
+
+    if recording {
+        context.state().reached = Some(Vec::new());
+    }
+    let launched = kernel.launch(arguments).map_err(refused);
+    if recording {
+        record(&context, O::NAME, path, identity);
+    }
+    launched
+}
+
+/// Adds the call of `operator`'s kernel at `path` to the launch table `context` is recording,
+/// with the modules its launch reached.
+fn record(context: &Context, operator: &'static str, path: &str, identity: &str) {
+    let mut state = context.state();
+    let reached = state.reached.take().unwrap_or_default();
+    let range = profiler::path(&state.paths);
+
+    let mut entry = format!("{path} {identity}");
+    for key in &reached {
+        entry.push(' ');
+        entry.push_str(key.as_str());
+    }
+    if let Some(launches) = state.launches.as_mut() {
+        launches.push((operator, entry, range, 0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::Generation;
+
+    struct Scale;
+
+    #[derive(Clone, crate::Args)]
+    struct ScaleArgs {
+        phase: &'static str,
+        seen: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Operator for Scale {
+        const NAME: &'static str = "scale";
+        type Args<'a> = ScaleArgs;
+
+        fn key(arguments: &ScaleArgs) -> String {
+            arguments.phase.to_owned()
+        }
+    }
+
+    struct Named(&'static str);
+
+    impl Kernel<Scale> for Named {
+        fn launch(&self, arguments: ScaleArgs) -> Result<()> {
+            arguments.seen.lock().unwrap().push(self.0);
+            Ok(())
+        }
+    }
+
+    fn calls(registry: Registry, phases: &[&'static str]) -> Vec<&'static str> {
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(Generation::new(0, []).with_registry(Arc::new(registry))));
+        let _guard = context.enter();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for phase in phases {
+            call::<Scale>(ScaleArgs {
+                phase,
+                seen: Arc::clone(&seen),
+            })
+            .unwrap();
+        }
+        let calls = seen.lock().unwrap().clone();
+        drop(_guard);
+        calls
+    }
+
+    #[test]
+    fn a_call_takes_the_kernel_at_the_most_specific_path() {
+        let mut registry = Registry::new();
+        registry.kernel::<Scale, _>("built-in", "", Named("general"));
+        registry.kernel::<Scale, _>("chunked", "prefill", Named("prefill"));
+
+        assert_eq!(
+            calls(registry, &["decode", "prefill", "prefill/long"]),
+            ["general", "prefill", "prefill"]
+        );
+    }
+
+    #[test]
+    fn a_later_registration_at_one_path_replaces_the_earlier() {
+        let mut registry = Registry::new();
+        registry.kernel::<Scale, _>("built-in", "", Named("first"));
+        registry.kernel::<Scale, _>("package", "", Named("second"));
+
+        assert_eq!(calls(registry, &["decode"]), ["second"]);
+    }
+
+    #[test]
+    fn a_key_no_path_covers_is_refused_with_the_key() {
+        let mut registry = Registry::new();
+        registry.kernel::<Scale, _>("chunked", "prefill", Named("prefill"));
+
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(Generation::new(0, []).with_registry(Arc::new(registry))));
+        let _guard = context.enter();
+
+        let refused = call::<Scale>(ScaleArgs {
+            phase: "decode",
+            seen: Arc::default(),
+        })
+        .unwrap_err();
+        assert!(matches!(refused, Error::Launch { operator: "scale", ref key, .. } if key == "scale/decode"));
+    }
+
+    #[test]
+    fn a_recorded_call_names_its_kernel_and_its_registration() {
+        let mut registry = Registry::new();
+        registry.kernel::<Scale, _>("built-in", "", Named("general"));
+        assert!(registry.covers("scale"));
+        assert!(!registry.covers("sca"));
+
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(Generation::new(0, []).with_registry(Arc::new(registry))));
+        context.record_launches();
+        let _guard = context.enter();
+        call::<Scale>(ScaleArgs {
+            phase: "decode",
+            seen: Arc::default(),
+        })
+        .unwrap();
+
+        let table = context.take_launches();
+        assert_eq!(table.len(), 1);
+        assert_eq!(table[0].0, "scale");
+        assert!(table[0].1.starts_with("scale built-in:"), "{}", table[0].1);
+    }
+}

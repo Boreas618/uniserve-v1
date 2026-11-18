@@ -20,8 +20,8 @@
 //! fails the package's build. The headers are files of the kernel-source library
 //! `uniserve_kernels` (`crates/ops/python/src/uniserve_kernels/include/`), which the Build
 //! Server's environment installs, digests into every module's identity and passes as the include
-//! directory of every native compilation. `cargo test -p ops` regenerates them and compares them
-//! with the committed files (`abi::headers`); `UPDATE_EXPECT=1` writes the new output.
+//! directory of every native compilation. `cargo test -p kernels` regenerates them and compares
+//! them with the committed files (`kernels`' `headers`); `UPDATE_EXPECT=1` writes the new output.
 //!
 //! An enumeration a package reads, in a call field or in a definition its build compiles in, is
 //! rendered with its enumerators named `<ENUMERATION>_<VARIANT>` in capitals: the element type a
@@ -35,9 +35,6 @@ use std::ffi::{CStr, c_char};
 use tensor::DType;
 
 use crate::{Error, Result};
-
-#[cfg(test)]
-mod headers;
 
 /// The derive of [`Layout`] for a `#[repr(C)]` call structure.
 pub use ops_derive::Layout;

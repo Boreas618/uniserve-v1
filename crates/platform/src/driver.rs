@@ -104,6 +104,7 @@ driver_table! {
     device_get_count = "cuDeviceGetCount": fn(*mut i32);
     device_get_attribute = "cuDeviceGetAttribute": fn(*mut i32, sys::CUdevice_attribute, i32);
     device_get_uuid = "cuDeviceGetUuid_v2": fn(*mut sys::CUuuid, i32);
+    device_get_name = "cuDeviceGetName": fn(*mut c_char, i32, i32);
     device_can_access_peer = "cuDeviceCanAccessPeer": fn(*mut i32, i32, i32);
     get_error_name = "cuGetErrorName": fn(CuResult, *mut *const c_char);
     get_error_string = "cuGetErrorString": fn(CuResult, *mut *const c_char);

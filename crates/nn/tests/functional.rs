@@ -736,7 +736,7 @@ fn the_normalizations_state_their_kernels() {
                 "weighted_rms_norm",
                 "dtype_f32_columns_8_tile_8_absmax_false_activation_bf16"
             ),
-            ("add_rms_norm", "dtype_bf16_columns_8_tile_8_pdl_false"),
+            ("add_rms_norm", "add_rms_norm"),
             ("gated_rms_norm", "dtype_bf16_columns_8_tile_8"),
             // The row width is not in a layer normalization's key: its tile is.
             ("layer_norm", "dtype_bf16_tile_8_bias_true_pdl_false"),

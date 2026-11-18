@@ -1,6 +1,6 @@
 [package]
 name = "ops-derive"
-description = "The derive of the operator crate's call-structure layout (`ops::abi::Layout`)"
+description = "The derives of the operator crate: a call structure's layout (`ops::abi::Layout`) and the tensors an operator's call writes (`ops::Args`)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
