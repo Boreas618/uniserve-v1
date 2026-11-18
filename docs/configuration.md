@@ -1,38 +1,50 @@
 # Configuration
 
-A UniServe deployment is configured by its policy package and nothing else. The package's `config.toml` is one tree of serving options: its top level holds the options most deployments state, the rest sit in `*_config` tables, one per part of the system they configure, and `[[worker_groups]]` tables state the [deployment layout](#deployment-layout) of a parallel configuration other than one tensor-parallel worker group per scheduler.
+A UniServe deployment is a package and nothing else: a Rust crate whose `Cargo.toml` states the package's name, which is the deployment's, the packages the deployment is composed of as ordinary `[dependencies]`, and the option values in `[package.metadata.uniserve]`, the table Cargo leaves to external tools. The options are one tree: its top level holds the options most deployments state, under the names vLLM's and SGLang's command lines give them (`--max-model-len` is `max_model_len`), the rest sit in `*_config` tables, one per part of the system they configure, and `[[worker_groups]]` tables state the [deployment layout](#deployment-layout) of a parallel configuration other than one tensor-parallel worker group per scheduler. There are no options on the command line and no other configuration file, and the base reads no deployment setting from the environment.
 
-## Policy package
+## Package
 
-A policy package is a directory: `config.toml`, required, and `programs/`, optional, the sources of the programs its configuration lists. The directory's name is the deployment's name: it names the deployment's persistent state on every node ([Revisions](#revisions)). `uniserve serve` takes the package and no option of the configuration:
+The smallest deployment is `cargo new` and one line, `model`:
 
 ```bash
-uniserve serve configs/minimax_h3/ulysses4
+cargo new qwen3 && cd qwen3
+cat >> Cargo.toml <<'TOML'
+
+[package.metadata.uniserve]
+model = "Qwen/Qwen3-8B"
+TOML
+uniserve serve .
 ```
 
 ```toml
-# configs/minimax_h3/ulysses4/config.toml, with the options of a four-GPU host added
+# configs/minimax_h3/ulysses4/Cargo.toml
+[package]
+name = "minimax-h3-ulysses4"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.uniserve]
 model = "FastVideo/FastVideo-FastH3-8-Step-V2"
 served_model_name = "FastH3"
-max_running_requests = 2
-max_model_len = 10240
 
-[admin_config]
-host = "0.0.0.0"
-port = 8000
-
-[video_config]
-text_capacities = [1024]
-
-[[worker_groups]]
+[[package.metadata.uniserve.worker_groups]]
 id = "model"
 ranks = ["cuda:0-3"]
 # ...
 ```
 
-An option the file does not state takes its default, and `GET /admin/policy` returns the file of the current revision with the options it states, defaults left out, so the file read back starts the same deployment and does not read options of another model family or rank-assignment mode as stated. A start and a change are one operation: a start applies the package to an empty deployment, so every option is a change, and every option a start can state a change can change ([admin API](admin.md#policy)).
+`uniserve serve <address>` takes one thing, the address of the package: a local directory, or a git address (`https://`, `ssh://`, `git@host:path`, `file://`, or a path ending in `.git`, with `#<reference>` naming a branch, tag or commit; the default branch otherwise), which the base clones into `$XDG_CACHE_HOME/uniserve/sources/` and checks out at the commit the reference names each time the command runs. The address is never something built: a package that depends on the interface crate `uniserve` has a module, which the engines build with cargo for `wasm32-unknown-unknown` into the base's cache and load, its `main` registering the packages it composes; a package that does not depend on it has no module and serves what is built in. Only the root package's options are read, as Cargo reads `[profile]` and `[patch]` at the root alone; a package's own parameters are the arguments of its `register`.
 
-`uniserve serve PACKAGE` takes two more arguments, neither an option of the configuration. `--ready-fd FD` names an inherited descriptor the daemon writes its readiness record to: one JSON line once its listeners are bound and one once it serves, each stating the endpoints it bound ([admin API](admin.md#listeners)). `--log-level` sets the log level of every target of the `uniserve` process, and `--log-level-http` the level of the daemon's HTTP stack (the server and the media-fetching client); every subcommand takes them, before or after its name. A level is one of tracing's names (`off`, `error`, `warn`, `info`, `debug`, `trace`), `info` when unset, and any other value is refused. The environment sets no level (`RUST_LOG` is not read). The daemon starts its engine processes at its own `--log-level`, and a Storage Server its helpers at its own; lines name the level as tracing does (`WARN`, not `WARNING`).
+The first run of a package's name on a node starts serving it, in the foreground; ending the command (`SIGINT` or `SIGTERM`) stops serving. **Running the command again while that name serves is the deployment's update** ([admin](admin.md#updates)): the command finds the daemon that serves the name through its socket in the deployment's runtime directory (`$XDG_RUNTIME_DIR/uniserve/deployments/<name>/daemon.sock`) and submits the address and its own executable; the daemon reads the package itself, compares it with the current revision and decides how each difference takes effect ([Effects](#effects)). The command prints the update's phases and the revision's record, and ends with the change: with status 0 once it converged, otherwise with status 1 and the reason. While the command runs the change is on trial; its normal end follows the commit, and interrupting it rolls the change back.
+
+```console
+$ uniserve serve ./qwen3            # edited: max_num_batched_tokens = 4096
+uniserve: updating qwen3 to /srv/qwen3 (5f1c2a9e0b7d)
+uniserve: revision 7 converged (effect step, 30.0 s)
+uniserve:   max_num_batched_tokens default -> 4096 (step)
+```
+
+What the deployment's module is built from is identified by a digest: the lockfile of the package's workspace, then every file of every path package the root package depends on, transitively, build products left out. Another digest is another module ([Effects](#effects)).
 
 Every option is checked by its type when the package is read, and an error names its path: an unknown option, a value its option does not take, or zero for a positive count. A value is written as TOML writes it: `2`, `true`, `"text"`, `[1024, 4096]`, `{ mode = "quality" }`. A duration is whole seconds or text with units (`"500ms"`, `"30s"`, `"5m"`, `"1h"`). A byte size is whole bytes or text of an integer with a decimal (`"20MB"`) or binary (`"512MiB"`) unit. Paths in options resolve against the server's working directory. A package is checked the same way whether it starts the deployment or changes it: a target is refused while the deployment serves exactly when a start with it would be.
 
@@ -48,22 +60,22 @@ id = "model"
 ranks = ["gb200-a/cuda:0-3", "gb200-b/cuda:0-3"]
 ```
 
-A node other than the leader reads its own package's `hosts`, `admin_config.join`, `build_config` and `storage_config`; the rest of the deployment is the leader's. The packages of the hosts state the same `hosts` and join port, and each states its own host's Build Server.
+A node other than the leader reads its own package's `hosts`, `admin_config.join`, `build_config` and `storage_config`; the rest of the deployment is the leader's. The packages of the hosts state the same `hosts` and join port, and each states its own host's Build Server. A deployment's update is the command run again on the leader's host: the leader carries the change to the other nodes, and a run of the command on another node while it serves is refused with the leader's name. A host that joins the deployment by a change of `hosts` runs the command there, its first run of the name.
 
 ### Revisions
 
-Every package a deployment converged to is a revision, numbered upward and kept as a complete package in the deployment's persistent state directory on each node, `$XDG_STATE_HOME/uniserve/deployments/<name>` (`~/.local/state/uniserve/deployments/<name>` without `XDG_STATE_HOME`), never in the runtime directory, which ends with the user's session:
+Every package a deployment converged to is a revision, numbered upward and kept in the deployment's persistent state directory on each node, `$XDG_STATE_HOME/uniserve/deployments/<name>` (`~/.local/state/uniserve/deployments/<name>` without `XDG_STATE_HOME`), never in the runtime directory, which ends with the user's session:
 
 ```text
 <state>/
   revisions/
-    41/  config.toml  programs/  lock.toml  revision.toml
-    42/  config.toml  programs/  lock.toml  revision.toml
+    41/  source/  lock.toml  revision.toml
+    42/  source/  lock.toml  revision.toml
   current -> revisions/42
   program-state/
 ```
 
-`config.toml` and `programs/` are the package, what `GET /admin/policy?revision=N` returns. `lock.toml` holds the module revisions the apply fixed at the Build Server, the programs' included, so a revision named `latest` is resolved once, when it is applied, and never again on a restart. `revision.toml` records the change: when it began (`time`), who wrote it (`writer`: `start` for the package a node started with, `operator` for a `PUT /admin/policy`, or the name of the control program whose output it is), each option it changed with its effect and its value before and after (`changes`), its heaviest effect (`effect`), how it ended (`result`: `converging`, `converged`, `rolled_back` or `abandoned`), why it did not converge (`reason`) and how long it took (`seconds`). A change writes its revision's directory and syncs it before it executes, and replaces `current` with a link to it in one rename once the deployment converged; a change that did not converge records why and leaves `current` where it was. A revision a leader left converging when it ended is recorded `abandoned` when the deployment starts again. The newest 64 revisions are kept beside `current` and the one that converges.
+`source/` holds the root package's own files (`Cargo.toml` with its options, `Cargo.lock`, `src/`, the directories of its program crates), build products and nested repositories left out. `lock.toml` holds the module revisions the apply fixed at the Build Server, the programs' included, so a revision named `latest` is resolved once, when it is applied, and never again on a restart. `revision.toml` records the change: when it began (`time`); who submitted it (`writer`: `start` for the package a node started with, `operator` for a run of the command while the deployment serves, or the name of the controller whose returned options it is); where the package was read from (`source`: its `address`, its `directory`, the git `commit` it resolved to or the commit of the repository it lies in, and the `digest` of what its module is built from); the checkpoint's revision (`checkpoint`: the commit of the Hugging Face snapshot `model` resolves to); the version of `uniserve` with the digest of its executable (`uniserve`); each option it changed with its effect and its value before and after (`changes`); its heaviest effect (`effect`); how it ended (`result`: `converging`, `converged`, `rolled_back` or `abandoned`); why it did not converge (`reason`); and how long it took (`seconds`). A change writes its revision's directory and syncs it before it executes, and replaces `current` with a link to it in one rename once the deployment converged; a change that did not converge records why and leaves `current` where it was. A revision a leader left converging when it ended is recorded `abandoned` when the deployment starts again. The newest 64 revisions are kept beside `current` and the one that converges. To undo a change that converged, run the command on the package of the revision before it (its `source/`, or its address at its commit).
 
 A node started with the package its current revision holds starts that revision with the modules its `lock.toml` fixed. A node started with another package starts it as a change of the current revision: it becomes current once the deployment serves, and the current revision starts instead when it does not come up.
 
