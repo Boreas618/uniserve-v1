@@ -9,9 +9,9 @@ use uniserve::abi::{self, ARG_ENTRY, ArgKind};
 use uniserve::mesh::DeviceMesh;
 use wasmtime::{Caller, Linker, Memory, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
-use crate::host::{Argument, Host};
 use crate::table::{Entry, Table};
 use crate::{Error, Result};
+use uniserve::host::{Argument, Host};
 
 /// A deployment's module, compiled once and instantiated any number of times.
 #[derive(Clone)]
@@ -302,7 +302,7 @@ impl<H: Host> Instance<H> {
 }
 
 /// The value of a reply `Result<T, String>`: the bytes of `T`, or the implementation's error.
-fn answer(message: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn answer(message: &[u8]) -> Result<Vec<u8>> {
     match message.split_first() {
         Some((0, value)) => Ok(value.to_vec()),
         Some((1, error)) => Err(Error::Call(

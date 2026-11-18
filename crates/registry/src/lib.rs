@@ -13,6 +13,10 @@
 //! | Rebinds | At a step boundary the key points at the new implementation; the earlier one is kept until the commit | [`Binding`] |
 //! | Observes | Each call's entry and exit are probe points; a probe receives a span | [`Span`], [`Instance::observe`] |
 //!
+//! A [`Registry`] joins the built-in packages the base compiles in, registered first, and the
+//! deployment's module, registered after them: one table, the most specific path winning and,
+//! at one path, the deployment's registration covering the built-in one.
+//!
 //! The registry knows no interface by name: an interface is a trait of the `uniserve` crate or
 //! of any package, and the base calls one of its methods by the interface's name, the key and
 //! the method's index ([`Instance::invoke`]). What the base itself answers (tensors, kernels,
@@ -20,17 +24,18 @@
 
 mod binding;
 mod handles;
-mod host;
 mod instance;
+mod registry;
 mod table;
 
 use std::sync::OnceLock;
 
 pub use binding::Binding;
 pub use handles::Handles;
-pub use host::{Argument, Host};
 pub use instance::{Budget, Instance, Module, Span};
-pub use table::{Entry, Table};
+pub use registry::{Builtin, Registry};
+pub use table::{Entry, Native, Table};
+pub use uniserve::host::{Argument, Host};
 
 /// Why a call through the registry failed.
 #[derive(Debug, Clone, PartialEq, Eq)]

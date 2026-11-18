@@ -54,40 +54,33 @@ pub fn register<I: Interface + ?Sized + 'static>(key: &str, implementation: Box<
 
 /// The [`abi::Dispatch`] of the interface `I`: the function the base calls a registration of
 /// `I` through.
-#[cfg_attr(
-    not(target_arch = "wasm32"),
-    expect(
-        clippy::extra_unused_type_parameters,
-        reason = "natively no base calls a registration"
-    )
-)]
+#[cfg(target_arch = "wasm32")]
 extern "C" fn trampoline<I: Interface + ?Sized + 'static>(
     entry: usize,
     method: u32,
     input: usize,
     len: usize,
 ) -> u64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let input = abi::guest::input(input, len);
+    let input = abi::guest::input(input, len);
+    abi::guest::give(&dispatched::<I>(entry, method, &input))
+}
 
-        // SAFETY: the base passes back the `entry` that `register::<I>` made of a `Box<Box<I>>`,
-        // which no other call borrows: an instance runs one call at a time.
-        let implementation = unsafe { &mut **(entry as *mut Box<I>) };
+/// The [`abi::Dispatch`] of the interface `I` for a built-in package, natively.
+#[cfg(not(target_arch = "wasm32"))]
+fn trampoline<I: Interface + ?Sized + 'static>(entry: usize, method: u32, input: &[u8]) -> Vec<u8> {
+    dispatched::<I>(entry, method, input)
+}
 
-        let result: std::result::Result<Vec<u8>, String> =
-            I::dispatch(implementation, method, &input).map_err(|error| error.to_string());
-        let message = match result {
-            Ok(output) => output,
-            Err(error) => abi::encode(&Err::<(), String>(error)).unwrap_or_default(),
-        };
-        abi::guest::give(&message)
-    }
+/// The message of method `method` of the registration `entry` of `I` called on `input`: its
+/// result, or its error.
+fn dispatched<I: Interface + ?Sized + 'static>(entry: usize, method: u32, input: &[u8]) -> Vec<u8> {
+    // SAFETY: the base passes back the `entry` that `register::<I>` made of a `Box<Box<I>>`,
+    // which no other call borrows: an instance runs one call at a time.
+    let implementation = unsafe { &mut **(entry as *mut Box<I>) };
 
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (entry, method, input, len);
-        0
+    match I::dispatch(implementation, method, input) {
+        Ok(output) => output,
+        Err(error) => abi::encode(&Err::<(), String>(error.to_string())).unwrap_or_default(),
     }
 }
 

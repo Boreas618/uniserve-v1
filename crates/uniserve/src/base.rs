@@ -98,18 +98,70 @@ fn failure() -> Error {
     Error::new(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The error of a base function called natively, where no base answers it.
+#[cfg(not(target_arch = "wasm32"))]
+use crate::host::native;
+
+/// The error of a base function no host of this transport answers yet.
 #[cfg(not(target_arch = "wasm32"))]
 fn outside(function: &str) -> Error {
     Error::new(format!(
-        "uniserve::base::{function} is answered by the base inside a package's module only"
+        "uniserve::base::{function} is answered inside a package's module only"
     ))
 }
 
-/// Panics for an infallible base function called natively.
+/// An operator call of a built-in package: a kernel registered natively takes the typed
+/// arguments at `typed`, and a kernel of the base reads the entries.
 #[cfg(not(target_arch = "wasm32"))]
-fn unanswered(function: &str) -> ! {
-    panic!("{}", outside(function))
+fn native_call(key: &str, typed: usize, entries: &[u8], count: usize) -> Result<()> {
+    use crate::abi::{ArgKind, unpack};
+    use crate::host::Argument;
+
+    let mut arguments = Vec::with_capacity(count);
+    let mut outputs = Vec::new();
+    for entry in entries.as_chunks::<{ crate::abi::ARG_ENTRY }>().0 {
+        let kind = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        let mut word = [0; 8];
+        word.copy_from_slice(&entry[8..]);
+        let value = u64::from_le_bytes(word);
+
+        arguments.push(match ArgKind::of(kind) {
+            Some(ArgKind::Read) => Argument::Read(value as u32),
+            Some(ArgKind::Write) => Argument::Write(value as u32),
+            Some(ArgKind::Float) => Argument::Float(f32::from_bits(value as u32)),
+            Some(ArgKind::Integer) => Argument::Integer(value),
+            Some(ArgKind::Output) => {
+                outputs.push(value as usize);
+                Argument::Output
+            }
+            Some(ArgKind::Text) => {
+                let (pointer, len) = unpack(value);
+                // SAFETY: a native text argument is a pointer and a length of a `&str` the call
+                // holds, packed by `entries`; natively it fits the packing only below 4 GiB,
+                // which `entries` checked.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(pointer as usize as *const u8, len as usize)
+                };
+                Argument::Text(String::from_utf8_lossy(bytes).into_owned())
+            }
+            None => return Err(Error::new(format!("an argument of kind {kind}"))),
+        });
+    }
+
+    let handles = native::with("call", |host| host.call_operator(key, typed, &arguments))?
+        .map_err(Error::new)?;
+    if handles.len() != outputs.len() {
+        return Err(Error::new(format!(
+            "the kernel at `{key}` made {} tensors for {} outputs",
+            handles.len(),
+            outputs.len()
+        )));
+    }
+    for (address, handle) in outputs.into_iter().zip(handles) {
+        // SAFETY: an output entry is the address of the `id` of a `Tensor::unbound` the call
+        // holds mutably for its duration (`entries`).
+        unsafe { *(address as *mut u32) = handle };
+    }
+    Ok(())
 }
 
 /// A handle the base returned as an `i64`, negative on failure.
@@ -165,8 +217,7 @@ pub fn register(interface: &str, key: &str, entry: usize, dispatch: crate::abi::
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (interface, key, entry, dispatch);
-        unanswered("register")
+        crate::host::native::register(interface, key, entry, dispatch)
     }
 }
 
@@ -184,8 +235,10 @@ pub fn checkpoint_file(checkpoint: &Checkpoint, name: &str) -> Result<Vec<u8>> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (checkpoint, name);
-        Err(outside("checkpoint_file"))
+        native::with("checkpoint_file", |host| {
+            host.checkpoint_file(checkpoint.id, name)
+        })?
+        .map_err(Error::new)
     }
 }
 
@@ -211,8 +264,11 @@ pub fn checkpoint_tensor(checkpoint: &Checkpoint, name: &str, mesh: &DeviceMesh)
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (checkpoint, name, mesh);
-        Err(outside("checkpoint_tensor"))
+        let id = native::with("checkpoint_tensor", |host| {
+            host.checkpoint_tensor(checkpoint.id, name, mesh)
+        })?
+        .map_err(Error::new)?;
+        Ok(Tensor::from_handle(id))
     }
 }
 
@@ -233,8 +289,10 @@ pub fn tensor_shape(tensor: &Tensor) -> Vec<usize> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = tensor;
-        unanswered("tensor_shape")
+        native::expect("tensor_shape", |host| host.tensor_shape(tensor.id))
+            .into_iter()
+            .map(|extent| extent as usize)
+            .collect()
     }
 }
 
@@ -250,8 +308,8 @@ pub fn tensor_dtype(tensor: &Tensor) -> DType {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = tensor;
-        unanswered("tensor_dtype")
+        let code = native::expect("tensor_dtype", |host| host.tensor_dtype(tensor.id));
+        crate::abi::dtype_of(code).unwrap_or(DType::U8)
     }
 }
 
@@ -277,8 +335,11 @@ pub fn tensor_temporary(shape: &[usize], dtype: DType) -> Tensor {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (shape, dtype);
-        unanswered("tensor_temporary")
+        let shape: Vec<u64> = shape.iter().map(|&extent| extent as u64).collect();
+        let code = crate::abi::dtype_code(dtype);
+        Tensor::from_handle(native::expect("tensor_temporary", |host| {
+            host.tensor_temporary(&shape, code)
+        }))
     }
 }
 
@@ -297,8 +358,11 @@ pub fn tensor_new(shape: &[usize], dtype: DType) -> Tensor {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (shape, dtype);
-        unanswered("tensor_new")
+        let shape: Vec<u64> = shape.iter().map(|&extent| extent as u64).collect();
+        let code = crate::abi::dtype_code(dtype);
+        Tensor::from_handle(native::expect("tensor_new", |host| {
+            host.tensor_new(&shape, code)
+        }))
     }
 }
 
@@ -311,7 +375,11 @@ pub fn tensor_release(id: u32) {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = id;
+    {
+        // A release outside a call of the base (a tensor the base itself built for a message)
+        // has nothing to end.
+        let _ = native::with("tensor_release", |host| host.tensor_release(id));
+    }
 }
 
 /// `tensor` viewed with the extents `shape`, of as many elements.
@@ -328,8 +396,12 @@ pub fn tensor_reshape(tensor: &Tensor, shape: &[usize]) -> Result<Tensor> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (tensor, shape);
-        Err(outside("tensor_reshape"))
+        let shape: Vec<u64> = shape.iter().map(|&extent| extent as u64).collect();
+        let id = native::with("tensor_reshape", |host| {
+            host.tensor_reshape(tensor.id, &shape)
+        })?
+        .map_err(Error::new)?;
+        Ok(Tensor::from_handle(id))
     }
 }
 
@@ -346,8 +418,11 @@ pub fn tensor_narrow(tensor: &Tensor, axis: usize, start: usize, len: usize) -> 
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (tensor, axis, start, len);
-        Err(outside("tensor_narrow"))
+        let id = native::with("tensor_narrow", |host| {
+            host.tensor_narrow(tensor.id, axis as u32, start as u64, len as u64)
+        })?
+        .map_err(Error::new)?;
+        Ok(Tensor::from_handle(id))
     }
 }
 
@@ -389,8 +464,7 @@ pub fn call(key: &str, typed: usize, entries: &[u8], count: usize) -> Result<()>
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (key, typed, entries, count);
-        Err(outside("call"))
+        native_call(key, typed, entries, count)
     }
 }
 
@@ -440,8 +514,7 @@ pub fn copy(to: &mut Tensor, from: &Tensor) -> Result<()> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (to, from);
-        Err(outside("copy"))
+        native::with("copy", |host| host.copy(to.id, from.id))?.map_err(Error::new)
     }
 }
 
@@ -455,8 +528,7 @@ pub fn all_reduce(tensor: &mut Tensor) -> Result<()> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = tensor;
-        Err(outside("all_reduce"))
+        native::with("all_reduce", |host| host.all_reduce(tensor.id))?.map_err(Error::new)
     }
 }
 
@@ -470,8 +542,7 @@ pub fn all_gather(send: &Tensor, receive: &mut Tensor) -> Result<()> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (send, receive);
-        Err(outside("all_gather"))
+        native::with("all_gather", |host| host.all_gather(send.id, receive.id))?.map_err(Error::new)
     }
 }
 
@@ -485,8 +556,7 @@ pub fn all_to_all(send: &Tensor, receive: &mut Tensor) -> Result<()> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (send, receive);
-        Err(outside("all_to_all"))
+        native::with("all_to_all", |host| host.all_to_all(send.id, receive.id))?.map_err(Error::new)
     }
 }
 
@@ -561,8 +631,9 @@ pub(crate) fn request_field(request: &Request, field: RequestField) -> u64 {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (request, field);
-        unanswered("request_field")
+        native::expect("request_field", |host| {
+            Ok(host.request_field(request.id().0, field as u32))
+        })
     }
 }
 
@@ -585,8 +656,9 @@ pub fn request_output(request: &Request, name: &str) -> Vec<f32> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (request, name);
-        unanswered("request_output")
+        native::expect("request_output", |host| {
+            Ok(host.request_output(request.id().0, name))
+        })
     }
 }
 
@@ -603,8 +675,9 @@ pub fn request_extra(request: &Request, name: &str) -> Option<String> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (request, name);
-        unanswered("request_extra")
+        native::expect("request_extra", |host| {
+            Ok(host.request_extra(request.id().0, name))
+        })
     }
 }
 
@@ -624,7 +697,13 @@ pub fn queue_options(queue: &Queue) -> Options {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    unanswered("queue_options")
+    {
+        let bytes = native::expect("queue_options", |host| Ok(host.queue_options()));
+        match crate::abi::decode(&bytes) {
+            Ok(options) => options,
+            Err(error) => panic!("the base's options: {error}"),
+        }
+    }
 }
 
 /// How many of the positions `request` reads next `group` already holds.
@@ -637,8 +716,9 @@ pub fn group_hit(group: &Group, request: &Request) -> u32 {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (group, request);
-        unanswered("group_hit")
+        native::expect("group_hit", |host| {
+            Ok(host.group_hit(group.id() as u32, request.id().0))
+        })
     }
 }
 
@@ -653,8 +733,9 @@ pub fn series(name: &str) -> Series {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = name;
-        unanswered("series")
+        Series {
+            id: native::expect("series", |host| Ok(host.series(name))),
+        }
     }
 }
 
@@ -668,8 +749,9 @@ pub fn series_quantile(series: &Series, window: Duration, quantile: f64) -> f64 
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (series, window, quantile);
-        unanswered("series_quantile")
+        native::expect("series_quantile", |host| {
+            Ok(host.series_quantile(series.id, window.as_nanos() as u64, quantile))
+        })
     }
 }
 
@@ -683,8 +765,9 @@ pub fn series_rate(series: &Series, window: Duration) -> f64 {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (series, window);
-        unanswered("series_rate")
+        native::expect("series_rate", |host| {
+            Ok(host.series_rate(series.id, window.as_nanos() as u64))
+        })
     }
 }
 
@@ -711,8 +794,12 @@ pub(crate) fn metric(kind: MetricKind, name: &str, labels: &[(&str, &str)], valu
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (kind, name, labels, value);
-        unanswered("metric")
+        if let Ok(message) = crate::abi::encode(&(name, labels)) {
+            native::expect("metric", |host| {
+                host.metric(kind as u32, &message, value);
+                Ok(())
+            });
+        }
     }
 }
 
@@ -742,8 +829,9 @@ pub(crate) fn span_field(span: &Span, field: SpanField) -> Vec<u8> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (span, field);
-        unanswered("span_field")
+        native::expect("span_field", |host| {
+            Ok(host.span_field(span.id, field as u32))
+        })
     }
 }
 
