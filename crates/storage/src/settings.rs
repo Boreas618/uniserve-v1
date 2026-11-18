@@ -81,6 +81,12 @@ pub struct ServerSettings {
     /// input its pool acts on and every completion it produces (`specs/buffer-pool.md` §18). A
     /// failure to write stops the trace, not the pool. No trace when unset.
     pub buffer_pool_trace: Option<PathBuf>,
+    /// Record the server's trace in this directory: every claim, retention, tensor, storage,
+    /// reservation, shoot-down, Transfer Server task and restart in place, with the server's
+    /// state after each in the terms of its model (`tools/verification/device-storage`), one file
+    /// per server process. A failure to write stops the trace, not the server. No trace when
+    /// unset.
+    pub server_trace: Option<PathBuf>,
     /// How long the server waits before it starts a child process again (its Mooncake connector
     /// or its Transfer Server) after one ended, in seconds; the wait doubles with each process in
     /// a row that ended before it connected, up to `child_restart_max_s`, so a child that cannot
@@ -120,6 +126,7 @@ impl Default for ServerSettings {
             transfer_deadline_s: 60,
             put_deadline_s: 60,
             buffer_pool_trace: None,
+            server_trace: None,
             child_restart_s: 5,
             child_restart_max_s: 300,
             shoot_down_s: 60,
@@ -176,7 +183,9 @@ impl ServerSettings {
     /// while no task of it is in flight, as at a restart in place; and while a trace records, the
     /// deadlines of the pools' tasks (`transfer_deadline_s`, `put_deadline_s`) are part of each
     /// pool's state, which the trace holds only from an image, so they change with a new process
-    /// too. Every other setting the server reads each time it acts on it: the host reserve at an
+    /// too. The server's trace (`server_trace`) starts from the server's first state, which a
+    /// process states once, when it starts or takes a restart in place over. Every other setting
+    /// the server reads each time it acts on it: the host reserve at an
     /// admission, the deadlines at a task's start, the chunk and progress period at the Transfer
     /// Server's next chunk, the waits before a child starts again and the shoot-down's deadline
     /// when they begin; the cluster directory's leader and period, and the handoff's transports,
@@ -193,6 +202,7 @@ impl ServerSettings {
             transfer_deadline_s,
             put_deadline_s,
             buffer_pool_trace,
+            server_trace,
             child_restart_s: _,
             child_restart_max_s: _,
             shoot_down_s: _,
@@ -207,6 +217,7 @@ impl ServerSettings {
             || *transfer_calibration != next.transfer_calibration
             || *nixl_transports != next.nixl_transports
             || *buffer_pool_trace != next.buffer_pool_trace
+            || *server_trace != next.server_trace
             || (traced && deadlines)
     }
 }
@@ -321,6 +332,10 @@ mod tests {
             },
             ServerSettings {
                 buffer_pool_trace: Some("/var/trace".into()),
+                ..serving.clone()
+            },
+            ServerSettings {
+                server_trace: Some("/var/trace".into()),
                 ..serving.clone()
             },
         ];

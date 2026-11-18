@@ -24,7 +24,11 @@ use storage_server::{Children, Program, Server};
 /// alone beside the test's output.
 pub(crate) fn helper() -> Program {
     let path = Path::new(env!("CARGO_BIN_EXE_storage-server-helper"));
-    Program::open(path, vec!["--log-level".into(), "warn".into()]).unwrap()
+    Program::open(
+        path,
+        vec!["--log-level".into(), "warn".into(), "storage-server".into()],
+    )
+    .unwrap()
 }
 
 /// The Transfer Server a test's server runs from the helper, with the default settings' options
@@ -49,6 +53,8 @@ pub(crate) struct Running {
     stop: Arc<AtomicBool>,
     wake: OwnedFd,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The process a restart in place handed the server to, 0 while none took it over.
+    successor: Arc<std::sync::atomic::AtomicU32>,
     _directory: tempfile::TempDir,
 }
 
@@ -85,6 +91,14 @@ impl Running {
         Self::serving_with(settings, |_| {}, None)
     }
 
+    /// A server that serves with `settings` and runs `children`.
+    pub(crate) fn with_settings_and_children(
+        settings: ::storage::Settings,
+        children: Option<Children>,
+    ) -> Self {
+        Self::serving_with(settings, |_| {}, children)
+    }
+
     fn serving(
         host_reserve_gib: u64,
         configure: impl FnOnce(&mut Server) + Send + 'static,
@@ -111,11 +125,15 @@ impl Running {
     /// A server that accepts other hosts on `bind`: on the loopback address, or on every address
     /// of this host, which other hosts reach at its name.
     fn listening(
-        settings: ::storage::Settings,
+        mut settings: ::storage::Settings,
         configure: impl FnOnce(&mut Server) + Send + 'static,
         children: Option<Children>,
         bind: &str,
     ) -> Self {
+        settings
+            .server
+            .server_trace
+            .get_or_insert_with(trace_directory);
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("storage.sock");
         let (listener, starting) = service::host::bind::<::storage::Settings>(&socket)
@@ -144,13 +162,14 @@ impl Running {
             (server, lock)
         })
     }
-    /// Runs the server `make` makes, with what holds its socket's lock, on
-    /// a thread of its own until dropped.
-    fn on_thread<L: Send + 'static>(
+    /// Runs the server `make` makes, with its socket's lock, on a thread of its own until
+    /// dropped; a restart in place an operator asks for hands the server to its successor
+    /// process, which serves from then on and which the drop stops.
+    fn on_thread(
         directory: tempfile::TempDir,
         socket: PathBuf,
         tcp: String,
-        make: impl FnOnce() -> (Server, L) + Send + 'static,
+        make: impl FnOnce() -> (Server, service::host::SocketLock) + Send + 'static,
     ) -> Self {
         let mut ends = [0; 2];
         // SAFETY: pipe2 fills the two descriptors it creates.
@@ -161,11 +180,17 @@ impl Running {
             unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
+        let successor = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let taken = Arc::clone(&successor);
         let thread = std::thread::spawn(move || {
-            let (mut server, _lock) = make();
-            server
+            let (mut server, lock) = make();
+            let pending = server
                 .run(reader.as_fd(), &|| stopped.load(Ordering::Acquire))
                 .unwrap();
+            if let Some(pending) = pending {
+                let pid = server.handoff(pending, lock.hand_over()).unwrap();
+                taken.store(pid, Ordering::Release);
+            }
         });
         Self {
             socket,
@@ -173,9 +198,31 @@ impl Running {
             stop,
             wake: writer,
             thread: Some(thread),
+            successor,
             _directory: directory,
         }
     }
+}
+
+/// Where the test that runs on this thread has its servers record their traces (`server_trace`),
+/// which `tools/verification/device-storage/scripts/tests.sh` checks against the device storage
+/// model: a directory of the tests' target directory named after the test, emptied when the test
+/// starts its first server.
+pub(crate) fn trace_directory() -> PathBuf {
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .replace("::", ".");
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("storage-traces")
+        .join(test);
+    static STARTED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut started = STARTED.lock().unwrap();
+    if !started.contains(&directory) {
+        let _ = std::fs::remove_dir_all(&directory);
+        started.push(directory.clone());
+    }
+    directory
 }
 
 /// The readiness record of a test's server on `socket`, accepting other hosts at `tcp`.
@@ -200,6 +247,24 @@ impl Drop for Running {
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();
         }
+        // The successor of a restart in place serves on the socket: an operator stops it, and
+        // the test reaps it.
+        let successor = self.successor.load(Ordering::Acquire);
+        if successor != 0 {
+            if let Ok(operator) = Client::connect(&self.socket, Role::Operator) {
+                let _ = operator.stop(std::time::Duration::from_secs(30));
+            }
+            let mut status = 0;
+            // SAFETY: waits for the successor, a child the test's server started.
+            unsafe { libc::waitpid(successor as i32, &mut status, 0) };
+        }
+    }
+}
+
+impl Running {
+    /// The process a restart in place handed the server to, once one took it over.
+    pub(crate) fn successor(&self) -> Option<u32> {
+        Some(self.successor.load(Ordering::Acquire)).filter(|pid| *pid != 0)
     }
 }
 
@@ -1106,10 +1171,12 @@ fn a_running_server_takes_the_settings_it_reads_when_it_acts() {
     assert_eq!(server_error(refused), ErrorKind::Resource);
 
     let mut operator = Client::connect(&server.socket, Role::Operator).unwrap();
+    // The trace the test's server records is a setting it serves with, kept by the change.
     let lowered = ::storage::ServerSettings {
         host_reserve_gib: 0,
         transfer_deadline_s: 5,
         shoot_down_s: 5,
+        server_trace: Some(trace_directory()),
         ..::storage::ServerSettings::default()
     };
     operator.configure(lowered.clone()).unwrap();

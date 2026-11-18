@@ -1044,6 +1044,7 @@ impl Server {
         if end.is_some() {
             self.transfers.tasks.remove(&task);
         }
+        let finished = end.is_some();
         match (owner, end) {
             (Owner::Client(client), Some(status)) => {
                 let ended = Event::TaskEnded {
@@ -1067,6 +1068,9 @@ impl Server {
                 self.end_pool_task(number, end == TaskStatus::Complete);
             }
             (Owner::Move { .. } | Owner::Pool { .. }, None) => {}
+        }
+        if finished {
+            self.traced(|_| serde_json::json!({ "kind": "task_end", "task": task }));
         }
     }
 
@@ -1153,6 +1157,33 @@ impl Server {
             ));
             self.release_exposure(exposure, reply);
         }
+    }
+
+    /// The tasks as the server's trace states them ([`crate::trace`]): each one's owner (a
+    /// client, or the server's own buffer pool task or weight move), its priority as the model
+    /// orders them (a larger one first), whether it is cancelled, and whether its Transfer
+    /// Server lost its connection.
+    pub(super) fn trace_tasks(&self) -> serde_json::Value {
+        let tasks: BTreeMap<String, serde_json::Value> = self
+            .transfers
+            .tasks
+            .iter()
+            .map(|(id, task)| {
+                let owner = match task.owner {
+                    Owner::Client(client) => crate::trace::client(client),
+                    Owner::Move { .. } => "move".to_owned(),
+                    Owner::Pool { .. } => "pool".to_owned(),
+                };
+                let value = serde_json::json!({
+                    "owner": owner,
+                    "priority": 4 - task.priority.rank(),
+                    "cancelled": task.cancelled,
+                    "lost": task.lost.is_some(),
+                });
+                (id.to_string(), value)
+            })
+            .collect();
+        serde_json::json!(tasks)
     }
 
     /// Ends, as failed, every task whose Transfer Server lost its connection

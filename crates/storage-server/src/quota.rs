@@ -426,6 +426,73 @@ impl Quotas {
     }
 }
 
+impl Quotas {
+    /// The quotas' own state as the server's trace states it ([`crate::trace`]): the limits
+    /// the epochs stated, each connected worker's reservations, the Transfer Server's (the
+    /// largest of its processes', per GPU and item), what lost processes left, and the epochs
+    /// kept as their weights.
+    pub(crate) fn trace_state(&self) -> serde_json::Value {
+        let slot = |gpu: &[u8; 16], item: &Item| {
+            format!(
+                "{}|{}",
+                crate::trace::location(&::storage::protocol::Location::Device { gpu: *gpu }),
+                item.name()
+            )
+        };
+        let limits: Vec<serde_json::Value> = self
+            .limits
+            .iter()
+            .map(|((deployment, gpu, epoch), limit)| {
+                serde_json::json!([
+                    deployment,
+                    crate::trace::location(&::storage::protocol::Location::Device { gpu: *gpu }),
+                    epoch,
+                    limit
+                ])
+            })
+            .collect();
+        let mut workers = BTreeMap::new();
+        let mut transfer: BTreeMap<String, u64> = BTreeMap::new();
+        for (client, (reserver, items)) in &self.reservations {
+            let items: BTreeMap<String, u64> = items
+                .iter()
+                .filter(|(_, bytes)| **bytes > 0)
+                .map(|((gpu, item), bytes)| (slot(gpu, item), *bytes))
+                .collect();
+            match reserver {
+                Reserver::Worker { .. } => {
+                    workers.insert(crate::trace::client(*client), items);
+                }
+                Reserver::Transfer => {
+                    for (at, bytes) in items {
+                        let counted = transfer.entry(at).or_default();
+                        *counted = (*counted).max(bytes);
+                    }
+                }
+            }
+        }
+        let lost: Vec<serde_json::Value> = self
+            .lost
+            .iter()
+            .map(|((scope, epoch), items)| {
+                let items: BTreeMap<String, u64> = items
+                    .iter()
+                    .filter(|(_, bytes)| **bytes > 0)
+                    .map(|((gpu, item), bytes)| (slot(gpu, item), *bytes))
+                    .collect();
+                serde_json::json!([scope.deployment, crate::trace::scope(scope), epoch, items])
+            })
+            .collect();
+        serde_json::json!({
+            "limits": limits,
+            "workers": workers,
+            "transfer": transfer,
+            "lost": lost,
+            "weights_only": self.weights_only,
+        })
+    }
+}
+
 /// The first quota of `after` whose usage exceeds its limit: a change that adds to a quota's
 /// usage past its limit, or states a limit below what the quota holds, is refused, so the
 /// usage never exceeds the limit. Returns the refusal's message, which names every

@@ -76,7 +76,7 @@ pub(crate) fn calibration(paths: Paths) -> Calibration {
     let output = directory.path().join("transfer.json");
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_storage-server-helper"));
     command
-        .args(["--log-level", "warn", "calibrate", "--output"])
+        .args(["--log-level", "warn", "storage-server", "calibrate", "--output"])
         .arg(&output);
     if !paths.gpus {
         command.arg("--host-only");

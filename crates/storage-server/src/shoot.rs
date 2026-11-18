@@ -246,7 +246,14 @@ impl ShootDowns {
         ended
     }
 
-    /// Whether the process behind `pidfd` was shot down and is out.
+    /// The processes being shot down.
+    pub(super) fn running_pidfds(&self) -> Vec<Arc<OwnedFd>> {
+        self.running
+            .iter()
+            .map(|shot| Arc::clone(&shot.pidfd))
+            .collect()
+    }
+
     /// The processes shot down that left every GPU.
     pub(super) fn finished_pidfds(&self) -> &[Arc<OwnedFd>] {
         &self.finished
