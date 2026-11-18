@@ -23,6 +23,9 @@ tensor.workspace = true
 # (`headers`) and compared with the committed files, which `UPDATE_EXPECT=1` rewrites.
 cbindgen.workspace = true
 expect-test.workspace = true
+# The exact GELU and the error function in `f64`, which the elementwise device checks hold
+# `elementwise_unary` to.
+libm = "0.2.15"
 # The device checks run the layers' functions on device tensors and compare them with the CPU's.
 nn.workspace = true
 

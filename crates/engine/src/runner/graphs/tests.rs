@@ -459,11 +459,10 @@ impl Forward for Writes {
         }
 
         let filled = ops::empty((rows, 512), DType::F32)?;
-        let args = fill::Args {
+        ops::call::<fill::Fill>(fill::Args {
             destination: ops::operand(&filled)?,
             bits: 0,
-        };
-        ops::launch::<fill::Fill>(&fill::Descriptor::of(&args), args)?;
+        })?;
         outputs.push(filled);
         Ok(outputs)
     }

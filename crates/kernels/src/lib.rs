@@ -12,6 +12,9 @@
 
 #[cfg(test)]
 mod headers;
+#[cfg(test)]
+mod testing;
+mod strided;
 mod triton;
 
 mod activation;

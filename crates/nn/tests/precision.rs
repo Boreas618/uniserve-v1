@@ -280,12 +280,8 @@ fn a_converted_projection_states_its_measurement_and_its_product() {
         assert_eq!(
             launches[..2],
             [
-                (
-                    "reduce",
-                    "function_absmax_dtype_bf16_kept_1_reduced_1_tile_512_block_1024_pdl_false"
-                        .to_owned()
-                ),
-                ("dynamic_scale", "dtype_bf16_tile_1024_pdl_false".to_owned()),
+                ("reduce", "reduce".to_owned()),
+                ("dynamic_scale", "dynamic_scale".to_owned()),
             ],
             "{scheme:?}"
         );

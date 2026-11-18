@@ -531,7 +531,7 @@ fn a_bigvgan_generator_upsamples_through_its_stages() {
             .find(|(operator, _)| *operator == "activation1d")
             .unwrap()
             .1,
-        "dtype_f32_channels_4_kernel_12_ratio_2_block_256_pdl_false"
+        "activation1d"
     );
     let (refused, _) = record(&[], || generator.forward(&meta((2, 16), DType::F32)));
     assert!(refused.is_err());

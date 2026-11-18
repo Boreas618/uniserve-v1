@@ -19,8 +19,7 @@
 //! evaluates its whole expression in FP32 and rounds once, which a composition would not.
 
 use ops::activation::{
-    ActAndMul, ActAndMulArgs, ActAndMulDescriptor, Swiglu, SwigluArgs, SwigluDescriptor,
-    ValueFirstSwiglu, ValueFirstSwigluArgs, ValueFirstSwigluDescriptor,
+    ActAndMul, ActAndMulArgs, Swiglu, SwigluArgs, ValueFirstSwiglu, ValueFirstSwigluArgs,
 };
 use tensor::{D, DType, Device, Tensor};
 
@@ -145,16 +144,13 @@ impl Fused for ActAndMulCall<'_> {
         let Self { gate, value, .. } = self;
         let (gate_rows, value_rows) = (as_rows(Self::OWNER, gate)?, as_rows(Self::OWNER, value)?);
         let out = ops::empty(gate_rows.shape(), gate.dtype())?;
-        let args = ActAndMulArgs {
+        ops::call::<ActAndMul>(ActAndMulArgs {
             gate: ops::operand(&gate_rows)?,
             value: ops::operand(&value_rows)?,
             out: ops::operand(&out)?,
-        };
-
-        ops::launch::<ActAndMul>(
-            &ActAndMulDescriptor::of(&args, self.activation, self.stepwise)?,
-            args,
-        )?;
+            activation: self.activation,
+            stepwise: self.stepwise,
+        })?;
         like_rows(out, gate)
     }
 }
@@ -234,16 +230,14 @@ impl Fused for SwigluCall<'_> {
         let Self { value, gate, .. } = self;
         let (value_rows, gate_rows) = (as_rows(Self::OWNER, value)?, as_rows(Self::OWNER, gate)?);
         let out = ops::empty(value_rows.shape(), value.dtype())?;
-        let args = SwigluArgs {
+        ops::call::<Swiglu>(SwigluArgs {
             value: ops::operand(&value_rows)?,
             gate: ops::operand(&gate_rows)?,
             value_bias: self.value_bias.map(ops::operand).transpose()?,
             gate_bias: self.gate_bias.map(ops::operand).transpose()?,
             out: ops::operand(&out)?,
             partials: None,
-        };
-
-        ops::launch::<Swiglu>(&SwigluDescriptor::of(&args, false)?, args)?;
+        })?;
         like_rows(out, value)
     }
 }
@@ -316,14 +310,12 @@ impl Fused for ValueFirstSwigluCall<'_> {
         let Self { value_gate, .. } = self;
         let rows = as_rows(Self::OWNER, value_gate)?;
         let out = ops::empty((rows.dims()[0], self.width), value_gate.dtype())?;
-        let args = ValueFirstSwigluArgs {
+        ops::call::<ValueFirstSwiglu>(ValueFirstSwigluArgs {
             value_gate: ops::operand(&rows)?,
             bias: self.bias.map(ops::operand).transpose()?,
             out: ops::operand(&out)?,
             partials: None,
-        };
-
-        ops::launch::<ValueFirstSwiglu>(&ValueFirstSwigluDescriptor::of(&args, false)?, args)?;
+        })?;
         like_rows(out, value_gate)
     }
 }

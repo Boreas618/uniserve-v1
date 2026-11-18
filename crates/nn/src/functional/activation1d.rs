@@ -15,7 +15,7 @@
 //! of `ratio` times the signal, a wide vocoder stage's largest allocation by far; the operator
 //! keeps the upsampled signal inside the kernel that produced it.
 
-use ops::activation1d::{Activation1d, Args, BETA_FLOOR, Descriptor};
+use ops::activation1d::{Activation1d, Args, BETA_FLOOR, crop, lowpass_pads, output_length, upsample_pad};
 use tensor::{DType, Device, Tensor};
 
 use super::{Fused, compute};
@@ -86,34 +86,27 @@ pub fn activation1d(
             ),
         ));
     }
-    let descriptor = Descriptor::new(
-        x.dtype(),
-        u32::try_from(channels).map_err(|_| Error::shape(OWNER, format!("{channels} channels")))?,
-        u32::try_from(kernel)
-            .map_err(|_| Error::shape(OWNER, format!("a filter of {kernel} taps")))?,
-        ratio,
-    );
-    let expected = descriptor.output(length as u64)? as usize;
+    let expected = output_length(length as u64, kernel as u64, u64::from(ratio))? as usize;
 
     compute(Activation1dCall {
         x,
         alpha,
         beta,
         filters: (filter_up, filter_down),
-        descriptor,
+        ratio,
         extents: (batch, channels, length),
         expected,
     })
 }
 
-/// A checked call of [`activation1d`]: the operator's descriptor, the signal's `(batch,
-/// channels, length)` extents and the `expected` length of an output row.
+/// A checked call of [`activation1d`]: the filters' `ratio`, the signal's `(batch, channels,
+/// length)` extents and the `expected` length of an output row.
 struct Activation1dCall<'t> {
     x: &'t Tensor,
     alpha: &'t Tensor,
     beta: &'t Tensor,
     filters: (&'t Tensor, &'t Tensor),
-    descriptor: Descriptor,
+    ratio: u32,
     extents: (usize, usize, usize),
     expected: usize,
 }
@@ -135,12 +128,12 @@ impl Fused for Activation1dCall<'_> {
             alpha,
             beta,
             filters: (filter_up, filter_down),
-            descriptor,
+            ratio,
             extents: (batch, channels, length),
             ..
         } = self;
-        let ratio = descriptor.ratio;
         let step = ratio as usize;
+        let taps = filter_up.elem_count() as u64;
 
         // Every channel reads the same filter, so the depthwise convolutions are one
         // single-channel convolution over the channels as rows.
@@ -152,12 +145,12 @@ impl Fused for Activation1dCall<'_> {
             filter_down.to_dtype(DType::F32)?,
         );
 
-        let pad = descriptor.upsample_pad() as usize;
+        let pad = upsample_pad(taps, u64::from(ratio)) as usize;
         let upsampled = signal
             .pad_with_same(2, pad, pad)?
             .conv_transpose1d(&up, 0, 0, step, 1, 1)?
             .broadcast_mul(&Tensor::new(ratio as f32, &Device::Cpu)?)?
-            .narrow(2, descriptor.crop() as usize, length * step)?
+            .narrow(2, crop(taps, u64::from(ratio)) as usize, length * step)?
             .reshape((batch, channels, length * step))?;
 
         let per_channel = |parameter: &Tensor| -> Result<Tensor> {
@@ -173,7 +166,7 @@ impl Fused for Activation1dCall<'_> {
             .broadcast_div(&(per_channel(beta)? + f64::from(BETA_FLOOR))?)?;
         let activated = (upsampled + periodic)?;
 
-        let (left, right) = descriptor.lowpass_pads();
+        let (left, right) = lowpass_pads(taps);
         let filtered = activated
             .reshape((batch * channels, 1, length * step))?
             .pad_with_same(2, left as usize, right as usize)?
@@ -187,35 +180,25 @@ impl Fused for Activation1dCall<'_> {
             alpha,
             beta,
             filters: (filter_up, filter_down),
-            descriptor,
+            ratio,
             extents: (batch, channels, length),
             expected,
         } = self;
 
-        // A batch is the same channel set read again: one launch per batch row over one
-        // descriptor.
+        // A batch is the same channel set read again: one call per batch row.
         let signal = x.contiguous()?.reshape((batch, channels, length))?;
         let out = ops::empty((batch, channels, expected), x.dtype())?;
-        let length = u32::try_from(length).map_err(|_| {
-            Error::shape(
-                Self::OWNER,
-                format!("{length} samples exceed a launch value"),
-            )
-        })?;
 
         for row in 0..batch {
-            ops::launch::<Activation1d>(
-                &descriptor,
-                Args {
-                    values: ops::operand(&signal.get(row)?)?,
-                    alpha: ops::operand(alpha)?,
-                    beta: ops::operand(beta)?,
-                    filter_up: ops::operand(filter_up)?,
-                    filter_down: ops::operand(filter_down)?,
-                    out: ops::operand(&out.get(row)?)?,
-                    length,
-                },
-            )?;
+            ops::call::<Activation1d>(Args {
+                values: ops::operand(&signal.get(row)?)?,
+                alpha: ops::operand(alpha)?,
+                beta: ops::operand(beta)?,
+                filter_up: ops::operand(filter_up)?,
+                filter_down: ops::operand(filter_down)?,
+                out: ops::operand(&out.get(row)?)?,
+                ratio,
+            })?;
         }
         Ok(out.reshape(x.shape())?)
     }
