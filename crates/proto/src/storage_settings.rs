@@ -143,6 +143,7 @@ impl TryFrom<&StorageSettings> for storage::Settings {
                 transfer_deadline_s: message.transfer_deadline_s,
                 put_deadline_s: message.put_deadline_s,
                 buffer_pool_trace: path(&message.buffer_pool_trace),
+                server_trace: None,
                 child_restart_s: message.child_restart_s,
                 child_restart_max_s: message.child_restart_max_s,
                 shoot_down_s: message.shoot_down_s,
