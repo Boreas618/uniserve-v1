@@ -2142,8 +2142,10 @@ impl Server {
         if !self.current(holder) {
             return Err(stale(holder));
         }
-        // The copies the caller maps in standby: an exclusive key names one
-        // storage, so one copy each.
+        // The copies the caller maps in standby and still reads: an exclusive key names one
+        // storage, so one copy each. A copy whose publisher's epoch number was claimed again,
+        // on trial, since the caller took it in standby is that epoch's own, not the caller's to
+        // write (`tools/verification/device-storage`, S2).
         let mut promoted = Vec::with_capacity(keys.len());
         for key in keys {
             let id = self
@@ -2151,10 +2153,11 @@ impl Server {
                 .into_iter()
                 .find(|id| {
                     self.tensors.get(id).is_some_and(|tensor| {
-                        tensor
-                            .standby
-                            .iter()
-                            .any(|standby| Arc::ptr_eq(&standby.pidfd, &holder.pidfd))
+                        self.sees(holder, tensor)
+                            && tensor
+                                .standby
+                                .iter()
+                                .any(|standby| Arc::ptr_eq(&standby.pidfd, &holder.pidfd))
                     })
                 })
                 .ok_or_else(|| invalid(&format!("{key:?} is not held in standby")))?;
