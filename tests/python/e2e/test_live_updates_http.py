@@ -50,7 +50,7 @@ from typing import Any
 
 import httpx
 import pytest
-from uniserve_testing import admin, chat, packages, updates
+from uniserve_testing import admin, chat, updates
 from uniserve_testing.assets import CHECKPOINTS
 from uniserve_testing.builds import BuildServer
 from uniserve_testing.caching import cached_tokens
@@ -64,7 +64,6 @@ from uniserve_testing.deployments import (
 )
 from uniserve_testing.devices import Lease
 from uniserve_testing.packages import Config, merged
-from uniserve_testing.plugin import environment_program
 from uniserve_testing.servers import Server, environment
 from uniserve_testing.updates import Stream, numbers
 
@@ -579,39 +578,6 @@ def test_a_serving_deployment_answers_its_admin_api(deployments: Deployments):
             "the stream ended before the update"
         )
 
-        # The manager attaches to the node by its admin socket and applies a
-        # package directory to it. It names the node by its address at the
-        # head of each line it prints, and prints what the node answers as
-        # JSON after it.
-        manager = str(environment_program("uniserve-manager"))
-        node = server.endpoint("admin")
-        current = admin.policy(server)
-        package = packages.write(
-            deployments.directory / "manager-package",
-            merged(current.config, {"scheduler_config": {"max_batch": 8}}),
-        )
-        applied = subprocess.run(
-            [manager, "--node", node, "apply", str(package)],
-            env=environment(),
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-        record = json.loads(applied.removeprefix(f"{node}: "))
-        assert record["result"] == "converged", record
-        assert record["revision"] == current.revision + 1, record
-        served = admin.policy(server)
-        assert served.revision == record["revision"], served
-        assert served.config["scheduler_config"]["max_batch"] == 8, served
-        assert served.config["served_model_name"] == name, served
-
-        # The deployment's revision events record the change the manager
-        # applied.
-        recorded = [
-            event.fields.get("revision")
-            for event in admin.events(server, "revision")
-        ]
-        assert record["revision"] in recorded, recorded
         assert _ask(server.base_url, name, "Say hello.")
 
 

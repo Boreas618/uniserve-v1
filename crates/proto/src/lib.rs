@@ -15,7 +15,7 @@
 //! - [`module`]: the package revisions an epoch fills its operators with, the phases
 //!   and slots they fill, and the operators a build has.
 //! - [`admin`]: the fields of the observation rows a node's admin API answers, JSON, which
-//!   the daemon writes and its clients (`uniserve-manager`, a harness) read.
+//!   the daemon writes and its clients (an operator's tools, a harness) read.
 //!
 //! Each connection opens with a hello exchange in which the peer states the
 //! window of versions of the engine interface it speaks, the daemon agrees on

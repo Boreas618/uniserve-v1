@@ -10,7 +10,6 @@ members = [
     "crates/platform",
     "crates/daemon",
     "crates/engine",
-    "crates/manager",
     "crates/media",
     "crates/models",
     "crates/nn",
