@@ -1,0 +1,75 @@
+-------------------------- MODULE ConvergenceSafety --------------------------
+(***************************************************************************)
+(* What convergence guarantees, as formulas over `Convergence`.            *)
+(*                                                                         *)
+(* C2, generations: one batch runs one generation's graphs on every rank   *)
+(* (`OneGeneration`), on graphs the rank holds (`HeldGraphs`); no batch    *)
+(* runs a generation after a rollback of it, whether the rollback is the  *)
+(* world's own job or the daemon's ended rollback, and no request computes *)
+(* on a rolled-back target (`NoNewAfterRollback`); the earlier graphs are  *)
+(* released only after the commit (`ReleasedAfterCommit`).                *)
+(*                                                                         *)
+(* C3, blocks: every block a request reads holds what its key names        *)
+(* (`Faithful`, the data plane's D1), and a request under way holds its    *)
+(* page in its epoch's storage (`Holding`).                                *)
+(*                                                                         *)
+(* E1 to E4, what the data plane's model assumes of convergence, as        *)
+(* properties of the steps: a role switch changes the role alone           *)
+(* (`RoleOnly`); a replica's switch to another epoch moves no block        *)
+(* (`SwitchMovesNoBlock`); a request keeps the epoch it was routed to      *)
+(* (`KeptEpoch`); replicas switch one at a time (`OneAtATime`).            *)
+(*                                                                         *)
+(* C1, revisions, is stated over `Revisions` (`RevisionsSafety.tla`).      *)
+(***************************************************************************)
+EXTENDS Convergence
+
+TypeOK ==
+    /\ next \in 1..(Len(Plan) + 1)
+    /\ faults \in 0..Faults
+    /\ misrun \in BOOLEAN /\ misread \in BOOLEAN /\ late \in BOOLEAN
+
+OneGeneration ==
+    \A w \in Worlds : \A i \in 1..Len(stream[w]) :
+        Cardinality({x[4] : x \in {y \in ran : y[1] = w /\ y[2] = i}}) <= 1
+
+HeldGraphs == ~misrun
+
+NoNewAfterRollback ==
+    /\ \A x \in ran :
+          LET w == x[1]
+              i == x[2]
+              g == x[4]
+          IN /\ \A j \in 1..(i - 1) : stream[w][j].k = "rollback" => stream[w][j].g # g
+             /\ rolledAt[w] # 0 /\ i > rolledAt[w] => g \notin rolledGens
+    /\ ~late
+
+\* A commit decided: the daemon's update entered `committed`.
+CommitDecided ==
+    \/ \E k \in DOMAIN d.ended : d.ended[k][2] = "committed"
+    \/ d.active /\ d.u.phase = "committed"
+
+ReleasedAfterCommit ==
+    \A r \in Launches : \A g \in released[r] :
+        \/ \E j \in DOMAIN stream[Info[r].head] :
+              stream[Info[r].head][j].k = "rollback" /\ stream[Info[r].head][j].g = g
+        \/ CommitDecided
+
+Faithful == ~misread
+
+Holding ==
+    \A q \in Requests :
+        req[q].st = "running" =>
+            /\ req[q].epoch \in pages[req[q].host][req[q].page].owners
+            /\ pages[req[q].host][req[q].page].holder = q
+
+Safety == OneGeneration /\ HeldGraphs /\ NoNewAfterRollback /\ ReleasedAfterCommit /\ Faithful /\ Holding
+
+\* E1: a role switch changes which requests a replica takes and nothing else.
+RoleOnly == [][role' # role => UNCHANGED <<pages, req, route>>]_vars
+\* E2: a replica's switch to another epoch moves no block.
+SwitchMovesNoBlock == [][route' # route => UNCHANGED pages]_vars
+\* E3: a request under way keeps the epoch it was routed to.
+KeptEpoch == [][\A q \in Requests : req[q].st = "running" /\ req'[q].st = "running" => req'[q].epoch = req[q].epoch]_vars
+\* E4: replicas switch one at a time.
+OneAtATime == [][Cardinality({r \in Replicas : route'[r] # route[r]}) <= 1]_vars
+=============================================================================

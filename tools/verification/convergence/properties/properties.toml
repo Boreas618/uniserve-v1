@@ -1,0 +1,94 @@
+# The property list of configuration convergence (specs/design.md §14.3, F6; specs/updates.md;
+# specs/configuration.md §8).
+#
+# One entry per property: its identifier, the module that states it, its kind, its statement,
+# the formulas that state it, the configurations it is checked in, the hazards that violate it,
+# and its status: checked (model checking on stated configurations) or proposed.
+
+[[property]]
+id = "C1"
+file = "RevisionsSafety.tla"
+name = "Revisions"
+kind = "safety"
+statement = """`current` names only a converged revision whose lock is written; the module \
+revisions the locks of `current` and of a converging revision name are on disk; the deployment \
+executes only installed module revisions and, with no change converging, exactly what \
+`current`'s lock names, a start after the leader's crash included."""
+formulas = ["CurrentConverged", "LocksOnDisk", "RunsOnDisk", "RunsCurrent"]
+configurations = ["MC_Revisions"]
+violated_by = ["EarlyCurrent", "UnlockedConverge", "PruneCurrent", "UnpinnedCollect", "LockedOnly", "ResolveAtStart"]
+status = "checked"
+
+[[property]]
+id = "C2"
+file = "ConvergenceSafety.tla"
+name = "Generations"
+kind = "safety"
+statement = """One batch runs one generation's graphs on every rank, on graphs the rank holds; \
+no batch runs a generation after a rollback of it, and no request computes on a rolled-back \
+target after the rollback ended; the earlier graphs are released only after the commit."""
+formulas = ["OneGeneration", "HeldGraphs", "NoNewAfterRollback", "ReleasedAfterCommit"]
+configurations = ["MC_Generation", "MC_GenerationWake", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas"]
+violated_by = ["PerRankSwitch", "RollbackPerRank", "UninstalledSwitch", "ReleaseAtSwitch", "EarlyRolledBack"]
+status = "checked"
+
+[[property]]
+id = "C3"
+file = "ConvergenceSafety.tla"
+name = "Faithful blocks"
+kind = "safety"
+statement = """Every block a request reads holds what its key names, the data plane's D1, through \
+epoch switches per replica, role switches, drains that migrate and give memory back, and the \
+retirement of an epoch's storage; a request under way holds its page in its epoch's storage."""
+formulas = ["Faithful", "Holding"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas"]
+violated_by = ["RetireEarly", "ShrinkHeld", "KeepPublishes", "Rebind", "RoleFlush"]
+status = "checked"
+
+# The guarantees the data plane's model assumes of convergence (specs/kv-data-plane.md §5).
+
+[[property]]
+id = "E1"
+file = "ConvergenceSafety.tla"
+name = "Roles move no KV"
+kind = "action"
+statement = "A role switch changes which requests a replica takes and nothing else: no page, no request, no route."
+formulas = ["RoleOnly"]
+configurations = ["MC_Replicas"]
+violated_by = ["RoleFlush"]
+status = "checked"
+
+[[property]]
+id = "E2"
+file = "ConvergenceSafety.tla"
+name = "An epoch switch moves no block"
+kind = "action"
+statement = """A replica's switch to another epoch changes the epoch its new requests go to and \
+moves no page: the epochs of a replica share its pages through its Storage Server."""
+formulas = ["SwitchMovesNoBlock"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas"]
+violated_by = []
+status = "checked"
+
+[[property]]
+id = "E3"
+file = "ConvergenceSafety.tla"
+name = "A request keeps its epochs"
+kind = "action"
+statement = "A request under way keeps the epoch it was routed to; one that migrates arrives again as a new request."
+formulas = ["KeptEpoch"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas"]
+violated_by = ["Rebind"]
+status = "checked"
+
+[[property]]
+id = "E4"
+file = "ConvergenceSafety.tla"
+name = "One replica at a time"
+kind = "action"
+statement = """Replicas switch one at a time, each following the routed epoch on its own, and no \
+switch waits for the data plane: replicas of two seeds serve together."""
+formulas = ["OneAtATime"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas"]
+violated_by = []
+status = "checked"
