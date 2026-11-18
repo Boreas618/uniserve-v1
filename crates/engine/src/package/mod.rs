@@ -21,7 +21,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use nn::family::{CacheShape, ExpertShape, StateShape, TextModel, TokenHistory};
+use nn::family::{
+    CacheShape, ExpertShape, StateField, StateRows, StateShape, TextModel, TokenHistory,
+};
 use nn::{CausalLm, ExpertExchange, KvCache, RecurrentState, TokenBatch, WeightLoader};
 use registry::{Budget, Instance, Module};
 use service::lock;
@@ -206,7 +208,11 @@ pub(crate) fn load(
     let vocabulary = host
         .vocabulary
         .ok_or_else(|| refused("its forward computes no logits over a vocabulary"))?;
-    let cache = cache(&host.keys, &contexts)?;
+    let (cache, states) = layout(&host.keys, &contexts)?;
+    let declared = contexts
+        .iter()
+        .map(|(name, context)| (name.clone(), context.appends()))
+        .collect();
 
     let mut instance = Instance::new(
         module,
@@ -230,6 +236,8 @@ pub(crate) fn load(
         vocabulary: vocabulary as u32,
         dtype,
         cache,
+        states,
+        declared,
     }))
 }
 
@@ -278,12 +286,21 @@ fn forward_one_token(
     Ok(contexts)
 }
 
-/// The cache the keys `keys` a forward wrote state, checked against the contexts the model
-/// declared: one appended context of every attention layer's keys and values.
-fn cache(
+/// What the base lays out for the contexts a model declares (`specs/design.md` §6.2), in the
+/// order it declares them: the attention cache its keys `keys` state, and a recurrent state of
+/// each overwritten context.
+///
+/// - The appended context of every attention layer's keys and values is the cache: its bytes a
+///   position are what the forward of one token wrote for every layer, and a model declares one.
+/// - An overwritten context of `bytes` is a state of one field of `bytes` bytes a request,
+///   written in place by every step, whose snapshots the base keeps at block boundaries as
+///   checkpoints ([`nn::family::StateShape`]).
+///
+/// A window or a keying by content has no layout for a package yet, and refuses the model.
+fn layout(
     keys: &BTreeMap<usize, (Vec<usize>, DType)>,
     contexts: &[(String, Context)],
-) -> nn::Result<CacheShape> {
+) -> nn::Result<(CacheShape, Vec<StateShape>)> {
     let layers = keys.len();
     let Some((key, dtype)) = keys.values().next() else {
         return Err(refused("its forward attends over no keys"));
@@ -303,23 +320,51 @@ fn cache(
         .size_in_bytes()
         .ok_or_else(|| refused("its keys are of an element type of no whole bytes"))?;
     let written = layers * 2 * kv_heads * head_dim * element;
-    match contexts {
-        [(_, context)] if context.appends() && context.bytes() == written => {}
-        _ => {
+    let mut appended = 0;
+    let mut states = Vec::new();
+    for (name, context) in contexts {
+        if context.kept().is_some() || context.keyed_by_content() {
             return Err(refused(format!(
-                "it declares {} contexts and its layers write {written} bytes a token: the base \
-                 lays out one appended context of every layer's keys and values",
-                contexts.len()
+                "its context `{name}` declares a window or a keying by content, which the base \
+                 lays out for no package yet"
             )));
         }
+        if !context.appends() {
+            states.push(StateShape {
+                layers: 1,
+                fields: vec![StateField {
+                    name: "overwritten",
+                    dtype: DType::U8,
+                    dims: vec![context.bytes()],
+                    stepwise: false,
+                    rows: StateRows::Whole,
+                }],
+            });
+            continue;
+        }
+        if context.bytes() != written {
+            return Err(refused(format!(
+                "its appended context `{name}` holds {} bytes a position and its layers write \
+                 {written} bytes a token",
+                context.bytes()
+            )));
+        }
+        appended += 1;
+    }
+    if appended != 1 {
+        return Err(refused(format!(
+            "it declares {appended} appended contexts: the base lays out one of every layer's \
+             keys and values"
+        )));
     }
 
-    Ok(CacheShape {
+    let cache = CacheShape {
         layers: layers as u32,
         kv_heads: kv_heads as u32,
         head_dim: head_dim as u32,
         index_keys: None,
-    })
+    };
+    Ok((cache, states))
 }
 
 /// A model package's model on a rank, as the causal runner computes with it.
@@ -342,6 +387,10 @@ struct PackageModel {
     vocabulary: u32,
     dtype: DType,
     cache: CacheShape,
+    /// The recurrent state of each overwritten context, in the order the model declares them.
+    states: Vec<StateShape>,
+    /// Each context the model declares, by name, and whether steps append to it.
+    declared: Vec<(String, bool)>,
 }
 
 impl PackageModel {
@@ -356,11 +405,11 @@ impl PackageModel {
         batch: &TokenBatch,
         ids: &Tensor,
         sampling: &Tensor,
-        cache: &[KvCache],
+        (cache, state): (&[KvCache], Option<&RecurrentState>),
         select: &mut Select<'_>,
     ) -> nn::Result<(Tensor, Tensor)> {
         let mut loaded = lock(&self.instance);
-        let first = self.attempt(&mut loaded, (batch, ids, sampling, cache), select);
+        let first = self.attempt(&mut loaded, (batch, ids, sampling, cache, state), select);
         let (instance, _) = &*loaded;
         let Some(trap) = instance.ended().map(str::to_owned) else {
             return first;
@@ -376,7 +425,7 @@ impl PackageModel {
         if launched > 0 {
             return first;
         }
-        self.attempt(&mut loaded, (batch, ids, sampling, cache), select)
+        self.attempt(&mut loaded, (batch, ids, sampling, cache, state), select)
     }
 
     /// Loads the model's package again in a new instance after a trap ended the serving one,
@@ -402,9 +451,27 @@ impl PackageModel {
     fn attempt(
         &self,
         loaded: &mut (Instance<TensorHost>, u64),
-        (batch, ids, sampling, cache): (&TokenBatch, &Tensor, &Tensor, &[KvCache]),
+        (batch, ids, sampling, cache, state): (
+            &TokenBatch,
+            &Tensor,
+            &Tensor,
+            &[KvCache],
+            Option<&RecurrentState>,
+        ),
         select: &mut Select<'_>,
     ) -> nn::Result<(Tensor, Tensor)> {
+        // The live state of each overwritten context, in the order the model declares them.
+        let overwritten = self.declared.iter().filter(|(_, appends)| !appends).count();
+        let lives: Vec<(Tensor, Tensor)> = (0..overwritten)
+            .map(|index| {
+                state
+                    .and_then(|state| {
+                        Some((state.slots.clone(), state.live.get(index)?.first()?.clone()))
+                    })
+                    .ok_or_else(|| refused("no live state is lent for an overwritten context"))
+            })
+            .collect::<nn::Result<_>>()?;
+
         let (instance, model) = (&mut loaded.0, loaded.1);
         let host = instance.host_mut();
         let inputs = [
@@ -414,13 +481,21 @@ impl PackageModel {
             host.lend(batch.logits_rows.clone()),
             host.lend(sampling.clone()),
         ];
-        // The keys and values the step reads and writes are addressed through the batch's
-        // page tables and slot mapping, which the base's attention kernel reads.
-        let contexts = vec![(
-            "kv".to_owned(),
-            host.lend(batch.seq_lens.clone()),
-            host.lend(batch.slot_mapping.clone()),
-        )];
+        // Each declared context's two halves. The appended context's keys and values are
+        // addressed through the batch's page tables and slot mapping, which the base's attention
+        // kernel reads; an overwritten context is its rows' slots and the live state they index,
+        // written in place, whose snapshots the base keeps and restores around the step.
+        let mut lives = lives.into_iter();
+        let contexts: Vec<(String, u32, u32)> = self
+            .declared
+            .iter()
+            .map(|(name, appends)| {
+                let live = if *appends { None } else { lives.next() };
+                let (past, present) =
+                    live.unwrap_or_else(|| (batch.seq_lens.clone(), batch.slot_mapping.clone()));
+                (name.clone(), host.lend(past), host.lend(present))
+            })
+            .collect();
 
         // SAFETY: the batch, the cache and the selection outlive the forward below, after which
         // the lending ends.
@@ -484,12 +559,11 @@ impl CausalLm for PackageModel {
     fn step(
         &self,
         batch: &TokenBatch,
-        ids: &Tensor,
-        sampling: &Tensor,
-        cache: &[KvCache],
+        (ids, sampling): (&Tensor, &Tensor),
+        (cache, state): (&[KvCache], Option<&RecurrentState>),
         select: &mut dyn FnMut(&Tensor) -> nn::Result<Tensor>,
     ) -> Option<nn::Result<(Tensor, Tensor)>> {
-        Some(self.forward(batch, ids, sampling, cache, select))
+        Some(self.forward(batch, ids, sampling, (cache, state), select))
     }
 }
 
@@ -511,7 +585,7 @@ impl TextModel for PackageModel {
     }
 
     fn state_layers(&self) -> Vec<StateShape> {
-        Vec::new()
+        self.states.clone()
     }
 
     fn experts(&self) -> Option<ExpertShape> {
@@ -524,5 +598,65 @@ impl TextModel for PackageModel {
 
     fn token_history(&self) -> Option<TokenHistory> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The keys of `layers` attention layers of `kv_heads` heads of 128 BF16 elements, as a
+    /// forward of one token writes them.
+    fn keys(layers: usize, kv_heads: usize) -> BTreeMap<usize, (Vec<usize>, DType)> {
+        (0..layers)
+            .map(|layer| (layer, (vec![1, kv_heads, 128], DType::BF16)))
+            .collect()
+    }
+
+    /// The bytes a position of the attention layers' keys and values takes.
+    const KV: usize = 4 * 2 * 8 * 128 * 2;
+
+    /// A hybrid model's declaration: the attention layers' keys and values appended, and a
+    /// recurrent value of 4,096 bytes overwritten, lays out the cache of its layers and one state
+    /// of one field of those bytes, in the declaration's order.
+    #[test]
+    fn the_layout_is_the_cache_of_the_appended_context_and_a_state_per_overwritten_one() {
+        let contexts = vec![
+            ("kv".to_owned(), Context::append(KV)),
+            ("gdn".to_owned(), Context::overwrite(4096)),
+        ];
+        let (cache, states) = layout(&keys(4, 8), &contexts).unwrap();
+
+        assert_eq!((cache.layers, cache.kv_heads, cache.head_dim), (4, 8, 128));
+        let [state] = &states[..] else {
+            panic!("{states:?}");
+        };
+        assert_eq!(state.layers, 1);
+        assert_eq!(state.layer_bytes().unwrap(), 4096);
+        assert_eq!(state.fields[0].kept_bytes().unwrap(), 4096);
+    }
+
+    /// An appended context whose bytes are not what the layers write, a second one, a window and
+    /// a keying by content refuse the model, each naming why.
+    #[test]
+    fn a_declaration_the_base_lays_out_no_cache_for_refuses_the_model() {
+        let refused = |contexts: Vec<(&str, Context)>| {
+            let contexts: Vec<(String, Context)> = contexts
+                .into_iter()
+                .map(|(name, context)| (name.to_owned(), context))
+                .collect();
+            match layout(&keys(4, 8), &contexts) {
+                Ok(_) => panic!("the declaration was laid out"),
+                Err(error) => error.to_string(),
+            }
+        };
+
+        assert!(refused(vec![("kv", Context::append(KV + 2))]).contains("bytes a position"));
+        assert!(
+            refused(vec![("a", Context::append(KV)), ("b", Context::append(KV))])
+                .contains("2 appended contexts")
+        );
+        assert!(refused(vec![("kv", Context::append(KV).window(64))]).contains("window"));
+        assert!(refused(vec![("kv", Context::append(KV).content())]).contains("content"));
     }
 }

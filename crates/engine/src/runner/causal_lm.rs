@@ -2146,8 +2146,12 @@ impl Forward for CausalLmRunner {
         let stepped = images
             .is_none()
             .then(|| {
-                self.model
-                    .step(&batch, &ids, &parameters, &cache, &mut select)
+                self.model.step(
+                    &batch,
+                    (&ids, &parameters),
+                    (&cache, state.as_ref()),
+                    &mut select,
+                )
             })
             .flatten();
         let hidden = match stepped {
