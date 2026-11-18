@@ -84,3 +84,54 @@ formulas = ["Progress"]
 assumptions = ["FairSpec"]
 violated_by = ["ViewUnheld"]
 status = "checked"
+
+# The executor of one worker group (`KvExecutor`): its guarantees are the buffer pool
+# model's assumptions A1 to A4 (specs/buffer-pool.md §9, §17).
+
+[[property]]
+id = "X1"
+file = "ExecutorSafety.tla"
+name = "Mapped (the buffer pool's A1)"
+kind = "safety"
+statement = """A rank's device block table maps a position only to the block the pool allocated to \
+it: a completion is mapped before any request naming its entry is stamped, and the stamp removes \
+the entry before the pool can take the request."""
+formulas = ["Mapped"]
+assumptions = []
+violated_by = []
+status = "checked"
+
+[[property]]
+id = "X2"
+file = "ExecutorSafety.tla"
+name = "Stamped (the buffer pool's A2)"
+kind = "safety"
+statement = "A request's stamp is no earlier than any batch, on any rank, that reads or writes the entry it names."
+formulas = ["Stamped"]
+assumptions = []
+violated_by = ["EndedStamp"]
+status = "checked"
+
+[[property]]
+id = "X3"
+file = "ExecutorSafety.tla"
+name = "Completed (the buffer pool's A3)"
+kind = "safety"
+statement = """The group's `completed` word is below every batch still on a rank's stream, and only \
+rises: a batch numbered at or below it has ended on every rank."""
+formulas = ["Completed", "Rising"]
+assumptions = []
+violated_by = ["LargestWord", "LaunchReport"]
+status = "checked"
+
+[[property]]
+id = "X4"
+file = "ExecutorSafety.tla"
+name = "Isolated (the buffer pool's A4, with A1 to A3)"
+kind = "safety"
+statement = """A running batch reads and writes only blocks the pool holds for the positions it \
+addresses: none free, none allocated to another position."""
+formulas = ["Isolated"]
+assumptions = []
+violated_by = ["LargestWord", "LaunchReport", "EndedStamp"]
+status = "checked"
