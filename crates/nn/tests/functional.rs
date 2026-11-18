@@ -781,7 +781,7 @@ fn the_gated_activations_state_their_kernels() {
             ("act_and_mul", "act_and_mul"),
             ("swiglu", "swiglu"),
             ("value_first_swiglu", "value_first_swiglu"),
-            ("snake", "dtype_f32_channels_4_block_1024_pdl_false"),
+            ("snake", "snake"),
         ]
         .map(|(operator, key)| (operator, key.to_owned()))
     );

@@ -8,8 +8,8 @@ out = x + sin^2(alpha x) / (alpha + 1e-9)
 
 with the epsilon **part of the formula rather than a guard**. Three roundings
 in FP32 (the sine, its square, the reciprocal) and the output's own are what
-the operator's bound covers: ``rounding(3, f32, dtype)`` with ``8 * 8 * u`` of
-absolute room for the addend.
+the bound covers: ``rounding(3, f32, dtype)`` with ``8 * 8 * u`` of absolute
+room for the addend.
 
 The reference is the same expression over the narrow input, one FP32 step at
 a time. The cases are chosen where a plausible-but-wrong kernel parts from this
@@ -96,7 +96,7 @@ CASES = {
 
 
 def gamma(reduction, unit):
-    """`Tolerance::gamma`, the operator's own expression."""
+    """`γₙ = n·u / (1 − n·u)`, the bound of `n` roundings of unit `u`."""
     terms = reduction * unit
     return 1.0 if terms >= 1.0 else terms / (1.0 - terms)
 

@@ -87,7 +87,7 @@ def _token_offsets(
     return token * (channels * patch_volume) + patch_channel, destination, channel, live
 
 
-# Every integer argument is a launch word, read at run time as the launch table compiles it:
+# Every integer argument is a launch word, read at run time as the kernel's launch compiles it:
 # a JIT launch must not fold a word equal to 1 into a constant, which leaves no tensor to cast.
 @triton.jit(
     do_not_specialize=[
@@ -146,7 +146,7 @@ def _unpatchify_video_kernel(
     )
 
 
-# Every integer argument is a launch word, read at run time as the launch table compiles it:
+# Every integer argument is a launch word, read at run time as the kernel's launch compiles it:
 # a JIT launch must not fold a word equal to 1 into a constant, which leaves no tensor to cast.
 @triton.jit(
     do_not_specialize=[
@@ -183,9 +183,8 @@ def _unpatchify_video_affine_kernel(
 ):
     """Write one block of the raster, denormalized by the per-channel scale and bias.
 
-    The affine form is its own program because its launch carries the two operands: the operator's
-    descriptor says which form a compilation is, and a launch that disagrees is refused before it
-    reaches a kernel.
+    The affine form is its own program because its launch carries the two operands: the kernel
+    launches it exactly when the call gives the scale and the bias.
     """
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     source, destination, channel, live = _token_offsets(

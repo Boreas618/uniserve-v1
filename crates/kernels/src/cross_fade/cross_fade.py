@@ -43,7 +43,7 @@ import triton.language as tl
 from uniserve_kernels import dependent_launch
 
 
-# Every integer argument is a launch word, read at run time as the launch table compiles it:
+# Every integer argument is a launch word, read at run time as the kernel's launch compiles it:
 # a JIT launch must not fold a word equal to 1 into a constant, which leaves no tensor to cast.
 @triton.jit(
     do_not_specialize=[
@@ -94,7 +94,7 @@ def _cross_fade_kernel(
     Each of the three views is addressed by the three outer strides the call states and a
     unit-strided last axis, so a source may be a view inside the raster the tiles were decoded into.
 
-    ``AXIS`` is the descriptor's, because the blend's position is a different coordinate of the
+    ``AXIS`` is compiled, because the blend's position is a different coordinate of the
     index on each axis and both the read and the mask follow from it. ``extent``, ``channels``,
     ``frames``, ``rows``, ``columns``, each view's three outer strides and ``block`` are the
     launch's words.

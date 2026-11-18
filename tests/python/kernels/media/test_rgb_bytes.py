@@ -2,14 +2,13 @@
 
 The operator de-normalizes a channel-major raster with the layer's ImageNet
 constants and packs it into bytes: ``(x · std + mean) · 255``, clamped into
-``[0, 255]`` and rounded half to even (``ops::rgb::quantize_scaled``). That
-is a real value rounded once, so two implementations can differ by one byte
-only where the real value sits within floating-point error of a half-byte
-boundary. The rasters carry many such values on purpose, both clamps, and the
-two values that must land on byte 0 and byte 255; an element farther than a
-part in ten thousand from a half-integer must match exactly, and one inside
-that band may differ by one byte, the operator's own
-``Tolerance::new(1.0, 0.0)``.
+``[0, 255]`` and rounded half to even. That is a real value rounded once, so
+two implementations can differ by one byte only where the real value sits
+within floating-point error of a half-byte boundary. The rasters carry many
+such values on purpose, both clamps, and the two values that must land on
+byte 0 and byte 255; an element farther than a part in ten thousand from a
+half-integer must match exactly, and one inside that band may differ by one
+byte.
 
 Two references, each with its cases:
 
@@ -154,9 +153,9 @@ def assert_within_the_band(label, got, expected, ties):
 
 
 def host_oracle(source):
-    """``ops::rgb::quantize_scaled`` in FP32 step by step over a channel-major
-    raster: the bytes, packed, and which of them are tie candidates (decided
-    on the FP64 value).
+    """The quantization in FP32 step by step over a channel-major raster: the
+    bytes, packed, and which of them are tie candidates (decided on the FP64
+    value).
     """  # noqa: D205
     channels, frames, rows, columns = source.shape
     expected = np.zeros((frames, rows, columns, channels), dtype=np.uint8)

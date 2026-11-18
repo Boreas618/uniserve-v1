@@ -119,8 +119,7 @@ impl Twins {
     pub fn shadow_of(&mut self, real: Operand) -> Operand {
         // The buffer carved below holds the operand's elements back to back. A strided operand
         // reaches further than that, so a kernel writing through its strides would write past
-        // the buffer: such an output is shadowed through the storage it reaches
-        // (`strided::shadow_window`), and one that arrives here is refused by name.
+        // the buffer: such an output is refused by name.
         if !crate::strided::is_contiguous(&real) {
             self.fail(Error::Shape(format!(
                 "a strided output of {:?} elements has no shadow buffer of its own extent: its \

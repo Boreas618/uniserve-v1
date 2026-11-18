@@ -1,7 +1,7 @@
 """The pcm_interleave program against the PCM quantization, sample for sample.
 
-The operator's tolerance is exact (``ops::pcm::PcmInterleave::tolerance``):
-the output is an integer the formula fixes, so the comparison is an equality:
+The output is an integer the formula fixes, so the comparison is an
+equality:
 
 ```text
 quantize(x) = round_half_to_even(clamp(x, -1, 1) · 32767)     as i16

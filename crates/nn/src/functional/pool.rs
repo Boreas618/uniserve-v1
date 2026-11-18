@@ -8,7 +8,7 @@
 //! the heads as the input rows: both reductions land on the same output element, so one pass
 //! computes them, summed in FP32 and rounded once.
 
-use ops::adaptive_pool::{AdaptivePool, Args, Descriptor};
+use ops::adaptive_pool::{AdaptivePool, Args};
 use tensor::{DType, Device, Tensor};
 
 use super::{Fused, compute};
@@ -101,13 +101,10 @@ impl Fused for AdaptiveAvgPool2dCall<'_> {
         let values = x.contiguous()?;
         let out = ops::empty((self.batch, self.outputs as usize), x.dtype())?;
 
-        ops::launch::<AdaptivePool>(
-            &Descriptor::new(x.dtype(), self.heads, self.columns, self.outputs),
-            Args {
-                x: ops::operand(&values)?,
-                out: ops::operand(&out)?,
-            },
-        )?;
+        ops::call::<AdaptivePool>(Args {
+            x: ops::operand(&values)?,
+            out: ops::operand(&out)?,
+        })?;
         Ok(out.unsqueeze(1)?)
     }
 }

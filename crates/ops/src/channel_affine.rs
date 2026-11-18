@@ -9,46 +9,13 @@
 //! it into `positions`. A latent restore (`latents * std + mean`) is the map.
 //!
 //! The product and the sum are two FP32 roundings, as two tensor operations compute them, and never
-//! a fused multiply-add: the kernel issues each as one round-to-nearest instruction the compiler
-//! cannot fuse, and the store rounds into the element type. That is why the tolerance is exact.
-//!
-//! The geometry is launch words; the key names the element type, the block and the PDL option.
+//! a fused multiply-add; the store rounds into the element type.
 
-use std::fmt;
-
-use platform::Stream;
-use tensor::DType;
-
-use crate::abi;
-use crate::descriptor::Key;
-use crate::kernel::{Arguments, Image, LaunchGrid};
+use crate::Operator;
 use crate::operand::Operand;
-use crate::tolerance::Tolerance;
-use crate::{Error, Op, Result, Twins};
-
-/// One compilation of `channel_affine`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Descriptor {
-    /// Element type of every operand.
-    pub dtype: DType,
-    /// Elements one program maps.
-    pub block: u32,
-    /// Whether the module was compiled for programmatic dependent launch.
-    pub pdl: bool,
-}
-
-impl fmt::Display for Descriptor {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Key::new()
-            .field("dtype", abi::name(self.dtype))
-            .field("block", self.block)
-            .field("pdl", self.pdl)
-            .finish(formatter)
-    }
-}
 
 /// The arguments of one `channel_affine`.
-#[derive(Clone)]
+#[derive(Clone, crate::Args)]
 pub struct Args {
     /// `[batch, channels, positions]`, contiguous.
     pub x: Operand,
@@ -57,101 +24,15 @@ pub struct Args {
     /// `[channels]`: each channel's offset, added after the product.
     pub shift: Operand,
     /// `[batch, channels, positions]`, contiguous: the result; it may be `x` itself.
+    #[written]
     pub out: Operand,
 }
 
 /// The per-channel affine map.
 pub struct ChannelAffine;
 
-impl Op for ChannelAffine {
+impl Operator for ChannelAffine {
     const NAME: &'static str = proto::module::operator::CHANNEL_AFFINE;
 
-    type Descriptor = Descriptor;
     type Args<'a> = Args;
-
-    fn check(descriptor: &Self::Descriptor, args: &Self::Args<'_>) -> Result<()> {
-        if descriptor.block == 0 {
-            return Err(Error::argument(
-                Self::NAME,
-                "a block of zero elements maps nothing".to_owned(),
-            ));
-        }
-        args.x.require_rank(Self::NAME, 3)?;
-        let dims = args.x.dims();
-        for (name, view) in [("x", &args.x), ("out", &args.out)] {
-            view.require_dims(Self::NAME, dims)?;
-            view.require_row(Self::NAME, descriptor.dtype, args.x.dim(2))?;
-            if !view.is_row_major() {
-                return Err(Error::argument(
-                    Self::NAME,
-                    format!(
-                        "{name} is read as contiguous; found strides {:?}",
-                        view.strides()
-                    ),
-                ));
-            }
-        }
-        let channels = &[args.x.dim(1)];
-        for view in [&args.scale, &args.shift] {
-            view.require_shape(Self::NAME, channels)?;
-            view.require_row(Self::NAME, descriptor.dtype, args.x.dim(1))?;
-        }
-        Ok(())
-    }
-
-    fn launch(
-        kernel: &Image,
-        descriptor: &Self::Descriptor,
-        args: Self::Args<'_>,
-        stream: &Stream,
-    ) -> Result<()> {
-        let elements = args.x.numel();
-        let mut arguments = Arguments::new(Self::NAME);
-        arguments
-            .view("x", &args.x)
-            .view("scale", &args.scale)
-            .view("shift", &args.shift)
-            .view("out", &args.out)
-            .u64("channels", args.x.dim(1))
-            .u64("positions", args.x.dim(2))
-            .u64("elements", elements);
-        kernel.launch(
-            LaunchGrid::covering(elements, u64::from(descriptor.block))?,
-            &mut arguments,
-            stream,
-        )
-    }
-
-    fn shadow<'a>(args: Self::Args<'a>, twins: &mut Twins) -> Self::Args<'a> {
-        Args {
-            out: twins.shadow_of(args.out),
-            ..args
-        }
-    }
-
-    fn tolerance(descriptor: &Self::Descriptor) -> Tolerance {
-        // A product and a sum, each rounded once in FP32 as the reference's two tensor operations
-        // round them: a fused multiply-add is another computation, not a rounding of this one.
-        let _ = descriptor;
-        Tolerance::exact()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The key names no geometry: one module maps every latent shape of an element type.
-    #[test]
-    fn the_key_holds_no_geometry() {
-        let descriptor = Descriptor {
-            dtype: DType::F32,
-            block: 1024,
-            pdl: false,
-        };
-        assert_eq!(
-            crate::descriptor::key(&descriptor),
-            "dtype_f32_block_1024_pdl_false"
-        );
-    }
 }
