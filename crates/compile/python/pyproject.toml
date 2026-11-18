@@ -1,0 +1,74 @@
+# The compile environment: the compilers of UniServe's kernel sources.
+#
+# Python appears in the system in one place: here, as the compiler of Triton,
+# CuTe DSL and CUDA kernel sources. The environment locks the compiler
+# distributions and the external packages the kernel sources import, and
+# installs the `uniserve-compile` program, through which the compile cache
+# (`crates/compile`) reads its toolchain description and runs every compile
+# job.
+#
+#   uv sync --locked --project crates/compile/python
+#
+# creates the environment from this file and `uv.lock` with an interpreter that
+# meets `requires-python`. The compile cache runs it the first time a compile
+# job needs the environment of its source tree.
+[project]
+name = "uniserve-compile"
+version = "2.0.0"
+description = "The compilers of UniServe's kernel sources"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # Triton compiles a kernel package to a cubin and its metadata JSON
+    # (design section 5.3).
+    "triton==3.7.1",
+    # CuTe DSL compiles a kernel package to a host launcher object, which the
+    # package links with the dialect runtime into a native module (design
+    # section 5.3).
+    "nvidia-cutlass-dsl[cu13]==4.6.2",
+    # FlashInfer 0.6.18 (its trtllm-gen launch code, MoE sort and unpermute
+    # sources, and the MegaMoE CuTe DSL kernel the `megamoe` pin reads) and
+    # FlashAttention-4 4.0.0b30 are the sources of the packages that import
+    # them; they are pinned here, not in the serving environment.
+    "flashinfer-python==0.6.18",
+    "flash-attn-4[cu13]==4.0.0b30",
+    # The pinned sources' fetcher asks for each file through urllib3's retry
+    # policy, and applies a package's patch to a staged copy with patch-ng.
+    "urllib3==2.8.0",
+    "patch-ng==1.19.1",
+    # The kernel packages' shared sources, which they import as they import
+    # Triton; the toolchain description digests them into every module's
+    # build identity.
+    "uniserve-kernels",
+]
+
+[tool.uv.sources]
+uniserve-kernels = { path = "../../ops/python", editable = true }
+
+[project.scripts]
+uniserve-compile = "uniserve_compile.__main__:main"
+
+# The package's own tests (`tests/`), run in this environment:
+#   uv run --locked --project crates/compile/python --group test \
+#     pytest crates/compile/python/tests
+[dependency-groups]
+test = ["pytest==9.1.1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[build-system]
+requires = ["uv_build>=0.12,<0.13"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "uniserve_compile"
+module-root = "src"
+
+[tool.uv]
+# The environment holds the compilers and the packages a kernel source imports,
+# and one package of our own: `uniserve_compile`, the toolchain description,
+# the compile request, the Triton, CuTe DSL and CUDA compile drivers, the
+# pinned third-party sources (`fetch`, one data file each under `pins/`) and
+# the trtllm-gen build. Each source's build module states what is particular to
+# it.
+package = true

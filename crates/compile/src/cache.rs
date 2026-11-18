@@ -1,0 +1,267 @@
+//! The roots a compiled module is stored in, and its atomic publication.
+//!
+//! A module lives in a directory named by its key ([`crate::Key`]) under one of the cache's
+//! roots. The roots are searched in order: the read-only roots first, which other hosts mount or
+//! a release ships prebuilt, then the local writable root, the one compile jobs publish into. A
+//! host that holds no toolchain finds every module a read-only root holds, and a release whose
+//! root holds every module its packages reach compiles nothing at a first start.
+//!
+//! Publication: a compile job writes into a staging directory beside the module's place in the
+//! writable root; the cache writes the record [`COMMITTED`] there last, fsyncs every file and
+//! renames the directory into place in one step. Only a directory with the record is a module,
+//! and the record arrives with every file, so a reader never finds a partial module, and a job
+//! interrupted before the rename leaves nothing a reader can find.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::key::Key;
+use crate::{Error, Result};
+
+/// The record that makes a module directory a committed module.
+pub const COMMITTED: &str = ".committed";
+
+/// The file a root records the toolchain identity its modules were compiled with in, which a
+/// host without a toolchain computes its keys against ([`Cache::toolchain`]).
+pub const TOOLCHAIN: &str = "toolchain";
+
+/// The prefix of a staging directory's name in the writable root.
+const STAGING: &str = ".staged-";
+
+/// The directory of the writable root that holds the locks of the keys being compiled.
+const LOCKS: &str = ".locks";
+
+/// The directory of the writable root that holds each compile job's log.
+const LOGS: &str = ".logs";
+
+/// What a committed module's record states: what built it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    /// The source's kind and name.
+    pub source: String,
+    /// The constants it was compiled with, as the compile request stated them.
+    pub constants: serde_json::Value,
+    /// The target and the device model it was compiled for.
+    pub target: String,
+    pub device: String,
+    /// The toolchain identity it was compiled with.
+    pub toolchain: String,
+}
+
+/// The cache's roots.
+#[derive(Clone, Debug)]
+pub struct Cache {
+    /// The roots searched before the writable one, never written.
+    read_only: Vec<PathBuf>,
+    /// The root compile jobs publish into.
+    writable: PathBuf,
+}
+
+impl Cache {
+    /// A cache over `writable`, searched after `read_only` in their order.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the writable root cannot be created.
+    pub fn new(read_only: Vec<PathBuf>, writable: PathBuf) -> Result<Self> {
+        for directory in [&writable, &writable.join(LOCKS), &writable.join(LOGS)] {
+            std::fs::create_dir_all(directory).map_err(|error| Error::io(directory, error))?;
+        }
+        Ok(Self {
+            read_only,
+            writable,
+        })
+    }
+
+    /// The writable root.
+    pub fn writable(&self) -> &Path {
+        &self.writable
+    }
+
+    /// The directory of the committed module of `key`, in the first root that holds one.
+    pub fn find(&self, key: &Key) -> Option<PathBuf> {
+        self.read_only
+            .iter()
+            .chain(std::iter::once(&self.writable))
+            .map(|root| root.join(key.as_str()))
+            .find(|directory| directory.join(COMMITTED).is_file())
+    }
+
+    /// The toolchain identity the first read-only root that records one was compiled with: what
+    /// a host without a toolchain computes its keys against, so it finds the modules a release
+    /// shipped.
+    pub fn toolchain(&self) -> Option<String> {
+        self.read_only.iter().find_map(|root| {
+            std::fs::read_to_string(root.join(TOOLCHAIN))
+                .ok()
+                .map(|text| text.trim().to_owned())
+        })
+    }
+
+    /// Records `identity` as the toolchain the writable root's modules are compiled with, for a
+    /// host that mounts this root read-only.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the record cannot be written.
+    pub fn record_toolchain(&self, identity: &str) -> Result<()> {
+        let path = self.writable.join(TOOLCHAIN);
+        let staged = self
+            .writable
+            .join(format!("{TOOLCHAIN}.{}", std::process::id()));
+        std::fs::write(&staged, identity)
+            .and_then(|()| std::fs::rename(&staged, &path))
+            .map_err(|error| Error::io(&path, error))
+    }
+
+    /// Holds the compilation of `key` for this process until the guard drops, waiting for
+    /// another process that holds it, so a key is compiled once whichever process asks first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the lock file cannot be created or locked.
+    pub fn hold(&self, key: &Key) -> Result<File> {
+        let path = self.writable.join(LOCKS).join(key.as_str());
+        let file = File::create(&path).map_err(|error| Error::io(&path, error))?;
+        file.lock().map_err(|error| Error::io(&path, error))?;
+        Ok(file)
+    }
+
+    /// A new staging directory for a module of `key`, in the writable root.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when it cannot be created.
+    pub fn stage(&self, key: &Key) -> Result<PathBuf> {
+        let staged =
+            self.writable
+                .join(format!("{STAGING}{}-{}", key.as_str(), std::process::id()));
+        if staged.exists() {
+            std::fs::remove_dir_all(&staged).map_err(|error| Error::io(&staged, error))?;
+        }
+        std::fs::create_dir_all(&staged).map_err(|error| Error::io(&staged, error))?;
+        Ok(staged)
+    }
+
+    /// The log a compile job of `key` writes.
+    pub fn log(&self, key: &Key) -> PathBuf {
+        self.writable
+            .join(LOGS)
+            .join(format!("{}.log", key.as_str()))
+    }
+
+    /// Publishes the module a job wrote into `staged` as the module of `key`, with `record`:
+    /// the record is written last, every file synced, and the directory renamed into place in
+    /// one step. A module another process published first is kept, and `staged` removed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when a file cannot be written, synced or renamed.
+    pub fn publish(&self, key: &Key, staged: &Path, record: &Record) -> Result<PathBuf> {
+        let place = self.writable.join(key.as_str());
+
+        #[expect(
+            clippy::expect_used,
+            reason = "a record of strings and a JSON value always serializes"
+        )]
+        let text = serde_json::to_vec_pretty(record).expect("a record serializes");
+        let committed = staged.join(COMMITTED);
+        std::fs::write(&committed, text).map_err(|error| Error::io(&committed, error))?;
+        sync_tree(staged)?;
+
+        if place.join(COMMITTED).is_file() {
+            std::fs::remove_dir_all(staged).map_err(|error| Error::io(staged, error))?;
+            return Ok(place);
+        }
+        std::fs::rename(staged, &place).map_err(|error| Error::io(&place, error))?;
+        File::open(&self.writable)
+            .and_then(|root| root.sync_all())
+            .map_err(|error| Error::io(&self.writable, error))?;
+        Ok(place)
+    }
+}
+
+/// Syncs every file under `directory` and the directory itself.
+fn sync_tree(directory: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(directory).map_err(|error| Error::io(directory, error))? {
+        let path = entry.map_err(|error| Error::io(directory, error))?.path();
+        if path.is_dir() {
+            sync_tree(&path)?;
+        } else {
+            File::open(&path)
+                .and_then(|file| file.sync_all())
+                .map_err(|error| Error::io(&path, error))?;
+        }
+    }
+    File::open(directory)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| Error::io(directory, error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record() -> Record {
+        Record {
+            source: "triton norm.kernel".to_owned(),
+            constants: serde_json::json!({"BLOCK": 128}),
+            target: "sm_100a".to_owned(),
+            device: "NVIDIA GB200".to_owned(),
+            toolchain: "t".to_owned(),
+        }
+    }
+
+    fn key(digit: char) -> Key {
+        Key::parse(&digit.to_string().repeat(64)).unwrap()
+    }
+
+    #[test]
+    fn a_published_module_is_found_and_a_staged_one_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::new(Vec::new(), root.path().to_owned()).unwrap();
+
+        let staged = cache.stage(&key('a')).unwrap();
+        std::fs::write(staged.join("module.cubin"), b"cubin").unwrap();
+        assert_eq!(cache.find(&key('a')), None);
+
+        let place = cache.publish(&key('a'), &staged, &record()).unwrap();
+        assert_eq!(cache.find(&key('a')), Some(place.clone()));
+        assert_eq!(std::fs::read(place.join("module.cubin")).unwrap(), b"cubin");
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn a_read_only_root_is_searched_first_and_its_toolchain_read() {
+        let shipped = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+
+        let release = Cache::new(Vec::new(), shipped.path().to_owned()).unwrap();
+        let staged = release.stage(&key('b')).unwrap();
+        let shipped_place = release.publish(&key('b'), &staged, &record()).unwrap();
+        release.record_toolchain("t").unwrap();
+
+        let cache = Cache::new(vec![shipped.path().to_owned()], local.path().to_owned()).unwrap();
+        assert_eq!(cache.find(&key('b')), Some(shipped_place));
+        assert_eq!(cache.toolchain().as_deref(), Some("t"));
+        assert_eq!(cache.find(&key('c')), None);
+    }
+
+    #[test]
+    fn a_second_publication_keeps_the_first_module() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::new(Vec::new(), root.path().to_owned()).unwrap();
+
+        let first = cache.stage(&key('d')).unwrap();
+        std::fs::write(first.join("module.cubin"), b"first").unwrap();
+        let place = cache.publish(&key('d'), &first, &record()).unwrap();
+
+        let second = cache.stage(&key('d')).unwrap();
+        std::fs::write(second.join("module.cubin"), b"second").unwrap();
+        assert_eq!(cache.publish(&key('d'), &second, &record()).unwrap(), place);
+        assert_eq!(std::fs::read(place.join("module.cubin")).unwrap(), b"first");
+        assert!(!second.exists());
+    }
+}
