@@ -1,6 +1,6 @@
 //! Moving whole cache blocks: the snapshot and the scatter of a block copy.
 //!
-//! A state bank stores each field block-major: axis 0 selects a block and the trailing axes are the
+//! A state buffer stores each field block-major: axis 0 selects a block and the trailing axes are the
 //! block's own rows, of any strides. A copy names its blocks with a device `int64` vector, so no
 //! host read stands between two launches and a captured graph replays it:
 //!
@@ -33,7 +33,7 @@ pub struct SnapshotArgs {
     pub snapshot: Operand,
 }
 
-/// Read selected blocks of a state bank into a contiguous snapshot.
+/// Read selected blocks of a state buffer into a contiguous snapshot.
 pub struct CacheBlockSnapshot;
 
 impl Operator for CacheBlockSnapshot {
@@ -54,7 +54,7 @@ pub struct ScatterArgs {
     pub snapshot: Operand,
 }
 
-/// Write a contiguous snapshot into selected blocks of a state bank.
+/// Write a contiguous snapshot into selected blocks of a state buffer.
 pub struct CacheBlockScatter;
 
 impl Operator for CacheBlockScatter {

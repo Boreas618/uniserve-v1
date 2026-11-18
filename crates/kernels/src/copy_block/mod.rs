@@ -1,5 +1,5 @@
 //! `copy_block`'s kernel: a Triton program that moves a rank-four block between two strided views,
-//! its extents and both views' strides launch words, so one module serves every tile geometry.
+//! its extents and both views' strides launch words, so one module serves every tile shape.
 
 use ops::compute::{self, Arg, File, Source, Value};
 use ops::copy_block::{self, CopyBlock, RANK};

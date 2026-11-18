@@ -32,7 +32,7 @@ impl Kernel<PositionInterpolate> for PositionInterpolateTriton {
     fn launch(&self, args: position::Args) -> Result<()> {
         const NAME: &str = "position_interpolate";
 
-        // The output's point count is the call's own extent: the grid geometry is the caller's,
+        // The output's point count is the call's own extent: the grid's shape is the caller's,
         // and the program never divides by a side.
         let dtype = args.table.dtype;
         let channels = args.out.last();

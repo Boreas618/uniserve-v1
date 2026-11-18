@@ -37,7 +37,7 @@ pub const MAX_AXES: usize = 4;
 /// `widths[a]` frequencies, in axis order.
 ///
 /// `widths` are rotated elements per axis, as [`FactorsArgs::sections`] carries them, and the
-/// answer has one entry per *frequency* — half a section, because a frequency drives one rotation
+/// result has one entry per *frequency* — half a section, because a frequency drives one rotation
 /// pair. It is the host statement of the rule the sectioned `rotary_factors` program applies, so a
 /// model and its test can agree with the kernel without a device call.
 pub fn section_axes(widths: &[u32]) -> Vec<u32> {
