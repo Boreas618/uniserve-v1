@@ -63,8 +63,13 @@ pub struct Context {
 /// The part of a context that changes: what execution sets between forwards, and what a forward
 /// leaves behind for execution to take.
 pub(crate) struct State {
-    /// The generation launches resolve their kernels from; a meta context has none.
+    /// The generation launches resolve their kernels from: its registry resolves a call, and a
+    /// launching context's finds each module among those it loaded. A meta context holds one
+    /// for its registry alone.
     pub(crate) kernels: Option<Arc<Generation>>,
+    /// The keys of the modules the call being recorded reached, which its launch-table entry
+    /// names ([`crate::call`]).
+    pub(crate) reached: Option<Vec<compile::Key>>,
     /// Where launches are offered first, when execution routes some of them itself.
     pub(crate) route: Option<Arc<dyn Route + Send + Sync>>,
     /// The communicator collectives are issued through: the group of the axis the forward
@@ -303,10 +308,12 @@ impl Context {
     /// With a region its allocations receive the addresses a launching context over the same
     /// region gives; without one it only counts.
     pub fn meta(region: Option<DeviceRange>) -> Self {
+        // A meta context resolves its calls in the process's base until a generation is set
+        // ([`Context::set_kernels`]): a profile run of a generation sets that generation's.
         Self {
             device: None,
             allocator: Arc::new(region.map_or_else(Allocator::counting, allocator)),
-            state: Arc::new(Mutex::new(State::new(None))),
+            state: Arc::new(Mutex::new(State::new(Some(Arc::new(Generation::new(0, [])))))),
             rehearsal: false,
         }
     }
@@ -406,6 +413,7 @@ impl Context {
     pub fn set_kernels(&self, kernels: Arc<Generation>) {
         self.state().kernels = Some(kernels);
     }
+
 
     /// Where launches are offered before the context launches them itself, or `None` to launch
     /// every call once with the generation's kernel.
@@ -597,6 +605,7 @@ impl State {
     fn new(kernels: Option<Arc<Generation>>) -> Self {
         Self {
             kernels,
+            reached: None,
             route: None,
             group: None,
             split: None,

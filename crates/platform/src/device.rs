@@ -248,6 +248,22 @@ impl DeviceId {
         Ok(DeviceUuid(uuid.bytes.map(|byte| byte.to_ne_bytes()[0])))
     }
 
+    /// The device's model as the driver names it, such as `NVIDIA GB200`: what a compiled
+    /// module is keyed by beside its architecture.
+    pub fn name(self) -> Result<String> {
+        let driver = driver()?;
+        let device = self.handle()?;
+        let mut name = [0 as std::ffi::c_char; 256];
+        driver.check(
+            // SAFETY: the driver writes a NUL-terminated name of at most the buffer's length.
+            unsafe { (driver.device_get_name)(name.as_mut_ptr(), name.len() as i32, device) },
+            "cuDeviceGetName",
+        )?;
+        // SAFETY: the driver terminated the name within the buffer.
+        let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+        Ok(name.to_string_lossy().into_owned())
+    }
+
     /// Whether this device can directly address storage resident on `peer`.
     pub fn can_access_peer(self, peer: DeviceId) -> Result<bool> {
         let driver = driver()?;

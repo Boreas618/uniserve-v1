@@ -86,6 +86,7 @@ from uniserve_testing import builds
 from uniserve_testing.kernels.packages import (
     Launches,
     Modules,
+    package_source,
     source_module,
 )
 from uniserve_testing.plugin import interpreting
@@ -122,14 +123,22 @@ def torch_device(interpreted: bool) -> torch.device:
 
 
 @pytest.fixture(scope="session")
-def kernel_source(kernels: Path) -> Callable[..., ModuleType]:
-    """``kernel_source(op, backend="triton")``: a package's kernel module."""
+def kernel_source(
+    repository: Path, kernels: Path
+) -> Callable[..., ModuleType]:
+    """``kernel_source(op, backend="triton")``: a kernel's source module, the
+    built-in kernel package's (``crates/kernels/src/<module>/<op>.py``) or a
+    package directory's of the operator tree.
+    """  # noqa: D205
     imported: dict[tuple[str, str], ModuleType] = {}
+    package = repository / "crates/kernels/src"
 
     def source(op: str, backend: str = "triton") -> ModuleType:
         module = imported.get((op, backend))
         if module is None:
-            module = source_module(kernels / op / backend, op)
+            module = package_source(package, op)
+            if module is None:
+                module = source_module(kernels / op / backend, op)
             imported[(op, backend)] = module
         return module
 

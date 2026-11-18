@@ -44,6 +44,7 @@ pub fn record<T>(
     axes: &[Split],
     forward: impl FnOnce() -> nn::Result<T>,
 ) -> (nn::Result<T>, Recording) {
+    install_kernels();
     let context = ops::Context::meta(None);
 
     if axes.iter().any(|axis| *axis != Split::WHOLE) {
@@ -72,7 +73,7 @@ pub fn record<T>(
     let launches = context
         .take_launches()
         .into_iter()
-        .map(|(operator, key, ..)| (operator, key))
+        .map(|(operator, key, ..)| (operator, kernel(key)))
         .collect();
 
     let recording = Recording {
@@ -81,6 +82,29 @@ pub fn record<T>(
         host_bytes: context.input_peak(),
     };
     (output, recording)
+}
+
+/// Makes the built-in kernels the process's base registry, unless a base is set: what a meta
+/// forward's calls resolve in. Its modules are keyed for no device; a recording names them and
+/// compiles nothing.
+pub fn install_kernels() {
+    if !ops::has_base() {
+        kernels::install(Some(std::sync::Arc::new(compile::Build {
+            toolchain: "meta".to_owned(),
+            target: "meta".to_owned(),
+            device: "meta".to_owned(),
+        })));
+    }
+}
+
+/// What a launch table's entry states of a call: the kernel key of an operator the Build Server
+/// selects, and, for a call the registry's kernels compute, the path its kernel is registered at
+/// (`ops::call`'s entry is that path, the kernel's identity and its modules' keys).
+fn kernel(entry: String) -> String {
+    match entry.split_once(' ') {
+        Some((path, _)) => path.to_owned(),
+        None => entry,
+    }
 }
 
 /// The operators of `launches`, in launch order.

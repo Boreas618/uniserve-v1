@@ -1,0 +1,181 @@
+//! What the device checks of the built-in kernels share: a launching context on GPU 0 whose
+//! generation holds the built-in registry and every module a check reached, compiled through the
+//! tree's compile environment into a cache of the build directory.
+//!
+//! A check runs its forward on device tensors ([`Bench::run`]); a module the generation lacks is
+//! compiled, loaded and the forward run again, as the base compiles what a profile run names
+//! before it serves. A host without a CUDA device skips every check, naming the reason.
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use compile::{Build, Cache, Jobs, Key, Limits, Target};
+use ops::{Context, Generation, Image, Registry};
+use platform::{DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Stream};
+
+/// The bytes of the region a check's forward allocates its tensors in.
+const REGION: usize = 1 << 30;
+
+pub(crate) struct Bench {
+    device: platform::Device,
+    stream: Stream,
+    region: DeviceAllocation,
+    jobs: Jobs,
+    registry: Arc<Registry>,
+    build: Arc<Build>,
+    modules: HashMap<Key, Arc<Image>>,
+    /// The device memory of the tensors the bench uploaded.
+    held: Vec<DeviceAllocation>,
+}
+
+/// The bytes of a contiguous CPU tensor.
+fn bytes(host: &nn::Tensor) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    host.write_bytes(&mut bytes).unwrap();
+    bytes
+}
+
+impl Bench {
+    /// The bench on GPU 0, or `None` (with the reason printed) on a host without one.
+    pub(crate) fn open() -> Option<Self> {
+        let id = DeviceId(0);
+        let device = match platform::Device::new(id) {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("skipped: no CUDA device ({error})");
+                return None;
+            }
+        };
+        let target = Target::arch(id.compute_capability().unwrap()).unwrap();
+        let name = id.name().unwrap();
+
+        let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kernels");
+        let cache = Cache::new(Vec::new(), scratch.join("modules")).unwrap();
+        let jobs = Jobs::new(
+            cache,
+            Some(&tree),
+            Limits {
+                max_jobs: 8,
+                ..Limits::new(scratch.join("slots"))
+            },
+            scratch.join("pins"),
+            target,
+            name,
+        )
+        .unwrap();
+        let build = Arc::new(jobs.build().clone());
+
+        let mut registry = Registry::new();
+        kernels::register(&mut registry);
+        Some(Self {
+            stream: Stream::new(id).unwrap(),
+            region: DeviceAllocation::linear(id, REGION).unwrap(),
+            device,
+            jobs,
+            registry: Arc::new(registry),
+            build,
+            modules: HashMap::new(),
+            held: Vec::new(),
+        })
+    }
+
+    /// `host` copied to device memory the bench keeps, as a tensor of its shape and element type
+    /// on the bench's device.
+    pub(crate) fn upload(&mut self, host: &nn::Tensor) -> nn::Tensor {
+        let host = host.contiguous().unwrap();
+        let bytes = bytes(&host);
+        let allocation = DeviceAllocation::linear(DeviceId(0), bytes.len().max(1)).unwrap();
+        // SAFETY: the destination is the allocation just made for these bytes, the source this
+        // vector, and the stream is waited for before the vector goes.
+        unsafe {
+            platform::memcpy_async(allocation.address(), bytes.as_ptr() as u64, bytes.len(), &self.stream)
+                .unwrap();
+        }
+        self.stream.synchronize().unwrap();
+        let tensor =
+            ops::retained(allocation.address(), host.dims(), host.dtype(), &ops::cuda(0)).unwrap();
+        self.held.push(allocation);
+        tensor
+    }
+
+    /// `device`'s values copied back to the CPU, once the bench's stream has passed what wrote
+    /// them.
+    pub(crate) fn download(&self, device: &nn::Tensor) -> nn::Tensor {
+        let operand = ops::operand(device).unwrap();
+        let length = operand.byte_len().unwrap() as usize;
+        let mut bytes = vec![0_u8; length];
+        // SAFETY: the source is the tensor's own bytes, which its storage keeps, and the
+        // destination this vector, which outlives the synchronization below.
+        unsafe {
+            platform::memcpy_async(bytes.as_mut_ptr() as u64, operand.ptr.address(), length, &self.stream)
+                .unwrap();
+        }
+        self.stream.synchronize().unwrap();
+        nn::Tensor::from_raw_buffer(&bytes, device.dtype(), device.dims(), &nn::Device::Cpu).unwrap()
+    }
+
+    /// Runs `forward` under a launching context of the bench, compiling and loading each module it
+    /// reaches that the generation lacks first.
+    pub(crate) fn run<T>(&mut self, forward: impl Fn() -> nn::Result<T>) -> T {
+        loop {
+            let generation = Generation::new(1, [])
+                .with_registry(Arc::clone(&self.registry))
+                .with_build(Arc::clone(&self.build))
+                .with_modules(self.modules.iter().map(|(key, image)| (key.clone(), Arc::clone(image))));
+            let context = Context::new(
+                0,
+                self.stream.clone(),
+                Arc::new(generation),
+                DeviceRange::new(DevicePtr::from_address(self.region.address()), REGION),
+            );
+
+            let result = {
+                let _guard = context.enter();
+                let result = forward();
+                self.stream.synchronize().unwrap();
+                result
+            };
+            match result {
+                Ok(value) => return value,
+                Err(error) => {
+                    let Some(key) = missing(&error) else {
+                        panic!("the forward failed: {error}");
+                    };
+                    let request = ops::compute::request(&key).expect("a missing key was computed");
+                    let directory = self.jobs.ensure(&[request]).unwrap().remove(0);
+                    let image = ops::compute::load(&self.device, &directory).unwrap();
+                    self.modules.insert(key, Arc::new(image));
+                }
+            }
+        }
+    }
+}
+
+/// The key of the module whose absence failed `error`, if one did.
+fn missing(error: &(dyn std::error::Error + 'static)) -> Option<Key> {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(ops::Error::MissingModule { key, .. }) = error.downcast_ref::<ops::Error>() {
+            return Key::parse(key).ok();
+        }
+        current = error.source();
+    }
+    // A layer that reports a kernel's failure by its text: the key follows "no module".
+    let text = error.to_string();
+    let start = text.find("no module ")? + "no module ".len();
+    Key::parse(text.get(start..start + 64)?).ok()
+}
+
+/// The largest absolute difference between two tensors of one shape, in FP32.
+pub(crate) fn max_difference(left: &nn::Tensor, right: &nn::Tensor) -> f32 {
+    let left = left.to_device(&nn::Device::Cpu).unwrap().to_dtype(nn::DType::F32).unwrap().flatten_all().unwrap();
+    let right = right.to_device(&nn::Device::Cpu).unwrap().to_dtype(nn::DType::F32).unwrap().flatten_all().unwrap();
+    let left = left.to_vec1::<f32>().unwrap();
+    let right = right.to_vec1::<f32>().unwrap();
+    assert_eq!(left.len(), right.len());
+    left.iter().zip(&right).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+}

@@ -30,7 +30,7 @@ use crate::kernel::{Arguments, Image, LaunchGrid};
 use crate::launch::PDL;
 use crate::operand::Operand;
 use crate::tolerance::{self, Tolerance};
-use crate::{Error, Op, Result, Twins};
+use crate::{Error, Op, Operator, Result, Twins};
 
 /// One compilation of `rms_norm`: element type, row width, and the row tile the kernel loads.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -176,49 +176,8 @@ impl Op for RmsNorm {
     }
 }
 
-/// One compilation of `add_rms_norm`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct AddRmsNormDescriptor {
-    /// Element type of the input, the residual, the weight and both outputs.
-    pub dtype: DType,
-    /// Elements per row.
-    pub columns: u32,
-    /// The tile one program loads at a time.
-    pub tile: u32,
-    /// Launch with programmatic dependent launch.
-    pub pdl: bool,
-    /// Whether the weight is stored zero-centred: the row is scaled by `1 + weight`.
-    pub centred: bool,
-}
-
-impl AddRmsNormDescriptor {
-    /// The compilation that adds rows of `columns` elements of `dtype` into their residual and
-    /// normalizes the sum by a gain stored zero-centred when `centred`. One program loads its
-    /// whole row in one tile.
-    pub fn new(dtype: DType, columns: u32, centred: bool) -> Self {
-        Self {
-            dtype,
-            columns,
-            tile: row_tile(columns),
-            pdl: PDL,
-            centred,
-        }
-    }
-}
-
-impl fmt::Display for AddRmsNormDescriptor {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let key = Key::new()
-            .field("dtype", abi::name(self.dtype))
-            .field("columns", self.columns)
-            .field("tile", self.tile)
-            .field("pdl", self.pdl);
-        centred(key, self.centred).finish(formatter)
-    }
-}
-
 /// The arguments of `add_rms_norm`.
-#[derive(Clone)]
+#[derive(Clone, crate::Args)]
 pub struct AddRmsNormArgs {
     /// `[rows, columns]`, this layer's output before the residual add.
     pub x: Operand,
@@ -227,80 +186,24 @@ pub struct AddRmsNormArgs {
     /// `[columns]`, the per-channel scale.
     pub weight: Operand,
     /// `[rows, columns]`, the normalized row.
+    #[written]
     pub out: Operand,
     /// `[rows, columns]`, the updated residual `x + residual`.
+    #[written]
     pub residual_out: Operand,
     /// The variance floor.
     pub eps: f32,
+    /// Whether the weight is stored zero-centred: the row is scaled by `1 + weight`.
+    pub centred: bool,
 }
 
 /// Residual add fused into a row-wise RMS normalization.
 pub struct AddRmsNorm;
 
-impl Op for AddRmsNorm {
+impl Operator for AddRmsNorm {
     const NAME: &'static str = proto::module::operator::ADD_RMS_NORM;
 
-    type Descriptor = AddRmsNormDescriptor;
     type Args<'a> = AddRmsNormArgs;
-
-    fn check(descriptor: &Self::Descriptor, args: &Self::Args<'_>) -> Result<()> {
-        let columns = u64::from(descriptor.columns);
-        args.x.require_row(Self::NAME, descriptor.dtype, columns)?;
-        args.residual
-            .require_row(Self::NAME, descriptor.dtype, columns)?;
-        args.out
-            .require_row(Self::NAME, descriptor.dtype, columns)?;
-        args.residual_out
-            .require_row(Self::NAME, descriptor.dtype, columns)?;
-        if args.residual.rows() != args.x.rows() || args.out.rows() != args.x.rows() {
-            return Err(Error::argument(
-                Self::NAME,
-                format!(
-                    "{} input rows, {} residual rows, {} output rows",
-                    args.x.rows(),
-                    args.residual.rows(),
-                    args.out.rows()
-                ),
-            ));
-        }
-        args.weight.require_shape(Self::NAME, &[columns])?;
-        Ok(())
-    }
-
-    fn launch(
-        kernel: &Image,
-        descriptor: &Self::Descriptor,
-        args: Self::Args<'_>,
-        stream: &Stream,
-    ) -> Result<()> {
-        let mut arguments = Arguments::new(Self::NAME);
-        arguments
-            .view("x_ptr", &args.x)
-            .view("r_ptr", &args.residual)
-            .view("w_ptr", &args.weight)
-            .view("y_ptr", &args.out)
-            .view("c_ptr", &args.residual_out)
-            .u32("columns", descriptor.columns)
-            .f32("eps", args.eps);
-        kernel.launch(LaunchGrid::linear(args.x.rows())?, &mut arguments, stream)
-    }
-
-    fn shadow<'a>(args: Self::Args<'a>, twins: &mut Twins) -> Self::Args<'a> {
-        AddRmsNormArgs {
-            out: twins.shadow_of(args.out),
-            residual_out: twins.in_place(args.residual_out),
-            ..args
-        }
-    }
-
-    fn tolerance(descriptor: &Self::Descriptor) -> Tolerance {
-        // The sum of squares over the row, plus one rounded add of the residual: both in FP32.
-        Tolerance::rounding(
-            u64::from(descriptor.columns) + 1,
-            DType::F32,
-            descriptor.dtype,
-        )
-    }
 }
 
 /// One compilation of `gated_rms_norm`.

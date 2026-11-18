@@ -11,9 +11,12 @@
 //! compilation covers, and together they are the module's path under the build server's store.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use compile::{Build, Key};
 
 use crate::descriptor;
+use crate::registry::Registry;
 use crate::kernel::Image;
 use crate::{Error, Op, Result};
 
@@ -39,6 +42,22 @@ impl KernelEntry {
     }
 }
 
+/// The process's base: the registry every generation starts from, the built-in kernels and the
+/// packages the process registered, and what its modules' keys are computed against, the
+/// toolchain and the model of the process's devices.
+static BASE: Mutex<Option<(Arc<Registry>, Option<Arc<Build>>)>> = Mutex::new(None);
+
+/// Sets the registry and the build every generation made from now on starts from
+/// ([`Generation::new`]); a generation already made keeps its own.
+pub fn set_base(registry: Arc<Registry>, build: Option<Arc<Build>>) {
+    *BASE.lock().unwrap_or_else(PoisonError::into_inner) = Some((registry, build));
+}
+
+/// Whether a base was set ([`set_base`]).
+pub fn has_base() -> bool {
+    BASE.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+}
+
 /// The kernels one runner may launch, indexed by (operator, descriptor key).
 ///
 /// Built once and then read-only; a generation update builds the successor with [`Self::replace`]
@@ -46,6 +65,13 @@ impl KernelEntry {
 pub struct Generation {
     number: u64,
     kernels: HashMap<(&'static str, String), Arc<Image>>,
+    /// The kernels a call resolves among ([`crate::call`]).
+    registry: Arc<Registry>,
+    /// The modules this generation loaded, by key ([`crate::compute::module`]).
+    modules: HashMap<Key, Arc<Image>>,
+    /// What a module's key is computed against: the toolchain and the device this generation's
+    /// modules are compiled for.
+    build: Option<Arc<Build>>,
 }
 
 impl Generation {
@@ -54,6 +80,11 @@ impl Generation {
     /// A later entry for the same (operator, descriptor) replaces an earlier one, so a package that
     /// resolves the same descriptor twice cannot leave a generation with two kernels for it.
     pub fn new(number: u64, kernels: impl IntoIterator<Item = KernelEntry>) -> Self {
+        let base = BASE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| (Arc::new(Registry::new()), None));
         let mut map: HashMap<(&'static str, String), Arc<Image>> = HashMap::new();
         for entry in kernels {
             map.insert((entry.operator, entry.descriptor), entry.kernel);
@@ -61,7 +92,51 @@ impl Generation {
         Self {
             number,
             kernels: map,
+            registry: base.0,
+            modules: HashMap::new(),
+            build: base.1,
         }
+    }
+
+    /// This generation with its modules' keys computed against `build`.
+    #[must_use]
+    pub fn with_build(mut self, build: Arc<Build>) -> Self {
+        self.build = Some(build);
+        self
+    }
+
+    /// What this generation's module keys are computed against.
+    pub fn build(&self) -> Option<&Arc<Build>> {
+        self.build.as_ref()
+    }
+
+    /// This generation with `registry` as the kernels its calls resolve among.
+    #[must_use]
+    pub fn with_registry(mut self, registry: Arc<Registry>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    /// This generation with `modules` loaded beside the ones it holds, by key.
+    #[must_use]
+    pub fn with_modules(mut self, modules: impl IntoIterator<Item = (Key, Arc<Image>)>) -> Self {
+        self.modules.extend(modules);
+        self
+    }
+
+    /// The kernels this generation's calls resolve among.
+    pub fn registry(&self) -> &Arc<Registry> {
+        &self.registry
+    }
+
+    /// The module of `key` this generation loaded.
+    pub fn module(&self, key: &Key) -> Option<Arc<Image>> {
+        self.modules.get(key).cloned()
+    }
+
+    /// The keys of every module this generation loaded.
+    pub fn module_keys(&self) -> impl Iterator<Item = &Key> {
+        self.modules.keys()
     }
 
     /// The generation's number, which graph capture and purge carry.
@@ -129,7 +204,13 @@ impl Generation {
         for entry in replacements {
             kernels.insert((entry.operator, entry.descriptor), entry.kernel);
         }
-        Generation { number, kernels }
+        Generation {
+            number,
+            kernels,
+            registry: Arc::clone(&self.registry),
+            modules: self.modules.clone(),
+            build: self.build.clone(),
+        }
     }
 
     /// The descriptor keys the generation holds for `operator`, in no particular order.

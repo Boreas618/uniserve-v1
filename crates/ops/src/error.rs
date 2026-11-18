@@ -29,6 +29,16 @@ pub enum Error {
         generation: u64,
     },
 
+    /// A module's key cannot be computed: the context states no device to compile for, or the
+    /// constants name one value twice.
+    #[error("compile: {0}")]
+    Compile(String),
+
+    /// A launching context's generation did not load the module a kernel asks for: a module is
+    /// compiled and loaded while the base prepares, and a miss while serving is an error.
+    #[error("the generation loaded no module {key} of {name}")]
+    MissingModule { name: String, key: String },
+
     /// The kernel is of the other form than the operator launches it as.
     #[error("operator `{operator}` launches `{kernel}` as a {expected}, but it is a {actual}")]
     KernelForm {
@@ -244,7 +254,7 @@ pub enum Error {
 
 impl Error {
     /// An argument mismatch of `operator`.
-    pub(crate) fn argument(operator: &'static str, problem: impl Into<String>) -> Self {
+    pub fn argument(operator: &'static str, problem: impl Into<String>) -> Self {
         Self::Argument {
             operator,
             problem: problem.into(),

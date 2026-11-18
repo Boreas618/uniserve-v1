@@ -32,7 +32,8 @@ use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId, Tier};
 use storage::{Interest, QueuePair};
 
 use super::{
-    Backing, Loaded, LoadedRank, Meeting, bind, capacities, layout, load_ranks, open_ranks, spawn,
+    Backing, Loaded, LoadedRank, Meeting, Resolved, bind, capacities, layout, load_ranks,
+    open_ranks, spawn,
 };
 use crate::memory::client::StorageClient;
 use crate::process::ranks::rank::ModelRunner;
@@ -2057,9 +2058,9 @@ fn a_rank_opening_resolves_the_kernels_of_its_cache_over_its_region_s_units() {
         let (mut head, _pairs, open, opened) = opened_session(&server, &launch, &ranks);
 
         let asked: std::sync::Mutex<Vec<(platform::DeviceId, Keys)>> = Default::default();
-        let resolve = |device: platform::DeviceId, keys: &Keys| -> anyhow::Result<Vec<_>> {
+        let resolve = |device: platform::DeviceId, keys: &Keys| -> anyhow::Result<Resolved> {
             asked.lock().unwrap().push((device, keys.clone()));
-            Ok(Vec::new())
+            Ok((Vec::new(), Vec::new()))
         };
         open_ranks(&mut ranks, &open, &opened, Some(&resolve)).unwrap();
 

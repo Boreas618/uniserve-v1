@@ -882,6 +882,48 @@ impl Image {
     }
 }
 
+impl Image {
+    /// Calls this native module's entry with the call structure at `call` on `stream`; `message`
+    /// is the same structure, which reports the entry's error text.
+    ///
+    /// # Safety
+    ///
+    /// `call` points to the structure the module's entry declares, laid out as its header states,
+    /// and is `message`'s own address.
+    pub(crate) unsafe fn native_raw(
+        &self,
+        call: *mut c_void,
+        message: &dyn NativeCall,
+        stream: &Stream,
+    ) -> Result<()> {
+        let Self::Native { entry, .. } = self else {
+            return Err(Error::KernelForm {
+                operator: "native",
+                kernel: self.name().to_owned(),
+                expected: "native",
+                actual: "cubin",
+            });
+        };
+        // The stream's context is current for the call, as it is for a cubin's launch: the
+        // libraries an entry calls read the device from the calling thread.
+        let status = stream
+            .with_context(|| {
+                // SAFETY: forwarded from the caller.
+                unsafe { (entry.function)(call.cast_const(), stream_handle(stream)) }
+            })
+            .map_err(Error::Platform)?;
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(Error::Native {
+                entry: entry.name().to_owned(),
+                status,
+                message: message.message().map(str::to_owned),
+            })
+        }
+    }
+}
+
 impl std::fmt::Debug for Image {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

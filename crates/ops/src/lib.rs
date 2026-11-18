@@ -136,6 +136,9 @@
 //! derived from the reduction length, the accumulation dtype and the output dtype, operator by
 //! operator, and never from a measurement of the pair being compared.
 
+// The derives name `::ops`, which the operator crate's own structures reach as this crate.
+extern crate self as ops;
+
 pub mod abi;
 pub mod activation;
 pub mod activation1d;
@@ -148,6 +151,7 @@ pub mod cast;
 pub mod channel_affine;
 pub mod collective;
 pub mod commit;
+pub mod compute;
 pub mod context;
 pub mod conv;
 pub mod copy_block;
@@ -186,6 +190,7 @@ mod primitives;
 pub mod profiler;
 pub mod recurrent;
 pub mod reduce;
+pub mod registry;
 pub mod residual;
 pub mod rgb;
 pub mod rope;
@@ -210,7 +215,7 @@ pub use descriptor::{Float, Key};
 pub use device::{cuda, meta};
 pub use error::{Error, Result};
 pub use fp4::{Nvfp4Gemm, Nvfp4Quantize, ScaleLayout};
-pub use generation::{Generation, KernelEntry};
+pub use generation::{Generation, KernelEntry, has_base, set_base};
 pub use install::{LOAD_ENTRY, Module, install};
 pub use kernel::{
     Arguments, CubinMetadata, Entry, Image, LaunchGrid, LoadCall, NativeCall, NativeEntry,
@@ -220,6 +225,8 @@ pub use op::{Call, Checked, Op, Route};
 pub use operand::Operand;
 pub use primitives::GENERIC_OPERATORS;
 pub use profiler::Profiler;
+pub use ops_derive::Args;
+pub use registry::{Args, Kernel, Operator, Registry, call};
 pub use storage::{empty, external, meta_tensor, operand, retained};
 pub use tolerance::Tolerance;
 pub use twins::{Twin, Twins};
