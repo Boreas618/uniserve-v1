@@ -1,9 +1,10 @@
 //! `check-case`: the bar under every case study of `specs/design.md` §13, for
 //! one timeline run of any serving system against its control run.
 //!
-//! The run is a bundle of a timeline load that kept every request's chunks,
-//! token ids, top logprobs and times; the control is a bundle of the same
-//! prompt set served by the reference implementation the case's protocol names.
+//! The run is a bundle that kept every request's chunks, token ids, top
+//! logprobs and times: a timeline load, or a plain load of a prompt set (which
+//! has no changes and no mixes); the control is a bundle of the same prompt set
+//! served by the reference implementation the case's protocol names.
 //! The items, each over every request a cancel change did not disconnect:
 //!
 //! 1. no failed request: each request answered 200 and its stream completed
@@ -335,7 +336,14 @@ fn window_measures(
 /// cannot be read, or a change moves the deployment to a configuration without
 /// a control.
 pub fn case_report(run: &Path, options: &Options) -> Result<Value> {
-    let (all, timeline) = bundle(run)?;
+    // A plain load has no timeline: its requests are timed from the run's clock.
+    let (all, timeline) = match bundle(run) {
+        Ok(loaded) => loaded,
+        Err(_) if !run.join("timeline.json").exists() => {
+            (crate::check::records(run, 0.0)?, Map::new())
+        }
+        Err(error) => return Err(error),
+    };
     let state: Value = serde_json::from_slice(&std::fs::read(run.join("run.json"))?)?;
     let fixed = state["workload"]["sampling"]["ignore_eos"] == true;
     let cancelled = all

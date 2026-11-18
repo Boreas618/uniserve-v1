@@ -283,3 +283,25 @@ fn a_change_to_a_configuration_without_a_control_is_refused() {
     );
     assert!(refused.is_err());
 }
+
+#[test]
+fn a_plain_load_is_checked_against_its_control_without_windows() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let control = control(directory.path());
+    let run = directory.path().join("plain");
+    write_bundle(
+        &run,
+        &[request(
+            "b",
+            0.0,
+            &[(4, 0.1, &[]), (5, 0.2, &[]), (7, 0.3, &[])],
+        )],
+        json!([]),
+        false,
+    );
+    std::fs::remove_file(run.join("timeline.json")).expect("no timeline");
+    let report = report(&run, &control, Options::default());
+    // Token 7 is not among the control's candidates at position 2.
+    assert_eq!(verdict(&report, "agrees_with_control"), (false, 1));
+    assert_eq!(report["windows"], json!([]));
+}
