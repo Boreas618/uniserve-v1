@@ -1269,11 +1269,11 @@ mod tests {
 
     /// Runs `forward` under a meta context of the built-in kernels while it records, and returns
     /// what it returned with the launch table as `(operator, path)` in launch order: the path each
-        nn_testing::forward::install_kernels();
     /// call's kernel is registered at.
     fn recorded<T>(
         forward: impl FnOnce() -> Result<T>,
     ) -> (Result<T>, Vec<(&'static str, String)>) {
+        nn_testing::forward::install_kernels();
         let context = ops::Context::meta(None);
         context.record_launches();
 
