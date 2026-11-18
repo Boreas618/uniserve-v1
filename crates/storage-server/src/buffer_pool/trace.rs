@@ -12,9 +12,11 @@
 //! the deadlines of the tasks that start; each task handed to whoever runs
 //! it, each key a task reports done and each task's end; and what else the
 //! server tells the pool: an update committed or rolled
-//! back, a KV program move's holds, a segment granted or withdrawn. A second file beside
-//! it keeps every completion the pool produced, in the order it produced
-//! them.
+//! back, a KV program move's holds, a segment granted or withdrawn. An `Open`,
+//! a grant and a withdrawal are recorded with the pool's answer to them,
+//! admitted or refused with the refusal's text, which a replay holds its own
+//! answer to. A second file beside it keeps every completion the pool
+//! produced, in the order it produced them.
 //!
 //! A record is a kind byte, the length of its body as a little-endian `u32`,
 //! and the body: little-endian fields, a request or a completion as the
@@ -36,7 +38,6 @@ pub(super) type Task = (QueueId, RequestId);
 
 // The kinds of the records of a trace's inputs.
 pub(super) const IMAGE: u8 = 0;
-pub(super) const OPEN: u8 = 1;
 pub(super) const CLOSE: u8 = 2;
 pub(super) const REQUEST: u8 = 3;
 pub(super) const COMPLETED: u8 = 4;
@@ -48,19 +49,22 @@ pub(super) const PUBLISH: u8 = 10;
 pub(super) const ROLL_BACK: u8 = 11;
 pub(super) const HOLD: u8 = 12;
 pub(super) const RELEASE_HOLDS: u8 = 13;
-pub(super) const GRANT: u8 = 14;
-pub(super) const WITHDRAW: u8 = 15;
 /// The kind of the records of the completions beside the inputs.
 pub(super) const COMPLETION: u8 = 16;
 pub(super) const BORROW: u8 = 18;
 pub(super) const GIVE_BACK: u8 = 19;
 pub(super) const RELEASE_BORROWS: u8 = 20;
+// An `Open`, a grant and a withdrawal with the pool's answer.
+pub(super) const OPEN: u8 = 21;
+pub(super) const GRANT: u8 = 22;
+pub(super) const WITHDRAW: u8 = 23;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 pub(crate) enum Input {
     /// The pool the trace goes on from, as its image.
     Image(Vec<u8>),
-    Open(ClientId, Open),
+    /// A session's `Open`, with the pool's answer: admitted, or refused and why.
+    Open(ClientId, Open, Result<(), String>),
     Close(ClientId),
     /// A request's record as it arrived on its queue pair, readable or not.
     Request(QueueId, Vec<u8>),
@@ -81,9 +85,10 @@ pub(crate) enum Input {
     Hold(u64, Vec<Key>),
     ReleaseHolds(u64),
     /// A segment of a region, by the region's name, granted with its first
-    /// unit and its units, or withdrawn.
-    Grant(String, Segment, u32, u32),
-    Withdraw(String, Segment),
+    /// unit and its units, or withdrawn; each with the pool's answer, as
+    /// [`BufferPool::grant_segment`] and [`BufferPool::withdraw_segment`] gave it.
+    Grant(String, Segment, u32, u32, Result<(), String>),
+    Withdraw(String, Segment, Result<(), String>),
     /// Another host's server, by its connection, borrows the lend of a session's owner.
     Borrow(u64, ClientId, OwnerId),
     /// The lend of a session's owner ends.
@@ -101,8 +106,9 @@ impl Input {
                 body.extend_from_slice(image);
                 IMAGE
             }
-            Self::Open(client, open) => {
+            Self::Open(client, open, answer) => {
                 body.extend_from_slice(&client.to_le_bytes());
+                answered(&mut body, answer)?;
                 body.extend(rmp_serde::to_vec(open).map_err(io::Error::other)?);
                 OPEN
             }
@@ -156,15 +162,17 @@ impl Input {
                 body.extend_from_slice(&holder.to_le_bytes());
                 RELEASE_HOLDS
             }
-            Self::Grant(region, segment, first, units) => {
+            Self::Grant(region, segment, first, units, answer) => {
                 segmented(&mut body, *segment);
                 body.extend_from_slice(&first.to_le_bytes());
                 body.extend_from_slice(&units.to_le_bytes());
+                answered(&mut body, answer)?;
                 body.extend_from_slice(region.as_bytes());
                 GRANT
             }
-            Self::Withdraw(region, segment) => {
+            Self::Withdraw(region, segment, answer) => {
                 segmented(&mut body, *segment);
+                answered(&mut body, answer)?;
                 body.extend_from_slice(region.as_bytes());
                 WITHDRAW
             }
@@ -200,6 +208,21 @@ fn queued(body: &mut Vec<u8>, queue: QueueId) {
 fn tasked(body: &mut Vec<u8>, task: Task) {
     queued(body, task.0);
     body.extend_from_slice(&task.1.0.to_le_bytes());
+}
+
+/// The pool's answer to an input: a byte, 0 when it admitted it, else 1
+/// followed by the refusal's length as a little-endian `u32` and its UTF-8 text.
+fn answered(body: &mut Vec<u8>, answer: &Result<(), String>) -> io::Result<()> {
+    match answer {
+        Ok(()) => body.push(0),
+        Err(refusal) => {
+            let length = u32::try_from(refusal.len()).map_err(io::Error::other)?;
+            body.push(1);
+            body.extend_from_slice(&length.to_le_bytes());
+            body.extend_from_slice(refusal.as_bytes());
+        }
+    }
+    Ok(())
 }
 
 fn segmented(body: &mut Vec<u8>, segment: Segment) {
@@ -360,7 +383,8 @@ mod tests {
         };
         let inputs = [
             Input::Image(vec![1, 2, 3]),
-            Input::Open(1, open),
+            Input::Open(1, open.clone(), Ok(())),
+            Input::Open(2, open, Err("a name stated twice".into())),
             Input::Close(1),
             Input::Request((1, 0), vec![9; 12]),
             Input::Completed(1, GroupId(2), 7),
@@ -372,23 +396,23 @@ mod tests {
             Input::RollBack(13),
             Input::Hold(14, vec![Key([1; 32]), Key([2; 32])]),
             Input::ReleaseHolds(15),
-            Input::Grant("units".into(), segment, 16, 17),
-            Input::Withdraw("units".into(), segment),
+            Input::Grant("units".into(), segment, 16, 17, Ok(())),
+            Input::Grant("units".into(), segment, 16, 17, Err("in the table".into())),
+            Input::Withdraw("units".into(), segment, Ok(())),
+            Input::Withdraw("units".into(), segment, Err("a unit is in a region".into())),
             Input::Borrow(20, 2, OwnerId(21)),
             Input::GiveBack(2, OwnerId(21)),
             Input::ReleaseBorrows(20, Some((2, OwnerId(21)))),
         ];
-        let mut kinds = Vec::new();
+        let mut kinds = std::collections::BTreeMap::new();
         for input in inputs {
             let (kind, body) = input.encode().unwrap();
             let read = Input::decode(kind, &body).unwrap();
             assert_eq!(read.encode().unwrap(), (kind, body));
-            kinds.push(kind);
+            kinds.insert(kind, std::mem::discriminant(&input));
         }
         // Each input has a kind of its own: no two kinds read back as one.
-        let mut distinct = kinds.clone();
-        distinct.sort_unstable();
-        distinct.dedup();
+        let distinct: std::collections::HashSet<_> = kinds.values().collect();
         assert_eq!(distinct.len(), kinds.len(), "{kinds:?}");
     }
 }
