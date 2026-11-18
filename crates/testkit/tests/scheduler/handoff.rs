@@ -8,6 +8,7 @@
 //! the tokens it generated and the lend as the daemon submits it, asks the KV program how the
 //! lent pages arrive ([`Harness::route`] answers for it) and runs from what arrived.
 
+use engine::batch::cache::CacheGroupKind;
 use proto::request::{Event, GenerationRequest, Lend, MigrationCause, RejectionKind, RequestId};
 use scheduling::kv::{Path, Tier, Transport};
 use scheduling::routing::Role;
@@ -264,4 +265,64 @@ fn a_failed_import_falls_back_to_computing_the_prompt() {
     ));
     assert_eq!(harness.tokens(id).len(), 4);
     assert_eq!(harness.failure(), None);
+}
+
+/// A model that keeps a recurrent state hands its snapshot off as it does its pages: the
+/// handoff shows no page on a tier a pull reads, the push or the read imports the attention
+/// pages and the state's checkpoint at the prompt's last block boundary, and the continuation
+/// runs from that boundary, computing only the prompt's tokens after it, then generates the
+/// rest of its tokens.
+#[test]
+fn a_recurrent_state_is_imported_with_the_pages_and_the_prompt_is_not_computed_again() {
+    for path in [Path::Read(Transport::Nixl), Path::Push(Transport::Nixl)] {
+        let mut harness = Deployment::tokens()
+            .cache(&[
+                (CacheGroupKind::Full, BLOCK),
+                (CacheGroupKind::State, BLOCK),
+            ])
+            .state_units(8)
+            .build();
+        let request = handing_off(1, 4);
+        let (lend, generated) = prefill(&mut harness, request.clone());
+        let id = request.request_id;
+        let before = harness.batches_of(id).len();
+        harness.submit(continuation(request, generated, lend));
+        harness.run_until(20, |harness| {
+            harness.handoffs().iter().any(|(of, _)| *of == id)
+        });
+
+        let (_, handoff) = harness.handoffs().remove(0);
+        let pulled = handoff
+            .found
+            .iter()
+            .filter(|found| found.tier != Tier::Device)
+            .map(|found| found.pages)
+            .max();
+        assert_eq!(
+            pulled,
+            Some(0),
+            "no tier holds the snapshot a pull would read"
+        );
+
+        harness.route(id, path);
+        harness.settle(200);
+        let [(Request::Import { tables, .. }, Completion::Imported { .. })] =
+            &imports(&harness)[..]
+        else {
+            panic!("{path:?} answered {:?}", imports(&harness));
+        };
+        let boundary = PROMPT / BLOCK * BLOCK;
+        assert_eq!(
+            tables,
+            &[(0, 0, PROMPT.div_ceil(BLOCK)), (1, boundary / BLOCK - 1, 1)]
+        );
+        assert_eq!(
+            harness.first_written(id, before),
+            Some(boundary as i32),
+            "{path:?}: the continuation computes the prompt from its last block boundary"
+        );
+        assert_eq!(harness.tokens(id).len(), 4, "{path:?}");
+        assert!(harness.finished_with(id, proto::request::FinishReason::MaxTokens));
+        assert_eq!(harness.failure(), None);
+    }
 }
