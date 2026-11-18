@@ -1391,6 +1391,24 @@ pub trait CausalLm {
     /// Rows the head refuses.
     fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor>;
 
+    /// One step computed whole by the model's own forward, for a model that does not compute
+    /// through [`Self::embed_input_ids`], [`Self::forward`] and [`Self::compute_logits`]: the
+    /// batch's token ids `ids` in, the last hidden states and each logits row's chosen token
+    /// out. The model chooses its tokens with `sample`, which execution supplies over `sampling`,
+    /// the batch's sampling parameters, and the rows of [`TokenBatch::logits_rows`]. `None` for a
+    /// model of the three methods.
+    fn step(
+        &self,
+        batch: &TokenBatch,
+        ids: &Tensor,
+        sampling: &Tensor,
+        cache: &[KvCache],
+        sample: &mut dyn FnMut(&Tensor) -> Result<Tensor>,
+    ) -> Option<Result<(Tensor, Tensor)>> {
+        let _ = (batch, ids, sampling, cache, sample);
+        None
+    }
+
     /// Runs every expert layer of one step with no tokens of this rank's own.
     ///
     /// A rank of an expert group runs every step of the group, because its experts serve the

@@ -133,6 +133,7 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
         video: Default::default(),
         profiling: Default::default(),
         kv_events: Default::default(),
+        package: None,
     };
     let mut args = EngineArgs::new(config, modules);
     args.deployment = format!("deployment-{}", uuid::Uuid::new_v4().simple());

@@ -72,6 +72,10 @@ impl RankModel {
         let config = &mut Arc::make_mut(&mut model_runner.launch).engine_config;
         config.model.model = target.checkpoint.to_string_lossy().into_owned();
         config.speculative.num_draft_tokens = target.drafts;
+        config.package = target
+            .package
+            .as_ref()
+            .map(|package| package.to_string_lossy().into_owned());
         model_runner
     }
 }
@@ -818,6 +822,23 @@ impl ModelRunner {
             );
         };
         let opened = nn::Checkpoint::open(self.checkpoint())?;
+
+        // A model the deployment's module registers for the checkpoint's architecture covers the
+        // engine's own family of it.
+        if let Some(package) = &self.engine_config().package {
+            let module = crate::package::module(std::path::Path::new(package))?;
+            let architecture = crate::package::architecture(&opened)?;
+            if crate::package::serves(&module, &opened, &architecture)? {
+                let loader = nn::WeightLoader::new(&opened, weights, None);
+                return Ok(crate::package::load(
+                    &module,
+                    &architecture,
+                    &opened,
+                    &loader,
+                )?);
+            }
+        }
+
         let checkpoint = family.open(&opened, &self.engine_config().model.quantization)?;
         let mut loader = nn::WeightLoader::new(&opened, weights, None);
         let placement = self.mapping.text_placement(drafts)?;

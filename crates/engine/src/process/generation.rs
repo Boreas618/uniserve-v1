@@ -208,7 +208,7 @@ pub(crate) fn kernels(
             // The model a generation of other drafts serves its shapes with loads into the room
             // made for it, before any region is mapped.
             let models = binding
-                .load_models(workers, generation, options.runners.drafts)
+                .load_models(workers, generation, &options.runners)
                 .context("loading the model the generation's drafts serve with")?;
             let reshapes = regions(workers, binding, generation, options, (&shapes, models));
             if reshapes.is_err()
@@ -264,7 +264,7 @@ pub(crate) fn measure(
     options: &GraphOptions,
 ) -> Result<Shapes> {
     let models = binding
-        .meta_models(workers, options.drafts)
+        .meta_models(workers, options)
         .context("loading the model the generation's drafts serve with over meta weights")?;
     workers
         .iter()

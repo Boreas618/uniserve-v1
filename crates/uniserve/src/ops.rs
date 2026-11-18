@@ -348,7 +348,8 @@ impl Op for SiluAndMul {
 }
 
 /// The inverse frequencies of a rotary embedding over `dim` channels of base `theta`:
-/// `1 / theta^(2i / dim)`, FP32 `[dim / 2]`, computed in FP64 as transformers does.
+/// `1 / theta^(2i / dim)`, FP32 `[dim / 2]`, computed in FP32 as transformers' default
+/// embedding does.
 pub struct InvFreq;
 
 pub struct InvFreqArgs<'a> {
@@ -444,6 +445,8 @@ pub struct PagedAttentionArgs<'a> {
     pub layer: usize,
     /// The softmax scale.
     pub scale: f32,
+    /// The most keys a row reads: the context length the model was built for.
+    pub max_kv_len: usize,
     /// `[tokens, heads, head_dim]`.
     pub out: &'a mut Tensor,
 }
@@ -461,6 +464,7 @@ impl Op for PagedAttention {
             Arg::Write(arguments.present),
             Arg::Integer(arguments.layer),
             Arg::Float(arguments.scale),
+            Arg::Integer(arguments.max_kv_len),
             Arg::Write(arguments.out),
         ]
     }

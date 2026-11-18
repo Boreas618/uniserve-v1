@@ -1205,6 +1205,7 @@ fn weight_binding(
         checkpoint: PathBuf::from(&launch.engine_config.model.model),
         experts: model_runner.experts(),
         drafts: launch.engine_config.speculative.num_draft_tokens,
+        package: launch.engine_config.package.as_ref().map(PathBuf::from),
     };
     Ok(Arc::new(WeightBinding::new(served, target, remotes)))
 }

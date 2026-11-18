@@ -58,6 +58,8 @@ rmp-serde.workspace = true
 # A profiling session's file.
 rusqlite.workspace = true
 rustix = { workspace = true, features = ["fs", "pipe", "system"] }
+# The deployment's module, in whose instances a model package's model opens and computes.
+registry.workspace = true
 # The scheduling policy's interface: its parameters, limits and messages, and the phase a batch
 # computes.
 scheduling.workspace = true
@@ -77,6 +79,9 @@ zeromq.workspace = true
 # (`proto::module::PackageRevision::arguments`).
 toml.workspace = true
 tracing.workspace = true
+# The interface crate: the messages and the byte layout a model package's calls cross the module
+# boundary with.
+uniserve.workspace = true
 # The runtime a scheduler compiles and instantiates its policy module in, configured by the
 # policy host (`scheduler::policy`).
 wasmtime.workspace = true

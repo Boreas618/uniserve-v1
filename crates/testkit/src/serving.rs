@@ -237,6 +237,7 @@ pub fn launch() -> EngineArgs {
         video: Default::default(),
         profiling: Default::default(),
         kv_events: Default::default(),
+        package: None,
     };
 
     let mut launch = EngineArgs::new(config, modules);

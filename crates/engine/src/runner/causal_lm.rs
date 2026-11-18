@@ -2077,51 +2077,110 @@ impl Forward for CausalLmRunner {
             None => None,
         };
 
-        let hidden = {
-            let embedded = self.model.embed_input_ids(&ids)?;
-            let embedded = match images {
-                Some(features) => features.merge(&embedded, tokens)?,
-                None => embedded,
-            };
-            self.model
-                .forward(&batch, &cache, state.as_ref(), exchange.as_ref(), &embedded)?
-        };
-
         // ---- The selection of one token per row ----
-
-        let logits = {
-            let gathered = hidden.index_select(&batch.logits_rows, 0)?;
-            self.model.compute_logits(&gathered)?
-        };
 
         let parameters = self.column(Column::Parameters, (rows, PARAMETER_COLUMNS as usize))?;
         let adjustments = self.column(Column::Adjustments, (rows, 2))?;
         let bans = self.slots.bans().narrow(0, 0, rows)?;
+        let draws = match bucket.variant.greedy() {
+            true => None,
+            false => Some(self.column(Column::Draws, rows)?),
+        };
 
         // A bucket whose rows are all greedy takes each row's largest shaped logit; any other
         // draws, and serves a greedy row as a draw over its one largest candidate. A greedy
-        // selection reports no validity, and every task of it counts.
-        let (chosen, valid) = if bucket.variant.greedy() {
-            let chosen =
-                self.sampler
-                    .greedy(&logits, &slots, &parameters, &adjustments, &bans, None)?;
-            (chosen, None)
-        } else {
-            let draws = self.column(Column::Draws, rows)?;
-            let (chosen, valid) = self.sampler.forward(
-                &logits,
-                &slots,
-                &parameters,
-                &draws,
-                &adjustments,
-                &bans,
-                None,
-            )?;
-            (chosen, Some(valid))
+        // selection reports no validity, and every task of it counts. The selection keeps what
+        // it chose, its validity and the chosen tokens' scores.
+        let mut selection = None;
+        let mut failure = None;
+        let mut select = |logits: &Tensor| -> nn::Result<Tensor> {
+            let chosen = (|| -> Result<(Tensor, Option<Tensor>)> {
+                Ok(match &draws {
+                    None => {
+                        let chosen = self.sampler.greedy(
+                            logits,
+                            &slots,
+                            &parameters,
+                            &adjustments,
+                            &bans,
+                            None,
+                        )?;
+                        (chosen, None)
+                    }
+                    Some(draws) => {
+                        let (chosen, valid) = self.sampler.forward(
+                            logits,
+                            &slots,
+                            &parameters,
+                            draws,
+                            &adjustments,
+                            &bans,
+                            None,
+                        )?;
+                        (chosen, Some(valid))
+                    }
+                })
+            })()
+            .and_then(|(chosen, valid)| {
+                let scores = self.sampler.score(logits, &chosen)?;
+                Ok((chosen, valid, scores))
+            });
+
+            // The model's forward gets the chosen tokens, or the selection's failure as the
+            // model library states one; the runner reports the failure itself.
+            match chosen {
+                Ok((chosen, valid, scores)) => {
+                    selection = Some((chosen.clone(), valid, scores));
+                    Ok(chosen)
+                }
+                Err(error) => {
+                    let refusal = nn::Error::Unsupported(format!("selecting tokens: {error}"));
+                    failure = Some(error);
+                    Err(refusal)
+                }
+            }
         };
 
-        let scores = self.sampler.score(&logits, &chosen)?;
-        drop(logits);
+        // A model that computes its step whole chooses its rows' tokens in its own forward,
+        // through the selection; any other runs its layers and its head here.
+        let stepped = images
+            .is_none()
+            .then(|| {
+                self.model
+                    .step(&batch, &ids, &parameters, &cache, &mut select)
+            })
+            .flatten();
+        let hidden = match stepped {
+            Some(stepped) => stepped.map(|(hidden, _)| hidden),
+            None => {
+                let embedded = self.model.embed_input_ids(&ids)?;
+                let embedded = match images {
+                    Some(features) => features.merge(&embedded, tokens)?,
+                    None => embedded,
+                };
+                let hidden = self.model.forward(
+                    &batch,
+                    &cache,
+                    state.as_ref(),
+                    exchange.as_ref(),
+                    &embedded,
+                )?;
+
+                let gathered = hidden.index_select(&batch.logits_rows, 0)?;
+                let logits = self.model.compute_logits(&gathered)?;
+                drop(gathered);
+                select(&logits).map(|_| hidden)
+            }
+        };
+        // A failed selection is the step's failure as the runner states it, whatever the
+        // model made of it.
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let hidden = hidden?;
+        let (chosen, valid, scores) = selection.ok_or_else(|| {
+            Error::Invariant(format!("bucket {bucket}'s forward chose no tokens"))
+        })?;
 
         let prompt = if bucket.variant.scores() {
             self.score_prompt(bucket, &hidden)?

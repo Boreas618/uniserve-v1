@@ -661,6 +661,9 @@ message GraphOptions {
   uint32 max_logprobs = 5;
   uint32 num_draft_tokens = 6;
   bool graph_pc_sampling = 7;
+  // The directory of the deployment's root crate, whose module's model the
+  // engines compute with; none for the engine's own model families.
+  optional string package = 8;
 }
 
 message RoomKernel {

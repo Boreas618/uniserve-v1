@@ -2567,6 +2567,7 @@ fn a_generation_of_other_graph_options_switches_the_runner_to_its_buckets_whole(
         buckets: Buckets::causal_lm(&[2, 8], &[8], true),
         candidates: CANDIDATES - 1,
         drafts: 0,
+        package: None,
     };
     let after: Vec<Bucket> = Buckets::causal_lm(&[2, 8], &[8], true)
         .iter()
@@ -2629,6 +2630,7 @@ fn options_the_runner_cannot_serve_in_place_prepare_nothing() {
         buckets: Buckets::causal_lm(&[2, 4], &[8, 80], true),
         candidates: CANDIDATES,
         drafts: 2,
+        package: None,
     };
     let model: Arc<dyn TextModel> = Arc::new(Tiny::drafting(false));
     let refused = worker
@@ -2675,6 +2677,7 @@ fn a_generation_of_drafts_from_or_to_none_switches_between_decodes_and_verificat
         buckets: catalog.clone(),
         candidates: CANDIDATES,
         drafts,
+        package: None,
     };
     let kernels = Arc::new(Generation::new(2, []));
 

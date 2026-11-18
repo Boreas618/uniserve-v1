@@ -1011,6 +1011,11 @@ pub struct GraphOptions {
     pub max_logprobs: u32,
     pub num_draft_tokens: u32,
     pub graph_pc_sampling: bool,
+    /// The deployment's root crate the model computes with ([`EngineConfig::package`]): another
+    /// crate builds another module, which computes another forward, so every graph is captured
+    /// again.
+    #[serde(default)]
+    pub package: Option<String>,
 }
 
 /// The sizes of a wire catalog: `sizes` when `stated`, every one nonzero, and the worker's own
@@ -1052,6 +1057,7 @@ impl From<&GraphOptions> for crate::process::GraphOptions {
             max_logprobs: options.max_logprobs,
             num_draft_tokens: options.num_draft_tokens,
             graph_pc_sampling: options.graph_pc_sampling,
+            package: options.package.clone(),
         }
     }
 }
@@ -1077,6 +1083,7 @@ impl TryFrom<crate::process::GraphOptions> for GraphOptions {
             max_logprobs: wire.max_logprobs,
             num_draft_tokens: wire.num_draft_tokens,
             graph_pc_sampling: wire.graph_pc_sampling,
+            package: wire.package,
         })
     }
 }
@@ -1092,6 +1099,7 @@ impl From<&GraphOptions> for crate::request::wire::GraphOptions {
             max_logprobs: process.max_logprobs,
             num_draft_tokens: process.num_draft_tokens,
             graph_pc_sampling: process.graph_pc_sampling,
+            package: process.package,
         }
     }
 }
@@ -1109,6 +1117,7 @@ impl TryFrom<crate::request::wire::GraphOptions> for GraphOptions {
             max_logprobs: wire.max_logprobs,
             num_draft_tokens: wire.num_draft_tokens,
             graph_pc_sampling: wire.graph_pc_sampling,
+            package: wire.package,
         })
     }
 }
@@ -2094,6 +2103,12 @@ pub struct EngineConfig {
     pub profiling: ProfilingConfig,
     /// The KV events the schedulers publish, a step value ([`Tuning::kv_events`]).
     pub kv_events: KvEventsConfig,
+    /// The deployment's root crate (`package`), by its directory: the base builds it into the
+    /// deployment's module, and a model the module registers for the checkpoint's architecture
+    /// serves in place of the engine's own family of it. `None` serves the engine's families
+    /// alone.
+    #[serde(default)]
+    pub package: Option<String>,
 }
 
 impl EngineConfig {
@@ -2154,6 +2169,9 @@ impl EngineConfig {
             video,
             profiling,
             kv_events: _,
+            // The deployment's root crate: a generation captures its graphs with the model its
+            // module registers.
+            package: _,
         } = self;
         let MoeConfig {
             expert_parallel,
@@ -2249,6 +2267,7 @@ impl EngineConfig {
             max_logprobs: self.max_logprobs,
             num_draft_tokens: self.speculative.num_draft_tokens,
             graph_pc_sampling: self.profiling.graph_pc_sampling,
+            package: self.package.clone(),
         }
     }
 
