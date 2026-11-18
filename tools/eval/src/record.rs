@@ -24,7 +24,8 @@ pub const CANCELLED: &str = "cancelled";
 /// frame count. `input_references` lists a video row's reference media in
 /// request order: each the request's `type` and, where they apply,
 /// `frame_index` (`-1` is the last frame) and `start_time_seconds`, and `media`,
-/// the file's path relative to the point's `video.reference_root`. Rows of one
+/// the file's path relative to the point's `video.reference_root`. `tools` are
+/// the functions a chat row offers, sent as the request's `tools`. Rows of one
 /// `session_id` are successive decisions: the next is sent only after the
 /// preceding response.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
@@ -34,6 +35,9 @@ pub struct Example {
     pub prompt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<Value>>,
+    /// The functions a chat row offers the model (the chat API's `tools`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_len: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -340,6 +344,9 @@ pub struct Record {
     /// The arrival of every chunk of a stream, whether it carries a token or not.
     pub chunk_times: Vec<f64>,
     pub tokens: Vec<Token>,
+    /// The function calls a chat stream carried, each assembled from its
+    /// deltas by index: `{"index", "id", "name", "arguments"}`.
+    pub tool_calls: Vec<Map<String, Value>>,
     pub token_timing_available: bool,
     pub prompt_len: u64,
     pub output_len: u64,
@@ -474,6 +481,52 @@ impl Record {
         }
         if let Some(reason) = choice.get("stop_reason").and_then(Value::as_str) {
             self.stop_reason = Some(reason.to_owned());
+        }
+    }
+
+    /// Folds one choice's `delta.tool_calls` into the calls by their index: the
+    /// first delta of an index names the call's `id` and function `name`, and
+    /// every delta appends to its `arguments`.
+    pub fn add_tool_calls(&mut self, choice: &Map<String, Value>) {
+        let deltas = choice
+            .get("delta")
+            .and_then(|delta| delta.get("tool_calls"))
+            .and_then(Value::as_array);
+        for delta in deltas.into_iter().flatten().filter_map(Value::as_object) {
+            let index = delta.get("index").and_then(Value::as_u64).unwrap_or(0);
+            let position = match self
+                .tool_calls
+                .iter()
+                .position(|call| call.get("index").and_then(Value::as_u64) == Some(index))
+            {
+                Some(position) => position,
+                None => {
+                    let mut call = Map::new();
+                    call.insert("index".into(), index.into());
+                    call.insert("arguments".into(), String::new().into());
+                    self.tool_calls.push(call);
+                    self.tool_calls.len() - 1
+                }
+            };
+            let call = &mut self.tool_calls[position];
+            if let Some(id) = delta.get("id").and_then(Value::as_str) {
+                call.insert("id".into(), id.into());
+            }
+            let function = delta.get("function").and_then(Value::as_object);
+            if let Some(name) = function
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+            {
+                call.insert("name".into(), name.into());
+            }
+            if let Some(arguments) = function
+                .and_then(|function| function.get("arguments"))
+                .and_then(Value::as_str)
+            {
+                let mut text = call["arguments"].as_str().unwrap_or_default().to_owned();
+                text.push_str(arguments);
+                call.insert("arguments".into(), text.into());
+            }
         }
     }
 
@@ -655,6 +708,7 @@ impl Record {
             "top_logprobs": self.tokens.iter().map(|token| {
                 token.candidates.iter().map(|(id, logprob)| json!([id, logprob])).collect::<Vec<_>>()
             }).collect::<Vec<_>>(),
+            "tool_calls": self.tool_calls,
             "prompt_len": self.prompt_len,
             "output_len": self.output_len,
             "requested_output_len": self.requested_output_len,

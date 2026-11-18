@@ -26,8 +26,39 @@ use serde_json::{Value, json};
 
 /// The stand-in's answer to one streamed chat completion: one token of content
 /// per event, as many as the request's `max_completion_tokens`, then the usage the request
-/// asked for with `stream_options.include_usage`, then `[DONE]`.
+/// asked for with `stream_options.include_usage`, then `[DONE]`. A request that
+/// offers `tools` is answered with a call of its first function alone, its
+/// arguments in two deltas, ending at `tool_calls`.
 async fn chat(axum::Json(request): axum::Json<Value>) -> Response {
+    if let Some(name) = request["tools"][0]["function"]["name"].as_str() {
+        let mut events = String::new();
+        for (index, delta) in [
+            json!({"tool_calls": [{"index": 0, "id": "call-1", "type": "function", "function": {"name": name, "arguments": "{\"city\": "}}]}),
+            json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"Paris\"}"}}]}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let chunk = json!({
+                "id": "chat-1",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": null,
+                             "logprobs": {"content": [{"token": format!("token_id:{index}"), "logprob": -0.1, "top_logprobs": []}]}}],
+            });
+            events.push_str(&format!("data: {chunk}\n\n"));
+        }
+        let end = json!({
+            "id": "chat-1",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+        });
+        events.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
+        return Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(events))
+            .unwrap_or_default();
+    }
     let tokens = request["max_completion_tokens"].as_u64().unwrap_or(1);
     let mut events = String::new();
     for index in 0..tokens {
@@ -403,4 +434,125 @@ command = ["true"]
     assert_eq!(buckets.len(), 1);
     assert_eq!(buckets[0]["origin"], origin.as_str());
     assert_eq!(buckets[0]["name"], "uniserve_requests_total");
+}
+
+/// A shifting timeline load sends, in each interval of its mixes, only the
+/// rows of the mix in force, records the intervals, and sends a row's `tools`,
+/// recording the function call a stream answers with as a complete response.
+#[test]
+fn a_shifting_load_sends_each_mixs_rows_in_its_interval() {
+    let directory = tempfile::tempdir().expect("a scratch directory");
+    let rows = directory.path().join("rows.jsonl");
+    let tools = json!([{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]);
+    let lines = [
+        json!({"id": "long-0", "prompt": "a long prompt", "metadata": {"mix": "prompts"}}),
+        json!({"id": "long-1", "prompt": "another long prompt", "metadata": {"mix": "prompts"}}),
+        json!({"id": "call-0", "prompt": "the weather in Paris?", "tools": tools, "metadata": {"mix": "generations"}}),
+    ];
+    let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+    std::fs::write(&rows, text.join("\n") + "\n").expect("the rows are written");
+    let address = serve();
+    let config = directory.path().join("profile.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"[servers.standin]
+host = "127.0.0.1"
+port = {port}
+ready_path = "/health"
+command = ["sleep", "600"]
+
+[benchmarks.shifting]
+server = "standin"
+task = "text"
+model = "standin"
+dataset = "jsonl"
+dataset_path = "{rows}"
+sampling = {{ temperature = 0.0, max_tokens = 4, ignore_eos = false, stream = true }}
+metrics = {{ output_throughput = "higher" }}
+
+[benchmarks.shifting.load]
+num_prompts = 3
+request_rate = 40.0
+warmup_requests = 0
+seed = 42
+duration_s = 2.0
+
+[[benchmarks.shifting.load.mix]]
+name = "prompts"
+duration_s = 0.5
+request_rate = 40.0
+
+[[benchmarks.shifting.load.mix]]
+name = "generations"
+duration_s = 0.5
+request_rate = 20.0
+"#,
+            port = address.port(),
+            rows = rows.display(),
+        ),
+    )
+    .expect("the profile is written");
+    let output = directory.path().join("results");
+    let status = Command::new(env!("CARGO_BIN_EXE_uniserve-eval"))
+        .args(["run", "--config"])
+        .arg(&config)
+        .arg("shifting")
+        .arg("--output-root")
+        .arg(&output)
+        .env("TMPDIR", directory.path())
+        .status()
+        .expect("the evaluator runs");
+    let bundle = output.join("shifting");
+    let summary = std::fs::read_to_string(bundle.join("summary.json")).unwrap_or_default();
+    assert!(
+        status.success(),
+        "uniserve-eval run exited with {status}: {summary}"
+    );
+
+    let timeline: Value = serde_json::from_str(
+        &std::fs::read_to_string(bundle.join("timeline.json")).expect("a timeline"),
+    )
+    .expect("JSON");
+    let start = timeline["load_start"].as_f64().expect("the load's start");
+    let mixes = timeline["mixes"].as_array().expect("the mixes' intervals");
+    let names: Vec<&str> = mixes
+        .iter()
+        .filter_map(|mix| mix["name"].as_str())
+        .collect();
+    assert_eq!(names, ["prompts", "generations", "prompts", "generations"]);
+
+    let records: Vec<Value> = std::fs::read_to_string(bundle.join("requests.jsonl"))
+        .expect("the requests are recorded")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON record"))
+        .collect();
+    assert!(records.len() > 8, "{} requests", records.len());
+    for record in &records {
+        let submitted = record["scheduled_time"].as_f64().expect("a submission") - start;
+        let mix = mixes
+            .iter()
+            .find(|mix| {
+                mix["start_s"].as_f64().unwrap_or(f64::MAX) <= submitted
+                    && submitted < mix["end_s"].as_f64().unwrap_or(f64::MAX)
+            })
+            .expect("a mix in force at every submission");
+        let row = record["example"]["id"].as_str().expect("a row");
+        let expected = if mix["name"] == "prompts" {
+            "long-"
+        } else {
+            "call-"
+        };
+        assert!(row.starts_with(expected), "{row} submitted in {mix}");
+        assert_eq!(record["success"], true, "{record}");
+        if row == "call-0" {
+            assert_eq!(record["finish_reason"], "tool_calls", "{record}");
+            assert_eq!(record["tool_calls"][0]["name"], "weather", "{record}");
+            assert_eq!(
+                record["tool_calls"][0]["arguments"], "{\"city\": \"Paris\"}",
+                "{record}"
+            );
+            assert_eq!(record["token_ids"], json!([0, 1]), "{record}");
+        }
+    }
 }

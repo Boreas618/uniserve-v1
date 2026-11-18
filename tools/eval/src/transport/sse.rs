@@ -137,7 +137,9 @@ impl Outcome {
             self.terminal = has_finish_reason(payload);
         }
         if !self.output {
-            self.output = !delta_text(payload).is_empty() || !delta_images(payload).is_empty();
+            self.output = !delta_text(payload).is_empty()
+                || !delta_images(payload).is_empty()
+                || has_tool_call(payload);
         }
     }
 
@@ -209,6 +211,18 @@ fn has_finish_reason(event: &Map<String, Value>) -> bool {
         choice
             .get("finish_reason")
             .is_some_and(|reason| !reason.is_null())
+    })
+}
+
+/// Whether a choice's delta of an event carries a function call: a response
+/// may consist of calls alone, with no content.
+fn has_tool_call(event: &Map<String, Value>) -> bool {
+    choices(event).any(|choice| {
+        choice
+            .get("delta")
+            .and_then(|delta| delta.get("tool_calls"))
+            .and_then(Value::as_array)
+            .is_some_and(|calls| !calls.is_empty())
     })
 }
 

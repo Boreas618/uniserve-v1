@@ -63,25 +63,25 @@ pub struct Request {
 }
 
 impl Request {
-    fn field(&self, key: &str) -> &Value {
+    pub(crate) fn field(&self, key: &str) -> &Value {
         self.raw.get(key).unwrap_or(&Value::Null)
     }
 
-    fn classifier(&self) -> &str {
+    pub(crate) fn classifier(&self) -> &str {
         self.field("classifier").as_str().unwrap_or_default()
     }
 
-    fn success(&self) -> bool {
+    pub(crate) fn success(&self) -> bool {
         self.field("success").as_bool() == Some(true)
     }
 
-    fn token_ids(&self) -> &[Value] {
+    pub(crate) fn token_ids(&self) -> &[Value] {
         self.field("token_ids")
             .as_array()
             .map_or(&[], Vec::as_slice)
     }
 
-    fn requested(&self) -> u64 {
+    pub(crate) fn requested(&self) -> u64 {
         self.field("requested_output_len").as_u64().unwrap_or(0)
     }
 
@@ -161,7 +161,7 @@ pub(crate) fn bundle(path: &Path) -> Result<(Vec<Request>, Map<String, Value>)> 
     Ok((records(path, start)?, timeline))
 }
 
-fn changes_of(timeline: &Map<String, Value>) -> Vec<&Map<String, Value>> {
+pub(crate) fn changes_of(timeline: &Map<String, Value>) -> Vec<&Map<String, Value>> {
     timeline
         .get("changes")
         .and_then(Value::as_array)
@@ -171,7 +171,7 @@ fn changes_of(timeline: &Map<String, Value>) -> Vec<&Map<String, Value>> {
         .collect()
 }
 
-fn number(entry: &Map<String, Value>, key: &str) -> Option<f64> {
+pub(crate) fn number(entry: &Map<String, Value>, key: &str) -> Option<f64> {
     entry.get(key).and_then(Value::as_f64)
 }
 
@@ -250,7 +250,7 @@ pub(crate) fn request_fault(record: &Request) -> Option<String> {
 }
 
 /// A JSON value as Python renders it in text: `None` for null.
-fn display(value: &Value) -> String {
+pub(crate) fn display(value: &Value) -> String {
     match value {
         Value::Null => "None".into(),
         Value::String(text) => text.clone(),
@@ -300,7 +300,7 @@ fn token_fault(
 }
 
 /// Each row's first successful output that carried tokens.
-fn first_outputs(records: &[Request]) -> BTreeMap<String, Request> {
+pub(crate) fn first_outputs(records: &[Request]) -> BTreeMap<String, Request> {
     let mut outputs = BTreeMap::new();
     for record in records {
         if record.success() && !record.token_ids().is_empty() {
@@ -314,7 +314,7 @@ fn first_outputs(records: &[Request]) -> BTreeMap<String, Request> {
 
 /// The applied changes to another configuration, by their end: each its issue,
 /// its end and the configuration it moved to. A failed change moves nothing.
-fn moves(timeline: &Map<String, Value>) -> Vec<(f64, f64, String)> {
+pub(crate) fn moves(timeline: &Map<String, Value>) -> Vec<(f64, f64, String)> {
     let mut moves: Vec<(f64, f64, String)> = changes_of(timeline)
         .into_iter()
         .filter(|change| change.get("error").is_none())
@@ -337,7 +337,7 @@ fn moves(timeline: &Map<String, Value>) -> Vec<(f64, f64, String)> {
 /// The configurations a request may have ended on: the one serving when it was
 /// submitted (the target of the last move ended by then; `None`, the run's own,
 /// before any), then each target of a move that overlapped its life.
-fn ended_on(record: &Request, moves: &[(f64, f64, String)]) -> Vec<Option<String>> {
+pub(crate) fn ended_on(record: &Request, moves: &[(f64, f64, String)]) -> Vec<Option<String>> {
     let mut serving = None;
     for (_, end, name) in moves {
         if *end <= record.submit_s {
@@ -354,7 +354,7 @@ fn ended_on(record: &Request, moves: &[(f64, f64, String)]) -> Vec<Option<String
     names
 }
 
-fn control_label(configuration: Option<&str>) -> String {
+pub(crate) fn control_label(configuration: Option<&str>) -> String {
     configuration.map_or_else(
         || "the control".into(),
         |name| format!("the control of {name}"),
@@ -364,7 +364,7 @@ fn control_label(configuration: Option<&str>) -> String {
 /// A metric's total over its series in one reading of a store's totals
 /// ([`crate::telemetry::totals`]), 0 when it has none; `None` when the
 /// reading is unavailable.
-fn metric_total(totals: &Value, name: &str) -> Option<f64> {
+pub(crate) fn metric_total(totals: &Value, name: &str) -> Option<f64> {
     Some(
         totals
             .as_object()?
@@ -506,7 +506,7 @@ fn measures(records: &[&Request], (start, end): (f64, f64)) -> Value {
 }
 
 /// Each change with its times and any failure.
-fn change_list(timeline: &Map<String, Value>) -> Value {
+pub(crate) fn change_list(timeline: &Map<String, Value>) -> Value {
     Value::Array(
         changes_of(timeline)
             .into_iter()
@@ -701,7 +701,7 @@ pub fn fault_report(
     }))
 }
 
-fn seconds(value: Option<f64>) -> String {
+pub(crate) fn seconds(value: Option<f64>) -> String {
     value.map_or_else(|| "never".into(), |value| format!("{value:.3} s"))
 }
 
@@ -752,7 +752,7 @@ fn item_rows(items: &Value, titles: &[(&str, &str)]) -> Vec<String> {
     lines
 }
 
-fn change_lines(changes: &Value) -> Vec<String> {
+pub(crate) fn change_lines(changes: &Value) -> Vec<String> {
     let mut lines = vec![
         "Changes, in seconds from the load's start:".to_owned(),
         String::new(),

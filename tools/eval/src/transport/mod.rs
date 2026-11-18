@@ -315,6 +315,7 @@ impl Fold {
             if let Some(choice) = choice.as_object() {
                 record.apply_choice(choice);
                 record.add_tokens(choice, Some(time));
+                record.add_tool_calls(choice);
             }
         }
         if let Some(usage) = payload.get("usage").and_then(Value::as_object) {

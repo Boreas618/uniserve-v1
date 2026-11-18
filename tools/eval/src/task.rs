@@ -374,7 +374,7 @@ impl<'a> Task<'a> {
     }
 
     /// The chat body of a text row: its messages, else its prompt as one user
-    /// message.
+    /// message, and the functions it offers.
     fn chat_payload(&self, example: &Example, stream: bool) -> Map<String, Value> {
         let messages = match &example.messages {
             Some(messages) if !messages.is_empty() => Value::Array(messages.clone()),
@@ -383,6 +383,9 @@ impl<'a> Task<'a> {
         let mut payload = Map::new();
         payload.insert("model".into(), self.point.model.clone().into());
         payload.insert("messages".into(), messages);
+        if let Some(tools) = example.tools.as_ref().filter(|tools| !tools.is_empty()) {
+            payload.insert("tools".into(), Value::Array(tools.clone()));
+        }
         payload.insert("stream".into(), stream.into());
         payload.insert("stream_options".into(), json!({"include_usage": true}));
         payload

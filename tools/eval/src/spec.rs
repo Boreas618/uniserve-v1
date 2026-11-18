@@ -170,6 +170,21 @@ pub struct Load {
     pub request_timeout_s: f64,
     pub duration_s: Option<f64>,
     pub settle_s: f64,
+    /// A timeline load whose traffic shifts: the mixes in turn, repeated until
+    /// the load stops issuing. Empty: every row at `request_rate` throughout.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mix: Vec<Mix>,
+}
+
+/// One interval of a shifting timeline load: for `duration_s`, Poisson
+/// arrivals at `request_rate` of the rows whose `metadata.mix` is `name`, in
+/// their file order, request `n` of the mix taking its row `n mod rows`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mix {
+    pub name: String,
+    pub duration_s: f64,
+    pub request_rate: f64,
 }
 
 impl Default for Load {
@@ -185,6 +200,7 @@ impl Default for Load {
             request_timeout_s: 6.0 * 60.0 * 60.0,
             duration_s: None,
             settle_s: 0.0,
+            mix: Vec::new(),
         }
     }
 }
@@ -225,6 +241,24 @@ impl Load {
             self.settle_s == 0.0 || self.duration_s.is_some(),
             "settle_s applies only with duration_s"
         );
+        if !self.mix.is_empty() {
+            ensure!(
+                self.duration_s.is_some() && self.request_rate.is_finite(),
+                "a load's mix applies to a timeline load at a finite request_rate"
+            );
+            for mix in &self.mix {
+                ensure!(
+                    mix.duration_s.is_finite() && mix.duration_s > 0.0,
+                    "mix {:?}: duration_s must be finite and positive",
+                    mix.name
+                );
+                ensure!(
+                    mix.request_rate.is_finite() && mix.request_rate > 0.0,
+                    "mix {:?}: request_rate must be finite and positive",
+                    mix.name
+                );
+            }
+        }
         Ok(())
     }
 

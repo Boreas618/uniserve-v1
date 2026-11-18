@@ -491,17 +491,34 @@ pub async fn timeline(
                 }));
             }
         } else {
+            let schedule = Schedule::new(&load, &rows)?;
+            // Request `n` of a mix takes that mix's row `n mod rows`.
+            let mut issued = vec![0usize; schedule.mixes.len()];
+            let mut current = None;
             while issuing() {
+                let now = since();
+                let (mix, rate) = schedule.at(now);
+                if current != Some(mix) {
+                    current = Some(mix);
+                    if let Some(name) = schedule.name(mix) {
+                        mark_mix(&record, name, now);
+                    }
+                }
                 let index = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let row = rows[index % rows.len()].clone();
+                let mix_rows = &schedule.rows[mix];
+                let row = mix_rows[issued[mix] % mix_rows.len()].clone();
+                issued[mix] += 1;
                 let limit = Arc::clone(&limit);
                 let outputs = Arc::clone(&outputs);
                 requests.push(tokio::spawn(async move {
                     let output = limit(row, Some(clock.now())).await;
                     lock(&outputs).insert(index, output);
                 }));
-                let gap = context.arrivals.exponential(1.0 / load.request_rate);
+                let gap = context.arrivals.exponential(1.0 / rate);
                 tokio::time::sleep(Duration::from_secs_f64(gap)).await;
+            }
+            if current.is_some() {
+                end_mix(&record, since());
             }
         }
         for request in requests.drain(..) {
@@ -526,6 +543,100 @@ pub async fn timeline(
     );
     let measured: Vec<Record> = std::mem::take(&mut *lock(&outputs)).into_values().collect();
     window(warmup, measured, offset)
+}
+
+/// The arrivals of a timeline load at a finite rate over time: one mix of
+/// every row at the load's rate, or the load's mixes in turn, repeated.
+struct Schedule {
+    /// The names of the mixes, empty for the one mix of every row.
+    mixes: Vec<(String, f64, f64)>,
+    /// Per mix, its rows in file order.
+    rows: Vec<Vec<Example>>,
+    /// The length of one turn through the mixes, in seconds.
+    cycle: f64,
+}
+
+impl Schedule {
+    fn new(load: &Load, rows: &[Example]) -> Result<Self> {
+        if load.mix.is_empty() {
+            return Ok(Self {
+                mixes: vec![(String::new(), f64::INFINITY, load.request_rate)],
+                rows: vec![rows.to_vec()],
+                cycle: f64::INFINITY,
+            });
+        }
+        let mut mixes = Vec::new();
+        let mut selected = Vec::new();
+        for mix in &load.mix {
+            let matching: Vec<Example> = rows
+                .iter()
+                .filter(|row| row.metadata.get("mix").and_then(Value::as_str) == Some(&mix.name))
+                .cloned()
+                .collect();
+            ensure!(
+                !matching.is_empty(),
+                "no row's metadata.mix is {:?}",
+                mix.name
+            );
+            mixes.push((mix.name.clone(), mix.duration_s, mix.request_rate));
+            selected.push(matching);
+        }
+        let cycle = load.mix.iter().map(|mix| mix.duration_s).sum();
+        Ok(Self {
+            mixes,
+            rows: selected,
+            cycle,
+        })
+    }
+
+    /// The mix in force `at` seconds after the load's start, and its rate.
+    fn at(&self, at: f64) -> (usize, f64) {
+        if self.mixes.len() == 1 && self.cycle.is_infinite() {
+            return (0, self.mixes[0].2);
+        }
+        let mut offset = at.rem_euclid(self.cycle);
+        for (index, (_, duration, rate)) in self.mixes.iter().enumerate() {
+            if offset < *duration {
+                return (index, *rate);
+            }
+            offset -= duration;
+        }
+        let last = self.mixes.len() - 1;
+        (last, self.mixes[last].2)
+    }
+
+    /// The name a stated mix is recorded under; `None` for every row at the
+    /// load's rate.
+    fn name(&self, index: usize) -> Option<&str> {
+        (self.cycle.is_finite()).then(|| self.mixes[index].0.as_str())
+    }
+}
+
+/// Records in the timeline's `mixes` that the mix `name` began `at` seconds
+/// after the load's start, ending the one before it.
+fn mark_mix(record: &Timeline, name: &str, at: f64) {
+    end_mix(record, at);
+    let mut timeline = lock(record);
+    let mixes = timeline
+        .entry("mixes")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(mixes) = mixes.as_array_mut() {
+        mixes.push(json!({"name": name, "start_s": at}));
+    }
+}
+
+/// Ends the timeline's open mix, if any, `at` seconds after the load's start.
+fn end_mix(record: &Timeline, at: f64) {
+    let mut timeline = lock(record);
+    if let Some(last) = timeline
+        .get_mut("mixes")
+        .and_then(Value::as_array_mut)
+        .and_then(|mixes| mixes.last_mut())
+        .and_then(Value::as_object_mut)
+        && !last.contains_key("end_s")
+    {
+        last.insert("end_s".into(), at.into());
+    }
 }
 
 /// What the timeline's tasks share.
