@@ -204,6 +204,14 @@ fn windows_report_the_requests_submitted_in_them_and_the_gaps_that_meet_them() {
         &[
             // In flight across the restart: a gap of 2.5 s between its tokens.
             request("a", 1.0, &[(1, 1.5, &[]), (2, 4.0, &[9]), (3, 4.1, &[])]),
+            // In flight across the restart and cut by it.
+            {
+                let mut cut = request("a", 1.8, &[(1, 1.9, &[])]);
+                cut["success"] = json!(false);
+                cut["classifier"] = json!("transport_failure");
+                cut["final_event_time"] = json!(LOAD_START + 2.5);
+                cut
+            },
             // Submitted in the restart's window; first token 2 s after it.
             request("b", 3.0, &[(4, 5.0, &[]), (5, 5.1, &[]), (6, 5.2, &[])]),
             // After every window.
@@ -231,14 +239,16 @@ fn windows_report_the_requests_submitted_in_them_and_the_gaps_that_meet_them() {
             ..Options::default()
         },
     );
-    assert_eq!(report["pass"], true, "{report:#}");
+    // The cut stream fails the run; the window counts it.
+    assert_eq!(verdict(&report, "no_closed_connection"), (false, 1));
     let windows = report["windows"].as_array().expect("the windows");
     let restart = windows
         .iter()
         .find(|window| window["name"] == "restart")
         .expect("the marked window");
     assert_eq!(restart["submitted"], 1);
-    assert_eq!(restart["in_flight_at_start"], 1);
+    assert_eq!(restart["in_flight_at_start"], 2);
+    assert_eq!(restart["in_flight_cut"], 1);
     assert!((restart["ttft_max_ms"].as_f64().unwrap() - 2000.0).abs() < 1e-6);
     assert!((restart["longest_gap_ms"].as_f64().unwrap() - 2500.0).abs() < 1e-6);
     // The request submitted in it missed the 1 s first-token target.
@@ -250,7 +260,7 @@ fn windows_report_the_requests_submitted_in_them_and_the_gaps_that_meet_them() {
     assert_eq!(apply["submitted"], 1);
     assert_eq!(apply["on_target"], 1);
     assert!((report["longest_gap"]["max"]["ms"].as_f64().unwrap() - 2500.0).abs() < 1e-6);
-    assert_eq!(report["streams"].as_array().map(Vec::len), Some(3));
+    assert_eq!(report["streams"].as_array().map(Vec::len), Some(4));
 }
 
 #[test]
