@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use scheduling::{
-    CallView, DispatchOutput, EncodingId, Event, Limits, PageId, PageView, Parameters, Phase,
-    PhaseClass, Policy, ReplicaView, RequestClass, RequestId, RequestStatus, RequestView, Room,
-    Shortage, Snapshot, Storage, Unstated, Victim, stated,
+    BlockId, CallView, DispatchOutput, Event, Limits, PageView, Parameters, Phase, PhaseClass,
+    Policy, ReplicaView, RequestClass, RequestId, RequestStatus, RequestView, Room, Shortage,
+    Snapshot, Storage, Unstated, Victim, stated,
 };
 
 use crate::budget::{Shares, Step, prefill_chunk, work_tokens};
-use crate::lru::Lru;
+
 use crate::pages::{Page, Pages};
 use crate::phases::Phases;
 use crate::waiting::Waiting;
@@ -23,9 +23,6 @@ use crate::waiting::Waiting;
 /// the step. 1,024 offers cost a step about 1.2 M, an eighth of that fuel, which leaves the
 /// step's assembly the rest, and offer such a context's pages over 16 steps.
 const OFFERS_PER_STEP: usize = 1024;
-
-/// The encoder cache's one order (`Arrival::encodings`).
-const ENCODINGS: usize = 0;
 
 /// What a draft-cache refill costs and saves, as the deployment states it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,9 +75,7 @@ pub struct Arrival {
     /// one's to offer, and one that instance had not reached when it was
     /// replaced is not offered again, since offering every page of a warm
     /// snapshot would cost the first steps what the cache holds.
-    offers: VecDeque<PageId>,
-    /// The encoder cache entries, least recently used first.
-    encodings: Lru<EncodingId>,
+    offers: VecDeque<BlockId>,
     /// Whether the next step puts the media path's work first: the media path and the token path
     /// alternate their precedence from step to step.
     media_first: bool,
@@ -113,7 +108,6 @@ impl TryFrom<Parameters> for Arrival {
             admission: Vec::new(),
             pages: Pages::default(),
             offers: VecDeque::new(),
-            encodings: Lru::new(1),
             media_first: false,
         })
     }
@@ -269,7 +263,7 @@ impl Arrival {
     /// named or dropped. A page named before is not named again until it
     /// becomes one again: the mechanism offered it, so a warm cache costs a
     /// step nothing.
-    fn offload_pages(&mut self) -> Vec<PageId> {
+    fn offload_pages(&mut self) -> Vec<BlockId> {
         let mut named = Vec::new();
         for _ in 0..OFFERS_PER_STEP {
             let Some(id) = self.offers.pop_front() else {
@@ -286,8 +280,7 @@ impl Arrival {
     }
 
     /// What the policy keeps of `page`, which an event of kind `event` names as used just now,
-    /// with its view changed by `change`: it is the most recently used page of the order its
-    /// view now names.
+    /// with its view changed by `change`.
     ///
     /// # Panics
     ///
@@ -298,14 +291,19 @@ impl Arrival {
     /// mechanism or of this policy, so the policy fails (a trap, which the mechanism handles as
     /// it handles every fault of a policy) instead of inventing a view the mechanism never
     /// stated.
-    fn used(&mut self, page: PageId, event: &str, change: impl FnOnce(&mut PageView)) -> &mut Page {
+    fn used(
+        &mut self,
+        page: BlockId,
+        event: &str,
+        change: impl FnOnce(&mut PageView),
+    ) -> &mut Page {
         self.pages
             .used(page, change)
             .unwrap_or_else(|| panic!("the mechanism {event} page {} it never stated", page.0))
     }
 
-    /// A page the mechanism states as it stands now (`Cached`): it is the most recently used,
-    /// and it is offered to the host once it becomes a device page no request holds.
+    /// A page the mechanism states as it stands now (`Cached`): it is offered to the host once
+    /// it becomes a device page no request holds.
     fn state(&mut self, view: &PageView) {
         let known = self.pages.get(view.id);
         let was = known.is_some_and(Page::offloadable);
@@ -318,25 +316,6 @@ impl Arrival {
         }
         page.queued = queued || offered;
         self.pages.state(page);
-    }
-
-    /// The pages a shortage may take, least recently used first: the device
-    /// pages no running request continues from for a device shortage, the
-    /// pages on the host alone for a host shortage.
-    ///
-    /// A device page a running request still continues from frees no device
-    /// units the mechanism may take, and the mechanism refuses a victim it cannot free - so
-    /// naming one would stop the epoch at the first shortage instead of freeing what is free. A
-    /// host page is the host cache's to take: the mechanism asks only that it is on the host.
-    /// Each storage's victims have an order of their own, so a shortage reads the `need` pages it
-    /// names and none of the others the cache holds.
-    fn page_victims(&self, want_host: bool, need: u64) -> Vec<Victim> {
-        let need = usize::try_from(need).unwrap_or(usize::MAX);
-        if want_host {
-            self.pages.host_victims(need).map(Victim::Page).collect()
-        } else {
-            self.pages.free_victims(need).map(Victim::Page).collect()
-        }
     }
 
     /// The request a shortage takes when no page can relieve it: the lowest
@@ -393,20 +372,8 @@ impl Policy for Arrival {
                 self.waiting.push(view);
             }
         }
-        // The cache orders the snapshot states, least recently used first.
-        let mut pages: Vec<&PageView> = state.pages.iter().collect();
-        pages.sort_unstable_by_key(|page| (page.last_used.0, page.id.0));
-        self.pages = Pages::from_least_recent(pages);
-        let mut encodings: Vec<(u64, EncodingId)> = state
-            .encodings
-            .iter()
-            .map(|entry| (entry.last_used.0, entry.id))
-            .collect();
-        encodings.sort_unstable_by_key(|(used, id)| (*used, id.0));
-        self.encodings = Lru::new(1);
-        for (_, entry) in encodings {
-            self.encodings.insert(entry, (), ENCODINGS);
-        }
+        // The pages the snapshot states.
+        self.pages = Pages::from_views(&state.pages);
     }
 
     fn observe(&mut self, events: &[Event]) {
@@ -495,9 +462,8 @@ impl Policy for Arrival {
                 Event::Freed { page } => {
                     self.pages.remove(*page);
                 }
-                Event::Encoded { entry } => {
-                    self.encodings.insert(entry.id, (), ENCODINGS);
-                }
+                // The base states every block a shortage may take with the shortage itself.
+                Event::Encoded { .. } => {}
             }
         }
     }
@@ -607,29 +573,22 @@ impl Policy for Arrival {
         output
     }
 
+    /// The blocks the shortage states, which no request holds, least recently read first
+    /// (`specs/design.md` §5.3). The base takes the victims in this order until there is room;
+    /// when the blocks cannot make it, a request is the last victim, and the mechanism computes
+    /// it again later.
     fn preempt(&mut self, shortage: &Shortage) -> Vec<Victim> {
-        let mut victims = match shortage.kind {
-            Storage::KvUnits => self.page_victims(false, shortage.need),
-            // No page holds a checkpoint unit: the shortage takes requests alone, below.
-            Storage::StateUnits => Vec::new(),
-            Storage::HostPages => self.page_victims(true, shortage.need),
-            Storage::EncoderEntries => {
-                let mut victims = Vec::new();
-                while (victims.len() as u64) < shortage.need {
-                    let Some(entry) = self.encodings.pop_least(ENCODINGS) else {
-                        break;
-                    };
-                    victims.push(Victim::Encoding(entry));
-                }
-                victims
-            }
-        };
-        // Units are what the pages above free one of each; when the device
-        // cache has no more page no request continues from, a request is the
-        // victim, and the mechanism recomputes it later. A shortage of
-        // checkpoint units is relieved by a request at once.
+        let mut blocks: Vec<_> = shortage.blocks().iter().collect();
+        blocks.sort_by_key(|block| (block.used_at, block.id));
+        // A block frees at least a unit, so `need` blocks make the room.
+        let need = usize::try_from(shortage.need).unwrap_or(usize::MAX);
+        let mut victims: Vec<Victim> = blocks
+            .iter()
+            .take(need)
+            .map(|block| Victim::Block(block.id))
+            .collect();
         if matches!(shortage.kind, Storage::KvUnits | Storage::StateUnits)
-            && (victims.len() as u64) < shortage.need
+            && victims.len() < need
             && let Some(victim) = self.request_victim()
         {
             victims.push(victim);
@@ -681,7 +640,7 @@ impl Policy for Arrival {
 #[cfg(test)]
 mod tests {
     use scheduling::{
-        Duration, EncodingView, End, Instantiation, Nanos, PhaseId, PhaseView, QueueOrder, StageId,
+        BlockView, Duration, End, Instantiation, Nanos, PhaseId, PhaseView, QueueOrder, StageId,
     };
 
     use super::*;
@@ -953,158 +912,47 @@ mod tests {
         assert!(output.work.len() < 4);
     }
 
-    #[test]
-    fn a_shortage_takes_pages_least_recently_used_first() {
-        let mut policy = policy();
-        policy.observe(&[
-            Event::Cached {
-                page: PageView {
-                    id: PageId(1),
-                    tokens: 16,
-                    last_used: Nanos(1),
-                    on_host: false,
-                    evictable: true,
-                },
-            },
-            Event::Cached {
-                page: PageView {
-                    id: PageId(2),
-                    tokens: 16,
-                    last_used: Nanos(2),
-                    on_host: false,
-                    evictable: true,
-                },
-            },
-            Event::Hit { page: PageId(1) },
-        ]);
-        let victims = policy.preempt(&Shortage {
-            kind: Storage::KvUnits,
-            need: 1,
-        });
-        assert_eq!(victims, vec![Victim::Page(PageId(2))]);
+    /// A shared block of a shortage, last read at `used_at`.
+    fn block(id: u64, used_at: u64) -> BlockView {
+        BlockView {
+            id: BlockId(id),
+            used_at: Nanos(used_at),
+            positions: 16,
+        }
     }
 
+    /// A shortage of `kind` of `need` units over `blocks`.
+    fn shortage(kind: Storage, need: u64, blocks: Vec<BlockView>) -> Shortage {
+        Shortage { kind, need, blocks }
+    }
+
+    /// A shortage names the blocks it states least recently read first, as many as it needs.
     #[test]
-    fn a_device_shortage_takes_only_pages_no_request_continues_from() {
+    fn a_shortage_takes_its_blocks_least_recently_read_first() {
         let mut policy = policy();
-        policy.observe(&[
-            Event::Cached {
-                page: PageView {
-                    id: PageId(1),
-                    tokens: 16,
-                    last_used: Nanos(1),
-                    on_host: false,
-                    evictable: false,
-                },
-            },
-            Event::Cached {
-                page: PageView {
-                    id: PageId(2),
-                    tokens: 16,
-                    last_used: Nanos(2),
-                    on_host: false,
-                    evictable: true,
-                },
-            },
-        ]);
-        // The mechanism refuses a page a running request still reads, so the older
-        // one is not an offer it can accept: the free page is the victim and
-        // the response stays valid.
-        let victims = policy.preempt(&Shortage {
-            kind: Storage::KvUnits,
-            need: 1,
-        });
-        assert_eq!(victims, vec![Victim::Page(PageId(2))]);
-        // Nothing free: no page is named, which is a valid response (the work
-        // waits), rather than one the mechanism has to refuse.
-        policy.observe(&[Event::Hit { page: PageId(2) }]);
-        let victims = policy.preempt(&Shortage {
-            kind: Storage::KvUnits,
-            need: 1,
-        });
-        assert!(
-            victims
-                .iter()
-                .all(|victim| *victim != Victim::Page(PageId(1)))
+        let blocks = vec![block(1, 5), block(2, 9), block(3, 2)];
+        let victims = policy.preempt(&shortage(Storage::KvUnits, 2, blocks));
+        assert_eq!(
+            victims,
+            vec![Victim::Block(BlockId(3)), Victim::Block(BlockId(1))]
         );
     }
 
+    /// When the blocks cannot make the room, the request the policy gives up follows them; a
+    /// shortage of checkpoints is relieved the same way, by the checkpoints nobody holds first.
     #[test]
-    fn a_host_shortage_takes_host_pages_only() {
-        let mut policy = policy();
-        policy.observe(&[
-            Event::Cached {
-                page: PageView {
-                    id: PageId(1),
-                    tokens: 16,
-                    last_used: Nanos(1),
-                    on_host: true,
-                    evictable: true,
-                },
-            },
-            Event::Cached {
-                page: PageView {
-                    id: PageId(2),
-                    tokens: 16,
-                    last_used: Nanos(2),
-                    on_host: false,
-                    evictable: true,
-                },
-            },
-        ]);
-        let victims = policy.preempt(&Shortage {
-            kind: Storage::HostPages,
-            need: 2,
-        });
-        assert_eq!(victims, vec![Victim::Page(PageId(1))]);
-    }
-
-    #[test]
-    fn an_encoder_shortage_takes_the_least_recently_used_entry() {
-        let mut policy = policy();
-        policy.observe(&[
-            Event::Encoded {
-                entry: EncodingView {
-                    id: EncodingId(5),
-                    last_used: Nanos(1),
-                },
-            },
-            Event::Encoded {
-                entry: EncodingView {
-                    id: EncodingId(6),
-                    last_used: Nanos(2),
-                },
-            },
-        ]);
-        let victims = policy.preempt(&Shortage {
-            kind: Storage::EncoderEntries,
-            need: 1,
-        });
-        assert_eq!(victims, vec![Victim::Encoding(EncodingId(5))]);
-    }
-
-    /// A shortage of checkpoint units names no page, however many are evictable: no page holds
-    /// one. It takes the request the device shortage would.
-    #[test]
-    fn a_checkpoint_shortage_takes_a_request_and_no_page() {
-        let mut policy = policy();
-        policy.observe(&[Event::Cached {
-            page: PageView {
-                id: PageId(1),
-                tokens: 16,
-                last_used: Nanos(1),
-                on_host: false,
-                evictable: true,
-            },
-        }]);
-        admit(&mut policy, view(1, 0, 0));
-        admit(&mut policy, view(2, 5, 1));
-
-        let victims = policy.preempt(&Shortage {
-            kind: Storage::StateUnits,
-            need: 1,
-        });
-        assert_eq!(victims, vec![Victim::Request(RequestId(2))]);
+    fn a_shortage_the_free_blocks_cannot_relieve_also_takes_a_request() {
+        for kind in [Storage::KvUnits, Storage::StateUnits] {
+            let mut policy = policy();
+            admit(&mut policy, view(1, 0, 0));
+            admit(&mut policy, view(2, 5, 1));
+            let blocks = vec![block(7, 1)];
+            let victims = policy.preempt(&shortage(kind, 2, blocks));
+            assert_eq!(
+                victims,
+                vec![Victim::Block(BlockId(7)), Victim::Request(RequestId(2))]
+            );
+        }
     }
 
     #[test]
@@ -1119,10 +967,7 @@ mod tests {
         let mut third = view(3, 0, 2);
         third.admitted_at = Some(Nanos(30));
         admit(&mut policy, third);
-        let victims = policy.preempt(&Shortage {
-            kind: Storage::KvUnits,
-            need: 1,
-        });
+        let victims = policy.preempt(&shortage(Storage::KvUnits, 1, Vec::new()));
         assert_eq!(victims, vec![Victim::Request(RequestId(2))]);
     }
 
@@ -1295,21 +1140,21 @@ mod tests {
                 ],
                 pages: vec![
                     PageView {
-                        id: PageId(1),
+                        id: BlockId(1),
                         tokens: 16,
                         last_used: Nanos(1),
                         on_host: false,
                         evictable: false,
                     },
                     PageView {
-                        id: PageId(2),
+                        id: BlockId(2),
                         tokens: 16,
                         last_used: Nanos(2),
                         on_host: false,
                         evictable: false,
                     },
                     PageView {
-                        id: PageId(3),
+                        id: BlockId(3),
                         tokens: 16,
                         last_used: Nanos(3),
                         on_host: true,
@@ -1321,7 +1166,7 @@ mod tests {
         });
         // The requests that held pages 1 and 2 gave them up.
         policy.observe(&[Event::Released {
-            pages: vec![PageId(1), PageId(2)],
+            pages: vec![BlockId(1), BlockId(2)],
         }]);
         let room = Room {
             token_budget: 1024,
@@ -1345,7 +1190,7 @@ mod tests {
         assert_eq!(output.admit, vec![RequestId(10)]);
         // The device pages no request continues from any more go to the
         // host, in least-recently-used order; the host page stays.
-        assert_eq!(output.offload, vec![PageId(1), PageId(2)]);
+        assert_eq!(output.offload, vec![BlockId(1), BlockId(2)]);
         assert_eq!(output.prefetch, vec![RequestId(22)]);
         assert_eq!(output.refill, vec![RequestId(21)]);
 
@@ -1417,7 +1262,7 @@ mod tests {
     #[test]
     fn a_page_no_request_continues_from_is_offloaded_once() {
         let page = |id: u64, used: u64, evictable: bool| PageView {
-            id: PageId(id),
+            id: BlockId(id),
             tokens: 16,
             last_used: Nanos(used),
             on_host: false,
@@ -1437,13 +1282,13 @@ mod tests {
         // recently used page no request continues from.
         policy.observe(&[
             Event::Released {
-                pages: vec![PageId(2), PageId(3)],
+                pages: vec![BlockId(2), BlockId(3)],
             },
             Event::Held {
-                pages: vec![PageId(3)],
+                pages: vec![BlockId(3)],
             },
         ]);
-        assert_eq!(policy.dispatch(&room(1024, 8)).offload, vec![PageId(2)]);
+        assert_eq!(policy.dispatch(&room(1024, 8)).offload, vec![BlockId(2)]);
         assert!(policy.dispatch(&room(1024, 8)).offload.is_empty());
 
         // A page that enters the cache as one no request holds is offloaded
@@ -1453,15 +1298,15 @@ mod tests {
                 page: page(4, 4, true),
             },
             Event::Held {
-                pages: vec![PageId(2)],
+                pages: vec![BlockId(2)],
             },
             Event::Released {
-                pages: vec![PageId(2)],
+                pages: vec![BlockId(2)],
             },
         ]);
         assert_eq!(
             policy.dispatch(&room(1024, 8)).offload,
-            vec![PageId(4), PageId(2)]
+            vec![BlockId(4), BlockId(2)]
         );
         assert!(policy.dispatch(&room(1024, 8)).offload.is_empty());
     }
@@ -1469,7 +1314,7 @@ mod tests {
     /// A page of the tests' caches, as the mechanism states it.
     fn page_view(id: u64, used: u64, evictable: bool) -> PageView {
         PageView {
-            id: PageId(id),
+            id: BlockId(id),
             tokens: 16,
             last_used: Nanos(used),
             on_host: false,
@@ -1483,7 +1328,7 @@ mod tests {
     /// order as one `Held`, in the order it takes them, where it could restate
     /// each as a `Cached` page that is no longer evictable: the policy keeps
     /// the same order and the same flags either way, so it offloads the same
-    /// pages and names the same victims: neither page held.
+    /// pages: neither page held.
     #[test]
     fn a_hold_decides_as_restating_each_page_held() {
         let page = |id: u64, used: u64, evictable: bool| Event::Cached {
@@ -1502,21 +1347,13 @@ mod tests {
         let mut held = policy();
         held.observe(&free);
         held.observe(&[Event::Held {
-            pages: vec![PageId(3), PageId(1)],
+            pages: vec![BlockId(3), BlockId(1)],
         }]);
 
         for policy in [&mut restated, &mut held] {
             assert_eq!(
                 policy.dispatch(&room(1024, 8)).offload,
-                vec![PageId(2), PageId(4)]
-            );
-            let victims = policy.preempt(&Shortage {
-                kind: Storage::KvUnits,
-                need: 4,
-            });
-            assert_eq!(
-                victims,
-                vec![Victim::Page(PageId(2)), Victim::Page(PageId(4))]
+                vec![BlockId(2), BlockId(4)]
             );
         }
     }
@@ -1527,8 +1364,7 @@ mod tests {
     /// `Released`, in the order they join the eviction order, where it could
     /// restate each as a `Cached` page that is now evictable: the policy keeps
     /// the same order and the same flags either way, so it offloads the same
-    /// pages and names the same victims. A page still held is named by
-    /// neither.
+    /// pages. A page still held is offered by neither.
     #[test]
     fn a_release_decides_as_restating_each_page_evictable() {
         let page = |id: u64, used: u64, evictable: bool| Event::Cached {
@@ -1547,21 +1383,13 @@ mod tests {
         let mut released = policy();
         released.observe(&held);
         released.observe(&[Event::Released {
-            pages: vec![PageId(3), PageId(1)],
+            pages: vec![BlockId(3), BlockId(1)],
         }]);
 
         for policy in [&mut restated, &mut released] {
             assert_eq!(
                 policy.dispatch(&room(1024, 8)).offload,
-                vec![PageId(3), PageId(1)]
-            );
-            let victims = policy.preempt(&Shortage {
-                kind: Storage::KvUnits,
-                need: 2,
-            });
-            assert_eq!(
-                victims,
-                vec![Victim::Page(PageId(3)), Victim::Page(PageId(1))]
+                vec![BlockId(3), BlockId(1)]
             );
         }
     }
@@ -1576,7 +1404,7 @@ mod tests {
     fn a_release_of_a_page_never_stated_traps() {
         let mut policy = policy();
         policy.observe(&[Event::Released {
-            pages: vec![PageId(9)],
+            pages: vec![BlockId(9)],
         }]);
     }
 

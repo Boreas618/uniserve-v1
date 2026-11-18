@@ -20,7 +20,8 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use proto::config::SchedulerConfig;
-use scheduling::{EncodingId, EncodingView, Event, Nanos, PageId, PageView};
+use scheduling::decision::SHORTAGE_BLOCKS;
+use scheduling::{BlockId, BlockView, EncodingView, Event, Nanos, PageView};
 use storage::Key;
 use storage::runtime::{self, Cause, Completion, GroupId, Groups, Tier};
 
@@ -75,8 +76,8 @@ pub(crate) struct Cached {
 
 impl Cached {
     /// The number the scheduler knows a cached block by: its key's leading eight bytes,
-    /// big-endian. It is the policy's `PageId` for a KV block and its `EncodingId` for an encoder
-    /// output, so a policy's id finds its block in one lookup.
+    /// big-endian. It is the policy's `BlockId` of the block, a KV page, a checkpoint or an
+    /// encoder output alike, so a policy's id finds its block in one lookup.
     pub(crate) fn id(key: &Key) -> u64 {
         let mut leading = [0; 8];
         leading.copy_from_slice(&key.0[..8]);
@@ -87,7 +88,7 @@ impl Cached {
     /// alone an offloaded page.
     fn page(&self) -> PageView {
         PageView {
-            id: PageId(Self::id(&self.key)),
+            id: BlockId(Self::id(&self.key)),
             tokens: u32::from(self.tokens),
             last_used: Nanos(self.last_used),
             on_host: self.tiers & (DEVICE | HOST) == HOST,
@@ -97,7 +98,7 @@ impl Cached {
 
     fn encoding(&self) -> EncodingView {
         EncodingView {
-            id: EncodingId(Self::id(&self.key)),
+            id: BlockId(Self::id(&self.key)),
             last_used: Nanos(self.last_used),
         }
     }
@@ -689,7 +690,7 @@ impl Kv {
                 if new.pins <= old.pins {
                     return;
                 }
-                Event::Hit { page: PageId(id) }
+                Event::Hit { page: BlockId(id) }
             }
             // A release: only the holders and the last use moved, and the last use is the
             // release itself, which the event's place in the order states.
@@ -700,11 +701,11 @@ impl Kv {
                     && old.page().on_host == new.page().on_host =>
             {
                 if let Some(Event::Released { pages }) = told.last_mut() {
-                    pages.push(PageId(id));
+                    pages.push(BlockId(id));
                     return;
                 }
                 Event::Released {
-                    pages: vec![PageId(id)],
+                    pages: vec![BlockId(id)],
                 }
             }
             // A hold: a request takes the block out of the eviction order, which the event
@@ -716,15 +717,15 @@ impl Kv {
                     && old.page().on_host == new.page().on_host =>
             {
                 if let Some(Event::Held { pages }) = told.last_mut() {
-                    pages.push(PageId(id));
+                    pages.push(BlockId(id));
                     return;
                 }
                 Event::Held {
-                    pages: vec![PageId(id)],
+                    pages: vec![BlockId(id)],
                 }
             }
             (true, _, Some(new)) => Event::Cached { page: new.page() },
-            (true, _, None) => Event::Freed { page: PageId(id) },
+            (true, _, None) => Event::Freed { page: BlockId(id) },
             (false, _, Some(new))
                 if self.is_encoding(new.class, groups)
                     && before.is_none_or(|old| old.last_used != new.last_used) =>
@@ -823,10 +824,16 @@ impl Kv {
             .collect()
     }
 
-    /// The cached block of `id` (a policy's `PageId` or `EncodingId`) when it is on the device
-    /// with no request of this scheduler holding it, a victim the policy may name (SD §3.6), and
-    /// its blocks lie in `region` (an index) on the side of `groups`: its key and class.
-    pub(crate) fn victim(&self, id: u64, region: usize, groups: &[WorkerGroup]) -> Option<Key> {
+    /// The cached block of `id` (a policy's `BlockId`) when it is on the device with no request
+    /// of this scheduler holding it, a victim the policy may name (SD §3.6, `specs/design.md`
+    /// §5.3), and its blocks lie in `region` (an index) on the side of `groups`: its key and
+    /// class.
+    pub(crate) fn victim(
+        &self,
+        id: u64,
+        region: usize,
+        groups: &[WorkerGroup],
+    ) -> Option<(Key, u8)> {
         let row = self
             .cache
             .get(&id)
@@ -834,7 +841,26 @@ impl Kv {
         let lies = self
             .classes_in(region, groups)
             .any(|held| held == row.class);
-        lies.then_some(row.key)
+        lies.then_some((row.key, row.class))
+    }
+
+    /// The cached blocks of `region` (an index) no request of this scheduler holds, the ones
+    /// [`Kv::victim`] takes, as a shortage of `need` units there states them to the policy
+    /// (`specs/design.md` §5.3): the least recently read first, at least `need` and
+    /// [`SHORTAGE_BLOCKS`] of them where the region's eviction order holds as many, each with its
+    /// last read and its positions.
+    pub(crate) fn blocks(&self, region: usize, need: u32) -> Vec<BlockView> {
+        let bound = SHORTAGE_BLOCKS.max(need as usize);
+        let order = self.order.get(region).into_iter().flatten();
+        order
+            .filter_map(|&(_, id)| self.cache.get(&id).map(|row| (id, row)))
+            .take(bound)
+            .map(|(id, row)| BlockView {
+                id: BlockId(id),
+                used_at: Nanos(row.last_used),
+                positions: u32::from(row.tokens),
+            })
+            .collect()
     }
 
     /// The class of the cached block of `key`, when `cache` knows it.
@@ -984,7 +1010,7 @@ impl Kv {
     }
 
     /// The policy's `offload` (SD §3.4): one `Store` to the host per group whose memory holds
-    /// the device copies of the blocks it names, with their keys in its order. A `PageId` that is
+    /// the device copies of the blocks it names, with their keys in its order. A `BlockId` that is
     /// not in `cache`, not on the device, already on the host or in `storing` (keys a `Store` to
     /// the host the scheduler has not seen answered names: a block is offered to the host once,
     /// SD §4.4), whose last `Store` stored nothing while nothing that could change that has
@@ -996,7 +1022,7 @@ impl Kv {
     /// copy and no host copy (SD §4.4 "The write policy").
     pub(crate) fn offload(
         &mut self,
-        pages: &[PageId],
+        pages: &[BlockId],
         storing: &HashSet<Key>,
         groups: &[WorkerGroup],
     ) -> Vec<runtime::Request> {
@@ -1062,12 +1088,12 @@ impl Kv {
     /// Of `keys`, the cached blocks with a device copy and no host copy, each with its key: what
     /// a demotion offers to the host tier first (`Message::Demote`), of the blocks the buffer
     /// pool states a shrink evicts (`Request::Tail`).
-    pub(crate) fn undemoted(&self, keys: &[Key]) -> Vec<(PageId, Key)> {
+    pub(crate) fn undemoted(&self, keys: &[Key]) -> Vec<(BlockId, Key)> {
         keys.iter()
             .filter_map(|key| {
                 let id = Cached::id(key);
                 let row = self.cache.get(&id).filter(|row| row.key == *key)?;
-                (row.tiers & DEVICE != 0 && row.tiers & HOST == 0).then_some((PageId(id), *key))
+                (row.tiers & DEVICE != 0 && row.tiers & HOST == 0).then_some((BlockId(id), *key))
             })
             .collect()
     }
@@ -1126,7 +1152,7 @@ mod tests {
 
     use crate::batch::cache::CacheGroupKind;
     use proto::config::{KvCacheConfig, SchedulerConfig};
-    use scheduling::{Event, PageId};
+    use scheduling::{BlockId, Event};
     use storage::Key;
     use storage::runtime::{self, Cause, Completion, OwnerId, Tier};
 
@@ -1240,8 +1266,8 @@ mod tests {
         }
     }
 
-    fn page(byte: u8) -> PageId {
-        PageId(Cached::id(&key(byte)))
+    fn page(byte: u8) -> BlockId {
+        BlockId(Cached::id(&key(byte)))
     }
 
     fn lookup(count: u8) -> Vec<Key> {
@@ -1268,7 +1294,7 @@ mod tests {
         assert_eq!(alone.victims(), (vec![victims(&[key(1), key(2)])], false));
 
         // The policy saw the block enter held, its release, and the second enter given up.
-        let events: Vec<(&str, PageId, bool)> = alone
+        let events: Vec<(&str, BlockId, bool)> = alone
             .told
             .iter()
             .flat_map(|event| match event {
@@ -1469,7 +1495,7 @@ mod tests {
         );
 
         // Keys left on no tier are gone, and the policy was told.
-        let freed: Vec<PageId> = alone
+        let freed: Vec<BlockId> = alone
             .told
             .iter()
             .filter_map(|event| match event {
@@ -1538,7 +1564,7 @@ mod tests {
 
         // A block on the host alone is an offloaded page to the policy.
         let (pages, encodings) = alone.kv.cache_views(&alone.groups);
-        let mut pages: Vec<(PageId, bool)> =
+        let mut pages: Vec<(BlockId, bool)> =
             pages.iter().map(|page| (page.id, page.on_host)).collect();
         pages.sort();
         assert_eq!(pages, [(page(2), false), (page(3), true)]);
@@ -1680,10 +1706,11 @@ mod tests {
             need: BLOCKS,
         };
         let victims = scheduler.policy.preempt(&shortage).unwrap();
+            blocks: scheduler.kv.blocks(0, BLOCKS as u32),
         assert!(
             !victims
                 .iter()
-                .any(|victim| matches!(victim, Victim::Page(_))),
+                .any(|victim| matches!(victim, Victim::Block(_))),
             "{victims:?}"
         );
     }
@@ -1754,11 +1781,12 @@ mod tests {
             need: 16,
         };
         let victims: Vec<u64> = scheduler
+            blocks: scheduler.kv.blocks(0, 16),
             .policy
             .preempt(&shortage)
             .unwrap()
             .into_iter()
-            .filter_map(|victim| victim.page().map(|page| page.0))
+            .filter_map(|victim| victim.block().map(|block| block.0))
             .collect();
         let on_device: HashSet<u64> = listing[..ON_DEVICE as usize]
             .iter()

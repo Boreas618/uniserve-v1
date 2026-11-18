@@ -857,11 +857,12 @@ pub(crate) mod tests {
 
     use scheduling::End;
     use scheduling::Nanos;
-    use scheduling::decision::Storage;
-    use scheduling::ids::{PageId, RequestId as GuestId, StageId};
+    use scheduling::decision::{SHORTAGE_BLOCKS, Storage};
+    use scheduling::ids::{BlockId, RequestId as GuestId, StageId};
     use scheduling::time::Duration;
     use scheduling::view::{
-        PageView, Phase as GuestPhase, PhaseView, RequestClass, RequestStatus as GuestStatus,
+        BlockView, PageView, Phase as GuestPhase, PhaseView, RequestClass,
+        RequestStatus as GuestStatus,
     };
 
     use proto::config::DEFAULT_POLICY_CALL_FUEL;
@@ -887,7 +888,7 @@ pub(crate) mod tests {
     /// The policy modules of the policy host's own tests, each a module of the interface's
     /// exports in a `.wat` file beside this module (`policy/`), assembled by `wat`: one that
     /// decides nothing, and modules that fault in a stated way. Each states the interface version
-    /// it implements, which is this release's (`scheduling::INTERFACE_VERSION`, 8) for all but
+    /// it implements, which is this release's (`scheduling::INTERFACE_VERSION`, 9) for all but
     /// [`Fixture::Stale`]: a module of another release is refused at instantiation, so a fixture
     /// of a stale version fails every case that instantiates it.
     #[derive(Clone, Copy, Debug)]
@@ -1195,11 +1196,11 @@ pub(crate) mod tests {
     }
 
     /// A page id as the leading eight bytes of a block's key give them: spread over every bit.
-    fn spread(number: u64) -> PageId {
+    fn spread(number: u64) -> BlockId {
         let mut mixed = number.wrapping_add(0x9E37_79B9_7F4A_7C15);
         mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        PageId(mixed ^ (mixed >> 31))
+        BlockId(mixed ^ (mixed >> 31))
     }
 
     /// An instant on the host's monotonic clock some months after it started.
@@ -1235,7 +1236,7 @@ pub(crate) mod tests {
     }
 
     /// A 64-token block of a decode load's cache, last used at `used`.
-    fn block(page: PageId, used: u64, evictable: bool) -> PageView {
+    fn block(page: BlockId, used: u64, evictable: bool) -> PageView {
         PageView {
             id: page,
             tokens: 64,
@@ -1442,7 +1443,7 @@ pub(crate) mod tests {
             .collect();
         observe(&mut policy, &arrivals);
         let mut used = 0;
-        let mut cached = |pages: &[PageId]| -> Vec<Event> {
+        let mut cached = |pages: &[BlockId]| -> Vec<Event> {
             pages
                 .iter()
                 .map(|&page| {
@@ -1454,12 +1455,12 @@ pub(crate) mod tests {
                 .collect()
         };
         for id in 2..=running {
-            let held: Vec<PageId> = (0..BLOCKS).map(|index| spread(id << 32 | index)).collect();
+            let held: Vec<BlockId> = (0..BLOCKS).map(|index| spread(id << 32 | index)).collect();
             observe(&mut policy, &cached(&held));
         }
 
         // The prompt is prefilled a step's tokens at a time, and its blocks cached as it is.
-        let long: Vec<PageId> = (0..PAGES).map(|index| spread(1 << 32 | index)).collect();
+        let long: Vec<BlockId> = (0..PAGES).map(|index| spread(1 << 32 | index)).collect();
         let step_pages = (u64::from(room.token_budget) / PAGE_TOKENS) as usize;
         for filled in long.chunks(step_pages) {
             observe(&mut policy, &cached(filled));
@@ -1503,20 +1504,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// A device shortage beside a warm host tier: the cache holds a host tier as large as a
-    /// device plane of 47 segments of 16,384 units, every page on the host alone and used before
-    /// any device page, then the 65,536 device pages 16 running requests hold, then the device
-    /// pages no request holds. A device shortage's `preempt` names the least recently used device
-    /// pages no request holds, and a host shortage's the least recently used host pages, each
-    /// within half of the default call fuel ([`DEFAULT_POLICY_CALL_FUEL`]): a search that read
-    /// the pages it cannot take on its way would cost in proportion to the host tier, past a
-    /// call's fuel at about half a million pages, and the fault would end the policy at a
-    /// shortage. The cache is told in `Cached` events a step's worth at a time, as it warmed.
+    /// A shortage of a large cache: the base states the least recently read blocks no request
+    /// holds, [`SHORTAGE_BLOCKS`] of them however many the cache holds, and the packaged policy
+    /// names the `need` least recently read within half of the default call fuel
+    /// ([`DEFAULT_POLICY_CALL_FUEL`]), for a shortage of device units and of checkpoints alike.
     #[test]
-    fn a_shortage_beside_a_warm_host_tier_names_its_victims_within_a_calls_fuel() {
-        const HOST: u64 = 47 * 16_384;
-        const HELD: u64 = 16 * 4_096;
-        const FREE: u64 = 1_024;
+    fn a_shortage_names_its_victims_within_a_calls_fuel() {
         const NEED: u64 = 64;
         const LIMIT: u64 = DEFAULT_POLICY_CALL_FUEL.get() / 2;
 
@@ -1534,34 +1527,25 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        // Least recently used first: the host tier, the held pages, the free device pages.
-        let view = |number: u64| PageView {
-            id: spread(number),
-            tokens: 64,
-            last_used: Nanos(NOW + number),
-            on_host: number < HOST,
-            evictable: !(HOST..HOST + HELD).contains(&number),
-        };
-        let numbers: Vec<u64> = (0..HOST + HELD + FREE).collect();
-        for told in numbers.chunks(16_384) {
-            let events: Vec<Event> = told
-                .iter()
-                .map(|&number| Event::Cached { page: view(number) })
-                .collect();
-            policy.call(Call::Observe, wire::encode(&events)).unwrap();
-        }
-
-        let first = |numbers: std::ops::Range<u64>| -> Vec<Victim> {
-            numbers
-                .take(NEED as usize)
-                .map(|number| Victim::Page(spread(number)))
-                .collect()
-        };
-        for (kind, expected) in [
-            (Storage::KvUnits, first(HOST + HELD..HOST + HELD + FREE)),
-            (Storage::HostPages, first(0..HOST)),
-        ] {
-            let shortage = Shortage { kind, need: NEED };
+        // The base states them in its order, least recently read first; the policy orders them
+        // itself, so they are stated here in reverse.
+        let blocks: Vec<BlockView> = (0..SHORTAGE_BLOCKS as u64)
+            .rev()
+            .map(|number| BlockView {
+                id: spread(number),
+                used_at: Nanos(NOW + number),
+                positions: 64,
+            })
+            .collect();
+        let expected: Vec<Victim> = (0..NEED)
+            .map(|number| Victim::Block(spread(number)))
+            .collect();
+        for kind in [Storage::KvUnits, Storage::StateUnits] {
+            let shortage = Shortage {
+                kind,
+                need: NEED,
+                blocks: blocks.clone(),
+            };
             let (fuel, reply) =
                 metered(&mut policy, Call::Preempt, wire::encode(&shortage).unwrap());
             assert!(fuel <= LIMIT, "{kind:?}: preempt took {fuel} fuel");

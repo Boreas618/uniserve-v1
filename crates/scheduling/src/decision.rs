@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{EncodingId, PageId, PhaseId, RequestId};
+use crate::ids::{BlockId, PhaseId, RequestId};
+use crate::view::BlockView;
 
 /// One step's decision (design §4.4). The mechanism executes the entries in
 /// order.
@@ -24,7 +25,7 @@ pub struct DispatchOutput {
     /// whose last write stored nothing while nothing that could change that
     /// has happened since, is skipped. A page is named in the step it should
     /// be written, not again in every step after it.
-    pub offload: Vec<PageId>,
+    pub offload: Vec<BlockId>,
     /// Requests whose prefix hit to deepen through KV storage, in order. The
     /// mechanism deepens only by at least [`crate::Limits::prefetch_min_tokens`].
     pub prefetch: Vec<RequestId>,
@@ -102,9 +103,8 @@ pub enum Storage {
     /// Device KV cache units.
     KvUnits,
     /// Device units of recurrent-state checkpoints, one checkpoint a unit, in a region of their
-    /// own. The pages a policy is shown are KV pages, which free none of these units, and a
-    /// cached checkpoint no request holds is the mechanism's to evict: only a running request's
-    /// end frees the checkpoints it holds.
+    /// own: the shortage's blocks are the cached checkpoints, which a checkpoint no request holds
+    /// relieves, and a running request's end frees those it holds.
     StateUnits,
     /// Host KV page pool.
     HostPages,
@@ -112,33 +112,49 @@ pub enum Storage {
     EncoderEntries,
 }
 
-/// A shortage the mechanism asks the policy to relieve (design §4.4).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+/// A shortage the mechanism asks the policy to relieve (design §4.4, `specs/design.md` §5.3).
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Shortage {
     pub kind: Storage,
     /// Units, pages or entries needed.
     pub need: u64,
+    /// The shared blocks of the short storage that no request holds, the ones a shortage may
+    /// take, with their last reads and positions: what a policy orders when it names blocks. The
+    /// base states the least recently read of them, at least `need` and [`SHORTAGE_BLOCKS`] when
+    /// it holds as many, so that the message stays within a call's fuel however large the
+    /// cache.
+    pub blocks: Vec<BlockView>,
 }
 
-/// An object the mechanism frees, in the order the policy returns them.
+/// The fewest blocks a shortage states when the storage holds as many that no request holds.
+pub const SHORTAGE_BLOCKS: usize = 1024;
+
+impl Shortage {
+    /// The shared blocks of the short storage that no request holds.
+    pub fn blocks(&self) -> &[BlockView] {
+        &self.blocks
+    }
+}
+
+/// What the mechanism gives up, in the order the policy returns them, until there is room
+/// (`specs/design.md` §5.3).
 ///
-/// A request is first offloaded to the host KV cache; when there is no room
-/// there it ends as `Migratable`, and the frontend resubmits it with the tokens
-/// it generated. Pages and encoder entries are simply freed.
+/// A request gives up its private blocks and continues later from its shared ones: it ends as
+/// `Migratable`, and the frontend resubmits it with the tokens it generated. A block is reclaimed
+/// when no request holds it; one that a request holds, or that names nothing, is skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Victim {
     Request(RequestId),
-    Page(PageId),
-    Encoding(EncodingId),
+    Block(BlockId),
 }
 
 impl Victim {
-    /// The page a victim frees, if it is one.
-    pub fn page(self) -> Option<PageId> {
+    /// The block a victim names, if it is one.
+    pub fn block(self) -> Option<BlockId> {
         match self {
-            Victim::Page(page) => Some(page),
-            _ => None,
+            Victim::Block(block) => Some(block),
+            Victim::Request(_) => None,
         }
     }
 }
