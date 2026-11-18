@@ -1809,7 +1809,7 @@ fn reservations_end_with_a_withdrawal_or_the_epoch_s_retirement() {
 /// past its quota (as a smaller fraction an epoch states since may) shrinks
 /// it but never grows it.
 #[test]
-fn a_usage_past_its_quota_shrinks_but_never_grows() {
+fn a_limit_below_what_its_quota_holds_is_refused() {
     let server = Running::start();
     let mut head = head(&server.socket);
     let claim = head
@@ -1827,15 +1827,162 @@ fn a_usage_past_its_quota_shrinks_but_never_grows() {
         );
     }
 
-    worker
-        .reserve(GPU, 1000, Some(500), vec![(Item::Process, 550)])
-        .unwrap();
+    // A smaller limit over what the quota holds is refused whole: the usage never exceeds the
+    // limit, whichever of the two changes.
     assert_eq!(
-        server_error(worker.reserve(GPU, 1000, None, vec![(Item::Process, 560)])),
+        server_error(worker.reserve(GPU, 1000, Some(500), vec![(Item::Process, 550)])),
+        ErrorKind::Quota
+    );
+    assert_eq!(
+        server_error(worker.reserve(GPU, 1000, Some(500), vec![(Item::Process, 600)])),
         ErrorKind::Quota
     );
     let quota = quota_of(&mut worker);
-    assert_eq!((quota.limit, quota.usage()), (Some(500), 550));
+    assert_eq!((quota.limit, quota.usage()), (Some(700), 600));
+    worker
+        .reserve(GPU, 1000, Some(500), vec![(Item::Process, 450)])
+        .unwrap();
+    let quota = quota_of(&mut worker);
+    assert_eq!((quota.limit, quota.usage()), (Some(500), 450));
+}
+
+/// A put that takes the place of a read-only tensor an epoch on trial keeps to itself creates a
+/// storage of its own, which the quota admits like any new one.
+#[test]
+fn a_put_in_place_of_a_tensor_its_caller_does_not_see_is_admitted_against_the_quota() {
+    let server = Running::start();
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    head.publish(vec![1]).unwrap();
+    head.claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut serving = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let mut trial = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    serving
+        .reserve(GPU, 1000, Some(300), vec![(Item::Process, 100)])
+        .unwrap();
+    let weights = memfd(&[1; 4]);
+    trial
+        .put(
+            vec![tensor(key(3), "weights", 0, 0, Access::ReadOnly)],
+            &[(device(100, None), weights.as_fd())],
+        )
+        .unwrap();
+
+    // The serving epoch does not see what the epoch on trial put: its bytes would take the
+    // place of the trial's, in a storage of their own past the quota.
+    let larger = memfd(&[2; 4]);
+    let result = serving.put(
+        vec![tensor(key(3), "weights", 0, 0, Access::ReadOnly)],
+        &[(device(150, None), larger.as_fd())],
+    );
+    assert_eq!(server_error(result), ErrorKind::Quota);
+    let quota = quota_of(&mut serving);
+    assert_eq!((quota.limit, quota.usage()), (Some(300), 200));
+}
+
+/// A process of a previous claim reaches nothing of its deployment: no tensor, not even to read,
+/// no reservation of its quota and no task of its Transfer Server.
+#[test]
+fn a_process_of_a_previous_claim_reads_reserves_and_copies_nothing() {
+    let server = Running::start();
+    let mut first = head(&server.socket);
+    let claim = first
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    first.publish(vec![1]).unwrap();
+    let mut serving = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let weights = memfd(&[1; 4]);
+    serving
+        .put(
+            vec![tensor(key(4), "weights", 0, 0, Access::ReadOnly)],
+            &[(host(4), weights.as_fd())],
+        )
+        .unwrap();
+    serving.close().unwrap();
+    first.close().unwrap();
+    let mut second = head(&server.socket);
+    let current = second
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    second.publish(vec![1]).unwrap();
+    assert_ne!(current, claim);
+
+    // A process the first head started connects after the second claimed.
+    let mut late = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    assert_eq!(
+        server_error(late.get(vec![key(4)], Mode::Read, Vec::new())),
+        ErrorKind::Invalid
+    );
+    assert_eq!(
+        server_error(late.reserve(GPU, 1000, Some(500), vec![(Item::Process, 10)])),
+        ErrorKind::Invalid
+    );
+    assert_eq!(
+        server_error(late.cancel(Vec::new(), Some(1))),
+        ErrorKind::Invalid
+    );
+    // A process of the current claim reads the tensor.
+    let mut current = epoch_worker(&server.socket, scope("text", 0), 1, current);
+    let (got, _) = current.get(vec![key(4)], Mode::Read, Vec::new()).unwrap();
+    assert_eq!(got.tensors.len(), 1);
+}
+
+/// A deployment's storage is its own: a process of another deployment on the same server does not
+/// see, retain or replace a tensor the first published, even of the same key.
+#[test]
+fn a_deployment_s_tensors_are_not_seen_by_another_deployment() {
+    let server = Running::start();
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    head.publish(vec![1]).unwrap();
+    let mut owner = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let weights = memfd(&[1; 4]);
+    owner
+        .put(
+            vec![tensor(key(6), "weights", 0, 0, Access::ReadOnly)],
+            &[(host(4), weights.as_fd())],
+        )
+        .unwrap();
+
+    let other_scope = Scope {
+        deployment: "other".into(),
+        group: "text".into(),
+        rank: 0,
+    };
+    let mut other_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "other".into(),
+            epoch: 0,
+            generation: 0,
+        },
+    )
+    .unwrap();
+    let other_claim = other_head
+        .claim(Claimant::Head, 1, vec![other_scope.clone()], Vec::new())
+        .unwrap();
+    other_head.publish(vec![1]).unwrap();
+    let mut other = epoch_worker(&server.socket, other_scope, 1, other_claim);
+    let (got, _) = other.get(vec![key(6)], Mode::Read, Vec::new()).unwrap();
+    assert!(got.tensors.is_empty());
+    assert_eq!(got.missing, vec![key(6)]);
+    assert_eq!(other.retain(vec![key(6)], Vec::new()).unwrap(), 0);
+    let copy = memfd(&[2; 4]);
+    let result = other.put(
+        vec![tensor(key(6), "weights", 0, 0, Access::ReadOnly)],
+        &[(host(4), copy.as_fd())],
+    );
+    assert_eq!(server_error(result), ErrorKind::Invalid);
+
+    // The owner's tensor is as it put it.
+    let (got, descriptors) = owner.get(vec![key(6)], Mode::Read, Vec::new()).unwrap();
+    assert_eq!(got.tensors.len(), 1);
+    assert_eq!(contents(descriptors.into_iter().next().unwrap()), [1; 4]);
 }
 
 /// A standby of a scope maps the scope's exclusive storage without writing

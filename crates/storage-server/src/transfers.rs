@@ -44,9 +44,12 @@
 //! connection closes; the Transfer Server then lets its registrations go
 //! ([`Event::Deregister`]), and the GPU contexts they held with them.
 //!
-//! When the Transfer Server's connection closes, every task it held fails
-//! and the submitters learn it at once: the update a task served aborts,
-//! and the next Transfer Server maps the allocations of new tasks again. An
+//! When the Transfer Server's connection closes, the server ends its
+//! process, and every task it held fails once that process has exited,
+//! since it may copy until then: a task's end is produced only after the
+//! task stopped touching its regions (`tools/verification/device-storage`,
+//! S4). The update a task served then aborts, and the next Transfer Server
+//! maps the allocations of new tasks again. An
 //! exposure waiting for it is refused, and the next Transfer Server's agent
 //! registers the regions afresh when a peer asks again. While none is
 //! connected a submission or an exposure is refused
@@ -84,6 +87,10 @@ pub(super) struct Task {
     bytes: u64,
     copied: u64,
     cancelled: bool,
+    /// The Transfer Server process that ran the task lost its connection: this process (0 when
+    /// it had already been reaped) may still copy the task's spans until it exits, and the task
+    /// ends, as failed, only once it has ([`Server::settle_lost_tasks`]).
+    lost: Option<u32>,
 }
 
 /// Who submitted a task, and learns of its progress and end.
@@ -261,6 +268,13 @@ impl Server {
         let deployment = Self::deployment_of(role)
             .ok_or_else(|| invalid("a transfer request comes from a head or a worker"))?
             .to_owned();
+        // A worker reaches its deployment's storage only under the deployment's current claim.
+        if let Role::Worker { scope, claim, .. } = role
+            && !self.claimed_by(&scope.deployment, *claim)
+        {
+            let pid = self.clients.get(&id).map_or(0, |client| client.pid);
+            return Err(crate::stale_claim(pid, scope));
+        }
         match request {
             Request::Submit {
                 spans,
@@ -738,6 +752,7 @@ impl Server {
             bytes,
             copied: 0,
             cancelled: false,
+            lost: None,
         };
         Ok(self.forward_task(transfer_server, task, moves))
     }
@@ -795,6 +810,7 @@ impl Server {
             bytes,
             copied: 0,
             cancelled: false,
+            lost: None,
         };
         self.forward_task(transfer_server, task, moves);
         Ok(())
@@ -1106,7 +1122,8 @@ impl Server {
         }
     }
 
-    /// The Transfer Server's connection closed: every task it held fails,
+    /// The Transfer Server's connection closed: its process is ended, every
+    /// task it held fails once the process has exited ([`Self::settle_lost_tasks`]),
     /// and the next one is given the allocations of new tasks afresh.
     pub(super) fn transfer_server_gone(&mut self) {
         tracing::warn!("the Transfer Server disconnected");
@@ -1115,30 +1132,13 @@ impl Server {
         self.transfers.links.clear();
         self.transfers.contexts.clear();
         self.transfers.sessions.clear();
-        let failed = TaskStatus::Failed {
-            failure: ::storage::protocol::TaskFailure::Ended,
-            message: "the Transfer Server ended".into(),
-        };
-        for (task, entry) in std::mem::take(&mut self.transfers.tasks) {
-            match entry.owner {
-                Owner::Client(client) => {
-                    self.events.push((
-                        client,
-                        Event::TaskEnded {
-                            task,
-                            bytes: entry.copied,
-                            status: failed.clone(),
-                        },
-                        Vec::new(),
-                    ));
-                }
-                Owner::Move { number, index } => self.moved(number, index, &failed),
-                // The Transfer Server may still copy until its process has exited.
-                Owner::Pool { number } => {
-                    let pid = self.transfers.process.pid();
-                    self.pool_task_lost(number, pid);
-                }
-            }
+        // The process may still copy until it has exited: it is ended, and its tasks end
+        // once it has, so no submitter reads a destination or reuses a source a copy of
+        // theirs still touches.
+        let pid = self.transfers.process.pid().unwrap_or(0);
+        self.transfers.process.kill();
+        for entry in self.transfers.tasks.values_mut() {
+            entry.lost = Some(pid);
         }
         // The device storage it was creating for a move is never reported.
         self.moves_lost_allocations();
@@ -1152,6 +1152,45 @@ impl Server {
                 "the Transfer Server ended before it registered the regions".into(),
             ));
             self.release_exposure(exposure, reply);
+        }
+    }
+
+    /// Ends, as failed, every task whose Transfer Server lost its connection
+    /// and has since exited: no copy of it is in flight any more. Each ends as
+    /// its owner learns of an end: a client by its event, a weight move by its
+    /// item, a buffer pool's task by its part.
+    pub(super) fn settle_lost_tasks(&mut self) {
+        let running = self.transfers.process.pid();
+        let ended: Vec<u64> = self
+            .transfers
+            .tasks
+            .iter()
+            .filter(|(_, entry)| entry.lost.is_some_and(|pid| running != Some(pid)))
+            .map(|(&task, _)| task)
+            .collect();
+        let failed = TaskStatus::Failed {
+            failure: ::storage::protocol::TaskFailure::Ended,
+            message: "the Transfer Server ended".into(),
+        };
+        for task in ended {
+            let Some(entry) = self.transfers.tasks.remove(&task) else {
+                continue;
+            };
+            match entry.owner {
+                Owner::Client(client) => {
+                    self.events.push((
+                        client,
+                        Event::TaskEnded {
+                            task,
+                            bytes: entry.copied,
+                            status: failed.clone(),
+                        },
+                        Vec::new(),
+                    ));
+                }
+                Owner::Move { number, index } => self.moved(number, index, &failed),
+                Owner::Pool { number } => self.end_pool_task(number, false),
+            }
         }
     }
 

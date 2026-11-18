@@ -477,6 +477,11 @@ impl Server {
         self.kv_storage.process.stop();
         self.transfers.process.stop();
         self.clients.retain(|_, client| client.child.is_none());
+        // The quotas carry the reservations of the clients the handoff carries: the children's
+        // end with their connections, and the successor's Transfer Server reserves its own
+        // (`tools/verification/device-storage`, S3).
+        let clients = &self.clients;
+        self.quotas.keep_clients(|id| clients.contains_key(&id));
         let socket = self
             .listener
             .local_addr()?
@@ -1155,10 +1160,20 @@ mod tests {
         head.publish(vec![2]).unwrap();
 
         // Stop the server between two rounds and hand it to a successor on
-        // another thread.
+        // another thread. A reservation of a client the handoff does not carry, as the
+        // Transfer Server's that ends with its predecessor, is not carried either.
         stop.store(true, Ordering::Release);
         (&waker).write_all(b"x").unwrap();
         let mut server = thread.join().unwrap();
+        let child = server.next_client + 1;
+        server.quotas.reserve(
+            child,
+            crate::quota::Reserver::Transfer,
+            gpu,
+            1000,
+            None,
+            &[(Item::TransferContext, 200)],
+        );
         let successor = restart_in_process(&mut server);
         let pending = server.restart.take().unwrap();
         server.handoff(pending, lock.hand_over()).unwrap();

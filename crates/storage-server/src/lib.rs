@@ -523,6 +523,7 @@ impl Server {
         self.step_programs();
         self.take_notices();
         self.settle_lost();
+        self.settle_lost_tasks();
         self.send_events();
         self.serve_queues();
         self.flush_and_reap();
@@ -1063,6 +1064,11 @@ impl Server {
                     }),
                     Vec::new(),
                 ))
+            }
+            (Request::Quota { .. }, Role::Worker { scope, claim, .. })
+                if !self.claimed_by(&scope.deployment, claim) =>
+            {
+                Err(stale_claim(client.pid, &scope))
             }
             (
                 Request::Quota {
@@ -1605,10 +1611,9 @@ impl Server {
                 None
             }
         };
-        let before = self.quotas_of(&[gpu], deployment.as_deref());
         let previous = self.quotas.reserve(id, reserver, gpu, total, quota, items);
         let after = self.quotas_of(&[gpu], deployment.as_deref());
-        if let Some(refusal) = quota::overrun(&before, &after) {
+        if let Some(refusal) = quota::overrun(&after) {
             self.quotas = previous;
             return Err((ErrorKind::Quota, refusal));
         }
@@ -1673,23 +1678,31 @@ impl Server {
     }
 
     /// Whether a worker of `holder`'s epoch reads `tensor`: its own epoch
-    /// published it, or an epoch every epoch of the publisher's deployment
-    /// reads did. What an epoch on trial publishes stays its own until its
-    /// commit, whichever epochs retain it.
+    /// published it, or an epoch of its deployment that every epoch reads
+    /// did. What an epoch on trial publishes stays its own until its commit,
+    /// whichever epochs retain it, and what another deployment publishes is
+    /// never seen.
     fn sees(&self, holder: &Holder, tensor: &TensorEntry) -> bool {
         let (deployment, epoch) = &tensor.publisher;
-        (*deployment == holder.scope.deployment && *epoch == holder.epoch)
-            || !self
-                .deployments
-                .get(deployment)
-                .is_some_and(|entry| entry.private().contains(epoch))
+        *deployment == holder.scope.deployment
+            && (*epoch == holder.epoch
+                || !self
+                    .deployments
+                    .get(deployment)
+                    .is_some_and(|entry| entry.private().contains(epoch)))
     }
 
     /// Whether `holder` is a worker of its deployment's current head.
     fn current(&self, holder: &Holder) -> bool {
+        self.claimed_by(&holder.scope.deployment, holder.claim)
+    }
+
+    /// Whether `claim` is `deployment`'s current claim: a worker's request reaches the
+    /// deployment's storage, its quota and its Transfer Server only under it.
+    pub(crate) fn claimed_by(&self, deployment: &str, claim: Claim) -> bool {
         self.deployments
-            .get(&holder.scope.deployment)
-            .is_some_and(|entry| entry.claim == holder.claim)
+            .get(deployment)
+            .is_some_and(|entry| entry.claim == claim)
     }
 
     /// `retain`: the copies on `at` of the listed keys that exist are held
@@ -1799,7 +1812,7 @@ impl Server {
         mode: Mode,
         at: &[Location],
     ) -> Result<Handling, (ErrorKind, String)> {
-        if mode != Mode::Read && !self.current(holder) {
+        if !self.current(holder) {
             return Err(stale(holder));
         }
         // The copies at the locations asked for that the caller sees: a
@@ -1955,6 +1968,16 @@ impl Server {
             {
                 return Err(invalid(&format!("{} is already retained", tensor.name)));
             }
+            // A deployment's storage is its own: a key another deployment retains at the
+            // location is neither shared with it nor replaced by it.
+            if let Some(existing) = self.tensors.get(&(tensor.key, storage.location))
+                && existing.publisher.0 != holder.scope.deployment
+            {
+                return Err(invalid(&format!(
+                    "{} is retained by deployment {} at its location",
+                    tensor.name, existing.publisher.0
+                )));
+            }
             if tensor.shape.len() != tensor.strides.len() {
                 return Err(invalid(&format!("{} has one stride per axis", tensor.name)));
             }
@@ -2042,8 +2065,9 @@ impl Server {
 
     /// Refuses a put whose new device storages would take a quota of the
     /// holder's deployment past its quota. A storage is new when a tensor
-    /// the put creates lies in it; a read-only tensor already retained adds
-    /// the caller's scope to its storage and no storage.
+    /// the put creates lies in it, or one that takes the place of a tensor
+    /// the caller does not see; a read-only tensor already retained that the
+    /// caller sees adds the caller's scope to its storage and no storage.
     fn admit_storages(
         &self,
         holder: &Holder,
@@ -2056,7 +2080,11 @@ impl Server {
                 let location = storages
                     .get(tensor.storage as usize)
                     .map(|storage| storage.location);
-                location.is_none_or(|location| !self.tensors.contains_key(&(tensor.key, location)))
+                location.is_none_or(|location| {
+                    self.tensors
+                        .get(&(tensor.key, location))
+                        .is_none_or(|existing| !self.sees(holder, existing))
+                })
             })
             .map(|tensor| tensor.storage as usize)
             .collect();
@@ -2640,12 +2668,15 @@ fn invalid(message: &str) -> (ErrorKind, String) {
 }
 
 fn stale(holder: &Holder) -> (ErrorKind, String) {
+    stale_claim(holder.pid, &holder.scope)
+}
+
+/// The refusal of a request of process `pid` of `scope`, whose claim is not its deployment's
+/// current one.
+pub(crate) fn stale_claim(pid: i32, scope: &Scope) -> (ErrorKind, String) {
     (
         ErrorKind::Invalid,
-        format!(
-            "process {} of {} belongs to a previous head of its deployment",
-            holder.pid, holder.scope
-        ),
+        format!("process {pid} of {scope} belongs to a previous head of its deployment"),
     )
 }
 
