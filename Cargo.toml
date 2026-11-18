@@ -22,6 +22,8 @@ members = [
     "crates/processing/program",
     "crates/processing/testing",
     "crates/program",
+    "crates/registry",
+    "crates/registry/tests/deployment",
     "crates/program/testing",
     "crates/program/tests/programs/chunk",
     "crates/program/tests/programs/fastest",
@@ -115,6 +117,7 @@ processing = { path = "crates/processing" }
 processing-testing = { path = "crates/processing/testing" }
 program = { path = "crates/program" }
 program-testing = { path = "crates/program/testing" }
+registry = { path = "crates/registry" }
 build-server = { path = "crates/build-server" }
 proto = { path = "crates/proto" }
 proto-derive = { path = "crates/proto/derive" }

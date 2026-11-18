@@ -1,0 +1,23 @@
+[package]
+name = "registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The core's one mechanism: a deployment's module in wasmtime instances, its registry of implementations resolved by longest prefix, the handles a call lends, the switch of registries at a step boundary, and the spans of every call."
+
+[dependencies]
+postcard.workspace = true
+serde.workspace = true
+# The interface crate: the byte layout at the module boundary (`uniserve::abi`) and the types
+# whose messages cross it.
+uniserve.workspace = true
+# The runtime of the deployment's module: compiles it, meters each call's fuel, bounds its
+# memory, links the base's functions. No WASI: a package reaches nothing but the base.
+wasmtime.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
