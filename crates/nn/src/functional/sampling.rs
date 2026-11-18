@@ -37,10 +37,9 @@
 use ops::Operand;
 use ops::norm::{Softmax, SoftmaxArgs, SoftmaxDescriptor};
 use ops::sampler::{
-    ArgMax, ArgMaxArgs, ArgMaxDescriptor, INDEX, LogSoftmax, LogSoftmaxArgs, LogSoftmaxDescriptor,
-    LogitsShape, LogprobArgs, LogprobDescriptor, LogprobGather, SamplingArgs, SamplingDescriptor,
-    SamplingFromLogits, ShapeArgs, ShapeDescriptor, TopK, TopKArgs, TopKDescriptor, TopLogprobs,
-    TopLogprobsArgs, TopLogprobsDescriptor, ban_words, top_k_workspace,
+    ArgMax, ArgMaxArgs, INDEX, LogSoftmax, LogSoftmaxArgs, LogitsShape, LogprobArgs, LogprobGather,
+    SamplingArgs, SamplingFromLogits, ShapeArgs, TopK, TopKArgs, TopLogprobs, TopLogprobsArgs,
+    ban_words, top_k_workspace, top_logprobs_chunks,
 };
 use proto::module::sampler::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K, TOP_P};
 use tensor::{D, DType, Device, Tensor};
@@ -925,7 +924,6 @@ struct LogSoftmaxCall<'t> {
     logits: &'t Tensor,
     rows: usize,
     width: usize,
-    columns: u32,
 }
 
 impl LogSoftmaxCall<'_> {
@@ -954,17 +952,14 @@ impl Fused for LogSoftmaxCall<'_> {
             logits,
             rows,
             width,
-            columns,
+            ..
         } = self;
 
         let out = ops::empty((rows, width), DType::F32)?;
-        ops::launch::<LogSoftmax>(
-            &LogSoftmaxDescriptor::new(logits.dtype(), columns),
-            LogSoftmaxArgs {
-                x: ops::operand(logits)?,
-                out: ops::operand(&out)?,
-            },
-        )?;
+        ops::call::<LogSoftmax>(LogSoftmaxArgs {
+            x: ops::operand(logits)?,
+            out: ops::operand(&out)?,
+        })?;
         Ok(out)
     }
 }
@@ -1269,12 +1264,12 @@ mod tests {
         static NEXT: AtomicU64 = AtomicU64::new(1 << 40);
         let address = NEXT.fetch_add(1 << 28, Ordering::Relaxed);
 
-        nn_testing::forward::install_kernels();
         ops::retained(address, shape, dtype, &ops::meta()).unwrap()
     }
 
     /// Runs `forward` under a meta context of the built-in kernels while it records, and returns
     /// what it returned with the launch table as `(operator, path)` in launch order: the path each
+        nn_testing::forward::install_kernels();
     /// call's kernel is registered at.
     fn recorded<T>(
         forward: impl FnOnce() -> Result<T>,
