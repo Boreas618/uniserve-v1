@@ -221,9 +221,11 @@ pub(crate) fn load(
     instance.host_mut().end_lending();
 
     Ok(Arc::new(PackageModel {
-        model: model.map_err(refused)?,
+        instance: Mutex::new((instance, model.map_err(refused)?)),
+        retired: Mutex::new(Vec::new()),
+        module: module.clone(),
+        root: checkpoint.root().to_path_buf(),
         architecture: architecture.to_owned(),
-        instance: Mutex::new(instance),
         hidden: table.get(1).copied().unwrap_or(0) as u32,
         vocabulary: vocabulary as u32,
         dtype,
@@ -321,11 +323,20 @@ fn cache(
 }
 
 /// A model package's model on a rank, as the causal runner computes with it.
+///
+/// The model's instance is soft state (`specs/design.md` §2.2): a trap ends it, and the base
+/// loads the same package again in a new instance and opens the model there over the tensors
+/// the first `open` read, which the host keeps, so nothing is read again and the requests'
+/// contexts, which the base holds, stay as they are (§8.4).
 struct PackageModel {
-    /// The model's instance, whose calls run one at a time.
-    instance: Mutex<Instance<TensorHost>>,
-    /// The opened model's handle in the instance.
-    model: u64,
+    /// The model's instance, whose calls run one at a time, and the opened model's handle in it.
+    instance: Mutex<(Instance<TensorHost>, u64)>,
+    /// The instances traps ended, kept for the device tensors their `open` made: the graphs
+    /// captured before a trap address them.
+    retired: Mutex<Vec<Instance<TensorHost>>>,
+    /// The deployment's module and the checkpoint's directory, to load the model again from.
+    module: Module,
+    root: PathBuf,
     architecture: String,
     hidden: u32,
     vocabulary: u32,
@@ -335,6 +346,11 @@ struct PackageModel {
 
 impl PackageModel {
     /// One forward of the model over `batch`: the last hidden states and each row's token.
+    ///
+    /// When the package traps, its instance is loaded again ([`PackageModel::reload`]) and the
+    /// forward runs once more in the new one if the trapped call launched no kernel, so that it
+    /// left nothing on the stream; otherwise the step fails with the trap, and the next call
+    /// runs in the new instance.
     fn forward(
         &self,
         batch: &TokenBatch,
@@ -343,8 +359,53 @@ impl PackageModel {
         cache: &[KvCache],
         select: &mut Select<'_>,
     ) -> nn::Result<(Tensor, Tensor)> {
-        let mut instance = lock(&self.instance);
+        let mut loaded = lock(&self.instance);
+        let first = self.attempt(&mut loaded, (batch, ids, sampling, cache), select);
+        let (instance, _) = &*loaded;
+        let Some(trap) = instance.ended().map(str::to_owned) else {
+            return first;
+        };
+        let launched = instance.host().launched;
+        self.reload(&mut loaded)?;
+        tracing::warn!(
+            architecture = %self.architecture,
+            %trap,
+            launched,
+            "the model package trapped and was loaded again"
+        );
+        if launched > 0 {
+            return first;
+        }
+        self.attempt(&mut loaded, (batch, ids, sampling, cache), select)
+    }
 
+    /// Loads the model's package again in a new instance after a trap ended the serving one,
+    /// and opens the model there over what the earlier host read.
+    fn reload(&self, loaded: &mut (Instance<TensorHost>, u64)) -> nn::Result<()> {
+        let opened = loaded.0.host_mut().take_opened();
+        let mut instance = Instance::new(
+            &self.module,
+            TensorHost::reopened(self.root.clone(), opened),
+            Budget::MODEL,
+        )
+        .map_err(refused)?;
+        let model = instance
+            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(1u32, WHOLE))
+            .map_err(refused);
+        instance.host_mut().end_lending();
+        let (ended, _) = std::mem::replace(loaded, (instance, model?));
+        lock(&self.retired).push(ended);
+        Ok(())
+    }
+
+    /// One forward in the instance `loaded`.
+    fn attempt(
+        &self,
+        loaded: &mut (Instance<TensorHost>, u64),
+        (batch, ids, sampling, cache): (&TokenBatch, &Tensor, &Tensor, &[KvCache]),
+        select: &mut Select<'_>,
+    ) -> nn::Result<(Tensor, Tensor)> {
+        let (instance, model) = (&mut loaded.0, loaded.1);
         let host = instance.host_mut();
         let inputs = [
             host.lend(ids.clone()),
@@ -368,7 +429,7 @@ impl PackageModel {
             MODEL,
             &self.architecture,
             FORWARD,
-            &(self.model, "forward", 0u32, inputs, contexts),
+            &(model, "forward", 0u32, inputs, contexts),
         );
         let host = instance.host_mut();
         let outputs = forward.map_err(refused).and_then(|outputs| {
