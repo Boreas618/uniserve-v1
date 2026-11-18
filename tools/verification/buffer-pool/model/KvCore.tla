@@ -32,7 +32,8 @@ CONSTANTS
     \* @type: Set(Str);
     Owners,      \* owner identifiers; the buffer pool takes each once
     \* @type: Set(Str);
-    Groups,      \* worker groups, each of one engine epoch
+    Groups,      \* worker groups, each of one engine epoch (any number: the Rust pool's
+                 \* bound of 64 a session is checked by `Open`, outside the model)
     \* @type: Set(Str);
     Positions,   \* the positions of an owner's table
     \* @type: Set(Str);
@@ -1333,7 +1334,12 @@ Shrink(u) ==
 
 (* `Resize`, a grow: a unit joins its region. R10: a device unit's memory  *)
 (* has left every other region. No other region occupies the memory of a   *)
-(* slot row or of a host unit, so neither has a chunk.                     *)
+(* slot row or of a host unit, so neither has a chunk. The Rust pool grows *)
+(* a region a free range at a time (`Region::grow` takes the leading units *)
+(* of an outside run that one free range of the quota holds whole, lowest  *)
+(* first, and stops at the first unit none holds whole): one such grow is  *)
+(* as many `Grow` steps, one per unit in its order, each of whose states   *)
+(* is a state of this model.                                               *)
 Grow(u) ==
     /\ u \in Movable \ member
     /\ On("R10") /\ u \in Units => \A v \in member \cap Units : UnitChunk[v] # UnitChunk[u]
