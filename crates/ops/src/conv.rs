@@ -25,7 +25,7 @@ use tensor::DType;
 use crate::abi::{self, MESSAGE};
 use crate::descriptor::Key;
 use crate::frame::is_channels_last;
-use crate::kernel::{Kernel, NativeCall};
+use crate::kernel::{Image, NativeCall};
 use crate::operand::Operand;
 use crate::strided;
 use crate::tolerance::Tolerance;
@@ -387,7 +387,7 @@ impl Op for Conv {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,

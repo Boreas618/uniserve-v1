@@ -22,7 +22,7 @@ use tensor::DType;
 
 use crate::abi;
 use crate::descriptor::{Float, Key};
-use crate::kernel::{Arguments, Kernel, LaunchGrid};
+use crate::kernel::{Arguments, Image, LaunchGrid};
 use crate::launch::PDL;
 use crate::operand::Operand;
 use crate::tolerance::Tolerance;
@@ -307,7 +307,7 @@ impl Op for RotaryFactors {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -580,7 +580,7 @@ fn check_strided(
 
 /// The launch of the strided form: one program per block of tokens of one head.
 fn launch_strided(
-    kernel: &Kernel,
+    kernel: &Image,
     descriptor: &QkNormRopeDescriptor,
     args: QkNormRopeArgs,
     tokens: u64,
@@ -742,7 +742,7 @@ impl Op for QkNormRope {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -953,7 +953,7 @@ impl Op for RopeApply {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,

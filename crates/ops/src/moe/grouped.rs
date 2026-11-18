@@ -43,7 +43,7 @@ use crate::abi::{self, MESSAGE};
 use crate::activation::Activation;
 use crate::descriptor::Key;
 use crate::fp4::{ScaleLayout, ValueLayout};
-use crate::kernel::{Kernel, NativeCall};
+use crate::kernel::{Image, NativeCall};
 use crate::operand::Operand;
 use crate::tolerance::{self, Tolerance};
 use crate::{Error, Op, Result, Twins};
@@ -324,7 +324,7 @@ impl Op for GatherGemm {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -467,7 +467,7 @@ impl Op for RouteGemm {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -1120,7 +1120,7 @@ impl Op for GatherGemmNvfp4 {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -1613,7 +1613,7 @@ impl Op for RouteGemmNvfp4 {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,

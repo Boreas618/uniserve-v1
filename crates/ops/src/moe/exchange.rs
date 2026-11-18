@@ -44,7 +44,7 @@ use tensor::DType;
 use crate::abi::{self, MESSAGE};
 use crate::descriptor::Key;
 use crate::fp4::{ScaleLayout, ValueLayout};
-use crate::kernel::{Kernel, NativeCall};
+use crate::kernel::{Image, NativeCall};
 use crate::operand::Operand;
 use crate::tolerance::Tolerance;
 use crate::{Error, Op, Result, Twins};
@@ -501,7 +501,7 @@ pub struct TransportViews {
 /// unreleased leaves those to the process's exit.
 pub struct Transport {
     /// Keeps the module loaded while the handle lives.
-    _kernel: Arc<Kernel>,
+    _kernel: Arc<Image>,
     call: Lifecycle,
     step: LifecycleEntry,
     info: InfoEntry,
@@ -522,7 +522,7 @@ impl Transport {
     /// the group through it. Every rank of the group calls this at the same point of its startup,
     /// each on its own thread, because `create` blocks until the ranks have met.
     pub fn create(
-        kernel: Arc<Kernel>,
+        kernel: Arc<Image>,
         group: *const HostGroup,
         shape: TransportShape,
         stream: &Stream,
@@ -600,7 +600,7 @@ impl Transport {
     ///
     /// A module that exports no footprint entry, the package's refusal of the shape, or a
     /// negative statement.
-    pub fn footprint(kernel: &Kernel, shape: &TransportShape) -> Result<u64> {
+    pub fn footprint(kernel: &Image, shape: &TransportShape) -> Result<u64> {
         // SAFETY: the symbol is the package's entry of the signature the header declares for it.
         let footprint = unsafe {
             kernel.native_symbol::<FootprintEntry>("uniserve_expert_exchange_footprint")?
@@ -768,7 +768,7 @@ impl Op for ExpertExchange {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,

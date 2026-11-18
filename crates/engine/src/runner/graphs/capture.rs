@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use ops::breaks::HostWork;
-use ops::{Generation, Kernel};
+use ops::{Generation, Image};
 use platform::{Capture, CaptureMode, Graph, GraphExec, GraphNodeKind, Stream};
 
 use crate::worker::{Error, Result};
@@ -132,7 +132,7 @@ impl Recording {
     /// # Errors
     ///
     /// When the driver refuses an instantiation or a template's nodes cannot be read.
-    pub(crate) fn instantiate(self, kernels: Vec<Arc<Kernel>>) -> Result<Executable> {
+    pub(crate) fn instantiate(self, kernels: Vec<Arc<Image>>) -> Result<Executable> {
         // Read before the segments are instantiated, so that a renewal declared meanwhile
         // leaves the executable stale rather than counted current.
         let renewals = crate::profiling::graph_renewals();
@@ -178,7 +178,7 @@ pub(crate) struct Executable {
     segments: Vec<Segment>,
     /// Every kernel the segments call, held so none is unloaded while the executable can be
     /// launched.
-    _kernels: Vec<Arc<Kernel>>,
+    _kernels: Vec<Arc<Image>>,
     /// The kernel nodes one replay launches, over every segment: what a replay adds to the
     /// device's count of kernel launches.
     kernel_nodes: u64,
@@ -269,8 +269,8 @@ impl Executable {
 pub(crate) fn kernels_of(
     generation: &Generation,
     table: &[(&'static str, String, String)],
-) -> Result<Vec<Arc<Kernel>>> {
-    let mut held: Vec<Arc<Kernel>> = Vec::new();
+) -> Result<Vec<Arc<Image>>> {
+    let mut held: Vec<Arc<Image>> = Vec::new();
 
     for (operator, key, _) in table {
         if *operator == ops::breaks::BREAK {

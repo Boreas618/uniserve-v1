@@ -26,7 +26,7 @@ use tensor::DType;
 
 use crate::abi;
 use crate::descriptor::{Float, Key, row_tile};
-use crate::kernel::{Arguments, Kernel, LaunchGrid};
+use crate::kernel::{Arguments, Image, LaunchGrid};
 use crate::launch::PDL;
 use crate::operand::Operand;
 use crate::tolerance::{self, Tolerance};
@@ -111,7 +111,7 @@ impl Op for VsaZeroPadding {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -221,7 +221,7 @@ impl Op for VsaAddGatedTiles {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -453,7 +453,7 @@ impl Op for VsaComposeGatedRows {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -687,7 +687,7 @@ impl Op for VsaSelectTiles {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         _descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -970,7 +970,7 @@ impl Op for VsaPrepareTiles {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -1300,7 +1300,7 @@ impl Op for VsaScores {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -1565,7 +1565,7 @@ impl Op for VsaCompressPooled {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,

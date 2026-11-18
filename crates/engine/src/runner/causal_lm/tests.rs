@@ -1811,7 +1811,7 @@ fn a_paired_forward_is_prepared_over_a_scratch_set_the_cache_lends() {
 /// One entry of `kernel` for every key of `keys`.
 fn entries<'a>(
     keys: impl IntoIterator<Item = &'a (&'static str, String)>,
-    kernel: &Arc<ops::Kernel>,
+    kernel: &Arc<ops::Image>,
 ) -> Vec<ops::KernelEntry> {
     keys.into_iter()
         .map(|(operator, key)| ops::KernelEntry::keyed(operator, key.clone(), Arc::clone(kernel)))

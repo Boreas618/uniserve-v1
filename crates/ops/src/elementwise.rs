@@ -67,7 +67,7 @@ use tensor::DType;
 
 use crate::abi;
 use crate::descriptor::{self, Key};
-use crate::kernel::{Arguments, Kernel, LaunchGrid};
+use crate::kernel::{Arguments, Image, LaunchGrid};
 use crate::operand::Operand;
 use crate::strided;
 use crate::tolerance::{self, Tolerance};
@@ -329,7 +329,7 @@ impl Op for ElementwiseUnary {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -592,7 +592,7 @@ impl Op for ElementwiseBinary {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -744,7 +744,7 @@ impl Op for ElementwiseWhere {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,

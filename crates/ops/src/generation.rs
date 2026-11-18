@@ -3,7 +3,7 @@
 //! A runner holds the generation it is serving and, during a generation update, the one it is
 //! switching to. A generation is immutable: a switchover builds the
 //! next one from the current one plus the kernels of the operators whose program changed, so every
-//! operator whose program did not change keeps its `Arc<Kernel>` — the same loaded module, not a
+//! operator whose program did not change keeps its `Arc<Image>` — the same loaded module, not a
 //! second copy — and the modules of a replaced generation unload when the last `Arc` to them drops.
 //!
 //! A generation is keyed by (operator name, descriptor key). The operator name is the crate-level
@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::descriptor;
-use crate::kernel::Kernel;
+use crate::kernel::Image;
 use crate::{Error, Op, Result};
 
 /// One kernel of a generation: which operator and descriptor it was compiled for.
@@ -25,12 +25,12 @@ pub struct KernelEntry {
     /// The descriptor key the module was compiled for.
     pub descriptor: String,
     /// The loaded kernel.
-    pub kernel: Arc<Kernel>,
+    pub kernel: Arc<Image>,
 }
 
 impl KernelEntry {
     /// The kernel of `operator` for an already-formatted key.
-    pub fn keyed(operator: &'static str, key: impl Into<String>, kernel: Arc<Kernel>) -> Self {
+    pub fn keyed(operator: &'static str, key: impl Into<String>, kernel: Arc<Image>) -> Self {
         Self {
             operator,
             descriptor: key.into(),
@@ -45,7 +45,7 @@ impl KernelEntry {
 /// and hands it to the runner at a batch boundary.
 pub struct Generation {
     number: u64,
-    kernels: HashMap<(&'static str, String), Arc<Kernel>>,
+    kernels: HashMap<(&'static str, String), Arc<Image>>,
 }
 
 impl Generation {
@@ -54,7 +54,7 @@ impl Generation {
     /// A later entry for the same (operator, descriptor) replaces an earlier one, so a package that
     /// resolves the same descriptor twice cannot leave a generation with two kernels for it.
     pub fn new(number: u64, kernels: impl IntoIterator<Item = KernelEntry>) -> Self {
-        let mut map: HashMap<(&'static str, String), Arc<Kernel>> = HashMap::new();
+        let mut map: HashMap<(&'static str, String), Arc<Image>> = HashMap::new();
         for entry in kernels {
             map.insert((entry.operator, entry.descriptor), entry.kernel);
         }
@@ -70,7 +70,7 @@ impl Generation {
     }
 
     /// The kernel of `operator` for `key`.
-    pub fn kernel(&self, operator: &'static str, key: &str) -> Result<&Arc<Kernel>> {
+    pub fn kernel(&self, operator: &'static str, key: &str) -> Result<&Arc<Image>> {
         self.kernels
             .get(&(operator, key.to_owned()))
             .ok_or_else(|| Error::MissingKernel {
@@ -84,7 +84,7 @@ impl Generation {
     ///
     /// This is the call every operator's launch makes, and the only way a launch reaches a kernel:
     /// which program fills the operator is the epoch record's decision, not the launch code's.
-    pub fn op<O: Op>(&self, descriptor: &O::Descriptor) -> Result<&Arc<Kernel>> {
+    pub fn op<O: Op>(&self, descriptor: &O::Descriptor) -> Result<&Arc<Image>> {
         let key = descriptor::key(descriptor);
         self.kernel(O::NAME, &key)
     }
@@ -109,7 +109,7 @@ impl Generation {
     ///
     /// An operator whose program changed is named once and its whole set of descriptors is given:
     /// descriptors it no longer has are gone, so a generation never holds a stale kernel for an
-    /// operator that was re-resolved. Every other operator keeps its `Arc<Kernel>`, so its module
+    /// operator that was re-resolved. Every other operator keeps its `Arc<Image>`, so its module
     /// stays loaded across the update.
     pub fn replace(
         &self,
@@ -118,7 +118,7 @@ impl Generation {
     ) -> Generation {
         let replacements: Vec<KernelEntry> = replacements.into_iter().collect();
         let replaced: Vec<&'static str> = replacements.iter().map(|entry| entry.operator).collect();
-        let mut kernels: HashMap<(&'static str, String), Arc<Kernel>> = self
+        let mut kernels: HashMap<(&'static str, String), Arc<Image>> = self
             .kernels
             .iter()
             .filter(|((operator, _), _)| !replaced.contains(operator))
@@ -145,7 +145,7 @@ impl Generation {
     }
 
     /// Every kernel of the generation, as (operator, descriptor key, kernel).
-    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &str, &Arc<Kernel>)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &str, &Arc<Image>)> {
         self.kernels
             .iter()
             .map(|((operator, descriptor), kernel)| (*operator, descriptor.as_str(), kernel))

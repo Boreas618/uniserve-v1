@@ -81,7 +81,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crossbeam_channel::Sender;
-use ops::{Arguments, Kernel, KernelEntry, LaunchGrid};
+use ops::{Arguments, Image, KernelEntry, LaunchGrid};
 use platform::{DeviceAllocation, DeviceId, DevicePtr, PinnedBuffer, Stream};
 use proto::config::ProfilingConfig;
 use proto::histogram::Histogram;
@@ -183,8 +183,8 @@ struct Launched {
 
 /// The `range_marker` package's two kernels, loaded on one device.
 struct Kernels {
-    stamp: Arc<Kernel>,
-    clock: Arc<Kernel>,
+    stamp: Arc<Image>,
+    clock: Arc<Image>,
 }
 
 impl Kernels {

@@ -13,7 +13,7 @@
 //! type with a name, a descriptor, and an argument struct; a kernel package — a Triton package, a
 //! CuTe DSL package, a CUDA C++ package or a native library — fills that operator, and
 //! `uniserve engine` resolves the programs the epoch record names and hands the modules to
-//! [`Kernel`]. `ops` depends on `platform`, which makes every driver call, on the module
+//! [`Image`]. `ops` depends on `platform`, which makes every driver call, on the module
 //! vocabulary of `proto` (operator names and phases) and on the tensor library, whose device
 //! backend it is and whose element type an operand carries, with the number and spelling in the
 //! package ABI [`abi`] states. It owns no model and knows no layer.
@@ -213,7 +213,7 @@ pub use fp4::{Nvfp4Gemm, Nvfp4Quantize, ScaleLayout};
 pub use generation::{Generation, KernelEntry};
 pub use install::{LOAD_ENTRY, Module, install};
 pub use kernel::{
-    Arguments, CubinMetadata, Entry, Kernel, LaunchGrid, LoadCall, NativeCall, NativeEntry,
+    Arguments, CubinMetadata, Entry, Image, LaunchGrid, LoadCall, NativeCall, NativeEntry,
 };
 pub use launch::launch;
 pub use op::{Call, Checked, Op, Route};

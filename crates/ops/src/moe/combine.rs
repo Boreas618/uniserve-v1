@@ -25,7 +25,7 @@ use tensor::DType;
 
 use crate::abi::{self, MESSAGE};
 use crate::descriptor::Key;
-use crate::kernel::{Kernel, NativeCall};
+use crate::kernel::{Image, NativeCall};
 use crate::operand::Operand;
 use crate::tolerance::Tolerance;
 use crate::{Error, Op, Result, Twins};
@@ -192,7 +192,7 @@ impl Op for MoeUnpermute {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,

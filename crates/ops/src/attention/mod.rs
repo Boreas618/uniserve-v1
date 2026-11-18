@@ -100,7 +100,7 @@ use tensor::{DType, Device};
 
 use crate::abi::{self, MESSAGE};
 use crate::descriptor::Key;
-use crate::kernel::{Arguments, Kernel, LaunchGrid, NativeCall};
+use crate::kernel::{Arguments, Image, LaunchGrid, NativeCall};
 use crate::operand::Operand;
 use crate::tolerance::{self, Tolerance};
 use crate::{Error, Op, Result, Twins};
@@ -654,7 +654,7 @@ impl Op for PagedAttention {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
@@ -963,7 +963,7 @@ impl PagedAttention {
     /// that resolved the wrong program is a launch error rather than plausible attention.
     #[allow(clippy::too_many_arguments)]
     fn launch_program(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Descriptor,
         args: &Args,
         launch: PagedLaunch,

@@ -1,7 +1,7 @@
 //! Loaded kernels, their metadata, and the launch of a resolved kernel or the call of a native
 //! entry, which [`launch()`](crate::launch()) dispatches and `platform` issues to the driver.
 //!
-//! A [`Kernel`] is a module that has been loaded: a cubin loaded into a device's context, or a
+//! An [`Image`] is a module that has been loaded: a cubin loaded into a device's context, or a
 //! native library opened with the C entry it declares. A
 //! [`Generation`](crate::Generation) holds one per (operator name, descriptor key) and is immutable
 //! once built, so a kernel stays loaded exactly as long as a generation or a captured graph holds
@@ -652,7 +652,7 @@ impl NativeEntry {
 }
 
 /// A module loaded and ready to launch.
-pub enum Kernel {
+pub enum Image {
     /// A cubin loaded into a device's primary context, launched with its own metadata.
     Cubin {
         /// The loaded library; the kernel stays loadable while this is held.
@@ -671,7 +671,7 @@ pub enum Kernel {
     },
 }
 
-impl Kernel {
+impl Image {
     /// Load a cubin, fatbin or PTX image on `device` and resolve the kernel its metadata names.
     ///
     /// A module whose metadata declares more dynamic shared memory than a block may use without
@@ -882,15 +882,15 @@ impl Kernel {
     }
 }
 
-impl std::fmt::Debug for Kernel {
+impl std::fmt::Debug for Image {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cubin { metadata, .. } => formatter
-                .debug_struct("Kernel::Cubin")
+                .debug_struct("Image::Cubin")
                 .field("metadata", metadata)
                 .finish_non_exhaustive(),
             Self::Native { entry, .. } => formatter
-                .debug_struct("Kernel::Native")
+                .debug_struct("Image::Native")
                 .field("entry", &entry.name())
                 .finish_non_exhaustive(),
         }
@@ -899,7 +899,7 @@ impl std::fmt::Debug for Kernel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arguments, CubinMetadata, DevicePtr, Kernel, NativeLibrary};
+    use super::{Arguments, CubinMetadata, DevicePtr, Image, NativeLibrary};
     use crate::Error;
 
     /// A metadata record of `_kernel` taking `signature` (a JSON object, in parameter order) and
@@ -1140,7 +1140,7 @@ mod tests {
     #[test]
     fn a_load_entry_s_refusal_refuses_the_module() {
         let library = NativeLibrary::open("libc.so.6").expect("the C library loads");
-        let kernel = Kernel::load_native(library, "getpid").expect("the entry resolves");
+        let kernel = Image::load_native(library, "getpid").expect("the entry resolves");
         let refused = kernel
             .load_directory("getpid", std::path::Path::new("/module"))
             .unwrap_err();

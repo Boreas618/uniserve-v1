@@ -28,9 +28,9 @@ pub const LONG: Duration = Duration::from_secs(60);
 ///
 /// When the process's C library cannot be opened by its soname.
 #[expect(clippy::unwrap_used, reason = "test support fails the test that asks")]
-pub fn unlaunched_kernel() -> Arc<ops::Kernel> {
+pub fn unlaunched_kernel() -> Arc<ops::Image> {
     let library = platform::NativeLibrary::open("libc.so.6").unwrap();
-    Arc::new(ops::Kernel::load_native(library, "getpid").unwrap())
+    Arc::new(ops::Image::load_native(library, "getpid").unwrap())
 }
 
 /// The deployment [`launch`] serves, and the one a test's sessions are of.

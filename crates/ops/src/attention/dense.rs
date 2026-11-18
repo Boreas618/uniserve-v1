@@ -62,7 +62,7 @@ use platform::Stream;
 use super::{Mask, address, head_stride, row_stride, to_i64};
 use crate::abi::{self, MESSAGE};
 use crate::descriptor::Key;
-use crate::kernel::{Kernel, NativeCall};
+use crate::kernel::{Image, NativeCall};
 use crate::operand::Operand;
 use crate::tolerance::{self, Tolerance};
 use crate::{Error, Op, Result, Twins};
@@ -350,7 +350,7 @@ impl Op for DenseAttention {
     }
 
     fn launch(
-        kernel: &Kernel,
+        kernel: &Image,
         descriptor: &Self::Descriptor,
         args: Self::Args<'_>,
         stream: &Stream,
