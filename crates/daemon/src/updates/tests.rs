@@ -1200,7 +1200,6 @@ fn the_next_update_grows_the_serving_epoch_into_what_a_dropped_epochs_release_fr
     launch.epoch = NEXT;
     let mut switch = deployment.switch(vec![(launch, Vec::new())]);
     switch.epoch = NEXT;
-    switch.retire = deployment.updater.take_retire();
     let nodes = deployment.nodes(1);
     let update = deployment.epoch_over(2, nodes, switch, LONG);
     deployment
@@ -1751,7 +1750,7 @@ fn a_target_lost_while_preparing_abandons_the_update() {
     assert!(seen_at(&timeline, stopping(SPAWNED)) < seen_at(&timeline, retiring(HOST, TARGET)));
     assert!(seen_at(&timeline, retiring(HOST, TARGET)) < seen_at(&timeline, grow_to(PREVIOUS)));
     assert_eq!(names(&deployment.engines.received(PREVIOUS)), ["grow"]);
-    assert!(deployment.updater.take_retire().is_empty());
+    assert!(deployment.updater.retiring().is_empty());
 }
 
 /// A GPU's identity, as a target's ask for room names it.

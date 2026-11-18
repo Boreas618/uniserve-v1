@@ -194,7 +194,8 @@ pub(crate) struct EpochSwitch {
     /// The layouts the target replicas lay their device memory out in, one per replica: what
     /// stands for the targets before they started ([`drains_across`]).
     pub(crate) target_layouts: Vec<proto::config::Layout>,
-    /// Epochs an earlier update dropped whose storage the next claim retires.
+    /// Epochs an earlier update dropped whose storage the next claim retires: the updater hands
+    /// them over when it applies the update ([`Update::take_retire`]).
     pub(crate) retire: Vec<u64>,
     /// The serving engines of the replicas the update leaves as they are, which go on serving
     /// their epochs through it: a claim of an epoch they execute keeps their scopes, and the
@@ -474,6 +475,14 @@ impl Update {
         }
     }
 
+    /// Hands the epoch form the epochs earlier updates dropped, `retire`, for its first claim to
+    /// retire; the generation form claims nothing and leaves them.
+    pub(crate) fn take_retire(&mut self, retire: &mut Vec<u64>) {
+        if let Form::Epoch(trial) = &mut self.form {
+            trial.switch.retire.append(retire);
+        }
+    }
+
     /// Epochs this update dropped whose storage a later claim retires.
     pub(crate) fn retire(&self) -> &[u64] {
         match &self.form {
@@ -527,6 +536,113 @@ impl Update {
             );
             self.abandon(processes, Failure::new(FailureKind::PrepareFailed, reason));
         }
+    }
+
+    /// The update in the terms of the convergence model (`tools/verification/convergence`, the
+    /// record `u` of `Updater.tla`): its phase and decisions, its serving engines and, for the
+    /// epoch form, its targets as spawned and the sets of engines each step waits for, as indices
+    /// from 1 into those sequences.
+    pub(crate) fn model(&self) -> serde_json::Value {
+        use super::trace::{name_of, scopes};
+        use serde_json::json;
+
+        let node = |node: &Node| {
+            json!({
+                "launch": node.launch, "host": node.host, "head": node.head,
+                "layout": name_of(&node.layout), "epoch": node.epoch, "scopes": scopes(&node.scopes),
+                "gen": node.generation.unwrap_or(0),
+                "shares": match node.shares {
+                    None => "none",
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                },
+            })
+        };
+        let nodes = |nodes: &[Node]| nodes.iter().map(node).collect::<Vec<_>>();
+        let indices = |set: &BTreeSet<usize>| set.iter().map(|index| index + 1).collect::<Vec<_>>();
+        let mut model = json!({
+            "n": self.number,
+            "form": match self.form {
+                Form::Generation => "generation",
+                Form::Epoch(_) => "epoch",
+            },
+            "digest": super::target_digest(&self.target),
+            "se": self.serving.number(),
+            "phase": self.phase.name(),
+            "back": self.back,
+            "failed": self.failure.is_some(),
+            "commitAsked": self.commit_asked,
+            "rollbackAsked": self.rollback_asked.is_some(),
+            "trialBegan": self.trial_began.is_some(),
+            "switchBegan": self.switch_began.is_some(),
+            "nodes": nodes(&self.nodes),
+            "acked": indices(&self.acknowledged),
+            "tmods": name_of(&(&self.target.modules.kernels, &self.target.modules.policy)),
+            "te": 0, "launches": [], "targets": [], "build": "", "parked": [], "tserving": [],
+            "draining": false, "drained": [], "tdraining": false, "tleft": [],
+            "prevStopped": false, "prevExited": [], "weightsKept": [], "relaunchDue": [],
+            "claimed": false, "keeps": "parked", "recompute": false, "complete": false,
+            "tlayouts": [], "retire": [], "bystanders": [],
+        });
+        if let (Form::Epoch(trial), Some(fields)) = (&self.form, model.as_object_mut()) {
+            let launches: Vec<serde_json::Value> = trial
+                .switch
+                .launches
+                .iter()
+                .map(|(launch, _)| {
+                    json!({
+                        "launch": launch.engine, "host": launch.host,
+                        "head": launch.world.as_ref().map_or(launch.engine, |world| world.scheduler),
+                        "layout": name_of(&launch.engine_config.layout()), "epoch": launch.epoch,
+                        "scopes": scopes(&crate::engine::control::host_scopes(
+                            &launch.engine_config,
+                            &launch.host,
+                        )),
+                    })
+                })
+                .collect();
+            let mut layouts: Vec<String> = trial.switch.target_layouts.iter().map(name_of).collect();
+            layouts.sort();
+            layouts.dedup();
+            let mut retire = trial.switch.retire.clone();
+            retire.sort_unstable();
+            retire.dedup();
+            let entries = [
+                ("te", json!(trial.switch.epoch)),
+                ("tmods", json!(name_of(&(&trial.switch.record.kernels, &trial.switch.record.policy)))),
+                ("launches", json!(launches)),
+                ("targets", json!(nodes(&trial.targets))),
+                ("build", json!(trial.build.clone().unwrap_or_default())),
+                ("parked", json!(indices(&trial.parked))),
+                ("tserving", json!(indices(&trial.serving))),
+                ("draining", json!(trial.draining)),
+                ("drained", json!(indices(&trial.drained))),
+                ("tdraining", json!(trial.targets_draining)),
+                ("tleft", json!(indices(&trial.target_left))),
+                ("prevStopped", json!(trial.previous_stopped)),
+                ("prevExited", json!(indices(&trial.previous_exited))),
+                ("weightsKept", json!(indices(&trial.weights_kept))),
+                ("relaunchDue", json!(indices(&trial.relaunch_due))),
+                ("claimed", json!(trial.claimed)),
+                (
+                    "keeps",
+                    json!(match trial.switch.keeps {
+                        PreviousEpoch::Parked => "parked",
+                        PreviousEpoch::Weights => "weights",
+                        PreviousEpoch::Host => "host",
+                    }),
+                ),
+                ("recompute", json!(trial.switch.recompute)),
+                ("complete", json!(trial.switch.complete)),
+                ("tlayouts", json!(layouts)),
+                ("retire", json!(retire)),
+                ("bystanders", json!(nodes(&trial.switch.bystanders))),
+            ];
+            for (field, value) in entries {
+                fields.insert(field.to_owned(), value);
+            }
+        }
+        model
     }
 
     /// The update as the operator reads it, without what its trial and transfers read.
@@ -824,10 +940,10 @@ impl Update {
         }
     }
 
-    /// Takes the engines' events and advances the update as they and the
-    /// phase allow.
-    pub(crate) fn advance(&mut self, processes: &mut Processes) {
-        for event in processes.events() {
+    /// Advances the update by the engines' `events`, which the updater took from `processes`
+    /// in one wake, as they and the phase allow; once the update ended the rest are read no more.
+    pub(crate) fn advance(&mut self, processes: &mut Processes, events: Vec<Event>) {
+        for event in events {
             if self.phase.ended() {
                 break;
             }
@@ -990,6 +1106,9 @@ impl Update {
                         Some((gpu, device.bytes))
                     })
                     .collect();
+                processes.note(|| {
+                    serde_json::json!({"k": "room_wanted", "launch": target.launch, "id": wanted.id})
+                });
                 self.room_wanted.push(RoomWanted {
                     update: self.number,
                     host: target.host.clone(),

@@ -180,6 +180,9 @@ pub(crate) struct Node {
     applying: tokio::sync::Mutex<()>,
     /// The modules each replica runs, as `uniserve_replica_module` last stated them.
     origins: Arc<crate::origins::Origins>,
+    /// The trace of convergence the deployment's `update_config.trace` names, opened once for the
+    /// node's life ([`Node::trace`]); `None` inside when it names none.
+    trace: std::sync::OnceLock<Option<Arc<crate::updates::trace::Trace>>>,
 }
 
 /// Why a change of the deployment did not converge, with the status its request is answered
@@ -255,6 +258,7 @@ pub(crate) async fn run(
         serving: Mutex::new(Serving::Idle),
         applying: tokio::sync::Mutex::new(()),
         origins: Arc::default(),
+        trace: std::sync::OnceLock::new(),
     });
 
     super::admin::serve(admin, node.admin_routes(), &node.shutdown);
@@ -354,6 +358,30 @@ pub(crate) async fn run(
 }
 
 impl Node {
+    /// The trace of convergence `config` names (`update_config.trace`), opened the first time a
+    /// configuration is read, after which the node's revisions record into it; a trace that does
+    /// not open is warned of and the node records nothing.
+    fn trace(&self, config: &Config) -> Option<Arc<crate::updates::trace::Trace>> {
+        self.trace
+            .get_or_init(|| {
+                let directory = config.update_config.trace.as_ref()?;
+                match crate::updates::trace::Trace::open(directory, &self.deployment) {
+                    Ok(trace) => {
+                        self.revisions.trace_to(Arc::clone(&trace));
+                        Some(trace)
+                    }
+                    Err(error) => {
+                        warn!(
+                            directory = %directory.display(),
+                            "the convergence trace did not open: {error}"
+                        );
+                        None
+                    }
+                }
+            })
+            .clone()
+    }
+
     fn set(&self, serving: Serving) {
         *service::lock(&self.serving) = serving;
     }
@@ -392,6 +420,7 @@ impl Node {
             return Ok(());
         }
         let began = Instant::now();
+        self.trace(&package.config);
         let current = self.revisions.current()?;
         let stored = current
             .map(|number| self.revisions.load(number))
@@ -403,6 +432,8 @@ impl Node {
                 revision = stored.record.revision,
                 "the package is the current revision, which starts as its apply fixed it"
             );
+            self.revisions
+                .started(stored.record.revision, stored.lock.is_some());
             return match Box::pin(self.bring(
                 &stored.package,
                 stored.record.revision,
@@ -459,6 +490,8 @@ impl Node {
                     revision = stored.record.revision,
                     "the package did not come up ({error:#}); the current revision starts"
                 );
+                self.revisions
+                    .started(stored.record.revision, stored.lock.is_some());
                 match Box::pin(self.bring(
                     &stored.package,
                     stored.record.revision,
@@ -696,6 +729,9 @@ impl Node {
             token,
             then,
         } = brought;
+        if let Some(trace) = self.trace(&config) {
+            leader.updates.trace_to(trace);
+        }
         let name = leader.served_model_name().to_string();
         let programs = Arc::clone(&self).run_programs(&leader);
         // The deployment's registration in Dynamo, when its package states one.

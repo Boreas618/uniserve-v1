@@ -919,7 +919,8 @@ impl Leader {
                 drain: Duration::from_secs_f64(options.drain_s),
                 complete: processes_otherwise,
                 target_layouts,
-                retire: self.updates.take_retire(),
+                // The updater hands over what earlier updates dropped when it applies this one.
+                retire: Vec::new(),
                 bystanders,
             },
             options.trial,
