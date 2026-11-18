@@ -153,18 +153,14 @@ pub type Kernels = BTreeMap<String, BTreeMap<String, Pin>>;
 /// The packages an epoch fills its operators with, by slot.
 pub type Packages = BTreeMap<ModuleSlot, PackageRevision>;
 
-/// The interface the engine package implements, as its packages are filed: the main process of an
-/// epoch, an executable the daemon starts.
-pub const ENGINE: &str = "engine";
-
 /// The interface every program package implements, as its packages are filed: a wasm32 program
 /// module of any kind (control, routing, KV, scheduling, processing), which states its kind in
 /// its own section (`scheduling::program::SECTION`). The release's programs are installed under
 /// their names; a policy package's own program crates under `programs.<dir>`.
 pub const PROGRAM: &str = "program";
 
-/// The key of the one module a package of the engine or a program builds: each fills a whole
-/// interface, not a set of kernel shapes.
+/// The key of the one module a program package builds: it fills a whole interface, not a set of
+/// kernel shapes.
 pub const SINGLE_KEY: &str = "default";
 
 /// A module set: for every interface a deployment uses, the package revision selected for it and
@@ -178,8 +174,6 @@ pub const SINGLE_KEY: &str = "default";
 #[serde_with::serde_as]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleSet {
-    /// The engine package: the executable the epoch's main processes run as.
-    pub engine: PackageRevision,
     /// The scheduling policy's package.
     pub policy: PackageRevision,
     /// The kernel packages. A slot of one descriptor key holds the package the deployment's
@@ -197,9 +191,8 @@ pub struct ModuleSet {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub programs: BTreeMap<String, Program>,
     /// The processing program the leader daemon serves the epoch's requests through
-    /// (`worker_config.processing`): the request side of the model families, fixed beside the
-    /// engine so an epoch's request side is built from the same tree as its engine. The engines'
-    /// wire form of the set leaves it out, so theirs states none.
+    /// (`worker_config.processing`): the request side of the model families. The engines' wire
+    /// form of the set leaves it out, so theirs states none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processing: Option<PackageRevision>,
 }
@@ -231,13 +224,9 @@ pub struct Program {
 ///
 /// The constants, [`ALL`](operator::ALL) and each operator's interface version
 /// ([`operator::version`]) are compiled from the vocabulary `src/module/operators.toml`
-/// (`build.rs`), the one statement of the names and versions. That file is also what an engine
-/// revision records at the Build Server as the operators it launches and the version of each
-/// one's interface (`operators` in `crates/engine/package.toml`): the daemon fixes an epoch's
-/// kernel packages over the vocabulary of the epoch's engine revision, never over this build's,
-/// so a daemon built before an operator existed fixes, pins and updates the packages of a later
-/// engine's operators, and fixes each operator's packages among the revisions of the version the
-/// engine revision launches.
+/// (`build.rs`), the one statement of the names and versions. The engines a daemon starts run its
+/// own build, so the daemon fixes an epoch's kernel packages over this vocabulary, each operator's
+/// among the package revisions of the version this build launches.
 pub mod operator {
     include!(concat!(env!("OUT_DIR"), "/operators.rs"));
 

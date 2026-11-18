@@ -1,6 +1,7 @@
 //! An engine's side of the process interface, which the tests drive a daemon with; the stand-in
-//! Build Server a daemon's node resolves its engines at; and the stand-in engines it starts, which
-//! are the test crate's `stand-in-engine` binary.
+//! Build Server a daemon's node prepares its epochs' modules at; and the stand-in engines it
+//! starts, which are the test crate's `stand-in-engine` binary, the image the tests' nodes run
+//! their engines from.
 
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -15,12 +16,12 @@ use proto::process::{
 };
 use service::Connection;
 
-/// The engine packages the stand-in engine (`tests/bin/stand_in_engine.rs`) stands for, by the
-/// backend a launch's module set names.
-pub(crate) mod package {
+/// The models the stand-in engine (`tests/bin/stand_in_engine.rs`) stands for an engine of, by
+/// the model a launch names.
+pub(crate) mod model {
     /// Exits with status 1, stating [`FAILURE`] as its exit reason.
     pub(crate) const FAILS: &str = "fails";
-    /// The error the [`FAILS`] package ends with.
+    /// The error the [`FAILS`] model ends with.
     pub(crate) const FAILURE: &str =
         "reading the launch at descriptor 3: unknown field `boundary_interval`";
     /// Exits with status 0.
@@ -53,6 +54,8 @@ pub(crate) fn single_node(
         join_timeout: daemon::JOIN_TIMEOUT,
         build_server: build_server.settings(),
         storage: storage::Settings::default(),
+        // Every engine the node starts is the stand-in engine, which the test crate built.
+        image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
     }
 }
 
@@ -240,11 +243,10 @@ impl Engine {
     }
 }
 
-/// The launch of a stand-in engine of package `package` as `rank` of `group`'s launch
-/// `generation` on `host`: an engine's launch, whose module set names the stand-in engine package
-/// the node resolves at its Build Server.
-pub(crate) fn launch(host: &str, group: &str, rank: u32, generation: u64, package: &str) -> Spawn {
-    let mut args = engine_args(package);
+/// The launch of a stand-in engine of model `model` as `rank` of `group`'s launch `generation`
+/// on `host`: an engine's launch, which names the model the stand-in stands for.
+pub(crate) fn launch(host: &str, group: &str, rank: u32, generation: u64, model: &str) -> Spawn {
+    let mut args = engine_args(model);
     args.engine = generation;
     Spawn {
         host: host.into(),
@@ -258,18 +260,17 @@ pub(crate) fn launch(host: &str, group: &str, rank: u32, generation: u64, packag
 
 /// The launch of a stand-in engine that runs until it is killed or its daemon ends.
 pub(crate) fn sleeper(host: &str, group: &str, rank: u32, generation: u64) -> Spawn {
-    launch(host, group, rank, generation, package::FOLLOWS_LIFELINE)
+    launch(host, group, rank, generation, model::FOLLOWS_LIFELINE)
 }
 
-/// The arguments of a stand-in engine of package `package`: a default deployment's engine
-/// configuration with a module set whose engine package is `package`.
-pub(crate) fn engine_args(package: &str) -> proto::config::EngineArgs {
-    let config = daemon::config::Config::default()
+/// The arguments of a stand-in engine of model `model`: a default deployment's engine
+/// configuration naming `model`.
+pub(crate) fn engine_args(model: &str) -> proto::config::EngineArgs {
+    let mut config = daemon::config::Config::default()
         .engine_config()
         .expect("the default configuration resolves");
-    let mut modules = module_set();
-    modules.engine.backend = package.to_owned();
-    proto::config::EngineArgs::new(config, modules)
+    model.clone_into(&mut config.model.model);
+    proto::config::EngineArgs::new(config, module_set())
 }
 
 /// A process a daemon started, observed through its pidfd, which names it whatever process
@@ -326,19 +327,15 @@ impl Process {
 }
 
 /// A stand-in for the deployment's Build Server on a node, which a daemon prepares an epoch's
-/// module set at and resolves its engines at: it serves `prepare` at its socket and answers every slot with
-/// the package revision the request fixed for it, raised by `raise`, as a Build Server that holds
-/// every module answers; and it resolves every engine package to the stand-in engine. Each
-/// connection is served on a thread of its own, as the Build Server serves them.
+/// module set at: it serves `prepare` at its socket and answers every slot with the package
+/// revision the request fixed for it, raised by `raise`, as a Build Server that holds every module
+/// answers. Each connection is served on a thread of its own, as the Build Server serves them.
 pub(crate) struct BuildServerStandIn {
     /// The node's runtime directory, which holds the deployment's directory and the socket.
     runtime: service::RuntimeDirectory,
     socket: PathBuf,
     /// One token per `prepare` that arrived.
     asked: Receiver<()>,
-    /// One token per engine package resolved: a node resolves it while it serves a spawn,
-    /// before it starts the process and answers.
-    resolved: Receiver<()>,
     /// One token lets one held `prepare` answer.
     release: Sender<()>,
 }
@@ -374,7 +371,6 @@ impl BuildServerStandIn {
             ))
             .unwrap();
         let (asked_sender, asked) = std::sync::mpsc::channel();
-        let (resolved_sender, resolved) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let released = Arc::new(Mutex::new(released));
         std::thread::spawn(move || {
@@ -384,14 +380,13 @@ impl BuildServerStandIn {
                     return;
                 };
                 let asked = asked_sender.clone();
-                let resolved = resolved_sender.clone();
                 let released = Arc::clone(&released);
                 std::thread::spawn(move || {
                     answer(
                         Connection::new(stream).unwrap(),
                         held,
                         raise,
-                        (&asked, &resolved),
+                        &asked,
                         &released,
                     );
                 });
@@ -401,7 +396,6 @@ impl BuildServerStandIn {
             runtime,
             socket,
             asked,
-            resolved,
             release,
         }
     }
@@ -428,11 +422,6 @@ impl BuildServerStandIn {
             .expect("the Build Server was asked to prepare");
     }
 
-    /// Waits until an engine package was resolved, for at most `timeout`; whether one was.
-    pub(crate) fn resolved(&self, timeout: std::time::Duration) -> bool {
-        self.resolved.recv_timeout(timeout).is_ok()
-    }
-
     /// Lets one held `prepare` answer.
     pub(crate) fn release(&self) {
         self.release.send(()).unwrap();
@@ -440,12 +429,12 @@ impl BuildServerStandIn {
 }
 
 /// Answers the one request a client of the stand-in Build Server sends on `connection`, with a
-/// token on `asked` for a `prepare` and on `resolved` once an engine package is resolved.
+/// token on `asked` for a `prepare`.
 fn answer(
     mut connection: Connection,
     held: bool,
     raise: u32,
-    (asked, resolved): (&Sender<()>, &Sender<()>),
+    asked: &Sender<()>,
     released: &Mutex<Receiver<()>>,
 ) {
     use build_server::protocol::wire;
@@ -454,71 +443,38 @@ fn answer(
     let Ok(request) = connection.recv_next::<wire::Request>() else {
         return;
     };
-    match request.request {
-        Some(wire::request::Request::Prepare(prepare)) => {
-            let _ = asked.send(());
-            if held && released.lock().unwrap().recv().is_err() {
-                return;
-            }
-            let packages = prepare
-                .packages
-                .into_iter()
-                .map(|requested| wire::SlotPackage {
-                    op: requested.op,
-                    key: requested.key,
-                    part: requested.part,
-                    package: match requested.selector {
-                        Some(wire::package_request::Selector::Package(mut revision)) => {
-                            revision.revision += raise;
-                            Some(revision)
-                        }
-                        _ => None,
-                    },
-                })
-                .collect();
-            let _ = connection.deliver(&wire::ServerMessage {
-                message: Some(wire::server_message::Message::Prepared(
-                    wire::PrepareResponse { packages },
-                )),
-            });
-        }
-        Some(wire::request::Request::Resolve(_)) => {
-            // Every engine package is the stand-in engine, which the test crate built.
-            let path = env!("CARGO_BIN_EXE_stand-in-engine");
-            let file = std::fs::File::open(path).unwrap();
-            let size = file.metadata().unwrap().len();
-            let name = "stand-in-engine".to_owned();
-            let response = wire::ServerMessage {
-                message: Some(wire::server_message::Message::Resolved(
-                    wire::ResolveResponse {
-                        form: wire::ModuleForm::Executable as i32,
-                        files: vec![wire::ModuleFile {
-                            name: name.clone(),
-                            size,
-                            path: path.to_owned(),
-                        }],
-                        entries: std::collections::HashMap::new(),
-                        metadata: String::new(),
-                        interface_version: proto::ENGINE_INTERFACE.newest(),
-                        interface_oldest: proto::ENGINE_INTERFACE.oldest(),
-                        executable: name,
-                        // The stand-in is no revision of a repository.
-                        commit: None,
-                        clean: false,
-                    },
-                )),
-            };
-            use std::os::fd::AsFd as _;
-            connection.send_with(&response, &[file.as_fd()]).unwrap();
-            connection.flush().unwrap();
-            let _ = resolved.send(());
-        }
-        _ => {}
+    let Some(wire::request::Request::Prepare(prepare)) = request.request else {
+        return;
+    };
+    let _ = asked.send(());
+    if held && released.lock().unwrap().recv().is_err() {
+        return;
     }
+    let packages = prepare
+        .packages
+        .into_iter()
+        .map(|requested| wire::SlotPackage {
+            op: requested.op,
+            key: requested.key,
+            part: requested.part,
+            package: match requested.selector {
+                Some(wire::package_request::Selector::Package(mut revision)) => {
+                    revision.revision += raise;
+                    Some(revision)
+                }
+                _ => None,
+            },
+        })
+        .collect();
+    let _ = connection.deliver(&wire::ServerMessage {
+        message: Some(wire::server_message::Message::Prepared(
+            wire::PrepareResponse { packages },
+        )),
+    });
 }
 
-/// The module set of an epoch: the engine package, a scheduling policy and one kernel package,
-/// each at a fixed revision.
+/// The module set of an epoch: a scheduling policy and one kernel package, each at a fixed
+/// revision.
 pub(crate) fn module_set() -> proto::module::ModuleSet {
     let package = |backend: &str, revision| proto::module::PackageRevision {
         backend: backend.to_owned(),
@@ -526,7 +482,6 @@ pub(crate) fn module_set() -> proto::module::ModuleSet {
         arguments: toml::Table::new(),
     };
     proto::module::ModuleSet {
-        engine: package("uniserve", 3),
         policy: package("fcfs", 2),
         kernels: [(
             proto::module::ModuleSlot::all("rms_norm"),

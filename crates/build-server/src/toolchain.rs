@@ -23,7 +23,7 @@
 //! A toolchain reports its version, which is compared with the version a
 //! package declares before the package is built, and an identity, which an
 //! installed revision records with its inputs (`crate::inputs`). A source that
-//! compiles nothing, a vendor cubin or an executable, needs no toolchain
+//! compiles nothing, a vendor cubin, needs no toolchain
 //! ([`ToolchainKind::None`]).
 //!
 //! A toolchain the host does not have is not an error of the server: it is

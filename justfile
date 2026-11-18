@@ -53,13 +53,12 @@ test-python-gpu *pytest:
     {{ uv_run }} pytest -n auto --dist loadgroup --basetemp "{{ e2e }}/pytest" \
         --junitxml "{{ e2e }}/junit.xml" -m "e2e and gpu" "$@"
 
-# Every deployment runs the engine package `memcheck` (tests/python/sanitizer),
-# with more of each device left free (tests/python/sanitizer/config.toml) and
-# every wait stretched; the package awaits a declared engine launcher
-# (docs/testing.md).
+# Every deployment runs `uniserve` under memcheck (tests/python/sanitizer/uniserve),
+# its engines included, with more of each device left free
+# (tests/python/sanitizer/config.toml) and every wait stretched (docs/testing.md).
 [doc("The missing-state tests (GPU) under compute-sanitizer's memcheck; arguments go to pytest")]
 test-python-sanitizer *pytest:
-    {{ just_executable() }} e2e="{{ e2e }}" test-python-gpu --engine memcheck --time-scale 20 \
+    {{ just_executable() }} e2e="{{ e2e }}" test-python-gpu --uniserve tests/python/sanitizer/uniserve --time-scale 20 \
         --serve-config tests/python/sanitizer/config.toml \
         -m "e2e and gpu and missing_state" "$@"
 

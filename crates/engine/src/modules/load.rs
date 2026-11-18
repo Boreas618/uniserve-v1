@@ -462,7 +462,6 @@ mod tests {
                 "launch_attention".to_owned(),
             )]),
             interface: service::Versions::one(1),
-            executable: None,
             origin: build_server::protocol::Origin::default(),
         };
         let Resolved::Native { library, entry, .. } = Resolved::of(native).unwrap() else {
@@ -494,7 +493,6 @@ mod tests {
             metadata: Some("launch.json".to_owned()),
             entries: BTreeMap::new(),
             interface: service::Versions::one(1),
-            executable: None,
             origin: build_server::protocol::Origin::default(),
         };
         let Resolved::Cubin { image, metadata } = Resolved::of(cubin).unwrap() else {
@@ -520,7 +518,6 @@ mod tests {
                 "launch".to_owned(),
             )]),
             interface: service::Versions::one(1),
-            executable: None,
             origin: build_server::protocol::Origin::default(),
         };
 

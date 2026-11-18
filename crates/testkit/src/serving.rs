@@ -171,13 +171,7 @@ pub fn launch() -> EngineArgs {
         2,
         WorkerGroupConfig::single_block(proto::config::DEFAULT_BLOCK, 1),
     );
-    let package = |backend: &str, arguments: &str| proto::module::PackageRevision {
-        backend: backend.to_owned(),
-        revision: 1,
-        arguments: toml::from_str(arguments).unwrap(),
-    };
     let modules = proto::module::ModuleSet {
-        engine: package("uniserve", ""),
         policy: policy_revision(""),
         kernels: Default::default(),
         programs: Default::default(),

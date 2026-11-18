@@ -1,20 +1,16 @@
-//! `uniserve`: the base executable of a deployment, which holds what an
-//! update of the deployment does not replace: the daemon, the Storage Server
-//! and the Build Server.
+//! `uniserve`: the one executable of a deployment.
 //!
-//! The engine is not in it. A node's main process is the executable of the
-//! engine package (`uniserve-engine`, `crates/engine`), which the Build Server
-//! builds and the daemon starts, so this executable links neither the engine
-//! nor a model.
+//! A deployment runs this executable as its processes: a node's daemon (`serve`), the engine
+//! process of each node and epoch (`engine`, [`engine::command`]), which the daemon starts from
+//! its own image, and the deployment's servers `storage-server` and `build-server`, whose commands
+//! are their crates' own. A daemon that moves to a new image therefore starts its next engines
+//! from that image: what makes an engine of another build run is that the daemon's image changed.
 //!
-//! `main` parses the command line and runs its command: `serve` (a node's
-//! daemon, and on the leader the application, [`serve`]) and a deployment's
-//! servers `storage-server` and `build-server`, whose commands are their
-//! crates' own.
-//! `serve` installs tracing and builds the Tokio runtime; its module hands the
-//! policy package it reads to `daemon::serve` with a cancellation token that
-//! fires on Ctrl-C or SIGTERM. A deployment's servers run before any thread exists,
-//! because a server started with `--daemon` forks.
+//! `main` parses the command line and runs its command. `serve` installs tracing and builds the
+//! Tokio runtime; its module hands the policy package it reads to `daemon::serve` with a
+//! cancellation token that fires on Ctrl-C or SIGTERM. `engine` and a deployment's servers run
+//! before any thread exists: the engine states its CUDA and NCCL settings in its environment, and
+//! a server started with `--daemon` forks.
 //!
 //! The runtime and the cancellation token are the executable's own: every
 //! command that starts threads takes them from here.
@@ -33,6 +29,18 @@ use crate::cli::{Cli, Command};
 // heap while the scheduler thread runs.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// NVTX's static injection: the strong definition of the weak `InitializeInjectionNvtx2_fnptr`
+/// the NVTX loader compiled into this executable declares, which NVTX calls at the process's
+/// first NVTX call to hand its ranges to the CUPTI the process loads. An engine process makes
+/// NVTX calls; NVTX consults the definition after a library named in its environment, so a
+/// profiler that injects its own (Nsight Systems) keeps the ranges.
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+static InitializeInjectionNvtx2_fnptr: unsafe extern "C" fn(
+    *const std::ffi::c_void,
+) -> std::ffi::c_int = platform::cupti::initialize_nvtx_injection;
 
 /// Returns a cancellation token triggered by SIGINT (Ctrl-C) or SIGTERM.
 ///
@@ -69,6 +77,9 @@ fn main() -> Result<std::process::ExitCode> {
     let cli = <Cli as clap::Parser>::parse();
     match cli.command {
         Command::Serve(args) => serve::run(*args, &cli.log),
+        Command::Engine(args) => {
+            engine::command::run(&args, &cli.log.levels()).map(|()| std::process::ExitCode::SUCCESS)
+        }
         Command::StorageServer(args) => storage_server::command::run(*args, &cli.log.levels())
             .map(|()| std::process::ExitCode::SUCCESS),
         Command::BuildServer(args) => {

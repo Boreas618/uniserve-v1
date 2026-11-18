@@ -19,8 +19,8 @@ for a :class:`Deployments`, which writes each deployment's policy package
   holds each deployment's revisions under the package directory's name) in
   the case's directory, so that no case starts from a revision another case
   left;
-- with the run's engine package (``--engine``) and options
-  (``--serve-config``), and the waits stretched by its time scale.
+- with the run's options (``--serve-config``), and the waits stretched by
+  its time scale.
 
 The daemon binds port 0 and reports what it bound in its readiness record
 (:class:`uniserve_testing.servers.Server`).
@@ -86,13 +86,12 @@ class Follower:
 @dataclasses.dataclass(frozen=True)
 class Settings:
     """What the run's options state for every deployment of the run: the
-    wait scale (``--time-scale``), the options every package states over its
-    own (``--serve-config``) and the engine package (``--engine``).
+    wait scale (``--time-scale``) and the options every package states over
+    its own (``--serve-config``).
     """  # noqa: D205
 
     time_scale: float
     config: Mapping[str, Any]
-    engine: str | None
 
 
 def this_host() -> str:
@@ -272,15 +271,10 @@ class Deployments:
         self.local: Path | None = None
 
     def run_config(self) -> dict[str, Any]:
-        """The options every deployment of the run states over its own: its
-        engine package (``--engine``) and the run's ``--serve-config``.
+        """The options every deployment of the run states over its own: the
+        run's ``--serve-config``.
         """  # noqa: D205
-        engine: Config = (
-            {"worker_config": {"engine": self.settings.engine}}
-            if self.settings.engine is not None
-            else {}
-        )
-        return merged(engine, self.settings.config)
+        return dict(self.settings.config)
 
     def config(self, name: str, config: Config) -> dict[str, Any]:
         """The ``config.toml`` of the deployment `name` of the run whose own

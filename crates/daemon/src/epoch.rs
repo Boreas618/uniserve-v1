@@ -9,7 +9,7 @@
 //! A configuration change is routed by comparing what it moves ([`change`]):
 //! with the build configuration unchanged and only the kernel or policy
 //! modules different, the serving engines take them as a generation; with a
-//! different build configuration or engine package, a new epoch is started
+//! different build configuration or engines of another build, a new epoch is started
 //! beside the serving one; a change of the daemon's own options is a hot
 //! restart. Nothing about a change is declared by the change itself. The
 //! update that moves the deployment is `crate::updates::update::Update`; this
@@ -33,11 +33,8 @@ pub type KernelKey = ModuleSlot;
 /// What the leader's daemon records of one epoch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EpochRecord {
-    /// What built the epoch.
+    /// What built the epoch, with the build its engines run (`executable`).
     pub config: proto::config::EngineConfig,
-    /// The engine package the epoch's engines run as, at the revision
-    /// fixed when the epoch's configuration was applied.
-    pub engine: PackageRevision,
     /// The kernel package that fills each operator, or each phase of one;
     /// a phase of `None` covers every phase of its operator.
     pub kernels: BTreeMap<KernelKey, PackageRevision>,
@@ -192,7 +189,6 @@ impl Epochs {
             epoch,
             EpochRecord {
                 config: deployment.engine.clone(),
-                engine: deployment.modules.engine.clone(),
                 kernels: deployment.modules.kernels.clone(),
                 policy: deployment.modules.policy.clone(),
                 processing: deployment.modules.processing.clone(),
@@ -223,24 +219,19 @@ impl Epochs {
             .map(|(epoch, record)| (Recorded(*epoch), record.clone()))
     }
 
-    /// `config` as the deployment runs it while an epoch serves ([`Self::serving`]): the engine
-    /// and processing revisions it leaves unset stated as the revisions the serving epoch runs
-    /// of the same packages, so a change keeps them, and a revision installed since runs only
-    /// once a configuration names it (`docs/configuration.md`, `worker_config`).
+    /// `config` as the deployment runs it while an epoch serves ([`Self::serving`]): the
+    /// processing revision it leaves unset stated as the revision the serving epoch runs of the
+    /// same package, so a change keeps it, and a revision installed since runs only once a
+    /// configuration names it (`docs/configuration.md`, `worker_config`).
     ///
     /// With no epoch serving, a start, `config` is returned as it is, and the apply fixes an
     /// unset revision at the latest installed one ([`modules_of`]). A package the serving epoch
-    /// does not run, another `worker_config.engine` or `processing`, is left unset too: the
-    /// epoch that changes to it runs its latest installed revision.
+    /// does not run, another `worker_config.processing`, is left unset too: the epoch that
+    /// changes to it runs its latest installed revision.
     pub fn kept(&self, config: &Config) -> Config {
         let mut kept = config.clone();
         if let Some((_, serving)) = self.serving() {
             let worker = &mut kept.worker_config;
-            keep(
-                &mut worker.engine_revision,
-                &worker.engine,
-                Some(&serving.engine),
-            );
             keep(
                 &mut worker.processing_revision,
                 &worker.processing,
@@ -252,7 +243,7 @@ impl Epochs {
 
     /// Every option `next` changes of `previous` ([`proto::reload::changes`]), each
     /// configuration as the deployment runs it ([`Self::kept`]): a configuration that comes to
-    /// state the engine or processing revision the serving epoch runs, or ceases to state it,
+    /// state the processing revision the serving epoch runs, or ceases to state it,
     /// changes nothing, and one that states another revision changes it, an epoch. With no
     /// previous configuration, a start, every option of `next` is a change.
     pub fn changes(&self, previous: Option<&Config>, next: &Config) -> Vec<proto::reload::Change> {
@@ -300,7 +291,6 @@ impl Epochs {
             .map(|(epoch, record)| EpochStatus {
                 epoch: *epoch,
                 engine_config: record.config.clone(),
-                engine: record.engine.clone(),
                 kernels: kernel_packages(&record.kernels),
                 policy: record.policy.clone(),
                 previous_kernels: record
@@ -345,8 +335,7 @@ pub fn kernel_packages(kernels: &BTreeMap<KernelKey, PackageRevision>) -> Vec<Ke
         .collect()
 }
 
-/// The module set `config` names: the engine package, the scheduling policy's, the processing
-/// program and the kernel package its `[kernels]` table pins for each descriptor key it lists.
+/// The module set `config` names: the scheduling policy's package, the processing program and the kernel package its `[kernels]` table pins for each descriptor key it lists.
 ///
 /// The revisions are fixed when the configuration is applied, at the Build Server: a package's
 /// `revision` is zero until then, unless the configuration states one, and a pin of `latest`
@@ -374,11 +363,6 @@ pub fn modules_of(config: &Config) -> ModuleSet {
         })
         .collect();
     ModuleSet {
-        engine: PackageRevision {
-            backend: config.worker_config.engine.clone(),
-            revision: config.worker_config.engine_revision.unwrap_or(0),
-            arguments: toml::Table::new(),
-        },
         kernels,
         // The installed default until the package's programs are fixed ([`with_programs`]).
         policy: PackageRevision {
@@ -387,8 +371,7 @@ pub fn modules_of(config: &Config) -> ModuleSet {
             arguments: policy_arguments(config),
         },
         programs: Default::default(),
-        // The request side of the engine's tree, whose revision the apply fixes beside the
-        // engine's.
+        // The request side of the model families, whose revision the apply fixes.
         processing: Some(PackageRevision {
             backend: config.worker_config.processing.clone(),
             revision: config.worker_config.processing_revision.unwrap_or(0),
@@ -461,7 +444,7 @@ pub enum Change {
     /// Only kernel or policy modules changed: the serving engines take them
     /// as a generation.
     Generation,
-    /// The build configuration or the engine package changed: a new epoch
+    /// The build configuration or the engines' build changed: a new epoch
     /// starts beside the serving one.
     Epoch,
     /// The daemon's own options changed: the daemon is handed over to a
@@ -514,8 +497,8 @@ impl Epoch {
 /// What `next` changes of `previous`, by the effects its options declare
 /// ([`proto::reload`]) and the module sets both fix: the daemon's own options
 /// first, then an epoch (an option that builds the engine, a replaced Storage
-/// Server, another engine package or revision, or another processing program,
-/// the request side of the engine's tree), then the kernel and program modules
+/// Server, another build of the engines, or another processing program, the
+/// request side of the model families), then the kernel and program modules
 /// and the kernel probes' placement. A change of options that take effect at the
 /// next step alone is `None`: no update moves it. An apply compares both configurations as the
 /// deployment runs them ([`Epochs::kept`]), so a revision one leaves unset compares as the
@@ -528,13 +511,12 @@ pub fn change(previous: &Epoch, next: &Epoch) -> Change {
     if effects.daemon {
         Change::Host
     } else if effects.has(proto::reload::Effect::Epoch)
-        || previous.modules.engine != next.modules.engine
+        || previous.engine.executable != next.engine.executable
         || previous.modules.processing != next.modules.processing
     {
-        // Another engine package, or another revision of it, is another
-        // executable: its engines are started beside the serving ones. Another
-        // processing program is another tree's request side, which an epoch
-        // serves with its engine.
+        // Engines of another build run another image: they are started beside the serving
+        // ones. Another processing program is another request side, which an epoch serves
+        // with its engines.
         Change::Epoch
     } else if effects.has(proto::reload::Effect::Generation)
         || previous.modules != next.modules
@@ -574,7 +556,6 @@ mod tests {
         let config = Config::default();
         EpochRecord {
             config: config.engine_config().expect("the configuration resolves"),
-            engine: package("uniserve"),
             kernels: BTreeMap::from([(KernelKey::all("rms_norm"), package("base"))]),
             policy: package("fcfs"),
             processing: Some(package("processing")),
@@ -603,41 +584,50 @@ mod tests {
         );
     }
 
-    /// While an epoch serves, a configuration that leaves its engine or processing revision
-    /// unset runs the serving epoch's: coming to state it, or ceasing to, changes no option, and
-    /// stating another revision is an epoch change. Another engine package keeps no revision of
-    /// the serving one, and with no epoch serving a configuration runs what it states.
+    /// The engines of a deployment run the build of the daemon image that started them: once the
+    /// daemon runs an image of another build, its next update of the same configuration is an
+    /// epoch, which starts engines of its own image beside the serving ones.
+    #[test]
+    fn engines_of_another_build_than_the_daemons_are_an_epoch_change() {
+        let next = Epoch::of(Config::default()).expect("the configuration resolves");
+        assert_eq!(next.engine.executable, proto::BUILD);
+        assert_eq!(change(&next, &next), Change::None);
+
+        let mut serving = next.clone();
+        serving.engine.executable = "1.0.0+0123456789abcdef".to_owned();
+        assert_eq!(change(&serving, &next), Change::Epoch);
+    }
+
+    /// While an epoch serves, a configuration that leaves its processing revision unset runs the
+    /// serving epoch's: coming to state it, or ceasing to, changes no option, and stating another
+    /// revision is an epoch change. Another processing program keeps no revision of the serving
+    /// one, and with no epoch serving a configuration runs what it states.
     #[test]
     fn an_unset_revision_compares_as_the_serving_epochs() {
-        let stating = |engine: Option<u32>, processing: Option<u32>| {
+        let stating = |processing: Option<u32>| {
             let mut config = Config::default();
-            config.worker_config.engine_revision = engine;
             config.worker_config.processing_revision = processing;
             config
         };
-        let unset = stating(None, None);
+        let unset = stating(None);
         let epochs = Epochs::default();
         assert_eq!(epochs.kept(&unset), unset, "a start runs what it states");
 
-        // The serving epoch runs revision 1 of the default engine and processing packages.
+        // The serving epoch runs revision 1 of the default processing program.
         epochs.record(1, record());
-        assert_eq!(epochs.kept(&unset), stating(Some(1), Some(1)));
+        assert_eq!(epochs.kept(&unset), stating(Some(1)));
         let effect = |previous: &Config, next: &Config| {
             proto::reload::Effects::of(&epochs.changes(Some(previous), next)).heaviest()
         };
-        assert_eq!(effect(&unset, &stating(Some(1), Some(1))), None);
-        assert_eq!(effect(&stating(Some(1), Some(1)), &unset), None);
+        assert_eq!(effect(&unset, &stating(Some(1))), None);
+        assert_eq!(effect(&stating(Some(1)), &unset), None);
         let epoch = Some(proto::reload::Effect::Epoch);
-        assert_eq!(effect(&unset, &stating(Some(2), None)), epoch);
-        assert_eq!(effect(&unset, &stating(None, Some(2))), epoch);
-        assert_eq!(
-            effect(&stating(Some(1), None), &stating(Some(2), None)),
-            epoch
-        );
+        assert_eq!(effect(&unset, &stating(Some(2))), epoch);
+        assert_eq!(effect(&stating(Some(1)), &stating(Some(2))), epoch);
 
         let mut other = unset.clone();
-        other.worker_config.engine = "other".to_owned();
-        assert_eq!(epochs.kept(&other).worker_config.engine_revision, None);
+        other.worker_config.processing = "other".to_owned();
+        assert_eq!(epochs.kept(&other).worker_config.processing_revision, None);
         assert_eq!(effect(&unset, &other), epoch);
     }
 
@@ -1115,8 +1105,8 @@ mod tests {
     }
 
     /// A table that pins an empty key or one backend of an operator at two revisions is refused
-    /// before anything is selected. Which operators it may name is the engine revision's to state
-    /// when the apply fixes the set (`tests/it/modules.rs`).
+    /// before anything is selected. Which operators it may name is the build's to state when the
+    /// apply fixes the set (`tests/it/modules.rs`).
     #[test]
     fn a_table_the_build_server_could_not_select_by_is_refused() {
         let stated = crate::config::Stated::from_paths(Vec::new());

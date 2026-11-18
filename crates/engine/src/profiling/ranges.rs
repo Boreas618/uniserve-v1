@@ -9,7 +9,7 @@
 //! timeline session changes it while the process serves ([`set_enabled`]).
 //!
 //! NVTX reaches a tool through its injection when the process makes its first NVTX call: the
-//! `uniserve-engine` executable registers the CUPTI the process loads as NVTX's static injection
+//! `uniserve` executable registers the CUPTI the process loads as NVTX's static injection
 //! ([`platform::cupti::initialize_nvtx_injection`]), which a profiler that names its own injection
 //! library (Nsight Systems) overrides, so a timeline session's CUPTI records the ranges.
 

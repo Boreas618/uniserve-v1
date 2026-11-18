@@ -624,7 +624,7 @@ def test_a_switch_after_a_hot_restart_finds_the_storage_of_the_epoch_before(
         updates.successors() as successors,
     ):
         revisions = [
-            updates.engine_revision(server.build_server, repository)
+            updates.processing_revision(server.build_server, repository)
             for _ in range(2)
         ]
         answer = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
@@ -1290,7 +1290,7 @@ def test_a_standby_started_after_a_switch_maps_what_its_epoch_serves_from(
     name = "qwen3-live-standby-switch"
     options = merged(OPTIONS, {"worker_config": {"standby": True}})
     with _serve(deployments, name, options=options) as server:
-        revision = updates.engine_revision(server.build_server, repository)
+        revision = updates.processing_revision(server.build_server, repository)
         first = _wait_for_standby(server)
         _change_epoch(server, revision)
         _wait_for_standby(server, replaced=first)
@@ -1339,7 +1339,7 @@ def test_a_relaunched_epoch_hands_its_own_storage_to_the_next_target(
     )
     with _serve(deployments, name, options=options) as server:
         revisions = [
-            updates.engine_revision(server.build_server, repository)
+            updates.processing_revision(server.build_server, repository)
             for _ in range(3)
         ]
         answer = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
@@ -1356,52 +1356,6 @@ def test_a_relaunched_epoch_hands_its_own_storage_to_the_next_target(
         assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
             answer
         )
-
-
-def test_an_epoch_switch_to_a_new_executable_fails_no_request(
-    deployments: Deployments, repository: Path
-):
-    """A deployment switches to another worker executable under a request.
-
-    The executable is a new revision of the engine package the deployment runs,
-    so the switch replaces every main process of the deployment with a process
-    of a different file. A request in flight crosses the switch with its count
-    whole and nothing of it fails: an epoch switch is not a restart of the
-    service the client sees.
-    """
-    name = "qwen3-live-executable"
-    with _serve(deployments, name) as server:
-        revision = updates.engine_revision(server.build_server, repository)
-        before = _engine_pids(server)
-        failed = _failed_requests(server)
-        baseline = _ask(server.base_url, name, RECOVERY_PROMPT, RECOVERY_TOKENS)
-
-        stream = _count(server.base_url, name, RECOVERY_PROMPT)
-        stream.wait_for(
-            lambda streamed: len(numbers(streamed.text)) >= 8,
-            "the count did not stream",
-        )
-        report = _change_epoch(server, revision)
-        assert report, "the epoch switch reported no epoch"
-        # The released processes end.
-        for pid in before:
-            updates.wait_for_end(pid)
-
-        stream.join()
-        assert stream.error is None, f"the count failed: {stream.error!r}"
-        counted = numbers(stream.text)
-        assert counted == list(range(1, len(counted) + 1)), (
-            f"the response lost or repeated a count across the switch: "
-            f"{counted[:40]}"
-        )
-        assert stream.reasons == ["stop"], f"the count ended {stream.reasons}"
-
-        after = _ask(server.base_url, name, RECOVERY_PROMPT, RECOVERY_TOKENS)
-        assert numbers(after) == numbers(baseline), (
-            "the new executable answers differently from the one it replaced: "
-            f"{after[:200]}"
-        )
-        assert _failed_requests(server) == failed, "a request failed"
 
 
 def _repeated_attention(
@@ -1458,16 +1412,16 @@ def _slower_target(
     build_server: BuildServer, repository: Path, directory: Path
 ) -> dict[str, Any]:
     """Installs what makes an epoch step slower under the same stream: a new
-    revision of the tree's engine whose decode attention is
-    :func:`_repeated_attention`. The engine revision is what makes the
+    revision of the tree's processing program beside the decode attention of
+    :func:`_repeated_attention`. The processing revision is what makes the
     change an epoch.
 
     Returns:
         The options that select the target.
     """  # noqa: D205
-    engine = updates.engine_revision(build_server, repository)
+    processing = updates.processing_revision(build_server, repository)
     return merged(
-        engine, _repeated_attention(build_server, repository, directory)
+        processing, _repeated_attention(build_server, repository, directory)
     )
 
 
@@ -1493,7 +1447,7 @@ def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
         },
     )
     with _serve(deployments, name, options=options) as server:
-        revision = updates.engine_revision(server.build_server, repository)
+        revision = updates.processing_revision(server.build_server, repository)
         before = _engine_pids(server)
         previous = admin.replica(server).epoch
         answer = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)

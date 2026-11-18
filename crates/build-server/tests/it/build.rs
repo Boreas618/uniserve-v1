@@ -1,9 +1,8 @@
-//! Builds through the server (design sections 5.3 and 6.2): a vendor cubin and
-//! an executable are installed, stored and resolved as they are, a failed
+//! Builds through the server (design sections 5.3 and 6.2): a vendor cubin is
+//! installed, stored and resolved as it is, a failed
 //! build stays failed for the server's life, and a store build
 //! (`build_server::build`) fills and extends a store from key lists.
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use build_server::Error;
@@ -102,73 +101,6 @@ fn a_vendor_cubin_is_installed_stored_and_resolved_as_it_is() {
 
     drop(client);
     serving.stop().unwrap();
-}
-
-/// An executable package: an executable the main process runs as its own
-/// process, stored as it is, implementing version 3 of its interface.
-const EXECUTABLE: &str = r#"
-op = "sampler"
-backend = "process"
-interface_version = 3
-
-[source]
-kind = "executable"
-files = ["bin/sampler"]
-binary = "bin/sampler"
-
-[kernel]
-requires = ["{arch}"]
-descriptors = [{ dimensions = { dtype = ["bf16"] } }]
-"#;
-
-/// An executable is stored as it is, executable: a process of the server's
-/// host starts it from the path `resolve` answers.
-#[test]
-fn an_executable_revision_is_installed_stored_and_resolved_as_it_is() {
-    let _exclusive = support::exclusive();
-    let temporary = tempfile::tempdir().unwrap();
-    let server = BuildServer::open(&support::config(temporary.path())).unwrap();
-    let package = temporary.path().join("package");
-    let executable = b"#!/bin/sh\nexit 0\n";
-    support::write(
-        &package,
-        &[
-            (Manifest::FILE, support::for_arch(EXECUTABLE).as_bytes()),
-            ("bin/sampler", executable),
-        ],
-    );
-    let program = package.join("bin/sampler");
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let installed = server.install(&package).unwrap();
-    let revision = support::revision(&installed.backend, installed.revision);
-    let resolved = server
-        .resolve("sampler", &revision, &arch(), "dtype_bf16", &mut |_| {})
-        .unwrap();
-
-    assert_eq!(resolved.form, ModuleForm::Executable);
-    assert_eq!(
-        resolved.executable.as_deref(),
-        Some("bin/sampler"),
-        "the module names the file its process runs as"
-    );
-    assert!(resolved.metadata.is_none());
-    assert!(resolved.entries.is_empty());
-    assert_eq!(
-        resolved.interface,
-        service::Versions::one(3),
-        "the module carries the interface version its package's manifest states"
-    );
-    assert_eq!(support::file_of(&resolved, "bin/sampler"), executable);
-    let mode = std::fs::metadata(&resolved.files[0].path)
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(
-        mode & 0o111,
-        0o111,
-        "the stored executable stays executable"
-    );
 }
 
 /// A failed build stays failed for the server's life, for `resolve` as for

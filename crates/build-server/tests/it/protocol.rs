@@ -395,7 +395,6 @@ fn a_module_comes_back_with_its_files_over_their_descriptors() {
                             metadata: "metadata.json".into(),
                             interface_version: 1,
                             interface_oldest: 0,
-                            executable: String::new(),
                             commit: Some("4c36250e65".into()),
                             clean: true,
                         },
@@ -439,8 +438,6 @@ fn a_listing_names_the_packages_revisions_and_modules() {
                             revision: 2,
                             commit: Some("4c36250e65".into()),
                             clean: false,
-                            operators: Vec::new(),
-                            interface_versions: Default::default(),
                             modules: vec![wire::ModuleEntry {
                                 target: arch().to_string(),
                                 descriptor: "dtype_bf16".into(),
@@ -562,7 +559,6 @@ fn a_native_module_comes_back_with_its_entries_by_role() {
                             metadata: String::new(),
                             interface_version: 1,
                             interface_oldest: 0,
-                            executable: String::new(),
                             commit: None,
                             clean: false,
                         },
@@ -605,8 +601,6 @@ fn a_listing_names_a_policy_module_as_a_wasm_module() {
                             revision: 1,
                             commit: None,
                             clean: false,
-                            operators: Vec::new(),
-                            interface_versions: Default::default(),
                             modules: vec![wire::ModuleEntry {
                                 target: Target::wasm().to_string(),
                                 descriptor: "default".into(),
@@ -640,8 +634,6 @@ fn a_listed_module_of_an_unknown_form_is_refused_rather_than_guessed() {
                             revision: 1,
                             commit: None,
                             clean: false,
-                            operators: Vec::new(),
-                            interface_versions: Default::default(),
                             modules: vec![wire::ModuleEntry {
                                 target: arch().to_string(),
                                 descriptor: "dtype_bf16".into(),

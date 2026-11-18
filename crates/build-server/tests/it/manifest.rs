@@ -417,7 +417,8 @@ descriptors = [{ dimensions = { dtype = ["bf16"] } }]
 /// A CuTe DSL or CUDA source is compiled by its build module `src/build.py`, and a CuTe DSL
 /// module's C entries are defined by its entry unit, `src/entry.cpp` unless it names another;
 /// its launch entry is the operator's `uniserve_<op>`. A package that lacks the files its source
-/// kind names is refused, and no kind but an executable names files of its own.
+/// kind names is refused, and no source names files of its own: an installation holds the
+/// package's whole tree.
 #[test]
 fn a_build_module_source_compiles_its_build_module_and_entry_unit() {
     let cute = |source: &str| CUTE_DSL.replace("SOURCE", source);
@@ -446,7 +447,7 @@ fn a_build_module_source_compiles_its_build_module_and_entry_unit() {
         &["src/build.py", "src/entry.cpp", "src/gemm.py"],
     )
     .unwrap_err();
-    assert!(error.contains("names no [source] files"), "{error}");
+    assert!(error.contains("unknown field `files`"), "{error}");
 
     let united_cubin = VENDOR.replace(
         "kind = \"cubin\"",
@@ -866,196 +867,6 @@ warps = 4
     assert!(error.contains("one translation unit"), "{error}");
 }
 
-/// The manifest of an engine package with the `[source]` lines `source` and
-/// the `kernel` section: it names the vocabulary of the operators it launches,
-/// and states neither its interface version, which its executable states, nor
-/// its compiler release, which its workspace's `rust-toolchain.toml` selects.
-fn cargo(source: &str, kernel: &str) -> String {
-    format!(
-        r#"
-op = "engine"
-backend = "uniserve"
-operators = "crates/proto/src/module/operators.toml"
-
-[source]
-kind = "cargo"
-{source}
-{kernel}
-"#
-    )
-}
-
-/// A cargo package names the executable it builds and no kernel: it builds
-/// one module, under the one key of a package that fills a whole interface,
-/// for the host's platform.
-#[test]
-fn a_cargo_package_names_its_binary_and_no_kernel() {
-    let binary = r#"binary = "uniserve-engine""#;
-    let manifest = load(&cargo(binary, ""), &[]).unwrap();
-    assert_eq!(manifest.toolchain.kind, ToolchainKind::Cargo);
-    assert_eq!(manifest.source.binary.as_deref(), Some("uniserve-engine"));
-    assert!(manifest.covers(SINGLE_KEY));
-    assert!(!manifest.covers("dtype_bf16"));
-    assert_eq!(manifest.single_target(), Target::host());
-    assert!(manifest.builds_for(Target::host().as_str()));
-    assert!(!manifest.builds_for(arch().as_str()));
-
-    let error = load(&cargo("", ""), &[]).unwrap_err();
-    assert!(error.contains("[source] binary"), "{error}");
-
-    let kernel = "[kernel]\ndescriptors = [{ dimensions = { dtype = [\"bf16\"] } }]";
-    let error = load(&cargo(binary, kernel), &[]).unwrap_err();
-    assert!(error.contains("no [kernel]"), "{error}");
-}
-
-/// A cargo package states its interface version and its compiler release
-/// once each, where they are owned: its executable states the interface it
-/// implements and its workspace's `rust-toolchain.toml` the release, so a
-/// manifest that states either is refused rather than kept as a second copy.
-#[test]
-fn a_cargo_package_states_no_interface_version_and_no_compiler_release() {
-    let binary = r#"binary = "uniserve-engine""#;
-    let manifest = load(&cargo(binary, ""), &[]).unwrap();
-    assert_eq!(manifest.interface_version, None);
-
-    let versioned = cargo(binary, "").replace(
-        "op = \"engine\"\n",
-        "op = \"engine\"\ninterface_version = 9\n",
-    );
-    let error = load(&versioned, &[]).unwrap_err();
-    assert!(error.contains("interface_version"), "{error}");
-
-    let released = format!("{}\n[toolchain]\nversion = \"1.99.1\"\n", cargo(binary, ""));
-    let error = load(&released, &[]).unwrap_err();
-    assert!(error.contains("version"), "{error}");
-}
-
-/// The engine names the vocabulary of the operators it launches, a file inside its snapshot,
-/// and no other package names one: the operators an epoch fixes kernel packages for are the
-/// engine revision's.
-#[test]
-fn only_an_engine_package_names_its_operator_vocabulary_inside_its_workspace() {
-    let binary = r#"binary = "uniserve-engine""#;
-    let manifest = load(&cargo(binary, ""), &[]).unwrap();
-    assert_eq!(
-        manifest.operators.as_deref(),
-        Some("crates/proto/src/module/operators.toml")
-    );
-
-    let stated = r#"operators = "crates/proto/src/module/operators.toml""#;
-    let unstated = cargo(binary, "").replace(&format!("{stated}\n"), "");
-    let error = load(&unstated, &[]).unwrap_err();
-    assert!(error.contains("`operators`"), "{error}");
-    for outside in ["../operators.toml", "/operators.toml", ""] {
-        let named = cargo(binary, "").replace(stated, &format!("operators = {outside:?}"));
-        let error = load(&named, &[]).unwrap_err();
-        assert!(error.contains("inside the package"), "{error}");
-    }
-
-    let kernel = REASONABLE.replace(
-        "backend = \"triton\"\n",
-        &format!("backend = \"triton\"\n{stated}\n"),
-    );
-    let error = load(&kernel, &["src/rms_norm.py", "tuning/tactics.json"]).unwrap_err();
-    assert!(error.contains("only an engine package"), "{error}");
-}
-
-/// Every engine package of the tree, the engine and the sanitizer suite's `memcheck` package
-/// that runs it, names the vocabulary the tree's engine is compiled with, as a file its snapshot
-/// holds: an installation of either lists exactly the operators the executable launches, each at
-/// the version of its interface the executable launches.
-#[test]
-fn the_tree_s_engine_packages_name_the_vocabulary_the_engine_is_compiled_with() {
-    let compiled: Vec<build_server::manifest::Operator> = proto::module::operator::ALL
-        .iter()
-        .map(|name| build_server::manifest::Operator {
-            name: (*name).to_owned(),
-            interface_version: Some(proto::module::operator::version(name)),
-        })
-        .collect();
-
-    let repository = crate::support::repository();
-    let engine = Manifest::load(&repository.join("crates/engine")).unwrap();
-    let path = repository.join(engine.operators.as_deref().unwrap());
-    assert_eq!(
-        build_server::manifest::read_operators(&path).unwrap(),
-        compiled
-    );
-
-    let sanitizer = repository.join("tests/python/sanitizer");
-    let memcheck = Manifest::load(&sanitizer).unwrap();
-    let path = sanitizer.join(memcheck.operators_file().unwrap());
-    assert_eq!(
-        build_server::manifest::read_operators(&path).unwrap(),
-        compiled
-    );
-}
-
-/// A vocabulary names each operator once, by a name that is one store path segment, with the
-/// version of its interface: the operators come back in the order it lists them, each at the
-/// version `interface_versions` states, else 1. A vocabulary without the table is of the
-/// previous format and states no version of any operator, rather than version 1; a version of 0
-/// or of an operator the vocabulary does not list is refused.
-#[test]
-fn a_vocabulary_names_each_operator_once_by_a_store_name_and_its_interface_version() {
-    let directory = tempfile::tempdir().unwrap();
-    let read = |text: &str| {
-        let path = directory.path().join("operators.toml");
-        fs::write(&path, text).unwrap();
-        build_server::manifest::read_operators(&path).map_err(|error| error.to_string())
-    };
-    let operator = |name: &str, interface_version: Option<u32>| build_server::manifest::Operator {
-        name: name.to_owned(),
-        interface_version,
-    };
-
-    assert_eq!(
-        read(
-            "operators = [\"rms_norm\", \"gemm\", \"activation1d\"]\n\n\
-             [interface_versions]\ngemm = 3\n"
-        )
-        .unwrap(),
-        [
-            operator("rms_norm", Some(1)),
-            operator("gemm", Some(3)),
-            operator("activation1d", Some(1))
-        ]
-    );
-    assert_eq!(
-        read("operators = [\"rms_norm\", \"gemm\"]\n").unwrap(),
-        [operator("rms_norm", None), operator("gemm", None)]
-    );
-    for (text, refused) in [
-        (
-            "operators = [\"rms_norm\", \"rms_norm\"]\n[interface_versions]\n",
-            "twice",
-        ),
-        (
-            "operators = [\"RmsNorm\"]\n[interface_versions]\n",
-            "no operator name",
-        ),
-        (
-            "operators = [\"rms/norm\"]\n[interface_versions]\n",
-            "no operator name",
-        ),
-        (
-            "operators = []\nversion = 2\n[interface_versions]\n",
-            "version",
-        ),
-        (
-            "operators = [\"gemm\"]\n[interface_versions]\nrms_norm = 2\n",
-            "does not list",
-        ),
-        (
-            "operators = [\"gemm\"]\n[interface_versions]\ngemm = 0\n",
-            "version 0",
-        ),
-    ] {
-        let error = read(text).unwrap_err();
-        assert!(error.contains(refused), "{text}: {error}");
-    }
-}
-
 /// A scheduling policy: a crate cargo builds for wasm32, which fills the
 /// whole policy interface with one module (design sections 5.2 and 5.3).
 const POLICY: &str = r#"
@@ -1112,51 +923,12 @@ fn a_scheduling_policy_is_a_wasm_package_of_one_module() {
     );
     let error = load(&versioned, &[]).unwrap_err();
     assert!(error.contains("interface_version"), "{error}");
-}
 
-/// An executable: a package revision the main process runs as its own
-/// process, stored as it is (design section 5.1).
-const EXECUTABLE: &str = r#"
-op = "sampler"
-backend = "process"
-interface_version = 1
-
-[source]
-kind = "executable"
-files = ["bin/sampler"]
-binary = "bin/sampler"
-
-[kernel]
-descriptors = [{ dimensions = { dtype = ["bf16"] } }]
-"#;
-
-#[test]
-fn an_executable_package_stores_its_binary_and_compiles_nothing() {
-    let manifest = load(EXECUTABLE, &["bin/sampler"]).unwrap();
-    assert_eq!(
-        manifest.source.files_for("dtype_bf16"),
-        ["bin/sampler"],
-        "an executable stores the files it names"
-    );
-    assert_eq!(manifest.module.form, ModuleForm::Executable);
-    assert_eq!(manifest.toolchain.kind, ToolchainKind::None);
-    assert_eq!(manifest.source.kind, SourceKind::Executable);
-    assert!(manifest.module.metadata.is_none());
-    assert!(manifest.module.entries.is_empty());
-    assert_eq!(manifest.executable(), Some("bin/sampler"));
-}
-
-/// An executable module names the file its process runs as, and that file is one the package
-/// carries: a process is never started from a file guessed among the module's.
-#[test]
-fn an_executable_package_names_one_of_its_files_as_its_executable() {
-    let unnamed = EXECUTABLE.replace("binary = \"bin/sampler\"\n", "");
-    let error = load(&unnamed, &["bin/sampler"]).unwrap_err();
-    assert!(error.contains("[source] binary"), "{error}");
-
-    let elsewhere = EXECUTABLE.replace("binary = \"bin/sampler\"", "binary = \"bin/other\"");
-    let error = load(&elsewhere, &["bin/sampler", "bin/other"]).unwrap_err();
-    assert!(error.contains("bin/other"), "{error}");
+    // Its workspace's `rust-toolchain.toml` states the compiler release, so the manifest states
+    // none.
+    let released = format!("{POLICY}\n[toolchain]\nversion = \"1.99.1\"\n");
+    let error = load(&released, &[]).unwrap_err();
+    assert!(error.contains("version"), "{error}");
 }
 
 #[test]

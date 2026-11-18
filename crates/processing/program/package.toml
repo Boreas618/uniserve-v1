@@ -27,4 +27,3 @@ form = "wasm"
 # packages, so none is listed here.
 [source]
 kind = "wasm"
-files = []

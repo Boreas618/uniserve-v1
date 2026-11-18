@@ -1156,8 +1156,6 @@ impl Leader {
             .map_err(anyhow::Error::from)
             .context("fixing the deployment's module set")?;
         info!(
-            engine = %modules.engine.backend,
-            revision = modules.engine.revision,
             kernels = modules.kernels.len(),
             policy = %modules.policy.backend,
             "the epoch's module set is fixed"

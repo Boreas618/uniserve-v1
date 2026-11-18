@@ -217,14 +217,11 @@ message PublishEpochs {
 message EpochsPublished {}
 
 // Have a node's daemon prepare an epoch's module set at its own host's Build Server (`prepare`):
-// every package at the revision the set fixes, with each module the node's main process starts
-// from (the engine's executable for the node's platform) committed to the node's store. The
-// leader's daemon asks every host of an epoch before it spawns any of the epoch's processes, at a
-// start and at every apply, so a spawn reads its engine from the store and builds nothing. A node
-// prepares off its service: its other requests and its processes' exits are served while its Build
-// Server builds, which takes minutes for a store that misses the engine. The reply comes once
-// every module is committed, or with the Build Server's failure; a node whose daemon is lost first
-// fails it.
+// every package at the revision the set fixes. The leader's daemon asks every host of an epoch
+// before it spawns any of the epoch's processes, at a start and at every apply. A node prepares off
+// its service: its other requests and its processes' exits are served while its Build Server
+// builds. The reply comes once every package is prepared, or with the Build Server's failure; a
+// node whose daemon is lost first fails it.
 message PrepareModules {
   string host = 1;
   // The module set, every revision fixed.
@@ -241,8 +238,8 @@ message ModulesPrepared {
 // A module set (`proto::module::ModuleSet`): the package of every interface an epoch uses, each
 // at the revision the daemon fixed when the epoch's configuration was applied.
 message ModuleSet {
-  // The engine package, whose executable the epoch's main processes run as.
-  PackageRevision engine = 1;
+  reserved 1;
+  reserved "engine";
   // The scheduling policy's package.
   PackageRevision policy = 2;
   // The kernel packages, one per slot: an operator, the descriptor key a pin names, and the
@@ -266,8 +263,8 @@ message Spawn {
   repeated uint64 inherit = 8;
   // The engine's launch (`proto::config::EngineArgs` as JSON). The node's
   // daemon states its own node's facts in it (its Build Server's socket),
-  // runs the engine package its module set names, resolved at that Build
-  // Server, and passes the launch as an inherited sealed memfd
+  // runs the `engine` command of its own image (`proto::ENGINE_COMMAND`), and
+  // passes the launch as an inherited sealed memfd
   // (`--launch <fd>`), so an engine starts on any node of the deployment from
   // the same request.
   bytes launch = 9;
@@ -676,7 +673,7 @@ message Command {
     Grow grow = 9;
     // The answer to the target's `RoomWanted` of the same `id`: the serving
     // engines made the room, or `refused` states why they could not, and the
-    // update is abandoned (version `proto::ROOM` of the engine interface).
+    // update is abandoned.
     Room room = 10;
   }
 }
@@ -881,10 +878,9 @@ message Parked {
   optional bool shares_regions = 3;
 }
 
-// A target's start lacks room in its GPUs' quotas (version `proto::ROOM` of
-// the engine interface): for each GPU, the bytes the quota must hold beside
-// everything it reserves for the start to go on. The start waits for the
-// `Room` of the same `id`.
+// A target's start lacks room in its GPUs' quotas: for each GPU, the bytes
+// the quota must hold beside everything it reserves for the start to go on.
+// The start waits for the `Room` of the same `id`.
 message RoomWanted {
   // Numbers the asks of one engine, which its `Room` answers name.
   uint64 id = 1;

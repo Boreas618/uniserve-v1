@@ -41,4 +41,3 @@ prefill_window = 2
 # packages, so none is listed here.
 [source]
 kind = "wasm"
-files = []

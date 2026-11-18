@@ -90,7 +90,6 @@ pub fn kernel_of(kernel: wire::KernelPackage) -> Result<(ModuleSlot, PackageRevi
 impl From<&ModuleSet> for wire::ModuleSet {
     fn from(modules: &ModuleSet) -> Self {
         Self {
-            engine: Some((&modules.engine).into()),
             policy: Some((&modules.policy).into()),
             kernels: modules
                 .kernels
@@ -105,7 +104,6 @@ impl TryFrom<wire::ModuleSet> for ModuleSet {
     type Error = WireError;
 
     fn try_from(modules: wire::ModuleSet) -> Result<Self, WireError> {
-        let engine = modules.engine.ok_or(WireError::Missing("engine"))?;
         let policy = modules.policy.ok_or(WireError::Missing("policy"))?;
         let kernels = modules
             .kernels
@@ -113,7 +111,6 @@ impl TryFrom<wire::ModuleSet> for ModuleSet {
             .map(kernel_of)
             .collect::<Result<BTreeMap<_, _>, _>>()?;
         Ok(Self {
-            engine: engine.try_into()?,
             policy: policy.try_into()?,
             kernels,
             programs: BTreeMap::new(),
@@ -202,7 +199,6 @@ mod tests {
             arguments: parameters.clone(),
         };
         let modules = ModuleSet {
-            engine: package("uniserve", 3),
             policy: package("fcfs", 1),
             kernels: BTreeMap::from([
                 (ModuleSlot::all("gemm"), package("cublas", 2)),
@@ -236,7 +232,7 @@ mod tests {
         let empty = wire::ModuleSet::default();
         assert_eq!(
             ModuleSet::try_from(empty),
-            Err(WireError::Missing("engine"))
+            Err(WireError::Missing("policy"))
         );
 
         let kernel = wire::KernelPackage {

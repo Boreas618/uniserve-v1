@@ -540,11 +540,6 @@ mod tests {
             .begin(&package("model = \"m\"\n"), "start", None, &[])
             .unwrap();
         let modules = ModuleSet {
-            engine: proto::module::PackageRevision {
-                backend: "uniserve".to_owned(),
-                revision: 3,
-                arguments: toml::Table::new(),
-            },
             policy: proto::module::PackageRevision {
                 backend: "arrival".to_owned(),
                 revision: 1,

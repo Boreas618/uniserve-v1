@@ -1,11 +1,10 @@
-# The workspace's root package is the `uniserve` executable, the fixed base of
-# a deployment: the daemon, the Storage Server and the Build Server are its
-# commands, each a module under `src/`. The engine is the executable of its own
-# package (`crates/engine`, `uniserve-engine`), which the Build Server builds.
-# The libraries are the members under `crates/`, a crate per process boundary
-# or interface. The root package is named `uniserve-cli`, as wasmtime's
-# executable is the package `wasmtime-cli`: the name `uniserve` is the
-# interface crate's (`crates/uniserve`), which every package depends on.
+# The workspace's root package is the `uniserve` executable, the one executable
+# of a deployment: the daemon, the engine process (`crates/engine`), the Storage
+# Server and the Build Server are its commands. The libraries are the members
+# under `crates/`, a crate per process boundary or interface. The root package
+# is named `uniserve-cli`, as wasmtime's executable is the package
+# `wasmtime-cli`: the name `uniserve` is the interface crate's
+# (`crates/uniserve`), which every package depends on.
 [workspace]
 resolver = "3"
 members = [
@@ -69,12 +68,16 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 daemon.workspace = true
+# The engine process, which the `engine` command serves and a node's daemon starts from this
+# executable's own image.
+engine.workspace = true
 libc.workspace = true
 # The FFmpeg libraries the daemon links through the media crate; `build.rs` reads their
 # directories from its `links` metadata for the executable's run path.
 media.workspace = true
 mimalloc.workspace = true
-# The host's devices, whose architectures a Build Server this executable runs builds for.
+# The host's devices, whose architectures a Build Server this executable runs builds for, and
+# the CUPTI an engine process hands its NVTX ranges to.
 platform.workspace = true
 build-server.workspace = true
 serde.workspace = true
@@ -92,9 +95,17 @@ workspace = true
 # The process's own memory mappings, which the allocator test reads through the kernel's
 # process file system.
 procfs.workspace = true
-# This host's name, which a node of the integration tests finds itself by in `hosts`.
-rustix.workspace = true
+# The messages the engine test exchanges with an `engine` process as its daemon.
+proto.workspace = true
+# This host's name, which a node of the integration tests finds itself by in `hosts`; the pidfd
+# and the poll the engine test waits on an `engine` process's exit and its links with.
+rustix = { workspace = true, features = ["event", "process"] }
+# The engine test's Storage Server, on a thread of the test process, and the claim it answers.
+storage.workspace = true
 tempfile.workspace = true
+# What the engine test serves from: a Storage Server, the launch of a fixture checkpoint, the
+# bound of a wait, the two-host layouts and the released checkpoints an ignored case reads.
+testkit.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"] }
 
 [workspace.package]
