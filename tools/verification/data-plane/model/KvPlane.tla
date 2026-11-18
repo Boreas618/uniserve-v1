@@ -6,18 +6,22 @@
 (* summarises what each node holds and may lag it, the prefill-to-decode   *)
 (* handoff by its three paths (push into pages the decode reserved, read   *)
 (* of the prefill's device pages under a lease, pull by key from the host  *)
-(* tier or the store), the tiering moves a KV program decides from the     *)
-(* directory, and the configuration's convergence as the environment:      *)
-(* role switches and epoch switches of replicas, under the assumptions E1  *)
-(* to E4.                                                                  *)
+(* tier or the store), the head-range resharding of a push or a read       *)
+(* between replicas of two tensor-parallel layouts, the tiering moves a KV *)
+(* program decides from the directory, and the configuration's            *)
+(* convergence as the environment: role switches and epoch switches of     *)
+(* replicas, under the assumptions E1 to E4.                               *)
 (*                                                                         *)
 (* A page's content is the value its key names: what the weights of a seed *)
 (* compute for a prefix of tokens. A request's items are its full pages,   *)
 (* which have keys, and its unkeyed items (the tokens after its last full  *)
-(* page and the live recurrent state), which have none. The one property   *)
-(* the data plane keeps (`specs/kv-data-plane.md` §3) is that every        *)
-(* content a request reads is the content it needs, through role switches, *)
-(* epoch switches, a stale directory and moves in flight.                  *)
+(* page and, for a hybrid model, the live recurrent state), which have     *)
+(* none. A page lies on the ranks of its replica's layout: each rank holds *)
+(* the slice of the content of the KV heads the layout gives it. The one   *)
+(* property the data plane keeps (`specs/kv-data-plane.md` §3) is that    *)
+(* every content a request reads is the content it needs, through role     *)
+(* switches, epoch switches, a stale directory, moves in flight, failed    *)
+(* copies and resharding between layouts.                                  *)
 (*                                                                         *)
 (* Each hazard is behaviour switched on by its name in `Hazards`: a guard  *)
 (* of the design taken away, which the configurations show violates a      *)
@@ -25,61 +29,133 @@
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
+(* The types Apalache checks the model's values by.                         *)
+\* @typeAlias: content = {s: Str, p: Str, q: Str, u: Str};
+\* @typeAlias: slice = {c: $content, h: Set(Str)};
+\* @typeAlias: key = {s: Str, p: Str};
+\* @typeAlias: copy = {kind: Str, q: Str, i: Str, src: Str, dst: Str, k: $key, l: Str, held: Bool, left: Set(Int)};
+\* @typeAlias: move = {src: Str, from: Str, dst: Str, to: Str, k: $key, l: Str, held: Bool};
+\* @typeAlias: entry = {tier: Str, k: $key, at: Str};
+\* @typeAlias: misread = {q: Str, i: Str, at: Str};
+KvPlaneAliases == TRUE
+
 CONSTANTS
-    Replicas,     \* the replicas of the deployment, each with its scheduler
-    Nodes,        \* the nodes, each with one Storage Server and its host tier
-    ReplicaNode,  \* [Replicas -> Nodes]: the node a replica's device memory is on
-    Frames,       \* device pages: the pages of every replica's device memory
-    FrameReplica, \* [Frames -> Replicas]: the replica a device page belongs to
-    Slots,        \* host pages: the pages of every node's host tier
-    SlotNode,     \* [Slots -> Nodes]: the node a host page is on
-    Requests,     \* the requests, each routed once
-    Full,         \* [Requests -> SUBSET FullNames]: a request's full pages
-    Prefix,       \* [Requests -> [FullNames -> Prefixes]]: the token prefix each full page ends
-    Last,         \* [Requests -> FullNames]: a request's last full page
-    Unkeyed,      \* the items every request has without a key: "tail", "state"
-    Prefixes,     \* token prefixes, from the start of a prompt to the end of a page
-    Seeds,        \* page seeds: the weights, precision and format that compute pages
-    InitialSeed,  \* [Replicas -> Seeds]
-    InitialRole,  \* [Replicas -> Roles]
-    MaxSwitches,  \* the role and epoch switches the environment makes (a bound)
-    MaxMoves,     \* the tiering moves the KV program asks for (a bound)
-    Hazards       \* the hazards switched on
+    \* @type: Set(Str);
+    Replicas,      \* the replicas of the deployment, each with its scheduler
+    \* @type: Set(Str);
+    Nodes,         \* the nodes, each with one Storage Server and its host tier
+    \* @type: Str -> Str;
+    ReplicaNode,   \* [Replicas -> Nodes]: the node a replica's device memory is on
+    \* @type: Set(Str);
+    Frames,        \* device pages: the pages of every replica's device memory
+    \* @type: Str -> Str;
+    FrameReplica,  \* [Frames -> Replicas]: the replica a device page belongs to
+    \* @type: Set(Str);
+    Slots,         \* host pages: the pages of every node's host tier
+    \* @type: Str -> Str;
+    SlotNode,      \* [Slots -> Nodes]: the node a host page is on
+    \* @type: Set(Str);
+    Heads,         \* the KV heads of a page's layers
+    \* @type: Set(Int);
+    Ranks,         \* the ranks of a replica's tensor-parallel group, by index
+    \* @type: Set(Str);
+    Layouts,       \* the tensor-parallel layouts of the deployment's replicas
+    \* @type: Str -> (Int -> Set(Str));
+    Part,          \* [Layouts -> [Ranks -> SUBSET Heads]]: the heads each rank holds
+    \* @type: Str -> Str;
+    ReplicaLayout, \* [Replicas -> Layouts]
+    \* @type: Str -> Str;
+    SlotLayout,    \* [Slots -> Layouts]: the layout of the session whose host region holds the page
+    \* @type: Set(Str);
+    Requests,      \* the requests, each routed once
+    \* @type: Str -> Set(Str);
+    Full,          \* [Requests -> SUBSET FullNames]: a request's full pages
+    \* @type: Str -> (Str -> Str);
+    Prefix,        \* [Requests -> [FullNames -> Prefixes]]: the token prefix each full page ends
+    \* @type: Str -> Str;
+    Last,          \* [Requests -> FullNames]: a request's last full page
+    \* @type: Set(Str);
+    Unkeyed,       \* the items every request has without a key: "tail", "state"
+    \* @type: Set(Str);
+    Prefixes,      \* token prefixes, from the start of a prompt to the end of a page
+    \* @type: Set(Str);
+    Seeds,         \* page seeds: the weights, precision and format that compute pages
+    \* @type: Str -> Str;
+    InitialSeed,   \* [Replicas -> Seeds]
+    \* @type: Str -> Str;
+    InitialRole,   \* [Replicas -> Roles]
+    \* @type: Int;
+    MaxSwitches,   \* the role and epoch switches the environment makes (a bound)
+    \* @type: Int;
+    MaxMoves,      \* the tiering moves the KV program asks for (a bound)
+    \* @type: Set(Str);
+    Hazards        \* the hazards switched on
+
+(* T4, the layouts' assumption: every layout gives every head to some rank, *)
+(* so the ranks of any layout together hold a whole page.                   *)
+ASSUME Cover == \A l \in Layouts : UNION {Part[l][j] : j \in Ranks} = Heads
 
 VARIABLES
     \* Device memory, per page.
-    content,  \* [Frames -> Content]: what the page holds
+    \* @type: Str -> (Int -> $slice);
+    content,  \* [Frames -> [Ranks -> Slice]]: what each rank of the page holds
+    \* @type: Str -> $key;
     fkey,     \* [Frames -> Keys \cup {NoKey}]: the key its replica's device cache indexes it by
+    \* @type: Str -> Str;
     owner,    \* [Frames -> Requests \cup {NONE}]: the request a private page belongs to
+    \* @type: Str -> Set(Str);
     pins,     \* [Frames -> SUBSET Requests]: the requests that use a cached page
+    \* @type: Str -> Set(Str);
     lease,    \* [Frames -> SUBSET Requests]: the requests a direct read lease holds it for
     \* Host tiers and the store.
+    \* @type: Str -> $key;
     hkey,     \* [Slots -> Keys \cup {NoKey}]: the key a host tier's index caches the page by
-    hcontent, \* [Slots -> Content]
-    store,    \* [Keys -> Content \cup {Absent}]: Mooncake Store's objects
+    \* @type: Str -> (Int -> $slice);
+    hcontent, \* [Slots -> [Ranks -> Slice]]
+    \* @type: $key -> (Str -> (Int -> $slice));
+    store,    \* [Keys -> [Layouts -> page \cup {AbsentPage}]]: Mooncake Store's objects per layout
     \* The cluster directory.
+    \* @type: Str -> Set($entry);
     dir,      \* [Nodes -> SUBSET Entry]: what each node last reported it holds
+    \* @type: Set($key);
     seen,     \* SUBSET Keys: the keys Mooncake's object events last stated stored
     \* The environment: what the configuration's convergence sets.
+    \* @type: Str -> Str;
     role,     \* [Replicas -> Roles]
+    \* @type: Str -> Str;
     seed,     \* [Replicas -> Seeds]: the seed of the replica's serving epoch
+    \* @type: Int;
     switches, \* the role and epoch switches made
     \* Requests.
+    \* @type: Str -> Str;
     phase,    \* [Requests -> {"new", "routed", "handoff", "decode", "done"}]
+    \* @type: Str -> Str;
     rp,       \* [Requests -> Replicas \cup {NONE}]: the replica that computes the prompt
+    \* @type: Str -> Str;
     rd,       \* [Requests -> Replicas \cup {NONE}]: the replica that generates the tokens
+    \* @type: Str -> Str;
     ps,       \* [Requests -> Seeds \cup {NONE}]: the seed of the prefill's epoch at routing
+    \* @type: Str -> Str;
     ds,       \* [Requests -> Seeds \cup {NONE}]: the seed of the decode's epoch at routing
+    \* @type: Str -> Str;
     pstate,   \* [Requests -> {"none", "computed", "released"}]: the prefill's pages
+    \* @type: Str -> (Str -> Str);
     pf,       \* [Requests -> [Items -> Frames \cup {NONE}]]: the prefill's page of each item
+    \* @type: Str -> (Str -> Str);
     df,       \* [Requests -> [Items -> Frames \cup {NONE}]]: the decode's page of each item
+    \* @type: Str -> (Str -> Str);
     via,      \* [Requests -> [Items -> Ways]]: how each item reaches the decode
+    \* @type: Str -> (Str -> Str);
     fill,     \* [Requests -> [Items -> Fills]]: whether the decode's page holds it yet
     \* Copies in flight.
+    \* @type: Set($copy);
     xfers,    \* the handoff's copies: pushes, reads and gets
+    \* @type: Set($move);
     moves,    \* the tiering moves
+    \* @type: Int;
     nmoves,   \* the tiering moves asked for
     \* History, assigned by actions and read by no guard.
+    \* @type: Set($misread);
     misread   \* the reads that returned content other than the reader needs
 
 device == <<content, fkey, owner, pins, lease>>
@@ -106,21 +182,37 @@ ItemsOf(q) == Full[q] \cup Unkeyed
 (* SeedlessKey roots the chain at no seed, so pages two epochs of different *)
 (* weights compute for one prefix share a key.                              *)
 Key(s, p) == [s |-> IF "SeedlessKey" \in Hazards THEN "any" ELSE s, p |-> p]
-Keys == {Key(s, p) : s \in Seeds, p \in Prefixes}
+Keys == {Key(x[1], x[2]) : x \in Seeds \X Prefixes}
 NoKey == [s |-> NONE, p |-> NONE]
 
 (* Content. A full page's is what seed s computes for prefix p; an unkeyed  *)
 (* item's is the live state request q's prompt leaves under seed s; Zero is *)
-(* what a page never written holds, Absent marks a key the store lacks.     *)
+(* what a page never written holds, Absent marks an object the store       *)
+(* lacks, Torn what a rank gathers from source ranks of different content. *)
 Page(s, p) == [s |-> s, p |-> p, q |-> NONE, u |-> NONE]
 Live(s, q, u) == [s |-> s, p |-> NONE, q |-> q, u |-> u]
 Zero == [s |-> NONE, p |-> NONE, q |-> NONE, u |-> NONE]
 Absent == [s |-> NONE, p |-> NONE, q |-> NONE, u |-> "absent"]
+Torn == [s |-> NONE, p |-> NONE, q |-> NONE, u |-> "torn"]
+
+(* What one rank holds of content c: the slice of the heads H. A rank that  *)
+(* holds no head holds nothing, whatever its page holds.                    *)
+Slice(c, H) == IF H = {} THEN [c |-> Zero, h |-> {}] ELSE [c |-> c, h |-> H]
+
+(* A page of layout l that holds content c: each rank its heads' slice.     *)
+PageOf(c, l) == [j \in Ranks |-> Slice(c, Part[l][j])]
+
+(* The store's answer for an object it lacks.                               *)
+AbsentPage == [j \in Ranks |-> [c |-> Absent, h |-> {}]]
+
+Lay(f) == ReplicaLayout[FrameReplica[f]]
+Holds(f, c) == content[f] = PageOf(c, Lay(f))
 
 (* What request q needs in its page of item i, computed under seed s.       *)
 Want(q, i, s) == IF i \in Full[q] THEN Page(s, Prefix[q][i]) ELSE Live(s, q, i)
 
 (* Whether content c is what key k names.                                   *)
+\* @type: ($key, $content) => Bool;
 Matches(k, c) == c.q = NONE /\ c.p = k.p /\ c.p # NONE /\ (k.s = "any" \/ c.s = k.s)
 
 (* The key the decode names item i of q by: its full page's under the      *)
@@ -133,7 +225,20 @@ ItemKey(q, i) ==
 FramesOf(r) == {f \in Frames : FrameReplica[f] = r}
 SlotsOf(n) == {h \in Slots : SlotNode[h] = n}
 Cached(r, k) == {f \in FramesOf(r) : fkey[f] = k}
-Hosted(n, k) == {h \in SlotsOf(n) : hkey[h] = k}
+
+(* A node's host tier answers a key in the regions of one layout: a host    *)
+(* page of another layout holds other heads per rank. The hazard           *)
+(* LayoutBlind answers from a page of any layout.                           *)
+Hosted(n, k, l) == {h \in SlotsOf(n) : hkey[h] = k /\ SlotLayout[h] = l}
+Answers(n, k, l) ==
+    IF "LayoutBlind" \in Hazards THEN {h \in SlotsOf(n) : hkey[h] = k} ELSE Hosted(n, k, l)
+
+(* The store's objects a get of key k into a page of layout l may read: an  *)
+(* object is named by its key, its layout and its rank's head range          *)
+(* (`mooncake.rs`, `Mapping::object`), so only the object of the reader's   *)
+(* layout. LayoutBlind reads an object of any layout.                        *)
+Objects(k, l) ==
+    {x \in Layouts : store[k][x] # AbsentPage /\ (x = l \/ "LayoutBlind" \in Hazards)}
 
 (* What copies in flight hold: the sources their holders keep for them and  *)
 (* the destinations they write. A read's source is held by its lease, not   *)
@@ -151,18 +256,24 @@ Free(f) == owner[f] = NONE /\ fkey[f] = NoKey /\ pins[f] = {} /\ Unleased(f) /\ 
 FreeFrames(r) == {f \in FramesOf(r) : Free(f)}
 FreeSlots(n) == {h \in SlotsOf(n) : hkey[h] = NoKey /\ h \notin Held}
 
-Injective(a) == \A i, j \in DOMAIN a : i # j => a[i] # a[j]
+(* Whether a gives each item of `need` its own page of `free`: the pages a *)
+(* step takes for the items it writes. The items outside `need` are not    *)
+(* read.                                                                    *)
+\* @type: (Str -> Str, Set(Str), Set(Str)) => Bool;
+Distinct(a, need, free) ==
+    /\ \A i \in need : a[i] \in free
+    /\ \A i, j \in need : i # j => a[i] # a[j]
 
 -----------------------------------------------------------------------------
 Init ==
-    /\ content = [f \in Frames |-> Zero]
+    /\ content = [f \in Frames |-> PageOf(Zero, Lay(f))]
     /\ fkey = [f \in Frames |-> NoKey]
     /\ owner = [f \in Frames |-> NONE]
     /\ pins = [f \in Frames |-> {}]
     /\ lease = [f \in Frames |-> {}]
     /\ hkey = [h \in Slots |-> NoKey]
-    /\ hcontent = [h \in Slots |-> Zero]
-    /\ store = [k \in Keys |-> Absent]
+    /\ hcontent = [h \in Slots |-> PageOf(Zero, SlotLayout[h])]
+    /\ store = [k \in Keys |-> [l \in Layouts |-> AbsentPage]]
     /\ dir = [n \in Nodes |-> {}]
     /\ seen = {}
     /\ role = InitialRole
@@ -213,15 +324,15 @@ Compute(q) ==
            hit == {i \in Full[q] : Cached(r, Key(s, Prefix[q][i])) # {}}
            need == ItemsOf(q) \ hit
            at(i) == CHOOSE f \in Cached(r, Key(s, Prefix[q][i])) : TRUE
-       IN \E a \in [need -> FreeFrames(r)] :
-            /\ Injective(a)
+       IN \E a \in [Items -> Frames] :
+            /\ Distinct(a, need, FreeFrames(r))
             /\ LET new == {a[i] : i \in need}
                    item(f) == CHOOSE i \in need : a[i] = f
                    reused == {at(i) : i \in hit}
                IN /\ pf' = [pf EXCEPT ![q] = [i \in Items |->
                                 IF i \in hit THEN at(i) ELSE IF i \in need THEN a[i] ELSE NONE]]
                   /\ content' = [f \in Frames |->
-                                IF f \in new THEN Want(q, item(f), s) ELSE content[f]]
+                                IF f \in new THEN PageOf(Want(q, item(f), s), Lay(f)) ELSE content[f]]
                   /\ fkey' = [f \in Frames |->
                                 IF f \in new /\ item(f) \in Full[q]
                                 THEN Key(s, Prefix[q][item(f)]) ELSE fkey[f]]
@@ -232,7 +343,7 @@ Compute(q) ==
                                 THEN pins[f] \cup {q} ELSE pins[f]]
                   /\ misread' = misread \cup
                                 {[q |-> q, i |-> i, at |-> "prefill"] :
-                                    i \in {j \in hit : content[at(j)] # Want(q, j, s)}}
+                                    i \in {j \in hit : ~Holds(at(j), Want(q, j, s))}}
     /\ pstate' = [pstate EXCEPT ![q] = "computed"]
     /\ UNCHANGED <<lease, tiers, known, env, phase, rp, rd, ps, ds, df, via, fill, flight>>
 
@@ -247,8 +358,8 @@ Reserve(q) ==
            hit == {i \in Full[q] : Cached(r, Key(s, Prefix[q][i])) # {}}
            need == ItemsOf(q) \ hit
            at(i) == CHOOSE f \in Cached(r, Key(s, Prefix[q][i])) : TRUE
-       IN \E a \in [need -> FreeFrames(r)] :
-            /\ Injective(a)
+       IN \E a \in [Items -> Frames] :
+            /\ Distinct(a, need, FreeFrames(r))
             /\ LET new == {a[i] : i \in need}
                    reused == {at(i) : i \in hit}
                IN /\ df' = [df EXCEPT ![q] = [i \in Items |->
@@ -266,14 +377,18 @@ Reserve(q) ==
 (* chooses how the full pages reach the decode, from the directory's       *)
 (* account of what the decode's node and the store hold: a pull from a     *)
 (* tier only when that account holds every page still to come (the        *)
-(* server's refusal). The unkeyed items are pushed or read: they have no   *)
-(* key to pull by. A handoff names the root of the prefill's pages; when   *)
-(* the decode's seed differs (an epoch switch between the two replicas'    *)
-(* convergences), the decode refuses the prefill's pages and computes them *)
-(* itself, while a pull, by keys of its own seed, stays. A page to be read *)
-(* is leased by the prefill.                                               *)
+(* server's refusal). The unkeyed items are pushed or read, or computed by *)
+(* the decode: they have no key to pull by. A hybrid model's live state is *)
+(* computed by the decode today (`kv::Kv::handoff` returns no handoff for a *)
+(* model that keeps a recurrent state: the decode computes the prompt past *)
+(* what it pulled), and pushed or read as a snapshot that travels with the *)
+(* handoff in the design. A handoff names the root of the prefill's pages; *)
+(* when the decode's seed differs (an epoch switch between the two         *)
+(* replicas' convergences), the decode refuses the prefill's pages and     *)
+(* computes them itself, while a pull, by keys of its own seed, stays. A   *)
+(* page to be read is leased by the prefill.                               *)
 Paths == {"push", "read", "pull_host", "pull_store"}
-TailPaths == IF "KeyedTail" \in Hazards THEN Paths ELSE {"push", "read"}
+TailPaths == IF "KeyedTail" \in Hazards THEN Paths \cup {"compute"} ELSE {"push", "read", "compute"}
 
 Found(q, path) ==
     \A i \in Full[q] :
@@ -304,8 +419,13 @@ Choose(q) ==
     /\ UNCHANGED <<content, fkey, owner, pins, tiers, known, env, rp, rd, ps, ds, pstate, pf, df,
                    flight, misread>>
 
-Copy(kind, q, i, src, dst, k, held) ==
-    [kind |-> kind, q |-> q, i |-> i, src |-> src, dst |-> dst, k |-> k, held |-> held, done |-> FALSE]
+(* A copy of the handoff: its kind, request and item, source and           *)
+(* destination, the key and the store object's layout of a get, whether its *)
+(* holder keeps the source for it, and the destination ranks a push or a    *)
+(* read has still to write.                                                 *)
+Copy(kind, q, i, src, dst, k, l, held, left) ==
+    [kind |-> kind, q |-> q, i |-> i, src |-> src, dst |-> dst, k |-> k, l |-> l,
+     held |-> held, left |-> left]
 
 (* Push: the prefill writes its page into the page the decode reserved,    *)
 (* which the decode keeps until the push ends (it frees a reserved page    *)
@@ -315,48 +435,67 @@ StartPush(q, i) ==
     /\ phase[q] = "handoff"
     /\ via[q][i] = "push"
     /\ fill[q][i] = "wait"
-    /\ xfers' = xfers \cup {Copy("push", q, i, pf[q][i], df[q][i], NoKey, TRUE)}
+    /\ xfers' = xfers \cup {Copy("push", q, i, pf[q][i], df[q][i], NoKey, NONE, TRUE, Ranks)}
     /\ fill' = [fill EXCEPT ![q][i] = "moving"]
     /\ UNCHANGED <<device, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf, df, via, moves,
                    nmoves, misread>>
 
-FinishPush(t) ==
-    /\ t \in xfers
-    /\ t.kind = "push"
-    /\ content' = [content EXCEPT ![t.dst] = content[t.src]]
-    /\ xfers' = xfers \ {t}
-    /\ fill' = IF phase[t.q] = "handoff" THEN [fill EXCEPT ![t.q][t.i] = "ok"] ELSE fill
-    /\ UNCHANGED <<fkey, owner, pins, lease, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf, df,
-                   via, moves, nmoves, misread>>
-
 (* Direct read: the decode reads the prefill's leased page into its own.   *)
-(* The read's end is its copy; its acknowledgement tells the prefill the   *)
-(* read is done and learns whether the lease still held, which ends the    *)
-(* lease. A lease held at the acknowledgement was held through the read,   *)
-(* since a lease that ends is never renewed; a read acknowledged after its *)
-(* lease expired is discarded and the item computed by the decode. The     *)
-(* hazard Unfenced takes every read.                                       *)
+(* Its acknowledgement tells the prefill the read is done and learns       *)
+(* whether the lease still held, which ends the lease. A lease held at the *)
+(* acknowledgement was held through the read, since a lease that ends is   *)
+(* never renewed; a read acknowledged after its lease expired is discarded *)
+(* and the item computed by the decode. The hazard Unfenced takes every    *)
+(* read.                                                                    *)
 StartRead(q, i) ==
     /\ phase[q] = "handoff"
     /\ via[q][i] = "read"
     /\ fill[q][i] = "wait"
-    /\ xfers' = xfers \cup {Copy("read", q, i, pf[q][i], df[q][i], NoKey, FALSE)}
+    /\ xfers' = xfers \cup {Copy("read", q, i, pf[q][i], df[q][i], NoKey, NONE, FALSE, Ranks)}
     /\ fill' = [fill EXCEPT ![q][i] = "moving"]
     /\ UNCHANGED <<device, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf, df, via, moves,
                    nmoves, misread>>
 
-FinishRead(t) ==
+(* Head-range resharding (`crates/storage-server/src/handoff.rs`): a push   *)
+(* or a read writes each rank of the destination by spans of its own, the  *)
+(* rank's heads each read from a rank of the source that holds it, so the  *)
+(* ranks of the decode's layout together come to hold what the source's    *)
+(* ranks hold, whatever the two layouts (T4). A rank's spans are one step:  *)
+(* each span copies its source's bytes at some moment before the copy's     *)
+(* end and the ranks' spans end in any order (T1). Gathered from ranks that *)
+(* hold slices of different contents, a rank holds a torn slice. The        *)
+(* hazard SameRank copies the source's rank of the same index whole, as a  *)
+(* copy that ignores the layouts would.                                     *)
+Gather(f, H) ==
+    LET from == {j \in Ranks : Part[Lay(f)][j] \cap H # {}}
+        c == content[f][CHOOSE j \in from : TRUE].c
+    IN IF from # {} /\ \A j \in from : content[f][j] = Slice(c, Part[Lay(f)][j])
+       THEN Slice(c, H) ELSE Slice(Torn, H)
+
+Span(t, j) ==
     /\ t \in xfers
-    /\ t.kind = "read"
-    /\ ~t.done
-    /\ content' = [content EXCEPT ![t.dst] = content[t.src]]
-    /\ xfers' = (xfers \ {t}) \cup {[t EXCEPT !.done = TRUE]}
+    /\ t.kind \in {"push", "read"}
+    /\ j \in t.left
+    /\ content' = [content EXCEPT ![t.dst][j] =
+                     IF "SameRank" \in Hazards THEN content[t.src][j]
+                     ELSE Gather(t.src, Part[Lay(t.dst)][j])]
+    /\ xfers' = (xfers \ {t}) \cup {[t EXCEPT !.left = @ \ {j}]}
     /\ UNCHANGED <<fkey, owner, pins, lease, tiers, known, env, reqs, moves, nmoves, misread>>
+
+(* A push ends once every destination rank is written (T2).                 *)
+FinishPush(t) ==
+    /\ t \in xfers
+    /\ t.kind = "push"
+    /\ t.left = {}
+    /\ xfers' = xfers \ {t}
+    /\ fill' = IF phase[t.q] = "handoff" THEN [fill EXCEPT ![t.q][t.i] = "ok"] ELSE fill
+    /\ UNCHANGED <<device, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf, df,
+                   via, moves, nmoves, misread>>
 
 Ack(t) ==
     /\ t \in xfers
     /\ t.kind = "read"
-    /\ t.done
+    /\ t.left = {}
     /\ LET kept == t.q \in lease[t.src] \/ "Unfenced" \in Hazards
        IN fill' = IF phase[t.q] = "handoff"
                   THEN [fill EXCEPT ![t.q][t.i] = IF kept THEN "ok" ELSE "miss"] ELSE fill
@@ -365,29 +504,43 @@ Ack(t) ==
     /\ UNCHANGED <<content, fkey, owner, pins, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf,
                    df, via, moves, nmoves, misread>>
 
+(* A transport fails a push or a read at any time, after any of its spans:  *)
+(* the copy ends failed, a read's acknowledgement ends its lease, and the   *)
+(* decode computes the item into the page the copy may have partly written *)
+(* (T3: a failure is reported as one, never as a completion).               *)
+Fail(t) ==
+    /\ t \in xfers
+    /\ t.kind \in {"push", "read"}
+    /\ fill' = IF phase[t.q] = "handoff" THEN [fill EXCEPT ![t.q][t.i] = "miss"] ELSE fill
+    /\ lease' = IF t.kind = "read" THEN [lease EXCEPT ![t.src] = @ \ {t.q}] ELSE lease
+    /\ xfers' = xfers \ {t}
+    /\ UNCHANGED <<content, fkey, owner, pins, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf,
+                   df, via, moves, nmoves, misread>>
+
 (* Pull: the decode asks a tier for the item's key. The host tier of its    *)
-(* node answers from its own index: the page cached under the key, kept     *)
-(* for the copy, or a miss, which the decode computes; the store answers    *)
-(* by key, a get that fails when the object is gone (M1). The hazard        *)
-(* StaleAddress reads the host page the directory's entry names, without    *)
-(* the holder's index and without the holder keeping it.                    *)
+(* node answers from its own index, in the regions of the decode's layout:  *)
+(* the page cached under the key, kept for the copy, or a miss, which the   *)
+(* decode computes; the store answers by the object of the key and the      *)
+(* decode's layout, a get that fails when the object is gone (M1). The      *)
+(* hazard StaleAddress reads the host page the directory's entry names,     *)
+(* without the holder's index and without the holder keeping it.           *)
 StartGet(q, i) ==
     /\ phase[q] = "handoff"
     /\ via[q][i] \in {"pull_host", "pull_store"}
     /\ fill[q][i] = "wait"
     /\ LET k == ItemKey(q, i)
            n == ReplicaNode[rd[q]]
+           l == Lay(df[q][i])
            sources ==
-             IF via[q][i] = "pull_store" THEN
-                 IF store[k] # Absent THEN {<<STORE, TRUE>>} ELSE {}
+             IF via[q][i] = "pull_store" THEN {<<STORE, x, TRUE>> : x \in Objects(k, l)}
              ELSE IF "StaleAddress" \in Hazards THEN
-                 {<<e.at, FALSE>> : e \in {x \in dir[n] : x.tier = "host" /\ x.k = k}}
-             ELSE {<<h, TRUE>> : h \in Hosted(n, k)}
+                 {<<e.at, NONE, FALSE>> : e \in {x \in dir[n] : x.tier = "host" /\ x.k = k}}
+             ELSE {<<h, NONE, TRUE>> : h \in Answers(n, k, l)}
        IN IF sources = {}
           THEN /\ fill' = [fill EXCEPT ![q][i] = "miss"]
                /\ xfers' = xfers
           ELSE \E src \in sources :
-                 /\ xfers' = xfers \cup {Copy("get", q, i, src[1], df[q][i], k, src[2])}
+                 /\ xfers' = xfers \cup {Copy("get", q, i, src[1], df[q][i], k, src[2], src[3], {})}
                  /\ fill' = [fill EXCEPT ![q][i] = "moving"]
     /\ UNCHANGED <<device, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf, df, via, moves,
                    nmoves, misread>>
@@ -395,8 +548,8 @@ StartGet(q, i) ==
 FinishGet(t) ==
     /\ t \in xfers
     /\ t.kind = "get"
-    /\ LET c == IF t.src = STORE THEN store[t.k] ELSE hcontent[t.src]
-           got == c # Absent
+    /\ LET c == IF t.src = STORE THEN store[t.k][t.l] ELSE hcontent[t.src]
+           got == c # AbsentPage
        IN /\ content' = IF got THEN [content EXCEPT ![t.dst] = c] ELSE content
           /\ fill' = IF phase[t.q] = "handoff"
                      THEN [fill EXCEPT ![t.q][t.i] = IF got THEN "ok" ELSE "miss"] ELSE fill
@@ -408,7 +561,7 @@ FinishGet(t) ==
 Recompute(q, i) ==
     /\ phase[q] = "handoff"
     /\ fill[q][i] = "miss"
-    /\ content' = [content EXCEPT ![df[q][i]] = Want(q, i, ds[q])]
+    /\ content' = [content EXCEPT ![df[q][i]] = PageOf(Want(q, i, ds[q]), Lay(df[q][i]))]
     /\ fill' = [fill EXCEPT ![q][i] = "redone"]
     /\ UNCHANGED <<fkey, owner, pins, lease, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf,
                    df, via, flight, misread>>
@@ -423,7 +576,7 @@ Decode(q) ==
     /\ phase' = [phase EXCEPT ![q] = "decode"]
     /\ misread' = misread \cup
                   {[q |-> q, i |-> i, at |-> "decode"] :
-                      i \in {j \in ItemsOf(q) : content[df[q][j]] # Want(q, j, ds[q])}}
+                      i \in {j \in ItemsOf(q) : ~Holds(df[q][j], Want(q, j, ds[q]))}}
     /\ UNCHANGED <<device, tiers, known, env, rp, rd, ps, ds, pstate, pf, df, via, fill, flight>>
 
 (* The request ends: its decode's full pages are cached under their keys   *)
@@ -488,38 +641,51 @@ Abort(q) ==
 (* host tier (a prefetch). The program names pages by what the directory    *)
 (* states; the source's holder resolves the key in its own index when the   *)
 (* move starts and keeps the page until it ends, and skips a move whose key *)
-(* it no longer holds. A host page is written privately and cached under    *)
-(* its key when the copy ends; a node caches a key in one page. The hazard  *)
-(* StaleAddress copies the page at the address the directory's entry names. *)
-Move(src, from, dst, to, k, held) ==
-    [src |-> src, from |-> from, dst |-> dst, to |-> to, k |-> k, held |-> held]
+(* it no longer holds. A page moves within one layout: a demotion into the  *)
+(* host region of its replica's layout, a put into the object of its        *)
+(* layout, a prefetch of the object of the host region's layout. A host     *)
+(* page is written privately and cached under its key when the copy ends; a *)
+(* node caches a key in one page per layout. The hazard StaleAddress copies *)
+(* the page at the address the directory's entry names; LayoutBlind moves   *)
+(* a page into a host region or from a store object of another layout.      *)
+Move(src, from, dst, to, k, l, held) ==
+    [src |-> src, from |-> from, dst |-> dst, to |-> to, k |-> k, l |-> l, held |-> held]
 
-Arriving(n, k) == \E m \in moves : m.to = "host" /\ SlotNode[m.dst] = n /\ m.k = k
+Arriving(n, k, l) ==
+    \E m \in moves : m.to = "host" /\ SlotNode[m.dst] = n /\ m.k = k /\ SlotLayout[m.dst] = l
 
 (* The sources a move of key k from node n's tier may read.                *)
 Sources(n, tier, k) ==
     IF "StaleAddress" \in Hazards
     THEN {e.at : e \in {x \in dir[n] : x.tier = tier /\ x.k = k}}
     ELSE IF tier = "device" THEN {f \in Frames : ReplicaNode[FrameReplica[f]] = n /\ fkey[f] = k}
-    ELSE Hosted(n, k)
+    ELSE {h \in SlotsOf(n) : hkey[h] = k}
+
+(* The host pages of node n a page of layout l may move into.               *)
+Receiving(n, l) ==
+    {h \in FreeSlots(n) : SlotLayout[h] = l \/ "LayoutBlind" \in Hazards}
 
 StartMove ==
     /\ nmoves < MaxMoves
     /\ \E k \in Keys :
         \/ \E n \in Nodes, tier \in {"device", "host"} :
              \E src \in Sources(n, tier, k) :
-                \/ /\ tier = "device"
-                   /\ Hosted(n, k) = {}
-                   /\ ~Arriving(n, k)
-                   /\ \E h \in FreeSlots(n) :
-                        moves' = moves \cup {Move(src, tier, h, "host", k, "StaleAddress" \notin Hazards)}
-                \/ /\ store[k] = Absent
-                   /\ moves' = moves \cup {Move(src, tier, STORE, "store", k, "StaleAddress" \notin Hazards)}
-        \/ /\ store[k] # Absent
-           /\ \E n \in Nodes :
-                /\ Hosted(n, k) = {}
-                /\ ~Arriving(n, k)
-                /\ \E h \in FreeSlots(n) : moves' = moves \cup {Move(STORE, "store", h, "host", k, TRUE)}
+                LET l == IF tier = "device" THEN Lay(src) ELSE SlotLayout[src]
+                IN \/ /\ tier = "device"
+                      /\ \E h \in Receiving(n, l) :
+                           /\ Hosted(n, k, SlotLayout[h]) = {}
+                           /\ ~Arriving(n, k, SlotLayout[h])
+                           /\ moves' = moves \cup
+                                         {Move(src, tier, h, "host", k, l, "StaleAddress" \notin Hazards)}
+                   \/ /\ store[k][l] = AbsentPage
+                      /\ moves' = moves \cup
+                                    {Move(src, tier, STORE, "store", k, l, "StaleAddress" \notin Hazards)}
+        \/ \E l \in Layouts, n \in Nodes :
+             /\ store[k][l] # AbsentPage
+             /\ \E h \in Receiving(n, l) :
+                  /\ Hosted(n, k, SlotLayout[h]) = {}
+                  /\ ~Arriving(n, k, SlotLayout[h])
+                  /\ moves' = moves \cup {Move(STORE, "store", h, "host", k, l, TRUE)}
     /\ nmoves' = nmoves + 1
     /\ UNCHANGED <<device, tiers, known, env, reqs, xfers, misread>>
 
@@ -527,14 +693,14 @@ FinishMove(m) ==
     /\ m \in moves
     /\ LET c == CASE m.from = "device" -> content[m.src]
                   [] m.from = "host" -> hcontent[m.src]
-                  [] OTHER -> store[m.k]
-       IN IF c = Absent
+                  [] OTHER -> store[m.k][m.l]
+       IN IF c = AbsentPage
           THEN UNCHANGED <<hkey, hcontent, store>>
           ELSE IF m.to = "host"
           THEN /\ hkey' = [hkey EXCEPT ![m.dst] = m.k]
                /\ hcontent' = [hcontent EXCEPT ![m.dst] = c]
                /\ store' = store
-          ELSE /\ store' = [store EXCEPT ![m.k] = c]
+          ELSE /\ store' = [store EXCEPT ![m.k][m.l] = c]
                /\ UNCHANGED <<hkey, hcontent>>
     /\ moves' = moves \ {m}
     /\ UNCHANGED <<device, known, env, reqs, xfers, nmoves, misread>>
@@ -556,9 +722,9 @@ EvictSlot(h) ==
     /\ hkey' = [hkey EXCEPT ![h] = NoKey]
     /\ UNCHANGED <<device, hcontent, store, known, env, reqs, flight, misread>>
 
-EvictStore(k) ==
-    /\ store[k] # Absent
-    /\ store' = [store EXCEPT ![k] = Absent]
+EvictStore(k, l) ==
+    /\ store[k][l] # AbsentPage
+    /\ store' = [store EXCEPT ![k][l] = AbsentPage]
     /\ UNCHANGED <<device, hkey, hcontent, known, env, reqs, flight, misread>>
 
 -----------------------------------------------------------------------------
@@ -567,7 +733,8 @@ EvictStore(k) ==
 (* entries. The report and every change after it are separate steps, so    *)
 (* the directory lags. A Storage Server that restarts or reconnects starts  *)
 (* with no entries of its node until it reports. Mooncake's object events   *)
-(* state the store's keys as of when they were sent.                        *)
+(* state the store's keys as of when they were sent: a key while any object *)
+(* of it stands.                                                            *)
 Entry(tier, k, at) == [tier |-> tier, k |-> k, at |-> at]
 
 Report(n) ==
@@ -583,7 +750,7 @@ Restart(n) ==
     /\ UNCHANGED <<device, tiers, seen, env, reqs, flight, misread>>
 
 Events ==
-    /\ seen' = {k \in Keys : store[k] # Absent}
+    /\ seen' = {k \in Keys : \E l \in Layouts : store[k][l] # AbsentPage}
     /\ seen' # seen
     /\ UNCHANGED <<device, tiers, dir, env, reqs, flight, misread>>
 
@@ -598,7 +765,8 @@ Events ==
 (*     (a change of weights, precision or format; one that keeps them      *)
 (*     keeps the seed and changes nothing here). The epochs of a replica    *)
 (*     share its device pages through its Storage Server, which carries    *)
-(*     the device cache's index across the switch.                         *)
+(*     the device cache's index across the switch. A replica keeps its     *)
+(*     layout: a change of layout is a replica of its own.                 *)
 (* E3: a request keeps the epochs it was routed to: the old epoch drains   *)
 (*     its requests (`ps`, `ds`), and one that migrates is a new request.  *)
 (* E4: convergence switches replicas one at a time, so replicas of two      *)
@@ -640,16 +808,17 @@ Plane ==
         \/ \E i \in ItemsOf(q) : StartRead(q, i)
         \/ \E i \in ItemsOf(q) : StartGet(q, i)
         \/ \E i \in ItemsOf(q) : Recompute(q, i)
+    \/ \E t \in xfers : \E j \in Ranks : Span(t, j)
     \/ \E t \in xfers : FinishPush(t)
-    \/ \E t \in xfers : FinishRead(t)
     \/ \E t \in xfers : Ack(t)
+    \/ \E t \in xfers : Fail(t)
     \/ \E t \in xfers : FinishGet(t)
     \/ \E q \in Requests, f \in Frames : Expire(q, f)
     \/ StartMove
     \/ \E m \in moves : FinishMove(m)
     \/ \E f \in Frames : EvictFrame(f)
     \/ \E h \in Slots : EvictSlot(h)
-    \/ \E k \in Keys : EvictStore(k)
+    \/ \E k \in Keys, l \in Layouts : EvictStore(k, l)
     \/ \E n \in Nodes : Report(n)
     \/ \E n \in Nodes : Restart(n)
     \/ Events
@@ -659,18 +828,19 @@ Next == Plane \/ Environment
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-Content == {Zero, Absent} \cup {Page(s, p) : s \in Seeds, p \in Prefixes}
-                         \cup {Live(s, q, u) : s \in Seeds, q \in Requests, u \in Unkeyed}
+Content == {Zero, Absent, Torn} \cup {Page(x[1], x[2]) : x \in Seeds \X Prefixes}
+                                \cup {Live(x[1], x[2], x[3]) : x \in Seeds \X Requests \X Unkeyed}
+Slices == {Slice(x[1], x[2]) : x \in Content \X SUBSET Heads}
 
 TypeOK ==
-    /\ content \in [Frames -> Content]
+    /\ content \in [Frames -> [Ranks -> Slices]]
     /\ fkey \in [Frames -> Keys \cup {NoKey}]
     /\ owner \in [Frames -> Requests \cup {NONE}]
     /\ pins \in [Frames -> SUBSET Requests]
     /\ lease \in [Frames -> SUBSET Requests]
     /\ hkey \in [Slots -> Keys \cup {NoKey}]
-    /\ hcontent \in [Slots -> Content]
-    /\ store \in [Keys -> Content]
+    /\ hcontent \in [Slots -> [Ranks -> Slices]]
+    /\ store \in [Keys -> [Layouts -> [Ranks -> Slices] \cup {AbsentPage}]]
     /\ seen \subseteq Keys
     /\ role \in [Replicas -> Roles]
     /\ seed \in [Replicas -> Seeds]

@@ -1,18 +1,19 @@
 # The KV data plane's design model
 
-The model of `specs/kv-data-plane.md`: the KV cache stack's data plane across replicas and nodes. Pages are addressed by content key on three tiers (a replica's device memory, its node's host tier, Mooncake Store); a cluster directory summarises what each node holds and may lag it; a prefill-to-decode handoff moves a request's pages by push into pages the decode reserved, by a read of the prefill's device pages under a lease, or by a pull by key from the host tier or the store, and its unkeyed items (the tail after the last full page, the live recurrent state) by push or read alone; the KV program's tiering moves copy pages between tiers on the directory's account; and the configuration's convergence switches roles and epochs at any step. Nothing here needs a device.
+The model of `specs/kv-data-plane.md`: the KV cache stack's data plane across replicas and nodes. Pages are addressed by content key on three tiers (a replica's device memory, its node's host tier, Mooncake Store); a page lies on the ranks of its replica's tensor-parallel layout, each rank holding its heads' slice, a host page in the region of one layout, and the store keeps an object per key and layout; a cluster directory summarises what each node holds and may lag it; a prefill-to-decode handoff moves a request's pages by push into pages the decode reserved, by a read of the prefill's device pages under a lease, or by a pull by key from the host tier or the store, a push or a read writing the decode's ranks one at a time from the source ranks that hold their heads (head-range resharding between two layouts) and failing at any time; its unkeyed items (the tail after the last full page, a hybrid model's live recurrent state) are pushed, read or computed by the decode, never pulled; the KV program's tiering moves copy pages between tiers on the directory's account; and the configuration's convergence switches roles and epochs at any step. Every part of the stack it abstracts is an assumption with its named check (`specs/kv-data-plane.md` §1 and §5). Nothing here needs a device.
 
 ## Layout
 
 | Folder | What it holds |
 | --- | --- |
-| `model/` | `KvPlane.tla`, the design model and its environment: the convergence's role and epoch switches under the assumptions E1 to E4, Mooncake Store under M1, each node's buffer pool under B1 (`specs/kv-data-plane.md` §5). Each hazard is behaviour switched on by its name in `Hazards`: `StaleAddress`, `EarlyRelease`, `Unfenced`, `UnreservedPush`, `KeyedTail`, `SeedBlind`, `SeedlessKey`, `RoleFlush` (`specs/kv-data-plane.md` §3) |
-| `properties/` | `PlaneSafety.tla`: D1 to D7 and G1 as formulas over `KvPlane` (D1 is the stack's core invariant: every content a request reads is what its key, or its live state, names); `PlaneFinality.tla`: D8 under weak fairness of each request's own steps; `PlaneWitness.tla`: behaviours the design must reach, each stated as never happening so that TLC reports it; `properties.toml` lists them |
-| `configs/` | The configurations TLC searches (`MC_*.tla`, `MC_*.cfg`) |
-| `scripts/` | `tlc.sh`, one configuration; `suite.sh`, every run with the verdict expected of it |
+| `model/` | `KvPlane.tla`, the design model and its environment: the convergence's role and epoch switches under the assumptions E1 to E4, Mooncake Store under M1, each node's buffer pool under B1 (`specs/kv-data-plane.md` §5). Each hazard is behaviour switched on by its name in `Hazards`: `StaleAddress`, `EarlyRelease`, `Unfenced`, `UnreservedPush`, `KeyedTail`, `SeedBlind`, `SeedlessKey`, `RoleFlush`, `SameRank`, `LayoutBlind` (`specs/kv-data-plane.md` §3). Apalache's type annotations are comments TLC ignores |
+| `properties/` | `PlaneSafety.tla`: D1 to D7, D9 and G1 as formulas over `KvPlane` (D1 is the stack's core invariant: every content a request reads is what its key, or its live state, names); `PlaneFinality.tla`: D8 under weak fairness of each request's own steps; `PlaneWitness.tla`: behaviours the design must reach, each stated as never happening so that TLC reports it; `properties.toml` lists them |
+| `proof/` | `PlaneInductive.tla`: the inductive invariant `IndInv` and the proof's assumptions `Design` and `Sizes`; `PlaneProof.tla` (initiation, safety from `IndInv`, the shared lemmas), `PlaneStep1.tla` to `PlaneStep6.tla` (the inductive step, action by action), `PlaneStep.tla` (its assembly, `Spec => []Safety` and `Spec => ConfigUntouched`) |
+| `configs/` | The configurations TLC searches (`MC_*.tla`, `MC_*.cfg`), each also checking `IndInv` and `ASSUME Sizes`; `MC_Apalache.tla`, the constants and generated states for Apalache |
+| `scripts/` | `tlc.sh`, one configuration; `suite.sh`, every run with the verdict expected of it; `prove.sh`, the TLAPS proof; `apalache.sh` and `apalache_step.sh`, Apalache |
 | `log.md` | Every run with the prediction written before it and its outcome |
 
-The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21, in `TLA_TOOLS` (default `/workspace/dev/tools/tla`). A configuration runs from `configs/` with `model/` and `properties/` as TLC's library. TLC's states and logs go to `$TLC_LOGS`, by default `artifacts/verification/data-plane/` under the repository, and the states are removed when a run ends.
+The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21, Apalache 0.63.0 and TLAPS (`tlapm`) with z3, in `TLA_TOOLS` (default `/workspace/dev/tools/tla`). A configuration runs from `configs/` with `model/`, `properties/` and `proof/` as TLC's library; TLAPS proves a module in `proof/` with the other two folders on its include path. TLC's states and logs go to `$TLC_LOGS`, by default `artifacts/verification/data-plane/` under the repository, and the states are removed when a run ends.
 
 | Configuration | What it searches |
 | --- | --- |
@@ -20,6 +21,8 @@ The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21, in `TLA_TOOLS` (defaul
 | `MC_Reuse` | Two requests of one prefix (a full page, a tail) through one prefill and one decode replica on one node: reuse of a cached page on either side, a request's pages taking pages another released or aborted, a pull from the store after one move puts the page there |
 | `MC_Stale` | Two requests of two prefixes, full pages alone, one host page and two moves: the directory reports a page under one key while it comes to hold the other; the store's events lag |
 | `MC_Switch` | Two requests of one prefix on two replicas on two nodes while up to two role or epoch switches happen at any step, over two seeds; the device tier alone |
+| `MC_Reshard` | One request between a replica of two ranks (one head each) and one of one rank (both heads), both mixed, so the handoff reshards either way; a host page of each layout, two moves |
+| `MC_Hybrid` | `MC_Handoff` with a hybrid model's live state beside the tail, three device pages per replica, two moves |
 | `MC_Finality` | `MC_Handoff` without symmetry, under `FairSpec`, for D8 |
 
 ## Running the checks
@@ -32,7 +35,13 @@ HAZARDS=StaleAddress tools/verification/data-plane/scripts/tlc.sh MC_Stale
 ONLY="NoPullStore" tools/verification/data-plane/scripts/tlc.sh MC_Handoff
 ```
 
-`TLC_WORKERS` and `TLC_HEAP` set TLC's workers and its Java heap (defaults 32 and 32g); `suite.sh` runs the design's configurations side by side, so their sum is what the host must hold. `MC_Switch` takes 14 minutes on 120 workers and a 200 GB heap (`TLC_WORKERS=120 TLC_HEAP=200g tlc.sh MC_Switch`); the hazards and witnesses each stop at their violation within seconds.
+```bash
+tools/verification/data-plane/scripts/prove.sh                     # the TLAPS proof, every module
+tools/verification/data-plane/scripts/apalache.sh --init=IndInit --inv=Safety --length=0 --cinit=ConstInit
+CINIT=ConstInitTwo tools/verification/data-plane/scripts/apalache_step.sh OUT
+```
+
+`TLC_WORKERS` and `TLC_HEAP` set TLC's workers and its Java heap (defaults 32 and 32g); `suite.sh` runs the design's configurations but `MC_Switch` side by side (72 workers), then `MC_Switch` alone, about 80 minutes on 96 workers and a 200 GB heap (`SWITCH_WORKERS`, `SWITCH_HEAP`); the hazards and witnesses each stop at their violation within seconds.
 
 ## What is established
 

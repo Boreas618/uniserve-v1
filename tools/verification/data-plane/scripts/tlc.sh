@@ -12,8 +12,8 @@ T=${TLA_TOOLS:-/workspace/dev/tools/tla}
 config=$1; shift; [ "${1:-}" = "--" ] && shift
 here=$(cd "$(dirname "$0")/.." && pwd)
 logs=${TLC_LOGS:-$(cd "$here/../../.." && pwd)/artifacts/verification/data-plane}; mkdir -p "$logs"
-# The configurations run from configs/; the modules they extend lie in model/
-# and properties/, which TLC searches as its library.
+# The configurations run from configs/; the modules they extend lie in model/,
+# properties/ and proof/, which TLC searches as its library.
 cd "$here/configs"
 cfg="$here/configs/$config.cfg"; name="$config"
 if [ -n "${HAZARDS:-}" ]; then
@@ -27,7 +27,7 @@ if [ -n "${ONLY:-}" ]; then
 fi
 log="$logs/$name.log"
 "$T"/jdk-21.0.13+9/bin/java -XX:+UseParallelGC -Xmx${TLC_HEAP:-32g} \
-    -DTLA-Library="$here/model:$here/properties" -cp "$T/tla2tools.jar" tlc2.TLC \
+    -DTLA-Library="$here/model:$here/properties:$here/proof" -cp "$T/tla2tools.jar" tlc2.TLC \
     -workers ${TLC_WORKERS:-32} -noGenerateSpecTE -metadir "$logs/states-$name" -config "$cfg" "$@" "$config.tla" > "$log" 2>&1
 status=$?
 # The states directory is only TLC's working store: removed once the run ends.

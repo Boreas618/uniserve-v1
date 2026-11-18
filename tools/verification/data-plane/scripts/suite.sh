@@ -1,9 +1,13 @@
 #!/bin/bash
 # The suite of the data plane's model: every configuration of the design
-# completes with no violation, every hazard violates the property stated for
-# it, and every witness of reachability is violated. Prints one line per run
-# and exits non-zero when a run differs from what is stated here.
+# completes with no violation of PlaneSafety, ConfigUntouched or the proof's
+# inductive invariant IndInv, every hazard violates the property stated for it,
+# every witness of reachability is violated, and D8 holds in MC_Finality.
+# Prints one line per run and exits non-zero when a run differs from what is
+# stated here.
 #   suite.sh [design|hazards|validation|witnesses|finality]...      (all by default)
+# The design part runs MC_Switch, by far the largest, after the others, on
+# $SWITCH_WORKERS workers (default 96) and a heap of $SWITCH_HEAP (default 200g).
 set -u
 cd "$(dirname "$0")"
 export TLC_LOGS=${TLC_LOGS:-$(cd ../../../.. && pwd)/artifacts/verification/data-plane/suite}
@@ -12,8 +16,12 @@ mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design, each searched completely, with the TLC
-# workers each takes: MC_Switch, the largest, has most of the host.
-design="MC_Handoff:8 MC_Stale:16 MC_Reuse:16 MC_Switch:96"
+# workers each takes.
+design="MC_Handoff:8 MC_Reshard:8 MC_Hybrid:8 MC_Stale:16 MC_Reuse:32"
+
+# The safety properties: a hazard's run checks them and not IndInv, whose
+# clauses state the design's guards and so would be reported first.
+safety="Faithful Filled Integrity Reserved LeaseHeld Holding UnkeyedPushed OneKey Resharded"
 
 # configuration, hazard switched on, the invariants one of which is reported.
 hazards="
@@ -25,6 +33,8 @@ MC_Stale StaleAddress Integrity|Filled
 MC_Switch SeedBlind Filled
 MC_Switch SeedlessKey Faithful|Filled
 MC_Switch RoleFlush Holding|Reserved|LeaseHeld
+MC_Reshard SameRank Resharded
+MC_Reshard LayoutBlind Integrity|Filled
 "
 
 # configuration, hazard, and properties checked alone, one of which must be
@@ -34,13 +44,16 @@ MC_Handoff KeyedTail Filled|Faithful
 MC_Reuse EarlyRelease Filled|Faithful
 MC_Reuse UnreservedPush Filled|Faithful
 MC_Switch RoleFlush Filled|Faithful
+MC_Reshard SameRank Filled|Faithful
 "
 
 # configuration and the witnesses it must violate.
 witnesses="
-MC_Handoff NoPush NoRead NoPullHost NoPullStore NoUnkeyedRead NoStaleMiss NoExpiredRead
+MC_Handoff NoPush NoRead NoPullHost NoPullStore NoUnkeyedRead NoStaleMiss NoExpiredRead NoFailedPush
 MC_Reuse NoReuse
 MC_Switch NoSeedMix NoRoleDrain
+MC_Reshard NoReshard NoStaleMiss
+MC_Hybrid NoStatePush NoStateRead NoStateComputed
 "
 
 # Runs one configuration and records whether it ended as `expected`: "none" for
@@ -68,10 +81,13 @@ for part in $parts; do
             for entry in $design; do
                 config=${entry%:*}; workers=${entry#*:}
                 TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g run "$config" "$config" none &
-            done ;;
+            done
+            wait
+            TLC_WORKERS=${SWITCH_WORKERS:-96} TLC_HEAP=${SWITCH_HEAP:-200g} run MC_Switch MC_Switch none ;;
         hazards)
             while read -r config hazard expected; do
-                [ -n "$config" ] && TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard run "$config $hazard" "$config" "$expected" &
+                [ -n "$config" ] && TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard ONLY="$safety" \
+                    run "$config $hazard" "$config" "$expected" &
             done <<< "$hazards" ;;
         validation)
             while read -r config hazard expected; do
@@ -86,7 +102,7 @@ for part in $parts; do
                 done
             done <<< "$witnesses" ;;
         finality)
-            TLC_WORKERS=8 run MC_Finality MC_Finality none & ;;
+            TLC_WORKERS=16 TLC_HEAP=48g run MC_Finality MC_Finality none & ;;
     esac
 done
 wait

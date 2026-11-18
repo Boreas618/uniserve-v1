@@ -1,5 +1,5 @@
 ----------------------------- MODULE PlaneSafety -----------------------------
-(* The safety properties of the KV data plane (specs/kv-data-plane.md §3),  *)
+(* The safety properties of the KV data plane (specs/kv-data-plane.md §2),  *)
 (* as formulas over KvPlane.                                                *)
 EXTENDS KvPlane
 
@@ -15,14 +15,18 @@ Faithful == misread = {}
 (* the request needs, until the request ends.                               *)
 Filled ==
     \A q \in Requests : Active(q) =>
-        \A i \in ItemsOf(q) : Delivered(q, i) => content[df[q][i]] = Want(q, i, ds[q])
+        \A i \in ItemsOf(q) : Delivered(q, i) => Holds(df[q][i], Want(q, i, ds[q]))
 
 (* D2 Integrity: every page a tier indexes by a key holds that key's        *)
-(* content: a device cache's, a host tier's and the store's.                *)
+(* content on every rank of its layout: a device cache's, a host tier's    *)
+(* and the store's objects of each layout.                                  *)
 Integrity ==
-    /\ \A f \in Frames : fkey[f] # NoKey => Matches(fkey[f], content[f])
-    /\ \A h \in Slots : hkey[h] # NoKey => Matches(hkey[h], hcontent[h])
-    /\ \A k \in Keys : store[k] # Absent => Matches(k, store[k])
+    /\ \A f \in Frames : fkey[f] # NoKey =>
+          \E c \in Content : Matches(fkey[f], c) /\ content[f] = PageOf(c, Lay(f))
+    /\ \A h \in Slots : hkey[h] # NoKey =>
+          \E c \in Content : Matches(hkey[h], c) /\ hcontent[h] = PageOf(c, SlotLayout[h])
+    /\ \A k \in Keys, l \in Layouts : store[k][l] # AbsentPage =>
+          \E c \in Content : Matches(k, c) /\ store[k][l] = PageOf(c, l)
 
 (* D3 Reservation: every copy of a handoff writes a page its request's      *)
 (* decode reserved for it and still holds.                                  *)
@@ -58,10 +62,20 @@ UnkeyedPushed == \A t \in xfers : t.kind = "get" => t.i \in Full[t.q]
 (* cached.                                                                  *)
 OneKey ==
     /\ \A r \in Replicas, k \in Keys : Cardinality(Cached(r, k)) <= 1
-    /\ \A n \in Nodes, k \in Keys : Cardinality(Hosted(n, k)) <= 1
+    /\ \A n \in Nodes, k \in Keys, l \in Layouts : Cardinality(Hosted(n, k, l)) <= 1
     /\ \A f \in Frames : owner[f] # NONE => fkey[f] = NoKey
 
-Safety == Faithful /\ Filled /\ Integrity /\ Reserved /\ LeaseHeld /\ Holding /\ UnkeyedPushed /\ OneKey
+(* D9 Resharding: every destination rank a push, or a read whose lease     *)
+(* still holds, has written holds its own heads' slice of the content the  *)
+(* request needs, so once every rank is written the decode's ranks         *)
+(* together hold the content the key names, whatever the two layouts.      *)
+Resharded ==
+    \A t \in xfers :
+        t.kind \in {"push", "read"} /\ (t.kind = "push" \/ t.q \in lease[t.src]) =>
+            \A j \in Ranks \ t.left :
+                content[t.dst][j] = Slice(Want(t.q, t.i, ps[t.q]), Part[Lay(t.dst)][j])
+
+Safety == Faithful /\ Filled /\ Integrity /\ Reserved /\ LeaseHeld /\ Holding /\ UnkeyedPushed /\ OneKey /\ Resharded
 
 (* G1, the guarantee to the convergence model: only the environment's       *)
 (* switches change a role or a seed; no step of the data plane does.        *)

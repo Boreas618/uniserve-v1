@@ -374,3 +374,37 @@ fn drain(reader: &OwnedFd) {
     let mut buffer = [0_u8; 64];
     while matches!(rustix::io::read(reader, &mut buffer), Ok(read) if read > 0) {}
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mapping(layout: u8, kv_head_offset: u32, kv_head_count: u32) -> Mapping {
+        Mapping {
+            base: 0,
+            slots: 4,
+            shape: PageShape {
+                layout: Key([layout; 32]),
+                kv_head_offset,
+                kv_head_count,
+                page_bytes: 4096,
+            },
+        }
+    }
+
+    /// An object is named by the page's key, the pool's byte layout and the rank's head range,
+    /// so a get by a rank of one layout never reads the object of another layout or of other
+    /// heads: the guard of the data plane model's `Objects` (hazard `LayoutBlind`), on which a
+    /// pull between replicas of two tensor-parallel layouts misses and the decode computes.
+    #[test]
+    fn an_object_is_named_by_its_page_key_its_layout_and_its_rank_s_heads() {
+        let key = Key([7; 32]);
+        let one = mapping(1, 0, 4).object(&key);
+
+        assert_eq!(one, mapping(1, 0, 4).object(&key));
+        assert_ne!(one, mapping(2, 0, 4).object(&key));
+        assert_ne!(one, mapping(1, 4, 4).object(&key));
+        assert_ne!(one, mapping(1, 0, 8).object(&key));
+        assert_ne!(one, mapping(1, 0, 4).object(&Key([8; 32])));
+    }
+}
