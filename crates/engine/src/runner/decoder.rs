@@ -987,15 +987,12 @@ impl DecoderRunner {
             for (run, frame) in splicer.splice(previous.as_ref(), &raster, splice)? {
                 let length = run.dims().get(1).copied().unwrap_or(0);
                 let out = bytes.narrow(0, frame as usize, length)?;
-                ops::launch::<RgbBytes>(
-                    &rgb::Descriptor::new(dtype, false),
-                    rgb::Args {
-                        input: ops::operand(&run)?,
-                        mean: ops::operand(&mean)?,
-                        std: ops::operand(&std)?,
-                        out: ops::operand(&out)?,
-                    },
-                )?;
+                ops::call::<RgbBytes>(rgb::Args {
+                    input: ops::operand(&run)?,
+                    mean: ops::operand(&mean)?,
+                    std: ops::operand(&std)?,
+                    out: ops::operand(&out)?,
+                })?;
             }
             outputs.push(bytes);
         }
@@ -1016,17 +1013,13 @@ impl DecoderRunner {
         self.model.decode(layout, &latents, None, Some(&waveform))?;
 
         let pcm = ops::empty((samples as usize, channels as usize), DType::I16)?;
-        ops::launch::<PcmInterleave>(
-            &pcm::Descriptor::new(DType::F32, false),
-            pcm::Args {
-                left: ops::operand(&waveform.get(0)?)?,
-                right: ops::operand(&waveform.get(1)?)?,
-                out: ops::operand(&pcm)?,
-                samples: u32::try_from(samples).map_err(|_| {
-                    Error::Invalid("a track's samples exceed a launch value".into())
-                })?,
-            },
-        )?;
+        ops::call::<PcmInterleave>(pcm::Args {
+            left: ops::operand(&waveform.get(0)?)?,
+            right: ops::operand(&waveform.get(1)?)?,
+            out: ops::operand(&pcm)?,
+            samples: u32::try_from(samples)
+                .map_err(|_| Error::Invalid("a track's samples exceed a launch value".into()))?,
+        })?;
         Ok(vec![pcm])
     }
 }

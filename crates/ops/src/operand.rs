@@ -16,7 +16,6 @@
 use std::fmt;
 
 use platform::DevicePtr;
-use tensor::nditer::MAX_DIMS;
 use tensor::{DType, Layout, Shape};
 
 use crate::{Error, Result, abi};
@@ -338,73 +337,6 @@ fn words(values: &[u64]) -> Vec<usize> {
     values.iter().map(|&value| value as usize).collect()
 }
 
-/// Check that `out` can be written one row at a time, and answer its outer strides.
-///
-/// A decoder writes each tile into its own sub-region of one bigger raster, so a destination is a
-/// strided block by construction. What a row-at-a-time write needs of it, and no more: the innermost
-/// axis is unit-strided — so a row is written contiguously and the inner loop vectorizes — and no two
-/// rows overlap, so each outer stride is at least the sweep of the axes inside it. A transposed
-/// destination is refused: nobody synthesizes one, and allowing it would put a gather in the inner
-/// loop for no caller.
-///
-/// The outer strides are answered in axis order (`[channel, frame, row]` for a four-axis raster) so
-/// the operator can pass them as launch parameters; the innermost stride is 1 by the rule and never
-/// travels.
-pub(crate) fn row_writable(out: &Operand, op: &'static str) -> Result<[u64; MAX_DIMS]> {
-    row_layout(out, op, "destination")
-}
-
-/// The outer strides of a **source** read a row at a time.
-///
-/// The same rule as [`row_writable`] — a unit-strided last axis and outer strides that do not let
-/// one row overlap the next — stated for an operand rather than a destination. A source may be a
-/// view inside a larger buffer (a tile of a raster, or the seam band between two of them), so the
-/// operator needs its strides; a source whose last axis is not contiguous cannot be read a row at a
-/// time at all and is refused by name.
-pub(crate) fn row_readable(source: &Operand, op: &'static str) -> Result<[u64; MAX_DIMS]> {
-    row_layout(source, op, "source")
-}
-
-fn row_layout(view: &Operand, op: &'static str, role: &str) -> Result<[u64; MAX_DIMS]> {
-    if view.last_stride() != 1 || view.rank() == 0 {
-        return Err(Error::argument(
-            op,
-            format!(
-                "a {role} read or written a row at a time must be unit-strided along its last axis; \
-                 found strides {:?}",
-                view.strides()
-            ),
-        ));
-    }
-    for axis in (0..view.rank() - 1).rev() {
-        let inner = view.dim(axis + 1) * view.stride(axis + 1);
-        if view.stride(axis) < inner {
-            return Err(Error::argument(
-                op,
-                format!(
-                    "axis {axis} of the {role} advances by {} but its inner axes span {inner}: \
-                     the rows would overlap",
-                    view.stride(axis)
-                ),
-            ));
-        }
-    }
-    Ok(outer_strides(view))
-}
-
-/// The outer strides of a view [`row_writable`] or [`row_readable`] accepted, in axis order.
-///
-/// An operator's `check` states the row rule and its `launch` reads the strides here, so the rule
-/// is checked once per call.
-pub(crate) fn outer_strides(view: &Operand) -> [u64; MAX_DIMS] {
-    let mut outer = [0_u64; MAX_DIMS];
-    let axes = view.rank().saturating_sub(1);
-    for (axis, stride) in outer[..axes].iter_mut().enumerate() {
-        *stride = view.stride(axis);
-    }
-    outer
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,42 +380,5 @@ mod tests {
         let reshaped = strided.reshape(&[8, 2, 8]);
         assert_eq!(reshaped.stride(0), 512);
         assert_eq!(reshaped.stride(1), 8);
-    }
-
-    #[test]
-    fn a_row_major_destination_is_writable_and_so_is_a_block_of_a_bigger_one() {
-        // A contiguous `[2, 3, 8, 16]` raster: the outer strides are the row-major ones.
-        let contiguous = &[384, 128, 16, 1];
-        assert_eq!(
-            row_writable(&view(&[2, 3, 8, 16], contiguous), "test").unwrap()[..3],
-            [384, 128, 16]
-        );
-
-        // The same tile placed at an origin inside a `[2, 6, 64, 128]` parent: the parent's strides
-        // are the tile's, and only the base address moved — which is exactly the decoder's case.
-        let placed = &[49152, 8192, 128, 1];
-        assert_eq!(
-            row_writable(&view(&[2, 3, 8, 16], placed), "test").unwrap()[..3],
-            [49152, 8192, 128]
-        );
-    }
-
-    #[test]
-    fn a_transposed_or_overlapping_destination_is_refused() {
-        // The last axis is not unit-strided: a row would be a gather, and no caller synthesizes one.
-        assert!(row_writable(&view(&[2, 3, 8, 16], &[384, 128, 1, 8]), "test").is_err());
-        // The rows overlap: the row stride is shorter than a row.
-        assert!(row_writable(&view(&[2, 3, 8, 16], &[384, 128, 8, 1]), "test").is_err());
-        // The planes overlap, which a row-size check alone would miss.
-        assert!(row_writable(&view(&[2, 3, 8, 16], &[384, 64, 16, 1]), "test").is_err());
-    }
-
-    #[test]
-    fn a_view_of_the_most_axes_a_tensor_takes_is_written_a_row_at_a_time() {
-        // Eight axes, the tensor library's bound: every outer stride is answered.
-        let dims = [2, 2, 2, 2, 2, 2, 2, 4];
-        let packed = Operand::new(DevicePtr::from_address(0x1000), DType::F32, &dims);
-        let outer = row_writable(&packed, "test").unwrap();
-        assert_eq!(outer[..7], [256, 128, 64, 32, 16, 8, 4]);
     }
 }

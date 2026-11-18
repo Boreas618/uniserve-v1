@@ -15,73 +15,34 @@
 //! with `affine`:  out = value · scale[c] + bias[c]
 //! ```
 //!
-//! Every product and sum is FP32 and the result rounds once into `dtype`, which is why the tolerance
-//! is a single rounding. Tokens past the grid are never read: the launch walks the *output*, so a
-//! token buffer with spare rows is not an error but its spare rows are invisible.
+//! Every product and sum is FP32 and the result rounds once into the element type. Tokens past the
+//! grid are never read: the launch walks the *output*, so a token buffer with spare rows is not an
+//! error but its spare rows are invisible.
 //!
-//! The descriptor carries no geometry: the program reads the channels, the token grid and the patch
-//! as launch words, so one compiled module serves every raster of an element type. Its key names the
-//! element type, the affine form (whose launch carries two more pointers), the block and the PDL
-//! option — the values that do select a program — so a canvas or a patch is never a reason to compile
-//! a second module, and a shape the manifest did not guess cannot arrive as a missing kernel.
+//! The channels, the token grid and the patch are launch words, so one compiled module serves every
+//! raster of an element type and form.
 //!
 //! Scale and bias are the checkpoint's `latents_std` and `latents_mean`, uploaded once as constants;
-//! the decoder's output carries `affine = false` because `proj_out`'s epilogue already adds the bias.
-//! They are `Option` views rather than null pointers: the descriptor's flag says which launch form
-//! this is, and a launch that disagrees with it in either direction is refused.
+//! the decoder's output has neither because `proj_out`'s epilogue already adds the bias. They are
+//! `Option` views rather than null pointers, given together or both absent.
 //!
 //! The destination may be a block inside a larger raster, as a decoder's tile is inside its clip:
-//! its three outer strides travel as launch words and its rows stay contiguous, which is
-//! [`crate::operand::row_writable`]'s rule.
+//! its three outer strides travel as launch words and its rows stay contiguous.
 
-use std::fmt;
-
-use platform::Stream;
-use tensor::DType;
-
-use crate::abi;
-use crate::descriptor::Key;
-use crate::kernel::{Arguments, Image, LaunchGrid};
-use crate::operand::{Operand, row_writable};
-use crate::tolerance::Tolerance;
-use crate::{Error, Op, Result, Twins};
-
-/// One compilation of `unpatchify_video`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Descriptor {
-    /// Element type of the tokens, of the scale and bias, and of the output.
-    pub dtype: DType,
-    /// Whether the launch denormalizes with a per-channel scale and bias.
-    pub affine: bool,
-    /// Elements one thread block writes.
-    pub block: u32,
-    /// Whether the module was compiled for programmatic dependent launch.
-    pub pdl: bool,
-}
-
-impl fmt::Display for Descriptor {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Every field is a shape or a flag: no raw float enters a key, and the affine form is its own
-        // variant because the launch carries two more operands.
-        Key::new()
-            .field("dtype", abi::name(self.dtype))
-            .field("affine", self.affine)
-            .field("block", self.block)
-            .field("pdl", self.pdl)
-            .finish(formatter)
-    }
-}
+use crate::Operator;
+use crate::operand::Operand;
 
 /// The arguments of one unpatchify.
-#[derive(Clone)]
+#[derive(Clone, crate::Args)]
 pub struct Args {
     /// `[tokens, channels · patch_volume]` the packed token rows.
     pub tokens: Operand,
-    /// `[channels]` the per-channel scale, present exactly when the descriptor's `affine` is set.
+    /// `[channels]` the per-channel scale, present exactly when the bias is.
     pub scale: Option<Operand>,
-    /// `[channels]` the per-channel bias, present exactly when the descriptor's `affine` is set.
+    /// `[channels]` the per-channel bias, present exactly when the scale is.
     pub bias: Option<Operand>,
     /// `[channels, frames · patch_frames, height · patch_height, width · patch_width]` the raster.
+    #[written]
     pub out: Operand,
     /// The token grid: frames, rows and columns. A request's grid varies — a clip's length and its
     /// canvas are the request's — so it is a launch value and not a compiled one.
@@ -137,171 +98,21 @@ impl Args {
     pub fn raster_row(&self) -> u64 {
         u64::from(self.width) * u64::from(self.patch_width)
     }
-
-    /// Whether this launch may run at all: the operands' shapes, their element types, the affine
-    /// pair's presence against the compiled form, and the destination's row layout.
-    ///
-    /// It is separate from `launch` so that these rules are checkable without a device: a kernel is
-    /// only loadable on one, and a check that cannot be run is a check nobody has run.
-    pub fn validate(&self, descriptor: &Descriptor) -> Result<()> {
-        let channels = u64::from(self.channels);
-        let volume = self.patch_volume();
-        let frames = u64::from(self.frames);
-        let height = u64::from(self.height);
-        let width = u64::from(self.width);
-        let tokens = self.tokens();
-        if channels == 0 || frames == 0 || height == 0 || width == 0 || volume == 0 {
-            return Err(Error::argument(
-                Unpatchify::NAME,
-                "a grid with no tokens, no channels or a patch with no voxels has no raster"
-                    .to_owned(),
-            ));
-        }
-        self.out.require_shape(Unpatchify::NAME, &self.raster())?;
-        self.out
-            .require_row(Unpatchify::NAME, descriptor.dtype, self.raster_row())?;
-        self.tokens
-            .require_shape(Unpatchify::NAME, &[tokens, self.token_width()])?;
-        if self.tokens.dtype != descriptor.dtype {
-            return Err(Error::argument(
-                Unpatchify::NAME,
-                format!(
-                    "expected {} tokens, found {}",
-                    abi::name(descriptor.dtype),
-                    abi::name(self.tokens.dtype)
-                ),
-            ));
-        }
-        // The two denormalization operands arrive together or not at all, and the descriptor says
-        // which form this launch is: one alone would write a raster nobody asked for.
-        let affine = match (&self.scale, &self.bias) {
-            (Some(scale), Some(bias)) => Some((scale, bias)),
-            (None, None) => None,
-            _ => {
-                return Err(Error::argument(
-                    Unpatchify::NAME,
-                    "the scale and the bias are given together or both absent".to_owned(),
-                ));
-            }
-        };
-        if affine.is_some() != descriptor.affine {
-            return Err(Error::argument(
-                Unpatchify::NAME,
-                if descriptor.affine {
-                    "the module was compiled with a per-channel affine and the launch has none"
-                } else {
-                    "the module was compiled without a per-channel affine and the launch has one"
-                }
-                .to_owned(),
-            ));
-        }
-        if let Some((scale, bias)) = affine {
-            for (name, view) in [("scale", scale), ("bias", bias)] {
-                view.require_shape(Unpatchify::NAME, &[channels])?;
-                if view.dtype != descriptor.dtype {
-                    return Err(Error::argument(
-                        Unpatchify::NAME,
-                        format!(
-                            "expected {} {name}, found {}",
-                            abi::name(descriptor.dtype),
-                            abi::name(view.dtype)
-                        ),
-                    ));
-                }
-            }
-        }
-        // A row is written contiguously and no two rows overlap: the three outer strides are launch
-        // words, so a tile inside a larger raster is a block like any other.
-        row_writable(&self.out, Unpatchify::NAME)?;
-        Ok(())
-    }
 }
 
 /// The packed-token to planar-raster mapping, with an optional per-channel denormalization.
 pub struct Unpatchify;
 
-impl Op for Unpatchify {
+impl Operator for Unpatchify {
     const NAME: &'static str = proto::module::operator::UNPATCHIFY_VIDEO;
 
-    type Descriptor = Descriptor;
     type Args<'a> = Args;
-
-    fn check(descriptor: &Self::Descriptor, args: &Self::Args<'_>) -> Result<()> {
-        args.validate(descriptor)?;
-        row_writable(&args.out, Self::NAME)?;
-        Ok(())
-    }
-
-    fn launch(
-        kernel: &Image,
-        descriptor: &Self::Descriptor,
-        args: Self::Args<'_>,
-        stream: &Stream,
-    ) -> Result<()> {
-        // The outer strides of the layout `check` accepted.
-        let strides = crate::operand::outer_strides(&args.out);
-
-        let mut arguments = Arguments::new(Self::NAME);
-        arguments.view("tokens_ptr", &args.tokens);
-        if let (Some(scale), Some(bias)) = (args.scale, args.bias) {
-            arguments.view("scale_ptr", &scale).view("bias_ptr", &bias);
-        }
-        // Whether the affine pair is read, and the raster's form, are the compilation's, not the
-        // launch's: the descriptor says which program this is, and only its operands travel.
-        arguments
-            .view("out_ptr", &args.out)
-            .u32("channels", args.channels)
-            .u32("frames", args.frames)
-            .u32("height", args.height)
-            .u32("width", args.width)
-            .u32("patch_frames", args.patch_frames)
-            .u32("patch_height", args.patch_height)
-            .u32("patch_width", args.patch_width)
-            .u64("out_stride0", strides[0])
-            .u64("out_stride1", strides[1])
-            .u64("out_stride2", strides[2])
-            .u32("block", descriptor.block);
-        // The grid walks the output's elements: one thread writes one voxel, so a token's voxels are
-        // written by the threads that own them and no thread waits for another.
-        kernel.launch(
-            LaunchGrid::linear(args.out.numel().div_ceil(u64::from(descriptor.block)))?,
-            &mut arguments,
-            stream,
-        )
-    }
-
-    fn shadow<'a>(args: Self::Args<'a>, twins: &mut Twins) -> Self::Args<'a> {
-        Args {
-            out: twins.shadow_of(args.out),
-            ..args
-        }
-    }
-
-    fn tolerance(descriptor: &Self::Descriptor) -> Tolerance {
-        // Any number of voxels may share a destination only if the grid repeats a token, which the
-        // index arithmetic does not; each written value is one FP32 product and sum, rounded once.
-        let _ = descriptor;
-        Tolerance::rounding(1, DType::F32, descriptor.dtype)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn latents() -> Descriptor {
-        Descriptor {
-            dtype: DType::F16,
-            affine: true,
-            block: 1024,
-            pdl: false,
-        }
-    }
-
-    /// A contiguous view of `dims`, which is what every operand of an admitted launch is.
-    fn contiguous(dtype: DType, dims: &[u64]) -> Operand {
-        Operand::new(platform::DevicePtr::from_address(0x2000), dtype, dims)
-    }
+    use tensor::DType;
 
     fn grid() -> Args {
         let view = Operand::with_strides(
@@ -344,11 +155,6 @@ mod tests {
         assert_eq!(decoded.patch_volume(), 1024);
         assert_eq!(decoded.token_width(), 3 * 1024);
         assert_eq!(decoded.tokens(), 9 * 8 * 10);
-        // Neither the grid nor the patch reaches the key: the program reads both as words, so the
-        // decoder's raster and the transformer's are one compiled module.
-        let key = latents().to_string();
-        assert!(!key.contains("patch"), "{key}");
-        assert!(!key.contains("channels"), "{key}");
     }
 
     #[test]
@@ -377,94 +183,5 @@ mod tests {
         // Neither geometry has a raster row equal to its channel count, which is why a launch check
         // reading the outer axis refuses every real raster instead of admitting it.
         assert_ne!(decoded.raster_row(), u64::from(decoded.channels));
-    }
-
-    #[test]
-    fn the_launch_refuses_a_raster_whose_row_is_its_channel_count() {
-        let descriptor = latents();
-        let mut launch = grid();
-        launch.tokens = contiguous(DType::F16, &[launch.tokens(), launch.token_width()]);
-        let per_channel = contiguous(DType::F16, &[u64::from(launch.channels)]);
-        launch.scale = Some(per_channel.clone());
-        launch.bias = Some(per_channel);
-
-        // The raster this operator writes: `[channels, frames, height, width]` and its innermost
-        // axis is the width, so the launch is admitted.
-        launch.out = contiguous(DType::F16, &[24, 37, 48, 84]);
-        launch
-            .validate(&descriptor)
-            .expect("the raster the operator writes is admitted");
-
-        // The raster rowed by its channel count, which is what a check reading the outer axis
-        // demands, is refused — and the refusal names the raster the operator writes, not the one
-        // the check would have accepted. `require_shape` holds that shape before the row check, so
-        // the message a caller sees is the raster's own dimensions.
-        launch.out = contiguous(DType::F16, &[24, 37, 48, 24]);
-        let error = launch
-            .validate(&descriptor)
-            .expect_err("a raster whose row is the channel count");
-        let text = error.to_string();
-        assert!(text.contains("[24, 37, 48, 84]"), "{text}");
-
-        // The row check itself: the raster's shape is right and its innermost axis is not contiguous,
-        // so the program would address the wrong voxels. This is the branch `require_row` adds over
-        // `require_shape`.
-        let shape = &[24, 37, 48, 84];
-        launch.out = Operand::with_strides(
-            platform::DevicePtr::from_address(0x3000),
-            DType::F16,
-            shape,
-            &[1, 24, 24 * 37, 24 * 37 * 48],
-        );
-        let error = launch
-            .validate(&descriptor)
-            .expect_err("a raster written column-major");
-        let text = error.to_string();
-        assert!(text.contains("last axis"), "{text}");
-    }
-
-    #[test]
-    fn a_tile_inside_a_larger_raster_is_admitted() {
-        // The tile is the patch grid's raster, placed in a clip three times as wide and as tall: its
-        // rows are contiguous and its outer strides are the clip's.
-        let mut launch = grid();
-        let descriptor = latents();
-        launch.tokens = contiguous(DType::F16, &[launch.tokens(), launch.token_width()]);
-        let per_channel = contiguous(DType::F16, &[u64::from(launch.channels)]);
-        launch.scale = Some(per_channel.clone());
-        launch.bias = Some(per_channel);
-        let tile = launch.raster();
-        let (rows, columns) = (3 * tile[2], 3 * tile[3]);
-        launch.out = Operand::with_strides(
-            platform::DevicePtr::from_address(0x3000),
-            DType::F16,
-            &tile,
-            &[tile[1] * rows * columns, rows * columns, columns, 1],
-        );
-        launch.validate(&descriptor).expect("a tile of a clip");
-    }
-
-    #[test]
-    fn the_affine_form_is_its_own_key() {
-        assert_eq!(
-            latents().to_string(),
-            "dtype_f16_affine_true_block_1024_pdl_false"
-        );
-        assert_ne!(
-            latents().to_string(),
-            Descriptor {
-                affine: false,
-                ..latents()
-            }
-            .to_string()
-        );
-    }
-
-    #[test]
-    fn the_bound_is_the_one_rounding() {
-        assert_eq!(
-            Unpatchify::tolerance(&latents()),
-            Tolerance::rounding(1, DType::F32, DType::F16)
-        );
     }
 }

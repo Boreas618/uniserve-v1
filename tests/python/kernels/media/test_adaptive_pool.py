@@ -7,9 +7,9 @@ The reference is the model's own two steps in FP64: the mean over heads, then
 two-dimensional input as (channels, length), exactly the row and width here.
 
 The head count, the width and the pooled width are compile-time values of the
-launched kernel, and the longest window is the package's own derivation
-(``derive``), so a case may choose a geometry no descriptor declares. The
-geometries are chosen for what they break:
+launched kernel, and the longest window is the one the kernel's launch compiles
+(``crates/kernels/src/adaptive_pool/mod.rs``, ``window``), so a case may choose
+any geometry. The geometries are chosen for what they break:
 
 - the checkpoint's own (8 heads of 256 pooled to 32) and a width the output
   divides (256 to 64), where every window has one length;
@@ -74,8 +74,9 @@ def launch(kernels, x, out, heads, width, output, block, pdl=False):
     dependent launch when `pdl` is.
     """  # noqa: D205
     rows = x.shape[0]
-    # The longest window, as the package derives it for its launch table.
-    derived = kernels.derive({"width": width, "output": output}, None, None)
+    # The longest window, as the kernel's launch compiles it: `ceil(width /
+    # output) + 1`, since the roundings of a window's ends can add a position.
+    window = -(-width // output) + 1
     kernels._adaptive_pool_kernel[(-(-(rows * output) // block),)](
         x,
         out,
@@ -86,7 +87,7 @@ def launch(kernels, x, out, heads, width, output, block, pdl=False):
         HEADS=heads,
         WIDTH=width,
         OUTPUT=output,
-        WINDOW=derived["window"],
+        WINDOW=window,
         BLOCK=block,
         PDL=pdl,
         num_warps=max(1, min(8, block // 256)),

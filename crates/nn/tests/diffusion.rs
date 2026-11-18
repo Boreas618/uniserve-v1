@@ -470,11 +470,5 @@ fn an_adaptive_pool_averages_every_row_over_each_column_window() {
         functional::adaptive_avg_pool2d(&meta((5, 8, 256), DType::F32), [1, 32])
     });
     assert_eq!(pooled.unwrap().dims(), [5, 1, 32]);
-    assert_eq!(
-        launches,
-        [(
-            "adaptive_pool",
-            "dtype_f32_heads_8_width_256_output_32_block_1024_pdl_false".to_owned()
-        )]
-    );
+    assert_eq!(launches, [("adaptive_pool", "adaptive_pool".to_owned())]);
 }

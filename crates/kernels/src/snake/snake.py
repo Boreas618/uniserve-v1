@@ -37,8 +37,8 @@ def _snake_kernel(
 ):
     """Store one block of the activated signal.
 
-    Grid: ``ceil(rows · channels · width / BLOCK)`` programs. ``width`` is the row width the
-    descriptor was compiled for and ``channels`` the parameter count; a block covers consecutive
+    Grid: ``ceil(rows · channels · width / BLOCK)`` programs. ``width`` is the row width and
+    ``channels`` the parameter count; a block covers consecutive
     elements of the row-major signal.
     """
     dependent_launch.prologue(PDL)

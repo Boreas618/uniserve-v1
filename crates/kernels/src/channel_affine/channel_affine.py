@@ -11,7 +11,7 @@ caller folds the axes before the channel into ``batch`` and the ones after it in
 **Two roundings, never one.** The reference multiplies and then adds as two tensor operations, so
 the product rounds to FP32 before the shift is added. Triton turns ``a * b + c`` into a fused
 multiply-add by default, which rounds once and differs in the last bit; the product and the sum
-here are each one round-to-nearest ``mul.rn.f32`` and ``add.rn.f32``: the package compiles with
+here are each one round-to-nearest ``mul.rn.f32`` and ``add.rn.f32``: the kernel compiles it with
 ``enable_fp_fusion = false``, so Triton does not contract them, and the store rounds once more
 into the output's element type.
 

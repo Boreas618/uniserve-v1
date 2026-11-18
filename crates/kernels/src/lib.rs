@@ -14,6 +14,7 @@
 mod headers;
 #[cfg(test)]
 mod testing;
+mod raster;
 mod strided;
 mod triton;
 

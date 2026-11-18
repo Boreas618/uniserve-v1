@@ -389,14 +389,11 @@ impl Fused for SnakeCall<'_> {
         let Self { x, alpha, .. } = self;
         let out = ops::empty(x.shape(), x.dtype())?;
 
-        ops::launch::<ops::snake::Snake>(
-            &ops::snake::Descriptor::new(x.dtype(), self.channels),
-            ops::snake::Args {
-                x: ops::operand(x)?,
-                alpha: ops::operand(alpha)?,
-                out: ops::operand(&out)?,
-            },
-        )?;
+        ops::call::<ops::snake::Snake>(ops::snake::Args {
+            x: ops::operand(x)?,
+            alpha: ops::operand(alpha)?,
+            out: ops::operand(&out)?,
+        })?;
         Ok(out)
     }
 }

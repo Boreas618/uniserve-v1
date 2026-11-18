@@ -20,9 +20,9 @@
 //!
 //! - **No permutation field.** A permutation is the source's strides permuted; a mode would be a
 //!   second way to say the same thing, and the two could disagree.
-//! - **No unit-stride rule on the destination.** `crate::operand::row_writable` exists for operators
-//!   that store one contiguous row per program; this one walks whatever strides it is given, so a
-//!   destination whose innermost axis is not unit stride is legal.
+//! - **No unit-stride rule on the destination.** Operators that store one contiguous row per
+//!   program have one; this one walks whatever strides it is given, so a destination whose
+//!   innermost axis is not unit stride is legal.
 //!
 //! There is no arithmetic: the same bits arrive on the other side, which is what makes a reorder
 //! bit-exact.

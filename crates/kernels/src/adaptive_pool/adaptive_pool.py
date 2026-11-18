@@ -43,7 +43,7 @@ def _adaptive_pool_kernel(
     """Store one block of pooled output elements.
 
     Grid: ``ceil(rows · output / BLOCK)`` programs. ``WINDOW`` is the longest window
-    the descriptor's width and output can give — ``ceil(width / output) + 1``, not
+    the compiled width and output can give — ``ceil(width / output) + 1``, not
     ``ceil(width / output)``: a window is ``ceil((i+1)·width/output) -
     floor(i·width/output)``, and for a width the output does not divide those two
     roundings can add a position that the quotient alone does not allow (24 pooled to
@@ -79,13 +79,3 @@ def _adaptive_pool_kernel(
     pooled = accumulator / (span * HEADS)
     tl.store(out + index, pooled.to(out.dtype.element_ty), mask=live)
 
-
-def derive(fields, parameters, target):
-    """The longest window a descriptor's pool gives, for the launch table.
-
-    ``window`` is ``ceil(width / output) + 1``, not the quotient alone: a
-    window is ``ceil((i+1)·width/output) - floor(i·width/output)``, and for a
-    width the output does not divide those two roundings can add a position
-    (24 pooled to 7 gives windows of four and of five).
-    """
-    return {"window": -(-fields["width"] // fields["output"]) + 1}
