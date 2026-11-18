@@ -1,9 +1,15 @@
-//! What the base answers a package: the embedder of an instance.
+//! What the base answers a package: the base's side of every call a package makes to it.
+//!
+//! In a package's module the base functions are imports ([`crate::abi`]), which the base links
+//! to a [`Host`]. A package compiled into the base itself, a built-in package, calls the same
+//! functions natively: they reach the [`Host`] the base installed on the thread for the call it
+//! made into the package ([`native::enter`]), and a registration reaches the registrar the base
+//! installed while it runs the package's `register` ([`native::registering`]).
 
-use uniserve::mesh::DeviceMesh;
+use crate::mesh::DeviceMesh;
 
 /// One argument of an operator call to a kernel of the base, decoded from its
-/// [`uniserve::abi::ArgEntry`].
+/// [`crate::abi::ArgEntry`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Argument {
     /// A tensor the kernel reads.
@@ -22,7 +28,7 @@ pub enum Argument {
 /// time series. A function an embedder does not hold fails with the reason, and the package's
 /// call fails with it.
 ///
-/// Every handle is the embedder's ([`crate::Handles`]); the registry passes them through.
+/// Every handle is the embedder's; the registry passes them through.
 pub trait Host: Send + 'static {
     /// What a host that does not hold `function` answers.
     fn absent(&self, function: &str) -> String {
@@ -52,7 +58,7 @@ pub trait Host: Send + 'static {
         Err(self.absent("tensor_shape"))
     }
 
-    /// The element type of `tensor` ([`uniserve::abi::dtype_code`]).
+    /// The element type of `tensor` ([`crate::abi::dtype_code`]).
     fn tensor_dtype(&mut self, tensor: u32) -> Result<u32, String> {
         let _ = tensor;
         Err(self.absent("tensor_dtype"))
@@ -100,6 +106,21 @@ pub trait Host: Send + 'static {
         Err(format!("no kernel covers `{key}`"))
     }
 
+    /// The operator call `key` of a built-in package, whose typed arguments lie at `typed`
+    /// and whose entries are `arguments`: a kernel registered natively at the longest path
+    /// takes the typed arguments, and otherwise the base's kernel launches ([`Host::call`]).
+    /// The base's registry of built-in packages overrides it; a host that holds no such
+    /// registry launches its own kernels.
+    fn call_operator(
+        &mut self,
+        key: &str,
+        typed: usize,
+        arguments: &[Argument],
+    ) -> Result<Vec<u32>, String> {
+        let _ = typed;
+        self.call(key, arguments)
+    }
+
     /// Copies `from` into `to`.
     fn copy(&mut self, to: u32, from: u32) -> Result<(), String> {
         let _ = (to, from);
@@ -124,7 +145,7 @@ pub trait Host: Send + 'static {
         Err(self.absent("all_to_all"))
     }
 
-    /// The field `field` of the record of request `request` (`uniserve::base::RequestField`).
+    /// The field `field` of the record of request `request` (`crate::base::RequestField`).
     fn request_field(&mut self, request: u64, field: u32) -> u64 {
         let _ = (request, field);
         0
@@ -172,7 +193,7 @@ pub trait Host: Send + 'static {
     }
 
     /// A metric the package recorded: `kind` is a counter, a gauge or a histogram
-    /// (`uniserve::base::MetricKind`), `message` its name and labels.
+    /// (`crate::base::MetricKind`), `message` its name and labels.
     fn metric(&mut self, kind: u32, message: &[u8], value: f64) {
         let _ = (kind, message, value);
     }
@@ -181,5 +202,103 @@ pub trait Host: Send + 'static {
     fn span_field(&mut self, span: u64, field: u32) -> Vec<u8> {
         let _ = (span, field);
         Vec::new()
+    }
+}
+
+/// The native transport: a built-in package's calls to the base, on the thread the base called
+/// it on.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native {
+    use std::cell::Cell;
+
+    use super::Host;
+    use crate::abi::Dispatch;
+    use crate::{Error, Result};
+
+    /// What receives a built-in package's registrations: the interface, the key, the
+    /// implementation and its dispatch.
+    pub type Registrar = dyn FnMut(&str, &str, usize, Dispatch);
+
+    thread_local! {
+        static HOST: Cell<Option<*mut dyn Host>> = const { Cell::new(None) };
+        static REGISTRAR: Cell<Option<*mut Registrar>> = const { Cell::new(None) };
+    }
+
+    /// Runs `call` with `host` answering the base functions it reaches on this thread.
+    pub fn enter<R>(host: &mut dyn Host, call: impl FnOnce() -> R) -> R {
+        // SAFETY: the pointer's lifetime is erased for the duration of `call`, after which the
+        // previous host is restored; nothing keeps it past that.
+        let host: *mut dyn Host =
+            unsafe { std::mem::transmute::<*mut dyn Host, *mut dyn Host>(host) };
+        let previous = HOST.with(|cell| cell.replace(Some(host)));
+        let result = call();
+        HOST.with(|cell| cell.set(previous));
+        result
+    }
+
+    /// Runs `register`, a built-in package's registration, with `registrar` receiving every
+    /// registration it makes on this thread.
+    pub fn registering<R>(
+        registrar: &mut (dyn FnMut(&str, &str, usize, Dispatch) + '_),
+        register: impl FnOnce() -> R,
+    ) -> R {
+        // SAFETY: as for `enter`: the registrar's lifetime is erased for the duration of
+        // `register`, after which the previous registrar is restored.
+        let registrar: *mut Registrar = unsafe {
+            std::mem::transmute::<*mut (dyn FnMut(&str, &str, usize, Dispatch) + '_), *mut Registrar>(
+                registrar,
+            )
+        };
+        let previous = REGISTRAR.with(|cell| cell.replace(Some(registrar)));
+        let result = register();
+        REGISTRAR.with(|cell| cell.set(previous));
+        result
+    }
+
+    /// The error of a base function called where no base answers.
+    fn outside(function: &str) -> Error {
+        Error::new(format!(
+            "uniserve::base::{function} is answered by the base, which entered no call on this \
+             thread"
+        ))
+    }
+
+    /// `answer` of the host installed on this thread.
+    ///
+    /// # Errors
+    ///
+    /// No host is installed: the function `function` is called outside a call of the base.
+    pub(crate) fn with<R>(function: &str, answer: impl FnOnce(&mut dyn Host) -> R) -> Result<R> {
+        let host = HOST.with(Cell::get).ok_or_else(|| outside(function))?;
+
+        // SAFETY: `enter` installed the host for the call in progress on this thread, which
+        // holds it exclusively; the base functions do not nest.
+        Ok(answer(unsafe { &mut *host }))
+    }
+
+    /// `answer` of the installed host, for a base function that cannot fail: a refusal ends
+    /// the package's call, as a trap ends a module's.
+    pub(crate) fn expect<R>(
+        function: &str,
+        answer: impl FnOnce(&mut dyn Host) -> std::result::Result<R, String>,
+    ) -> R {
+        match with(function, answer) {
+            Ok(Ok(value)) => value,
+            Ok(Err(refusal)) => panic!("uniserve::base::{function}: {refusal}"),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// A registration of a built-in package, received by the installed registrar.
+    pub(crate) fn register(interface: &str, key: &str, entry: usize, dispatch: Dispatch) {
+        let registrar = REGISTRAR.with(Cell::get);
+        match registrar {
+            // SAFETY: `registering` installed the registrar for the registration in progress.
+            Some(registrar) => unsafe { (*registrar)(interface, key, entry, dispatch) },
+            None => panic!(
+                "{interface} at `{key}` is registered outside the base's registration of a \
+                 built-in package"
+            ),
+        }
     }
 }

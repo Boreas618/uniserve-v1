@@ -35,6 +35,7 @@ pub mod context;
 pub mod controller;
 pub mod error;
 pub mod handler;
+pub mod host;
 pub mod interface;
 pub mod mesh;
 pub mod model;

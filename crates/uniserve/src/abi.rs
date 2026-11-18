@@ -67,7 +67,14 @@ pub const FAILED: i32 = -1;
 /// `entry` is the implementation, `method` the method's index in the interface's declaration
 /// order, and `input` the message of its arguments, which the function frees. It returns the
 /// message of the result, packed ([`pack`]).
+#[cfg(target_arch = "wasm32")]
 pub type Dispatch = extern "C" fn(entry: usize, method: u32, input: usize, len: usize) -> u64;
+
+/// The function a built-in package's registration names to dispatch the base's calls to its
+/// implementation, natively: `entry` is the implementation, `method` the method's index and
+/// `input` the message of its arguments; it returns the message of the result.
+#[cfg(not(target_arch = "wasm32"))]
+pub type Dispatch = fn(entry: usize, method: u32, input: &[u8]) -> Vec<u8>;
 
 /// `pointer` and `len` as one `u64`, the pointer in the high half.
 pub fn pack(pointer: u32, len: u32) -> u64 {

@@ -20,19 +20,40 @@ pub struct Entry {
 /// registration at a path replaces the one before it, as `HashMap::insert` does, so the order
 /// of `register` calls is the priority. An API path (`/v1/chat/completions`) is a key like any
 /// other: its leading `/` makes an empty first segment.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Table {
-    entries: BTreeMap<String, BTreeMap<String, Entry>>,
+///
+/// `E` is what a registration is: an [`Entry`] of a module's instance, or a built-in package's
+/// [`Native`] implementation.
+#[derive(Clone, Debug)]
+pub struct Table<E = Entry> {
+    entries: BTreeMap<String, BTreeMap<String, E>>,
 }
 
-impl Table {
+impl<E> Default for Table<E> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+/// One registration of a built-in package: the implementation, a `Box<Box<dyn I>>` of the
+/// interface it implements, and the function that dispatches the base's calls to it.
+#[derive(Clone, Copy, Debug)]
+pub struct Native {
+    /// The implementation's address.
+    pub entry: usize,
+    /// Its dispatch.
+    pub dispatch: uniserve::abi::Dispatch,
+}
+
+impl<E: Copy> Table<E> {
     /// An empty table.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Registers `entry` for `interface` at `key`, replacing an earlier registration there.
-    pub fn insert(&mut self, interface: &str, key: &str, entry: Entry) {
+    pub fn insert(&mut self, interface: &str, key: &str, entry: E) {
         self.entries
             .entry(interface.to_owned())
             .or_default()
@@ -41,7 +62,7 @@ impl Table {
 
     /// The registration that covers `key` for `interface`: the one at the longest path that is
     /// a prefix of `key`, with the path it was registered at.
-    pub fn resolve(&self, interface: &str, key: &str) -> Option<(&str, Entry)> {
+    pub fn resolve(&self, interface: &str, key: &str) -> Option<(&str, E)> {
         let registered = self.entries.get(interface)?;
         let mut path = key;
 
@@ -58,7 +79,7 @@ impl Table {
 
     /// Every registration of `interface`, by key: what the base calls when every registration
     /// is attached (probes, controllers).
-    pub fn all(&self, interface: &str) -> impl Iterator<Item = (&str, Entry)> {
+    pub fn all(&self, interface: &str) -> impl Iterator<Item = (&str, E)> {
         self.entries
             .get(interface)
             .into_iter()

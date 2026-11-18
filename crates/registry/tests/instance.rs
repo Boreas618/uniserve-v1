@@ -329,3 +329,92 @@ fn every_call_through_the_core_closes_a_span() {
     );
     assert!(spans.iter().all(|span| span.end >= span.start));
 }
+
+/// A built-in schedule: every waiting request whose record states pending tokens, each with
+/// all of them, into group 0, newest first.
+struct Newest;
+
+impl uniserve::schedule::Schedule for Newest {
+    fn pick(&mut self, queue: &Queue, _budget: &StepBudget) -> Vec<Batch> {
+        let Some(group) = queue.groups().first() else {
+            return Vec::new();
+        };
+        let mut batch = Batch::new(group);
+        let mut waiting: Vec<&Request> = queue.waiting().collect();
+        waiting.reverse();
+        for request in waiting {
+            batch.work.push(uniserve::schedule::Work {
+                request: request.id(),
+                tokens: request.pending(),
+            });
+        }
+        vec![batch]
+    }
+
+    fn preempt(
+        &mut self,
+        _queue: &Queue,
+        _shortage: &uniserve::schedule::Shortage,
+    ) -> Vec<uniserve::schedule::Victim> {
+        Vec::new()
+    }
+}
+
+fn newest() {
+    uniserve::register::schedule(Newest);
+}
+
+/// A queue of two waiting requests over one group.
+fn two_waiting() -> (Queue, StepBudget) {
+    let waiting = vec![
+        Request::new(RequestId(1), None),
+        Request::new(RequestId(2), None),
+    ];
+    let queue = Queue::new(
+        Vec::new(),
+        waiting,
+        vec![Group::new(0, 1024, Vec::new())],
+        Instant::from_nanos(0),
+    );
+    let budget = StepBudget {
+        tokens: 8192,
+        requests: 256,
+        buckets: Vec::new(),
+    };
+    (queue, budget)
+}
+
+#[test]
+fn a_built_in_package_runs_natively_with_the_base_answering_it() {
+    let mut registry =
+        registry::Registry::new(&[newest], None, Base::default, BUDGET).expect("registers");
+    let batches: Vec<Batch> = registry
+        .call("Schedule", "schedule", 0, &two_waiting())
+        .expect("the built-in schedule picks");
+
+    // The built-in reads each request's pending tokens from the base: three.
+    let work: Vec<(u64, u32)> = batches[0]
+        .work
+        .iter()
+        .map(|work| (work.request.0, work.tokens))
+        .collect();
+    assert_eq!(work, [(2, 3), (1, 3)]);
+}
+
+#[test]
+fn the_deployment_covers_a_built_in_package_at_its_key() {
+    let mut registry = registry::Registry::new(&[newest], Some(&module()), Base::default, BUDGET)
+        .expect("registers");
+    let batches: Vec<Batch> = registry
+        .call("Schedule", "schedule", 0, &two_waiting())
+        .expect("the deployment's schedule picks");
+
+    // The deployment's schedule takes each waiting request in arrival order, one token each.
+    let work: Vec<(u64, u32)> = batches[0]
+        .work
+        .iter()
+        .map(|work| (work.request.0, work.tokens))
+        .collect();
+    assert_eq!(work, [(1, 1), (2, 1)]);
+    assert_eq!(registry.keys("Schedule"), ["schedule"]);
+}
