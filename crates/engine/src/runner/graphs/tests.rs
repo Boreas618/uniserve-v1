@@ -11,7 +11,7 @@ use nn::functional::{WeightOrder, embedding, rms_norm};
 use nn::modules::Linear;
 use nn::{CausalLm, ExpertExchange, KvCache, RecurrentState, TokenBatch};
 use ops::fill;
-use ops::norm::{RmsNorm, RmsNormArgs, RmsNormDescriptor};
+use ops::norm::{RmsNorm, RmsNormArgs};
 use ops::{Generation, KernelEntry};
 use tensor::{DType, Device, Tensor};
 
@@ -438,23 +438,15 @@ impl Forward for Writes {
         let rows_in = self.graphs.input(0, (rows, 64), DType::BF16)?;
         let mut outputs = Vec::new();
 
-        let norm = RmsNormDescriptor {
-            dtype: DType::BF16,
-            columns: 64,
-            tile: 64,
-            pdl: false,
-            centred: false,
-            groups: 1,
-        };
         for _ in 0..self.norms {
             let out = ops::empty((rows, 64), DType::BF16)?;
-            let args = RmsNormArgs {
+            ops::call::<RmsNorm>(RmsNormArgs {
                 x: ops::operand(&rows_in)?,
                 weight: ops::operand(&self.weight)?,
                 out: ops::operand(&out)?,
                 eps: 1e-6,
-            };
-            ops::launch::<RmsNorm>(&norm, args)?;
+                centred: false,
+            })?;
             outputs.push(out);
         }
 

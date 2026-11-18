@@ -944,18 +944,16 @@ pub fn kv_write_(
         planes,
         slots,
         page,
-        heads: (heads, head_dim),
         projections: (key, value),
     })
 }
 
-/// A checked call of [`kv_write_`] into dense planes of one type: `heads` are the planes' key
-/// heads and their width, and `projections` the keys and the values written.
+/// A checked call of [`kv_write_`] into dense planes of one type: `projections` are the keys and
+/// the values written.
 struct KvWriteCall<'t> {
     planes: &'t KvPlanes,
     slots: &'t Tensor,
     page: u32,
-    heads: (u32, u32),
     projections: (&'t Tensor, &'t Tensor),
 }
 
@@ -995,24 +993,19 @@ impl Fused for KvWriteCall<'_> {
         let Self {
             planes,
             slots,
-            page,
-            heads: (heads, head_dim),
             projections: (key, value),
+            ..
         } = self;
 
-        ops::launch::<KvWrite>(
-            // The projection's type and the plane's are both key fields.
-            &kv::Descriptor::new(key.dtype(), planes.key.dtype(), page, heads, head_dim),
-            kv::Args {
-                key: ops::operand(key)?,
-                value: ops::operand(value)?,
-                key_cache: ops::operand(&planes.key)?,
-                value_cache: ops::operand(&planes.value)?,
-                slots: ops::operand(slots)?,
-                key_initialized: ops::operand(&planes.key_initialized)?,
-                value_initialized: ops::operand(&planes.value_initialized)?,
-            },
-        )?;
+        ops::call::<KvWrite>(kv::Args {
+            key: ops::operand(key)?,
+            value: ops::operand(value)?,
+            key_cache: ops::operand(&planes.key)?,
+            value_cache: ops::operand(&planes.value)?,
+            slots: ops::operand(slots)?,
+            key_initialized: ops::operand(&planes.key_initialized)?,
+            value_initialized: ops::operand(&planes.value_initialized)?,
+        })?;
         Ok(())
     }
 }
@@ -1027,16 +1020,6 @@ fn write_scaled(
     value: &Tensor,
 ) -> Result<()> {
     let (tokens, heads, head_dim) = key.dims3()?;
-
-    // One descriptor serves both planes: the projections are one element type, which
-    // `kv_write_` has checked.
-    let descriptor = kv::ScaledWriteDescriptor::new(
-        key.dtype(),
-        DType::F32,
-        page,
-        heads as u32,
-        head_dim as u32,
-    );
 
     for (name, plane, scale, flags, source) in [
         (
@@ -1074,15 +1057,13 @@ fn write_scaled(
             slots,
             rows: &rows,
             page,
-            descriptor,
         })?;
     }
     Ok(())
 }
 
 /// A checked quantizing write of [`kv_write_`] into one E4M3 plane: `rows` are its projection's
-/// `[tokens, width]` rows, `scale` and `flags` the plane's page scales and flags, and
-/// `descriptor` the write's, which both planes share.
+/// `[tokens, width]` rows, and `scale` and `flags` the plane's page scales and flags.
 struct ScaledWriteCall<'t> {
     plane: &'t Tensor,
     scale: &'t Tensor,
@@ -1090,7 +1071,6 @@ struct ScaledWriteCall<'t> {
     slots: &'t Tensor,
     rows: &'t Tensor,
     page: u32,
-    descriptor: kv::ScaledWriteDescriptor,
 }
 
 impl ScaledWriteCall<'_> {
@@ -1111,16 +1091,13 @@ impl Fused for ScaledWriteCall<'_> {
     }
 
     fn launch(self) -> Result<()> {
-        ops::launch::<KvWriteScaled>(
-            &self.descriptor,
-            kv::ScaledWriteArgs {
-                source: ops::operand(self.rows)?,
-                slots: ops::operand(self.slots)?,
-                scales: ops::operand(self.scale)?,
-                cache: ops::operand(self.plane)?,
-                initialized: ops::operand(self.flags)?,
-            },
-        )?;
+        ops::call::<KvWriteScaled>(kv::ScaledWriteArgs {
+            source: ops::operand(self.rows)?,
+            slots: ops::operand(self.slots)?,
+            scales: ops::operand(self.scale)?,
+            cache: ops::operand(self.plane)?,
+            initialized: ops::operand(self.flags)?,
+        })?;
         Ok(())
     }
 }

@@ -45,7 +45,7 @@ use ops::moe::grouped::{
 };
 use ops::moe::routing::{TopkArgs, TopkSoftmax};
 use ops::moe::sort::{MoeSort, SortArgs};
-use ops::residual::{SigmoidGatedAdd, SigmoidGatedAddArgs, SigmoidGatedAddDescriptor};
+use ops::residual::{SigmoidGatedAdd, SigmoidGatedAddArgs};
 use tensor::{D, DType, Device, Tensor};
 
 use super::activation::activate;
@@ -1434,7 +1434,7 @@ pub fn expert_exchange_fused(
 pub fn sigmoid_gated_add_(target: Tensor, update: &Tensor, gate: &Tensor) -> Result<Tensor> {
     const OWNER: &str = SigmoidGatedAddCall::OWNER;
 
-    let width = columns(OWNER, &target)?;
+    columns(OWNER, &target)?;
     same_rows(OWNER, "update", update, &target)?;
 
     let leading = &target.dims()[..target.rank() - 1];
@@ -1462,7 +1462,6 @@ pub fn sigmoid_gated_add_(target: Tensor, update: &Tensor, gate: &Tensor) -> Res
         target,
         update,
         gate,
-        width,
     })
 }
 
@@ -1471,7 +1470,6 @@ struct SigmoidGatedAddCall<'t> {
     target: Tensor,
     update: &'t Tensor,
     gate: &'t Tensor,
-    width: u32,
 }
 
 impl SigmoidGatedAddCall<'_> {
@@ -1505,16 +1503,12 @@ impl Fused for SigmoidGatedAddCall<'_> {
             target,
             update,
             gate,
-            width,
         } = self;
-        ops::launch::<SigmoidGatedAdd>(
-            &SigmoidGatedAddDescriptor::new(target.dtype(), width),
-            SigmoidGatedAddArgs {
-                target: ops::operand(&as_rows(Self::OWNER, &target)?)?,
-                update: ops::operand(&as_rows(Self::OWNER, update)?)?,
-                gate: ops::operand(&as_rows(Self::OWNER, gate)?)?,
-            },
-        )?;
+        ops::call::<SigmoidGatedAdd>(SigmoidGatedAddArgs {
+            target: ops::operand(&as_rows(Self::OWNER, &target)?)?,
+            update: ops::operand(&as_rows(Self::OWNER, update)?)?,
+            gate: ops::operand(&as_rows(Self::OWNER, gate)?)?,
+        })?;
         Ok(target)
     }
 }

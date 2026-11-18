@@ -6,7 +6,7 @@
 //! ([`Embedding`](crate::modules::Embedding) reduces it). The operator is therefore a gather with
 //! a mask, and two implementations of it agree bit for bit.
 
-use ops::embedding::{Args, Descriptor, Embedding};
+use ops::embedding::{Args, Embedding};
 use tensor::{Device, Tensor};
 
 use super::{Fused, columns, compute};
@@ -125,19 +125,16 @@ impl Fused for EmbeddingCall<'_> {
             first,
             tokens,
             hidden,
-            rows,
+            ..
         } = self;
 
         let out = ops::empty((tokens, hidden as usize), weight.dtype())?;
-        ops::launch::<Embedding>(
-            // The token count is not in the descriptor: the ids' length is a launch value.
-            &Descriptor::new(weight.dtype(), ids.dtype(), hidden, first, rows),
-            Args {
-                ids: ops::operand(ids)?,
-                weight: ops::operand(weight)?,
-                out: ops::operand(&out)?,
-            },
-        )?;
+        ops::call::<Embedding>(Args {
+            ids: ops::operand(ids)?,
+            weight: ops::operand(weight)?,
+            out: ops::operand(&out)?,
+            first,
+        })?;
         Ok(out)
     }
 }

@@ -35,7 +35,7 @@
 //! name `i32`. Counts, ranks and validity flags are `I32` values and are stated as they are.
 
 use ops::Operand;
-use ops::norm::{Softmax, SoftmaxArgs, SoftmaxDescriptor};
+use ops::norm::{Softmax, SoftmaxArgs};
 use ops::sampler::{
     ArgMax, ArgMaxArgs, INDEX, LogSoftmax, LogSoftmaxArgs, LogitsShape, LogprobArgs, LogprobGather,
     SamplingArgs, SamplingFromLogits, ShapeArgs, TopK, TopKArgs, TopLogprobs, TopLogprobsArgs,
@@ -769,15 +769,14 @@ fn draw_from(row: &[f32], top_k: f32, top_p: f32, min_p: f32, draw: f32) -> Opti
 pub fn softmax(x: &Tensor) -> Result<Tensor> {
     const OWNER: &str = SoftmaxCall::OWNER;
 
-    let width = super::columns(OWNER, x)?;
+    super::columns(OWNER, x)?;
 
-    compute(SoftmaxCall { x, width })
+    compute(SoftmaxCall { x })
 }
 
-/// A checked call of [`softmax`]: rows of `width` columns.
+/// A checked call of [`softmax`].
 struct SoftmaxCall<'t> {
     x: &'t Tensor,
-    width: u32,
 }
 
 impl SoftmaxCall<'_> {
@@ -803,18 +802,15 @@ impl Fused for SoftmaxCall<'_> {
     }
 
     fn launch(self) -> Result<Tensor> {
-        let Self { x, width } = self;
+        let Self { x } = self;
 
         let rows = as_rows(Self::OWNER, x)?;
         let out = ops::empty(rows.shape(), x.dtype())?;
 
-        ops::launch::<Softmax>(
-            &SoftmaxDescriptor::new(x.dtype(), width),
-            SoftmaxArgs {
-                x: ops::operand(&rows)?,
-                out: ops::operand(&out)?,
-            },
-        )?;
+        ops::call::<Softmax>(SoftmaxArgs {
+            x: ops::operand(&rows)?,
+            out: ops::operand(&out)?,
+        })?;
         like_rows(out, x)
     }
 }

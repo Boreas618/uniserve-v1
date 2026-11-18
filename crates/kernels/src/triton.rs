@@ -18,7 +18,7 @@ pub(crate) fn pointer(dtype: DType, aligned: bool) -> Value {
 /// An `i32` extent, aligned when it is a multiple of sixteen: Triton then specializes the
 /// kernel on that divisibility.
 pub(crate) fn extent(value: u64) -> Value {
-    if value % 16 == 0 {
+    if value.is_multiple_of(16) {
         Value::aligned("i32")
     } else {
         Value::of("i32")

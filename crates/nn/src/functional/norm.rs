@@ -18,11 +18,10 @@
 //! sum the stream holds from here on. The normalization reads the unrounded sum.
 
 use ops::norm::{
-    AddRmsNorm, AddRmsNormArgs, GatedRmsNorm, GatedRmsNormArgs,
-    GatedRmsNormDescriptor, LayerNorm, LayerNormArgs, LayerNormDescriptor, RmsNorm, RmsNormArgs,
-    RmsNormDescriptor,
+    AddRmsNorm, AddRmsNormArgs, GatedRmsNorm, GatedRmsNormArgs, LayerNorm, LayerNormArgs, RmsNorm,
+    RmsNormArgs,
 };
-use ops::residual::{WeightedRmsNorm, WeightedRmsNormArgs, WeightedRmsNormDescriptor};
+use ops::residual::{WeightedRmsNorm, WeightedRmsNormArgs};
 use tensor::{D, DType, Device, Tensor};
 
 use super::{Fused, as_rows, columns, compute, like_rows, same_rows, vector};
@@ -148,31 +147,26 @@ impl Fused for RmsNormCall<'_> {
 
     fn launch(self) -> Result<Tensor> {
         let Self { x, weight, .. } = self;
-        let width = columns(Self::OWNER, x)?;
         let rows = as_rows(Self::OWNER, x)?;
         let out = ops::empty(rows.shape(), self.output)?;
 
+        // The gain's row count is the weight's: `groups` rows of the row width.
         if self.output == x.dtype() {
-            ops::launch::<RmsNorm>(
-                &RmsNormDescriptor::new(x.dtype(), width, self.centred, self.groups as u32),
-                RmsNormArgs {
-                    x: ops::operand(&rows)?,
-                    weight: ops::operand(weight)?,
-                    out: ops::operand(&out)?,
-                    eps: self.eps,
-                },
-            )?;
+            ops::call::<RmsNorm>(RmsNormArgs {
+                x: ops::operand(&rows)?,
+                weight: ops::operand(weight)?,
+                out: ops::operand(&out)?,
+                eps: self.eps,
+                centred: self.centred,
+            })?;
         } else {
-            ops::launch::<WeightedRmsNorm>(
-                &WeightedRmsNormDescriptor::new(x.dtype(), width, self.output, false),
-                WeightedRmsNormArgs {
-                    x: ops::operand(&rows)?,
-                    weight: ops::operand(weight)?,
-                    out: ops::operand(&out)?,
-                    eps: self.eps,
-                    partials: None,
-                },
-            )?;
+            ops::call::<WeightedRmsNorm>(WeightedRmsNormArgs {
+                x: ops::operand(&rows)?,
+                weight: ops::operand(weight)?,
+                out: ops::operand(&out)?,
+                eps: self.eps,
+                partials: None,
+            })?;
         }
         like_rows(out, x)
     }
@@ -328,21 +322,18 @@ impl Fused for GatedRmsNormCall<'_> {
 
     fn launch(self) -> Result<Tensor> {
         let Self { x, gate, .. } = self;
-        let width = columns(Self::OWNER, x)?;
         let rows = as_rows(Self::OWNER, x)?;
         let gate_rows = as_rows(Self::OWNER, gate)?;
         let out = ops::empty(rows.shape(), x.dtype())?;
 
-        ops::launch::<GatedRmsNorm>(
-            &GatedRmsNormDescriptor::new(x.dtype(), width, self.sigmoid),
-            GatedRmsNormArgs {
-                x: ops::operand(&rows)?,
-                gate: ops::operand(&gate_rows)?,
-                weight: ops::operand(self.weight)?,
-                out: ops::operand(&out)?,
-                eps: self.eps,
-            },
-        )?;
+        ops::call::<GatedRmsNorm>(GatedRmsNormArgs {
+            x: ops::operand(&rows)?,
+            gate: ops::operand(&gate_rows)?,
+            weight: ops::operand(self.weight)?,
+            out: ops::operand(&out)?,
+            eps: self.eps,
+            sigmoid: self.sigmoid,
+        })?;
         like_rows(out, x)
     }
 }
@@ -408,22 +399,16 @@ impl Fused for LayerNormCall<'_> {
 
     fn launch(self) -> Result<Tensor> {
         let Self { x, bias, .. } = self;
-        let width = columns(Self::OWNER, x)?;
         let rows = as_rows(Self::OWNER, x)?;
         let out = ops::empty(rows.shape(), x.dtype())?;
 
-        ops::launch::<LayerNorm>(
-            // The bias is in the descriptor, so a normalization with one and one without are
-            // two kernels: the epilogue loads a second vector or it does not.
-            &LayerNormDescriptor::new(x.dtype(), width, bias.is_some()),
-            LayerNormArgs {
-                x: ops::operand(&rows)?,
-                weight: ops::operand(self.weight)?,
-                bias: bias.map(ops::operand).transpose()?,
-                out: ops::operand(&out)?,
-                eps: self.eps,
-            },
-        )?;
+        ops::call::<LayerNorm>(LayerNormArgs {
+            x: ops::operand(&rows)?,
+            weight: ops::operand(self.weight)?,
+            bias: bias.map(ops::operand).transpose()?,
+            out: ops::operand(&out)?,
+            eps: self.eps,
+        })?;
         like_rows(out, x)
     }
 }

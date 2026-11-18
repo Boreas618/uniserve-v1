@@ -42,10 +42,13 @@ impl KernelEntry {
     }
 }
 
-/// The process's base: the registry every generation starts from, the built-in kernels and the
-/// packages the process registered, and what its modules' keys are computed against, the
-/// toolchain and the model of the process's devices.
-static BASE: Mutex<Option<(Arc<Registry>, Option<Arc<Build>>)>> = Mutex::new(None);
+/// The registry every generation starts from, the built-in kernels and the packages the process
+/// registered, and what its modules' keys are computed against, the toolchain and the model of
+/// the process's devices.
+type Base = (Arc<Registry>, Option<Arc<Build>>);
+
+/// The process's base, once set.
+static BASE: Mutex<Option<Base>> = Mutex::new(None);
 
 /// Sets the registry and the build every generation made from now on starts from
 /// ([`Generation::new`]); a generation already made keeps its own.

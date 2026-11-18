@@ -150,7 +150,7 @@ pub(crate) fn path(paths: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::range;
-    use crate::launch::tests::launch_rms_norm;
+    use crate::launch::tests::launch_scale;
     use crate::{Context, Error, Result};
 
     /// The module paths of the launch table `context` recorded.
@@ -168,15 +168,15 @@ mod tests {
         context.record_launches();
         let _guard = context.enter();
 
-        launch_rms_norm().unwrap();
+        launch_scale().unwrap();
         range("Block", "layers.0", || {
-            launch_rms_norm()?;
-            range("Mlp", "layers.0.mlp", launch_rms_norm)?;
+            launch_scale()?;
+            range("Mlp", "layers.0.mlp", launch_scale)?;
             // The inner range ended: the outer one is the innermost again.
-            launch_rms_norm()
+            launch_scale()
         })
         .unwrap();
-        launch_rms_norm().unwrap();
+        launch_scale().unwrap();
 
         assert_eq!(
             paths(&context),
@@ -194,9 +194,9 @@ mod tests {
 
         range("Stack", "model", || {
             range("Layer", "model.layers.0", || {
-                range("Mlp", "model.layers.0.mlp", launch_rms_norm)
+                range("Mlp", "model.layers.0.mlp", launch_scale)
             })?;
-            range("Layer", "model.layers.1", launch_rms_norm)
+            range("Layer", "model.layers.1", launch_scale)
         })
         .unwrap();
 
@@ -232,7 +232,7 @@ mod tests {
             })
         });
         assert!(failed.is_err());
-        launch_rms_norm().unwrap();
+        launch_scale().unwrap();
 
         assert_eq!(paths(&context), [""]);
     }

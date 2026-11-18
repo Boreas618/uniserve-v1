@@ -96,9 +96,7 @@ use std::sync::Arc;
 
 use crate::batch::{StateDirection, Variant};
 use nn::family::{StateField, StateRows, StateShape, TextModel};
-use ops::block_copy::{
-    BlockShape, CacheBlockScatter, CacheBlockSnapshot, ScatterArgs, SnapshotArgs,
-};
+use ops::block_copy::{CacheBlockScatter, CacheBlockSnapshot, ScatterArgs, SnapshotArgs};
 use platform::{
     Allocator, Buffer, CopyBatch, DeviceId, DevicePtr, DeviceRange, Event, EventFlags, PoolKind,
     SourceOrder, Stream,
@@ -1043,21 +1041,6 @@ impl StateMemory {
         Ok(self.lent()?.drafter)
     }
 
-    /// The descriptor of a block copy over `field`, a `[blocks, width]` byte tensor.
-    fn block_shape(field: &ops::Operand) -> BlockShape {
-        BlockShape::new(
-            DType::U8,
-            field.dims().iter().map(|&dim| dim as u64).collect(),
-            field
-                .strides()
-                .iter()
-                .map(|&stride| stride as u64)
-                .collect(),
-            1,
-            field.last(),
-        )
-    }
-
     /// Launches one move between `field` and `part` of the snapshot by the context installed
     /// on this thread: the rows `blocks` names of `field` into `part` when `gather`, and
     /// `part` into those rows otherwise.
@@ -1066,24 +1049,19 @@ impl StateMemory {
         let blocks = ops::operand(blocks)?;
         let snapshot = ops::operand(part)?;
 
+        // `field` is a `[blocks, width]` byte tensor: the copy's shape and strides are its own.
         if gather {
-            ops::launch::<CacheBlockSnapshot>(
-                &Self::block_shape(&field),
-                SnapshotArgs {
-                    field,
-                    blocks,
-                    snapshot,
-                },
-            )?;
+            ops::call::<CacheBlockSnapshot>(SnapshotArgs {
+                field,
+                blocks,
+                snapshot,
+            })?;
         } else {
-            ops::launch::<CacheBlockScatter>(
-                &Self::block_shape(&field),
-                ScatterArgs {
-                    field,
-                    blocks,
-                    snapshot,
-                },
-            )?;
+            ops::call::<CacheBlockScatter>(ScatterArgs {
+                field,
+                blocks,
+                snapshot,
+            })?;
         }
         Ok(())
     }
@@ -1453,7 +1431,7 @@ fn moves(
 
 #[cfg(test)]
 mod tests {
-    use ops::Op;
+    use ops::Operator;
     use proto::request::PrefixCacheDtype;
 
     use super::*;

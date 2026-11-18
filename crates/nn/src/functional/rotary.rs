@@ -30,8 +30,8 @@
 use std::ops::Range;
 
 use ops::rope::{
-    FactorsArgs, FactorsDescriptor, MAX_AXES, QkNormRope, QkNormRopeArgs, QkNormRopeDescriptor,
-    RopeApply, RopeApplyArgs, RopeApplyDescriptor, RotaryFactors, Rotation,
+    FactorsArgs, MAX_AXES, QkNormRope, QkNormRopeArgs, RopeApply, RopeApplyArgs, RotaryFactors,
+    Rotation,
 };
 use tensor::{D, DType, Device, Tensor};
 
@@ -272,22 +272,15 @@ impl Fused for RotaryFactorsCall<'_> {
         let cos = ops::empty((tokens, columns), DType::F32)?;
         let sin = ops::empty((tokens, columns), DType::F32)?;
 
-        ops::launch::<RotaryFactors>(
-            &FactorsDescriptor::new(
-                DType::F32,
-                positions.dtype(),
-                columns as u32,
-                1.0,
-                self.sections,
-                self.interleaved,
-            )?,
-            FactorsArgs {
-                positions: ops::operand(positions)?,
-                frequencies: ops::operand(self.inv_freq)?,
-                cosine: ops::operand(&cos)?,
-                sine: ops::operand(&sin)?,
-            },
-        )?;
+        ops::call::<RotaryFactors>(FactorsArgs {
+            positions: ops::operand(positions)?,
+            frequencies: ops::operand(self.inv_freq)?,
+            cosine: ops::operand(&cos)?,
+            sine: ops::operand(&sin)?,
+            scale: 1.0,
+            sections: self.sections,
+            interleaved: self.interleaved,
+        })?;
         Ok((cos, sin))
     }
 }
@@ -335,13 +328,13 @@ impl Fused for RotaryCall<'_> {
     fn launch(self) -> Result<Tensor> {
         let Self { x, cos, sin } = self;
         let out = ops::empty(x.shape(), x.dtype())?;
-        let args = RopeApplyArgs {
+        ops::call::<RopeApply>(RopeApplyArgs {
             x: ops::operand(x)?,
             cosine: ops::operand(cos)?,
             sine: ops::operand(sin)?,
             out: ops::operand(&out)?,
-        };
-        ops::launch::<RopeApply>(&RopeApplyDescriptor::of(&args, Rotation::Half)?, args)?;
+            rotation: Rotation::Half,
+        })?;
         Ok(out)
     }
 }
@@ -468,7 +461,7 @@ impl Fused for QkNormRopeCall<'_> {
         let key_out = ops::empty(key.shape(), key.dtype())?;
 
         // With learned gains the kernel loads them; without, it has no weight arguments.
-        let args = QkNormRopeArgs {
+        ops::call::<QkNormRope>(QkNormRopeArgs {
             query: ops::operand(query)?,
             key: ops::operand(key)?,
             q_weight: weights.map(|(query, _)| ops::operand(query)).transpose()?,
@@ -477,11 +470,11 @@ impl Fused for QkNormRopeCall<'_> {
             sine: ops::operand(sin)?,
             q_out: ops::operand(&query_out)?,
             k_out: ops::operand(&key_out)?,
-        };
-        ops::launch::<QkNormRope>(
-            &QkNormRopeDescriptor::of(&args, Rotation::Half, self.eps, self.centred, false)?,
-            args,
-        )?;
+            rotation: Rotation::Half,
+            epsilon: self.eps,
+            centred: self.centred,
+            strided: false,
+        })?;
         Ok((query_out, key_out))
     }
 }
@@ -635,7 +628,7 @@ impl Fused for QkNormRopeUpdateCall<'_> {
         // Each kernel owns some tokens of one head, the queries' heads and the keys' alike, and
         // the outputs are the inputs.
         let (query_operand, key_operand) = (ops::operand(&query_heads)?, ops::operand(&key_heads)?);
-        let args = QkNormRopeArgs {
+        ops::call::<QkNormRope>(QkNormRopeArgs {
             query: query_operand.clone(),
             key: key_operand.clone(),
             q_weight: None,
@@ -644,11 +637,11 @@ impl Fused for QkNormRopeUpdateCall<'_> {
             sine: ops::operand(self.sin)?,
             q_out: query_operand,
             k_out: key_operand,
-        };
-        ops::launch::<QkNormRope>(
-            &QkNormRopeDescriptor::of(&args, Rotation::Half, self.eps, false, true)?,
-            args,
-        )?;
+            rotation: Rotation::Half,
+            epsilon: self.eps,
+            centred: false,
+            strided: true,
+        })?;
         Ok(self.projected)
     }
 }

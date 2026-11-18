@@ -1811,10 +1811,7 @@ fn sigmoid_gated_add_updates_its_target_s_storage() {
     assert_eq!(output.unwrap().dims(), [rows, 2048]);
     assert_eq!(
         launches,
-        [(
-            "sigmoid_gated_add",
-            "dtype_bf16_columns_2048_block_1024".to_owned()
-        )]
+        [("sigmoid_gated_add", "sigmoid_gated_add".to_owned())]
     );
 }
 
@@ -1929,5 +1926,5 @@ fn a_shared_expert_adds_its_gated_mlp_into_the_routed_output() {
             "sigmoid_gated_add"
         ]
     );
-    assert_eq!(launches[5].1, "dtype_f32_columns_4_block_4");
+    assert_eq!(launches[5].1, "sigmoid_gated_add");
 }
