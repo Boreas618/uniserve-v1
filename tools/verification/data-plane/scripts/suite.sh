@@ -2,7 +2,8 @@
 # The suite of the data plane's model: every configuration of the design
 # completes with no violation of PlaneSafety, ConfigUntouched or the proof's
 # inductive invariant IndInv, every hazard violates the property stated for it,
-# every witness of reachability is violated, and D8 holds in MC_Finality.
+# every witness of reachability is violated, D8 holds in the finality
+# configurations, and it fails without room for a request's pages.
 # Prints one line per run and exits non-zero when a run differs from what is
 # stated here.
 #   suite.sh [design|hazards|validation|witnesses|finality]...      (all by default)
@@ -102,7 +103,11 @@ for part in $parts; do
                 done
             done <<< "$witnesses" ;;
         finality)
-            TLC_WORKERS=16 TLC_HEAP=48g run MC_Finality MC_Finality none & ;;
+            for config in MC_Finality MC_FinalityReshard MC_FinalityHybrid MC_FinalityStale \
+                          MC_FinalityReuse MC_FinalitySwitch; do
+                TLC_WORKERS=8 TLC_HEAP=64g run "$config" "$config" none &
+            done
+            TLC_WORKERS=4 TLC_HEAP=8g run "MC_FinalityRoom" MC_FinalityRoom Finality & ;;
     esac
 done
 wait
