@@ -26,7 +26,7 @@
 //! The destination is execution's: latents it owns and lends, written in place. A draw no
 //! buffer of execution holds is returned as a new tensor ([`philox_normal_like`]).
 
-use ops::noise::{KeySource, NoiseArgs, NoiseDescriptor, NoiseKind, PhiloxNoise};
+use ops::noise::{NoiseArgs, NoiseKind, PhiloxNoise};
 use tensor::{DType, Device, Tensor};
 
 use super::{Fused, compute};
@@ -174,17 +174,15 @@ impl Fused for PhiloxNormalCall<'_> {
         } = self;
 
         let rows = out.reshape((elements / width.max(1), width))?;
-        ops::launch::<PhiloxNoise>(
-            &NoiseDescriptor::new(out.dtype(), NoiseKind::Normal, KeySource::Scalar),
-            NoiseArgs {
-                out: ops::operand(&rows)?,
-                keys: None,
-                key: seed,
-                stage,
-                draw,
-                offset,
-            },
-        )?;
+        ops::call::<PhiloxNoise>(NoiseArgs {
+            out: ops::operand(&rows)?,
+            keys: None,
+            key: seed,
+            stage,
+            draw,
+            offset,
+            kind: NoiseKind::Normal,
+        })?;
         Ok(())
     }
 }
@@ -360,17 +358,15 @@ impl Fused for PhiloxNormalRowsCall<'_> {
             ..
         } = self;
 
-        ops::launch::<PhiloxNoise>(
-            &NoiseDescriptor::new(out.dtype(), NoiseKind::Normal, KeySource::Rows),
-            NoiseArgs {
-                out: ops::operand(out)?,
-                keys: Some(ops::operand(keys)?),
-                key: 0,
-                stage,
-                draw,
-                offset,
-            },
-        )?;
+        ops::call::<PhiloxNoise>(NoiseArgs {
+            out: ops::operand(out)?,
+            keys: Some(ops::operand(keys)?),
+            key: 0,
+            stage,
+            draw,
+            offset,
+            kind: NoiseKind::Normal,
+        })?;
         Ok(())
     }
 }
