@@ -24,6 +24,7 @@ members = [
     "crates/program/tests/programs/chunk",
     "crates/program/tests/programs/fastest",
     "crates/program/tests/programs/kv",
+    "crates/compile",
     "crates/build-server",
     "crates/proto",
     "crates/proto/derive",
@@ -117,6 +118,7 @@ storage-server = { path = "crates/storage-server" }
 
 # ---- engine third-party deps ----
 crossbeam-channel = "0.5"
+compile = { path = "crates/compile" }
 crossbeam-utils = "0.8"
 sha2 = "0.10"
 signal-hook-registry = "1.4.8"

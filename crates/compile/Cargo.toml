@@ -1,0 +1,24 @@
+[package]
+name = "compile"
+description = "The compile cache: kernel sources and their constants, the key a module is stored under, the cache's roots and compile jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The compile cache links no device driver and no part of the computation library: a compile job
+# is a process of the compile environment (`python/`), and what the cache reads of a device (its
+# target and model) its caller hands it.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+# The GPU targets' description, `python/src/uniserve_compile/targets.toml`.
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
