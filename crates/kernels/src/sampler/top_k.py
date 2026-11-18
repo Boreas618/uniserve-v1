@@ -76,7 +76,7 @@ def _top_k_kernel(
     """Keep the ``width`` largest logits of one row, sorted, with their ids.
 
     ``logits`` is ``[rows, vocabulary]``, ``values`` is ``[rows, width]`` f32, ``ids`` is
-    ``[rows, width]`` in the descriptor's id dtype, and ``workspace`` is the row's scratch:
+    ``[rows, width]`` i32, and ``workspace`` is the row's scratch:
     ``[width]`` keys, ``[width]`` ids, ``[width]`` keys, ``[width]`` ids and then ``2 * BINS`` i32 -
     the descending base of each nibble and the count of it already placed. Grid: (rows,).
 

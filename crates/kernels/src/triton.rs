@@ -41,3 +41,16 @@ pub(crate) fn element(dtype: DType) -> &'static str {
         other => other.as_str(),
     }
 }
+
+/// The Triton type of `dtype` as a compile-time parameter takes it (a kernel's `tl.constexpr`
+/// element type), by the name `tl.dtype` reads.
+pub(crate) fn language(dtype: DType) -> Value {
+    Value::of(match dtype {
+        DType::I32 => "int32",
+        DType::I64 => "int64",
+        DType::I16 => "int16",
+        DType::U8 => "uint8",
+        DType::U32 => "uint32",
+        other => element(other),
+    })
+}

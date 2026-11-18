@@ -21,7 +21,7 @@
 //! with rows of both changes nothing, which is what lets a forward that commits nothing make
 //! the same launch as one that does.
 
-use ops::commit::{CommitArgs, CommitDescriptor, SlotCommit};
+use ops::commit::{CommitArgs, SlotCommit};
 use proto::module::commit::{COMMIT_FIELDS, column, mode};
 use tensor::{DType, Device, Tensor};
 
@@ -328,34 +328,24 @@ impl Fused for SlotCommitCall<'_> {
             verified,
             counts,
             rows,
-            vocabulary,
             ..
         } = self;
 
-        // The fields of the table lie `stride` elements apart: the stride follows the table the
-        // rows were taken from, so every step of a runner states one key.
-        ops::launch::<SlotCommit>(
-            &CommitDescriptor::new(
-                table.stride()[0] as u64,
-                future.stride()[0] as u64,
-                vocabulary,
-            )?,
-            CommitArgs {
-                columns: ops::operand(table)?,
-                tokens: signed(tokens)?,
-                valid: ops::operand(valid)?,
-                active: ops::operand(active)?,
-                continuation: ops::operand(continuation)?,
-                points: ops::operand(points)?,
-                future: signed(future)?,
-                predicates: ops::operand(predicates)?,
-                logical: ops::operand(logical)?,
-                sampling: ops::operand(sampling)?,
-                verified: ops::operand(verified)?,
-                penalties: ops::operand(counts)?,
-                count: rows as u64,
-            },
-        )?;
+        ops::call::<SlotCommit>(CommitArgs {
+            columns: ops::operand(table)?,
+            tokens: signed(tokens)?,
+            valid: ops::operand(valid)?,
+            active: ops::operand(active)?,
+            continuation: ops::operand(continuation)?,
+            points: ops::operand(points)?,
+            future: signed(future)?,
+            predicates: ops::operand(predicates)?,
+            logical: ops::operand(logical)?,
+            sampling: ops::operand(sampling)?,
+            verified: ops::operand(verified)?,
+            penalties: ops::operand(counts)?,
+            count: rows as u64,
+        })?;
         Ok(())
     }
 }
@@ -581,10 +571,11 @@ mod tests {
         assert_eq!(counts_of(&state, 1), vec![0; VOCABULARY]);
     }
 
-    /// The rows a step commits are the leading rows of the table its runner holds: the key
-    /// names that table's rows, so every step of the runner states one key.
+    /// The rows a step commits are the leading rows of the table its runner holds: the kernel is
+    /// compiled for that table, so every step of the runner reaches one module whatever its rows.
     #[test]
-    fn the_commit_states_its_kernel_by_the_table_its_rows_lead() {
+    fn every_step_of_one_table_reaches_one_module() {
+        nn_testing::forward::install_kernels();
         let meta = |shape: tensor::Shape, dtype: DType| {
             ops::retained(1 << 40, shape, dtype, &ops::meta()).unwrap()
         };
@@ -595,29 +586,33 @@ mod tests {
             let _guard = context.enter();
             let table = meta((COMMIT_FIELDS, 8).into(), DType::I32);
 
-            slot_commit_(
-                &table.narrow(1, 0, 3).unwrap(),
-                &meta(3.into(), DType::U32),
-                &meta(3.into(), DType::I32),
-                &meta(3.into(), DType::I32),
-                &meta(3.into(), DType::U8),
-                &meta(3.into(), DType::I32),
-                &meta((4, 1).into(), DType::U32),
-                &meta(4.into(), DType::U8),
-                &meta(4.into(), DType::I32),
-                &meta(4.into(), DType::I32),
-                &meta(4.into(), DType::I32),
-                &meta((4, 100).into(), DType::I32),
-            )
-            .unwrap();
+            for rows in [3, 5] {
+                slot_commit_(
+                    &table.narrow(1, 0, rows).unwrap(),
+                    &meta(rows.into(), DType::U32),
+                    &meta(rows.into(), DType::I32),
+                    &meta(rows.into(), DType::I32),
+                    &meta(rows.into(), DType::U8),
+                    &meta(rows.into(), DType::I32),
+                    &meta((4, 1).into(), DType::U32),
+                    &meta(4.into(), DType::U8),
+                    &meta(4.into(), DType::I32),
+                    &meta(4.into(), DType::I32),
+                    &meta(4.into(), DType::I32),
+                    &meta((4, 100).into(), DType::I32),
+                )
+                .unwrap();
+            }
         }
 
         let launches = context.take_launches();
-        assert_eq!(launches.len(), 1);
+        assert_eq!(launches.len(), 2);
         assert_eq!(launches[0].0, "slot_commit");
-        assert_eq!(
-            launches[0].1,
-            "index_i32_verified_i32_penalties_i32_stride_8_future_stride_1_vocab_100_block_8"
+        assert!(
+            launches[0].1.starts_with("slot_commit "),
+            "{}",
+            launches[0].1
         );
+        assert_eq!(launches[0].1, launches[1].1);
     }
 }

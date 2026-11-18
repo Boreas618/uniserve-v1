@@ -424,30 +424,21 @@ impl Fused for LogitsShapeCall<'_> {
             bans,
             rows,
             width,
-            vocabulary,
-            extra_columns,
+            ..
         } = self;
 
         let out = ops::empty((rows, width), DType::F32)?;
-        ops::launch::<LogitsShape>(
-            &ShapeDescriptor::new(
-                logits.dtype(),
-                vocabulary,
-                extent(Self::OWNER, "extra tokens", extra_columns)?,
-                true,
-            ),
-            ShapeArgs {
-                logits: ops::operand(logits)?,
-                counts: ops::operand(counts)?,
-                slots: signed(slots)?,
-                parameters: ops::operand(parameters)?,
-                extras: extras.map(signed).transpose()?,
-                bias: ops::operand(bias)?,
-                adjustments: signed(adjustments)?,
-                bans: signed(bans)?,
-                out: ops::operand(&out)?,
-            },
-        )?;
+        ops::call::<LogitsShape>(ShapeArgs {
+            logits: ops::operand(logits)?,
+            counts: ops::operand(counts)?,
+            slots: signed(slots)?,
+            parameters: ops::operand(parameters)?,
+            extras: extras.map(signed).transpose()?,
+            bias: ops::operand(bias)?,
+            adjustments: signed(adjustments)?,
+            bans: signed(bans)?,
+            out: ops::operand(&out)?,
+        })?;
         Ok(out)
     }
 }
@@ -480,17 +471,15 @@ pub fn top_k(logits: &Tensor, width: u32) -> Result<(Tensor, Tensor)> {
         logits,
         width,
         rows,
-        vocabulary,
         kept,
     })
 }
 
-/// A checked call of [`top_k`]: `rows` rows of a `vocabulary`, each keeping `kept`.
+/// A checked call of [`top_k`]: `rows` rows, each keeping `kept` (`width`).
 struct TopKCall<'t> {
     logits: &'t Tensor,
     width: u32,
     rows: usize,
-    vocabulary: u32,
     kept: usize,
 }
 
@@ -521,7 +510,6 @@ impl Fused for TopKCall<'_> {
             logits,
             width,
             rows,
-            vocabulary,
             kept,
         } = self;
 
@@ -532,15 +520,12 @@ impl Fused for TopKCall<'_> {
         let scratch = top_k_workspace(rows as u64, u64::from(width));
         let workspace = ops::empty((rows, scratch[1] as usize), DType::I32)?;
 
-        ops::launch::<TopK>(
-            &TopKDescriptor::new(logits.dtype(), vocabulary, width),
-            TopKArgs {
-                logits: ops::operand(logits)?,
-                values: ops::operand(&values)?,
-                ids: signed(&ids)?,
-                workspace: ops::operand(&workspace)?,
-            },
-        )?;
+        ops::call::<TopK>(TopKArgs {
+            logits: ops::operand(logits)?,
+            values: ops::operand(&values)?,
+            ids: signed(&ids)?,
+            workspace: ops::operand(&workspace)?,
+        })?;
         Ok((values, ids))
     }
 }
@@ -672,16 +657,13 @@ impl Fused for SamplingCall<'_> {
 
         let tokens = ops::empty(rows, DType::U32)?;
         let valid = ops::empty(rows, DType::I32)?;
-        ops::launch::<SamplingFromLogits>(
-            &SamplingDescriptor::new(),
-            SamplingArgs {
-                logits: ops::operand(logits)?,
-                parameters: ops::operand(parameters)?,
-                draws: ops::operand(draws)?,
-                tokens: signed(&tokens)?,
-                valid: ops::operand(&valid)?,
-            },
-        )?;
+        ops::call::<SamplingFromLogits>(SamplingArgs {
+            logits: ops::operand(logits)?,
+            parameters: ops::operand(parameters)?,
+            draws: ops::operand(draws)?,
+            tokens: signed(&tokens)?,
+            valid: ops::operand(&valid)?,
+        })?;
         Ok((tokens, valid))
     }
 }
@@ -905,21 +887,13 @@ impl Fused for ArgmaxCall<'_> {
     }
 
     fn launch(self) -> Result<Tensor> {
-        let Self {
-            values,
-            rows,
-            width,
-            ..
-        } = self;
+        let Self { values, rows, .. } = self;
 
         let out = ops::empty(rows, DType::U32)?;
-        ops::launch::<ArgMax>(
-            &ArgMaxDescriptor::new(values.dtype(), width),
-            ArgMaxArgs {
-                values: ops::operand(values)?,
-                out: signed(&out)?,
-            },
-        )?;
+        ops::call::<ArgMax>(ArgMaxArgs {
+            values: ops::operand(values)?,
+            out: signed(&out)?,
+        })?;
         Ok(out)
     }
 }
@@ -937,18 +911,16 @@ pub fn log_softmax(logits: &Tensor) -> Result<Tensor> {
     const OWNER: &str = LogSoftmaxCall::OWNER;
 
     let (rows, width) = matrix(OWNER, "logits", logits)?;
-    let columns = extent(OWNER, "columns", width)?;
+    extent(OWNER, "columns", width)?;
 
     compute(LogSoftmaxCall {
         logits,
         rows,
         width,
-        columns,
     })
 }
 
-/// A checked call of [`log_softmax`]: `rows` rows of `width` columns (`columns` as a launch
-/// states it).
+/// A checked call of [`log_softmax`]: `rows` rows of `width` columns.
 struct LogSoftmaxCall<'t> {
     logits: &'t Tensor,
     rows: usize,
@@ -1083,21 +1055,18 @@ impl Fused for LogprobGatherCall<'_> {
             logprobs,
             tokens,
             rows,
-            columns,
+            ..
         } = self;
 
         let out = ops::empty(rows, DType::F32)?;
         let ranks = ops::empty(rows, DType::I32)?;
 
-        ops::launch::<LogprobGather>(
-            &LogprobDescriptor::new(columns),
-            LogprobArgs {
-                logprobabilities: ops::operand(logprobs)?,
-                tokens: signed(tokens)?,
-                out: ops::operand(&out)?,
-                ranks: ops::operand(&ranks)?,
-            },
-        )?;
+        ops::call::<LogprobGather>(LogprobArgs {
+            logprobabilities: ops::operand(logprobs)?,
+            tokens: signed(tokens)?,
+            out: ops::operand(&out)?,
+            ranks: ops::operand(&ranks)?,
+        })?;
         Ok((out, ranks))
     }
 }
@@ -1129,31 +1098,27 @@ pub fn top_logprobs(logprobs: &Tensor, candidates: u32) -> Result<(Tensor, Tenso
         &[Some(rows), Some(width)],
     )?;
 
-    // The two selections, and what the first keeps of a row, which the second reads whole.
-    let (chunks, merge) = TopLogprobsDescriptor::selections(width as u64, candidates)?;
-    let chunk_candidates = chunks.written(width as u64);
+    // What the first of the two selections keeps of a row, which the second reads whole.
+    let chunk_candidates = top_logprobs_chunks(width as u64, candidates)?;
     let kept = candidates as usize;
 
     compute(TopLogprobsCall {
         logprobs,
         rows,
         width,
-        chunks,
-        merge,
+        candidates,
         chunk_candidates,
         kept,
     })
 }
 
 /// A checked call of [`top_logprobs`]: `rows` rows of `width` log-probabilities, each keeping
-/// `kept`, by the two selections `chunks` and `merge`, the first of which keeps
-/// `chunk_candidates` of a row.
+/// `kept` (`candidates`) by two selections, the first of which keeps `chunk_candidates` of a row.
 struct TopLogprobsCall<'t> {
     logprobs: &'t Tensor,
     rows: usize,
     width: usize,
-    chunks: TopLogprobsDescriptor,
-    merge: TopLogprobsDescriptor,
+    candidates: u32,
     chunk_candidates: u64,
     kept: usize,
 }
@@ -1210,8 +1175,7 @@ impl Fused for TopLogprobsCall<'_> {
         let Self {
             logprobs,
             rows,
-            chunks,
-            merge,
+            candidates,
             chunk_candidates,
             kept,
             ..
@@ -1219,30 +1183,26 @@ impl Fused for TopLogprobsCall<'_> {
 
         let chunk_values = ops::empty((rows, chunk_candidates as usize), DType::F32)?;
         let chunk_ids = ops::empty((rows, chunk_candidates as usize), DType::U32)?;
-        ops::launch::<TopLogprobs>(
-            &chunks,
-            TopLogprobsArgs {
-                values: ops::operand(logprobs)?,
-                ids: None,
-                out_values: ops::operand(&chunk_values)?,
-                out_ids: signed(&chunk_ids)?,
-            },
-        )?;
+        ops::call::<TopLogprobs>(TopLogprobsArgs {
+            values: ops::operand(logprobs)?,
+            ids: None,
+            out_values: ops::operand(&chunk_values)?,
+            out_ids: signed(&chunk_ids)?,
+            candidates,
+        })?;
 
         let values = ops::empty((rows, kept), DType::F32)?;
         let ids = ops::empty((rows, kept), DType::U32)?;
 
-        ops::launch::<TopLogprobs>(
-            // The second selection reads each candidate's id beside it, in one chunk of the chunks'
-            // candidates.
-            &merge,
-            TopLogprobsArgs {
-                values: ops::operand(&chunk_values)?,
-                ids: Some(signed(&chunk_ids)?),
-                out_values: ops::operand(&values)?,
-                out_ids: signed(&ids)?,
-            },
-        )?;
+        // The second selection reads each candidate's id beside it, in one chunk of the chunks'
+        // candidates.
+        ops::call::<TopLogprobs>(TopLogprobsArgs {
+            values: ops::operand(&chunk_values)?,
+            ids: Some(signed(&chunk_ids)?),
+            out_values: ops::operand(&values)?,
+            out_ids: signed(&ids)?,
+            candidates,
+        })?;
         Ok((values, ids))
     }
 }
@@ -1309,11 +1269,13 @@ mod tests {
         static NEXT: AtomicU64 = AtomicU64::new(1 << 40);
         let address = NEXT.fetch_add(1 << 28, Ordering::Relaxed);
 
+        nn_testing::forward::install_kernels();
         ops::retained(address, shape, dtype, &ops::meta()).unwrap()
     }
 
-    /// Runs `forward` under a meta context while it records, and returns what it returned with
-    /// the launch table as `(operator, key)` in launch order.
+    /// Runs `forward` under a meta context of the built-in kernels while it records, and returns
+    /// what it returned with the launch table as `(operator, path)` in launch order: the path each
+    /// call's kernel is registered at.
     fn recorded<T>(
         forward: impl FnOnce() -> Result<T>,
     ) -> (Result<T>, Vec<(&'static str, String)>) {
@@ -1327,7 +1289,10 @@ mod tests {
         let launches = context
             .take_launches()
             .into_iter()
-            .map(|(operator, key, ..)| (operator, key))
+            .map(|(operator, entry, ..)| {
+                let path = entry.split(' ').next().unwrap_or_default().to_owned();
+                (operator, path)
+            })
             .collect();
         (output, launches)
     }
@@ -1791,14 +1756,8 @@ mod tests {
         assert_eq!(
             stated(&launches),
             [
-                (
-                    "top_logprobs",
-                    "candidates_215_tile_4096_indirect_false_pdl_false"
-                ),
-                (
-                    "top_logprobs",
-                    "candidates_215_tile_8192_indirect_true_pdl_false"
-                ),
+                ("top_logprobs", "top_logprobs"),
+                ("top_logprobs", "top_logprobs")
             ]
         );
     }
@@ -1833,14 +1792,8 @@ mod tests {
         assert_eq!(
             stated(&launches),
             [
-                (
-                    "logits_shape",
-                    "dtype_f32_vocabulary_100_block_128_extras_0_divide_true_pdl_false"
-                ),
-                (
-                    "logits_shape",
-                    "dtype_bf16_vocabulary_100_block_128_extras_2_divide_true_pdl_false"
-                ),
+                ("logits_shape", "logits_shape"),
+                ("logits_shape", "logits_shape")
             ]
         );
     }
@@ -1863,7 +1816,7 @@ mod tests {
         );
         assert_eq!(
             stated(&launches),
-            [("sampling_from_logits", "logits_f32_tokens_i32")]
+            [("sampling_from_logits", "sampling_from_logits")]
         );
     }
 
@@ -1892,17 +1845,11 @@ mod tests {
         assert_eq!(
             stated(&launches),
             [
-                ("argmax", "dtype_f32_width_100_ids_i32_pdl_false"),
-                ("log_softmax", "dtype_f32_columns_100_tile_128_pdl_false"),
-                ("logprob_gather", "columns_100_ids_i32_tile_128_pdl_false"),
-                (
-                    "top_logprobs",
-                    "candidates_5_tile_4096_indirect_false_pdl_false"
-                ),
-                (
-                    "top_logprobs",
-                    "candidates_5_tile_8_indirect_true_pdl_false"
-                ),
+                ("argmax", "argmax"),
+                ("log_softmax", "log_softmax"),
+                ("logprob_gather", "logprob_gather"),
+                ("top_logprobs", "top_logprobs"),
+                ("top_logprobs", "top_logprobs"),
             ]
         );
     }

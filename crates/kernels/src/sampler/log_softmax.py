@@ -22,9 +22,9 @@ def _log_softmax_kernel(
 ):
     """Write the log-softmax of one row per program.
 
-    ``x`` is ``[rows, columns]`` in the descriptor's dtype, ``out`` the same
+    ``x`` is ``[rows, columns]`` in its element type, ``out`` the same
     shape in FP32 and ``columns`` the row width. The row is walked in ``STEP``
-    wide tiles, so a descriptor tile larger than a program's registers costs
+    wide tiles, so a row wider than a program's registers costs
     more steps, not a bigger block.
     Grid: (rows,).
     """
@@ -55,15 +55,3 @@ def _log_softmax_kernel(
         values = tl.load(x_ptr + base + offsets, mask=mask, other=0.0)
         tl.store(out_ptr + base + offsets, values.to(tl.float32) - logsumexp, mask=mask)
 
-
-#: The most lanes a program holds in registers in one step: a wider tile walks
-#: the row in more steps, not in a wider block.
-LANES = 4096
-
-
-def derive(fields, parameters, target):
-    """The lanes of one step along the row, for the launch table.
-
-    ``step`` is the descriptor's tile up to :data:`LANES`.
-    """
-    return {"step": min(fields["tile"], LANES)}

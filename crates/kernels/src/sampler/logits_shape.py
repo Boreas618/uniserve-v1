@@ -13,7 +13,7 @@ kernel replaces bit for bit; a row with no adjustment selects its own logits
 unchanged, so it is shaped exactly as it would be without them.
 
 A ``block`` that is larger than a program can hold in registers is walked in
-``STEP`` wide tiles, so one module serves the descriptor's block whatever its
+``STEP`` wide tiles, so one module serves a block whatever its
 size.
 
 The kernel body imports nothing but Triton: the parameter table, the torch
@@ -122,15 +122,3 @@ def _logits_shape_kernel(
             penalized = libdevice.div_rn(penalized, divisor)
         tl.store(out_ptr + row * vocabulary + columns, penalized, mask=mask)
 
-
-#: The most lanes a program holds in registers in one step: a wider block is
-#: walked in more steps, not in a wider tile.
-LANES = 4096
-
-
-def derive(fields, parameters, target):
-    """The lanes of one step through the block, for the launch table.
-
-    ``step`` is the descriptor's block up to :data:`LANES`.
-    """
-    return {"step": min(fields["block"], LANES)}
