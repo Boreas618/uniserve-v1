@@ -88,7 +88,7 @@ pub struct ScaledWriteArgs {
 
 /// The scale-deriving write into an FP8 cache.
 ///
-/// A write that is handed a scale can agree with another to the encoding's own bound; this one
+/// A write that is given a scale can agree with another to the encoding's own bound; this one
 /// *decides* the scale from the values it is about to store, grows the page's scale when it must,
 /// and rewrites the page so that rows written earlier keep their decoded values. Its rule is the
 /// prefix cache's quantizing write: `proposed = max|v| / 448`, `updated = max(scale, proposed)`

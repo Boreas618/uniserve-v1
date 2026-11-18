@@ -8,7 +8,7 @@ Every index of the block is decomposed once and addressed through **each side's 
 so the same program copies, places a block inside a larger buffer, and permutes axes — a permutation
 is the source's strides permuted, which is why the operator has no mode and no permutation field.
 
-**Nothing about the geometry is compiled.** The four extents and both stride vectors are launch
+**Nothing about the block's shape is compiled.** The four extents and both stride vectors are launch
 words, so a clip whose tile shape changes between requests launches the same module; that is the whole
 reason the call's arguments carry the strides instead of the module's constants.
 

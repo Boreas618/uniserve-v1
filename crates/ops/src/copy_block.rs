@@ -7,8 +7,8 @@
 //! Each side is addressed through its own strides, so one program copies, places a block inside a
 //! larger buffer, and permutes axes — a permuted copy is the same kernel with the source's stride
 //! vector in the destination's axis order. The strides are **launch scalars** and not compiled
-//! constants: a clip's tile geometry varies per request, and a module per stride vector would
-//! compile one program per canvas, so a captured call would stop being the same program on the
+//! constants: a clip's tile shape varies per request, and a module per stride vector would
+//! compile one program per resolution, so a captured call would stop being the same program on the
 //! next one. A block whose rows are unit-stride whole vectors on both sides is copied a vector at a
 //! time when the call says so ([`Args::wide`]).
 //!

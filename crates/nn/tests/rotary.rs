@@ -622,7 +622,7 @@ fn the_rotations_state_their_kernels() {
     assert_eq!(fused(Some((&gain, &gain)), true), kernel);
     assert_eq!(fused(None, true), kernel);
 
-    // A partial rotation names the channels it turns.
+    // A partial rotation turns the channels its tables cover.
     let narrow = meta((5, 48), DType::F32);
     let (partial, Recording { launches, .. }) = record(&[], || {
         functional::qk_norm_rope(&query, &key, None, &narrow, &narrow, 1e-6, false)

@@ -588,7 +588,7 @@ mod tests {
         assert!(crate::testing::meta(|| ops::call::<ScaledAdd>(rows)).is_err());
     }
 
-    /// The refusal names the operator: the grid would answer that it has no block, which tells a
+    /// The refusal names the operator: the grid would report that it has no block, which tells a
     /// caller nothing about the call.
     #[test]
     fn a_blend_of_no_elements_is_refused_by_name() {

@@ -12,7 +12,7 @@ The result is rounded once into the output dtype.
 
 The learned scale is **one weight per channel**, a `[head_dim]` vector shared by every head of that
 side (the operator requires that shape, `rope.rs`'s `q_weight`/`k_weight` check): the kernel loads
-`weight + column`, not `weight + head · head_dim`. A caller that handed it a `[heads, head_dim]` table
+`weight + column`, not `weight + head · head_dim`. A caller that gave it a `[heads, head_dim]` table
 would get the first head's weights for all of them, which looks like a kernel defect and is not.
 
 The arithmetic is an FP32 sum of squares over the head,
