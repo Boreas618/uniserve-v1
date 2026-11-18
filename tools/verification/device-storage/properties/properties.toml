@@ -3,8 +3,8 @@
 #
 # One entry per property: its identifier, the module that states it, its kind, its statement,
 # the formulas that state it, the hazards that violate it, the neighbours it is a guarantee to,
-# and its status: checked (TLC on the configurations named, every one searched completely) or
-# proposed. Nothing here is proved.
+# and its status: checked (TLC on the configurations named, every one searched completely, log.md
+# entry 6), or running (the searches named in `running` are under way). Nothing here is proved.
 
 [[property]]
 id = "S1"
@@ -19,7 +19,8 @@ formulas = ["QuotaBound"]
 violated_by = ["ShrinkingLimit", "UnadmittedReplace", "NoAdmission"]
 guarantee_to = []
 status = "checked"
-configurations = ["MC_Quota", "MC_Restart", "MC_Foreign", "MC_Claims", "MC_Tasks"]
+configurations = ["MC_Claims", "MC_Tasks", "MC_Restart", "MC_Foreign"]
+running = ["MC_Quota"]
 
 [[property]]
 id = "S2"
@@ -31,10 +32,11 @@ retains or puts, every region of a task and every reservation is granted to a pr
 deployment's current claim, every tensor to a process of the deployment that published it, and \
 one an epoch keeps private to that epoch alone; one live process writes an exclusive tensor."""
 formulas = ["Scoped", "OneWriter"]
-violated_by = ["StaleAccess", "ForeignRead", "TrialVisible", "UnfencedWriter"]
+violated_by = ["StaleAccess", "UnheldEpoch", "BlindPromote", "ForeignRead", "TrialVisible", "UnfencedWriter"]
 guarantee_to = []
 status = "checked"
-configurations = ["MC_Claims", "MC_Quota", "MC_Foreign", "MC_Restart", "MC_Tasks"]
+configurations = ["MC_Claims", "MC_Tasks", "MC_Restart", "MC_Foreign"]
+running = ["MC_Quota"]
 
 [[property]]
 id = "S3"
@@ -49,7 +51,7 @@ formulas = ["HandsOver", "ReservedLive"]
 violated_by = ["KeptChildReservation"]
 guarantee_to = []
 status = "checked"
-configurations = ["MC_Restart", "MC_Finality"]
+configurations = ["MC_Restart", "MC_Claims", "MC_Tasks", "MC_Foreign"]
 
 [[property]]
 id = "S4"
@@ -75,7 +77,8 @@ formulas = ["Retired"]
 violated_by = []
 guarantee_to = []
 status = "checked"
-configurations = ["MC_Claims", "MC_Quota"]
+configurations = ["MC_Claims", "MC_Tasks", "MC_Restart", "MC_Foreign"]
+running = ["MC_Quota"]
 
 [[property]]
 id = "S6"
@@ -87,7 +90,7 @@ formulas = ["PriorityOrder"]
 violated_by = ["PriorityBlind"]
 guarantee_to = []
 status = "checked"
-configurations = ["MC_Tasks", "MC_Finality"]
+configurations = ["MC_Tasks", "MC_Restart", "MC_Finality"]
 
 [[property]]
 id = "S7"
@@ -102,5 +105,6 @@ whose connection closed."""
 formulas = ["TaskFinality"]
 violated_by = ["BusyHandover"]
 guarantee_to = ["buffer-pool A5 (liveness)", "buffer-pool P4"]
-status = "checked"
-configurations = ["MC_Finality"]
+status = "running"
+configurations = []
+running = ["MC_Finality"]
