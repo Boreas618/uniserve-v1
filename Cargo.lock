@@ -6867,6 +6867,16 @@ checksum = "39ec24b3121d976906ece63c9daad25b85969647682eee313cb5779fdd69e14e"
 name = "uniserve"
 version = "2.0.0"
 dependencies = [
+ "postcard",
+ "serde",
+ "serde_json",
+ "uniserve-macros",
+]
+
+[[package]]
+name = "uniserve-cli"
+version = "2.0.0"
+dependencies = [
  "anyhow",
  "build-server",
  "clap",
@@ -6885,6 +6895,15 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "uniserve-macros"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
 ]
 
 [[package]]

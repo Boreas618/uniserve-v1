@@ -1,0 +1,18 @@
+[package]
+name = "uniserve-macros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The macros of the interface crate: `#[interface]` on a trait and `#[derive(State)]` on a model's contexts."
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true

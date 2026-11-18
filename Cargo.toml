@@ -3,7 +3,9 @@
 # commands, each a module under `src/`. The engine is the executable of its own
 # package (`crates/engine`, `uniserve-engine`), which the Build Server builds.
 # The libraries are the members under `crates/`, a crate per process boundary
-# or interface.
+# or interface. The root package is named `uniserve-cli`, as wasmtime's
+# executable is the package `wasmtime-cli`: the name `uniserve` is the
+# interface crate's (`crates/uniserve`), which every package depends on.
 [workspace]
 resolver = "3"
 members = [
@@ -42,16 +44,22 @@ members = [
     "crates/storage-server/tests/programs/read",
     "crates/tensor",
     "crates/testkit",
+    "crates/uniserve",
+    "crates/uniserve/macros",
     "tools/eval",
     "tools/profile",
 ]
 
 [package]
-name = "uniserve"
+name = "uniserve-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+
+[[bin]]
+name = "uniserve"
+path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
@@ -115,6 +123,8 @@ testkit = { path = "crates/testkit" }
 service = { path = "crates/service" }
 storage = { path = "crates/storage" }
 storage-server = { path = "crates/storage-server" }
+uniserve = { path = "crates/uniserve" }
+uniserve-macros = { path = "crates/uniserve/macros" }
 
 # ---- engine third-party deps ----
 crossbeam-channel = "0.5"
@@ -223,6 +233,8 @@ safetensors = "0.8.0"
 procfs = { version = "0.18", default-features = false }
 rustix = { version = "1.1.4", features = ["event", "net", "system"] }
 serde = { version = "1.0.228", features = ["derive"] }
+# The encoding of the values that cross the module boundary between the base and a package.
+postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
 # The field names a derived `Deserialize` takes, which the video request's multipart form and
 # its capability report read from the schema.
 serde-aux = { version = "4.7.0", default-features = false }

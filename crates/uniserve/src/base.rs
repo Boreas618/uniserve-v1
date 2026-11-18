@@ -1,0 +1,761 @@
+//! What the base provides to a package: the imports of the package's module ([`crate::abi`]
+//! states their layout), behind functions of Rust types.
+//!
+//! Inside a module each function calls its import. Natively this crate is the types the base
+//! and its packages share, and no package code runs: a function that returns a `Result` fails
+//! with [`Error`], and one that cannot fail panics, naming the function.
+
+use crate::checkpoint::Checkpoint;
+use crate::compute::{Arg, Constant, Graph, Grid, Module, Source};
+use crate::mesh::DeviceMesh;
+use crate::model::Call;
+use crate::options::Options;
+use crate::probe::{Function, Span};
+use crate::request::Request;
+use crate::schedule::{Group, Queue};
+use crate::stats::Series;
+use crate::tensor::{DType, Tensor};
+use crate::time::{Duration, Instant};
+use crate::{Error, Result};
+
+#[cfg(target_arch = "wasm32")]
+mod imports {
+    #[link(wasm_import_module = "uniserve")]
+    unsafe extern "C" {
+        pub(super) fn register(
+            interface: *const u8,
+            interface_len: usize,
+            key: *const u8,
+            key_len: usize,
+            entry: usize,
+            dispatch: usize,
+        );
+        pub(super) fn error() -> u64;
+        pub(super) fn panic(message: *const u8, len: usize);
+
+        pub(super) fn checkpoint_file(checkpoint: u32, name: *const u8, len: usize) -> i64;
+        pub(super) fn checkpoint_tensor(
+            checkpoint: u32,
+            name: *const u8,
+            len: usize,
+            mesh: *const u8,
+            mesh_len: usize,
+        ) -> i64;
+
+        pub(super) fn tensor_shape(tensor: u32) -> u64;
+        pub(super) fn tensor_dtype(tensor: u32) -> u32;
+        pub(super) fn tensor_temporary(shape: *const u64, rank: usize, dtype: u32) -> u32;
+        pub(super) fn tensor_new(shape: *const u64, rank: usize, dtype: u32) -> u32;
+        pub(super) fn tensor_release(tensor: u32);
+        pub(super) fn tensor_reshape(tensor: u32, shape: *const u64, rank: usize) -> i64;
+        pub(super) fn tensor_narrow(tensor: u32, axis: u32, start: u64, len: u64) -> i64;
+
+        pub(super) fn call(
+            key: *const u8,
+            key_len: usize,
+            typed: usize,
+            arguments: *const u8,
+            count: usize,
+        ) -> i32;
+        pub(super) fn module(source: *const u8, len: usize) -> i64;
+        pub(super) fn launch(
+            module: u32,
+            grid: *const u64,
+            arguments: *const u8,
+            count: usize,
+        ) -> i32;
+        pub(super) fn copy(to: u32, from: u32) -> i32;
+        pub(super) fn all_reduce(tensor: u32) -> i32;
+        pub(super) fn all_gather(send: u32, receive: u32) -> i32;
+        pub(super) fn all_to_all(send: u32, receive: u32) -> i32;
+
+        pub(super) fn execute(call: *const u8, len: usize, batch: u32) -> i32;
+        pub(super) fn capture(call: *const u8, len: usize) -> i64;
+        pub(super) fn replay(graph: u32, batch: u32) -> i32;
+
+        pub(super) fn request_field(request: u64, field: u32) -> u64;
+        pub(super) fn request_output(request: u64, name: *const u8, len: usize) -> u64;
+        pub(super) fn request_extra(request: u64, name: *const u8, len: usize) -> i64;
+
+        pub(super) fn queue_options() -> u64;
+        pub(super) fn group_hit(group: u32, request: u64) -> u32;
+        pub(super) fn series(name: *const u8, len: usize) -> u32;
+        pub(super) fn series_quantile(series: u32, window_ns: u64, quantile: f64) -> f64;
+        pub(super) fn series_rate(series: u32, window_ns: u64) -> f64;
+
+        pub(super) fn metric(kind: u32, message: *const u8, len: usize, value: f64);
+
+        pub(super) fn span_field(span: u64, field: u32) -> u64;
+    }
+}
+
+/// The text of the failure of the last base function that failed on this instance.
+#[cfg(target_arch = "wasm32")]
+fn failure() -> Error {
+    // SAFETY: an import with no arguments; it hands over a buffer it allocated.
+    let bytes = crate::abi::guest::take(unsafe { imports::error() });
+
+    Error::new(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The error of a base function called natively, where no base answers it.
+#[cfg(not(target_arch = "wasm32"))]
+fn outside(function: &str) -> Error {
+    Error::new(format!(
+        "uniserve::base::{function} is answered by the base inside a package's module only"
+    ))
+}
+
+/// Panics for an infallible base function called natively.
+#[cfg(not(target_arch = "wasm32"))]
+fn unanswered(function: &str) -> ! {
+    panic!("{}", outside(function))
+}
+
+/// A handle the base returned as an `i64`, negative on failure.
+#[cfg(target_arch = "wasm32")]
+fn handle(value: i64) -> Result<u32> {
+    u32::try_from(value).map_err(|_| failure())
+}
+
+/// A status the base returned.
+#[cfg(target_arch = "wasm32")]
+fn status(value: i32) -> Result<()> {
+    match value {
+        crate::abi::OK => Ok(()),
+        _ => Err(failure()),
+    }
+}
+
+/// Reports a panic's message to the base before the trap that follows it, so the instance's
+/// end names it. Installed by the first registration.
+#[cfg(target_arch = "wasm32")]
+fn report_panics() {
+    static REPORT: std::sync::Once = std::sync::Once::new();
+
+    REPORT.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let message = info.to_string();
+
+            // SAFETY: the message outlives the call, which copies it.
+            unsafe { imports::panic(message.as_ptr(), message.len()) }
+        }));
+    });
+}
+
+/// Registers `entry` as an implementation of the interface named `interface` at `key`, its
+/// calls dispatched through `dispatch`.
+pub fn register(interface: &str, key: &str, entry: usize, dispatch: crate::abi::Dispatch) {
+    #[cfg(target_arch = "wasm32")]
+    report_panics();
+
+    #[cfg(target_arch = "wasm32")]
+    // SAFETY: the strings outlive the call, which copies them; `dispatch` is a function of the
+    // module, whose table index the base calls it by.
+    unsafe {
+        imports::register(
+            interface.as_ptr(),
+            interface.len(),
+            key.as_ptr(),
+            key.len(),
+            entry,
+            dispatch as usize,
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (interface, key, entry, dispatch);
+        unanswered("register")
+    }
+}
+
+/// A file of the checkpoint, such as `config.json`.
+pub fn checkpoint_file(checkpoint: &Checkpoint, name: &str) -> Result<Vec<u8>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: `name` outlives the call; a non-negative result is a buffer handed over.
+        let packed = unsafe { imports::checkpoint_file(checkpoint.id, name.as_ptr(), name.len()) };
+        match u64::try_from(packed) {
+            Ok(packed) => Ok(crate::abi::guest::take(packed)),
+            Err(_) => Err(failure()),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (checkpoint, name);
+        Err(outside("checkpoint_file"))
+    }
+}
+
+/// The tensor `name` of the checkpoint as the checkpoint stores it, this rank's part of it
+/// under `mesh`.
+pub fn checkpoint_tensor(checkpoint: &Checkpoint, name: &str, mesh: &DeviceMesh) -> Result<Tensor> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mesh = crate::abi::encode(mesh)?;
+
+        // SAFETY: both buffers outlive the call.
+        let id = handle(unsafe {
+            imports::checkpoint_tensor(
+                checkpoint.id,
+                name.as_ptr(),
+                name.len(),
+                mesh.as_ptr(),
+                mesh.len(),
+            )
+        })?;
+        Ok(Tensor::from_handle(id))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (checkpoint, name, mesh);
+        Err(outside("checkpoint_tensor"))
+    }
+}
+
+/// The extents of `tensor`'s axes.
+pub fn tensor_shape(tensor: &Tensor) -> Vec<usize> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: the base hands over a buffer of little-endian `u64` extents.
+        let bytes = crate::abi::guest::take(unsafe { imports::tensor_shape(tensor.id) });
+
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|extent| u64::from_le_bytes(*extent) as usize)
+            .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = tensor;
+        unanswered("tensor_shape")
+    }
+}
+
+/// The element type of `tensor`.
+pub fn tensor_dtype(tensor: &Tensor) -> DType {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import of plain values.
+        let code = unsafe { imports::tensor_dtype(tensor.id) };
+
+        crate::abi::dtype_of(code).unwrap_or(DType::U8)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = tensor;
+        unanswered("tensor_dtype")
+    }
+}
+
+/// The extents as the boundary passes them.
+#[cfg(target_arch = "wasm32")]
+fn extents(shape: &[usize]) -> Vec<u64> {
+    shape.iter().map(|&extent| extent as u64).collect()
+}
+
+/// A tensor of the step's workspace: its storage is the one the first kernel that writes it
+/// makes.
+pub fn tensor_temporary(shape: &[usize], dtype: DType) -> Tensor {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let shape = extents(shape);
+
+        // SAFETY: the extents outlive the call.
+        let id = unsafe {
+            imports::tensor_temporary(shape.as_ptr(), shape.len(), crate::abi::dtype_code(dtype))
+        };
+        Tensor::from_handle(id)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (shape, dtype);
+        unanswered("tensor_temporary")
+    }
+}
+
+/// A tensor that lives as long as the model.
+pub fn tensor_new(shape: &[usize], dtype: DType) -> Tensor {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let shape = extents(shape);
+
+        // SAFETY: the extents outlive the call.
+        let id = unsafe {
+            imports::tensor_new(shape.as_ptr(), shape.len(), crate::abi::dtype_code(dtype))
+        };
+        Tensor::from_handle(id)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (shape, dtype);
+        unanswered("tensor_new")
+    }
+}
+
+/// Ends the package's hold of the tensor `id`.
+pub fn tensor_release(id: u32) {
+    #[cfg(target_arch = "wasm32")]
+    // SAFETY: an import of plain values; the base ignores a handle it lent.
+    unsafe {
+        imports::tensor_release(id)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
+/// `tensor` viewed with the extents `shape`, of as many elements.
+pub fn tensor_reshape(tensor: &Tensor, shape: &[usize]) -> Result<Tensor> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let shape = extents(shape);
+
+        // SAFETY: the extents outlive the call.
+        let id =
+            handle(unsafe { imports::tensor_reshape(tensor.id, shape.as_ptr(), shape.len()) })?;
+        Ok(Tensor::from_handle(id))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (tensor, shape);
+        Err(outside("tensor_reshape"))
+    }
+}
+
+/// `len` entries of `tensor` along `axis` from `start`, viewed in place.
+pub fn tensor_narrow(tensor: &Tensor, axis: usize, start: usize, len: usize) -> Result<Tensor> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import of plain values.
+        let id = handle(unsafe {
+            imports::tensor_narrow(tensor.id, axis as u32, start as u64, len as u64)
+        })?;
+        Ok(Tensor::from_handle(id))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (tensor, axis, start, len);
+        Err(outside("tensor_narrow"))
+    }
+}
+
+/// The entries of an argument list, as the imports `call` and `launch` read them
+/// ([`crate::abi::ArgEntry`]), and their count.
+pub(crate) fn entries(arguments: &mut [Arg<'_>]) -> (Vec<u8>, usize) {
+    use crate::abi::{ArgKind, pack};
+
+    let mut bytes = Vec::with_capacity(arguments.len() * crate::abi::ARG_ENTRY);
+    for argument in arguments.iter_mut() {
+        let (kind, value) = match argument {
+            Arg::Read(tensor) => (ArgKind::Read, u64::from(tensor.id)),
+            Arg::Write(tensor) => (ArgKind::Write, u64::from(tensor.id)),
+            Arg::Float(value) => (ArgKind::Float, u64::from(value.to_bits())),
+            Arg::Integer(value) => (ArgKind::Integer, *value as u64),
+            // The base writes the new tensor's handle into the tensor's one field.
+            Arg::Output(tensor) => (ArgKind::Output, (&raw mut tensor.id) as usize as u64),
+            Arg::Text(text) => (
+                ArgKind::Text,
+                pack(text.as_ptr() as usize as u32, text.len() as u32),
+            ),
+        };
+        bytes.extend_from_slice(&(kind as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    (bytes, arguments.len())
+}
+
+/// Calls the operator at `key`: a kernel registered in the module reads `typed`, the address of
+/// the call's typed arguments; a kernel of the base reads `entries`, `count` of them
+/// ([`entries`]).
+pub fn call(key: &str, typed: usize, entries: &[u8], count: usize) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: the key and the entries outlive the call, and `typed` stays valid through it.
+        status(unsafe { imports::call(key.as_ptr(), key.len(), typed, entries.as_ptr(), count) })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (key, typed, entries, count);
+        Err(outside("call"))
+    }
+}
+
+/// Compiles `source` with `constants` for the rank's device.
+pub fn module(source: &Source, constants: &[Constant]) -> Result<Module> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let message = crate::abi::encode(&(source, constants))?;
+
+        // SAFETY: the message outlives the call.
+        let id = handle(unsafe { imports::module(message.as_ptr(), message.len()) })?;
+        Ok(Module { id })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (source, constants);
+        Err(outside("module"))
+    }
+}
+
+/// Launches `module` over `grid` with `arguments`.
+pub fn launch(module: &Module, grid: Grid, arguments: &mut [Arg<'_>]) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (list, count) = entries(arguments);
+        let grid = grid.blocks.map(|blocks| blocks as u64);
+
+        // SAFETY: the grid and the list outlive the call.
+        status(unsafe { imports::launch(module.id, grid.as_ptr(), list.as_ptr(), count) })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (module, grid, arguments);
+        Err(outside("launch"))
+    }
+}
+
+/// Copies `from` into `to`.
+pub fn copy(to: &mut Tensor, from: &Tensor) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import of plain values.
+        status(unsafe { imports::copy(to.id, from.id) })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (to, from);
+        Err(outside("copy"))
+    }
+}
+
+/// Sums `tensor` over the group's ranks, in place.
+pub fn all_reduce(tensor: &mut Tensor) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import of plain values.
+        status(unsafe { imports::all_reduce(tensor.id) })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = tensor;
+        Err(outside("all_reduce"))
+    }
+}
+
+/// Gathers every rank's `send` into `receive`.
+pub fn all_gather(send: &Tensor, receive: &mut Tensor) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import of plain values.
+        status(unsafe { imports::all_gather(send.id, receive.id) })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (send, receive);
+        Err(outside("all_gather"))
+    }
+}
+
+/// Exchanges each rank's `send` into `receive`.
+pub fn all_to_all(send: &Tensor, receive: &mut Tensor) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import of plain values.
+        status(unsafe { imports::all_to_all(send.id, receive.id) })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (send, receive);
+        Err(outside("all_to_all"))
+    }
+}
+
+/// Runs the function `call` names on the batch `batch`, now.
+pub fn execute(call: &Call, batch: u32) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let message = crate::abi::encode(call)?;
+
+        // SAFETY: the message outlives the call.
+        status(unsafe { imports::execute(message.as_ptr(), message.len(), batch) })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (call, batch);
+        Err(outside("execute"))
+    }
+}
+
+/// Runs the function `call` names once and records it as a graph.
+pub fn capture(call: &Call) -> Result<Graph> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let message = crate::abi::encode(call)?;
+
+        // SAFETY: the message outlives the call.
+        let id = handle(unsafe { imports::capture(message.as_ptr(), message.len()) })?;
+        Ok(Graph { id })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = call;
+        Err(outside("capture"))
+    }
+}
+
+/// Replays `graph` on the batch `batch`.
+pub fn replay(graph: &Graph, batch: u32) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import of plain values.
+        status(unsafe { imports::replay(graph.id, batch) })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (graph, batch);
+        Err(outside("replay"))
+    }
+}
+
+/// The fields of a request record a package reads, by their index at the boundary.
+#[derive(Clone, Copy, Debug)]
+#[repr(u32)]
+pub(crate) enum RequestField {
+    Priority = 0,
+    ArrivedAt = 1,
+    EmittedAt = 2,
+    Generated = 3,
+    Pending = 4,
+}
+
+/// The field `field` of the request record of `request`.
+pub(crate) fn request_field(request: &Request, field: RequestField) -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    // SAFETY: an import of plain values.
+    unsafe {
+        imports::request_field(request.id().0, field as u32)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (request, field);
+        unanswered("request_field")
+    }
+}
+
+/// The output `name` of the request's last step.
+pub fn request_output(request: &Request, name: &str) -> Vec<f32> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: `name` outlives the call; the base hands over a buffer of `f32`s.
+        let bytes = crate::abi::guest::take(unsafe {
+            imports::request_output(request.id().0, name.as_ptr(), name.len())
+        });
+
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|value| f32::from_le_bytes(*value))
+            .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (request, name);
+        unanswered("request_output")
+    }
+}
+
+/// The extra field `name` the handler stored with the request.
+pub fn request_extra(request: &Request, name: &str) -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: `name` outlives the call; a non-negative result is a buffer handed over.
+        let packed = unsafe { imports::request_extra(request.id().0, name.as_ptr(), name.len()) };
+        let packed = u64::try_from(packed).ok()?;
+
+        String::from_utf8(crate::abi::guest::take(packed)).ok()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (request, name);
+        unanswered("request_extra")
+    }
+}
+
+/// The options that serve.
+pub fn queue_options(queue: &Queue) -> Options {
+    let _ = queue;
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import with no arguments; it hands over the options' message.
+        let bytes = crate::abi::guest::take(unsafe { imports::queue_options() });
+
+        match crate::abi::decode(&bytes) {
+            Ok(options) => options,
+            Err(error) => panic!("the base's options: {error}"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    unanswered("queue_options")
+}
+
+/// How many of the positions `request` reads next `group` already holds.
+pub fn group_hit(group: &Group, request: &Request) -> u32 {
+    #[cfg(target_arch = "wasm32")]
+    // SAFETY: an import of plain values.
+    unsafe {
+        imports::group_hit(group.id() as u32, request.id().0)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (group, request);
+        unanswered("group_hit")
+    }
+}
+
+/// The time series named `name`.
+pub fn series(name: &str) -> Series {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: `name` outlives the call.
+        let id = unsafe { imports::series(name.as_ptr(), name.len()) };
+        Series { id }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = name;
+        unanswered("series")
+    }
+}
+
+/// The `quantile` of the values `series` recorded in its last `window`.
+pub fn series_quantile(series: &Series, window: Duration, quantile: f64) -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    // SAFETY: an import of plain values.
+    unsafe {
+        imports::series_quantile(series.id, window.as_nanos() as u64, quantile)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (series, window, quantile);
+        unanswered("series_quantile")
+    }
+}
+
+/// The increase per second of the counter `series` over its last `window`.
+pub fn series_rate(series: &Series, window: Duration) -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    // SAFETY: an import of plain values.
+    unsafe {
+        imports::series_rate(series.id, window.as_nanos() as u64)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (series, window);
+        unanswered("series_rate")
+    }
+}
+
+/// The three kinds of metric a package writes.
+#[derive(Clone, Copy, Debug)]
+#[repr(u32)]
+pub(crate) enum MetricKind {
+    Counter = 0,
+    Gauge = 1,
+    Histogram = 2,
+}
+
+/// Records `value` for the metric `name` with `labels`.
+pub(crate) fn metric(kind: MetricKind, name: &str, labels: &[(&str, &str)], value: f64) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Ok(message) = crate::abi::encode(&(name, labels)) else {
+            return;
+        };
+
+        // SAFETY: the message outlives the call.
+        unsafe { imports::metric(kind as u32, message.as_ptr(), message.len(), value) }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (kind, name, labels, value);
+        unanswered("metric")
+    }
+}
+
+/// The fields of a span a probe reads, by their index at the boundary.
+#[derive(Clone, Copy, Debug)]
+#[repr(u32)]
+pub(crate) enum SpanField {
+    /// The function's message.
+    Function = 0,
+    /// The request's identifier.
+    Request = 1,
+    /// The chosen tokens, little-endian `u32`s.
+    Tokens = 2,
+    /// The range marker's record.
+    Record = 3,
+    /// The reference span's message, or nothing.
+    Reference = 4,
+}
+
+/// The bytes of the field `field` of the span `span`.
+pub(crate) fn span_field(span: &Span, field: SpanField) -> Vec<u8> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import of plain values; it hands over a buffer.
+        crate::abi::guest::take(unsafe { imports::span_field(span.id, field as u32) })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (span, field);
+        unanswered("span_field")
+    }
+}
+
+/// The function a span closed, from its message.
+pub(crate) fn span_function(span: &Span) -> Function {
+    match crate::abi::decode(&span_field(span, SpanField::Function)) {
+        Ok(function) => function,
+        Err(error) => panic!("the base's span: {error}"),
+    }
+}
+
+/// An instant of the base's clock as the boundary passes it.
+pub(crate) fn instant(nanos: u64) -> Instant {
+    Instant(nanos)
+}
