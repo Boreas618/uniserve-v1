@@ -130,49 +130,95 @@ fn record(context: &Context, operator: &'static str, key: String, shadow: u64) {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use platform::DevicePtr;
+    use std::fmt;
+
+    use platform::{DevicePtr, Stream};
     use tensor::DType;
 
-    use crate::Operand;
-    use crate::norm::{RmsNorm, RmsNormArgs, RmsNormDescriptor};
-
     use super::launch;
-    use crate::{Context, Error, Result};
+    use crate::descriptor::Key;
+    use crate::kernel::Image;
+    use crate::tolerance::Tolerance;
+    use crate::{Context, Error, Op, Operand, Result, Twins};
 
-    /// One compilation of `rms_norm` over rows of `columns` BF16 elements.
-    fn descriptor(columns: u32) -> RmsNormDescriptor {
-        RmsNormDescriptor {
-            dtype: DType::BF16,
-            columns,
-            tile: columns.next_power_of_two(),
-            pdl: false,
-            centred: false,
-            groups: 1,
+    /// An operator of the launch path's tests: rows of BF16 elements scaled by a weight as wide
+    /// as a row.
+    struct Scale;
+
+    /// One compilation of `scale`: the row width.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    struct ScaleDescriptor {
+        columns: u32,
+    }
+
+    impl fmt::Display for ScaleDescriptor {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            Key::new().field("columns", self.columns).finish(formatter)
         }
     }
 
-    /// The arguments of `rms_norm` over two rows of `columns` elements with a weight of `weight`
+    #[derive(Clone)]
+    struct ScaleArgs {
+        x: Operand,
+        weight: Operand,
+        out: Operand,
+    }
+
+    impl Op for Scale {
+        const NAME: &'static str = "scale";
+
+        type Descriptor = ScaleDescriptor;
+        type Args<'a> = ScaleArgs;
+
+        fn check(descriptor: &ScaleDescriptor, args: &ScaleArgs) -> Result<()> {
+            let columns = u64::from(descriptor.columns);
+            args.x.require_row(Self::NAME, DType::BF16, columns)?;
+            args.out.require_row(Self::NAME, DType::BF16, columns)?;
+            args.weight.require_shape(Self::NAME, &[columns])
+        }
+
+        fn launch(_: &Image, _: &ScaleDescriptor, _: ScaleArgs, _: &Stream) -> Result<()> {
+            unreachable!("a meta context launches nothing")
+        }
+
+        fn shadow<'a>(args: Self::Args<'a>, twins: &mut Twins) -> Self::Args<'a> {
+            ScaleArgs {
+                out: twins.shadow_of(args.out),
+                ..args
+            }
+        }
+
+        fn tolerance(_: &ScaleDescriptor) -> Tolerance {
+            Tolerance::exact()
+        }
+    }
+
+    /// One compilation of `scale` over rows of `columns` elements.
+    fn descriptor(columns: u32) -> ScaleDescriptor {
+        ScaleDescriptor { columns }
+    }
+
+    /// The arguments of `scale` over two rows of `columns` elements with a weight of `weight`
     /// elements. The addresses are never read: a meta context launches nothing.
-    fn args(columns: u64, weight: u64) -> RmsNormArgs {
+    fn args(columns: u64, weight: u64) -> ScaleArgs {
         let rows = Operand::new(DevicePtr::from_address(0x1000), DType::BF16, &[2, columns]);
 
-        RmsNormArgs {
+        ScaleArgs {
             x: rows.clone(),
             weight: Operand::new(DevicePtr::from_address(0x2000), DType::BF16, &[weight]),
             out: rows,
-            eps: 1e-6,
         }
     }
 
-    /// One accepted launch of `rms_norm`, for the tests that observe a context through its
-    /// launch table.
-    pub(crate) fn launch_rms_norm() -> Result<()> {
-        launch::<RmsNorm>(&descriptor(8), args(8, 8))
+    /// One accepted launch of `scale`, for the tests that observe a context through its launch
+    /// table.
+    pub(crate) fn launch_scale() -> Result<()> {
+        launch::<Scale>(&descriptor(8), args(8, 8))
     }
 
     #[test]
     fn a_launch_with_no_context_installed_names_what_is_missing() {
-        let refused = launch_rms_norm().unwrap_err();
+        let refused = launch_scale().unwrap_err();
         assert!(matches!(
             refused,
             Error::NoContext {
@@ -187,22 +233,17 @@ pub(crate) mod tests {
         context.record_launches();
         let _guard = context.enter();
 
-        launch::<RmsNorm>(&descriptor(8), args(8, 8)).unwrap();
-        launch::<RmsNorm>(&descriptor(16), args(16, 16)).unwrap();
+        launch::<Scale>(&descriptor(8), args(8, 8)).unwrap();
+        launch::<Scale>(&descriptor(16), args(16, 16)).unwrap();
 
         // Each entry states the bytes a paired launch of the call carves: its one output, two
         // rows of eight and of sixteen BF16 elements.
         assert_eq!(
             context.take_launches(),
             [
+                ("scale", descriptor(8).to_string(), String::new(), 2 * 8 * 2),
                 (
-                    "rms_norm",
-                    descriptor(8).to_string(),
-                    String::new(),
-                    2 * 8 * 2
-                ),
-                (
-                    "rms_norm",
+                    "scale",
                     descriptor(16).to_string(),
                     String::new(),
                     2 * 16 * 2
@@ -221,9 +262,9 @@ pub(crate) mod tests {
         // states its own output's twin, two rows of 1000 elements and then two rows of eight,
         // each twin from a 256-byte boundary.
         let _before = crate::empty(4096, DType::BF16).unwrap();
-        launch::<RmsNorm>(&descriptor(1000), args(1000, 1000)).unwrap();
+        launch::<Scale>(&descriptor(1000), args(1000, 1000)).unwrap();
         let _after = crate::empty(4096, DType::BF16).unwrap();
-        launch_rms_norm().unwrap();
+        launch_scale().unwrap();
 
         let bytes: Vec<u64> = context
             .take_launches()
@@ -238,15 +279,15 @@ pub(crate) mod tests {
         let context = Context::meta(None);
         let _guard = context.enter();
 
-        launch_rms_norm().unwrap();
+        launch_scale().unwrap();
         assert!(context.take_launches().is_empty());
 
         context.record_launches();
-        launch_rms_norm().unwrap();
+        launch_scale().unwrap();
         assert_eq!(context.take_launches().len(), 1);
 
         // Taking the table ended the recording.
-        launch_rms_norm().unwrap();
+        launch_scale().unwrap();
         assert!(context.take_launches().is_empty());
     }
 
@@ -257,7 +298,7 @@ pub(crate) mod tests {
         let _guard = context.enter();
 
         // A weight of four elements for rows of eight.
-        let refused = launch::<RmsNorm>(&descriptor(8), args(8, 4)).unwrap_err();
+        let refused = launch::<Scale>(&descriptor(8), args(8, 4)).unwrap_err();
 
         let Error::Launch {
             operator,
@@ -267,7 +308,7 @@ pub(crate) mod tests {
         else {
             panic!("a refused launch names its operator and key, not {refused}");
         };
-        assert_eq!(operator, "rms_norm");
+        assert_eq!(operator, "scale");
         assert_eq!(key, descriptor(8).to_string());
         assert!(matches!(*source, Error::Argument { .. }));
 

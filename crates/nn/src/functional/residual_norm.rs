@@ -28,8 +28,8 @@
 
 use ops::modulation::{self, ModulatedRmsNorm};
 use ops::residual::{
-    ScaledResidualLayerNorm, ScaledResidualLayerNormArgs, ScaledResidualLayerNormDescriptor,
-    ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, ScaledResidualRmsNormDescriptor,
+    ScaledResidualLayerNorm, ScaledResidualLayerNormArgs, ScaledResidualRmsNorm,
+    ScaledResidualRmsNormArgs,
 };
 use tensor::{D, DType, Device, Tensor};
 
@@ -177,32 +177,22 @@ impl Fused for ScaledResidualRmsNormCall<'_> {
             update_bias,
             ..
         } = self;
-        let width = columns(Self::OWNER, &hidden)?;
         let (rows, update_rows) = (
             as_rows(Self::OWNER, &hidden)?,
             as_rows(Self::OWNER, update)?,
         );
         let out = ops::empty(rows.shape(), update.dtype())?;
 
-        ops::launch::<ScaledResidualRmsNorm>(
-            &ScaledResidualRmsNormDescriptor::new(
-                hidden.dtype(),
-                width,
-                update_bias.is_some(),
-                update.dtype(),
-                false,
-            ),
-            ScaledResidualRmsNormArgs {
-                hidden: ops::operand(&rows)?,
-                update: ops::operand(&update_rows)?,
-                update_bias: update_bias.map(ops::operand).transpose()?,
-                scale: ops::operand(self.scale)?,
-                weight: ops::operand(self.weight)?,
-                out: ops::operand(&out)?,
-                eps: self.eps,
-                partials: None,
-            },
-        )?;
+        ops::call::<ScaledResidualRmsNorm>(ScaledResidualRmsNormArgs {
+            hidden: ops::operand(&rows)?,
+            update: ops::operand(&update_rows)?,
+            update_bias: update_bias.map(ops::operand).transpose()?,
+            scale: ops::operand(self.scale)?,
+            weight: ops::operand(self.weight)?,
+            out: ops::operand(&out)?,
+            eps: self.eps,
+            partials: None,
+        })?;
         Ok((like_rows(out, &hidden)?, hidden))
     }
 }
@@ -287,30 +277,20 @@ impl Fused for ScaledResidualLayerNormCall<'_> {
             update_bias,
             ..
         } = self;
-        let width = columns(Self::OWNER, hidden)?;
         let (rows, update_rows) = (as_rows(Self::OWNER, hidden)?, as_rows(Self::OWNER, update)?);
         let out = ops::empty(rows.shape(), update.dtype())?;
 
-        ops::launch::<ScaledResidualLayerNorm>(
-            &ScaledResidualLayerNormDescriptor::new(
-                hidden.dtype(),
-                width,
-                update_bias.is_some(),
-                update.dtype(),
-                false,
-            ),
-            ScaledResidualLayerNormArgs {
-                hidden: ops::operand(&rows)?,
-                update: ops::operand(&update_rows)?,
-                update_bias: update_bias.map(ops::operand).transpose()?,
-                scale: ops::operand(self.scale)?,
-                weight: ops::operand(self.weight)?,
-                bias: ops::operand(self.bias)?,
-                out: ops::operand(&out)?,
-                eps: self.eps,
-                partials: None,
-            },
-        )?;
+        ops::call::<ScaledResidualLayerNorm>(ScaledResidualLayerNormArgs {
+            hidden: ops::operand(&rows)?,
+            update: ops::operand(&update_rows)?,
+            update_bias: update_bias.map(ops::operand).transpose()?,
+            scale: ops::operand(self.scale)?,
+            weight: ops::operand(self.weight)?,
+            bias: ops::operand(self.bias)?,
+            out: ops::operand(&out)?,
+            eps: self.eps,
+            partials: None,
+        })?;
         like_rows(out, hidden)
     }
 }

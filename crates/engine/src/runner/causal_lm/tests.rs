@@ -4087,7 +4087,7 @@ fn a_drafter_that_keeps_a_state_is_lent_it_by_each_of_its_forwards() {
     // a norm the drafter that keeps no state does not make.
     let plain = speculating(false);
     plain.graphs().profile_run(&plain).unwrap();
-    let norm = <ops::norm::RmsNorm as ops::Op>::NAME;
+    let norm = <ops::norm::RmsNorm as ops::Operator>::NAME;
     let norms = |runner: &CausalLmRunner| count(&operators(runner, &Bucket::draft(4, 12)), norm);
     assert_eq!(norms(&runner), norms(&plain) + DRAFTS as usize);
 

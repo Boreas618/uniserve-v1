@@ -9,7 +9,7 @@
 //! negative index: [`NO_SLOT`](crate::NO_SLOT) read as I32. The rows a launch names are
 //! distinct; two tokens that name one row leave either's.
 
-use ops::rows::{Args, Descriptor, Mode, Rows};
+use ops::rows::{Args, Mode, Rows};
 use tensor::{DType, Device, Tensor};
 
 use super::{Fused, compute};
@@ -59,16 +59,14 @@ pub fn place_rows_(destination: &Tensor, indices: &Tensor, source: &Tensor) -> R
         destination,
         indices,
         source,
-        columns,
     })
 }
 
-/// A checked call of [`place_rows_`]: rows of `columns` elements.
+/// A checked call of [`place_rows_`].
 struct PlaceRowsCall<'t> {
     destination: &'t Tensor,
     indices: &'t Tensor,
     source: &'t Tensor,
-    columns: usize,
 }
 
 impl PlaceRowsCall<'_> {
@@ -87,7 +85,6 @@ impl Fused for PlaceRowsCall<'_> {
             destination,
             indices,
             source,
-            ..
         } = self;
         for (row, index) in indices.to_vec1::<i32>()?.into_iter().enumerate() {
             if index >= 0 {
@@ -102,16 +99,13 @@ impl Fused for PlaceRowsCall<'_> {
             destination,
             indices,
             source,
-            columns,
         } = self;
-        ops::launch::<Rows>(
-            &Descriptor::new(destination.dtype(), Mode::Place, columns as u32),
-            Args {
-                source: ops::operand(source)?,
-                destination: ops::operand(destination)?,
-                indices: ops::operand(indices)?,
-            },
-        )?;
+        ops::call::<Rows>(Args {
+            source: ops::operand(source)?,
+            destination: ops::operand(destination)?,
+            indices: ops::operand(indices)?,
+            mode: Mode::Place,
+        })?;
         Ok(())
     }
 }

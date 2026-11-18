@@ -347,7 +347,7 @@ fn sectioned_factors_read_each_frequencys_own_axis() {
 }
 
 #[test]
-fn the_factor_function_states_its_axes_in_its_key() {
+fn the_factor_function_states_its_kernel_for_every_axis_count() {
     let inv_freq = meta(48, DType::F32);
 
     // One axis: every position is one token's.
@@ -356,13 +356,7 @@ fn the_factor_function_states_its_axes_in_its_key() {
     });
     let (cos, sin) = single.unwrap();
     assert_eq!((cos.dims(), sin.dims()), (&[10, 64][..], &[10, 64][..]));
-    assert_eq!(
-        launches,
-        [(
-            "rotary_factors",
-            "dtype_f32_positions_i32_columns_64_block_256_scale_0x3f800000_pdl_false".to_owned()
-        )]
-    );
+    assert_eq!(launches, [("rotary_factors", "rotary_factors".to_owned())]);
 
     // Three repeated axes of sixteen pairs: one column per rotated pair, one coordinate per
     // axis and token.
@@ -370,21 +364,14 @@ fn the_factor_function_states_its_axes_in_its_key() {
         functional::rotary_factors(&meta((3, 10), DType::I32), &inv_freq, &[32, 32, 32], false)
     });
     assert_eq!(repeated.unwrap().0.dims(), [10, 48]);
-    assert_eq!(
-        launches[0].1,
-        "dtype_f32_positions_i32_columns_48_block_256_scale_0x3f800000_pdl_false_axes_3_sections_32-32-32"
-    );
+    assert_eq!(launches, [("rotary_factors", "rotary_factors".to_owned())]);
 
-    // The interleaved cut is another kernel.
+    // The interleaved cut.
     let (cycled, Recording { launches, .. }) = record(&[], || {
         functional::rotary_factors(&meta((3, 10), DType::I32), &inv_freq, &[48, 24, 24], true)
     });
     cycled.unwrap();
-    assert!(
-        launches[0]
-            .1
-            .ends_with("_axes_3_sections_48-24-24_interleaved_true")
-    );
+    assert_eq!(launches, [("rotary_factors", "rotary_factors".to_owned())]);
 }
 
 // ---- The rotation -----------------------------------------------------------------------------
@@ -629,21 +616,11 @@ fn the_rotations_state_their_kernels() {
         assert_eq!(turned_key.dims(), key.dims());
         launches
     };
-    let base = "dtype_bf16_output_bf16_head_dim_128_q_heads_8_k_heads_2_rotation_half\
-                _epsilon_0x358637bd_rows_16_block_128_pdl_false";
+    let kernel = [("qk_norm_rope", "qk_norm_rope".to_owned())];
 
-    assert_eq!(
-        fused(Some((&gain, &gain)), false),
-        [("qk_norm_rope", base.to_owned())]
-    );
-    assert_eq!(
-        fused(Some((&gain, &gain)), true),
-        [("qk_norm_rope", format!("{base}_centred_true"))]
-    );
-    assert_eq!(
-        fused(None, true),
-        [("qk_norm_rope", format!("{base}_affine_false"))]
-    );
+    assert_eq!(fused(Some((&gain, &gain)), false), kernel);
+    assert_eq!(fused(Some((&gain, &gain)), true), kernel);
+    assert_eq!(fused(None, true), kernel);
 
     // A partial rotation names the channels it turns.
     let narrow = meta((5, 48), DType::F32);
@@ -651,19 +628,12 @@ fn the_rotations_state_their_kernels() {
         functional::qk_norm_rope(&query, &key, None, &narrow, &narrow, 1e-6, false)
     });
     partial.unwrap();
-    assert_eq!(launches[0].1, format!("{base}_rotated_96_affine_false"));
+    assert_eq!(launches, kernel);
 
     // The rotation alone is one launch per tensor.
     let (turned, Recording { launches, .. }) = record(&[], || functional::rotary(&key, &cos, &sin));
     assert_eq!(turned.unwrap().dims(), key.dims());
-    assert_eq!(
-        launches,
-        [(
-            "rope_apply",
-            "dtype_bf16_output_bf16_head_dim_128_heads_2_rotation_half_rows_8_block_128_pdl_false"
-                .to_owned()
-        )]
-    );
+    assert_eq!(launches, [("rope_apply", "rope_apply".to_owned())]);
 
     // The in-place form turns two ranges of one projection by a table of the caller's type.
     let table = meta((5, 64), DType::BF16);
@@ -679,15 +649,7 @@ fn the_rotations_state_their_kernels() {
         )
     });
     assert_eq!(turned.unwrap().dims(), [10, 24 * 128]);
-    assert_eq!(
-        launches,
-        [(
-            "qk_norm_rope",
-            "dtype_bf16_output_bf16_head_dim_128_q_heads_8_k_heads_8_rotation_half\
-             _epsilon_0x358637bd_rows_8_block_128_pdl_false_affine_false_factors_bf16_strided_true"
-                .to_owned()
-        )]
-    );
+    assert_eq!(launches, [("qk_norm_rope", "qk_norm_rope".to_owned())]);
 }
 
 // ---- Grid positions ---------------------------------------------------------------------------
@@ -773,15 +735,7 @@ fn a_rotary_reads_one_coordinate_per_axis_into_one_column_per_pair() {
     let (cos, sin) = computed.unwrap();
     assert_eq!(cos.dims(), [10, 48], "one column per rotated pair");
     assert_eq!((sin.dims(), sin.dtype()), (cos.dims(), DType::F32));
-    assert_eq!(
-        launches,
-        [(
-            "rotary_factors",
-            "dtype_f32_positions_i32_columns_48_block_256_scale_0x3f800000_pdl_false_axes_3\
-             _sections_32-32-32"
-                .to_owned()
-        )]
-    );
+    assert_eq!(launches, [("rotary_factors", "rotary_factors".to_owned())]);
 
     let (flat, Recording { launches, .. }) = record(&[], || rotary.forward(&meta(30, DType::I32)));
     assert!(

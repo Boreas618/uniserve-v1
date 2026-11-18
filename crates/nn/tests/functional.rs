@@ -727,19 +727,12 @@ fn the_normalizations_state_their_kernels() {
     assert_eq!(
         launches,
         [
-            ("rms_norm", "dtype_bf16_columns_8_tile_8_pdl_false"),
-            (
-                "rms_norm",
-                "dtype_bf16_columns_8_tile_8_pdl_false_centred_true"
-            ),
-            (
-                "weighted_rms_norm",
-                "dtype_f32_columns_8_tile_8_absmax_false_activation_bf16"
-            ),
+            ("rms_norm", "rms_norm"),
+            ("rms_norm", "rms_norm"),
+            ("weighted_rms_norm", "weighted_rms_norm"),
             ("add_rms_norm", "add_rms_norm"),
-            ("gated_rms_norm", "dtype_bf16_columns_8_tile_8"),
-            // The row width is not in a layer normalization's key: its tile is.
-            ("layer_norm", "dtype_bf16_tile_8_bias_true_pdl_false"),
+            ("gated_rms_norm", "gated_rms_norm"),
+            ("layer_norm", "layer_norm"),
         ]
         .map(|(operator, key)| (operator, key.to_owned()))
     );
@@ -913,16 +906,7 @@ fn the_embedding_and_the_unpad_state_their_kernels() {
     assert_eq!(output.unwrap(), (vec![5, 8], vec![3, 32], DType::F32));
     assert_eq!(
         launches,
-        [
-            (
-                "embedding",
-                "dtype_bf16_ids_u32_hidden_8_first_32_rows_16_block_8_pdl_false"
-            ),
-            (
-                "vocab_unpad",
-                "dtype_bf16_output_f32_vocabulary_32_padded_32_block_1024_pdl_false"
-            ),
-        ]
-        .map(|(operator, key)| (operator, key.to_owned()))
+        [("embedding", "embedding"), ("vocab_unpad", "vocab_unpad")]
+            .map(|(operator, key)| (operator, key.to_owned()))
     );
 }

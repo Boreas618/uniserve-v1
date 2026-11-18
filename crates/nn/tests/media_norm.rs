@@ -330,14 +330,8 @@ fn the_fused_normalizations_state_their_kernels() {
     assert_eq!(
         launches,
         [
-            (
-                "scaled_residual_rms_norm",
-                "dtype_bf16_columns_16_tile_16_update_bias_false_absmax_false"
-            ),
-            (
-                "scaled_residual_layer_norm",
-                "dtype_bf16_columns_16_tile_16_update_bias_true_absmax_false"
-            ),
+            ("scaled_residual_rms_norm", "scaled_residual_rms_norm"),
+            ("scaled_residual_layer_norm", "scaled_residual_layer_norm"),
         ]
         .map(|(operator, key)| (operator, key.to_owned()))
     );

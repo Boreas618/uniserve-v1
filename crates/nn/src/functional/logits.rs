@@ -5,7 +5,7 @@
 //! holds it and widens the logits into the type the sampler reads. Selecting the rows whose
 //! logits a batch asks for is a row gather, which a caller writes as `index_select`.
 
-use ops::logits::{UnpadArgs, UnpadDescriptor, VocabUnpad};
+use ops::logits::{UnpadArgs, VocabUnpad};
 use tensor::{DType, Device, Tensor};
 
 use super::{Fused, compute};
@@ -108,27 +108,16 @@ impl Fused for VocabUnpadCall<'_> {
             gathered,
             vocabulary,
             rows,
-            padded,
             ..
         } = self;
+        // The two element types are separate because the head's product is in the model's type
+        // and the sampler reads FP32: the logits are widened here, once.
         let out = ops::empty((rows, vocabulary as usize), LOGITS)?;
-        ops::launch::<VocabUnpad>(
-            // The gathered width is a launch value that follows the deployment's rank count; the
-            // two element types are separate because the head's product is in the model's type
-            // and the sampler reads FP32: the logits are widened here, once.
-            &UnpadDescriptor::new(
-                gathered.dtype(),
-                LOGITS,
-                vocabulary,
-                u32::try_from(padded)
-                    .map_err(|_| Error::shape(Self::OWNER, "a gathered width above u32::MAX"))?,
-            ),
-            UnpadArgs {
-                gathered: ops::operand(gathered)?,
-                out: ops::operand(&out)?,
-                ranks: self.ranks,
-            },
-        )?;
+        ops::call::<VocabUnpad>(UnpadArgs {
+            gathered: ops::operand(gathered)?,
+            out: ops::operand(&out)?,
+            ranks: self.ranks,
+        })?;
         Ok(out)
     }
 }

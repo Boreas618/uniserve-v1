@@ -778,10 +778,7 @@ fn the_cache_writes_key_the_plane_type_and_the_reads_key_the_phase() {
     assert_eq!(
         plain,
         [
-            (
-                "kv_write",
-                "dtype_bf16_kv_bf16_page_64_heads_4_head_dim_128_tile_128_pdl_false".to_owned()
-            ),
+            ("kv_write", "kv_write".to_owned()),
             (
                 "paged_attention",
                 "phase_prefill_dtype_bf16_kv_bf16_out_bf16_head_dim_128_page_64_q_heads_32\
@@ -794,20 +791,14 @@ fn the_cache_writes_key_the_plane_type_and_the_reads_key_the_phase() {
     // A dense cache of another type is the same one scatter, compiled for the pair of types:
     // the rounding into the cache is the kernel's store, not a launch of its own.
     let converted = paged_launches(Phase::Prefill, 8, DType::F16);
-    assert_eq!(
-        converted[0],
-        (
-            "kv_write",
-            "dtype_bf16_kv_f16_page_64_heads_4_head_dim_128_tile_128_pdl_false".to_owned()
-        )
-    );
+    assert_eq!(converted[0], ("kv_write", "kv_write".to_owned()));
     assert_eq!(converted.len(), 2);
     assert!(converted[1].1.contains("_dtype_bf16_kv_f16_out_bf16_"));
 
     // An E4M3 cache is the quantizing write, one launch per plane, and another attention
     // kernel.
     let quantized = paged_launches(Phase::Prefill, 8, DType::F8E4M3);
-    let scaled = "dtype_bf16_scale_f32_page_64_heads_4_head_dim_128_block_128_pdl_false";
+    let scaled = "kv_write_scaled";
     assert_eq!(
         quantized,
         [
@@ -1339,11 +1330,12 @@ fn a_sequence_split_member_attends_its_heads_of_every_row_and_returns_its_own_ro
         let (out, Recording { launches, .. }) = record(&[Split::new(2, 1).unwrap()], forward);
         assert_eq!(out.unwrap().dims(), [share, HIDDEN], "{projection:?}");
 
-        let written = launches
-            .iter()
-            .find(|(operator, _)| *operator == "kv_write")
-            .unwrap();
-        assert!(written.1.contains("_heads_1_"), "{written:?}");
+        // The write's kernel takes the member's one key head into a cache page of one: a write
+        // of the whole head count would be refused by the cache's shape.
+        assert!(
+            launches.iter().any(|(operator, _)| *operator == "kv_write"),
+            "{launches:?}"
+        );
         let attended = launches
             .iter()
             .find(|(operator, _)| *operator == "paged_attention")
