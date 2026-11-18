@@ -1,6 +1,7 @@
-"""The build module of `conv`'s cuDNN kernel: `conv.cu` compiled against
-cuDNN's headers and linked with its library into ``module.so``, whose entry
-``uniserve_launch`` runs one call.
+"""The build module of `conv`'s cuDNN kernel.
+
+``conv.cu`` is compiled against cuDNN's headers and linked with its library
+into ``module.so``, whose entry ``uniserve_launch`` runs one call.
 
 The constants are the kernel's (`crates/kernels/src/conv/mod.rs`): cuDNN's
 data types of the input, the filter and the output, defined by their own names
@@ -17,7 +18,7 @@ SOURCE = "conv.cu"
 
 
 def compile(request: Request) -> None:
-    """Compile ``conv.cu`` for the request's element types into ``module.so``."""
+    """Compile ``conv.cu`` for the request's element types."""
     unit = cuda.Unit(
         source=request.package / SOURCE,
         standard="c++17",

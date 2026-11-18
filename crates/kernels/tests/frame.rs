@@ -8,10 +8,12 @@
 //! `2γₙ + u` of FP32 at the widest frame a launch carries (`n = 2¹⁶`), relative to the
 //! statistic, and for the normalized value to the terms its expression sums, which may cancel.
 
+#![cfg(test)]
+
 mod support;
 
-use nn::{DType, Device, Tensor};
 use nn::functional::Padding;
+use nn::{DType, Device, Tensor};
 use ops::frame::{
     FrameMoments, FrameMomentsArgs, FrameNormPad, FrameNormPadArgs, FramePad, FramePadArgs,
 };
@@ -71,10 +73,7 @@ fn flat(tensor: &Tensor) -> Vec<f64> {
 fn clip(bench: &mut Bench, host: &Tensor, channels_last: bool) -> Tensor {
     if channels_last {
         let stored = host.permute((0, 2, 3, 4, 1)).unwrap().contiguous().unwrap();
-        bench
-            .upload(&stored)
-            .permute((0, 4, 1, 2, 3))
-            .unwrap()
+        bench.upload(&stored).permute((0, 4, 1, 2, 3)).unwrap()
     } else {
         bench.upload(host)
     }
@@ -82,7 +81,11 @@ fn clip(bench: &mut Bench, host: &Tensor, channels_last: bool) -> Tensor {
 
 /// Each frame's group means and reciprocal standard deviations, `[batch · frames, groups]`, in
 /// PyTorch's definition: the population variance over a group's channels and the frame's pixels.
-fn moments(values: &[f64], [batch, channels, frames, height, width]: [usize; 5], groups: usize) -> (Vec<f64>, Vec<f64>) {
+fn moments(
+    values: &[f64],
+    [batch, channels, frames, height, width]: [usize; 5],
+    groups: usize,
+) -> (Vec<f64>, Vec<f64>) {
     let (pixels, per_group) = (height * width, channels / groups);
     let (mut mean, mut rstd) = (Vec::new(), Vec::new());
     for sample in 0..batch {
@@ -96,7 +99,10 @@ fn moments(values: &[f64], [batch, channels, frames, height, width]: [usize; 5],
                     })
                     .collect();
                 let average = members.iter().sum::<f64>() / members.len() as f64;
-                let variance = members.iter().map(|value| (value - average).powi(2)).sum::<f64>()
+                let variance = members
+                    .iter()
+                    .map(|value| (value - average).powi(2))
+                    .sum::<f64>()
                     / members.len() as f64;
                 mean.push(average);
                 rstd.push(1.0 / (variance + f64::from(EPSILON)).sqrt());
@@ -115,8 +121,8 @@ fn frame_moments_match_the_group_norms_statistics() {
 
     for (batch, channels_last) in [(1, false), (1, true), (2, false), (2, true)] {
         let dims = [batch, CHANNELS, FRAMES, HEIGHT, WIDTH];
-        let host = Tensor::from_vec(pattern(dims.iter().product(), 3), &dims[..], &Device::Cpu)
-            .unwrap();
+        let host =
+            Tensor::from_vec(pattern(dims.iter().product(), 3), &dims[..], &Device::Cpu).unwrap();
         let values = clip(&mut bench, &host, channels_last);
 
         let (mean, rstd) = bench.run(|| {
@@ -162,7 +168,11 @@ fn source(index: isize, extent: usize, reflect: bool) -> usize {
     let last = extent as isize - 1;
     let inside = if reflect {
         let mirrored = index.abs();
-        if mirrored > last { 2 * last - mirrored } else { mirrored }
+        if mirrored > last {
+            2 * last - mirrored
+        } else {
+            mirrored
+        }
     } else {
         index.clamp(0, last)
     };
@@ -190,18 +200,29 @@ fn frame_norm_pad_matches_the_padded_activated_group_norm() {
     cases.push((Branch::Affine, true, true, 2));
 
     for (branch, reflect, channels_last, batch) in cases {
-        let (height, width) = if branch == Branch::SinglePixel { (1, 1) } else { (HEIGHT, WIDTH) };
+        let (height, width) = if branch == Branch::SinglePixel {
+            (1, 1)
+        } else {
+            (HEIGHT, WIDTH)
+        };
         let [top, bottom, left, right, front] = if branch == Branch::SinglePixel {
             [0, 0, 0, 0, 2]
         } else {
             [4, 2, 3, 3, 2]
         };
-        let out_dims = [batch, CHANNELS, FRAMES + front, height + top + bottom, width + left + right];
+        let out_dims = [
+            batch,
+            CHANNELS,
+            FRAMES + front,
+            height + top + bottom,
+            width + left + right,
+        ];
         let dims = [batch, CHANNELS, FRAMES, height, width];
-        let label = format!("{branch:?}, reflect {reflect}, channels-last {channels_last}, batch {batch}");
+        let label =
+            format!("{branch:?}, reflect {reflect}, channels-last {channels_last}, batch {batch}");
 
-        let host = Tensor::from_vec(pattern(dims.iter().product(), 5), &dims[..], &Device::Cpu)
-            .unwrap();
+        let host =
+            Tensor::from_vec(pattern(dims.iter().product(), 5), &dims[..], &Device::Cpu).unwrap();
         let values = flat(&host);
         // The statistics a call reads are PyTorch's, rounded into the FP32 buffers it reads.
         let (mean, rstd) = moments(&values, dims, GROUPS);
@@ -217,7 +238,10 @@ fn frame_norm_pad_matches_the_padded_activated_group_norm() {
         let affine = branch == Branch::Affine;
 
         let device_values = bench.upload(&host);
-        let (device_mean, device_rstd) = (bench.upload(&statistics(&mean)), bench.upload(&statistics(&rstd)));
+        let (device_mean, device_rstd) = (
+            bench.upload(&statistics(&mean)),
+            bench.upload(&statistics(&rstd)),
+        );
         let parameters = affine.then(|| {
             (
                 bench.upload(&Tensor::from_vec(weight.clone(), CHANNELS, &Device::Cpu).unwrap()),
@@ -240,8 +264,14 @@ fn frame_norm_pad_matches_the_padded_activated_group_norm() {
                 values: ops::operand(&device_values)?,
                 mean: ops::operand(&device_mean)?,
                 rstd: ops::operand(&device_rstd)?,
-                weight: parameters.as_ref().map(|(weight, _)| ops::operand(weight)).transpose()?,
-                bias: parameters.as_ref().map(|(_, bias)| ops::operand(bias)).transpose()?,
+                weight: parameters
+                    .as_ref()
+                    .map(|(weight, _)| ops::operand(weight))
+                    .transpose()?,
+                bias: parameters
+                    .as_ref()
+                    .map(|(_, bias)| ops::operand(bias))
+                    .transpose()?,
                 out: ops::operand(&out)?,
                 groups: GROUPS as u64,
                 top: top as u64,
@@ -277,14 +307,17 @@ fn frame_norm_pad_matches_the_padded_activated_group_norm() {
                             }
 
                             let frame = out_frame - front;
-                            let pixel = source(row as isize - top as isize, height, reflect) * width
+                            let pixel = source(row as isize - top as isize, height, reflect)
+                                * width
                                 + source(column as isize - left as isize, width, reflect);
                             let x = values[((sample * CHANNELS + channel) * FRAMES + frame)
                                 * height
                                 * width
                                 + pixel];
-                            let statistic = (sample * FRAMES + frame) * GROUPS + channel / per_group;
-                            let (mean, rstd) = (f64::from(mean[statistic]), f64::from(rstd[statistic]));
+                            let statistic =
+                                (sample * FRAMES + frame) * GROUPS + channel / per_group;
+                            let (mean, rstd) =
+                                (f64::from(mean[statistic]), f64::from(rstd[statistic]));
 
                             // The pre-activation and the magnitude of the terms it sums, which its
                             // rounding is relative to.
@@ -331,9 +364,13 @@ fn frame_pad_is_the_causal_pad() {
             .unwrap()
             .to_dtype(dtype)
             .unwrap();
-        let padding = if reflect { Padding::Reflect } else { Padding::Replicate };
-        let expected = nn::functional::causal_pad(&host, [top, bottom, left, right], front, padding)
-            .unwrap();
+        let padding = if reflect {
+            Padding::Reflect
+        } else {
+            Padding::Replicate
+        };
+        let expected =
+            nn::functional::causal_pad(&host, [top, bottom, left, right], front, padding).unwrap();
         let values = clip(&mut bench, &host, source_last);
 
         let out_dims = expected.dims().to_vec();
@@ -373,7 +410,8 @@ fn frame_pad_is_the_causal_pad() {
             .filter(|(got, expected)| got.to_bits() != expected.to_bits())
             .count();
         assert_eq!(
-            differing, 0,
+            differing,
+            0,
             "{dtype:?}, reflect {reflect}, channels-last source {source_last}, channels-last output \
              {out_last}: {differing} of {} elements differ",
             got.len()
