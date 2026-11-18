@@ -49,17 +49,6 @@ through a fixture of this module or of the plugin:
 - ``kernel_source(op, backend="triton")``: the package's kernel module
   ``src/<op>.py``, imported from the package by its location and kept for the
   session, decorated in the session's mode.
-- ``stated_launch(op, key, target)``: the compilation a Triton package's
-  launch table states for descriptor ``key`` on ``target`` (the kernel of
-  ``kernel_source(op)``, its signature, its compile-time values and its
-  options), from ``uniserve build-server launch`` run by the environment's
-  ``uniserve`` (the plugin's ``uniserve``) with the repository's Build Server
-  environment; a key the package does not state raises
-  :class:`~uniserve_testing.kernels.packages.RefusedLaunchError` with its
-  reason.
-- ``launch_target``: the target a check's stated launch names, the session
-  device's (``module_target``) or, on the interpreter,
-  :data:`INTERPRETED_TARGET`.
 - ``kernel_module(op, backend, key)``: the directory of the built module of a
   descriptor key, resolved at the session's Build Server
   (:mod:`uniserve_testing.builds`, which builds a missing module for this
@@ -84,7 +73,6 @@ import pytest
 import torch
 from uniserve_testing import builds
 from uniserve_testing.kernels.packages import (
-    Launches,
     Modules,
     package_source,
     source_module,
@@ -146,26 +134,6 @@ def kernel_source(
 
 
 @pytest.fixture(scope="session")
-def stated_launch(
-    uniserve: Path,
-    repository: Path,
-    kernels: Path,
-    kernel_source: Callable[..., ModuleType],
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[Launches]:
-    """``stated_launch(op, key, target)``: what a launch table states."""
-    launches = Launches(
-        uniserve,
-        repository,
-        kernels,
-        tmp_path_factory.mktemp("launch"),
-        kernel_source,
-    )
-    yield launches
-    launches.close()
-
-
-@pytest.fixture(scope="session")
 def module_target(torch_device: torch.device) -> str:
     """The target the session's device runs: the architecture-specific one of
     its compute capability, as the Build Server names it.
@@ -176,26 +144,6 @@ def module_target(torch_device: torch.device) -> str:
     # (`Target::arch`).
     major, minor = torch.cuda.get_device_capability(torch_device)
     return f"sm_{major}{minor}a"
-
-
-#: The target a launch is stated for on the interpreter. The interpreter
-#: compiles for no target, and ``uniserve build-server launch`` states a
-#: compilation for a GPU target of the Build Server's description. The
-#: launches the interpreted checks state read no fact of a target: their keys
-#: ask for no dependent launch and no derivation of their packages reads a
-#: target's facts, so every target states the same kernel, compile-time values
-#: and options, and this one, the description's first, states them.
-INTERPRETED_TARGET = "sm_90a"
-
-
-@pytest.fixture(scope="session")
-def launch_target(interpreted: bool, request: pytest.FixtureRequest) -> str:
-    """The target a check's launch is stated for: the session device's, or on
-    the interpreter :data:`INTERPRETED_TARGET`.
-    """  # noqa: D205
-    if interpreted:
-        return INTERPRETED_TARGET
-    return request.getfixturevalue("module_target")
 
 
 @pytest.fixture(scope="session")

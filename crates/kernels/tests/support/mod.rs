@@ -6,7 +6,11 @@
 //! compiled, loaded and the forward run again, as the base compiles what a profile run names
 //! before it serves. A host without a CUDA device skips every check, naming the reason.
 
+// The helpers below unwrap, as tests do (`clippy.toml`).
+#![cfg(test)]
 #![allow(dead_code)]
+
+pub(crate) mod operands;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -92,12 +96,22 @@ impl Bench {
         // SAFETY: the destination is the allocation just made for these bytes, the source this
         // vector, and the stream is waited for before the vector goes.
         unsafe {
-            platform::memcpy_async(allocation.address(), bytes.as_ptr() as u64, bytes.len(), &self.stream)
-                .unwrap();
+            platform::memcpy_async(
+                allocation.address(),
+                bytes.as_ptr() as u64,
+                bytes.len(),
+                &self.stream,
+            )
+            .unwrap();
         }
         self.stream.synchronize().unwrap();
-        let tensor =
-            ops::retained(allocation.address(), host.dims(), host.dtype(), &ops::cuda(0)).unwrap();
+        let tensor = ops::retained(
+            allocation.address(),
+            host.dims(),
+            host.dtype(),
+            &ops::cuda(0),
+        )
+        .unwrap();
         self.held.push(allocation);
         tensor
     }
@@ -111,21 +125,37 @@ impl Bench {
         // SAFETY: the source is the tensor's own bytes, which its storage keeps, and the
         // destination this vector, which outlives the synchronization below.
         unsafe {
-            platform::memcpy_async(bytes.as_mut_ptr() as u64, operand.ptr.address(), length, &self.stream)
-                .unwrap();
+            platform::memcpy_async(
+                bytes.as_mut_ptr() as u64,
+                operand.ptr.address(),
+                length,
+                &self.stream,
+            )
+            .unwrap();
         }
         self.stream.synchronize().unwrap();
-        nn::Tensor::from_raw_buffer(&bytes, device.dtype(), device.dims(), &nn::Device::Cpu).unwrap()
+        nn::Tensor::from_raw_buffer(&bytes, device.dtype(), device.dims(), &nn::Device::Cpu)
+            .unwrap()
     }
 
     /// Runs `forward` under a launching context of the bench, compiling and loading each module it
     /// reaches that the generation lacks first.
+    ///
+    /// The forward first runs under a meta context of the bench's generation, which names the
+    /// modules its calls reach without launching anything, and those the bench lacks are compiled
+    /// at once by the compile jobs; a module only a launching forward reaches is compiled when the
+    /// forward meets its absence.
     pub(crate) fn run<T>(&mut self, forward: impl Fn() -> nn::Result<T>) -> T {
+        self.prepare(&forward);
         loop {
             let generation = Generation::new(1, [])
                 .with_registry(Arc::clone(&self.registry))
                 .with_build(Arc::clone(&self.build))
-                .with_modules(self.modules.iter().map(|(key, image)| (key.clone(), Arc::clone(image))));
+                .with_modules(
+                    self.modules
+                        .iter()
+                        .map(|(key, image)| (key.clone(), Arc::clone(image))),
+                );
             let context = Context::new(
                 0,
                 self.stream.clone(),
@@ -155,6 +185,44 @@ impl Bench {
     }
 }
 
+impl Bench {
+    /// Compiles and loads every module `forward` names under a meta context that the bench lacks.
+    fn prepare<T>(&mut self, forward: &impl Fn() -> nn::Result<T>) {
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(
+            Generation::new(1, [])
+                .with_registry(Arc::clone(&self.registry))
+                .with_build(Arc::clone(&self.build)),
+        ));
+        context.record_launches();
+        {
+            let _guard = context.enter();
+            // A forward that fails under the meta context named the modules it reached before.
+            let _ = forward();
+        }
+
+        let mut keys: Vec<Key> = Vec::new();
+        for (_, entry, ..) in context.take_launches() {
+            // An entry of a registered kernel: its path, its identity, then its modules' keys.
+            for key in entry
+                .split(' ')
+                .skip(2)
+                .filter_map(|key| Key::parse(key).ok())
+            {
+                if !self.modules.contains_key(&key) && !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        let requests: Vec<_> = keys.iter().filter_map(ops::compute::request).collect();
+        let directories = self.jobs.ensure(&requests).unwrap();
+        for (request, directory) in requests.iter().zip(directories) {
+            let image = ops::compute::load(&self.device, &directory).unwrap();
+            self.modules.insert(request.key.clone(), Arc::new(image));
+        }
+    }
+}
+
 /// The key of the module whose absence failed `error`, if one did.
 fn missing(error: &(dyn std::error::Error + 'static)) -> Option<Key> {
     let mut current = Some(error);
@@ -172,10 +240,25 @@ fn missing(error: &(dyn std::error::Error + 'static)) -> Option<Key> {
 
 /// The largest absolute difference between two tensors of one shape, in FP32.
 pub(crate) fn max_difference(left: &nn::Tensor, right: &nn::Tensor) -> f32 {
-    let left = left.to_device(&nn::Device::Cpu).unwrap().to_dtype(nn::DType::F32).unwrap().flatten_all().unwrap();
-    let right = right.to_device(&nn::Device::Cpu).unwrap().to_dtype(nn::DType::F32).unwrap().flatten_all().unwrap();
+    let left = left
+        .to_device(&nn::Device::Cpu)
+        .unwrap()
+        .to_dtype(nn::DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap();
+    let right = right
+        .to_device(&nn::Device::Cpu)
+        .unwrap()
+        .to_dtype(nn::DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap();
     let left = left.to_vec1::<f32>().unwrap();
     let right = right.to_vec1::<f32>().unwrap();
     assert_eq!(left.len(), right.len());
-    left.iter().zip(&right).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+    left.iter()
+        .zip(&right)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max)
 }

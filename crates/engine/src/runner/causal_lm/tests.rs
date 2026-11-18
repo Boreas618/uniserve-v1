@@ -3361,7 +3361,7 @@ fn the_verification_and_drafter_buckets_are_profiled_and_captured() {
     let runner = speculating(false);
     runner.graphs().profile_run(&runner).unwrap();
 
-    let reduce = <ops::reduce::Reduce as ops::Op>::NAME;
+    let reduce = <ops::reduce::Reduce as ops::Operator>::NAME;
     let drafts = DRAFTS as usize;
 
     for bucket in runner.buckets() {
@@ -3433,7 +3433,7 @@ fn the_verification_and_drafter_buckets_are_profiled_and_captured() {
 
 #[test]
 fn a_verification_of_a_model_that_keeps_a_recurrent_state_settles_it_on_its_trail() {
-    let index = <ops::index::Index as ops::Op>::NAME;
+    let index = <ops::index::Index as ops::Operator>::NAME;
     let bucket = Bucket::verify(4, DRAFTS, Variant::VerifyGreedy);
 
     let plain = speculating(false);

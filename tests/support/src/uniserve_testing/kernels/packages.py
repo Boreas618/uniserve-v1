@@ -1,13 +1,11 @@
 """The kernel packages as the kernel checks reach them, outside a build.
 
-A check reaches a package of ``crates/ops/kernels/<op>/<backend>/`` in three
+A check reaches a package of ``crates/ops/kernels/<op>/<backend>/`` in two
 ways, each through the package's own files or the Build Server's interface:
 
 - its kernel source, imported in this process from the package's ``src/``
   directory by its location (:func:`source_module`), so the kernels are
   decorated in the session's Triton mode (``tests/python/kernels/conftest.py``);
-- the compilation a Triton package's launch table states for a descriptor key,
-  as the Build Server states it for a build of that key (:class:`Launches`);
 - a built module, resolved at the session's Build Server
   (:mod:`uniserve_testing.builds`), which builds it when its store holds none
   (:class:`Modules`).
@@ -26,15 +24,12 @@ import dataclasses
 import importlib.machinery
 import importlib.resources
 import importlib.util
-import json
 import re
-import subprocess
 from pathlib import Path
 from types import ModuleType
-from typing import IO, Any
+from typing import Any
 
 from uniserve_testing.builds import BuildServer
-from uniserve_testing.servers import environment
 
 
 def package_source(tree: Path, name: str) -> ModuleType | None:
@@ -171,169 +166,6 @@ def abi_enumerator(name: str) -> int:
         if stated is not None:
             return int(stated.group(1))
     raise LookupError(f"no generated ABI header states the enumerator {name}")
-
-
-def compile_time(value: Any) -> Any:
-    """A compile-time value as a launch passes it.
-
-    A tuple a launch table states (a derived stride pair, a slot table)
-    crosses the command's JSON as an array, and Triton takes a compile-time
-    sequence as a tuple only, so every array becomes a tuple again. A Triton
-    type crosses it as ``{"type": <Triton's name>}`` and becomes the type.
-    """
-    if isinstance(value, list):
-        return tuple(compile_time(item) for item in value)
-    if isinstance(value, dict):
-        # Imported here, after the session has fixed Triton's mode
-        # (`conftest.py`), which an import at this module's load could precede.
-        import triton.language as tl
-
-        return tl.dtype(value["type"])
-    return value
-
-
-class RefusedLaunchError(LookupError):
-    """A package states no launch for a descriptor key: its dimensions do not
-    declare the key, or its launch table or derivation refuses it. The message
-    is the package's reason.
-    """  # noqa: D205
-
-
-@dataclasses.dataclass(frozen=True)
-class StatedLaunch:
-    """The compilation a launch table states for one descriptor key.
-
-    ``kernel`` is the ``@triton.jit`` function the table names, of this
-    session's import of the package's source; ``signature`` holds every kernel
-    parameter in order, a Triton type or ``"constexpr"``; ``constexprs`` the
-    compile-time values a launch passes by name; ``options`` the warp count,
-    the dependent launch and the further ``triton.compile`` options.
-    """
-
-    kernel: Any
-    signature: dict[str, str]
-    constexprs: dict[str, Any]
-    options: dict[str, Any]
-
-    @property
-    def words(self) -> list[str]:
-        """The parameters a launch passes in order: the non-constexpr ones."""
-        return [
-            name for name, kind in self.signature.items() if kind != "constexpr"
-        ]
-
-
-class Launches:
-    """What Triton packages' launch tables state, from the Build Server.
-
-    One ``uniserve build-server launch <package> --target <target>`` runs per
-    package and target for the session and is asked key by key: the command
-    reads each key with the Build Server's reader of the key grammar and has
-    the driver a build compiles through state its compilation, so a check
-    launches the compilation the key's module is built with. An answer is kept
-    for the session.
-    """
-
-    def __init__(
-        self,
-        uniserve: Path,
-        repository: Path,
-        kernels: Path,
-        logs: Path,
-        source: Any,
-    ) -> None:
-        """``uniserve`` is the executable, ``repository`` the source tree
-        whose Build Server environment states the launches, ``kernels`` the
-        package tree, ``logs`` a directory for each command's standard error,
-        and ``source(op)`` this session's import of a package's kernel module.
-        """  # noqa: D205
-        self._uniserve = uniserve
-        self._repository = repository
-        self._kernels = kernels
-        self._logs = logs
-        self._source = source
-        self._commands: dict[tuple[str, str], subprocess.Popen[str]] = {}
-        self._errors: dict[tuple[str, str], IO[str]] = {}
-        self._stated: dict[tuple[str, str, str], StatedLaunch] = {}
-
-    def __call__(self, op: str, key: str, target: str) -> StatedLaunch:
-        """The launch ``op``'s Triton package states for ``key`` on ``target``.
-
-        Raises:
-            RefusedLaunchError: When the package states none, with its reason.
-            RuntimeError: When the command ends without answering.
-        """
-        stated = self._stated.get((op, key, target))
-        if stated is not None:
-            return stated
-
-        command = self._command(op, target)
-        command.stdin.write(key + "\n")
-        command.stdin.flush()
-        line = command.stdout.readline()
-        if not line:
-            log = self._errors[(op, target)].name
-            raise RuntimeError(
-                f"uniserve build-server launch of {op} for {target} ended "
-                f"(exit {command.wait()}) before it answered {key}:\n"
-                f"{Path(log).read_text(errors='replace')}"
-            )
-        answer = json.loads(line)
-        if "refused" in answer:
-            raise RefusedLaunchError(f"{op} {key}: {answer['refused']}")
-
-        launch = answer["launch"]
-        stated = StatedLaunch(
-            kernel=getattr(self._source(op), launch["kernel"]),
-            signature=launch["signature"],
-            constexprs={
-                name: compile_time(value)
-                for name, value in launch["constexprs"].items()
-            },
-            options=launch["options"],
-        )
-        self._stated[(op, key, target)] = stated
-        return stated
-
-    def _command(self, op: str, target: str) -> subprocess.Popen[str]:
-        """The running command of ``op``'s Triton package for ``target``.
-
-        The command runs with the tests' declared environment
-        (:func:`uniserve_testing.servers.environment`), so no setting of the
-        session (Triton's mode among them) reaches the driver.
-        """
-        command = self._commands.get((op, target))
-        if command is None:
-            errors = (self._logs / f"launch-{op}-{target}.log").open("w")
-            command = subprocess.Popen(
-                [
-                    str(self._uniserve),
-                    "build-server",
-                    "launch",
-                    "--source",
-                    str(self._repository),
-                    str(self._kernels / op / "triton"),
-                    "--target",
-                    target,
-                ],
-                env=environment(),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=errors,
-                text=True,
-            )
-            self._commands[(op, target)] = command
-            self._errors[(op, target)] = errors
-        return command
-
-    def close(self) -> None:
-        """End every command: each ends when its input does."""
-        for key, command in self._commands.items():
-            command.stdin.close()
-            command.wait()
-            command.stdout.close()
-            self._errors[key].close()
-        self._commands.clear()
 
 
 class Modules:

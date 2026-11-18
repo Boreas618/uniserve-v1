@@ -109,7 +109,7 @@
 //!
 //! The attention and mixture-of-experts operators are `attention` and `moe`, beside these.
 //!
-//! Tensor primitives, which read strided operands of any shape ([`strided`]):
+//! Tensor primitives, which read strided operands of any shape:
 //!
 //! | Operator | `NAME` | Module |
 //! | --- | --- | --- |

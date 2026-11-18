@@ -21,14 +21,13 @@
 //! | `conv1d`, `conv_transpose1d` | `conv` over one spatial axis |
 //! | `conv2d` | `conv` over three spatial axes, a depth of one |
 //!
-//! Each operator's own `Descriptor::of` states the descriptor of the call, so a call has one
-//! key. An operation over no element launches nothing, because the operators refuse an operand
+//! An operation over no element launches nothing, because the operators refuse an operand
 //! without elements, and returns its empty output.
 //!
-//! Nothing here asks whether a tensor is meta. A launch under a meta context checks its
-//! arguments and records its key ([`launch`]), and the output's block comes from the meta
-//! context's allocator, so a profile run states the keys and the peak a launching forward
-//! produces.
+//! Nothing here asks whether a tensor is meta. A call under a meta context checks its arguments
+//! and records its kernel and the keys of its modules ([`call`]), and the output's block comes
+//! from the meta context's allocator, so a profile run states the modules and the peak a
+//! launching forward produces.
 //!
 //! The generic primitives compute on `u8`, `u32`, `i16`, `i32`, `i64`, `f16`, `bf16`, `f32` and
 //! `f64`; `remainder`, the `bitwise_` combinations and the shifts exist on the five integer
@@ -57,14 +56,14 @@ use crate::cast::Cast;
 use crate::conv::Conv;
 use crate::copy_strided::CopyStrided;
 use crate::elementwise::{
-    BinaryArgs, BinaryDescriptor, BinaryFunction, ElementwiseBinary, ElementwiseUnary,
-    ElementwiseWhere, UnaryArgs, UnaryDescriptor, UnaryFunction, WhereArgs, WhereDescriptor,
+    BinaryArgs, BinaryFunction, ElementwiseBinary, ElementwiseUnary, ElementwiseWhere, UnaryArgs,
+    UnaryFunction, WhereArgs,
 };
 use crate::fill::Fill;
 use crate::gemm::{Gemm, WeightOrder};
 use crate::index::Index;
 use crate::reduce::Reduce;
-use crate::{Operand, cast, conv, copy_strided, gemm, index, reduce};
+use crate::{Operand, Operator, call, cast, conv, copy_strided, gemm, index, reduce};
 use tensor::backend::{BackendDevice, BackendStorage};
 use tensor::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvTranspose2D};
 use tensor::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
@@ -72,7 +71,7 @@ use tensor::scalar::Scalar;
 use tensor::{CpuStorage, DType, Layout, Shape};
 
 use crate::storage::CudaStorage;
-use crate::{Error, Op, Result, launch};
+use crate::{Error, Result, launch};
 
 /// The operators only the primitives launch: the generic elementwise, conversion, copy, fill,
 /// gather and reduction operators of the module's table. A product and a convolution are
@@ -106,7 +105,7 @@ fn copy(source: Operand, destination: Operand) -> Result<()> {
         destination,
     };
 
-    launch::<CopyStrided>(&copy_strided::Descriptor::of(&args), args)
+    call::<CopyStrided>(args)
 }
 
 /// Stores the element whose bits are `bits` at every position `layout` views in `storage`.
@@ -117,7 +116,7 @@ pub(crate) fn fill(storage: &CudaStorage, layout: &Layout, bits: u64) -> Result<
     }
 
     let args = crate::fill::Args { destination, bits };
-    launch::<Fill>(&crate::fill::Descriptor::of(&args), args)
+    call::<Fill>(args)
 }
 
 /// The refusal of `operation`, for which this backend's kernels lack `reason`.
@@ -214,8 +213,12 @@ impl CudaStorage {
         let (storage, out) = output(layout.shape(), self.dtype())?;
 
         if out.numel() > 0 {
-            let args = UnaryArgs { x, out, scalars };
-            launch::<ElementwiseUnary>(&UnaryDescriptor::of(function, &args), args)?;
+            call::<ElementwiseUnary>(UnaryArgs {
+                x,
+                out,
+                function,
+                scalars,
+            })?;
         }
         Ok(storage)
     }
@@ -233,8 +236,12 @@ impl CudaStorage {
         let (storage, out) = output(lhs_layout.shape(), function.output(self.dtype()))?;
 
         if out.numel() > 0 {
-            let args = BinaryArgs { lhs, rhs, out };
-            launch::<ElementwiseBinary>(&BinaryDescriptor::of(function, &args), args)?;
+            call::<ElementwiseBinary>(BinaryArgs {
+                lhs,
+                rhs,
+                out,
+                function,
+            })?;
         }
         Ok(storage)
     }
@@ -261,8 +268,7 @@ impl CudaStorage {
         let (storage, out) = output(layout.shape(), dtype)?;
 
         if out.numel() > 0 {
-            let args = cast::Args { x, out };
-            launch::<Cast>(&cast::Descriptor::of(&args), args)?;
+            call::<Cast>(cast::Args { x, out })?;
         }
         Ok(storage)
     }
@@ -279,8 +285,12 @@ impl CudaStorage {
 
         // A sum over an axis of no element still has outputs to write, which are zero.
         if out.numel() > 0 {
-            let args = reduce::Args { x, out, axes };
-            launch::<Reduce>(&reduce::Descriptor::of(function, &args), args)?;
+            call::<Reduce>(reduce::Args {
+                x,
+                out,
+                axes,
+                function,
+            })?;
         }
         Ok(storage)
     }
@@ -298,13 +308,13 @@ impl CudaStorage {
         let (storage, destination) = output(&Shape::from_dims(dims), self.dtype())?;
 
         if destination.numel() > 0 {
-            let args = index::Args {
+            call::<Index>(index::Args {
                 source,
                 indices,
                 destination,
                 axis,
-            };
-            launch::<Index>(&index::Descriptor::of(index::Function::Gather, &args), args)?;
+                function: index::Function::Gather,
+            })?;
         }
         Ok(storage)
     }
@@ -322,13 +332,13 @@ impl CudaStorage {
             return Ok(());
         }
 
-        let args = index::Args {
+        call::<Index>(index::Args {
             source,
             indices,
             destination,
             axis,
-        };
-        launch::<Index>(&index::Descriptor::of(function, &args), args)
+            function,
+        })
     }
 
     /// The kernel argument of the one-dimensional indices `layout` views in `self`, repeated
@@ -715,13 +725,12 @@ impl BackendStorage for CudaStorage {
         let (storage, out) = output(layout.shape(), dtype)?;
 
         if out.numel() > 0 {
-            let args = WhereArgs {
+            call::<ElementwiseWhere>(WhereArgs {
                 condition,
                 on_true,
                 on_false,
                 out,
-            };
-            launch::<ElementwiseWhere>(&WhereDescriptor::of(&args), args)?;
+            })?;
         }
         Ok(Box::new(storage))
     }

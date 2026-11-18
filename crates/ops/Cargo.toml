@@ -28,6 +28,9 @@ half.workspace = true
 ops-derive.workspace = true
 
 [dev-dependencies]
+# The meta forwards of `tests/meta_forward.rs` resolve their calls in the built-in kernels.
+compile.workspace = true
+kernels.workspace = true
 # `tests/packages.rs` loads every kernel package's manifest as the Build Server
 # reads it, and reads what each manifest states as written.
 build-server.workspace = true

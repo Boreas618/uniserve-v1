@@ -13,9 +13,9 @@ and five extents per index space (``d1..d5``), right-aligned: axis ``k`` of
 and zero strides, which a module compiled for ``RANK`` never reads. The
 extent of slot 0 does not travel: only an outermost axis can sit there, and
 a row-major index needs no modulus on its outermost axis. The words are
-``i64``. The kernels' parameter lists are the one statement of the slots:
-``ops`` counts them in the signature of the module it launches, and a
-package's ``rank`` dimension states the ranks it compiles.
+``i64``, packed by the kernels of the built-in kernel package
+(``crates/kernels/src/strided.rs``), which compile a module for the rank a
+call traverses.
 
 **The computing type.** A half-precision element is widened to FP32 when it
 is loaded and rounded to nearest even once when it is stored; FP32, FP64 and
@@ -26,79 +26,13 @@ conversion Triton lowers.
 **Elements that only move.** An FP8 (``f8e4m3``) element is one byte, and the
 primitives that convert nothing (``fill``, ``copy_strided``,
 ``elementwise_where``, and the ``gather`` and ``scatter_set`` of ``index``)
-address it as ``u8`` and store the bits they loaded (:func:`address`). No
-primitive computes with one (:func:`compute` refuses it). Two NVFP4 elements
-share a byte, so no strided kernel addresses one: its storage is moved as the
-``u8`` tensor of its packed bytes.
-
-The spellings are the ones ``ops::abi`` prints; the Triton driver
-(``uniserve_build_server.triton``) spells them as Triton does.
+address it as ``u8`` and store the bits they loaded; no primitive computes
+with one. Two NVFP4 elements share a byte, so no strided kernel addresses
+one: its storage is moved as the ``u8`` tensor of its packed bytes.
 """
 
 import triton
 import triton.language as tl
-
-#: The element types the primitives move and never compute with: an element is
-#: the byte it is stored in.
-MOVED = ("f8e4m3",)
-
-#: The unsigned integer as wide as each element type: what holds its bits.
-BITS = {
-    "u8": "u8",
-    "u32": "u32",
-    "i16": "u16",
-    "i32": "u32",
-    "i64": "u64",
-    "f16": "u16",
-    "bf16": "u16",
-    "f32": "u32",
-    "f64": "u64",
-    "f8e4m3": "u8",
-}
-
-
-def address(dtype):
-    """The element type a strided kernel addresses ``dtype`` elements as.
-
-    An element type that only moves is addressed as its byte.
-    """
-    return "u8" if dtype in MOVED else dtype
-
-
-def compute(dtype):
-    """The type a kernel computes ``dtype`` elements in.
-
-    An element type that only moves has none: a descriptor that asks a kernel
-    to compute with one names no module.
-    """
-    if dtype in MOVED:
-        raise SystemExit(
-            f"{dtype} elements move as their bytes: no primitive computes "
-            f"with them"
-        )
-    if dtype == "f64":
-        return "fp64"
-    if dtype in ("f16", "bf16", "f32"):
-        return "fp32"
-    return "int"
-
-
-def addressed(fields, parameters, target):
-    """The derivation of a primitive that moves its ``dtype`` elements.
-
-    The launch table's derived field ``address`` is the element type the
-    kernel addresses them as (:func:`address`).
-    """
-    return {"address": address(fields["dtype"])}
-
-
-def computed(fields, parameters, target):
-    """The derivation of a primitive that computes with its ``dtype`` elements.
-
-    The launch table's derived field ``compute`` is the type the kernel
-    computes in (:func:`compute`), which refuses an element that only moves.
-    """
-    return {"compute": compute(fields["dtype"])}
 
 
 @triton.jit
