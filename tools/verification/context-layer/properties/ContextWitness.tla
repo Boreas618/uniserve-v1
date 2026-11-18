@@ -15,7 +15,7 @@ NoWindow == "window" \notin seen              \* a window drops positions
 NoDeduplicated == "deduplicated" \notin seen  \* a filled block maps one published under its key
 NoReclaimed == "reclaimed" \notin seen        \* a shared block nobody holds is reclaimed
 NoReplaced == "replaced" \notin seen          \* the declaration changes
-NoMovedCommit == "movedCommit" \notin seen    \* a request moved with positions commits a step after
-NoFaultCommit == "faultCommit" \notin seen    \* a request that kept its positions over a lost step commits after
+NoMovedCommit == "movedCommit" \notin seen    \* a request moved with positions commits a step after it
+NoFaultCommit == "faultCommit" \notin seen    \* a request that kept its positions over a lost step commits after it
 
 =============================================================================
