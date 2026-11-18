@@ -2201,6 +2201,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "deployment-qwen36"
+version = "2.0.0"
+dependencies = [
+ "qwen36",
+ "uniserve",
+]
+
+[[package]]
+name = "deployment-qwen36-trap"
+version = "2.0.0"
+dependencies = [
+ "qwen36",
+ "uniserve",
+]
+
+[[package]]
 name = "deployment-reclaim"
 version = "2.0.0"
 dependencies = [
@@ -2412,6 +2428,7 @@ dependencies = [
  "media",
  "models",
  "nn",
+ "nn-testing",
  "nvtx",
  "ops",
  "platform",
@@ -5319,6 +5336,14 @@ dependencies = [
 
 [[package]]
 name = "qwen3"
+version = "2.0.0"
+dependencies = [
+ "serde",
+ "uniserve",
+]
+
+[[package]]
+name = "qwen36"
 version = "2.0.0"
 dependencies = [
  "serde",

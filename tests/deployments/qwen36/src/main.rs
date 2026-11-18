@@ -1,0 +1,6 @@
+//! A deployment of one package: the hybrid Qwen3.6 model, registered for checkpoints of
+//! `Qwen3_5MoeForConditionalGeneration`.
+
+fn main() {
+    qwen36::register();
+}

@@ -1,0 +1,262 @@
+//! The model: open, declare, next, forward.
+
+use uniserve::nn::{Embedding, Head, Heads, RmsNorm, Rotary, sample};
+use uniserve::prelude::*;
+
+use crate::attention::GatedAttention;
+use crate::config::{Config, LayerType, TextConfig};
+use crate::gated_delta::GatedDeltaNet;
+use crate::moe::SparseMoe;
+
+/// What one request keeps on the device.
+#[derive(State)]
+pub struct Qwen36State {
+    /// The attention layers' keys and values: one position a token, never changed once written.
+    pub kv: Context,
+    /// The gated delta layers' state: each layer's last convolution inputs and its matrices,
+    /// overwritten by every step.
+    pub gdn: Context,
+}
+
+/// What a decoder layer mixes its tokens with.
+enum Mixer {
+    Attention(GatedAttention),
+    Linear(GatedDeltaNet),
+}
+
+/// One decoder layer: a token mixer and the routed feed-forward block, each after a
+/// zero-centred RMS norm that adds the previous output into the residual stream.
+pub struct DecoderLayer {
+    input_layernorm: RmsNorm,
+    mixer: Mixer,
+    post_attention_layernorm: RmsNorm,
+    mlp: SparseMoe,
+    /// The layer's place among the layers of its mixer: its layer of the context it reads.
+    ordinal: usize,
+}
+
+impl DecoderLayer {
+    /// The layer at `weights` (`<stack>.layers.<index>`), mixing with `kind`, the `ordinal`-th
+    /// layer of that kind, at the rank `mesh` places. `block` names its routed block among the
+    /// model's routed layers, or is empty for a layer outside the decoder stack.
+    pub fn new(
+        config: &TextConfig,
+        weights: Weights<'_>,
+        mesh: &DeviceMesh,
+        kind: LayerType,
+        ordinal: usize,
+        block: String,
+    ) -> Result<Self> {
+        let eps = config.rms_norm_eps;
+        let parts = mesh.tensor.parts as usize;
+
+        let mixer = match kind {
+            LayerType::FullAttention => Mixer::Attention(GatedAttention::new(
+                weights.at("self_attn"),
+                mesh,
+                Heads {
+                    heads: config.num_attention_heads / parts,
+                    kv_heads: config.num_key_value_heads / parts,
+                    head_dim: config.head_dim,
+                    max_kv_len: config.max_position_embeddings,
+                },
+                eps,
+            )?),
+            LayerType::LinearAttention => {
+                Mixer::Linear(GatedDeltaNet::new(config, weights.at("linear_attn"), mesh)?)
+            }
+        };
+
+        Ok(Self {
+            input_layernorm: RmsNorm::centred(weights.at("input_layernorm"), eps)?,
+            mixer,
+            post_attention_layernorm: RmsNorm::centred(
+                weights.at("post_attention_layernorm"),
+                eps,
+            )?,
+            mlp: SparseMoe::new(config, weights.at("mlp"), mesh, block)?,
+            ordinal,
+        })
+    }
+
+    /// Whether the layer mixes with a gated delta network, over the overwritten context.
+    pub fn is_linear(&self) -> bool {
+        matches!(self.mixer, Mixer::Linear(_))
+    }
+
+    /// The layer over `hidden`, `[tokens, hidden]`: its feed-forward output, not yet added into
+    /// `residual`, the stream. A stack's first layer opens the stream with its `hidden`
+    /// (`residual` `None`); every later layer's input norm adds `hidden` into it first.
+    /// `context` is the one the layer's mixer reads: the appended keys and values of an
+    /// attention layer, the overwritten state of a gated delta layer.
+    pub fn forward(
+        &self,
+        hidden: Tensor,
+        residual: &mut Option<Tensor>,
+        rope: (&Tensor, &Tensor),
+        context: &mut Context,
+    ) -> Result<Tensor> {
+        let normalized = match residual.as_mut() {
+            None => {
+                let normalized = self.input_layernorm.forward(&hidden)?;
+                *residual = Some(hidden);
+                normalized
+            }
+            Some(stream) => self.input_layernorm.add(&hidden, stream)?,
+        };
+        let stream = residual
+            .as_mut()
+            .ok_or_else(|| Error::new("the residual stream opens at the first layer"))?;
+
+        let mixed = match &self.mixer {
+            Mixer::Attention(attention) => {
+                attention.forward(&normalized, rope, context, self.ordinal)?
+            }
+            Mixer::Linear(network) => network.forward(&normalized, context, self.ordinal)?,
+        };
+        drop(normalized);
+
+        let normalized = self.post_attention_layernorm.add(&mixed, stream)?;
+        drop(mixed);
+        self.mlp.forward(&normalized)
+    }
+}
+
+/// Qwen3.6's language model on one rank.
+pub struct Qwen36 {
+    embed_tokens: Embedding,
+    layers: Vec<DecoderLayer>,
+    norm: RmsNorm,
+    lm_head: Head,
+    rotary: Rotary,
+    kv_bytes: usize,
+    gdn_bytes: usize,
+}
+
+impl Qwen36 {
+    /// The model's embedding table, which a drafter reads too.
+    pub fn embedding(&self) -> &Embedding {
+        &self.embed_tokens
+    }
+
+    /// The model's head, which a drafter projects with too.
+    pub fn head(&self) -> &Head {
+        &self.lm_head
+    }
+
+    /// The batch's rotation factors, every layer's.
+    pub fn rope(&self, positions: &Tensor) -> Result<(Tensor, Tensor)> {
+        self.rotary.forward(positions)
+    }
+
+    /// The decoder stack and the final norm over the batch's embeddings `hidden`: the last
+    /// hidden state of every token, normalized.
+    pub fn decode(
+        &self,
+        hidden: Tensor,
+        rope: (&Tensor, &Tensor),
+        state: &mut Qwen36State,
+    ) -> Result<Tensor> {
+        let mut hidden = hidden;
+        let mut residual: Option<Tensor> = None;
+
+        for layer in &self.layers {
+            let context = match layer.is_linear() {
+                true => &mut state.gdn,
+                false => &mut state.kv,
+            };
+            hidden = layer.forward(hidden, &mut residual, rope, context)?;
+        }
+
+        let mut stream = residual.ok_or_else(|| Error::new("a decoder stack of no layers"))?;
+        let normalized = self.norm.add(&hidden, &mut stream)?;
+        Ok(normalized)
+    }
+}
+
+impl Model for Qwen36 {
+    type State = Qwen36State;
+
+    fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
+        let config: Config = checkpoint.config()?;
+        let text = &config.text_config;
+        let weights = checkpoint.weights().at("model").at("language_model");
+        if text.layer_types.len() != text.num_hidden_layers {
+            return Err(Error::new(format!(
+                "{} layer types for {} layers",
+                text.layer_types.len(),
+                text.num_hidden_layers
+            )));
+        }
+
+        // A layer's ordinal counts the layers of its own kind before it: its layer of the
+        // context its mixer reads.
+        let mut ordinals = [0usize; 2];
+        let layers = text
+            .layer_types
+            .iter()
+            .enumerate()
+            .map(|(index, &kind)| {
+                let ordinal = &mut ordinals[kind as usize];
+                let layer = DecoderLayer::new(
+                    text,
+                    weights.at("layers").at(index),
+                    mesh,
+                    kind,
+                    *ordinal,
+                    format!("layers.{index}.mlp.experts"),
+                );
+                *ordinal += 1;
+                layer
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let embed_tokens = Embedding::new(weights.at("embed_tokens"))?;
+
+        // A tied head reads the embedding table.
+        let head = match text.tie_word_embeddings {
+            true => weights.at("embed_tokens"),
+            false => checkpoint.weights().at("lm_head"),
+        };
+        let element = embed_tokens.dtype().size();
+
+        Ok(Self {
+            lm_head: Head::new(head, text.vocab_size)?,
+            norm: RmsNorm::centred(weights.at("norm"), text.rms_norm_eps)?,
+            rotary: Rotary::new(text.rope_parameters.rope_theta, text.rotary_dim())?,
+            kv_bytes: text.attention_bytes(mesh, element),
+            gdn_bytes: text.gated_delta_bytes(mesh, element),
+            embed_tokens,
+            layers,
+        })
+    }
+
+    fn state(&self) -> Qwen36State {
+        Qwen36State {
+            kv: Context::append(self.kv_bytes),
+            gdn: Context::overwrite(self.gdn_bytes),
+        }
+    }
+
+    fn next(&self, request: &Request) -> Option<Call> {
+        // The tokens not yet computed: the rest of the prompt, or the token just sampled.
+        match request.pending() {
+            0 => None,
+            tokens => Some(Call::new("forward", tokens)),
+        }
+    }
+
+    fn forward(&self, batch: &mut Batch<Qwen36State>) -> Result<Outputs> {
+        let hidden = self.embed_tokens.forward(batch.ids)?;
+
+        // Every attention layer turns its queries and keys by the factors of the batch's
+        // positions, over the leading channels of each head.
+        let (cos, sin) = self.rotary.forward(batch.positions)?;
+        let normalized = self.decode(hidden, (&cos, &sin), batch.state)?;
+        drop((cos, sin));
+
+        let logits = self.lm_head.forward(&normalized, batch.logits)?;
+        let tokens = sample(&logits, batch.sampling)?;
+
+        Ok(Outputs::tokens(tokens).hidden(normalized))
+    }
+}
