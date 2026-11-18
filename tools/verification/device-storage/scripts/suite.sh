@@ -27,6 +27,7 @@ MC_Quota NoAdmission QuotaBound
 MC_Claims UnfencedWriter OneWriter
 MC_Claims TrialVisible Scoped
 MC_Claims UnheldEpoch Scoped
+MC_Claims BlindPromote Scoped
 MC_Tasks PriorityBlind PriorityOrder
 MC_Finality BusyHandover TaskFinality
 "
