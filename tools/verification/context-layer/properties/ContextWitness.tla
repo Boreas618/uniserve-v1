@@ -1,0 +1,21 @@
+--------------------------- MODULE ContextWitness ---------------------------
+(***************************************************************************)
+(* Behaviours the design must reach, each stated as never happening so     *)
+(* that TLC reports a behaviour reaching it. A witness that holds would    *)
+(* mean the model cannot do what the design says, and its checks are       *)
+(* vacuous there.                                                          *)
+(***************************************************************************)
+EXTENDS Contexts
+
+NoHit == "hit" \notin seen                    \* a request maps another's shared positions
+NoSnapshotHit == "snapshotHit" \notin seen    \* ... and starts an overwritten value from a snapshot
+NoRejected == "rejected" \notin seen          \* a step's draft is rejected
+NoDone == "done" \notin seen                  \* a request reaches its length
+NoWindow == "window" \notin seen              \* a window drops positions
+NoDeduplicated == "deduplicated" \notin seen  \* a filled block maps one published under its key
+NoReclaimed == "reclaimed" \notin seen        \* a shared block nobody holds is reclaimed
+NoReplaced == "replaced" \notin seen          \* the declaration changes
+NoMovedCommit == "movedCommit" \notin seen    \* a request moved with positions commits a step after
+NoFaultCommit == "faultCommit" \notin seen    \* a request that kept its positions over a lost step commits after
+
+=============================================================================

@@ -1,0 +1,15 @@
+-------------------- MODULE MC_Handoff --------------------
+EXTENDS ContextSafety, ContextWitness, TLC
+
+\* A hybrid request handed between two groups: one appended and one
+\* overwritten context, drafts, up to two changes of group.
+MCPrompt == [r \in {"r1"} |-> <<"a", "b", "a">>]
+MCNext(s) == IF Len(s) % 2 = 1 THEN "b" ELSE "a"
+MCContexts == {"kv", "gdn"}
+MCKind == [c \in {"kv", "gdn"} |-> IF c = "kv" THEN "append" ELSE "overwrite"]
+MCWindow == [c \in {"kv", "gdn"} |-> 0]
+MCContent == [c \in {"kv", "gdn"} |-> FALSE]
+MCCap == [g \in {"g1", "g2"} |-> 5]
+MCHome == [r \in {"r1"} |-> "g1"]
+Symmetry == Permutations(Blocks)
+============================================================
