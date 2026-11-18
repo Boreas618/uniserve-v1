@@ -33,7 +33,7 @@ pytest tests/python/kernels --kernel-device cuda    # compiled for and launched 
 
 The interpreter is the default. A test marked `gpu` needs a device (a libdevice call, a dependent launch, a built native module, a device's own rounding) and is skipped with that reason on the interpreter; a test without the mark runs in both modes, on host tensors for the interpreter and on the device otherwise. In the `cuda` mode a host without a CUDA device skips every check.
 
-A check that launches what a Triton package's launch table states for a descriptor key asks the environment's `uniserve build-server launch --source` with the repository, which creates the repository's Build Server environment with uv and evaluates the table there; a `gpu` check of a native or cubin module loads the module a Build Server of the session builds.
+The kernels of the built-in kernel package (`crates/kernels`) are checked on the device by its Rust checks (`cargo test -p kernels`, `crates/kernels/tests/`): each runs a forward on device tensors, compiles every module the forward names through the compile cache with the repository's compile environment, and holds the result to a reference computed on the host (a formula in `f64`, the element's integer arithmetic, or the CPU's computation of the same `nn` function); a host without a CUDA device skips them, naming the reason. A `gpu` check of a native or cubin module of a package under `crates/ops/kernels` loads the module a Build Server of the session builds.
 
 ## GPU end-to-end tests
 
