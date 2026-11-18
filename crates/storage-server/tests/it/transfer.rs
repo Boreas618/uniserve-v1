@@ -814,7 +814,7 @@ fn a_cancelled_transfer_ends_cancelled_and_stops_copying() {
 }
 
 #[test]
-fn a_crashed_transfer_server_fails_its_tasks_and_the_server_starts_another() {
+fn a_crashed_transfer_server_fails_its_tasks_once_it_exited_and_the_server_starts_another() {
     let server = serving(Gpus::Hidden);
     let Slow {
         mut worker,
@@ -849,8 +849,15 @@ fn a_crashed_transfer_server_fails_its_tasks_and_the_server_starts_another() {
         ),
         "{end:?}"
     );
-    // The submitter learns it at once, before the server starts another
-    // Transfer Server (it waits seconds before a restart).
+    // The task ends only once the process that copied it has exited and been reaped, so no
+    // copy of it is in flight when its submitter learns its end; and before the server starts
+    // another Transfer Server (it waits seconds before a restart).
+    // SAFETY: a signal 0 to a process id this test read, which checks only that it exists.
+    let alive = unsafe { libc::kill(crashed, 0) } == 0;
+    assert!(
+        !alive,
+        "the Transfer Server {crashed} still exists when its task ended"
+    );
     let mut operator = Client::connect(&server.socket, Role::Operator).unwrap();
     assert!(operator.list().unwrap().transfer.is_none());
 

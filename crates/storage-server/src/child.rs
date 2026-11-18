@@ -440,6 +440,15 @@ impl Process {
         self.running.as_ref().map(|(_, pidfd)| pidfd.as_ref())
     }
 
+    /// Ends the running process without waiting for it, as the server does to a Transfer Server
+    /// whose connection closed: what it still copies stops with it, and its end is reaped
+    /// ([`Self::reap`]) like any other, after which the next one starts.
+    pub(super) fn kill(&mut self) {
+        if let Some((process, _)) = &mut self.running {
+            let _ = process.kill();
+        }
+    }
+
     /// The running process said hello on its channel: a later end restarts it after the first
     /// wait.
     pub(super) fn connected(&mut self) {

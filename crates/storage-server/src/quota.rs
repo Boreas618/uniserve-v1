@@ -39,7 +39,9 @@
 //! that state different fractions hold storage on the GPU, the smaller
 //! limit holds. Every change that adds to a quota's usage, a reservation or
 //! a new device storage, is refused when it would take the usage past the
-//! limit, so the usage never exceeds it. The Transfer Server reserves its
+//! limit, and so is a reservation that states a limit below what the quota
+//! holds, so the usage never exceeds it (`tools/verification/device-storage`,
+//! S1). The Transfer Server reserves its
 //! context before it retains the context, so a quota without room for it
 //! refuses the context and the work that needed it.
 //!
@@ -203,6 +205,12 @@ impl Quotas {
             let counted = lost.entry(key).or_default();
             *counted = (*counted).max(bytes);
         }
+    }
+
+    /// Ends the reservations of every process but those `kept` names: a restart in place's
+    /// handover ends its children's with their connections, and none is kept for a relaunch.
+    pub(crate) fn keep_clients(&mut self, kept: impl Fn(ClientId) -> bool) {
+        self.reservations.retain(|id, _| kept(*id));
     }
 
     /// The epochs `epochs` of `deployment` keep their weights alone: the
@@ -418,20 +426,15 @@ impl Quotas {
     }
 }
 
-/// The first quota of `after` whose usage a change takes past its limit,
-/// beyond its usage in `before`: a quota already past its limit (as one
-/// whose epochs stated a smaller fraction since) may still shrink, but not
-/// grow. Returns the refusal's message, which names every reservation of
-/// the quota.
-pub(crate) fn overrun(before: &[Quota], after: &[Quota]) -> Option<String> {
+/// The first quota of `after` whose usage exceeds its limit: a change that adds to a quota's
+/// usage past its limit, or states a limit below what the quota holds, is refused, so the
+/// usage never exceeds the limit. Returns the refusal's message, which names every
+/// reservation of the quota.
+pub(crate) fn overrun(after: &[Quota]) -> Option<String> {
     after.iter().find_map(|quota| {
         let limit = quota.limit?;
         let usage = quota.usage();
-        let previous = before
-            .iter()
-            .find(|earlier| earlier.gpu == quota.gpu && earlier.deployment == quota.deployment)
-            .map_or(0, Quota::usage);
-        (usage > limit && usage > previous).then(|| {
+        (usage > limit).then(|| {
             format!(
                 "the reservations on GPU {} would take {usage} bytes, past its quota of \
                  {limit} bytes by {}:\n{}",
