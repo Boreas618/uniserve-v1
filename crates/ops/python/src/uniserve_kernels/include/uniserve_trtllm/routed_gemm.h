@@ -78,10 +78,6 @@ constexpr int32_t kClusterColumns = UNISERVE_CLUSTER_COLUMNS;
 // layout and a different descriptor, and a module built for one may not read the other.
 constexpr batchedGemm::gemm::MatrixLayout kWeightLayout = batchedGemm::gemm::MatrixLayout::MajorK;
 
-// The scratch the entry owns ahead of the tactic's own, in bytes: the padded route count (one
-// i32), with the tactic's workspace starting on a 16-byte boundary.
-constexpr size_t kCounterBytes = 16;
-
 // The problem a call states, as the runner takes it.
 struct Problem {
   int32_t top;
@@ -167,14 +163,13 @@ int launch(Call* call, void* stream) {
   if (config < 0) {
     return refuse(call, "no compiled tactic serves this problem's shape");
   }
-  // The arming: the library's own requirement for the chosen tactic, plus the device word this
-  // entry owns. A buffer shorter than that is refused with both numbers -- the caller sizes it
-  // from the bucket's route count (`nn::functional::moe`), and a step that grows one is a host
-  // allocation inside a captured graph. No bias table: the kernels index one per expert, the
-  // operator has none, and a null pointer is what the runner takes for that.
-  size_t const required = runner.getWorkspaceSizeInBytes(
+  // The library's own requirement for the chosen tactic. A buffer shorter than that is refused
+  // with both numbers -- the caller sizes it from the bucket's route count
+  // (`nn::functional::moe`), and a step that grows one is a host allocation inside a captured
+  // graph. No bias table: the kernels index one per expert, the operator has none, and a null
+  // pointer is what the runner takes for that.
+  size_t const needed = runner.getWorkspaceSizeInBytes(
       problem.top, problem.hidden, problem.intermediate, problem.experts, problem.rows, config);
-  size_t const needed = kCounterBytes + required;
   if (static_cast<size_t>(call->workspace_bytes) < needed) {
     char message[512];
     std::snprintf(message, sizeof(message),
@@ -183,25 +178,17 @@ int launch(Call* call, void* stream) {
                   needed, static_cast<long long>(call->workspace_bytes));
     return refuse(call, message);
   }
-
-  auto* seat = static_cast<unsigned char*>(call->workspace);
-  auto* padded_routes = reinterpret_cast<int32_t*>(seat);
-  void* workspace = static_cast<void*>(seat + kCounterBytes);
   cudaStream_t const order = reinterpret_cast<cudaStream_t>(stream);
-  // The GEMM bounds its M by the padded route count, which is this call's own value: it is written
-  // on the stream, before the product, so the ordering is the stream's.
-  if (cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(padded_routes),
-                       static_cast<unsigned int>(call->routes), 1,
-                       reinterpret_cast<CUstream>(order)) != CUDA_SUCCESS) {
-    return refuse(call, "the padded route count could not be written on the call's stream");
-  }
 
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess) {
     return refuse(call, "the entry could not read the device the call runs on");
   }
 
-  Product::run(runner, call, problem, padded_routes, workspace, device, order, config);
+  // The GEMM bounds its M by the padded route count the sort wrote on the device, which is the
+  // replay's own: a graph captured once reads each step's count.
+  auto* padded_routes = const_cast<int32_t*>(call->total_padded_tokens);
+  Product::run(runner, call, problem, padded_routes, call->workspace, device, order, config);
   return 0;
 }
 

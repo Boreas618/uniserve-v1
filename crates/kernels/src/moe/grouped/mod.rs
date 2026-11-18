@@ -196,6 +196,8 @@ pub(crate) struct GatherNvfp4Call {
     pub(crate) permuted_to_token: *const i32,
     /// `[1]` u32: the number of tiles that have work.
     pub(crate) num_non_exiting_tiles: *const i32,
+    /// `[1]` u32: the permuted rows of the tiles that have work, the product's bound on its rows.
+    pub(crate) total_padded_tokens: *const i32,
     /// `[routes, intermediate]`: the gated product.
     pub(crate) out: *mut c_void,
     /// The scratch the kernel uses; the entry refuses a short one.
@@ -259,6 +261,8 @@ pub(crate) struct RouteNvfp4Call {
     pub(crate) permuted_to_expanded: *const i32,
     /// `[1]` u32: the number of tiles that have work.
     pub(crate) num_non_exiting_tiles: *const i32,
+    /// `[1]` u32: the permuted rows of the tiles that have work, the product's bound on its rows.
+    pub(crate) total_padded_tokens: *const i32,
     /// `[routes, hidden]`: the contracted rows.
     pub(crate) out: *mut c_void,
     /// The scratch the kernel needs, sized by the caller; the entry refuses a short one and never
@@ -266,6 +270,8 @@ pub(crate) struct RouteNvfp4Call {
     pub(crate) workspace: *mut c_void,
     /// Bytes of `workspace`.
     pub(crate) workspace_bytes: i64,
+    /// The token rows whose routes were sorted, which bound the tiles the product launches for.
+    pub(crate) tokens: i64,
     /// Rows of the gated product and of the output: the padded route count.
     pub(crate) routes: i64,
     /// The output width.
@@ -696,6 +702,7 @@ impl Kernel<GatherGemmNvfp4> for GatherNvfp4Trtllm {
         // `routes` is the permuted row count, the output's rows, which the sort pads to whole
         // tiles, while the activations are the caller's token rows.
         require_map(NAME, &args.permuted_to_token, routes)?;
+        require_u32_vector(NAME, &args.total_padded_tokens)?;
         if top == 0 || routes < tokens * top {
             return Err(Error::argument(
                 NAME,
@@ -732,6 +739,7 @@ impl Kernel<GatherGemmNvfp4> for GatherNvfp4Trtllm {
             tile_to_limit: address(&args.tile_to_limit),
             permuted_to_token: address(&args.permuted_to_token),
             num_non_exiting_tiles: address(&args.num_non_exiting_tiles),
+            total_padded_tokens: address(&args.total_padded_tokens),
             out: address::<c_void>(&args.out).cast_mut(),
             workspace: address::<c_void>(&args.workspace).cast_mut(),
             workspace_bytes: to_i64(NAME, args.workspace.numel())?,
@@ -804,6 +812,7 @@ impl Kernel<RouteGemmNvfp4> for RouteNvfp4Trtllm {
             ));
         }
         require_map(NAME, &args.permuted_to_expanded, routes)?;
+        require_u32_vector(NAME, &args.total_padded_tokens)?;
         if top == 0 {
             return Err(Error::argument(
                 NAME,
@@ -835,9 +844,11 @@ impl Kernel<RouteGemmNvfp4> for RouteNvfp4Trtllm {
             tile_to_limit: address(&args.tile_to_limit),
             permuted_to_expanded: address(&args.permuted_to_expanded),
             num_non_exiting_tiles: address(&args.num_non_exiting_tiles),
+            total_padded_tokens: address(&args.total_padded_tokens),
             out: address::<c_void>(&args.out).cast_mut(),
             workspace: address::<c_void>(&args.workspace).cast_mut(),
             workspace_bytes: to_i64(NAME, args.workspace.numel())?,
+            tokens: i64::from(args.tokens),
             routes: to_i64(NAME, routes)?,
             hidden_size: to_i64(NAME, hidden)?,
             intermediate: to_i64(NAME, intermediate)?,
@@ -882,6 +893,7 @@ mod tests {
             tile_to_limit: table(DType::U32, &[2]),
             permuted_to_token: table(DType::U32, &[32]),
             num_non_exiting_tiles: table(DType::U32, &[1]),
+            total_padded_tokens: table(DType::U32, &[1]),
             out: table(DType::BF16, &[32, 768]),
             workspace: table(DType::U8, &[4096]),
             top: 8,

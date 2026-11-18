@@ -775,7 +775,7 @@ impl MoE {
             Experts::Packed { up_gate, down } => {
                 let gated =
                     functional::gather_gemm_nvfp4(x, up_gate, &maps, self.activation, self.top)?;
-                functional::route_gemm_nvfp4(&gated, down, &maps, self.top)?
+                functional::route_gemm_nvfp4(&gated, down, &maps, x.dims()[0], self.top)?
             }
 
             Experts::Fused { .. } => {

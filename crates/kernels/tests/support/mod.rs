@@ -186,6 +186,49 @@ impl Bench {
 }
 
 impl Bench {
+    /// Runs `forward` captured into a graph, as the engine's worker captures a bucket, and
+    /// replays the graph once: what the replay wrote is what the returned tensors hold.
+    ///
+    /// The forward first runs launching, which compiles and loads its modules; the region its
+    /// tensors take is then filled with `0xff` bytes (a NaN of every floating type), so a value the
+    /// replay does not write reads as one, and the forward runs again under a relaxed capture of
+    /// the bench's stream, its tensors at the addresses of the first run.
+    pub(crate) fn run_captured<T>(&mut self, forward: impl Fn() -> nn::Result<T>) -> T {
+        drop(self.run(&forward));
+
+        let generation = Generation::new(1, [])
+            .with_registry(Arc::clone(&self.registry))
+            .with_build(Arc::clone(&self.build))
+            .with_modules(
+                self.modules
+                    .iter()
+                    .map(|(key, image)| (key.clone(), Arc::clone(image))),
+            );
+        let context = Context::new(
+            0,
+            self.stream.clone(),
+            Arc::new(generation),
+            DeviceRange::new(DevicePtr::from_address(self.region.address()), REGION),
+        );
+        // SAFETY: the region is the bench's allocation of `REGION` bytes, alive while it is.
+        unsafe {
+            platform::memset_d8(self.region.address(), 0xff, REGION, &self.stream).unwrap();
+        }
+        self.stream.synchronize().unwrap();
+
+        let capture =
+            platform::Capture::begin(&self.stream, platform::CaptureMode::Relaxed).unwrap();
+        let value = {
+            let _guard = context.enter();
+            forward()
+        };
+        let graph = capture.end().unwrap();
+        let value = value.unwrap_or_else(|error| panic!("the captured forward failed: {error}"));
+        graph.instantiate().unwrap().launch(&self.stream).unwrap();
+        self.stream.synchronize().unwrap();
+        value
+    }
+
     /// Compiles and loads every module `forward` names under a meta context that the bench lacks.
     fn prepare<T>(&mut self, forward: &impl Fn() -> nn::Result<T>) {
         let context = Context::meta(None);
