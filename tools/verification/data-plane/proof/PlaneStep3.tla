@@ -104,8 +104,14 @@ THEOREM StepFinish ==
   <1>11. TypeInv'
     <2>1. fkey' \in [Frames -> Keys \cup {NoKey}]
       BY <1>1, <1>7
+    <2>2. /\ DOMAIN content' = Frames /\ \A f \in Frames : DOMAIN content'[f] = Ranks
+          /\ \A f \in Frames : content'[f] = [j \in Ranks |-> content'[f][j]]
+      BY <1>1
+    <2>3. owner' \in [Frames -> Requests \cup {NONE}] /\ pins' \in [Frames -> SUBSET Requests]
+          /\ phase' \in [Requests -> Phases]
+      BY <1>1 DEF Phases
     <2> QED
-      BY <1>1, <2>1 DEF Phases
+      BY <1>1, <2>1, <2>2, <2>3 DEF TypeInv
   <1>12. RouteInv'
     <2> SUFFICES ASSUME NEW x \in Requests PROVE RouteOf(x)'
       BY DEF RouteInv
@@ -337,7 +343,14 @@ THEOREM StepRelease ==
   <1>5. \A x \in Requests : x # q => pstate'[x] = pstate[x]
     BY <1>1
   <1>6. TypeInv'
-    BY <1>1
+    <2>1. /\ DOMAIN content' = Frames /\ \A f \in Frames : DOMAIN content'[f] = Ranks
+          /\ \A f \in Frames : content'[f] = [j \in Ranks |-> content'[f][j]]
+      BY <1>1
+    <2>2. owner' \in [Frames -> Requests \cup {NONE}] /\ pins' \in [Frames -> SUBSET Requests]
+          /\ pstate' \in [Requests -> {"none", "computed", "released"}]
+      BY <1>1
+    <2> QED
+      BY <1>1, <2>1, <2>2 DEF TypeInv
   <1>7. RouteInv'
     <2> SUFFICES ASSUME NEW x \in Requests PROVE RouteOf(x)'
       BY DEF RouteInv
@@ -476,7 +489,14 @@ THEOREM StepAbort ==
   <1>4. \A x \in Requests : x # q => phase'[x] = phase[x]
     BY <1>1
   <1>5. TypeInv'
-    BY <1>1 DEF Phases
+    <2>1. /\ DOMAIN content' = Frames /\ \A f \in Frames : DOMAIN content'[f] = Ranks
+          /\ \A f \in Frames : content'[f] = [j \in Ranks |-> content'[f][j]]
+      BY <1>1
+    <2>2. owner' \in [Frames -> Requests \cup {NONE}] /\ pins' \in [Frames -> SUBSET Requests]
+          /\ phase' \in [Requests -> Phases]
+      BY <1>1 DEF Phases
+    <2> QED
+      BY <1>1, <2>1, <2>2 DEF TypeInv
   <1>6. RouteInv'
     <2> SUFFICES ASSUME NEW x \in Requests PROVE RouteOf(x)'
       BY DEF RouteInv

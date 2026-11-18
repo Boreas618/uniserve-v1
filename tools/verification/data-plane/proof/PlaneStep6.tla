@@ -578,7 +578,17 @@ THEOREM StepEnvironment ==
     <2>1. CASE \E r \in Replicas, x \in Roles : RoleSwitch(r, x)
       BY <2>1 DEF RoleSwitch, device, tiers, known, reqs, flight, IndInv, TypeInv
     <2>2. CASE \E r \in Replicas, s \in Seeds : EpochSwitch(r, s)
-      BY <2>2 DEF EpochSwitch, device, tiers, known, reqs, flight, IndInv, TypeInv
+      <3>1. PICK r \in Replicas, s \in Seeds : EpochSwitch(r, s)
+        BY <2>2
+      <3>2. seed' = [seed EXCEPT ![r] = s] /\ seed \in [Replicas -> Seeds]
+        BY <3>1 DEF EpochSwitch, IndInv, TypeInv
+      <3>3. seed' \in [Replicas -> Seeds]
+        BY <3>2
+      <3>4. /\ UNCHANGED <<content, fkey, owner, pins, lease, hkey, hcontent, store>>
+            /\ UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, df, via, fill, xfers, moves, misread>>
+        BY <3>1 DEF EpochSwitch, device, tiers, reqs, flight
+      <3> QED
+        BY <3>3, <3>4
     <2> QED
       BY <2>1, <2>2 DEF Environment
   <1> QED
