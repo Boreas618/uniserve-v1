@@ -1,4 +1,4 @@
-//! The schema of what a node's admin API answers beside the policy package: the fields of the
+//! The schema of what a node's admin API responds beside the policy package: the fields of the
 //! observation rows the leader daemon writes, which `/admin/query` reads, as their writers build
 //! them and their readers (an operator's tools, a harness) deserialize them.
 //!

@@ -10,7 +10,7 @@ description = "A controller: the prefill chunk halved when time per output token
 uniserve.workspace = true
 
 [dev-dependencies]
-# The base the unit tests answer the controller's reads of time series from.
+# The base the unit tests serve the controller's reads of time series from.
 uniserve-testing.workspace = true
 
 [lints]

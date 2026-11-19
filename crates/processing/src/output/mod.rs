@@ -6,7 +6,7 @@
 //! visible text by the delimiters of the family's reasoning format (`reasoning`), and an
 //! optional tool stage, which extracts tool calls from the visible text in the family's
 //! tool-call format (`tool`, over the format's parser in `tools`). Which parsers a response has
-//! is its family's chat profile, the deployment's choice to answer reasoning apart, and the
+//! is its family's chat profile, the deployment's choice to respond reasoning apart, and the
 //! tools the request lets the model call. Text a parser holds back as a possible partial
 //! delimiter is released by a later push or by [`Parser::finish`].
 //!

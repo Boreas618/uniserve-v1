@@ -1,4 +1,4 @@
-"""The Qwen3.6 model package answers chat requests with images.
+"""The Qwen3.6 model package responds chat requests with images.
 
 ``specs/design.md`` §6.2 and §14.2, stage 3.
 
@@ -13,10 +13,10 @@ coordinates.
 
 The chat requests hold images of several grids: one image, two images in one
 message, an image between two text parts, and an image a request before
-already sent, whose encoding the rank finds by its digest. Each greedy answer
+already sent, whose encoding the rank finds by its digest. Each greedy response
 of the package, with the tokens it ranks beside each token, is held to the
 native family's on the same GPU and buckets by vLLM's near-tie rule. Both
-deployments' answers are written to the case's directory (``answers.json``).
+deployments' responses are written to the case's directory (``responses.json``).
 """
 
 from __future__ import annotations
@@ -153,9 +153,9 @@ REQUESTS: tuple[list[dict[str, Any]], ...] = (
 )
 
 
-def _answers(base_url: str) -> list[Ranked]:
+def _responses(base_url: str) -> list[Ranked]:
     """Each request's greedy tokens with the tokens ranked beside them."""
-    answers = []
+    responses = []
     for content in REQUESTS:
         request = {
             "model": SERVED_MODEL,
@@ -166,8 +166,8 @@ def _answers(base_url: str) -> list[Ranked]:
             **chat.GREEDY,
             **chat.NO_THINKING,
         }
-        answers.append(chat.ranked_tokens(chat.complete(base_url, request)))
-    return answers
+        responses.append(chat.ranked_tokens(chat.complete(base_url, request)))
+    return responses
 
 
 def _dependencies(repository: Path) -> dict[str, Any]:
@@ -180,11 +180,11 @@ def _dependencies(repository: Path) -> dict[str, Any]:
     }
 
 
-def test_the_qwen36_package_answers_images_as_the_native_family(
+def test_the_qwen36_package_responds_images_as_the_native_family(
     deployments: Deployments, repository: Path
 ):
     with deployments.serve(OPTIONS, name="native") as server:
-        native = _answers(server.base_url)
+        native = _responses(server.base_url)
 
     with deployments.serve(
         OPTIONS,
@@ -192,12 +192,12 @@ def test_the_qwen36_package_answers_images_as_the_native_family(
         dependencies=_dependencies(repository),
         main=MAIN,
     ) as server:
-        answers = _answers(server.base_url)
+        responses = _responses(server.base_url)
         log = Path(server.log_path).read_text(errors="replace")
 
-    (deployments.directory / "answers.json").write_text(
+    (deployments.directory / "responses.json").write_text(
         json.dumps(
-            {"native": native, "package": answers}, default=sorted, indent=1
+            {"native": native, "package": responses}, default=sorted, indent=1
         )
     )
     # The rank served the package's model, built from the crate, and laid its
@@ -205,7 +205,7 @@ def test_the_qwen36_package_answers_images_as_the_native_family(
     assert SERVED in log
     assert ENCODER_OUTPUTS in log
     for index, (expected, actual) in enumerate(
-        zip(native, answers, strict=True)
+        zip(native, responses, strict=True)
     ):
-        assert expected, f"request {index}: the native family answered nothing"
+        assert expected, f"request {index}: the native family responded nothing"
         chat.assert_logprobs_close(expected, actual, f"request {index}")

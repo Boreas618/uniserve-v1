@@ -1,6 +1,6 @@
 //! What the sidecar writes and reads on Dynamo's planes, as Dynamo's own types state it
 //! (`lib/runtime` and `lib/llm` of `ai-dynamo/dynamo`): the records of its discovery, the
-//! request a frontend sends and the stream a worker answers with, the KV events and loads of its
+//! request a frontend sends and the stream a worker responds with, the KV events and loads of its
 //! event plane, and the key names of the planner's virtual connector.
 
 use serde::{Deserialize, Serialize};

@@ -59,7 +59,7 @@ pub enum Message {
     Tool {
         /// Its content.
         content: Content,
-        /// The call it answers.
+        /// The call it responds.
         tool_call_id: String,
     },
 }

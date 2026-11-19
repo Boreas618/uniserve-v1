@@ -17,7 +17,7 @@
 //!
 //! Two paddings are one word and they are two subjects. A **token** row the batch does not fill is a
 //! row of the batch's extent that has no route; a **permuted** row past an expert's last live one is
-//! padding inside a tile group, which [`SortArgs::total_padded_tokens`] counts. Neither count answers the
+//! padding inside a tile group, which [`SortArgs::total_padded_tokens`] counts. Neither count settles the
 //! other's question, and a page that reads one as the other is the shape of defect this crate keeps
 //! removing.
 

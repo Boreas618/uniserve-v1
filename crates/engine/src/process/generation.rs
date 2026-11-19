@@ -460,7 +460,7 @@ pub(crate) fn schedule(
 /// # Errors
 ///
 /// A peer whose preparation failed or did not end within its bound, the shadow pass's failure,
-/// or a peer's failure to answer.
+/// or a peer's failure to respond.
 pub(crate) fn compare(
     shadows: &[Arc<Mutex<Shadow>>],
     workers: &[Arc<Worker>],
@@ -506,14 +506,14 @@ pub(crate) fn uncompared(workers: &[Arc<Worker>]) -> Vec<String> {
 /// them within the update's tolerance. What a rank could not compare its worker states once the
 /// pass ended ([`uncompared`]).
 ///
-/// A pass answers once a batch of its scheduler ran, so an engine whose running requests run no
+/// A pass responds once a batch of its scheduler ran, so an engine whose running requests run no
 /// step within `bound` (`worker_config.compare_timeout`) compares nothing: the update is
 /// abandoned, naming the functions that changed (`changed`), rather than passed without the
 /// comparison.
 ///
 /// # Errors
 ///
-/// A call beyond the tolerance, a shadow batch that failed, or a pass not answered within
+/// A call beyond the tolerance, a shadow batch that failed, or a pass not responded to within
 /// `bound`; every pass is ended then.
 pub(crate) fn shadow(
     shadows: &[Arc<Mutex<Shadow>>],
@@ -542,7 +542,7 @@ pub(crate) fn shadow(
                 bound.as_secs()
             ),
             Err(RecvTimeoutError::Disconnected) => {
-                anyhow!("the shadow pass of scheduler {index} was ended unanswered")
+                anyhow!("the shadow pass of scheduler {index} was ended without a response")
             }
         };
         failure = Some(failed);
@@ -585,7 +585,7 @@ pub(crate) fn update_room(
     })?)
 }
 
-/// [`update_room`] of this process's ranks alone: what a peer answers.
+/// [`update_room`] of this process's ranks alone: what a peer responds.
 ///
 /// # Errors
 ///
@@ -974,7 +974,7 @@ pub(crate) fn rollback(
 
 /// Gives back what was prepared of generation `generation`, which never served (a `Rollback`
 /// before the switch, or a preparation that failed or was abandoned): every scheduler's shadow
-/// pass ends unanswered, every worker releases the generation's graphs, its runners' shapes and
+/// pass ends without a response, every worker releases the generation's graphs, its runners' shapes and
 /// the kernels only they held, and `binding` the regions the shapes mapped. The policy was only
 /// tried, and nothing of it is held.
 ///

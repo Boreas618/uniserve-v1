@@ -408,7 +408,7 @@ impl ClaimHolder {
                         "an epoch's weights moved to host storage"
                     );
                 }
-                // The refusal is the answer's: the update records it in its status
+                // The refusal is the response's: the update records it in its status
                 // (`host_refused`), and the epoch's weights stay where they are.
                 Err(error) => {
                     tracing::warn!(deployment, epoch, %error, "an epoch's weights stay on the GPUs");

@@ -553,8 +553,8 @@ impl Allocator {
     /// refuses the new total — every pool this call had already brought back is
     /// suspended again before the error, which names the pool that refused and
     /// carries its cause, so a standby is either fully promoted or fully parked.
-    /// [`Self::mapped_bytes`] answers for every pool after a failed restore what
-    /// it answered before the call, and each block keeps its saved contents; a
+    /// [`Self::mapped_bytes`] returns for every pool after a failed restore what
+    /// it returned before the call, and each block keeps its saved contents; a
     /// caller may therefore retry the restore once the condition that refused it
     /// has passed.
     ///

@@ -60,7 +60,7 @@ fn cubin_metadata_reads_triton_fields_and_skips_what_it_does_not_need() {
 }
 
 #[test]
-fn cubin_metadata_answers_an_integer_definition_and_refuses_any_other_by_name() {
+fn cubin_metadata_returns_an_integer_definition_and_refuses_any_other_by_name() {
     let metadata = CubinMetadata::parse(TRITON_RECORD.as_bytes()).unwrap();
     assert_eq!(metadata.integer("BLOCK").unwrap(), 2048);
 

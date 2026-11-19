@@ -17,7 +17,7 @@
 //! A continuation (it names a lend or tokens it generated) is asked once, as a waiting request
 //! that generated them: it is computed where it is admitted.
 //!
-//! What the base answers a schedule from on this path: a group's running requests are the
+//! What the base serves a schedule from on this path: a group's running requests are the
 //! scheduler's requests in flight (each with nothing pending, so a schedule counts them and
 //! schedules none of them); its free positions are the device pages its scheduler last reported
 //! free, unbounded before its first report; `group.hit(request)` is the leading pages of the
@@ -25,7 +25,7 @@
 //! per scheduler as SGLang's cache-aware router keeps one per worker ([`Prefixes`]): it may lag
 //! the device cache, which costs only reuse.
 //!
-//! The leader holds every answer to the interface as an engine does: a batch names a group of the
+//! The leader holds every response to the interface as an engine does: a batch names a group of the
 //! queue, a request appears once per call and is one the queue lists, a work computes 1 to
 //! `pending()` tokens, the running work stays within the budget; a refused value, a trap or
 //! exhausted fuel is the schedule's fault. The leader then logs it, loads the module again, and
@@ -79,9 +79,9 @@ struct Fields {
     pending: u32,
 }
 
-/// What the registry's host answers a call from.
+/// The inputs the registry's host serves a call from.
 #[derive(Debug, Default)]
-struct Answers {
+struct Inputs {
     fields: HashMap<u64, Fields>,
     options: Vec<u8>,
     /// By group, the positions of the routed request's prompt the group holds.
@@ -92,12 +92,12 @@ struct Answers {
 
 /// The registry's host on the leader's request path.
 #[derive(Clone, Debug, Default)]
-struct Host(Arc<Mutex<Answers>>);
+struct Host(Arc<Mutex<Inputs>>);
 
 impl registry::Host for Host {
     fn request_field(&mut self, request: u64, field: u32) -> u64 {
-        let answers = lock(&self.0);
-        let Some(fields) = answers.fields.get(&request) else {
+        let inputs = lock(&self.0);
+        let Some(fields) = inputs.fields.get(&request) else {
             return 0;
         };
         match field {
@@ -115,11 +115,11 @@ impl registry::Host for Host {
     }
 
     fn group_hit(&mut self, group: u32, request: u64) -> u32 {
-        let answers = lock(&self.0);
-        if answers.request != request {
+        let inputs = lock(&self.0);
+        if inputs.request != request {
             return 0;
         }
-        answers.hits.get(group as usize).copied().unwrap_or(0)
+        inputs.hits.get(group as usize).copied().unwrap_or(0)
     }
 }
 
@@ -291,11 +291,11 @@ impl Routes {
     ) -> Result<Option<usize>, String> {
         // Every request in flight on a group is listed with nothing pending; their identities
         // are counted down from the top, below every request id the daemon gives out.
-        let mut answers = Answers {
+        let mut inputs = Inputs {
             options: uniserve::abi::encode(&options(config)).unwrap_or_default(),
             hits: hits.to_vec(),
             request: id,
-            ..Answers::default()
+            ..Inputs::default()
         };
         let mut placeholder = u64::MAX;
         let mut running = Vec::new();
@@ -303,7 +303,7 @@ impl Routes {
         for (index, slot) in slots.iter().enumerate() {
             let mut held_here = Vec::new();
             for _ in 0..slot.running {
-                answers.fields.insert(placeholder, Fields::default());
+                inputs.fields.insert(placeholder, Fields::default());
                 held_here.push(View::new(ViewId(placeholder), Some(index)));
                 running.push(View::new(ViewId(placeholder), Some(index)));
                 placeholder -= 1;
@@ -316,7 +316,7 @@ impl Routes {
                 .map_or(u32::MAX, |free| u32::try_from(free).unwrap_or(u32::MAX));
             groups.push(Group::new(index, free, held_here));
         }
-        answers.fields.insert(id, fields);
+        inputs.fields.insert(id, fields);
 
         let waiting = match held {
             None => vec![View::new(ViewId(id), None)],
@@ -327,7 +327,7 @@ impl Routes {
         };
         let queue = Queue::new(running, waiting, groups, Moment::from_nanos(now()));
         let budget = budget(config);
-        *lock(&self.host.0) = answers;
+        *lock(&self.host.0) = inputs;
 
         let batches: Vec<Batch> = served
             .registry

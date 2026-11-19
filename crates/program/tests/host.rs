@@ -1,6 +1,6 @@
 //! The program host runs a real program: the crate under `tests/programs`, compiled to
 //! `wasm32-unknown-unknown` by the cargo that built this test, a KV program (`kv`), with a test
-//! embedder answering its host function.
+//! embedder responding to its host function.
 #![cfg(test)]
 
 use std::collections::BTreeMap;
@@ -68,7 +68,7 @@ const BUDGET: Budget = Budget {
     memory: 64 << 20,
 };
 
-/// An embedder that answers only `uniserve.log`: a Storage Server.
+/// An embedder that responds only `uniserve.log`: a Storage Server.
 #[derive(Clone, Default)]
 struct Logger {
     logs: Arc<Mutex<Vec<(Level, String)>>>,
@@ -85,20 +85,17 @@ impl Host for Logger {
 fn a_module_states_its_kind() {
     let version = scheduling::program::INTERFACE_VERSION;
     assert_eq!(program::kind(&wasm("kv")), Ok((Kind::Kv, version)));
-    assert_eq!(
-        Module::<Logger>::new(&wasm("kv")).unwrap().kind(),
-        Kind::Kv
-    );
+    assert_eq!(Module::<Logger>::new(&wasm("kv")).unwrap().kind(), Kind::Kv);
 
     // A module of no kind is no program.
     let error = program::kind(b"\0asm\x01\0\0\0").err();
     assert!(matches!(error, Some(Error::Load(_))), "{error:?}");
 }
 
-/// The KV program answers both hooks of one instance: a handoff's path, and the tiering
+/// The KV program responds to both hooks of one instance: a handoff's path, and the tiering
 /// hook's demotions.
 #[test]
-fn a_kv_program_answers_both_hooks() {
+fn a_kv_program_responds_to_both_hooks() {
     let module = Module::<Logger>::new(&wasm("kv")).unwrap();
     let mut kv = Instance::new(
         &module,

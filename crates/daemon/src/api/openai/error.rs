@@ -83,7 +83,7 @@ pub enum ApiError {
         /// Human-readable admission failure.
         message: String,
     },
-    /// The server did not answer within its request timeout.
+    /// The server did not respond within its request timeout.
     Timeout {
         /// Human-readable description of the expired timeout.
         message: String,
@@ -227,7 +227,7 @@ impl From<ServeError> for ApiError {
             ServeError::ImageInput { ref source, .. } => {
                 Self::invalid_request(format!("{error}: {source}"), None)
             }
-            // A parameter the request states wrongly answers in its own words, naming it.
+            // A parameter the request states wrongly responds in its own words, naming it.
             ServeError::Tokenize {
                 source: TokenizeError::InvalidParameter { param, message },
                 ..

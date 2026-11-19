@@ -107,7 +107,7 @@ bool staged(const uniserve_conv_call& call) {
 /// The alignment every tensor of this program is passed to cuDNN with.
 ///
 /// cuDNN 9 requires a tensor's byte alignment to be stated before its graph is finalized, and
-/// answers a missing one with the attribute number rather than a sentence. The buffers are the
+/// reports a missing one with the attribute number rather than a sentence. The buffers are the
 /// caller's: the exchange's and the arena's allocations are at least this aligned (the arena pads
 /// every tensor to `ALIGNMENT`), so 16 is a statement about the allocation and not a request.
 constexpr int64_t kTensorByteAlignment = 16;
@@ -122,7 +122,7 @@ constexpr int64_t kUidY = 2;
 // The spatial axes `ops`'s call structure carries for every convolution.
 constexpr int32_t kSpatial = 3;
 
-/// Writes `message` into an entry's error buffer and answers its status.
+/// Writes `message` into an entry's error buffer and returns its status.
 int32_t refuse(char* error, const char* message) {
   std::snprintf(error, UNISERVE_MESSAGE, "%s", message);
   return 1;
@@ -392,17 +392,17 @@ Executable executable_of(const uniserve_conv_call& call, const std::string& key,
 
   // One list of engine configurations for the graph, asked of a heuristic descriptor of `mode`
   // made for it: an attribute cannot be reset once a descriptor is finalized, so each list has its
-  // own. Fills `configs` with configurations the caller releases and `answered` with whether
-  // cuDNN answered the query, and answers false when the heuristic descriptor cannot be built.
+  // own. Fills `configs` with configurations the caller releases and `responded` with whether
+  // cuDNN responded to the query, and returns false when the heuristic descriptor cannot be built.
   //
   // **A list longer than the array is a query cuDNN refuses, and a refused query reads exactly like
   // an empty one.** The count is asked for separately - zero elements, no array - and the array is
-  // sized from the answer, so the list is readable whatever its length. The cap keeps a library that
+  // sized from the result, so the list is readable whatever its length. The cap keeps a library that
   // reports nonsense from taking the process with it. The results are written into descriptors the
   // caller made: an array of null pointers is refused entry by entry, and the list then reads as
   // empty. The configurations do not refer to the heuristic, which is released here.
   auto list_of = [&](cudnnBackendHeurMode_t mode, std::vector<cudnnBackendDescriptor_t>* configs,
-                     bool* answered) {
+                     bool* responded) {
     cudnnBackendDescriptor_t heuristic = nullptr;
     const bool asked =
         make(CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR, &heuristic) &&
@@ -414,7 +414,7 @@ Executable executable_of(const uniserve_conv_call& call, const std::string& key,
             &properties) &&
         set(heuristic, CUDNN_ATTR_ENGINEHEUR_MODE, CUDNN_TYPE_HEUR_MODE, 1, &mode) &&
         finalize(heuristic, "the heuristic");
-    *answered = false;
+    *responded = false;
     configs->clear();
     if (asked) {
       int64_t needed = 0;
@@ -434,13 +434,13 @@ Executable executable_of(const uniserve_conv_call& call, const std::string& key,
         }
       }
       int64_t count = 0;
-      *answered = cudnnBackendGetAttribute(heuristic, CUDNN_ATTR_ENGINEHEUR_RESULTS,
+      *responded = cudnnBackendGetAttribute(heuristic, CUDNN_ATTR_ENGINEHEUR_RESULTS,
                                            CUDNN_TYPE_BACKEND_DESCRIPTOR, room, &count,
                                            configs->data()) == CUDNN_STATUS_SUCCESS;
-      // A refused query may have written some of its array, and an answered one fills only its
+      // A refused query may have written some of its array, and one that responded fills only its
       // count: the rest are configurations only this function can release.
       const size_t kept =
-          *answered && count > 0 ? static_cast<size_t>(count < room ? count : room) : 0;
+          *responded && count > 0 ? static_cast<size_t>(count < room ? count : room) : 0;
       for (size_t at = kept; at < configs->size(); ++at) {
         if ((*configs)[at] != nullptr) {
           cudnnBackendDestroyDescriptor((*configs)[at]);
@@ -501,21 +501,21 @@ Executable executable_of(const uniserve_conv_call& call, const std::string& key,
   //
   // What each list said when neither holds an engine the call may take: a query cuDNN refused, an
   // empty list and a list of engines the call's numerics forbid have different cures, so the
-  // refusal names each list's answer.
+  // refusal names each list's result.
   const cudnnBackendHeurMode_t modes[2] = {CUDNN_HEUR_MODE_A, CUDNN_HEUR_MODE_FALLBACK};
   const char* said[2] = {"unasked", "unasked"};
   std::vector<cudnnBackendDescriptor_t> configs;
   int64_t take = -1;
   for (int32_t list = 0; built && list < 2 && take < 0; ++list) {
-    bool answered = false;
-    built = list_of(modes[list], &configs, &answered);
+    bool responded = false;
+    built = list_of(modes[list], &configs, &responded);
     for (int64_t at = 0; at < static_cast<int64_t>(configs.size()) && take < 0; ++at) {
       if (keeps_numerics(configs[at])) {
         take = at;
       }
     }
     if (take < 0) {
-      said[list] = !answered         ? "unanswered"
+      said[list] = !responded        ? "no response"
                    : configs.empty() ? "no engine"
                                      : "only engines whose numerics the call forbids";
       for (cudnnBackendDescriptor_t config : configs) {
@@ -526,7 +526,7 @@ Executable executable_of(const uniserve_conv_call& call, const std::string& key,
   }
 
   if (built && take < 0) {
-    // **The geometry is checked here, before the library is blamed.** cuDNN answers an implied
+    // **The geometry is checked here, before the library is blamed.** cuDNN returns an implied
     // output shape that disagrees with the stated one with no engines at all, not with a geometry
     // error, so a graph whose arithmetic is wrong reads exactly like a shape the library cannot
     // serve. The forward's axis is `(in + 2p - d(k-1) - 1)/s + 1` and the backward-data pass's is
@@ -544,7 +544,7 @@ Executable executable_of(const uniserve_conv_call& call, const std::string& key,
                                  : (source + spread - window) / step + 1;
       agrees = agrees && implied[axis] == y_dims[axis + 2];
     }
-    // **The graph travels with the refusal.** An empty engine list is an answer about one exact
+    // **The graph travels with the refusal.** An empty engine list is a result about one exact
     // request: these dims, these strides, this geometry, this element type and this permission.
     // A reader given only the sentence has to guess which of them cuDNN would not take - and the
     // caller of this operator cannot see them at all, because the descriptor carries no geometry.
@@ -552,8 +552,8 @@ Executable executable_of(const uniserve_conv_call& call, const std::string& key,
     std::snprintf(
         why, sizeof(why),
         // The things that decide the cure come first, so that a message truncated by its own room
-        // still says what each list answered and whether the geometry agrees: `heuristic` and
-        // `fallback` are the lists' answers, and `geometry` compares the stated output with the
+        // still says what each list responded and whether the geometry agrees: `heuristic` and
+        // `fallback` are the lists' results, and `geometry` compares the stated output with the
         // one the input, weight and geometry imply. The graph follows, because a reader with only
         // the verdict has to guess which shape cuDNN would not take.
         "cuDNN proposes no engine for this convolution: %s, heuristic %s, fallback %s, geometry "

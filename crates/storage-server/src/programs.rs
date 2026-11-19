@@ -4,7 +4,7 @@
 //!
 //! - **Handoff**, on the decode side's server, for every prefill-to-decode handoff
 //!   ([`Request::Handoff`](::storage::protocol::Request::Handoff)): the program chooses how the
-//!   full pages reach the decode replica. The answer is local, a call into the instance on the
+//!   full pages reach the decode replica. The response is local, a call into the instance on the
 //!   server's own thread, so the handoff's critical path takes no network hop.
 //! - **Tiering**, every period on the leader node's server
 //!   ([`KvProgram::tiering`]): the program reads the cluster directory, which that server holds

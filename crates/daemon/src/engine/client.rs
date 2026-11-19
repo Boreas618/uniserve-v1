@@ -189,7 +189,7 @@ struct Shared {
     drained: tokio::sync::Notify,
     state: watch::Sender<EngineState>,
     next_id: AtomicU64,
-    /// The engine commands awaiting their answer, by identity.
+    /// The engine commands awaiting their response, by identity.
     responses: Mutex<HashMap<u64, Responder>>,
     /// The epoch the engine executes, which its statistics are recorded
     /// under.
@@ -200,7 +200,7 @@ struct Shared {
 /// command failed.
 type Responder = oneshot::Sender<Result<Response, String>>;
 
-/// What the engine responded to a command with: the reports of an `Operated` answer, `None` for
+/// What the engine responded to a command with: the reports of an `Operated` response, `None` for
 /// a command that reports nothing.
 type Response = Option<wire::operated::Reports>;
 
@@ -388,7 +388,7 @@ impl EngineClient {
         self
     }
 
-    /// The version of the engine interface the engine speaks, when its hello was answered here.
+    /// The version of the engine interface the engine speaks, when its hello was responded to here.
     pub fn interface(&self) -> Option<u32> {
         self.interface
     }
@@ -760,7 +760,7 @@ impl EngineClient {
         }
     }
 
-    /// Runs the prepared expert copies beside the batches, and answers once every rank's
+    /// Runs the prepared expert copies beside the batches, and responds once every rank's
     /// completed.
     ///
     /// # Errors
@@ -867,7 +867,7 @@ impl EngineClient {
 
     /// The spans every process of the engine keeps in its rings that ended at or after `since`
     /// (nanoseconds since the Unix epoch), each as its process named it, with the epoch the
-    /// engine executes, which qualifies their batch ids. The engine answers each `ReadSpans` with
+    /// engine executes, which qualifies their batch ids. The engine responds to each `ReadSpans` with
     /// one page of them (`service::span::page`), which fits a message, and the read asks for
     /// pages until the last.
     ///
@@ -1093,10 +1093,10 @@ impl Drop for EngineClient {
     }
 }
 
-/// Why an answer to `command` that carries `reports` of another kind is refused: the engine
-/// answered another command under its identity.
+/// Why a response to `command` that carries `reports` of another kind is refused: the engine
+/// responded another command under its identity.
 fn unexpected(command: &str, reports: Response) -> String {
-    format!("the engine answered {command} with {reports:?}")
+    format!("the engine responded {command} with {reports:?}")
 }
 
 /// Files the engine's frames until its connection closes, then ends every
@@ -1246,7 +1246,7 @@ fn read_frames(mut reader: Connection, shared: &Shared, stats: &StatsSink) {
     if !matches!(*shared.state.borrow(), EngineState::Failed(_)) {
         shared.state.send_replace(EngineState::Stopped);
     }
-    // A command the lost engine did not answer fails.
+    // A command the lost engine did not respond fails.
     lock(&shared.responses).clear();
     // Every request still in flight leaves with the lost engine as
     // migratable: the daemon submits one that resumes from its generated
@@ -1543,7 +1543,7 @@ mod tests {
         .into()
     }
 
-    /// An engine that answers each token request with as many tokens as it may generate and a
+    /// An engine that responds to each token request with as many tokens as it may generate and a
     /// finish.
     fn generating() -> (EngineClient, ScriptedEngine) {
         scripted_client(1, |arrival| match arrival {

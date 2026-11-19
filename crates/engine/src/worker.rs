@@ -288,7 +288,7 @@ pub(crate) enum Job {
         /// The shadow batch's number, as a batch's.
         sequence: u64,
     },
-    /// Map `completion`, the buffer pool's answer to `request` numbered `id`, into the rank's
+    /// Map `completion`, the buffer pool's response to `request` numbered `id`, into the rank's
     /// device block tables under `slot` ([`BlockTables::map`]).
     Map {
         slot: u32,
@@ -746,7 +746,7 @@ impl Worker {
         })
     }
 
-    /// Submits the map of `completion`, the buffer pool's answer to `request` numbered `id`, into
+    /// Submits the map of `completion`, the buffer pool's response to `request` numbered `id`, into
     /// the rank's device block tables under `slot` ([`BlockTables::map`]): every job submitted
     /// after it sees what it gives. The submission fails when the tables refuse the pair.
     ///

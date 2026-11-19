@@ -12,7 +12,7 @@
 //! - [`report`]: the schedulers' statistics an engine reports to its daemon.
 //! - [`module`]: the package revisions an epoch fills its operators with, the phases
 //!   and slots they fill, and the operators a build has.
-//! - [`admin`]: the fields of the observation rows a node's admin API answers, JSON, which
+//! - [`admin`]: the fields of the observation rows a node's admin API responds, JSON, which
 //!   the daemon writes and its clients (an operator's tools, a harness) read.
 //!
 //! Each connection opens with a hello exchange in which the peer states the

@@ -1,7 +1,7 @@
 """What the end-to-end cases ask a deployment's client API, and how they
-read its answers.
+read its responses.
 
-One helper per question, shared by every case: a streamed answer's events,
+One helper per question, shared by every case: a streamed response's events,
 and the deployment layouts a case's packages state. What a deployment
 measures is read through its admin socket (:mod:`uniserve_testing.admin`).
 """  # noqa: D205
@@ -21,11 +21,11 @@ def post_sse(
     payload: dict[str, Any],
     timeout_s: float = 600.0,
 ) -> list[dict[str, Any]]:
-    """Every event of the streamed answer to `payload` at `endpoint`, each
+    """Every event of the streamed response to `payload` at `endpoint`, each
     the JSON value of its ``data`` lines, and ``{"type": "sse_done"}`` for the
     ``[DONE]`` that ends an OpenAI stream.
 
-    The answer is read as Server-Sent Events: an event's ``data:`` lines are
+    The response is read as Server-Sent Events: an event's ``data:`` lines are
     joined by newlines (a single space after the colon dropped) and a blank
     line, or the end of the stream, dispatches it; comments and other fields
     are ignored.

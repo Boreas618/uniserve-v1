@@ -144,7 +144,7 @@ fn replay_all(traces: &Path, states: Option<&Path>) -> Result<(), String> {
             file.flush().map_err(|error| format!("{name}: {error}"))?;
         }
         println!(
-            "replayed {name}: {} inputs ({} requests), every completion and answer equal, every check and the region condition clean",
+            "replayed {name}: {} inputs ({} requests), every completion and respond equal, every check and the region condition clean",
             replayed, requests
         );
     }

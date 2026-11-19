@@ -1108,7 +1108,7 @@ fn mapping(
     (route, workers, sequences)
 }
 
-/// Maps `completion`, the answer to `request` numbered `id`, into every rank of `GROUP` under
+/// Maps `completion`, the response to `request` numbered `id`, into every rank of `GROUP` under
 /// `slot`, and waits for it.
 fn map(route: &Route, slot: u32, id: u64, request: Request, completion: Completion) {
     returned_by(
@@ -1392,7 +1392,7 @@ fn a_copy_given_up_before_a_batch_started_it_never_runs_and_returns_no_finish() 
     );
 }
 
-/// Maps, on every rank of `route`'s group, the `Copy` that answers request `id`: a store to the
+/// Maps, on every rank of `route`'s group, the `Copy` that responds to request `id`: a store to the
 /// host of one block of `units` units in region `from`.
 fn store(route: &Route, id: u64, from: u8, units: u32) {
     let key = storage::Key([id as u8; 32]);
@@ -1815,7 +1815,7 @@ fn a_group_s_ranks_on_another_host_take_its_jobs_and_state_what_they_ended() {
     );
 
     // A batch of a phase the peer's ranks do not serve, which the group's ranks of another
-    // process would, takes its number there and answers no call.
+    // process would, takes its number there and responds to no call.
     let passed = output_of(&node.submit(batch(3, UNSERVED, 2)).unwrap());
     assert!(passed.calls.is_empty());
 

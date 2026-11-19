@@ -60,9 +60,9 @@ pub enum VideoStreamError {
 impl VideoStreamError {
     /// Returns the stable machine-readable code of this error.
     ///
-    /// A rejection has the code of the OpenAI error it answers as
+    /// A rejection has the code of the OpenAI error it responds as
     /// (`invalid_request_error` or `server_overloaded`), so a job reports the
-    /// code the synchronous route answers the same rejection with.
+    /// code the synchronous route responds to the same rejection with.
     pub fn code(&self) -> &'static str {
         match self {
             Self::Rejected {

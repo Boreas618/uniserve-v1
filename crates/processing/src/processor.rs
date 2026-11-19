@@ -52,7 +52,7 @@ struct Chat {
     /// The family's image processor, bound to the checkpoint's processor files; `None` for a
     /// family that serves text alone.
     images: Option<Box<dyn ImageProcessor>>,
-    /// Whether the deployment answers reasoning apart from content.
+    /// Whether the deployment responds reasoning apart from content.
     reasoning: bool,
     /// The family's reasoning delimiters with their ids, or why the vocabulary lacks one; `None`
     /// for a family that delimits no reasoning.

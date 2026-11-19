@@ -700,7 +700,7 @@ fn nccl_type(dtype: DType) -> Option<DataType> {
         DType::F64 => DataType::Float64,
         DType::BF16 => DataType::Bfloat16,
         DType::F8E4M3 => DataType::Float8e4m3,
-        // NCCL has no 16-bit integer reduction: a silent fallback would be a wrong answer, so a
+        // NCCL has no 16-bit integer reduction: a silent fallback would be a wrong result, so a
         // PCM sample travels as bytes and never as a collective's element.
         DType::I16 => return None,
         // Neither a packed element nor one the tensor library adds is a collective's element.

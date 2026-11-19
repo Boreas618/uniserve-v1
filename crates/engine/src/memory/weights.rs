@@ -228,7 +228,7 @@ pub struct WeightStore {
     /// The stream the store's copies run on, beside the streams the rank serves on.
     stream: Stream,
     /// Whom a publication the GPU's quota refuses asks for room: a starting rank's start, which
-    /// the epoch serving beside it answers. `None` for a store whose refused publication fails.
+    /// the epoch serving beside it responds. `None` for a store whose refused publication fails.
     room: Option<Arc<dyn RoomAsk>>,
     state: Mutex<State>,
 }

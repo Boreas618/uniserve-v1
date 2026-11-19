@@ -1,4 +1,4 @@
-//! The host functions: what the embedder answers ([`Host`]) and how a module's calls of
+//! The host functions: what the embedder responds ([`Host`]) and how a module's calls of
 //! `uniserve.*` reach it.
 
 use scheduling::program::{IMPORTS, Level, PANIC, name};
@@ -7,7 +7,7 @@ use wasmtime::{Caller, Extern, Linker};
 use crate::Error;
 use crate::instance::{Context, Fault};
 
-/// The embedder of a program: what answers `uniserve.log`, which every program may call.
+/// The embedder of a program: what responses `uniserve.log`, which every program may call.
 ///
 /// The host calls it on the thread that calls the program, during the call.
 pub trait Host: Send + 'static {

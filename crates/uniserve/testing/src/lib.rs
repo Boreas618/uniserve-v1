@@ -169,7 +169,7 @@ impl Base {
         Queue::new(running, waiting, groups, Instant::from_nanos(self.now))
     }
 
-    /// Runs `call`, a call of the base into a package, with this base answering the package's
+    /// Runs `call`, a call of the base into a package, with this base serving the package's
     /// calls to it.
     pub fn run<R>(&mut self, call: impl FnOnce() -> R) -> R {
         native::enter(self, call)

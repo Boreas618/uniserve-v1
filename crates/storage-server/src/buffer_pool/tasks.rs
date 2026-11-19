@@ -4,7 +4,7 @@
 //! the host tier, a put writes host copies to the remote store.
 //!
 //! A task is the copies of one request. They hold their blocks until the
-//! task has ended (R9), whatever became of the request: answered at its
+//! task has ended (R9), whatever became of the request: responded at its
 //! deadline, its owner detached, its session closed. The buffer pool lists
 //! the tasks to start and to stop; whoever runs them reports each key done
 //! and the task's end.
@@ -171,7 +171,7 @@ impl BufferPool {
     /// block allocated over regions of several memories is the memory of
     /// `from` itself (A9). R8: an epoch on trial replicates no shared block
     /// another epoch may use. R5: a memory that holds the block is no target;
-    /// when none is left the request is answered at once. Otherwise a run is taken in the
+    /// when none is left the request is responded to at once. Otherwise a run is taken in the
     /// group's receiving region of each target memory in which the block has
     /// none, all or none (`Full` changes nothing), and the crossing waits for
     /// its stamps holding the block (R3), as a `Release` of the entry would.
@@ -287,8 +287,8 @@ impl BufferPool {
         }
 
         block.valid.set(valid);
-        // The keys evicted for the runs taken, which the answer names (SD §4.5): the
-        // crossing owes them until it is answered.
+        // The keys evicted for the runs taken, which the response names (SD §4.5): the
+        // crossing owes them until it is responded to.
         let mut evicted = Vec::new();
         if !taken.is_empty() {
             // The block's units are counted again with its new runs.
@@ -307,7 +307,7 @@ impl BufferPool {
             let runs = self.read_runs(client, group, class, &block);
             return Ok(Some(Completion::Replicated { runs, evicted }));
         }
-        self.answers.insert((queue, id), evicted);
+        self.responses.insert((queue, id), evicted);
 
         // The crossing holds the block while it waits, as a release does.
         self.touch(&block);
@@ -330,11 +330,11 @@ impl BufferPool {
     /// batch in flight writes its block. It waits while a load, a transfer
     /// or another crossing fills a memory the group reads the class in.
     /// Then, when the owner no longer holds the block at its position, it
-    /// lets go of the block and is answered `Failed`; when every memory the
+    /// lets go of the block and is responded to with `Failed`; when every memory the
     /// group reads the class in holds the block, `Replicated` (R5);
     /// otherwise a task of the Transfer Server starts that copies the block
     /// into each memory that lacks it, holding the block until it ends (R9).
-    /// The keys its take evicted (`answers`) are named by its `Replicated`.
+    /// The keys its take evicted (`responds`) are named by its `Replicated`.
     /// Returns the crossing when it must wait.
     pub(super) fn cross(&mut self, work: Deferred) -> Option<Deferred> {
         let Deferred::Replicate {
@@ -375,7 +375,7 @@ impl BufferPool {
             .is_some_and(|held| Rc::ptr_eq(held.block(), &block));
         let targets = block.valid.get().lacking(reading);
         if !held || targets.is_empty() {
-            let evicted = self.answers.remove(&(queue, request)).unwrap_or_default();
+            let evicted = self.responses.remove(&(queue, request)).unwrap_or_default();
             let completion = if held {
                 Completion::Replicated {
                     runs: self.read_runs(client, to, class, &block),
@@ -412,13 +412,13 @@ impl BufferPool {
         // The task's copies hold the block from now on, and the task owes the keys its take
         // evicted.
         self.reclaim(block);
-        self.answers.entry((queue, request)).or_default();
+        self.responses.entry((queue, request)).or_default();
         self.started.push((queue, request));
         None
     }
 
     /// A crossing's task ended (A5). When it copied everything, every memory
-    /// it wrote holds the block, whatever became of its owner; the answer is
+    /// it wrote holds the block, whatever became of its owner; the response is
     /// the block's runs the group reads the class in, with `evicted`, the
     /// keys its take evicted, while the owner still holds the block at its
     /// position, and `Failed` otherwise.
@@ -474,7 +474,7 @@ impl BufferPool {
     /// `Store` to the host takes them, from the free units and then by
     /// evicting in the queue pair's order of the host region, for as many of
     /// the keys to bring as fit; the host copies of the keys found are not
-    /// evicted for them. The answer lists the keys evicted.
+    /// evicted for them. The response lists the keys evicted.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prefetch(
         &mut self,
@@ -564,13 +564,13 @@ impl BufferPool {
         }
 
         self.hold_copies((queue, id), copies);
-        self.answers.insert((queue, id), found);
+        self.responses.insert((queue, id), found);
         self.evictions.insert((queue, id), evicted);
         self.started.push((queue, id));
         Ok(None)
     }
 
-    /// The answer to the prefetch `task`, which found `found` leading keys:
+    /// The response to the prefetch `task`, which found `found` leading keys:
     /// with the keys it evicted for its blocks.
     fn prefetched(&mut self, task: (QueueId, RequestId), found: u32) -> Completion {
         Completion::Prefetched {
@@ -618,7 +618,7 @@ impl BufferPool {
         }
 
         self.hold_copies((queue, id), copies);
-        self.answers.insert((queue, id), Vec::new());
+        self.responses.insert((queue, id), Vec::new());
         self.started.push((queue, id));
         Ok(None)
     }
@@ -626,7 +626,7 @@ impl BufferPool {
     /// The next key of a prefetch or of a put is done: its host block holds
     /// `tokens` tokens read from a source that held the block throughout,
     /// or the remote store acknowledged its copy. The task's request is
-    /// answered when its last key is done.
+    /// responded when its last key is done.
     pub fn done(&mut self, task: (QueueId, RequestId), tokens: u16) {
         let Some(copies) = self.copies.get_mut(&task) else {
             return;
@@ -647,8 +647,8 @@ impl BufferPool {
             return;
         };
 
-        // A task answered at its deadline caches nothing more.
-        if self.answers.contains_key(&task) {
+        // A task responded at its deadline caches nothing more.
+        if self.responses.contains_key(&task) {
             let class = copy.write.class;
             // A prefetched copy is taken as written in the encoding of the class the prefetch
             // names, with that class; a session that no longer states the class caches nothing
@@ -709,7 +709,7 @@ impl BufferPool {
                     }
                 },
             };
-            if let Some(keys) = self.answers.get_mut(&task).filter(|_| done) {
+            if let Some(keys) = self.responses.get_mut(&task).filter(|_| done) {
                 keys.push(key);
             }
         }
@@ -717,7 +717,7 @@ impl BufferPool {
 
         if last {
             self.copies.remove(&task);
-            if let Some(keys) = self.answers.remove(&task) {
+            if let Some(keys) = self.responses.remove(&task) {
                 let completion = if remote {
                     Completion::Stored { keys }
                 } else {
@@ -736,7 +736,7 @@ impl BufferPool {
         let Some(copies) = self.copies.remove(&task) else {
             return;
         };
-        let answer = self.answers.remove(&task);
+        let response = self.responses.remove(&task);
         let completion = match copies.first().map(|copy| copy.to) {
             // An import, of pages or of none.
             _ if self.imports.contains_key(&task) => {
@@ -744,7 +744,7 @@ impl BufferPool {
                 if let Some(trace) = self.traces.remove(&task) {
                     service::span::end(Stage::Handoff, trace);
                 }
-                answer.and(completion)
+                response.and(completion)
             }
             Some(Target::Memory {
                 owner,
@@ -753,18 +753,18 @@ impl BufferPool {
                 group,
                 ..
             }) => {
-                // A crossing answered at its deadline still makes valid what it copied.
-                let evicted = answer.clone().unwrap_or_default();
+                // A crossing responded at its deadline still makes valid what it copied.
+                let evicted = response.clone().unwrap_or_default();
                 let replicated = (owner, class, at);
                 let completion =
                     self.replicated(task.0.0, &copies, replicated, (group, evicted), ok);
-                answer.map(|_| completion)
+                response.map(|_| completion)
             }
             Some(Target::Entry { remote: true, .. }) => {
-                answer.map(|keys| Completion::Stored { keys })
+                response.map(|keys| Completion::Stored { keys })
             }
             Some(Target::Entry { remote: false, .. }) => {
-                answer.map(|keys| self.prefetched(task, keys.len() as u32))
+                response.map(|keys| self.prefetched(task, keys.len() as u32))
             }
             _ => None,
         };
@@ -781,13 +781,13 @@ impl BufferPool {
     }
 
     /// Tells the buffer pool the time. A task past its deadline is told to
-    /// stop; a prefetch and a put are answered at once with what they
+    /// stop; a prefetch and a put are responded to at once with what they
     /// brought, a transfer when its task has ended. R9: the blocks a task
     /// holds stay held until its end. Returns whether a task passed its
     /// deadline.
     ///
     /// The tasks that pass their deadlines at one tick are stopped and
-    /// answered in the order of their deadlines, then of their requests: the
+    /// responded in the order of their deadlines, then of their requests: the
     /// pool is deterministic in its inputs (`specs/buffer-pool.md` §18), so
     /// nothing it produces may follow the order of a hash table.
     pub fn tick(&mut self, now: u64) -> bool {
@@ -817,16 +817,16 @@ impl BufferPool {
             let target = copies.first().map(|copy| copy.to);
             let completion = match target {
                 Some(Target::Entry { remote: true, .. }) => self
-                    .answers
+                    .responses
                     .remove(&task)
                     .map(|keys| Completion::Stored { keys }),
                 // A crossing past its deadline has failed; the end of its
                 // task still makes the block valid where it copied it.
                 Some(Target::Memory { .. }) => {
-                    self.answers.remove(&task).map(|_| Completion::Failed)
+                    self.responses.remove(&task).map(|_| Completion::Failed)
                 }
                 Some(Target::Entry { remote: false, .. }) => self
-                    .answers
+                    .responses
                     .remove(&task)
                     .map(|keys| self.prefetched(task, keys.len() as u32)),
                 _ => None,

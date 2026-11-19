@@ -1,7 +1,7 @@
 //! Video APIs: UniServe's `/v1/videos`, sent as the task builds it, and the
 //! native forms the baselines this harness compares with take for the same work.
 //!
-//! The synchronous route answers with the MP4 itself; the job route answers
+//! The synchronous route responds with the MP4 itself; the job route responds
 //! with a job, polled until it completes, whose content is then downloaded.
 //! Encoded bodies stay in host memory and are inspected only after the load,
 //! so no media work delays the next request; even an invalid body is kept for

@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn a_strided_side_is_refused_with_its_strides_in_the_message() {
-        // A transposed view of the same storage: it looks like the answer but every element is in
+        // A transposed view of the same storage: it looks like the result but every element is in
         // the wrong place, which is exactly the call this operator exists to replace.
         let input = view(DType::F32, &[4, 8], &[8, 1]);
         let message = refusal(input, view(DType::F32, &[8, 4], &[1, 8]));

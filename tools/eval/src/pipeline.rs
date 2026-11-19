@@ -756,7 +756,7 @@ async fn measure(
 }
 
 /// Each origin's counter totals ([`crate::telemetry::totals`]), `null` for an
-/// origin without an admin socket or whose store did not answer: a server
+/// origin without an admin socket or whose store did not respond: a server
 /// without observations still completes its point.
 async fn server_totals(stores: &[(String, Option<PathBuf>)]) -> Map<String, Value> {
     let mut totals = Map::new();
@@ -771,7 +771,7 @@ async fn server_totals(stores: &[(String, Option<PathBuf>)]) -> Map<String, Valu
 }
 
 /// Every origin's `stats` rows from `from_ns` on ([`crate::telemetry::buckets`]),
-/// each with its `origin`; an origin whose store did not answer adds one row
+/// each with its `origin`; an origin whose store did not respond adds one row
 /// holding its `error`.
 async fn server_buckets(stores: &[(String, Option<PathBuf>)], from_ns: i64) -> Vec<Value> {
     let mut rows = Vec::new();

@@ -111,7 +111,7 @@ int32_t launch(const uniserve_unpermute_call* call, void* stream) {
 /// where nothing may unwind: the process ends and the only message a log holds is the runtime's
 /// own (`internal error: entered unreachable code`), which names neither the operator nor the
 /// reason. A thrown exception states one, so it goes into the call's error buffer and the entry
-/// answers a refusal like every other one it makes.
+/// returns a refusal like every other one it makes.
 extern "C" int32_t uniserve_launch(const uniserve_unpermute_call* call, void* stream) {
   if (call == nullptr) {
     return 1;

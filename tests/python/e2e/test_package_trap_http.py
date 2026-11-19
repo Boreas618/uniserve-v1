@@ -16,8 +16,8 @@ one read, runs the forward again there, captures the rest and switches at a
 step boundary.
 
 The requests' contexts are the base's, so the trap costs them nothing: no
-request fails, every answer of a prompt before, across and after the switch
-holds to its first greedy answer by the near-tie rule, the update commits,
+request fails, every response of a prompt before, across and after the switch
+holds to its first greedy response by the near-tie rule, the update commits,
 and the deployment's log states the traps of the model package and its
 loading again: each instance traps once, at the first decode bucket of
 eight rows its capture reaches after four forwards, and the instance loaded
@@ -73,13 +73,13 @@ MAIN = "fn main() {\n    qwen3::register();\n}\n"
 
 class Traffic:
     """A closed loop of greedy requests, one per prompt, that records every
-    answer and every failure as it happens.
+    response and every failure as it happens.
     """  # noqa: D205
 
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url
         self.failures: list[str] = []
-        self.answers: dict[str, list[list[tuple[str, set[str]]]]] = {
+        self.responses: dict[str, list[list[tuple[str, set[str]]]]] = {
             prompt: [] for prompt in PROMPTS
         }
         self.completed = 0
@@ -102,7 +102,7 @@ class Traffic:
     def _loop(self, prompt: str) -> None:
         while not self._stop.is_set():
             try:
-                answer = chat.complete(
+                response = chat.complete(
                     self.base_url,
                     chat.body(
                         NAME,
@@ -119,12 +119,12 @@ class Traffic:
                     self._progress.notify_all()
                 return
             with self._progress:
-                self.answers[prompt].append(chat.ranked_tokens(answer))
+                self.responses[prompt].append(chat.ranked_tokens(response))
                 self.completed += 1
                 self._progress.notify_all()
 
     def stop(self) -> None:
-        """End the loop once every request in flight answered."""
+        """End the loop once every request in flight responded."""
         self._stop.set()
         for thread in self._threads:
             thread.join()
@@ -159,13 +159,13 @@ def test_a_trapped_package_is_loaded_again_and_its_requests_go_on(
     assert not traffic.failures, traffic.failures
     assert record["effect"] == "generation", record
     assert traffic.completed > before + len(PROMPTS)
-    # Every answer of a prompt, before, across and after the switch, is the
-    # first one's greedy answer up to the near-tie rule: the batches a closed
+    # Every response of a prompt, before, across and after the switch, is the
+    # first one's greedy response up to the near-tie rule: the batches a closed
     # loop forms differ in rows, and decode buckets of other rows reduce in
     # another order.
-    for prompt, answers in traffic.answers.items():
-        for index, answer in enumerate(answers[1:], start=1):
+    for prompt, responses in traffic.responses.items():
+        for index, response in enumerate(responses[1:], start=1):
             chat.assert_logprobs_close(
-                answers[0], answer, f"{prompt!r} {index}"
+                responses[0], response, f"{prompt!r} {index}"
             )
     assert log.count(RELOADED) >= 1, log.count(RELOADED)

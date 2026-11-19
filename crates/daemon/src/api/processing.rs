@@ -49,7 +49,7 @@ pub const IDLE_PROCESSORS: usize = 256;
 /// under one is restored only under the same.
 const BUILTIN: &str = "builtin";
 
-/// Why the request side does not load, bind, or answer a call.
+/// Why the request side does not load, bind, or respond to a call.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The deployment's module does not build or load, or a call into its processor failed.

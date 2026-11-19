@@ -30,7 +30,7 @@ use crate::task::TaskName;
 pub const CHAT_COMPLETIONS: &str = "/v1/chat/completions";
 /// The image-generation endpoint of the OpenAI images API.
 pub const IMAGES_GENERATIONS: &str = "/v1/images/generations";
-/// UniServe's synchronous video endpoint, which answers with the MP4.
+/// UniServe's synchronous video endpoint, which responses with the MP4.
 pub const VIDEOS_SYNC: &str = "/v1/videos/sync";
 
 /// A validated profile.
@@ -79,7 +79,7 @@ impl Profile {
 /// client routes requests.
 ///
 /// A process is ready once its listener accepts a connection and, when
-/// `ready_path` names one, that path answers 200. A process with `ready_fd`
+/// `ready_path` names one, that path responds 200. A process with `ready_fd`
 /// reports its readiness records instead (`docs/admin.md`, Listeners): the
 /// harness appends `--ready-fd N` to its command, the process is ready once a
 /// record states that it serves, and the record's admin endpoint is the Unix

@@ -7,7 +7,7 @@
 //! host tier and the remote store (`Cached::tiers`). Each page is offered with its tokens when
 //! its commit is passed to the executor ([`Events::offer`]), which is the one moment the
 //! scheduler holds both its key and its tokens; it is stored on a medium once the scheduler
-//! learns a copy of it there ([`Events::changed`]), and forgotten once its commit was answered
+//! learns a copy of it there ([`Events::changed`]), and forgotten once its commit was responded to
 //! without a copy ([`Events::settled`]) or its last copy left. A step's events leave as one
 //! batch at the step's end ([`Events::flush`]), as SGLang's scheduler publishes once per
 //! iteration.
@@ -18,7 +18,7 @@
 //! stored once the first of them is and removed once the last of them is.
 //!
 //! The publisher runs on a thread of its own with a PUB socket at the scheduler's endpoint and,
-//! when configured, a ROUTER socket answering replays from the batches it buffers. A
+//! when configured, a ROUTER socket responding replays from the batches it buffers. A
 //! publisher that cannot bind is logged, and the scheduler serves on without one until its
 //! settings change.
 
@@ -222,7 +222,7 @@ impl Events {
         }
     }
 
-    /// The commit of `key` was answered: a page offered for it that no copy holds is forgotten.
+    /// The commit of `key` was responded to: a page offered for it that no copy holds is forgotten.
     pub(super) fn settled(&mut self, key: &Key) {
         if self.pages.get(key).is_some_and(|page| page.tiers == 0) {
             self.pages.remove(key);
@@ -333,7 +333,7 @@ impl Drop for Publisher {
 }
 
 /// The publisher's loop: binds its sockets, reports whether they bound, then sends each batch
-/// as SGLang's publisher does ([`frames`]) and answers replays, until its sender is dropped.
+/// as SGLang's publisher does ([`frames`]) and responds replays, until its sender is dropped.
 async fn publish(
     endpoint: String,
     replay: Option<String>,
@@ -360,7 +360,7 @@ async fn publish(
     };
     let _ = ready.send(Ok(()));
 
-    // The batches a replay answers from, by sequence number.
+    // The batches a replay responds from, by sequence number.
     let mut buffer: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
     let mut sequence = 0u64;
     loop {
@@ -388,16 +388,16 @@ async fn publish(
                 let (Ok(request), Some(router)) = (request, router.as_mut()) else {
                     continue;
                 };
-                answer(router, &request, &buffer, &topic).await;
+                respond(router, &request, &buffer, &topic).await;
             }
         }
     }
 }
 
-/// Answers a replay request, `[identity, "", start]` with `start` eight big-endian bytes, with
+/// Responds to a replay request, `[identity, "", start]` with `start` eight big-endian bytes, with
 /// every buffered batch from `start` on and the end marker, each after the identity and an
 /// empty frame; a request of another shape is skipped.
-async fn answer(
+async fn respond(
     router: &mut zeromq::RouterSocket,
     request: &ZmqMessage,
     buffer: &VecDeque<(u64, Vec<u8>)>,

@@ -11,7 +11,7 @@
 //! head of each order to install by `Victims`, ahead of the step's allocations, and asks for a
 //! `List` when the buffer pool counts evictable units the scheduler cannot account for. The
 //! table is exact for what this scheduler commits and evicts; a wrong belief costs reuse, never a
-//! wrong block, since every request that names a key is answered from the buffer pool's own
+//! wrong block, since every request that names a key is responded to from the buffer pool's own
 //! cache (`specs/kv-cache.md` §3.4).
 
 use std::collections::HashSet;
@@ -100,7 +100,7 @@ impl Cached {
 /// What each completion states of the cache (SD §4.5).
 impl Kv {
     /// Applies what the completion `completion` of `asked` states of the cache, and returns how many blocks it lists as evicted. `holder` is
-    /// the request of the owner `asked` acts for, `None` once that owner is forgotten. The answer
+    /// the request of the owner `asked` acts for, `None` once that owner is forgotten. The response
     /// to a `Finish` speaks for the copy's request as the scheduler kept it, narrowed to the keys
     /// the copy covers ([`covered`]): the caller passes that request as `asked`, with `copy` the
     /// groups that stamped the `Finish` (the copy's group), as a set of [`Groups`].
@@ -114,7 +114,7 @@ impl Kv {
         use runtime::Request as R;
         let now = monotonic_nanos(Instant::now());
 
-        // A block given up before its commit was answered keeps the rank it was given up with.
+        // A block given up before its commit was responded to keeps the rank it was given up with.
         let given_up = match asked {
             R::Commit { key, .. } if copy.is_none() => {
                 let id = Cached::id(key);
@@ -171,7 +171,7 @@ impl Kv {
         }
 
         if *asked == R::List && copy.is_none() {
-            self.lists_answered += 1;
+            self.lists_responded += 1;
         }
         let attached = |owner| {
             holder
@@ -218,7 +218,7 @@ impl Kv {
                 let Some(group) = attached(*owner) else {
                     return count;
                 };
-                // The answer states one block per leading key it pinned.
+                // The response states one block per leading key it pinned.
                 let (held, rest) = keys.split_at(blocks.len().min(keys.len()));
                 for key in held {
                     self.hold(key, (*class, 0), (group.bit(), 1, now), groups);
@@ -257,7 +257,7 @@ impl Kv {
             // A `Store` to the host that stored nothing for some of its keys: the host region had
             // no room for them, their copy failed or was given up, or the buffer pool found no
             // valid device copy of them to store, or found them stored already. Each waits for
-            // what could change that answer before it is offered again (SD §4.4).
+            // what could change that response before it is offered again (SD §4.4).
             (
                 R::Store {
                     keys,
@@ -347,14 +347,14 @@ impl Kv {
             }
             _ => {}
         }
-        // A commit answered without a copy leaves no page to publish.
+        // A commit responded without a copy leaves no page to publish.
         if let (R::Commit { key, .. }, None) = (asked, copy) {
             self.events.settled(key);
         }
         count
     }
 
-    /// Records that a `Store` to the host stored nothing for `keys`: with `full` it was answered
+    /// Records that a `Store` to the host stored nothing for `keys`: with `full` it was responded to
     /// `Full`, and the block waits for its host region's `available` word to rise above what it
     /// shows now as well as for a `Store` into the region that stores a block, when `offload`
     /// offers it again.
@@ -371,7 +371,7 @@ impl Kv {
     }
 
     /// Whether `row`'s last `Store` to the host stored nothing for it and nothing has happened
-    /// since that could change the answer (SD §4.4 "The write policy"): no `Store` into its host
+    /// since that could change the response (SD §4.4 "The write policy"): no `Store` into its host
     /// region stored a block, and after a `Full` the region's `available` word has not risen
     /// above what it showed then. Such a block is not offered to the host.
     fn store_refused(&self, row: &Cached) -> bool {
@@ -491,12 +491,12 @@ impl Kv {
     /// `request` (`None` for a request that left) gave up the read-only blocks of `keys`, in
     /// position order, by a `Release` or a `Detach` the scheduler submits: one fewer request
     /// holds each, but a key among its `Request::unpinned`, whose block `cache` never counted it
-    /// a holder of (answered `Duplicate`, or an encoder output it computed and did not commit),
+    /// a holder of (responded to with `Duplicate`, or an encoder output it computed and did not commit),
     /// which leaves that record instead. A block no request holds joins its orders as just used,
     /// the deepest key first in line, so that the prefix before it stays cached longest (vLLM's
     /// `free` frees a request's tail first). A block whose `Commit` the buffer pool has not
-    /// answered is not in `cache` yet: its rank waits in `given_up` for its `Committed`, so that
-    /// it joins the order where it would have had it been answered first.
+    /// responded is not in `cache` yet: its rank waits in `given_up` for its `Committed`, so that
+    /// it joins the order where it would have had it been responded to first.
     pub(crate) fn unpin(
         &mut self,
         request: Option<&mut Request>,
@@ -798,8 +798,8 @@ impl Kv {
     /// `resize.rs`, and while its view is stale, [`Kv::judge_view`]). The caller holds them ahead
     /// of those requests, which `available` lets take those units. `List` is due when a region's
     /// `evictable` word counts more units than the scheduler can account for, beyond `pending`
-    /// blocks the answers not read yet may have made shared and unpinned (a `Commit`'s block, a
-    /// `Store`'s and a `Prefetch`'s keys), and no `List` is unanswered: blocks another queue pair
+    /// blocks the responses not read yet may have made shared and unpinned (a `Commit`'s block, a
+    /// `Store`'s and a `Prefetch`'s keys), and no `List` is without a response: blocks another queue pair
     /// or a closed session committed, which this queue pair's allocations evict only once a
     /// `Victims` names them.
     ///
@@ -868,7 +868,7 @@ impl Kv {
                 .all(|class| self.classes[usize::from(class)].units > 0)
                 && self.word(region, 2) > known
         });
-        let asked = self.lists_asked > self.lists_answered;
+        let asked = self.lists_asked > self.lists_responded;
         (installing, unknown && !asked)
     }
 
@@ -906,13 +906,13 @@ impl Kv {
     /// memory holds the device copies of `pages` ([`Kv::unhosted`]), with their keys in that
     /// order. An id that is
     /// not in `cache`, not on the device, already on the host or in `storing` (keys a `Store` to
-    /// the host the scheduler has not seen answered names: a block is offered to the host once,
+    /// the host the scheduler has not seen responded names: a block is offered to the host once,
     /// SD §4.4), whose last `Store` stored nothing while nothing that could change that has
     /// happened since ([`Kv::store_refused`]), or of a class without a host region is skipped.
     ///
     /// A block whose last `Store` to the host stored nothing is offered again, after `pages` and
     /// least recently used first, once something
-    /// that could change that answer has happened, while no request holds it and it has a device
+    /// that could change that response has happened, while no request holds it and it has a device
     /// copy and no host copy (SD §4.4 "The write policy").
     pub(crate) fn offload(
         &mut self,
@@ -1012,13 +1012,13 @@ pub(crate) fn stamped_groups(after: &runtime::Stamps) -> Groups {
     after.iter().fold(0, |bits, &(group, _)| bits | group.bit())
 }
 
-/// `request` as the scheduler applies its answer `completion`: a `Load` or a `Store` answered
+/// `request` as the scheduler applies its response `completion`: a `Load` or a `Store` responded
 /// `Copy` narrowed to the keys the copy covers, which are the leading keys of a `Load` that have
 /// a host copy and the keys of a `Store` whose device copy is valid in its group (BP §11), and
-/// for which the answer to its `Finish` speaks; a `Load` answered `Loaded` itself narrowed to no
+/// for which the response to its `Finish` speaks; a `Load` responded to with `Loaded` itself narrowed to no
 /// key, since no leading key had a host copy the owner could not pin instead, so nothing was
 /// copied and no entry was given (BP §11); any other request as it was written. The executor is
-/// passed the request as it was written, which its completion answers (SD §2.1
+/// passed the request as it was written, which its completion responds (SD §2.1
 /// `Executor::map`).
 pub(crate) fn covered(request: &runtime::Request, completion: &Completion) -> runtime::Request {
     let mut narrowed = request.clone();
@@ -1038,7 +1038,7 @@ mod tests {
     //! The cache as completions change it, over the session of `scheduler::tests::bench`:
     //! group A's blocks of class `KV` lie in the region numbered 4 (index 0), group B's in
     //! region 5 (index 1). Most cases drive a [`Kv`] built alone; the last ones drive it
-    //! through a scheduler on a real queue pair, where the scheduler's answers to copies take
+    //! through a scheduler on a real queue pair, where the scheduler's responses to copies take
     //! part.
 
     use std::num::NonZeroU32;
@@ -1081,7 +1081,7 @@ mod tests {
             self.kv.learn((asked, None), holder, completion, groups);
         }
 
-        /// `commit`, submitted and stamped by group A's workers, answered `Committed`.
+        /// `commit`, submitted and stamped by group A's workers, responded to with `Committed`.
         fn commit(&mut self, commit: runtime::Request, held: bool) {
             self.kv.submitted(&commit);
             let mut stamped = commit;
@@ -1173,28 +1173,28 @@ mod tests {
         assert_eq!(alone.victims(), (vec![victims(&[key(1)])], false));
         assert_eq!(alone.victims(), (Vec::new(), false));
 
-        // A block committed for a request that left before the answer is in the order at once,
+        // A block committed for a request that left before the response is in the order at once,
         // behind the block given up before it: a commit outlives its owner's `Detach` (BP §9,
         // R6), and the write policy may store the block.
         alone.commit(commit(1, key(2)), false);
         assert_eq!(alone.victims(), (vec![victims(&[key(1), key(2)])], false));
     }
 
-    /// A block its request gave up before its `Commit` was answered enters the eviction order
+    /// A block its request gave up before its `Commit` was responded to enters the eviction order
     /// as it was given up, ahead of a block given up after it but committed first.
     #[test]
-    fn a_block_given_up_before_its_commit_is_answered_keeps_the_rank_it_was_given_up_with() {
+    fn a_block_given_up_before_its_commit_is_responded_to_keeps_the_rank_it_was_given_up_with() {
         let mut alone = alone();
         alone.kv.submitted(&commit(0, key(1)));
         alone.unpin(&[key(1)]);
         alone.commit(commit(1, key(2)), true);
         alone.unpin(&[key(2)]);
 
-        let mut answered = commit(0, key(1));
-        if let runtime::Request::Commit { after, .. } = &mut answered {
+        let mut responded = commit(0, key(1));
+        if let runtime::Request::Commit { after, .. } = &mut responded {
             after.push((A, 1));
         }
-        alone.learn(&answered, &Completion::Committed, false);
+        alone.learn(&responded, &Completion::Committed, false);
         assert_eq!(alone.victims(), (vec![victims(&[key(1), key(2)])], false));
     }
 
@@ -1260,7 +1260,7 @@ mod tests {
         alone.kv.read_capacity(&[]);
         assert_eq!(alone.kv.available(0), 6);
 
-        // What the requests not yet answered take is not available.
+        // What the requests not yet responded to take is not available.
         alone.kv.read_capacity(&[(0, 4)]);
         assert_eq!(alone.kv.available(0), 2);
     }
@@ -1350,8 +1350,8 @@ mod tests {
         }
     }
 
-    /// Evictable units the eviction order cannot account for, beyond what the answers not read
-    /// yet may have made shared, ask for one `List`, and no more while it is unanswered.
+    /// Evictable units the eviction order cannot account for, beyond what the responses not read
+    /// yet may have made shared, ask for one `List`, and no more while it is without a response.
     #[test]
     fn evictable_units_the_order_cannot_account_for_ask_for_one_list() {
         let mut alone = alone();
@@ -1411,7 +1411,7 @@ mod tests {
         assert_eq!(alone.kv.class_of(&key(3)), Some(KV));
     }
 
-    /// The remote store's answer names the keys it stored, and a prefetch brings the leading
+    /// The remote store's response names the keys it stored, and a prefetch brings the leading
     /// keys the source found to the host.
     #[test]
     fn a_remote_store_and_a_prefetch_place_the_keys_they_name() {
@@ -1445,33 +1445,33 @@ mod tests {
     /// The request `Bench::attach` adds.
     const ID: proto::request::RequestId = proto::request::RequestId(1);
 
-    type Answer = (
+    type Output = (
         runtime::RequestId,
         Option<OwnerId>,
         runtime::Request,
         Completion,
     );
 
-    /// Writes `request`, which takes no stamp, answers it with `completion`, and returns what the
+    /// Writes `request`, which takes no stamp, responds to it with `completion`, and returns what the
     /// scheduler applies.
     fn exchange(
         bench: &mut Bench,
         request: runtime::Request,
         completion: &Completion,
-    ) -> Vec<Answer> {
+    ) -> Vec<Output> {
         bench.scheduler.submit(request);
         bench.scheduler.post().unwrap();
         let taken = bench.take();
         assert_eq!(taken.len(), 1, "one request was written");
         bench.complete(taken[0].0, completion);
-        bench.answers()
+        bench.responses()
     }
 
-    /// A copy's request is applied as the keys its copy covers, and the answer to its `Finish`,
+    /// A copy's request is applied as the keys its copy covers, and the response to its `Finish`,
     /// stamped by the copy's group, places them for the scheduler's owner; the scheduler reads
     /// the capacity words the buffer pool writes for the KV decisions.
     #[test]
-    fn a_copy_names_the_keys_it_covers_and_the_answer_to_its_finish_places_them() {
+    fn a_copy_names_the_keys_it_covers_and_the_response_to_its_finish_places_them() {
         let mut bench = bench(4096);
         bench.attach(&[(A, OWNER_A, 3)]);
 
@@ -1491,11 +1491,11 @@ mod tests {
             encodings: None,
             parts: Vec::new(),
         };
-        let answers = exchange(&mut bench, load(3), &copy);
-        assert_eq!(answers[0].2, load(2));
+        let responses = exchange(&mut bench, load(3), &copy);
+        assert_eq!(responses[0].2, load(2));
 
         let mut finish = runtime::Request::Finish {
-            copy: answers[0].0,
+            copy: responses[0].0,
             ok: true,
             after: Vec::new(),
         };
@@ -1507,8 +1507,8 @@ mod tests {
         let taken = bench.take();
         assert_eq!(taken.len(), 1, "the stamped request was written");
         bench.complete(taken[0].0, &Completion::Loaded);
-        let answers = bench.answers();
-        assert_eq!(answers[0].2, load(2));
+        let responses = bench.responses();
+        assert_eq!(responses[0].2, load(2));
         let kv = &bench.scheduler.kv;
         assert_eq!(kv.expected_hit(&lookup(3), A), [DEVICE, DEVICE, 0]);
         let groups = &bench.scheduler.groups;

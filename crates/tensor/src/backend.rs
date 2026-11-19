@@ -36,7 +36,7 @@ pub trait BackendDevice: Debug + Send + Sync + 'static {
     /// Whether tensors of the two devices may meet in one operation.
     ///
     /// The tensor library asks the device of the first operand about the device of each other
-    /// operand, so an implementation answers the same way in both directions.
+    /// operand, so an implementation returns the same way in both directions.
     fn same_device(&self, other: &dyn BackendDevice) -> bool;
 
     /// A storage of `shape.elem_count()` elements of `dtype`, all zero.

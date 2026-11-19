@@ -15,7 +15,7 @@
 //! 1. the ranks load to the division of their GPUs' quotas, measuring their processes before any
 //!    warm-up, and resolve the kernels their profile runs name into the generation they serve;
 //! 2. the head opens the session stating each region's units with no segment;
-//! 3. every rank maps the segments the answer states and creates the segments of its KV region
+//! 3. every rank maps the segments the response states and creates the segments of its KV region
 //!    its GPU's quota holds free now, beside its process measured before the warm-up, and its
 //!    generation takes the kernels its cache and recurrent state launch over the region's
 //!    numbering;
@@ -60,7 +60,7 @@ use crate::batch::Phase;
 use crate::batch::{Capacity, Generations};
 use crate::executor::Route;
 use crate::executor::peers::messages::{FromPeer, MainProcessResponse};
-use crate::executor::peers::{Answer, Liveness, Remote, Upstream};
+use crate::executor::peers::{Liveness, PendingResponse, Remote, Upstream};
 use crate::profiling::counters::Counters;
 use crate::worker::Worker;
 use crate::worker::completion::Status;
@@ -202,7 +202,7 @@ impl Engine {
             .collect()
     }
 
-    /// The schedulers of the session `open` stated and `opened` answered, one per entry of
+    /// The schedulers of the session `open` stated and `opened` responded, one per entry of
     /// `open.schedulers` in that order, each on its thread over its end of its queue pair in
     /// `pairs` and the executor `executor_of(index, groups, inbox)` gives it: the executor of
     /// its worker groups `groups`, which sends to its channel `inbox`, and the shadow pass over
@@ -240,7 +240,7 @@ impl Engine {
         let config = &launch.engine_config;
         if pairs.len() != open.schedulers.len() {
             bail!(
-                "a session of {} schedulers was answered with {} queue pairs",
+                "a session of {} schedulers was responded to with {} queue pairs",
                 open.schedulers.len(),
                 pairs.len()
             );
@@ -515,7 +515,7 @@ impl Engine {
 /// Starts the epoch `launch` describes on this node: its ranks, the session with the buffer
 /// pool, the workers and the schedulers (module documentation). Its checkpoint is served by
 /// the family of `registry` that claims the class it declares, its ranks' storage is at the
-/// Storage Server the daemon's claim answered with (`storage`), their kernels are compiled through
+/// Storage Server the daemon's claim responded with (`storage`), their kernels are compiled through
 /// the compile cache, and `schedule` is the deployment's
 /// module every scheduler's schedule is registered from. `liveness` is what a lost
 /// peer link marks; an engine of one main process holds it nowhere.
@@ -525,7 +525,7 @@ impl Engine {
 ///
 /// Where a rank's start lacks room in its GPU's quota (a weight publication the quota refuses,
 /// its division's fewest bytes, its warm process) it asks `room`, which the epoch serving beside
-/// it answers through the daemon (`crate::memory::room`).
+/// it responds through the daemon (`crate::memory::room`).
 ///
 /// # Errors
 ///
@@ -613,7 +613,7 @@ pub(crate) fn start(
     }
 
     // The session, opened before the ranks map memory: its device KV regions state no segment.
-    // From the answer on, the layout states each region numbered as the buffer pool holds it: a
+    // From the response on, the layout states each region numbered as the buffer pool holds it: a
     // region an earlier epoch named keeps that epoch's numbering. The session is this engine's,
     // named by its launch generation: a standby opens its own beside the serving engine's, of the
     // same epoch, and maps the regions both name.
@@ -629,12 +629,12 @@ pub(crate) fn start(
         .map(|(open, opened)| (open.clone(), opened.clone()))
         .context("the session with the buffer pool is not open")?;
 
-    // Every rank, here and on every peer, maps the segments the answer states and creates the
+    // Every rank, here and on every peer, maps the segments the response states and creates the
     // first ones the warm-up reads, which the head grants once every rank holds them.
-    let answers = remotes
+    let responses = remotes
         .iter()
         .map(|(_, remote)| Ok((remote.rank(), remote.session(&open, &opened)?)))
-        .collect::<Result<Vec<(u32, Answer)>>>()?;
+        .collect::<Result<Vec<(u32, PendingResponse)>>>()?;
     // A region another epoch created segments of is that epoch's, which this one maps: the
     // engine shares the serving epoch's regions rather than holding its own.
     let shares_regions = shares_regions(&open, &opened, launch.epoch);
@@ -657,8 +657,8 @@ pub(crate) fn start(
     // What every peer's ranks hold, once they are warm: their segments are granted with these
     // ranks', and where their units lie is stated at this host's buffer pool for them.
     let mut stated_by_peers = Vec::new();
-    for (rank, answer) in answers {
-        let (endpoint, theirs, places, capacities) = placed(rank, &answer)?;
+    for (rank, response) in responses {
+        let (endpoint, theirs, places, capacities) = placed(rank, &response)?;
         for (region, segments) in theirs {
             agree(&mut created, region, segments)?;
         }
@@ -678,7 +678,7 @@ pub(crate) fn start(
     // rank's warm process in its GPU's quota, and what a predecessor's drain freed meanwhile or
     // a relaunch's quota holds past the memory its lost predecessor left, here and on every
     // peer. A standby commits nothing until it is promoted. A peer kept its media groups' slots
-    // before it answered.
+    // before it responded.
     let binding = weight_binding(launch, &model_runner, &ranks, &workers, remotes.clone())?;
     if !standby(launch) {
         keep_warm_slots(&mut ranks)?;
@@ -780,7 +780,7 @@ pub(crate) fn start(
     Ok(engine)
 }
 
-/// Whether a device region of the session `open` (as the buffer pool answered it, `opened`)
+/// Whether a device region of the session `open` (as the buffer pool responded to it, `opened`)
 /// holds segments an epoch other than `epoch` created: the region is that epoch's, named alike by
 /// both, and this one maps its memory. A region new to the pool holds none.
 fn shares_regions(open: &Open, opened: &Opened, epoch: u64) -> bool {
@@ -792,7 +792,7 @@ fn shares_regions(open: &Open, opened: &Opened, epoch: u64) -> bool {
     })
 }
 
-/// Where a peer's ranks placed their units, as its answer to the relayed session states it
+/// Where a peer's ranks placed their units, as its response to the relayed session states it
 /// ([`MainProcessResponse::Placed`]).
 type Placed = (
     String,
@@ -801,22 +801,22 @@ type Placed = (
     Vec<(GroupId, Capacity)>,
 );
 
-/// The answer of the peer whose ranks start at `rank` to the relayed session: its Storage
+/// The response of the peer whose ranks start at `rank` to the relayed session: its Storage
 /// Server's endpoint, the segments its ranks created, where their units lie, and what they serve.
-/// The peer answers once its ranks are open, bound, spawned and warm; its link fails the wait if
-/// the peer's process exits or its host stops answering meanwhile.
+/// The peer responds once its ranks are open, bound, spawned and warm; its link fails the wait if
+/// the peer's process exits or its host stops responding meanwhile.
 ///
 /// # Errors
 ///
 /// When the peer fails its start, or its link is lost.
-fn placed(rank: u32, answer: &Answer) -> Result<Placed> {
-    let answered = answer
+fn placed(rank: u32, response: &PendingResponse) -> Result<Placed> {
+    let responded = response
         .recv()
-        .map_err(|_| anyhow::anyhow!("rank {rank}'s main process link ended before it answered"))?
+        .map_err(|_| anyhow::anyhow!("rank {rank}'s main process link ended before it responded"))?
         .map_err(|reason| {
             anyhow::anyhow!("rank {rank}'s main process failed to start: {reason}")
         })?;
-    match answered {
+    match responded {
         MainProcessResponse::Placed {
             endpoint,
             created,
@@ -824,7 +824,7 @@ fn placed(rank: u32, answer: &Answer) -> Result<Placed> {
             capacities,
         } => Ok((endpoint, created, places, capacities)),
         other => bail!(
-            "rank {rank}'s main process answered the session with {:?}",
+            "rank {rank}'s main process responded to the session with {:?}",
             other.kind()
         ),
     }
@@ -855,7 +855,7 @@ fn agree(created: &mut Vec<(String, Segments)>, region: String, segments: Segmen
 /// reads the session the scheduler node relays, opens the session's host regions at its own
 /// host's Storage Server (`storage`), opens, binds, spawns and warms its ranks over the relayed
 /// session, resolving through `resolve` the kernels of their caches over the session's
-/// numbering, answers with what they hold, and serves the scheduler node's jobs and operations,
+/// numbering, responds with what they hold, and serves the scheduler node's jobs and operations,
 /// among them the reservation of its ranks' warm processes and the segments their quotas then
 /// hold, which the scheduler node's start asks for once every rank is warm.
 ///
@@ -901,9 +901,9 @@ fn start_peer(
     )?;
     warm_up(&workers)?;
 
-    // The slots its media groups keep beside their warm processes, which its answer states; the
+    // The slots its media groups keep beside their warm processes, which its response states; the
     // scheduler node has its ranks reserve their warm processes and create the segments their
-    // quotas then hold once every rank answered.
+    // quotas then hold once every rank responded.
     if !standby(launch) {
         keep_warm_slots(&mut ranks)?;
     }
@@ -933,7 +933,7 @@ fn start_peer(
             id,
             response: placed,
         })
-        .context("answering the scheduler node's session")?;
+        .context("responding to the scheduler node's session")?;
 
     let (prepared, preparations) = crossbeam_channel::unbounded();
     // A peer runs no scheduler: its step values are the launch's until the scheduler node relays

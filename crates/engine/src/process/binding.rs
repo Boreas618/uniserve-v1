@@ -91,7 +91,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use crate::executor::peers::messages::{
     AdapterReport, DataOperation, ExpertAllocation, RankOperation, RankReports,
 };
-use crate::executor::peers::{Answer, Remote, operated};
+use crate::executor::peers::{PendingResponse, Remote, operated};
 use crate::memory::cache::KvCacheMemory;
 use crate::memory::cache::info::CacheTable;
 use crate::memory::client::{StorageClient, quota_limit};
@@ -335,7 +335,7 @@ enum Experts {
     Paired(Replacement),
     /// The copies run beside the serving batches, on the thread of the operation that started
     /// them ([`WeightBinding::start_experts`]), which holds their storage; `aborted` once an
-    /// abort came while they ran, which the copier answers by discarding what it copied.
+    /// abort came while they ran, which the copier responds by discarding what it copied.
     Copying { aborted: bool },
     /// The copies completed, and the new weights wait for the common boundary.
     Ready(Replacement),
@@ -467,20 +467,20 @@ fn agreed(tables: &[Option<CacheTable>]) -> Result<()> {
     }
 }
 
-/// Each peer's value of an operation, decoded from the JSON it answered, in the order of
-/// `answers`, once every one answered.
+/// Each peer's value of an operation, decoded from the JSON it responded, in the order of
+/// `responds`, once every one responded.
 ///
 /// # Errors
 ///
 /// The first peer's failure, or a reply that is not the value's encoding.
-fn answered<T: DeserializeOwned>(answers: Vec<(u32, Answer)>) -> Result<Vec<T>> {
-    let mut values = Vec::with_capacity(answers.len());
+fn decode_responses<T: DeserializeOwned>(responses: Vec<(u32, PendingResponse)>) -> Result<Vec<T>> {
+    let mut values = Vec::with_capacity(responses.len());
     let mut failure = None;
-    for (rank, answer) in answers {
-        let value = operated(rank, &answer).and_then(|reply| {
+    for (rank, response) in responses {
+        let value = operated(rank, &response).and_then(|reply| {
             rmp_serde::from_slice(&reply).map_err(|error| {
                 Error::Invalid(format!(
-                    "rank {rank}'s engine process answered an operation with a value of another \
+                    "rank {rank}'s engine process responded to an operation with a value of another \
                      kind: {error}"
                 ))
             })
@@ -505,13 +505,13 @@ fn both<T, U>(here: Result<T>, there: Result<U>) -> Result<(T, U)> {
     Ok((here?, there?))
 }
 
-/// Every rank's segment table, this process's (`here`) then each peer's (`answers`), in rank
+/// Every rank's segment table, this process's (`here`) then each peer's (`responses`), in rank
 /// order.
 fn joined_tables(
     here: Result<Vec<Option<CacheTable>>>,
-    answers: Vec<(u32, Answer)>,
+    responses: Vec<(u32, PendingResponse)>,
 ) -> Result<Vec<Option<CacheTable>>> {
-    let (mut tables, peers) = both(here, answered::<Vec<Option<CacheTable>>>(answers))?;
+    let (mut tables, peers) = both(here, decode_responses::<Vec<Option<CacheTable>>>(responses))?;
     tables.extend(peers.into_iter().flatten());
     Ok(tables)
 }
@@ -748,7 +748,7 @@ impl WeightBinding {
 
     /// Sends `operation` to every peer link that holds a rank of `groups`, or to every link for
     /// `None`, before anything of this process's part is waited for, and returns where each
-    /// answers with the link's first rank, in link order.
+    /// responds with the link's first rank, in link order.
     ///
     /// # Errors
     ///
@@ -757,7 +757,7 @@ impl WeightBinding {
         &self,
         groups: Option<&[GroupId]>,
         operation: impl Fn() -> DataOperation,
-    ) -> Result<Vec<(u32, Answer)>> {
+    ) -> Result<Vec<(u32, PendingResponse)>> {
         self.remotes
             .iter()
             .filter(|(held, _)| {
@@ -781,12 +781,12 @@ impl WeightBinding {
         options: Option<&proto::config::GraphOptions>,
         extra: impl Fn(DeviceId) -> u64,
     ) -> Result<Vec<UpdateRoom>> {
-        let answers = self.ask_peers(None, || DataOperation::UpdateRoom {
+        let responses = self.ask_peers(None, || DataOperation::UpdateRoom {
             operators: operators.iter().cloned().collect(),
             options: options.cloned(),
         })?;
         let here = self.update_rooms_here(extra);
-        let (mut rooms, peers) = both(here, answered::<Vec<UpdateRoom>>(answers))?;
+        let (mut rooms, peers) = both(here, decode_responses::<Vec<UpdateRoom>>(responses))?;
         rooms.extend(peers.into_iter().flatten());
         Ok(rooms)
     }
@@ -842,11 +842,12 @@ impl WeightBinding {
         &self,
         fractions: &BTreeMap<u32, f64>,
     ) -> Result<BTreeMap<[u8; 16], u64>> {
-        let answers = self.ask_peers(None, || DataOperation::LoweredLimits {
+        let responses = self.ask_peers(None, || DataOperation::LoweredLimits {
             fractions: fractions.clone(),
         })?;
         let here = self.lowered_here(fractions);
-        let (mut lowered, peers) = both(here, answered::<BTreeMap<[u8; 16], u64>>(answers))?;
+        let (mut lowered, peers) =
+            both(here, decode_responses::<BTreeMap<[u8; 16], u64>>(responses))?;
         for peer in peers {
             for (gpu, bytes) in peer {
                 let held = lowered.entry(gpu).or_insert(0);
@@ -890,11 +891,11 @@ impl WeightBinding {
     /// The quota's refusal of a rank's reservation under the new limit, or a rank whose device
     /// cannot be read, here or on a peer's host.
     pub(crate) fn set_fractions(&self, fractions: &BTreeMap<u32, f64>) -> Result<()> {
-        let answers = self.ask_peers(None, || DataOperation::SetFractions {
+        let responses = self.ask_peers(None, || DataOperation::SetFractions {
             fractions: fractions.clone(),
         })?;
         let here = self.set_fractions_here(fractions);
-        both(here, answered::<()>(answers))?;
+        both(here, decode_responses::<()>(responses))?;
         Ok(())
     }
 
@@ -925,8 +926,8 @@ impl WeightBinding {
     ///
     /// The first peer's failure.
     pub(crate) fn on_peers(&self, operation: &RankOperation) -> Result<Vec<RankReports>> {
-        let answers = self.ask_peers(None, || DataOperation::Rank(operation.clone()))?;
-        answered(answers)
+        let responses = self.ask_peers(None, || DataOperation::Rank(operation.clone()))?;
+        decode_responses(responses)
     }
 
     /// Reserves what each rank's process holds beside its pools and the Storage Server's storages
@@ -937,9 +938,9 @@ impl WeightBinding {
     ///
     /// As [`Self::reserve_here`], or a peer's failure.
     pub(crate) fn reserve_serving(&self) -> Result<()> {
-        let answers = self.ask_peers(None, || DataOperation::ReserveServing)?;
+        let responses = self.ask_peers(None, || DataOperation::ReserveServing)?;
         let here = self.reserve_here();
-        both(here, answered::<()>(answers)).map(drop)
+        both(here, decode_responses::<()>(responses)).map(drop)
     }
 
     /// The pools of this process's ranks on each of their devices, with the bytes of those
@@ -1057,8 +1058,8 @@ impl WeightBinding {
     ///
     /// A peer's failure.
     pub(crate) fn served_by_peers(&self) -> Result<Vec<Served>> {
-        let answers = self.ask_peers(None, || DataOperation::ServingOrder)?;
-        Ok(answered::<Vec<Served>>(answers)?
+        let responses = self.ask_peers(None, || DataOperation::ServingOrder)?;
+        Ok(decode_responses::<Vec<Served>>(responses)?
             .into_iter()
             .flatten()
             .collect())
@@ -1072,8 +1073,8 @@ impl WeightBinding {
     ///
     /// A peer whose preparation failed, or did not end within its bound.
     pub(crate) fn prepared(&self, generation: u64) -> Result<()> {
-        let answers = self.ask_peers(None, || DataOperation::Prepared { generation })?;
-        answered::<()>(answers).map(drop)
+        let responses = self.ask_peers(None, || DataOperation::Prepared { generation })?;
+        decode_responses::<()>(responses).map(drop)
     }
 
     /// The operators every peer's ranks have no comparison for in the generation update in
@@ -1085,8 +1086,8 @@ impl WeightBinding {
     ///
     /// A peer's failure.
     pub(crate) fn uncompared_by_peers(&self) -> Result<Vec<String>> {
-        let answers = self.ask_peers(None, || DataOperation::Uncompared)?;
-        Ok(answered::<Vec<String>>(answers)?
+        let responses = self.ask_peers(None, || DataOperation::Uncompared)?;
+        Ok(decode_responses::<Vec<String>>(responses)?
             .into_iter()
             .flatten()
             .collect())
@@ -1287,14 +1288,14 @@ impl WeightBinding {
     }
 
     /// The reports of a change of every rank's weights: this process's (`here`) and each peer's
-    /// (`answers`), in rank order. A peer that changed part of the way leaves the deployment's
+    /// (`responds`), in rank order. A peer that changed part of the way leaves the deployment's
     /// weights no one order's, which poisons this binding as a rank of its own would.
     fn reported(
         &self,
         here: Result<Vec<WeightsUpdated>>,
-        answers: Vec<(u32, Answer)>,
+        responses: Vec<(u32, PendingResponse)>,
     ) -> Result<Vec<WeightsUpdated>> {
-        let there = answered::<Vec<WeightsUpdated>>(answers);
+        let there = decode_responses::<Vec<WeightsUpdated>>(responses);
         if let Err(error) = &there {
             lock(&self.poisoned).get_or_insert_with(|| error.to_string());
         }
@@ -1371,9 +1372,9 @@ impl WeightBinding {
     ///
     /// When a device refuses; the pools suspended before stay so, and a restore brings them back.
     pub(crate) fn suspend_graphs(&self) -> Result<()> {
-        let answers = self.ask_peers(None, || DataOperation::SuspendGraphs)?;
+        let responses = self.ask_peers(None, || DataOperation::SuspendGraphs)?;
         let here = self.suspend_here();
-        both(here, answered::<()>(answers)).map(drop)
+        both(here, decode_responses::<()>(responses)).map(drop)
     }
 
     /// [`Self::suspend_graphs`] on this process's ranks.
@@ -1404,9 +1405,9 @@ impl WeightBinding {
     /// When a device or the quota refuses, naming the pool; the restore may be tried again, and
     /// the schedulers stay paused until it succeeded.
     pub(crate) fn restore_graphs(&self) -> Result<()> {
-        let answers = self.ask_peers(None, || DataOperation::RestoreGraphs)?;
+        let responses = self.ask_peers(None, || DataOperation::RestoreGraphs)?;
         let here = self.restore_here();
-        both(here, answered::<()>(answers)).map(drop)
+        both(here, decode_responses::<()>(responses)).map(drop)
     }
 
     /// [`Self::restore_graphs`] on this process's ranks.
@@ -1456,12 +1457,12 @@ impl WeightBinding {
         region: u8,
         first: u32,
     ) -> Result<Released> {
-        let answers = self.ask_peers(Some(groups), || DataOperation::ReleaseSegments {
+        let responses = self.ask_peers(Some(groups), || DataOperation::ReleaseSegments {
             groups: groups.to_vec(),
             region,
             from: first,
         })?;
-        let peers: Vec<u32> = answers.iter().map(|(rank, _)| *rank).collect();
+        let peers: Vec<u32> = responses.iter().map(|(rank, _)| *rank).collect();
         let here = self
             .release_of(Some(groups), Some(region), first)
             .map(|tables| {
@@ -1472,7 +1473,7 @@ impl WeightBinding {
                     .filter_map(|(table, device)| table.as_ref().and(device))
                     .collect::<Vec<u32>>()
             });
-        let (here, theirs) = both(here, answered::<Vec<u32>>(answers))?;
+        let (here, theirs) = both(here, decode_responses::<Vec<u32>>(responses))?;
 
         let mut released = vec![(None, here)];
         released.extend(peers.into_iter().map(Some).zip(theirs));
@@ -1554,13 +1555,13 @@ impl WeightBinding {
         region: u8,
         limit: Option<u32>,
     ) -> Result<Vec<Option<CacheTable>>> {
-        let answers = self.ask_peers(Some(groups), || DataOperation::CreateSegments {
+        let responses = self.ask_peers(Some(groups), || DataOperation::CreateSegments {
             groups: groups.to_vec(),
             region,
             count: limit,
         })?;
         let here = self.create_of(Some(groups), region, limit);
-        let tables = joined_tables(here, answers)?;
+        let tables = joined_tables(here, responses)?;
         agreed(&tables)?;
         Ok(tables)
     }
@@ -1607,11 +1608,11 @@ impl WeightBinding {
         groups: &[GroupId],
         region: u8,
     ) -> Result<Vec<Option<CacheTable>>> {
-        let answers = self.ask_peers(Some(groups), || DataOperation::SegmentTables {
+        let responses = self.ask_peers(Some(groups), || DataOperation::SegmentTables {
             groups: groups.to_vec(),
             region,
         })?;
-        joined_tables(Ok(self.segment_tables_here(groups, region)), answers)
+        joined_tables(Ok(self.segment_tables_here(groups, region)), responses)
     }
 
     /// [`Self::segment_tables`] of this process's ranks.
@@ -1641,12 +1642,12 @@ impl WeightBinding {
     ///
     /// When a rank's quota or device cannot be read, here or on a peer's host.
     pub(crate) fn fitting_segments(&self, groups: &[GroupId], region: u8) -> Result<u32> {
-        let answers = self.ask_peers(Some(groups), || DataOperation::FittingSegments {
+        let responses = self.ask_peers(Some(groups), || DataOperation::FittingSegments {
             groups: groups.to_vec(),
             region,
         })?;
         let here = self.fitting_here(groups, region);
-        let (here, peers) = both(here, answered::<Option<u32>>(answers))?;
+        let (here, peers) = both(here, decode_responses::<Option<u32>>(responses))?;
         Ok(peers.into_iter().chain([here]).flatten().min().unwrap_or(0))
     }
 
@@ -1685,12 +1686,12 @@ impl WeightBinding {
     ///
     /// When a rank's process, quota or segments cannot be read, here or on a peer's host.
     pub(crate) fn warm_segments(&self, groups: &[GroupId], region: u8) -> Result<Option<u32>> {
-        let answers = self.ask_peers(Some(groups), || DataOperation::WarmSegments {
+        let responses = self.ask_peers(Some(groups), || DataOperation::WarmSegments {
             groups: groups.to_vec(),
             region,
         })?;
         let here = self.warm_here(groups, region);
-        let (here, peers) = both(here, answered::<Option<u32>>(answers))?;
+        let (here, peers) = both(here, decode_responses::<Option<u32>>(responses))?;
         Ok(peers.into_iter().chain([here]).flatten().min())
     }
 
@@ -1765,11 +1766,11 @@ impl WeightBinding {
     /// When NVML cannot state a rank's process, or a rank's quota or device cannot be read, here
     /// or on a peer's host.
     pub(crate) fn warm_rooms(&self, regions: &[(Vec<GroupId>, u8)]) -> Result<Vec<DeviceRoom>> {
-        let answers = self.ask_peers(None, || DataOperation::WarmRooms {
+        let responses = self.ask_peers(None, || DataOperation::WarmRooms {
             regions: regions.to_vec(),
         })?;
         let here = self.warm_rooms_here(regions);
-        let (mut rooms, peers) = both(here, answered::<Vec<DeviceRoom>>(answers))?;
+        let (mut rooms, peers) = both(here, decode_responses::<Vec<DeviceRoom>>(responses))?;
         rooms.extend(peers.into_iter().flatten());
         Ok(rooms)
     }
@@ -1855,12 +1856,15 @@ impl WeightBinding {
         groups: &[GroupId],
         region: u8,
     ) -> Result<Vec<([u8; 16], Room, u64)>> {
-        let answers = self.ask_peers(Some(groups), || DataOperation::DeviceRooms {
+        let responses = self.ask_peers(Some(groups), || DataOperation::DeviceRooms {
             groups: groups.to_vec(),
             region,
         })?;
         let here = self.device_rooms_here(groups, region);
-        let (mut rooms, peers) = both(here, answered::<Vec<([u8; 16], Room, u64)>>(answers))?;
+        let (mut rooms, peers) = both(
+            here,
+            decode_responses::<Vec<([u8; 16], Room, u64)>>(responses),
+        )?;
         rooms.extend(peers.into_iter().flatten());
         Ok(rooms)
     }
@@ -1911,11 +1915,11 @@ impl WeightBinding {
     ///
     /// As [`Self::suspend_graphs`] and [`Self::release_segments`]; a wake undoes what was done.
     pub(crate) fn sleep(&self) -> Result<Vec<Option<CacheTable>>> {
-        let answers = self.ask_peers(None, || DataOperation::Sleep)?;
+        let responses = self.ask_peers(None, || DataOperation::Sleep)?;
         let here = self
             .suspend_here()
             .and_then(|()| self.release_of(None, None, 0));
-        let tables = joined_tables(here, answers)?;
+        let tables = joined_tables(here, responses)?;
 
         tracing::info!("the ranks sleep: their graph storage and KV planes are given back");
         Ok(tables)
@@ -2076,9 +2080,9 @@ impl WeightBinding {
     ///
     /// When a rank's worker is gone, or a peer's failure.
     pub(crate) fn set_kernels(&self) -> Result<()> {
-        let answers = self.ask_peers(None, || DataOperation::SetKernels)?;
+        let responses = self.ask_peers(None, || DataOperation::SetKernels)?;
         let here = self.set_kernels_here();
-        both(here, answered::<()>(answers)).map(drop)
+        both(here, decode_responses::<()>(responses)).map(drop)
     }
 
     /// [`Self::set_kernels`] on this process's ranks.
@@ -2246,11 +2250,11 @@ impl WeightBinding {
         &self,
         order: &BTreeMap<String, Vec<u32>>,
     ) -> Result<Vec<WeightsUpdated>> {
-        let answers = self.ask_peers(None, || DataOperation::CommitExperts {
+        let responses = self.ask_peers(None, || DataOperation::CommitExperts {
             order: order.clone(),
         })?;
         let here = self.commit_experts_here(order);
-        self.reported(here, answers)
+        self.reported(here, responses)
     }
 
     /// Puts the finished redistribution of this process's ranks in place and returns each rank's
@@ -2472,12 +2476,12 @@ mod tests {
     type Peer = ((Vec<GroupId>, Arc<Remote>), JoinHandle<Vec<DataOperation>>);
 
     /// The link to a peer engine process whose ranks are of the groups `held` and whose binding
-    /// answers each operation it is sent with the encoded value `answer` gives; the peer's thread
+    /// responds to each operation it is sent with the encoded value `response` gives; the peer's thread
     /// returns the operations in the order they arrived, once the link closes.
     fn peer(
         rank: u32,
         held: Vec<GroupId>,
-        answer: impl Fn(&DataOperation) -> Vec<u8> + Send + 'static,
+        response: impl Fn(&DataOperation) -> Vec<u8> + Send + 'static,
     ) -> Peer {
         let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
         let address = listener.endpoint().to_string();
@@ -2490,7 +2494,7 @@ mod tests {
                 };
                 match request {
                     MainProcessRequest::Data { operation } => {
-                        let reply = answer(&operation);
+                        let reply = response(&operation);
                         operated.push(operation);
                         let response = MainProcessResponse::Operated { reply };
                         channel.deliver(&FromPeer { id, response }).unwrap();
@@ -2542,7 +2546,7 @@ mod tests {
         }
     }
 
-    /// `value` in the peer link's encoding, as a peer answers it.
+    /// `value` in the peer link's encoding, as a peer responds to it.
     fn json(value: &impl Serialize) -> Vec<u8> {
         rmp_serde::to_vec(value).unwrap()
     }
@@ -2750,9 +2754,9 @@ mod tests {
     fn a_preparation_reports_what_peers_ranks_did_not_compare_once_the_shadow_pass_ended() {
         const GENERATION: u64 = 3;
         let entry = "operator `softmax` is new in generation 3".to_owned();
-        // A peer's preparation answers once it ended; what its ranks could not compare, the shadow
+        // A peer's preparation responds once it ended; what its ranks could not compare, the shadow
         // batches that reached them included, it states when asked.
-        let answer = {
+        let response = {
             let entry = entry.clone();
             move |operation: &DataOperation| match operation {
                 DataOperation::Prepared {
@@ -2765,8 +2769,8 @@ mod tests {
 
         let operated = over(
             vec![
-                peer(1, vec![GroupId(0)], answer.clone()),
-                peer(2, vec![GroupId(1)], answer),
+                peer(1, vec![GroupId(0)], response.clone()),
+                peer(2, vec![GroupId(1)], response),
             ],
             |binding| {
                 // An update that replaced an operator: every peer's ranks are asked once the pass

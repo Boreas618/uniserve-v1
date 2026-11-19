@@ -32,7 +32,7 @@
 //!     is checked before the request. A host name is checked inside the
 //!     client's DNS resolver, and the client connects only to the addresses
 //!     that resolver returned, so a host cannot pass the check with one DNS
-//!     answer and connect with another. A host with any non-public address is
+//!     response and connect with another. A host with any non-public address is
 //!     refused outright.
 //!   - The whole fetch, redirects and body included, completes within the
 //!     connector's time limit.
@@ -831,7 +831,7 @@ fn embedded_ipv4(address: Ipv6Addr) -> Option<Ipv4Addr> {
 /// The client connects to exactly the addresses this resolver returns, so the
 /// address check and the connection share one resolution. A host with any
 /// non-public address is refused outright rather than filtered, so a DNS
-/// answer that mixes public and internal addresses cannot select either.
+/// response that mixes public and internal addresses cannot select either.
 struct AddressResolver {
     allow_private: bool,
 }
@@ -994,7 +994,7 @@ mod tests {
         .unwrap()
     }
 
-    /// One scripted answer of [`TestServer`].
+    /// One scripted response of [`TestServer`].
     enum Reply {
         /// Writes the bytes, then closes the connection.
         Close(Vec<u8>),
@@ -1028,7 +1028,7 @@ mod tests {
         Reply::Close(response(status, &[("Location", location)], b""))
     }
 
-    /// HTTP/1.1 server on an ephemeral 127.0.0.1 port. It answers each
+    /// HTTP/1.1 server on an ephemeral 127.0.0.1 port. It responds to each
     /// request path with a scripted reply and counts accepted connections.
     struct TestServer {
         address: SocketAddr,

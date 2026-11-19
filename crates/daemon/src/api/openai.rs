@@ -12,7 +12,7 @@
 //! endpoint module writes the response from the outputs of the request's
 //! `OutputProcessor` (`run`). A handler holds no model knowledge: what a
 //! model's requests and outputs look like is input and output processing's.
-//! Every failure answers in the OpenAI error envelope of [`ApiError`].
+//! Every failure responds in the OpenAI error envelope of [`ApiError`].
 
 pub mod chat_completions;
 pub mod error;
@@ -92,7 +92,7 @@ async fn list_models(State(app): State<Arc<AppState>>) -> Json<ListModelsRespons
 /// Any rejection from axum's `Json` extractor, such as a missing JSON content
 /// type, malformed JSON, a schema mismatch, or a body over the size limit,
 /// becomes [`ApiError::JsonParseError`]. Validation errors become
-/// [`ApiError::InvalidRequest`] with the details and no `param`. Both answer
+/// [`ApiError::InvalidRequest`] with the details and no `param`. Both response
 /// `400 Bad Request`.
 pub struct ValidatedJson<T>(pub T);
 

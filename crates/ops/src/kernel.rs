@@ -52,7 +52,7 @@ pub type Entry = unsafe extern "C" fn(call: *const c_void, stream: *mut c_void) 
 
 /// A `#[repr(C)]` call structure of a native package that reports its errors as text.
 ///
-/// The default implementation answers `None`, for an entry that reports nothing beyond its status;
+/// The default implementation returns `None`, for an entry that reports nothing beyond its status;
 /// a structure with an `error` field ([`crate::abi::MESSAGE`] bytes) returns the message it finds
 /// there ([`crate::abi::message`]).
 pub trait NativeCall {
@@ -1178,7 +1178,7 @@ mod tests {
 
     /// A load entry that refuses the module's directory refuses the module, with the entry's
     /// status: a module installed without its directory would fail at its first launch instead.
-    /// `getpid` stands in for an entry that answers a nonzero status.
+    /// `getpid` stands in for an entry that returns a nonzero status.
     #[test]
     fn a_load_entry_s_refusal_refuses_the_module() {
         let library = NativeLibrary::open("libc.so.6").expect("the C library loads");

@@ -112,11 +112,11 @@ fn failure() -> Error {
 #[cfg(not(target_arch = "wasm32"))]
 use crate::host::native;
 
-/// The error of a base function no host of this transport answers yet.
+/// The error of a base function no host of this transport serves yet.
 #[cfg(not(target_arch = "wasm32"))]
 fn outside(function: &str) -> Error {
     Error::new(format!(
-        "uniserve::base::{function} is answered inside a package's module only"
+        "uniserve::base::{function} is served inside a package's module only"
     ))
 }
 

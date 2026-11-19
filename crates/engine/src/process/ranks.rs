@@ -9,16 +9,16 @@
 //!    over its host group.
 //! 2. [`layout`] states the session's layout from those units; its device KV regions state no
 //!    segment and ask for no unit, since none of their memory exists yet. The head opens the
-//!    session with it, and the answer numbers each region as the buffer pool holds it: a region
+//!    session with it, and the response numbers each region as the buffer pool holds it: a region
 //!    an earlier session named keeps that session's numbering, which the ranks then take.
-//! 3. [`open_ranks`] maps on every rank the segments the answer's table states for its region,
+//! 3. [`open_ranks`] maps on every rank the segments the response's table states for its region,
 //!    creates past them the whole segments of the region's units the GPU's quota held free at the
 //!    division (none on a standby, nor past a table that states segments on a rank that replaces
 //!    a process of its scope and epoch: a relaunch), resolves into the rank's generation the
 //!    kernels its cache and recurrent state launch over the region's numbering, and opens the
 //!    graph pool, the cache over those segments, the recurrent state, the scratch pages and the
 //!    serving runner. It returns the segments it created, which the head grants.
-//! 4. [`bind`] binds every rank to the regions the answer numbered, [`spawn`] spawns the
+//! 4. [`bind`] binds every rank to the regions the response numbered, [`spawn`] spawns the
 //!    workers over the ranks' runners, which warm up beside the storage created before them;
 //!    [`keep_warm_slots`] keeps the request slots of each media group whose storages fit beside
 //!    its ranks' warm processes; the ranks of each KV region give back the tail segments their
@@ -143,7 +143,7 @@ const WHOLE_SAMPLES: &str = "video and audio latents, whole on every rank";
 /// What the ranks of a start load onto.
 #[derive(Clone, Copy)]
 pub(crate) enum Backing<'a> {
-    /// The node's Storage Server, whose claim the daemon answered: each rank publishes its weights
+    /// The node's Storage Server, whose claim the daemon responded: each rank publishes its weights
     /// there, divides its GPU's quota and creates its cache's segments, and its tensor group
     /// forms its communicator. `kernels` resolves the rank's profiled keys into its serving
     /// generation.
@@ -526,7 +526,7 @@ pub(crate) fn load_ranks(
 /// Agrees `fewest`, this process's request slots of each of the deployment's worker groups, with
 /// every other process of the deployment, over `hosts`, the members of the ranks' host group this
 /// process holds: each takes part in one reduction, on a thread of its own as every member must
-/// reach it together, and every member answers the fewest of each group on every host.
+/// reach it together, and every member responds to the fewest of each group on every host.
 ///
 /// # Errors
 ///
@@ -554,7 +554,7 @@ fn agree_slots(hosts: &[HostGroup], fewest: &[u32]) -> Result<Vec<u32>> {
             .collect::<Result<Vec<Vec<i64>>>>()
     })?;
 
-    // Every member answers the same reduction.
+    // Every member responds to the same reduction.
     let agreed = agreed
         .into_iter()
         .next()
@@ -1445,7 +1445,7 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
 ///   and group of it, named by the layout alone (`units_region`) and numbered `units`. It
 ///   states no segment and asks for no unit: its memory is the segments its ranks map or create
 ///   once the session is open, which the head grants, and its scheduler then grows it into them
-///   by `Resize`. A region an earlier epoch named keeps that epoch's numbering, which the answer
+///   by `Resize`. A region an earlier epoch named keeps that epoch's numbering, which the response
 ///   states. Per class of a cache group, when the deployment keeps a host tier, the host region
 ///   of its pages, one page a unit. Per worker group, the region of its slot rows, numbered from
 ///   1, the engine's own, named by its launch generation (a standby's are not the serving
@@ -2560,8 +2560,8 @@ fn product_buffer(layout: &Open, rank: &LoadedRank) -> Result<u8> {
     u8::try_from(index).context("more regions than a session numbers")
 }
 
-/// Opens every rank of `ranks` over the session `layout` opened and `opened` answered, whose
-/// answer states each region's segment table (`Opened::segments`), each rank on a thread of its
+/// Opens every rank of `ranks` over the session `layout` opened and `opened` responded, whose
+/// response states each region's segment table (`Opened::segments`), each rank on a thread of its
 /// own (steps 16-22):
 ///
 /// - the segments of the rank's KV region: the table's, which the rank maps where their epoch
@@ -2617,7 +2617,7 @@ pub(crate) fn open_ranks(
     let region_of = |index: u8| -> Result<(String, (u32, &Segments))> {
         let table = tables
             .get(usize::from(index))
-            .with_context(|| format!("the answer states no segment table of region {index}"))?;
+            .with_context(|| format!("the response states no segment table of region {index}"))?;
         let region = &layout.regions[usize::from(index)];
         Ok((region.name.clone(), (region.limit, table)))
     };
@@ -2692,7 +2692,7 @@ pub(crate) fn open_ranks(
 /// Opens one rank over `region`, its KV region of `units` units, the padding unit included, as
 /// the session numbers it, and the region's segment table `table`, with its state region's
 /// numbering and table for a model that keeps a recurrent state (steps 16-22, [`open_ranks`]),
-/// in the session whose layout is `session` and whose answer is `opened`. The rank's cache takes
+/// in the session whose layout is `session` and whose response is `opened`. The rank's cache takes
 /// the region's numbering, which is its own division's count unless an earlier epoch of the
 /// layout numbered the region otherwise. A rank that maps no region (`None`, a dedicated expert
 /// rank's) holds a cache of the fewest units a runner is built over, whose planes are not split.
@@ -3051,9 +3051,9 @@ fn open_rank(
 }
 
 /// The media memory of rank index `rank` that encodes images, in its group `group` of the
-/// session `session` opened and `opened` answered, whose encoder outputs are of class `class`:
+/// session `session` opened and `opened` responded, whose encoder outputs are of class `class`:
 /// over the group's region of encoder outputs, the same units on every rank of the group, and
-/// the group's slot rows of `slots` slots, which hold no trajectory, by the answer's numbers;
+/// the group's slot rows of `slots` slots, which hold no trajectory, by the response's numbers;
 /// with the one part of the host region of encoder outputs its process copies with. On a device
 /// (`Some` allocator) it is taken from the allocator's resident pool and maps that part through
 /// the client given beside it, the client of the process's first rank that encodes images, so
@@ -3063,7 +3063,7 @@ fn open_rank(
 ///
 /// # Errors
 ///
-/// A group the session states no region of encoder outputs for, a region the answer does not
+/// A group the session states no region of encoder outputs for, a region the response does not
 /// number, or the resident pool's or the server's refusal.
 fn encoder_memory(
     rank: u32,
@@ -3077,7 +3077,7 @@ fn encoder_memory(
             .regions
             .get(usize::from(index))
             .map(|(number, _)| *number)
-            .with_context(|| format!("the answer numbers no region {index}"))
+            .with_context(|| format!("the response numbers no region {index}"))
     };
     let outputs = group
         .regions
@@ -3129,7 +3129,7 @@ fn encoder_memory(
 }
 
 /// Opens the ranks of a media deployment over the session `layout` opened and `opened`
-/// answered (steps 11-22 for a rank that keeps no cache):
+/// responded (steps 11-22 for a rank that keeps no cache):
 ///
 /// 1. each rank, on a thread of its own, checks that its regions fit its GPU's quota, opens
 ///    its graph pool with its runners' regions and its trajectory rows in the resident pool, and
@@ -3167,7 +3167,7 @@ fn open_video_ranks(ranks: &mut [LoadedRank], layout: &Open, opened: &Opened) ->
             numbers
                 .get(usize::from(index))
                 .copied()
-                .with_context(|| format!("the answer numbers no region {index}"))
+                .with_context(|| format!("the response numbers no region {index}"))
         })
         .collect::<Result<Vec<u8>>>()?;
     each_rank(ranks, "media-memory", |rank| {
@@ -3247,7 +3247,7 @@ fn each_rank(
     })
 }
 
-/// Opens a media rank's memory over the session `layout` states, its regions by the answer's
+/// Opens a media rank's memory over the session `layout` states, its regions by the response's
 /// `numbers` ([`open_video_ranks`], step 1): its product buffer, retained by the Storage Server
 /// (`StorageClient::region_storage`) on a device, its group's slot rows with a slot's trajectory
 /// row, and on the rank `holder`, the process's first, the one part of every
@@ -3278,7 +3278,7 @@ fn open_media_memory(
         numbers
             .get(usize::from(index))
             .copied()
-            .with_context(|| format!("the answer numbers no region {index}"))
+            .with_context(|| format!("the response numbers no region {index}"))
     };
 
     // The rank's product buffer and its group's slot rows, as the session states them.
@@ -3524,7 +3524,7 @@ pub(crate) type Place = (
     Option<::storage::protocol::UnitLayout>,
 );
 
-/// Binds each rank of `ranks` to the session `layout` opened and `opened` answered: a served rank
+/// Binds each rank of `ranks` to the session `layout` opened and `opened` responded: a served rank
 /// takes its part of each host region at its own host's Storage Server (`HostPart`), every rank's
 /// cache is told the numbers of the regions its copies name (`KvCacheMemory::set_regions`), and
 /// each served rank states where its units lie: its part of its scheduler's KV units in its
@@ -3533,12 +3533,12 @@ pub(crate) type Place = (
 /// layout's host parts name it (`storage::runtime::Group::parts`), with no run. A rank of the
 /// session's own host states it at its server itself (`Place`, with `place`); a peer's rank lies
 /// on another host than the session's buffer pool, whose head states it there for the rank
-/// (`PlaceRemote`). A media rank keeps no cache, and its memory was opened over the answer's
+/// (`PlaceRemote`). A media rank keeps no cache, and its memory was opened over the response's
 /// numbers; a dedicated expert rank maps no region and its cache is its own.
 ///
 /// Returns every place the served ranks stated, as `(region, device memory or host, part,
 /// runs)`, the part being the rank's index in its worker group, or 0 for a region whose units
-/// one rank holds whole: what a peer answers the session with (`Placed`).
+/// one rank holds whole: what a peer responds to the session with (`Placed`).
 ///
 /// # Errors
 ///
@@ -3648,12 +3648,12 @@ pub(crate) fn bind(
 }
 
 /// Tells the cache of text rank `rank` the numbers of the regions its copies name, its KV region
-/// `kv`, its state region `states` and per cache group its host region, by the session's answer
+/// `kv`, its state region `states` and per cache group its host region, by the session's response
 /// `opened`.
 ///
 /// # Errors
 ///
-/// A region the answer does not number, or a text rank's cache's refusal.
+/// A region the response does not number, or a text rank's cache's refusal.
 fn set_regions(
     rank: &mut LoadedRank,
     ((kv, states), host): ((u8, Option<u8>), HostRegions),
@@ -3664,7 +3664,7 @@ fn set_regions(
             .regions
             .get(usize::from(index))
             .map(|(number, _)| *number)
-            .with_context(|| format!("the answer numbers no region {index}"))
+            .with_context(|| format!("the response numbers no region {index}"))
     };
     let numbered = |regions: Vec<Option<u8>>| {
         regions
@@ -3807,7 +3807,7 @@ fn session_group(rank: &LoadedRank, layout: &Open) -> Result<GroupId> {
 
 /// Spawns one worker per rank of `ranks` over its runners (step 23), each a rank of its worker
 /// group with the group's device block tables over the regions of the session `layout` opened
-/// and `opened` answered, and the copy budget, stating its ended sequence to the group's
+/// and `opened` responded, and the copy budget, stating its ended sequence to the group's
 /// `completed` word where `registers` puts it; sets the expert union's join targets (step 24);
 /// and routes the node's workers and `remotes`, the peer links with the groups each holds ranks
 /// of, by worker group (step 27).
@@ -3937,7 +3937,7 @@ pub(crate) fn spawn(
 /// The place of each host part `rank` copies with among the host parts its session's group
 /// `group` states for the class its region holds copies of (`storage::runtime::Group::parts`), in
 /// the order of their hosts' names and then their part indices, by
-/// the number the answer gave the host region: what a copy's answer names the parts it writes by
+/// the number the response gave the host region: what a copy's response names the parts it writes by
 /// (`storage::runtime::Completion::Copy::parts`), `None` where they do not include it. A rank
 /// copies a region whose units it holds a share of with the part of its position in its group's
 /// parallel order, and a region of blocks one rank holds whole with part 0, each on its own host.
@@ -3945,7 +3945,7 @@ pub(crate) fn spawn(
 ///
 /// # Errors
 ///
-/// A rank the deployment does not place, or a region the answer does not number.
+/// A rank the deployment does not place, or a region the response does not number.
 fn host_part_bits(
     rank: &LoadedRank,
     (layout, opened): (&Open, &Opened),
@@ -3971,7 +3971,7 @@ fn host_part_bits(
         } else {
             0
         };
-        // A copy's answer names the parts in the order of their hosts' names and indices.
+        // A copy's response names the parts in the order of their hosts' names and indices.
         let mut ordered: Vec<(&str, u32)> =
             parts.iter().map(|(on, at)| (on.as_str(), *at)).collect();
         ordered.sort_unstable();
@@ -3986,13 +3986,13 @@ fn host_part_bits(
             .regions
             .get(usize::from(region))
             .map(|(number, _)| *number)
-            .with_context(|| format!("the answer numbers no region {region}"))?;
+            .with_context(|| format!("the response numbers no region {region}"))?;
         bits.push((number, bit));
     }
     Ok(bits)
 }
 
-/// The regions a text rank of the session's group `group` maps, by the answer's numbers: the
+/// The regions a text rank of the session's group `group` maps, by the response's numbers: the
 /// group's slot rows, its regions of every class, and every host region a class copies to.
 fn text_regions(layout: &Open, opened: &Opened, group: Option<&Group>) -> Vec<u8> {
     let Some(group) = group else {

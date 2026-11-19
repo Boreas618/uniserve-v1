@@ -9,7 +9,7 @@
 //! to release ([`StorageClient::withdraw`]), and where a rank of another host keeps its part of a
 //! region's units ([`StorageClient::place_remote`], BP §15).
 //!
-//! The answer to `Open` carries one queue pair per scheduler: the engine's end of each is mapped
+//! The response to `Open` carries one queue pair per scheduler: the engine's end of each is mapped
 //! here and passed to its scheduler, whose submissions and completions travel in it with no system
 //! call. The same queue pair holds the registers of its scheduler's groups: each group's
 //! `completed` word, which the group's workers write through a mapping of their own
@@ -119,7 +119,7 @@ pub struct StorageClient {
     /// storages of no segmented region.
     epoch: u64,
     state: Mutex<State>,
-    /// The layout the head opened the session with and the buffer pool's answer to it; `None`
+    /// The layout the head opened the session with and the buffer pool's response to it; `None`
     /// on a rank's connection and until the head opens the session.
     session: Option<(Open, Opened)>,
 }
@@ -627,18 +627,18 @@ impl StorageClient {
 impl StorageClient {
     /// Opens the epoch's session with the buffer pool of its deployment, stating `layout`.
     /// Returns the engine's end of each scheduler's queue pair, in the order of
-    /// `layout.schedulers`; the layout and the answer are kept ([`Self::session`]).
+    /// `layout.schedulers`; the layout and the response are kept ([`Self::session`]).
     ///
     /// The segments each device region of `layout` states were created by the engine's ranks
     /// before this call, on every rank that maps the region (BP §14.2). A region an earlier
     /// session named keeps the numbering the buffer pool holds for it (`Opened::limits`), which
     /// may differ from the one `layout` states when the epochs measured their devices apart or
-    /// state another capacity: the kept layout states each region with the numbering the answer
+    /// state another capacity: the kept layout states each region with the numbering the response
     /// states, which the ranks lay their memory out by.
     ///
     /// The kept layout's units are those each region serves, which its schedulers resize it to
     /// once the engine is promoted (`crate::process::epoch::promote`); until then each region
-    /// holds what the answer states. A device region that asks for no unit at `Open`, the memory
+    /// holds what the response states. A device region that asks for no unit at `Open`, the memory
     /// of the KV planes and the state units its ranks create once the session is open, serves its
     /// capacity: the units past its reserved ones of the numbering `layout` states, the epoch's
     /// own (`kv_cache_config.max_tokens`, or what its share holds), within the numbering the
@@ -647,7 +647,7 @@ impl StorageClient {
     ///
     /// # Errors
     ///
-    /// A session open already; the server's refusal of the layout; an answer that does not state
+    /// A session open already; the server's refusal of the layout; a response that does not state
     /// every region and scheduler of the layout, or a queue pair that cannot be mapped.
     pub fn open(&mut self, mut layout: Open) -> anyhow::Result<Vec<QueuePair>> {
         if self.session.is_some() {
@@ -666,7 +666,7 @@ impl StorageClient {
             || opened.limits.len() != layout.regions.len()
         {
             bail!(
-                "a layout of {} regions was answered for {} regions, {} segment tables and {} \
+                "a layout of {} regions was responded to for {} regions, {} segment tables and {} \
                  numberings",
                 layout.regions.len(),
                 opened.regions.len(),
@@ -675,7 +675,7 @@ impl StorageClient {
             );
         }
         for (region, &limit) in layout.regions.iter_mut().zip(&opened.limits) {
-            // The stated numbering is the epoch's capacity, and the answer's may be another
+            // The stated numbering is the epoch's capacity, and the response's may be another
             // epoch's: the region serves the smaller, past its reserved units.
             if region.tier == Tier::Device && region.units == 0 {
                 region.units = region.limit.min(limit).saturating_sub(region.reserved);
@@ -721,9 +721,9 @@ impl StorageClient {
 
     /// The layout the session was opened with, each region numbered as the buffer pool holds it
     /// and stating the units it serves ([`Self::open`], [`Self::keep_units`]), and the buffer
-    /// pool's answer to it; `None` before the session is open and on a rank's connection. The
-    /// answer's segment table of each region is the one the Storage Server holds for the region's
-    /// memory space: as `Open` answered it, with the segments this head granted since
+    /// pool's response to it; `None` before the session is open and on a rank's connection. The
+    /// response's segment table of each region is the one the Storage Server holds for the region's
+    /// memory space: as `Open` responded to it, with the segments this head granted since
     /// ([`Self::grant`]) and without those it withdrew ([`Self::withdraw`]).
     pub(crate) fn session(&self) -> Option<(&Open, &Opened)> {
         self.session
@@ -761,7 +761,7 @@ impl StorageClient {
                 .and_then(|registers| registers.completed.get(place))
                 .with_context(|| {
                     format!(
-                        "the answer states no completed word of group {} of scheduler \
+                        "the response states no completed word of group {} of scheduler \
                          {scheduler}",
                         group.0
                     )
@@ -878,7 +878,7 @@ impl StorageClient {
     }
 
     /// Applies `change` to the segment table of the memory space of the region named `region`,
-    /// as the session's answer states it for every region of that space: the Storage Server keeps
+    /// as the session's response states it for every region of that space: the Storage Server keeps
     /// one table per space. Nothing changes before the session is open, or for a region it does
     /// not state.
     fn change_table(&mut self, region: &str, change: impl Fn(&mut Segments)) {

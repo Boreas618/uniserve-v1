@@ -20,7 +20,7 @@
 //!    applied; a video's display aspect, frame rate, decoded frame count and soundtrack, and an
 //!    audio file's sample rate and decoded sample count.
 //! 4. The family processes the request from the probed media (`video_process`), its prompt
-//!    tokenized with the checkpoint's tokenizer, which the daemon answers the program with: its
+//!    tokenized with the checkpoint's tokenizer, which the daemon responds to the program with: its
 //!    size and frames, how each reference is decoded and encoded, the prompt as the text encoder
 //!    encodes it, and the denoiser rows the references take.
 //! 5. Each reference's media is copied into a sealed anonymous memory file, which the request holds
@@ -32,7 +32,7 @@
 //! run on the blocking pool.
 //!
 //! Every refusal is an `InputError::Invalid` naming the request parameter at fault,
-//! `input_references[i]` for a reference; the API answers it as an `invalid_request_error`.
+//! `input_references[i]` for a reference; the API responds to it as an `invalid_request_error`.
 //! Failures of the server's own resources (the blocking pool) are `InputError::Internal`.
 
 mod encodings;

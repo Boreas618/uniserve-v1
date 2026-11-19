@@ -223,7 +223,7 @@ pub(super) fn video_split(
     // epoch's bookkeeping name, while the page names the groups it places (`model`, `text`, `flow`).
     // A rank that looked itself up by the name it was launched under found neither and refused - so
     // the name is preferred when the page has it, and otherwise the page is asked the question it can
-    // answer: **which group places this class's block?** A media rank serves the denoiser, and a
+    // response: **which group places this class's block?** A media rank serves the denoiser, and a
     // group that places no transformer is another engine's.
     let named = groups.iter().find(|candidate| candidate.id.0 == group);
     let placing: Vec<&WorkerGroupConfig> = groups
@@ -441,7 +441,7 @@ mod tests {
     ///
     /// Every engine's main process is launched into one process group (`engine`), which is the
     /// epoch's bookkeeping name rather than the deployment's; the page names what it places (`model`,
-    /// `text`, `flow`). The page answers the question it states: the group that places the denoiser
+    /// `text`, `flow`). The page responds to the question it states: the group that places the denoiser
     /// is this rank's. A page where two groups place a denoiser does not say which rank is which, and
     /// is refused rather than guessed at.
     #[test]

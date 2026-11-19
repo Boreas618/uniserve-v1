@@ -6,7 +6,7 @@ requests one 124-frame ``t2va`` video at each. Every response is a complete
 MP4 at the requested size whose headers report the generated shape; the
 capabilities report the handshake's schedule, and a body naming a task is
 refused. With ``lora_dir`` naming a FastH3 adapter's directory, the same
-root serves the student's schedule, and a fixed-seed request answers the same
+root serves the student's schedule, and a fixed-seed request gets the same
 video twice.
 """
 
@@ -168,7 +168,7 @@ def test_a_fasth3_adapter_over_the_base_release_serves_its_student(
 
         # 107 frames are 4.46 seconds at 24 fps, inside the five seconds the
         # deployment prepares.
-        answers = []
+        responses = []
         for attempt in range(2):
             response = api.post(
                 "/v1/videos/sync",
@@ -183,7 +183,7 @@ def test_a_fasth3_adapter_over_the_base_release_serves_its_student(
                 media_format=media.MINIMAX_H3,
             )
             (tmp_path / f"fasth3-{attempt}.mp4").write_bytes(response.content)
-            answers.append(response.content)
+            responses.append(response.content)
         # The fused weights are the deployment's for every request: a
-        # fixed-seed request is answered with the same video again.
-        assert answers[0] == answers[1]
+        # fixed-seed request is responded to with the same video again.
+        assert responses[0] == responses[1]

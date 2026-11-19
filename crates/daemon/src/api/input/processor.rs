@@ -152,7 +152,7 @@ pub fn pipeline_tokenizer(
 
 /// The deployment's chat options as the built-in processor reads them: the configured template's
 /// source (a file's read exactly as written), its arguments, its content shape, and whether
-/// reasoning is answered apart from content.
+/// reasoning is responded to apart from content.
 ///
 /// # Errors
 ///
@@ -594,7 +594,7 @@ fn response_options(
             .and_then(|options| options.include_usage)
             .unwrap_or(false),
         requested_logprobs: request.logprobs,
-        // Only a response answered as one document carries prompt logprobs.
+        // Only a response returned as one document carries prompt logprobs.
         include_prompt_logprobs: request.prompt_logprobs.is_some(),
         include_reasoning: request.include_reasoning,
         return_token_ids: request.return_token_ids.unwrap_or(false),
@@ -645,7 +645,7 @@ fn validate_request(request: &ChatCompletionRequest) -> std::result::Result<(), 
     }
 
     // Holding a model to a tool call takes constrained decoding, as vLLM serves both of these
-    // choices, and this server has none: a model left free would answer in text under a
+    // choices, and this server has none: a model left free would respond in text under a
     // response that promised a call.
     let unserved = match &request.tool_choice {
         Some(ChatToolChoice::Required) => Some("`required`".to_owned()),

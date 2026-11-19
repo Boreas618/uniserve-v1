@@ -1,7 +1,7 @@
 //! Failures (SD §8.1): what a failed batch and a failed call do to the requests they carried and
 //! to the scheduler (SD §3.7 `update`, §7.2 "A call's failure", §7.6).
 //!
-//! - An executor that failed a batch, or answered it with other calls than it was given, stops
+//! - An executor that failed a batch, or responded to it with other calls than it was given, stops
 //!   the scheduler: every request it holds, running or waiting, leaves as `Migratable { Loss }`,
 //!   which the daemon resubmits, and the engine is told the first error, which names the batch.
 //! - A call that failed fails its request alone: an input the rank refused rejects it as invalid,
@@ -48,7 +48,7 @@ fn decoding_and_waiting() -> (Harness, RequestId, RequestId) {
     (harness, running, waiting)
 }
 
-/// A batch the device failed after it launched (its workers answer it with an error) stops the
+/// A batch the device failed after it launched (its workers respond to it with an error) stops the
 /// scheduler: the running request and the waiting one both leave as `Migratable { Loss }`, and
 /// the engine is told once, by the first error, which names the failed batch and what the device
 /// said (SD §3.7, §7.6; `in_process_stalls.rs`).
@@ -84,7 +84,7 @@ fn a_failed_batch_ends_its_requests_as_migratable_and_the_first_error_names_it()
     assert_eq!(harness.outputs().len(), outputs);
 }
 
-/// A batch the executor answers with other calls than it was given stops the scheduler: its
+/// A batch the executor responds with other calls than it was given stops the scheduler: its
 /// requests and the waiting one leave as `Migratable { Loss }`, and the failure names the batch
 /// (SD §3.7 `update`).
 #[test]
@@ -92,7 +92,7 @@ fn an_output_naming_other_calls_than_its_batch_fails_the_scheduler() {
     let (mut harness, running, waiting) = decoding_and_waiting();
     let held = harness.batches().pop().unwrap();
 
-    // The executor answers the held batch with no call at all.
+    // The executor responds to the held batch with no call at all.
     let output = BatchOutput {
         calls: Vec::new(),
         ..BatchOutput::default()

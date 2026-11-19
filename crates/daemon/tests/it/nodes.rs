@@ -112,8 +112,8 @@ fn a_stop_and_an_engine_s_close_reach_every_node() {
     let on_leader = engine.start(sleeper("leader", "stopped", 0, 0));
     let on_member = engine.start(sleeper("member", "stopped", 1, 0));
 
-    // The stop is answered once both nodes stopped the group (each killed and reaped its
-    // processes), and the engine's next request is answered in turn.
+    // The stop is responded to once both nodes stopped the group (each killed and reaped its
+    // processes), and the engine's next request is responded to in turn.
     engine.stop("stopped");
     assert!(!on_leader.runs() && !on_member.runs());
     let kept = engine.start(sleeper("member", "kept", 1, 0));

@@ -19,7 +19,7 @@
 //! thread with the other's state:
 //!
 //! - The main loop sends work ([`Thread::send`]) and waits for the result
-//!   of what it answers a client with at once ([`Thread::call`]): a session
+//!   of what it responds to a client with at once ([`Thread::call`]): a session
 //!   opened or closed, an engine found gone, a task's progress and end, a
 //!   peer's holds, the pools' listing, and at an exec of the process the
 //!   freeze and the handoff. The thread takes work at the start of each turn, and
@@ -32,7 +32,7 @@
 //!
 //! Each turn, for each deployment: read each group's `completed` register
 //! and advance the pool; take the requests of each submission queue in
-//! order (a record that cannot be read is answered `Refused { cause:
+//! order (a record that cannot be read is responded to `Refused { cause:
 //! Request }` where its number can be read, and dropped otherwise); tell the
 //! pool the host's monotonic clock; write the completions, a completion
 //! that finds no room staying pending in order (the scheduler keeps room for
@@ -40,7 +40,7 @@
 //! to wait); write each region's three capacity words for each queue pair
 //! when they changed, ringing the scheduler's doorbell if it waits for them;
 //! and send the tasks to start and to stop. A completion
-//! longer than a ring holds is answered `Refused { cause: Request }`: only a
+//! longer than a ring holds is responded to with `Refused { cause: Request }`: only a
 //! `List` of a cache too large for the ring comes to that, and it changed
 //! nothing. A queue pair whose indices the engine broke is served no more.
 //!
@@ -237,7 +237,7 @@ impl Thread {
     }
 
     /// Runs `work` on the thread and returns its result; `None` when the
-    /// thread has ended. The thread answers within one of its turns.
+    /// thread has ended. The thread responds within one of its turns.
     pub(crate) fn call<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Pools) -> T + Send + 'static,
@@ -246,7 +246,7 @@ impl Thread {
         self.send(move |pools| {
             let _ = sender.send(work(pools));
         });
-        // The answer's channel closes unanswered only when the thread ended.
+        // The response's channel closes without a response only when the thread ended.
         receiver
             .recv()
             .map_err(|_| io::Error::other("the buffer pool's thread ended"))
@@ -533,9 +533,9 @@ impl Deployment {
                                 let refused = Completion::Refused {
                                     cause: Cause::Request,
                                 };
-                                let mut answer = Vec::new();
-                                refused.encode(id, &mut answer);
-                                served.pending.push_back(answer);
+                                let mut response = Vec::new();
+                                refused.encode(id, &mut response);
+                                served.pending.push_back(response);
                             }
                         }
                     }
@@ -697,7 +697,7 @@ impl Pools {
             self.notify(notice);
         }
         // A trace writes out as its buffers fill, and the rest once the thread has nothing to do,
-        // so a turn that answers steps writes no more than a full buffer.
+        // so a turn that responds steps writes no more than a full buffer.
         if !busy {
             for (deployment, hosted) in &mut self.deployments {
                 hosted.watch.flush(deployment);
@@ -826,7 +826,7 @@ impl Pools {
             .region_number(region)
             .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
         let granted = hosted.pool.grant_segment(number, segment, first, units);
-        // The trace states the pool's answer, which a replay holds its own to.
+        // The trace states the pool's response, which a replay holds its own to.
         let input = || Input::Grant(region.to_owned(), segment, first, units, granted.clone());
         hosted.watch.acted(deployment, input);
         granted
@@ -861,7 +861,7 @@ impl Pools {
     /// groups, in the order the scheduler lists them, then the three
     /// capacity words of each region its groups and its classes name, by the
     /// region's number. Returns the session's number in the pool, the
-    /// answer and the queue pairs' descriptors ([`QueueDescriptors`]), in
+    /// response and the queue pairs' descriptors ([`QueueDescriptors`]), in
     /// order.
     ///
     /// # Errors
@@ -880,8 +880,8 @@ impl Pools {
             .or_insert_with(|| Deployment::new(deployment, limits, trace));
         let client = hosted.next;
         let admitted = hosted.pool.admit(client, open);
-        let answer = admitted.as_ref().map(|_| ()).map_err(Clone::clone);
-        let input = || Input::Open(client, open.clone(), answer);
+        let response = admitted.as_ref().map(|_| ()).map_err(Clone::clone);
+        let input = || Input::Open(client, open.clone(), response);
         hosted.watch.acted(deployment, input);
         let regions = admitted?;
         hosted.next += 1;
@@ -1264,13 +1264,15 @@ impl Pools {
             hosted.pool = pool;
             hosted.next = next;
             for queue in queues {
-                let descriptors_of_queue = QueueDescriptors::take(&mut descriptors).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "a queue pair's descriptors are missing",
-                    )
-                })?;
-                let pair = QueuePair::open(descriptors_of_queue, false).map_err(io::Error::other)?;
+                let descriptors_of_queue =
+                    QueueDescriptors::take(&mut descriptors).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "a queue pair's descriptors are missing",
+                        )
+                    })?;
+                let pair =
+                    QueuePair::open(descriptors_of_queue, false).map_err(io::Error::other)?;
                 hosted.queues.insert(
                     queue.queue,
                     Queue {

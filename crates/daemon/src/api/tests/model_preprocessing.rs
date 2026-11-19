@@ -30,7 +30,7 @@ const SERVED_MODEL: &str = "served-model";
 /// message, then an open assistant turn when a generation prompt is requested.
 const CHAT_TEMPLATE: &str = "{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
 /// Special tokens added to the synthetic tokenizer: ChatML turn delimiters,
-/// image-marker tokens, and reasoning and answer delimiters.
+/// image-marker tokens, and reasoning and respond delimiters.
 const SPECIAL_TOKENS: &[&str] = &[
     "<|im_start|>",
     "<|im_end|>",
@@ -190,7 +190,7 @@ fn runtime_limits() -> GenerationLimits {
 }
 
 /// Lowers a chat completion as the deployment's `Processor` does for its
-/// route, answering a refusal as the route does.
+/// route, responding to a refusal as the route does.
 fn preprocess_chat(
     processor: &Processor,
     request_id: String,
@@ -411,7 +411,7 @@ fn with_template(class: &str, template: &'static str) -> Processor {
 
 /// A chat request that asks for image output is refused by name: no served
 /// profile generates images, so asking for one alone — or beside text — is a
-/// refusal, not a text answer.
+/// refusal, not a text response.
 #[test]
 fn a_chat_request_for_image_output_is_refused_by_name() {
     let (_directory, _tokenizer, processor) = resolved_model("ChatForCausalLM");

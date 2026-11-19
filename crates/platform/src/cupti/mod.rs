@@ -232,7 +232,7 @@ fn require_version(version: u32) -> Result<()> {
 /// static injection (the `InitializeInjectionNvtx2_fnptr` symbol of NVTX's
 /// load sequence), which NVTX consults after a library named in its
 /// environment, so a profiler that injects its own library keeps the marks.
-/// Answers 0, NVTX's failure, when CUPTI is missing or refused; NVTX then
+/// Returns 0, NVTX's failure, when CUPTI is missing or refused; NVTX then
 /// emits nothing.
 ///
 /// # Safety

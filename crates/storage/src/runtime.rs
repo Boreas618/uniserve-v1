@@ -14,7 +14,7 @@
 //! that names the variant, and the variant's fields in the order they are
 //! declared; a list is its length as a `u32` followed by its elements. A
 //! record that is not one of its session's version is an error to its
-//! reader, which the buffer pool answers with [`Completion::Refused`] where
+//! reader, which the buffer pool responds with [`Completion::Refused`] where
 //! it can read the number and drops otherwise.
 //!
 //! The interface is versioned ([`VERSIONS`]): an engine states the window of
@@ -115,7 +115,7 @@ pub enum Cause {
 
 /// What an engine epoch states to open its session with the buffer pool of
 /// its deployment: its layout. It travels on the Storage Server's socket;
-/// the answer is [`Opened`], with one queue pair's descriptors per scheduler.
+/// the response is [`Opened`], with one queue pair's descriptors per scheduler.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Open {
     /// The oldest version of this interface the engine speaks (its build's
@@ -215,7 +215,7 @@ pub struct Class {
     /// part of each logical tensor each rank holds and where its bytes lie
     /// ([`encoding`]). A host copy records the encoding of the class that
     /// wrote it; a `Load` or a `Restore` of a copy of the same tensors in
-    /// another encoding is answered with a [`Completion::Copy`] that names
+    /// another encoding is responded to with a [`Completion::Copy`] that names
     /// both, and the worker runs it through the copy manifest of the two.
     pub encoding: [u8; 32],
 }
@@ -297,7 +297,7 @@ pub struct Group {
     pub parts: Vec<Vec<(String, u32)>>,
 }
 
-/// The answer to [`Open`]. The descriptors of the queue pairs travel with
+/// The response to [`Open`]. The descriptors of the queue pairs travel with
 /// it (`crate::QueueDescriptors`), one queue pair per scheduler in the order
 /// of [`Open::schedulers`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1346,7 +1346,7 @@ impl Completion {
         }
     }
 
-    /// Reads a completion and the number of the request it answers from a
+    /// Reads a completion and the number of the request it responds from a
     /// record.
     ///
     /// # Errors

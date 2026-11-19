@@ -528,8 +528,8 @@ impl EngineControl {
     }
 
     /// Connects to the daemon's process socket as a client of it, and returns the connection and
-    /// the deployment's nodes the daemon's welcome states. The daemon's service answers every
-    /// request on it, so each read below ends with the answer or with the connection's end.
+    /// the deployment's nodes the daemon's welcome states. The daemon's service responds to every
+    /// request on it, so each read below ends with the response or with the connection's end.
     fn connect(&self) -> anyhow::Result<(Connection, Vec<process::Node>)> {
         let mut control = Connection::connect(&self.processes)
             .with_context(|| format!("connecting to the daemon at {}", self.processes))?;
@@ -716,7 +716,7 @@ impl EngineControl {
             );
             anyhow::ensure!(
                 matches!(reply.kind, Some(reply::Kind::StorageConfigured(_))),
-                "the daemon of {} answered the settings with no result",
+                "the daemon of {} responded to the settings with no result",
                 node.host
             );
         }
@@ -762,7 +762,10 @@ impl EngineControl {
                     reply.error
                 );
                 let Some(reply::Kind::Spans(page)) = reply.kind else {
-                    anyhow::bail!("the daemon of {} answered its spans with none", node.host);
+                    anyhow::bail!(
+                        "the daemon of {} responded to its spans with none",
+                        node.host
+                    );
                 };
                 let decoded: Vec<service::span::Span> = service::msgpack::decode(&page.spans)
                     .with_context(|| format!("reading the spans of {}", node.host))?;
@@ -990,7 +993,7 @@ impl Drop for Awaiting<'_> {
     }
 }
 
-/// Answers the hello `hello` that engine `engine` said on its request link with this daemon's
+/// Responds to the hello `hello` that engine `engine` said on its request link with this daemon's
 /// welcome, written on `writer`, the link's write half: the daemon's half of the request
 /// interface's handshake, wherever the link was made (this control's request socket, or a pair a
 /// test made). The engine is served in the newest version of the engine interface both windows
@@ -1068,7 +1071,7 @@ pub(crate) fn await_start(reader: &mut Connection) -> anyhow::Result<(EngineInfo
     }
 }
 
-/// Reads the reply `id` on a control connection. The daemon's service answers every request on
+/// Reads the reply `id` on a control connection. The daemon's service responds to every request on
 /// it, so the read ends with the reply or with the connection's end.
 fn await_reply(control: &mut Connection, id: u64) -> anyhow::Result<process::Reply> {
     loop {

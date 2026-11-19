@@ -182,7 +182,7 @@ impl KvCacheConfig {
     }
 }
 
-/// The numbers the buffer pool gave the regions the cache's memory is (the answer to `Open`):
+/// The numbers the buffer pool gave the regions the cache's memory is (the response to `Open`):
 /// what tells a run a completion states, `(region, first unit, count)`, as units of the pool,
 /// state units or pages of the host tier.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -549,7 +549,7 @@ impl KvCacheMemory {
     }
 
     /// States the regions of the cache's memory, as the buffer pool numbered them in its
-    /// answer to `Open`: what [`Self::copy`] tells the runs of a copy by. They are the same
+    /// response to `Open`: what [`Self::copy`] tells the runs of a copy by. They are the same
     /// for the life of the session.
     ///
     /// # Errors

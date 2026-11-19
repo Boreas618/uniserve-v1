@@ -8,11 +8,11 @@
 //! (`engine::serve`), run on a thread of this process over socket pairs; below the schedulers,
 //! the executors and the buffer pool are fakes (`testkit::engine`). The default fake serves text
 //! alone, so the engine refuses every video submission as an invalid request. The fake engine
-//! holds no rank: an operation on the ranks answers with no rank's result, and one on the KV
+//! holds no rank: an operation on the ranks responds with no rank's result, and one on the KV
 //! cache's segments (sleep, wake, making room) is refused, since the engine holds no session
 //! with a Storage Server whose segments it would change.
 //!
-//! A test that states an engine's every answer itself plays the engine over a socket pair
+//! A test that states an engine's every response itself plays the engine over a socket pair
 //! ([`scripted_client`]).
 
 use std::collections::BTreeSet;
@@ -211,7 +211,7 @@ fn process_link(
     (commands, reported)
 }
 
-/// What a test's engine is given to answer ([`scripted_client`]).
+/// What a test's engine is given to respond ([`scripted_client`]).
 pub(crate) enum Arrival<'a> {
     /// A submitted request, which the engine accepts on scheduler 0 before its events, under the
     /// identity its connection gave it.
@@ -504,7 +504,7 @@ pub(crate) async fn exchange(router: &Router, mut request: Request<Body>) -> Rec
     sender
         .send_request(request)
         .await
-        .expect("the connection answers")
+        .expect("the connection responds")
 }
 
 /// Sends `request` to `router` over a connection ([`exchange`]) and returns the status, the
@@ -585,7 +585,7 @@ pub(crate) enum Seen {
 }
 
 /// The commands the leader sent the engines, by launch generation: shared by the fake nodes,
-/// which take the ones sent before each request they answer, and the fake engines' delivery.
+/// which take the ones sent before each request they respond, and the fake engines' delivery.
 type Sent = Arc<std::sync::Mutex<Receiver<(u64, proto::process::Command)>>>;
 
 /// The commands taken from `sent` and not yet delivered, oldest first.

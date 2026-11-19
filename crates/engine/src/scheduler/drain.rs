@@ -3,13 +3,13 @@
 //! deadline and ends the rest as migratable then, a video request at a step boundary. A drain to
 //! an epoch of another layout also gives the device memory back as requests end, by `Resize`.
 //!
-//! The drain is answered by `reply_at_boundary` (`mod.rs`) once no request remains and, with
+//! The drain is responded to by `reply_at_boundary` (`mod.rs`) once no request remains and, with
 //! `shrink`, no `Resize` and no request that gives units back (`Scheduler::gives_back`: a
 //! `Detach`, the `Commit`s of a request that left, the `Store`s of its blocks to the host) of the
-//! scheduler is still to be taken or answered and every device region answered a `Resize`
-//! submitted after the last such request was answered. `shrink_regions` therefore asks for a
+//! scheduler is still to be taken or responded and every device region responded to a `Resize`
+//! submitted after the last such request was responded to. `shrink_regions` therefore asks for a
 //! region's units while something there is free beyond what the running requests may still take
-//! before they end, or still retiring once no request remains, and once after each such answer,
+//! before they end, or still retiring once no request remains, and once after each such response,
 //! whose units the capacity words read with it may not show yet; the shrink ends once nothing
 //! more frees.
 
@@ -30,7 +30,7 @@ impl Scheduler {
     /// (no deadline, before an epoch that processes requests otherwise) ends no request as
     /// migratable: the queued ones are admitted in their turn and every one runs to its end. With
     /// `shrink` (a drain to an epoch of another layout) the device memory is given back as
-    /// requests end. `reply` is answered once no request remains.
+    /// requests end. `reply` is responded to once no request remains.
     pub(super) fn drain(
         &mut self,
         cause: MigrationCause,
@@ -95,18 +95,18 @@ impl Scheduler {
     /// or evictable now that no running request may still take before it ends
     /// (`Kv::units_to_end`), when there are such units; once no request remains, also
     /// while units still retire, which come free once the batches that may read them have ended;
-    /// and when a request that gives units back was answered since the region's last `Resize`
+    /// and when a request that gives units back was responded to since the region's last `Resize`
     /// (`Scheduler::released`).
     /// A running request steps on to its end, and gives its units back as it leaves. The buffer
     /// pool evicts in the order this queue pair installed, the whole of each region's order
     /// while it shrinks (`install_victims`), and never takes a private or pinned block, so a
     /// shrink stops short while requests run and each `Resized` lets the next one take what has
-    /// come free since. Each `Resized` is reported as `Output::Shrunk` (`answered`).
+    /// come free since. Each `Resized` is reported as `Output::Shrunk` (`responded`).
     ///
     /// What a region gives back is never more than it holds beyond the blocks the live requests
     /// asked for (`Kv::units_asked`) and the units the running ones may still take: the
     /// scheduler's own count of its requests. `available` alone may show more than the region
-    /// can give, since the capacity words read with an answer may not show what it changed yet,
+    /// can give, since the capacity words read with a response may not show what it changed yet,
     /// a `Resized` among them, and since it counts, beyond the installed head, the blocks the
     /// scheduler believes to be in the region's order, a belief that another queue pair's
     /// evictions may have made wrong (SD §4.5). A `Resize` that asked for fewer units would take
@@ -343,7 +343,7 @@ mod tests {
         while let Some((id, owner, request, completion)) =
             bench.scheduler.next_completion().unwrap()
         {
-            bench.scheduler.answered(id, owner, request, completion);
+            bench.scheduler.responded(id, owner, request, completion);
         }
         assert_eq!(bench.scheduler.kv.capacity(0), 54);
         assert!(
@@ -359,11 +359,11 @@ mod tests {
         assert!(written(&mut bench).is_empty());
     }
 
-    /// The buffer pool writes a `Detach`'s answer before the capacity words that show what it
-    /// gave back: a shrinking drain whose last request was detached is answered only once every
-    /// device region answered a `Resize` submitted after that answer (SD §3.8).
+    /// The buffer pool writes a `Detach`'s response before the capacity words that show what it
+    /// gave back: a shrinking drain whose last request was detached is responded to only once every
+    /// device region responded to a `Resize` submitted after that response (SD §3.8).
     #[test]
-    fn a_shrinking_drain_answers_after_a_resize_that_follows_the_last_detach() {
+    fn a_shrinking_drain_responds_after_a_resize_that_follows_the_last_detach() {
         let (mut bench, _outputs) = scheduler();
         bench.attach(&[(A, OWNER_A, 3)]);
         let scheduler = &mut bench.scheduler;
@@ -391,10 +391,10 @@ mod tests {
         };
         assert_eq!(*request, detach(vec![(A, 1)]));
 
-        // Its answer arrives with words that show nothing free: every device region is asked
-        // once more, and the drain waits for the answers.
+        // Its response arrives with words that show nothing free: every device region is asked
+        // once more, and the drain waits for the responses.
         bench.complete(detached, &Completion::Done);
-        assert!(bench.answers().is_empty(), "its owner is forgotten");
+        assert!(bench.responses().is_empty(), "its owner is forgotten");
         bench.scheduler.drain_due(Instant::now());
         bench.scheduler.reply_at_boundary();
         assert!(replied.try_recv().is_err());
@@ -422,7 +422,7 @@ mod tests {
         while let Some((id, owner, request, completion)) =
             bench.scheduler.next_completion().unwrap()
         {
-            bench.scheduler.answered(id, owner, request, completion);
+            bench.scheduler.responded(id, owner, request, completion);
         }
         bench.scheduler.drain_due(Instant::now());
         bench.scheduler.reply_at_boundary();
@@ -430,11 +430,11 @@ mod tests {
     }
 
     /// The host store of a block a request committed as it left holds the block's device copy
-    /// until it ends: a shrinking drain is answered only once the store was answered and every
-    /// device region answered a `Resize` submitted after it, which takes the block (SD §3.8; a
+    /// until it ends: a shrinking drain is responded to only once the store was responded to and every
+    /// device region responded to a `Resize` submitted after it, which takes the block (SD §3.8; a
     /// sleep then finds its regions holding no unit).
     #[test]
-    fn a_shrinking_drain_answers_after_the_host_stores_of_its_blocks_end() {
+    fn a_shrinking_drain_responds_after_the_host_stores_of_its_blocks_end() {
         let (mut bench, _outputs) = scheduler();
         *bench.scheduler.kv.available_mut() = vec![0; 4];
         let store = runtime::Request::Store {
@@ -452,7 +452,7 @@ mod tests {
         };
         assert_eq!(*request, store);
 
-        // No request remains and nothing is free, but the store is outstanding: no answer.
+        // No request remains and nothing is free, but the store is outstanding: no response.
         let (reply, replied) = crossbeam_channel::bounded(1);
         bench
             .scheduler
@@ -460,13 +460,13 @@ mod tests {
         bench.scheduler.reply_at_boundary();
         assert!(replied.try_recv().is_err());
 
-        // The store ends; the words read with its answer may not show the block's units yet, so
-        // every device region is asked once more, and the drain waits for the answers.
+        // The store ends; the words read with its response may not show the block's units yet, so
+        // every device region is asked once more, and the drain waits for the responses.
         bench.complete(stored, &Completion::Stored { keys: Vec::new() });
         while let Some((id, owner, request, completion)) =
             bench.scheduler.next_completion().unwrap()
         {
-            bench.scheduler.answered(id, owner, request, completion);
+            bench.scheduler.responded(id, owner, request, completion);
         }
         bench.scheduler.drain_due(Instant::now());
         bench.scheduler.reply_at_boundary();
@@ -487,7 +487,7 @@ mod tests {
         while let Some((id, owner, request, completion)) =
             bench.scheduler.next_completion().unwrap()
         {
-            bench.scheduler.answered(id, owner, request, completion);
+            bench.scheduler.responded(id, owner, request, completion);
         }
         bench.scheduler.drain_due(Instant::now());
         bench.scheduler.reply_at_boundary();

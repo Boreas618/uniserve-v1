@@ -277,7 +277,7 @@ fn a_cached_image_skips_its_encode() {
 /// order, whose units the buffer pool's `available` counts, and a request that pins it takes it
 /// out of that count. A request showing that image and a new one, while a running request holds
 /// the rest of the buffers, therefore waits in the queue until the running request has ended, and
-/// the buffer pool is asked for no admission it answers `Full` (SD §3.5 `fits`: an encoder output
+/// the buffer pool is asked for no admission it responds with `Full` (SD §3.5 `fits`: an encoder output
 /// whose `Pin` `cache` expects to find and that no request holds takes its size while it lies in
 /// the installed head; §4.5 "Installing the order").
 #[test]
@@ -301,9 +301,9 @@ fn a_cached_encoder_output_no_request_holds_takes_its_units_from_the_admission_t
     let both = harness.submit(request);
     harness.settle(300);
 
-    let full = harness.answers().into_iter().any(|answer| {
+    let full = harness.responses().into_iter().any(|response| {
         matches!(
-            answer,
+            response,
             (
                 Request::Allocate {
                     class: ENCODER_CLASS,
@@ -368,8 +368,8 @@ fn an_encoder_output_the_buffer_pool_does_not_hold_is_computed_and_committed() {
         harness.batches_of_phase(second, Phase::VisionEncode).len(),
         1
     );
-    let committed = harness.answers().into_iter().any(|answer| {
-        matches!(answer, (Request::Commit { key: of, .. }, Completion::Committed) if of == key)
+    let committed = harness.responses().into_iter().any(|response| {
+        matches!(response, (Request::Commit { key: of, .. }, Completion::Committed) if of == key)
     });
     assert!(committed);
     assert_eq!(harness.tokens(second).len(), 2);

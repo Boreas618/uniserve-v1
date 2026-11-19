@@ -174,7 +174,7 @@ impl Kv {
         }]
     }
 
-    /// Applies the answer to `request`'s `Import` of `tables` for `owner` and returns the
+    /// Applies the response to `request`'s `Import` of `tables` for `owner` and returns the
     /// requests it calls for. Blocks imported for a lend of `tokens` tokens hold its prompt up to
     /// them: each class's full pages are committed under their keys, read-only from now on, its
     /// partial last page is the request's to write on, and the blocks of its first chunk and the

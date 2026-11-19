@@ -265,7 +265,7 @@ pub struct Server {
     /// The sessions of engine epochs with the deployments' buffer pools,
     /// and the pools' thread.
     sessions: sessions::Sessions,
-    /// The readiness record the server published, which [`Request::Status`] answers; `None`
+    /// The readiness record the server published, which [`Request::Status`] responds; `None`
     /// until the server serves.
     readiness: Option<::storage::Readiness>,
     /// The deployments' KV programs ([`programs`]).
@@ -323,7 +323,7 @@ impl Server {
         Ok(server)
     }
 
-    /// The readiness record the server published, which a [`Request::Status`] answers from now
+    /// The readiness record the server published, which a [`Request::Status`] responds from now
     /// on.
     pub fn set_readiness(&mut self, readiness: ::storage::Readiness) {
         self.readiness = Some(readiness);

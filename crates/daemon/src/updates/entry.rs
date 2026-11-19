@@ -938,7 +938,7 @@ impl Replica {
 /// Makes the room the targets of the leader's epoch updates ask for in their GPUs' quotas, until
 /// `stop` is cancelled: each ask in turn, every serving engine giving back the tail of its KV
 /// cache until each GPU the ask names holds its bytes beside everything its quota reserves
-/// ([`Leader::make_room`]), then the target answered ([`crate::updates::Updater::room_made`]).
+/// ([`Leader::make_room`]), then the target responded ([`crate::updates::Updater::room_made`]).
 pub(crate) fn make_rooms(leader: &Arc<Leader>, stop: &tokio_util::sync::CancellationToken) {
     let Some(mut asks) = leader.updates.room_asks() else {
         return;

@@ -1101,7 +1101,7 @@ fn a_rollback_grows_the_previous_epoch_into_what_the_targets_release_freed() {
     deployment.apply(update);
     deployment
         .updater
-        .rollback(decision("the target answers worse"))
+        .rollback(decision("the target responds worse"))
         .expect("an update is on trial");
     deployment.run();
     assert_eq!(deployment.status()["phase"], "rolled_back");
@@ -1120,7 +1120,7 @@ fn a_rollback_grows_the_previous_epoch_into_what_the_targets_release_freed() {
     deployment.apply(update);
     deployment
         .updater
-        .rollback(decision("the target answers worse"))
+        .rollback(decision("the target responds worse"))
         .expect("an update is on trial");
     deployment.run();
     deployment.engines.start_controlled(HOST, RELAUNCHED, BUILD);
@@ -1369,7 +1369,7 @@ fn a_commit_publishes_the_target_at_every_node_that_claimed_it() {
     start(&mut deployment);
     deployment
         .updater
-        .rollback(decision("the target answers worse"))
+        .rollback(decision("the target responds worse"))
         .expect("an update is on trial");
     deployment.run();
     assert_eq!(deployment.status()["phase"], "rolled_back");
@@ -1439,7 +1439,7 @@ fn an_epoch_update_moves_one_replica_and_the_other_serves_on() {
     moving(&mut deployment);
     deployment
         .updater
-        .rollback(decision("the target answers worse"))
+        .rollback(decision("the target responds worse"))
         .expect("an update is on trial");
     deployment.run();
     assert_eq!(deployment.status()["phase"], "rolled_back");
@@ -1533,7 +1533,7 @@ fn a_change_of_the_replica_count_moves_every_replica() {
             } else {
                 deployment
                     .updater
-                    .rollback(decision("the target answers worse"))
+                    .rollback(decision("the target responds worse"))
                     .expect("an update is on trial");
                 deployment.run();
                 assert_eq!(deployment.status()["phase"], "rolled_back", "{case}");
@@ -1743,7 +1743,7 @@ fn a_target_lost_while_preparing_abandons_the_update() {
 const GPU: [u8; 16] = [7; 16];
 
 /// A target whose start lacks room in its GPU's quota asks for it before it parks: the leader is
-/// passed the ask, and once the serving engines made the room the target is answered, parks, and
+/// passed the ask, and once the serving engines made the room the target is responded to, parks, and
 /// the switch goes on.
 #[test]
 fn a_target_that_lacks_room_parks_once_the_serving_engines_made_it() {
@@ -1792,7 +1792,7 @@ fn a_target_that_lacks_room_parks_once_the_serving_engines_made_it() {
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
 }
 
-/// Room the serving engines cannot make abandons the update: the target is answered with their
+/// Room the serving engines cannot make abandons the update: the target is responded to with their
 /// refusal and stopped, its storage is retired at once, and the serving engine grows back into
 /// what that freed, the room its cache gave the target included.
 #[test]
@@ -1842,8 +1842,8 @@ fn room_the_serving_engines_cannot_make_abandons_the_update_and_they_grow_back()
 }
 
 /// An engine that asks for room while no update prepares it, such as an epoch's first start, is
-/// answered that no room is made: its start fails as it would for want of room, rather than
-/// waiting for an answer.
+/// responded to that no room is made: its start fails as it would for want of room, rather than
+/// waiting for a response.
 #[test]
 fn an_ask_for_room_of_no_target_is_refused() {
     const CONTROLLED: u64 = 7;
@@ -1918,7 +1918,7 @@ fn a_target_of_the_same_layout_takes_the_memory_only_when_its_regions_are_its_ow
 }
 
 /// A target that exits as it starts abandons the update with a failure that names the engine's
-/// exit status and the error it stated as it ended (its exit reason): what the `PUT`'s answer, the
+/// exit status and the error it stated as it ended (its exit reason): what the `PUT`'s response, the
 /// revision's reason and the update's `failure` state of why the update did not stand.
 #[test]
 fn a_target_that_exits_as_it_starts_names_its_error_in_the_failure() {

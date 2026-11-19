@@ -7,7 +7,7 @@ dependency is the model package ``packages/qwen3``, under a closed loop of
 greedy requests. One run shows the probes' whole life:
 
 1. **Built in.** The request and step probes are always attached, to interface
-   functions alone: ``/metrics`` answers vLLM's metric names
+   functions alone: ``/metrics`` responds vLLM's metric names
    (``time_to_first_token_seconds``, ``inter_token_latency_seconds``,
    ``e2e_request_latency_seconds``, ``request_queue_time_seconds``, the token
    counters, ``num_requests_running``, ``iteration_tokens_total``) with the
@@ -18,7 +18,7 @@ greedy requests. One run shows the probes' whole life:
    its end every probe metric before and after the switch side by side.
    ``latency``'s ``kernel_time`` attaches to every kernel, so the update's
    graphs are captured with the ``range_marker`` stamp around every launch:
-   ``/metrics`` answers ``kernel_seconds`` by kernel, growing at every step.
+   ``/metrics`` responds ``kernel_seconds`` by kernel, growing at every step.
    A probe package the case writes, ``forward-time``, attaches to two
    functions of the model's module inside ``forward`` (the attention's and
    the MLP's), which the rank's probed copy of the module brackets with the
@@ -294,7 +294,7 @@ class Traffic:
                 self._progress.notify_all()
 
     def stop(self) -> None:
-        """End the loop once every request in flight answered."""
+        """End the loop once every request in flight responded."""
         self._stop.set()
         for thread in self._threads:
             thread.join()

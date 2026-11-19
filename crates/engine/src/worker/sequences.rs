@@ -12,7 +12,7 @@
 //!
 //! The registers are the engine's: per queue pair whose registers hold the group's word, an
 //! engine-end mapping of the queue pair ([`storage::QueuePair::open`] of the queue pair's
-//! descriptor) and the word's index, which the answer to `Open` states. The mapping is used for
+//! descriptor) and the word's index, which the response to `Open` states. The mapping is used for
 //! that word alone and is owned here, so it lives as long as anything may write the word. On a
 //! host that holds no register (an engine process whose ranks belong to a group scheduled on
 //! another host), the value is reported to the scheduler node instead.

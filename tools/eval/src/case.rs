@@ -7,7 +7,7 @@
 //! served by the reference implementation the case's protocol names.
 //! The items, each over every request a cancel change did not disconnect:
 //!
-//! 1. no failed request: each request answered 200 and its stream completed
+//! 1. no failed request: each request responded 200 and its stream completed
 //!    (any classifier but `ok` that is not a closed connection);
 //! 2. no closed connection: none ended in a transport failure or in a stream
 //!    without its terminal event;
@@ -291,7 +291,7 @@ fn window_measures(
             }
         }
     }
-    let unanswered = |records: &[&&Request]| {
+    let without_response = |records: &[&&Request]| {
         records
             .iter()
             .filter(|record| {
@@ -307,9 +307,9 @@ fn window_measures(
         "end_s": window.end_s,
         "submitted": submitted.len(),
         "in_flight_at_start": in_flight.len(),
-        // The streams the window's action cut: in flight at its start and not answered whole.
-        "in_flight_cut": unanswered(&in_flight),
-        "failed_closed_or_truncated": unanswered(&submitted),
+        // The streams the window's action cut: in flight at its start and not responded to whole.
+        "in_flight_cut": without_response(&in_flight),
+        "failed_closed_or_truncated": without_response(&submitted),
         "ttft_p50_ms": percentile(&ttfts, 50.0),
         "ttft_p99_ms": percentile(&ttfts, 99.0),
         "ttft_max_ms": ttfts.iter().copied().fold(0.0, f64::max),

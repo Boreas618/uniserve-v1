@@ -108,8 +108,8 @@ impl Engine {
 
     /// The engine's start asks for room before it parks, as a target beside a serving epoch that
     /// holds its GPUs' quotas does: ask `id` for `devices` (each a GPU's identity and the bytes its
-    /// quota must hold). It parks once a `Room` of that id answers that the room was made, and
-    /// reports nothing more when the answer refuses it, as a start that failed.
+    /// quota must hold). It parks once a `Room` of that id responds that the room was made, and
+    /// reports nothing more when the response refuses it, as a start that failed.
     pub fn want_room(&mut self, id: u64, devices: &[GpuRoom]) {
         self.wanting = Some((id, devices.to_vec()));
     }

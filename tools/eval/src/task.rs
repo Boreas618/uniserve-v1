@@ -34,7 +34,7 @@ pub enum TaskName {
     I2i,
     /// A text completion about an input image.
     I2t,
-    /// A streamed answer that interleaves text and images.
+    /// A streamed response that interleaves text and images.
     Interleave,
     /// A video with its soundtrack, from UniServe's `/v1/videos` body.
     Video,
@@ -721,7 +721,7 @@ impl<'a> Task<'a> {
                 validation
             }
             TaskName::Interleave => {
-                // How many images an answer holds is the model's choice: the run
+                // How many images a response holds is the model's choice: the run
                 // is valid once interleaving was exercised, some request having
                 // produced an image.
                 let mut validation = Validation::of(self.image_checks(records));

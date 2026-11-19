@@ -168,7 +168,7 @@ def storage_status(
     """  # noqa: D205
     if deployment is None and len(deployments_under(runtime)) != 1:
         return None
-    answered = subprocess.run(
+    responded = subprocess.run(
         [
             str(uniserve),
             "storage-server",
@@ -181,9 +181,9 @@ def storage_status(
         text=True,
         check=False,
     )
-    if answered.returncode != 0:
+    if responded.returncode != 0:
         return None
-    return json.loads(answered.stdout)
+    return json.loads(responded.stdout)
 
 
 def keep_server_logs(runtime: Path, kept: Path | None) -> None:

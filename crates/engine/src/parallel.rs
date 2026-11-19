@@ -17,7 +17,7 @@
 //! rendezvous on the listener its daemon reserved before the process existed, so the endpoint
 //! every process was given is live from the start. Every other process binds a listener of its
 //! own before it announces it, connects to the rendezvous once and states the members it holds
-//! and that listener ([`Formation::Join`]). Once every member is stated, the rendezvous answers
+//! and that listener ([`Formation::Join`]). Once every member is stated, the rendezvous responds
 //! every process with the endpoint of each member's process ([`Formation::Table`]). Each member
 //! then connects once to every lower member another process holds, opening the connection with
 //! the two members it joins ([`Formation::Pair`]), and each process accepts the connections of
@@ -30,7 +30,7 @@
 //! **Waits.** The formation waits for processes that may not exist yet, so it is bounded by the
 //! epoch's join bound (`worker_config.join_timeout`). Once formed, a collective waits for the
 //! other members without a bound of its own: a member whose process exits closes its
-//! connections, and a TCP connection fails once the peer's host stops answering
+//! connections, and a TCP connection fails once the peer's host stops responding
 //! (`service::Liveness`), so the collective fails with the connection.
 //!
 //! **Collective ordering.** Every member must call the same collectives in the same order, and one
@@ -427,7 +427,7 @@ enum Formation {
         members: Vec<u32>,
         endpoint: String,
     },
-    /// The rendezvous's answer to every process: the endpoint of each member's process, by
+    /// The rendezvous's response to every process: the endpoint of each member's process, by
     /// member.
     Table { endpoints: Vec<String> },
     /// The first frame of a connection between members of two processes: member `from` dialled
@@ -475,7 +475,7 @@ fn same_epoch(identity: &Identity, ours: &Identity) -> Result<()> {
 
 /// Serves the rendezvous on `listener`, as the process holding the members `held` (member 0
 /// among them) at `endpoint`: accepts every other process's statement until every member of the
-/// group's `size` is stated once, then answers each with the table, which it returns.
+/// group's `size` is stated once, then responds to each with the table, which it returns.
 fn serve(
     listener: &Listener,
     endpoint: &str,
@@ -530,20 +530,20 @@ fn serve(
     )?;
 
     let table: Vec<String> = endpoints.into_iter().flatten().collect();
-    let answer = Formation::Table {
+    let response = Formation::Table {
         endpoints: table.clone(),
     };
     for mut connection in joined {
-        connection
-            .deliver(&answer)
-            .map_err(|error| Error::transport_source("answering a host group's process", error))?;
+        connection.deliver(&response).map_err(|error| {
+            Error::transport_source("responding to a host group's process", error)
+        })?;
     }
     Ok(table)
 }
 
 /// Joins the rendezvous at `endpoint` as the process holding the members `held`: binds a listener
 /// on the interface the rendezvous is reached through, states it with the members, and returns it
-/// with the table the rendezvous answers.
+/// with the table the rendezvous responds.
 fn join(
     endpoint: &str,
     identity: &Identity,
@@ -586,17 +586,17 @@ fn join(
         .map_err(|error| Error::transport_source("stating this process's members", error))?;
 
     let left = deadline.saturating_duration_since(Instant::now());
-    let answer = connection
+    let response = connection
         .recv::<Formation>(left)
         .map_err(|error| Error::transport_source("awaiting the host group's table", error))?
         .ok_or_else(|| {
             Error::transport(format!(
-                "the host group's rendezvous at {endpoint} answered with no table in time"
+                "the host group's rendezvous at {endpoint} responded with no table in time"
             ))
         })?;
-    let Formation::Table { endpoints } = answer else {
+    let Formation::Table { endpoints } = response else {
         return Err(Error::transport(
-            "the host group's rendezvous answered with no table",
+            "the host group's rendezvous responded with no table",
         ));
     };
     if endpoints.len() != size {
@@ -1013,7 +1013,7 @@ mod tests {
 
     /// Another program reaching the rendezvous (a client probing the port, or one that connects
     /// and stays silent) neither stops nor joins the group: the members form the group, and the
-    /// client's connection is closed without an answer.
+    /// client's connection is closed without a response.
     #[test]
     fn a_stranger_on_the_rendezvous_does_not_stop_the_group() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1031,8 +1031,8 @@ mod tests {
             assert_eq!(values, vec![vec![0], vec![1], vec![2]]);
         }
 
-        let mut answer = Vec::new();
-        assert_eq!(stranger.read_to_end(&mut answer).unwrap_or(0), 0);
+        let mut response = Vec::new();
+        assert_eq!(stranger.read_to_end(&mut response).unwrap_or(0), 0);
         drop(silent);
     }
 

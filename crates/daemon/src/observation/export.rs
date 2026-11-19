@@ -153,7 +153,7 @@ async fn send(client: &reqwest::Client, url: &str, body: Vec<u8>) -> anyhow::Res
         .send()
         .await?;
     let status = response.status();
-    anyhow::ensure!(status.is_success(), "{url} answered {status}");
+    anyhow::ensure!(status.is_success(), "{url} responded {status}");
     Ok(())
 }
 

@@ -27,9 +27,9 @@ use super::{Block, BufferPool, ClientId, Copy, Deferred, Held, Memories, QueueId
 
 /// Acts on an input as the buffer pool's thread does: the replay's pool and
 /// the enumeration's are driven by the same inputs the thread records. An
-/// unreadable request is answered by the thread and changes nothing.
+/// unreadable request is responded to by the thread and changes nothing.
 ///
-/// Returns the pool's answer to an input that has one (an `Open`, a grant, a
+/// Returns the pool's response to an input that has one (an `Open`, a grant, a
 /// withdrawal): admitted, or refused and why, having changed nothing.
 ///
 /// # Errors
@@ -69,18 +69,18 @@ pub(crate) fn apply(
         }
         // The server records a grant or a withdrawal only of a region the pool names.
         Input::Grant(region, segment, first, units, _) => {
-            let answer = match pool.region_number(region) {
+            let response = match pool.region_number(region) {
                 Some(number) => pool.grant_segment(number, *segment, *first, *units),
                 None => Err(format!("no region {region}")),
             };
-            return Ok(Some(answer));
+            return Ok(Some(response));
         }
         Input::Withdraw(region, segment, _) => {
-            let answer = match pool.region_number(region) {
+            let response = match pool.region_number(region) {
                 Some(number) => pool.withdraw_segment(number, *segment),
                 None => Err(format!("no region {region}")),
             };
-            return Ok(Some(answer));
+            return Ok(Some(response));
         }
         Input::Borrow(peer, client, owner) => {
             pool.borrow(*peer, *client, *owner);
@@ -95,19 +95,19 @@ pub(crate) fn apply(
     Ok(None)
 }
 
-/// The answer the run recorded for an input that has one.
-fn recorded_answer(input: &Input) -> Option<&Result<(), String>> {
+/// The response the run recorded for an input that has one.
+fn recorded_response(input: &Input) -> Option<&Result<(), String>> {
     match input {
-        Input::Open(_, _, answer) | Input::Grant(.., answer) | Input::Withdraw(_, _, answer) => {
-            Some(answer)
-        }
+        Input::Open(_, _, response)
+        | Input::Grant(.., response)
+        | Input::Withdraw(_, _, response) => Some(response),
         _ => None,
     }
 }
 
-/// An answer as a replay's report states it.
-fn answer_shown(answer: &Result<(), String>) -> String {
-    match answer {
+/// A response as a replay's report states it.
+fn response_shown(response: &Result<(), String>) -> String {
+    match response {
         Ok(()) => "admitted it".into(),
         Err(refusal) => format!("refused it ({refusal})"),
     }
@@ -223,17 +223,17 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
         // The input as the pool it acts on names it: a closing session's
         // epoch is named before it closes.
         let text = stated_input(&pool, &names, input);
-        let answer = apply(&mut pool, input)
+        let response = apply(&mut pool, input)
             .map_err(|error| format!("{}: {error}", named(&pool, &names)))?;
-        // The replay's pool answers an `Open`, a grant and a withdrawal as the run's did.
-        if let (Some(ran), Some(replayed)) = (recorded_answer(input), &answer)
+        // The replay's pool responds to an `Open`, a grant and a withdrawal as the run's did.
+        if let (Some(ran), Some(replayed)) = (recorded_response(input), &response)
             && ran != replayed
         {
             return Err(format!(
                 "{}: the run's pool {}, the replay's {}",
                 named(&pool, &names),
-                answer_shown(ran),
-                answer_shown(replayed)
+                response_shown(ran),
+                response_shown(replayed)
             ));
         }
         granted
@@ -297,7 +297,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
     Ok((replayed, requests))
 }
 
-/// The region condition of a replay: R10 read against the answers the run
+/// The region condition of a replay: R10 read against the responses the run
 /// recorded. Each memory space's memory is what the trace states it was
 /// granted: the units of the segments an admitted `Open` stated and an admitted
 /// grant added, less those of the segments an admitted withdrawal took out,
@@ -305,8 +305,8 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
 /// units that region asks for on the device or its whole numbering on the
 /// host. After every input, the bytes of each space's free ranges and of its
 /// regions' units are exactly that memory, and the space's segment table is
-/// the one the recorded answers leave. Nothing here reads the replay's own
-/// answers or infers an answer from the states that follow it: an answer the
+/// the one the recorded responses leave. Nothing here reads the replay's own
+/// responds or infers a response from the states that follow it: a response the
 /// replay's pool gives otherwise is a difference of its own ([`replay`]).
 #[derive(Default)]
 struct Grants {
@@ -321,12 +321,12 @@ struct Grants {
 }
 
 impl Grants {
-    /// Follows an input by the answer the run recorded for it.
+    /// Follows an input by the response the run recorded for it.
     ///
     /// # Errors
     ///
     /// A recorded grant or withdrawal of a region no recorded `Open` stated,
-    /// or a withdrawal of a segment or of bytes the recorded answers never
+    /// or a withdrawal of a segment or of bytes the recorded responses never
     /// granted.
     fn follow(&mut self, pool: &BufferPool, input: &Input) -> Result<(), String> {
         match input {
@@ -367,7 +367,7 @@ impl Grants {
                     .position(|(found, _, _)| found == segment)
                     .ok_or_else(|| {
                         format!(
-                            "segment {}/{} was withdrawn and no recorded answer granted it",
+                            "segment {}/{} was withdrawn and no recorded response granted it",
                             segment.epoch, segment.ordinal
                         )
                     })?;
@@ -444,21 +444,21 @@ impl Grants {
     /// # Errors
     ///
     /// The first memory space whose memory or segment table is not what the
-    /// recorded answers state.
+    /// recorded responses state.
     fn check(&self, pool: &BufferPool) -> Result<(), String> {
         for (number, name) in pool.spaces.iter().enumerate() {
             let held = held_memory(pool, number);
             let granted = self.memory.get(name).map_or(&[][..], Vec::as_slice);
             if held != granted {
                 return Err(format!(
-                    "memory space {name}: the pool's free ranges and regions hold bytes {held:?}, the recorded answers granted {granted:?}"
+                    "memory space {name}: the pool's free ranges and regions hold bytes {held:?}, the recorded responses granted {granted:?}"
                 ));
             }
             let table = pool.segments.get(number).map_or(&[][..], Vec::as_slice);
             let recorded = self.segments.get(name).map_or(&[][..], Vec::as_slice);
             if table != recorded {
                 return Err(format!(
-                    "memory space {name}: the pool's segment table is {table:?}, the recorded answers leave {recorded:?}"
+                    "memory space {name}: the pool's segment table is {table:?}, the recorded responses leave {recorded:?}"
                 ));
             }
         }
@@ -622,7 +622,7 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
     let session = |client: ClientId| names.of(pool, client);
     match input {
         Input::Image(_) => "image".into(),
-        Input::Open(_, _, answer) => format!("open ok={}", u8::from(answer.is_ok())),
+        Input::Open(_, _, response) => format!("open ok={}", u8::from(response.is_ok())),
         Input::Close(client) => format!("close e={}", session(*client)),
         Input::Request(queue, record) => match Request::decode(record) {
             Ok((_, request)) => stated_request(&request, &session(queue.0), &session),
@@ -641,8 +641,8 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
         Input::RollBack(epoch) => format!("roll-back e=e{epoch}"),
         Input::Hold(..) => "hold".into(),
         Input::ReleaseHolds(_) => "release-holds".into(),
-        Input::Grant(.., answer) => format!("grant ok={}", u8::from(answer.is_ok())),
-        Input::Withdraw(_, _, answer) => format!("withdraw ok={}", u8::from(answer.is_ok())),
+        Input::Grant(.., response) => format!("grant ok={}", u8::from(response.is_ok())),
+        Input::Withdraw(_, _, response) => format!("withdraw ok={}", u8::from(response.is_ok())),
         Input::Borrow(_, client, owner) => format!("borrow o={}.{}", session(*client), owner.0),
         Input::GiveBack(client, owner) => format!("give-back o={}.{}", session(*client), owner.0),
         // The borrows of one lend, or every borrow of the peer.
@@ -1382,7 +1382,7 @@ pub(crate) fn stated(
     }
 
     for (task, copies) in &pool.copies {
-        let expired = u8::from(!pool.answers.contains_key(task));
+        let expired = u8::from(!pool.responses.contains_key(task));
         // An import, of pages or of none: the block each position takes, and the lent blocks
         // it reads.
         if let Some(importing) = pool.imports.get(task) {
@@ -1464,9 +1464,9 @@ impl Input {
             IMAGE => Self::Image(rest(body)),
             OPEN => {
                 let client = u32::from_le_bytes(field(body)?);
-                let answer = answer(body)?;
+                let response = response(body)?;
                 let open = rmp_serde::from_slice(&rest(body)).map_err(|error| error.to_string())?;
-                Self::Open(client, open, answer)
+                Self::Open(client, open, response)
             }
             CLOSE => Self::Close(u32::from_le_bytes(field(body)?)),
             REQUEST => Self::Request(queue(body)?, rest(body)),
@@ -1496,13 +1496,13 @@ impl Input {
                     u32::from_le_bytes(field(body)?),
                     u32::from_le_bytes(field(body)?),
                 );
-                let answer = answer(body)?;
-                Self::Grant(named(body)?, segment, first, units, answer)
+                let response = response(body)?;
+                Self::Grant(named(body)?, segment, first, units, response)
             }
             WITHDRAW => {
                 let segment = segment(body)?;
-                let answer = answer(body)?;
-                Self::Withdraw(named(body)?, segment, answer)
+                let response = response(body)?;
+                Self::Withdraw(named(body)?, segment, response)
             }
             BORROW => Self::Borrow(
                 u64::from_le_bytes(field(body)?),
@@ -1567,8 +1567,8 @@ fn segment(body: &mut &[u8]) -> Result<Segment, String> {
     })
 }
 
-/// The pool's answer a record states (`super::trace`'s `answered`).
-fn answer(body: &mut &[u8]) -> Result<Result<(), String>, String> {
+/// The pool's response a record states (`super::trace`'s `responded`).
+fn response(body: &mut &[u8]) -> Result<Result<(), String>, String> {
     match field::<1>(body)? {
         [0] => Ok(Ok(())),
         [1] => {
@@ -1581,7 +1581,7 @@ fn answer(body: &mut &[u8]) -> Result<Result<(), String>, String> {
             let refusal = String::from_utf8(text.to_vec()).map_err(|error| error.to_string())?;
             Ok(Err(refusal))
         }
-        [other] => Err(format!("an answer of the kind {other}")),
+        [other] => Err(format!("a response of the kind {other}")),
     }
 }
 

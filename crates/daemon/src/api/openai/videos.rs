@@ -351,7 +351,7 @@ async fn videos_create(
 }
 
 /// The error of an unknown job id. Expired jobs are removed from
-/// `VideoJobs`, so they answer the same way.
+/// `VideoJobs`, so they respond to the same way.
 fn missing_video() -> ApiError {
     ApiError::not_found("video_not_found", "video does not exist or has expired")
 }
@@ -383,7 +383,7 @@ async fn videos_delete(State(state): State<JobState>, Path(id): Path<String>) ->
 
 /// Streams a completed job's video as `video/mp4`.
 ///
-/// Answers `409 Conflict` for a job without content (queued, running, or
+/// Responds with `409 Conflict` for a job without content (queued, running, or
 /// failed) and `404 Not Found` for an unknown id. The response body holds the
 /// `RetainedMedia`, so the mapping and its share of the retained-byte budget
 /// stay reserved until the download ends, even if the job is deleted or

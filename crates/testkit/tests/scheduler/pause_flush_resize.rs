@@ -1,7 +1,7 @@
 //! Pause, flush and resize (SD §8.1): the operations the engine runs at a batch boundary (SD
-//! §2.4, §3.1). `Pause` forms no batch and is answered once nothing is in flight; `Flush` evicts
+//! §2.4, §3.1). `Pause` forms no batch and is responded to once nothing is in flight; `Flush` evicts
 //! every cached block the scheduler knows of while the requests it holds keep their state;
-//! `Resize` is answered at its `Resized` with the units the region reached, which are its
+//! `Resize` is responded to at its `Resized` with the units the region reached, which are its
 //! capacity from then on, and the units it asked for bound the region: a shrink that stops short
 //! goes on as the units held past them come free.
 
@@ -19,11 +19,11 @@ pub(crate) fn flush(harness: &mut Harness) {
     replied.try_recv().unwrap();
 }
 
-/// `Pause` is answered once no batch is in flight, and from it on the scheduler forms no batch;
+/// `Pause` is responded to once no batch is in flight, and from it on the scheduler forms no batch;
 /// it forms them again at `Resume`, and the request runs to its end (SD §2.4, §3.1
 /// `reply_at_boundary`).
 #[test]
-fn pause_is_answered_once_nothing_is_in_flight_and_forms_nothing_until_resume() {
+fn pause_is_responded_to_once_nothing_is_in_flight_and_forms_nothing_until_resume() {
     let mut harness = Deployment::tokens().build();
     let id = harness.submit(token(1, 10, 20));
     harness.run_until(30, |harness| harness.tokens(id).len() >= 2);
@@ -41,7 +41,7 @@ fn pause_is_answered_once_nothing_is_in_flight_and_forms_nothing_until_resume() 
         "a paused scheduler forms nothing"
     );
 
-    // The batches in flight return: the pause is answered at the step that applies them.
+    // The batches in flight return: the pause is responded to at the step that applies them.
     harness.fake.resume();
     harness.step();
     assert!(replied.try_recv().is_ok());
@@ -73,14 +73,14 @@ fn a_flush_evicts_every_known_key_and_cache_keeps_the_keys_evicted_does_not_list
     flush(&mut harness);
     harness.run_until(10, |harness| {
         harness
-            .answers()
+            .responses()
             .iter()
             .any(|(request, _)| matches!(request, Request::Evict { .. }))
     });
     let (asked, evicted) = harness
-        .answers()
+        .responses()
         .into_iter()
-        .find_map(|answer| match answer {
+        .find_map(|response| match response {
             (Request::Evict { keys }, Completion::Evicted { keys: evicted }) => {
                 Some((keys, evicted))
             }
@@ -109,7 +109,7 @@ fn a_flush_evicts_every_known_key_and_cache_keeps_the_keys_evicted_does_not_list
     assert!(!pinned_evicted, "`cache` forgot the evicted keys");
 }
 
-/// `Resize` is answered at its `Resized`, with the units the region reached, and those units are
+/// `Resize` is responded to at its `Resized`, with the units the region reached, and those units are
 /// the region's capacity from then on: a prompt the smaller region can never hold is rejected
 /// at its admission, and the same prompt runs once the region is grown back (SD §2.4 `Resize`,
 /// §3.5 `Resized`, `never_fits`).
@@ -122,12 +122,15 @@ fn a_resize_is_replied_at_resized_and_the_regions_capacity_changes() {
     assert!(replied.try_recv().is_err(), "replied only at `Resized`");
     harness.run_until(10, |_| !replied.is_empty());
     assert_eq!(replied.try_recv(), Ok(8));
-    let resized = harness.answers().into_iter().any(|answer| match answer {
-        (Request::Resize { region, units: 8 }, Completion::Resized { units: 8, .. }) => {
-            region == kv
-        }
-        _ => false,
-    });
+    let resized = harness
+        .responses()
+        .into_iter()
+        .any(|response| match response {
+            (Request::Resize { region, units: 8 }, Completion::Resized { units: 8, .. }) => {
+                region == kv
+            }
+            _ => false,
+        });
     assert!(resized);
 
     // Ten blocks of prompt, more than the eight units the region holds.
@@ -228,13 +231,13 @@ fn a_shrink_stopped_short_goes_on_as_the_units_held_past_its_bound_come_free() {
     assert_eq!(*kind, RejectionKind::Invalid);
     assert_eq!(message, "request exceeds total KV capacity");
 
-    // The scheduler asks again by itself as the blocks come free, until an answer reaches the
+    // The scheduler asks again by itself as the blocks come free, until a response reaches the
     // bound.
     let resized = |harness: &Harness| -> Vec<u32> {
         harness
-            .answers()
+            .responses()
             .into_iter()
-            .filter_map(|answer| match answer {
+            .filter_map(|response| match response {
                 (Request::Resize { region, units: 4 }, Completion::Resized { units, .. })
                     if region == kv =>
                 {

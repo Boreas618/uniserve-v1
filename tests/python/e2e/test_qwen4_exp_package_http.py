@@ -15,13 +15,13 @@ family's contexts: every attention layer's keys and values with their index
 keys (one compressed key a group of tokens), and the recurrent state of the
 gated delta layers, the indexer's ring of recent raw keys and the PLE
 layer's convolution window. Each prompt's greedy tokens with the tokens
-ranked beside them, and the answer to a prompt whose positions are scored
+ranked beside them, and the response to a prompt whose positions are scored
 (``prompt_logprobs``), are held to the native family's by vLLM's near-tie
-rule and written to the case's directory (``answers.json``,
-``{"native" | "package": {"answers", "scored"}}``).
+rule and written to the case's directory (``responses.json``,
+``{"native" | "package": {"responses", "scored"}}``).
 
-A greedy answer that lists the planets names the first of them, and one that
-explains the colour of the sky names its scattering: the recorded answers
+A greedy response that lists the planets names the first of them, and one that
+explains the colour of the sky names its scattering: the recorded responses
 are the model's, not those of a forward that computes something else.
 
 On two GPUs the same comparison runs in each parallel shape of two ranks the
@@ -71,7 +71,7 @@ Ranked = list[tuple[str, set[str]]]
 
 
 def options() -> dict[str, Any]:
-    """The options of every deployment of the checkpoint the answers are
+    """The options of every deployment of the checkpoint the responses are
     compared across: one context length and the same captured graphs, and
     no speculation (``num_draft_tokens`` unset).
 
@@ -91,9 +91,9 @@ def options() -> dict[str, Any]:
     }
 
 
-def answers(base_url: str) -> tuple[list[Ranked], dict[str, Any]]:
+def responses(base_url: str) -> tuple[list[Ranked], dict[str, Any]]:
     """Each prompt's greedy tokens with the tokens ranked beside them, and
-    the answer to :data:`SCORED_PROMPT` with its prompt positions scored.
+    the response to :data:`SCORED_PROMPT` with its prompt positions scored.
     """  # noqa: D205
     ranked = [
         chat.ranked_tokens(
@@ -138,12 +138,12 @@ def _dependencies(repository: Path) -> dict[str, Any]:
     }
 
 
-def _prompt_ranked(answer: dict[str, Any]) -> list[tuple[str, set[str]]]:
+def _prompt_ranked(response: dict[str, Any]) -> list[tuple[str, set[str]]]:
     """Each scored prompt position's most likely token with the tokens
     ranked beside it.
     """  # noqa: D205
     ranked = []
-    for position in answer["prompt_logprobs"]:
+    for position in response["prompt_logprobs"]:
         if not position:
             continue
         likeliest = max(position, key=position.__getitem__)
@@ -152,7 +152,7 @@ def _prompt_ranked(answer: dict[str, Any]) -> list[tuple[str, set[str]]]:
 
 
 def _text(ranked: Ranked) -> str:
-    """The text of an answer's tokens."""
+    """The text of a response's tokens."""
     return "".join(token for token, _ in ranked)
 
 
@@ -160,11 +160,11 @@ def _compare(
     deployments: Deployments, repository: Path, served: dict[str, Any]
 ) -> None:
     """Serves ``served`` through the native family and then through the
-    package, records both answers in the case's directory and holds the
+    package, records both responses in the case's directory and holds the
     package's to the native family's by the near-tie rule.
     """  # noqa: D205
     with deployments.serve(served, name="native") as server:
-        native, native_scored = answers(server.base_url)
+        native, native_scored = responses(server.base_url)
 
     with deployments.serve(
         served,
@@ -172,26 +172,26 @@ def _compare(
         dependencies=_dependencies(repository),
         main=MAIN,
     ) as server:
-        package, scored = answers(server.base_url)
+        package, scored = responses(server.base_url)
         log = Path(server.log_path).read_text(errors="replace")
 
-    (deployments.directory / "answers.json").write_text(
+    (deployments.directory / "responses.json").write_text(
         json.dumps(
             {
-                "native": {"answers": native, "scored": native_scored},
-                "package": {"answers": package, "scored": scored},
+                "native": {"responses": native, "scored": native_scored},
+                "package": {"responses": package, "scored": scored},
             },
             default=sorted,
             indent=1,
         )
     )
-    # The native answers are the model's: the planets in order, the sky's
+    # The native responses are the model's: the planets in order, the sky's
     # colour by scattering.
     assert "Mercury" in _text(native[0]), _text(native[0])
     assert "scatter" in _text(native[1]).lower(), _text(native[1])
 
     # Every rank served the package's model, built from the crate, and its
-    # answers and prompt scores are the native family's up to a near tie.
+    # responds and prompt scores are the native family's up to a near tie.
     ranks = served.get("tensor_parallel_size", 1) * served.get(
         "data_parallel_size", 1
     )
@@ -206,11 +206,11 @@ def _compare(
     chat.assert_logprobs_close(
         chat.ranked_tokens(native_scored),
         chat.ranked_tokens(scored),
-        "the scored answer",
+        "the scored response",
     )
 
 
-def test_the_qwen4_exp_package_answers_as_the_native_family(
+def test_the_qwen4_exp_package_responds_as_the_native_family(
     deployments: Deployments, repository: Path
 ):
     _compare(deployments, repository, options())
@@ -229,7 +229,7 @@ SPLITS = {
 
 @pytest.mark.gpus(2)
 @pytest.mark.parametrize("split", sorted(SPLITS, reverse=True))
-def test_the_qwen4_exp_package_answers_as_the_native_family_in_a_split(
+def test_the_qwen4_exp_package_responds_as_the_native_family_in_a_split(
     deployments: Deployments, repository: Path, split: str
 ):
     _compare(deployments, repository, {**options(), **SPLITS[split]})

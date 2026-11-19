@@ -89,8 +89,8 @@ def request(
 ) -> httpx.Response:
     """`method` on the admin route `path` (``/admin/...``) of the daemon
     `server`, with the raw `content` or the form `data`, waiting at most
-    `timeout_s` seconds (scaled) for the answer, or for as long as it takes
-    when unset: a change answers once it ended.
+    `timeout_s` seconds (scaled) for the response, or for as long as it takes
+    when unset: a change responds once it ended.
     """  # noqa: D205
     transport = httpx.HTTPTransport(uds=str(server.admin_socket))
     timeout = server.scaled(timeout_s) if timeout_s is not None else None
@@ -264,7 +264,7 @@ def revision(applied: Result) -> dict[str, Any]:
 
 def flush(server: Server) -> dict[str, Any]:
     """Revoke every cached prefix page at the engines' next step: a change
-    of the package's ``flush`` number, answered once it converged; the
+    of the package's ``flush`` number, responded once it converged; the
     revision's record.
     """  # noqa: D205
     stated = current(server).config.get("flush", 0)

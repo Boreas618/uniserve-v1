@@ -50,7 +50,7 @@ pub(super) fn stopped(index: usize) -> anyhow::Error {
 
 /// Sends every scheduler the message `message` makes with a reply channel, then waits for every
 /// reply, and returns them in the schedulers' order. Every scheduler is asked before any reply is
-/// waited for, so they answer at once.
+/// waited for, so they respond at once.
 ///
 /// # Errors
 ///
@@ -252,7 +252,7 @@ pub(crate) fn make_room(
 
     for (index, number, scheduler, first, kept) in releases {
         // The region gives back its units from the segment's first on; the requests that hold
-        // some of them run on, and the scheduler answers once the region reached the units it
+        // some of them run on, and the scheduler responds once the region reached the units it
         // keeps, which it does as they let them go.
         let inbox = schedulers
             .get(scheduler)

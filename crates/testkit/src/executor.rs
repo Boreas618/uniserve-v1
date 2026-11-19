@@ -1,18 +1,18 @@
 //! The fake executor: a scheduler's executor at its public boundary
 //! ([`engine::executor::Executor`]), over device block tables kept on the host and batches
-//! answered by a fixed rule (`specs/scheduler-design.md` §8, SD).
+//! responded to by a fixed rule (`specs/scheduler-design.md` §8, SD).
 //!
 //! A [`FakeExecutor`] stands for the executor of one scheduler's worker groups and keeps one
 //! record per group, as the engine's workers of a group keep their device block tables:
 //!
 //! - `submit` numbers the batch among its group's batches (its sequence), starts the copies
-//!   queued on the group, and answers the batch with [`Message::Output`]: at once, or when the
-//!   case releases it ([`FakeExecutor::hold`]). Answering ends the batch: the group's `completed`
+//!   queued on the group, and responds to the batch with [`Message::Output`]: at once, or when the
+//!   case releases it ([`FakeExecutor::hold`]). Responding ends the batch: the group's `completed`
 //!   sequence passes it once every earlier batch has ended, and the `Finish` of each copy it ran
 //!   returns, stamped, in a [`Message::Submit`] ahead of the output.
 //! - `map` writes the entries a completion gives into the group's tables at the positions its
 //!   request named, under the slot it is passed, or queues the copies of a `Copy`. The entries
-//!   of a `Load` or a `Clone` appear with the answer to its `Finish`; a crossing's `Replicated`
+//!   of a `Load` or a `Clone` appear with the response to its `Finish`; a crossing's `Replicated`
 //!   gives the group its block read-only, or leaves the entry its owner holds there already.
 //! - `stamp` applies a `Release`, `Detach`, `Commit`, `Transfer`, `Replicate` or give-up `Finish`
 //!   to the group's tables, stamps it with the sequence of the group's last batch, and returns it
@@ -22,10 +22,10 @@
 //! draw, and nothing when that row's logits are not wanted ([`output_of`]). A case varies where text ends, the one token every call samples, the
 //! whole output, which calls fail, which batches are held, and whether copies fail.
 //!
-//! What the fake records answers the scheduler's side of A1 to A4 (`specs/buffer-pool.md` §9,
+//! What the fake records responds to the scheduler's side of A1 to A4 (`specs/buffer-pool.md` §9,
 //! §17; SD §10, L5). Every breach found is a [`FakeExecutor::violations`] entry:
 //!
-//! - a completion passed to `map` is the buffer pool's answer to the request passed with it
+//! - a completion passed to `map` is the buffer pool's response to the request passed with it
 //!   ([`crate::InProcessPool`] tells the fake each request it takes and each completion it
 //!   writes); an entry is written only at a free position, and never from the completion of a
 //!   request the buffer pool took before a `Release`, `Detach`, `Commit` or `Transfer` that names
@@ -72,7 +72,7 @@ pub struct Entry {
     pub writable: bool,
     /// The owner the completion's request named.
     pub owner: OwnerId,
-    /// The number of the request that named the entry's position: the request answered, or for
+    /// The number of the request that named the entry's position: the request responded, or for
     /// the destination of a `Load` or a `Clone`, that request rather than its `Finish`.
     pub from: runtime::RequestId,
 }
@@ -82,7 +82,7 @@ pub struct Entry {
 #[derive(Clone)]
 pub struct FakeExecutor(Arc<Mutex<State>>);
 
-/// A copy `map` queued: the request answered `Copy` and its number, the destination runs, the
+/// A copy `map` queued: the request responded to with `Copy` and its number, the destination runs, the
 /// sequence of the batch that started it, and whether it ended or was given up.
 struct Copying {
     id: runtime::RequestId,
@@ -140,7 +140,7 @@ struct State {
     unchecked: Vec<(GroupId, Request)>,
     /// What the buffer pool took and wrote, by request number.
     requests: HashMap<u64, Request>,
-    answers: HashMap<u64, Completion>,
+    responses: HashMap<u64, Completion>,
     violations: Vec<String>,
 }
 
@@ -172,7 +172,7 @@ impl FakeExecutor {
             stamps: Vec::new(),
             unchecked: Vec::new(),
             requests: HashMap::new(),
-            answers: HashMap::new(),
+            responses: HashMap::new(),
             violations: Vec::new(),
         })))
     }
@@ -219,7 +219,7 @@ impl FakeExecutor {
         self
     }
 
-    /// Answers every batch with `output` instead of the fake's rule.
+    /// Responds to every batch with `output` instead of the fake's rule.
     #[must_use]
     pub fn with_output(self, output: OutputFn) -> Self {
         self.lock().output = Some(output);
@@ -241,12 +241,12 @@ impl FakeExecutor {
         self.lock().fail_copies = fail;
     }
 
-    /// Holds every later batch until [`Self::release`] answers it: a batch still on the device.
+    /// Holds every later batch until [`Self::release`] responds to it: a batch still on the device.
     pub fn hold(&self) {
         self.lock().holding = true;
     }
 
-    /// Answers every held batch and every later batch at once again.
+    /// Responds to every held batch and every later batch at once again.
     pub fn resume(&self) {
         self.lock().holding = false;
         self.release(usize::MAX);
@@ -257,7 +257,7 @@ impl FakeExecutor {
         self.lock().held.len()
     }
 
-    /// Answers up to `count` held batches, oldest first; returns how many.
+    /// Responds up to `count` held batches, oldest first; returns how many.
     pub fn release(&self, count: usize) -> usize {
         let mut state = self.lock();
         let count = count.min(state.held.len());
@@ -321,7 +321,7 @@ impl FakeExecutor {
         self.lock().violations.clone()
     }
 
-    /// The buffer pool took `request` under `id`: the request a completion of `id` answers. A
+    /// The buffer pool took `request` under `id`: the request a completion of `id` responds. A
     /// request the workers stamp is checked against A2 here, as it enters the submission queue.
     pub(crate) fn taken(&self, id: runtime::RequestId, request: &Request) {
         let mut state = self.lock();
@@ -373,9 +373,9 @@ impl FakeExecutor {
         state.violations.extend(breaches);
     }
 
-    /// The buffer pool answered request `id` with `completion`.
-    pub(crate) fn answered(&self, id: runtime::RequestId, completion: &Completion) {
-        self.lock().answers.insert(id.0, completion.clone());
+    /// The buffer pool responded to request `id` with `completion`.
+    pub(crate) fn responded(&self, id: runtime::RequestId, completion: &Completion) {
+        self.lock().responses.insert(id.0, completion.clone());
     }
 }
 
@@ -444,7 +444,7 @@ impl State {
             }
 
             // A copy given up after it started is covered by the give-up's stamp and returns no
-            // `Finish` of its own; a load or a clone that ended well awaits its answer's entries.
+            // `Finish` of its own; a load or a clone that ended well awaits its response's entries.
             for copy in &mut tables.copies {
                 if copy.started == Some(sequence) && !copy.ended {
                     copy.ended = true;
@@ -690,12 +690,12 @@ impl Executor for FakeExecutor {
         state
             .mapped
             .push((group, slot, id, request.clone(), completion.clone()));
-        let answers = state.requests.get(&id.0) == Some(&request)
-            && state.answers.get(&id.0) == Some(&completion);
-        if !answers {
+        let responses = state.requests.get(&id.0) == Some(&request)
+            && state.responses.get(&id.0) == Some(&completion);
+        if !responses {
             state.violate(format!(
-                "group {} is passed {completion:?} for {request:?} as the answer to request {}, \
-                 which the buffer pool did not answer so",
+                "group {} is passed {completion:?} for {request:?} as the response to request {}, \
+                 which the buffer pool did not respond so",
                 group.0, id.0
             ));
         }
@@ -819,7 +819,7 @@ impl Executor for FakeExecutor {
     }
 }
 
-/// `batch` answered by the fake's rule: a token call samples [`draw_token`] of its last row's
+/// `batch` responded to by the fake's rule: a token call samples [`draw_token`] of its last row's
 /// draw ([`SAMPLED`] plus its place when the row has none), `end.token` from `end.position` on,
 /// and nothing when that row's logits are not wanted; it reports the keys that row sees as its
 /// extent and scores every prompt target its tokens name. A media call completes its denoising
@@ -1080,15 +1080,15 @@ mod tests {
         }
     }
 
-    /// Plays the buffer pool: request `id` was taken and answered `completion`.
-    fn answer(fake: &FakeExecutor, id: u64, request: &Request, completion: &Completion) {
+    /// Plays the buffer pool: request `id` was taken and responded to with `completion`.
+    fn respond(fake: &FakeExecutor, id: u64, request: &Request, completion: &Completion) {
         fake.taken(runtime::RequestId(id), request);
-        fake.answered(runtime::RequestId(id), completion);
+        fake.responded(runtime::RequestId(id), completion);
     }
 
-    /// Plays the scheduler: the pool answered request `id`, and the answer is mapped on `A`.
+    /// Plays the scheduler: the pool responded to request `id`, and the response is mapped on `A`.
     fn mapped(fake: &FakeExecutor, id: u64, request: Request, completion: Completion) {
-        answer(fake, id, &request, &completion);
+        respond(fake, id, &request, &completion);
         fake.map(A, SLOT, runtime::RequestId(id), request, completion);
     }
 
@@ -1151,27 +1151,27 @@ mod tests {
         );
         fake.submit(decode.clone());
 
-        let (_, answered) = output(&messages);
-        let answered = answered.unwrap();
-        answered.check(&decode).unwrap();
+        let (_, responded) = output(&messages);
+        let responded = responded.unwrap();
+        responded.check(&decode).unwrap();
         let drawn = draw_token(DrawAddress {
             key: 1,
             position: 10,
         });
-        assert_eq!(answered.calls[0].tokens, vec![drawn]);
-        assert_eq!(answered.calls[0].cache_visible_len, 10);
-        assert_eq!(answered.calls[1].tokens, vec![EOS], "the text ends at 20");
+        assert_eq!(responded.calls[0].tokens, vec![drawn]);
+        assert_eq!(responded.calls[0].cache_visible_len, 10);
+        assert_eq!(responded.calls[1].tokens, vec![EOS], "the text ends at 20");
 
         // A chunk whose logits are not wanted samples nothing.
         decode.id = BatchId(2);
         decode.columns.rows.logits_rows[0] = -1;
         fake.submit(decode);
-        let (_, answered) = output(&messages);
-        assert!(answered.unwrap().calls[0].tokens.is_empty());
+        let (_, responded) = output(&messages);
+        assert!(responded.unwrap().calls[0].tokens.is_empty());
     }
 
     #[test]
-    fn a_held_batch_is_answered_on_release_and_the_group_completes_it_then() {
+    fn a_held_batch_is_responded_to_on_release_and_the_group_completes_it_then() {
         let (fake, messages) = fake();
         fake.hold();
         fake.submit(batch(1, Phase::Decode, &[(1, 1, Vec::new(), 1)]));
@@ -1180,13 +1180,13 @@ mod tests {
         assert_eq!((fake.held(), fake.completed(A)), (2, 0));
 
         assert_eq!(fake.release(1), 1);
-        let (answered, result) = output(&messages);
-        assert_eq!((answered.id, result.is_ok()), (BatchId(1), true));
+        let (responded, result) = output(&messages);
+        assert_eq!((responded.id, result.is_ok()), (BatchId(1), true));
         assert_eq!(fake.completed(A), 1);
 
         assert_eq!(fake.fail_held("the device was lost"), 1);
-        let (answered, result) = output(&messages);
-        assert_eq!(answered.id, BatchId(2));
+        let (responded, result) = output(&messages);
+        assert_eq!(responded.id, BatchId(2));
         assert!(
             matches!(result, Err(Error::Executor(message)) if message == "the device was lost")
         );
@@ -1205,13 +1205,13 @@ mod tests {
         );
         fake.submit(decode.clone());
 
-        let answered = output(&messages).1.unwrap();
-        answered.check(&decode).unwrap();
-        assert_eq!(answered.calls[0].status, CallStatus::Ok);
-        assert_eq!(answered.calls[1].status, CallStatus::Error);
-        assert_eq!(answered.calls[1].error_code, Some(ErrorCode::InputError));
+        let responded = output(&messages).1.unwrap();
+        responded.check(&decode).unwrap();
+        assert_eq!(responded.calls[0].status, CallStatus::Ok);
+        assert_eq!(responded.calls[1].status, CallStatus::Error);
+        assert_eq!(responded.calls[1].error_code, Some(ErrorCode::InputError));
         assert_eq!(
-            answered.calls[1].error_message.as_deref(),
+            responded.calls[1].error_message.as_deref(),
             Some("bad image")
         );
     }
@@ -1279,7 +1279,7 @@ mod tests {
         mapped(&fake, 10, load, copy);
         assert!(
             fake.entries(A).is_empty(),
-            "a load's entries wait for its answer"
+            "a load's entries wait for its response"
         );
 
         fake.submit(batch(1, Phase::Decode, &[(2, 4, Vec::new(), 1)]));
@@ -1379,7 +1379,7 @@ mod tests {
     }
 
     #[test]
-    fn a_completion_is_mapped_only_as_the_pool_answered_it_and_never_stale() {
+    fn a_completion_is_mapped_only_as_the_pool_responded_to_it_and_never_stale() {
         let (fake, messages) = fake();
         attached(&fake);
         let allocate = |at| Request::Allocate {
@@ -1398,8 +1398,8 @@ mod tests {
         fake.map(A, SLOT, runtime::RequestId(30), allocate(9), allocated(12));
         assert_eq!(fake.violations().len(), 1);
 
-        // An answer mapped after a release of its position was passed to the group.
-        answer(&fake, 31, &allocate(7), &allocated(10));
+        // A response mapped after a release of its position was passed to the group.
+        respond(&fake, 31, &allocate(7), &allocated(10));
         fake.stamp(A, vec![release(7)]);
         submitted(&messages);
         fake.map(A, SLOT, runtime::RequestId(31), allocate(7), allocated(10));

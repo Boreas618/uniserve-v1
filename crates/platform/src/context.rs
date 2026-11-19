@@ -84,10 +84,10 @@ impl PrimaryContext {
     /// at once, and once the context has gone sticky the call returns the error
     /// that poisoned it.
     ///
-    /// This is a probe, not a synchronization: a clean answer means only that
+    /// This is a probe, not a synchronization: a clean result means only that
     /// the context has not gone sticky, never that the job's work finished or
     /// succeeded. A caller waiting for a job synchronizes its stream; this
-    /// answers the watchdog's question while the job still runs.
+    /// responds to the watchdog's question while the job still runs.
     pub fn sticky_error(&self) -> Result<Option<Error>> {
         let probe = match self.retained.probe.get() {
             Some(probe) => *probe as Handle,
@@ -102,9 +102,9 @@ impl PrimaryContext {
         // The probe runs on whichever thread asks, which for the control
         // thread is a thread that has never had this context current, so the
         // context is entered for the query: `cuStreamQuery` on a stream of a
-        // context that is not current answers with an invalid-context status,
+        // context that is not current returns with an invalid-context status,
         // which would read as a poisoned context.
-        let answer = in_context(self.raw(), |driver| {
+        let result = in_context(self.raw(), |driver| {
             driver.check(
                 // SAFETY: `probe` is the stream created above for this
                 // context, which is current here and outlives the call; the
@@ -115,12 +115,12 @@ impl PrimaryContext {
         });
         // A context that cannot even be made current, or whose query fails,
         // cannot be running the job's work, and the status that says so is the
-        // answer.
-        Ok(answer.err())
+        // result.
+        Ok(result.err())
     }
 
     /// The probe stream, created on first use. Creating an object in a context
-    /// that has gone sticky returns the sticky error, which is the answer.
+    /// that has gone sticky returns the sticky error, which is the result.
     fn probe_stream(&self) -> Result<Handle> {
         let mut raw = std::ptr::null_mut();
         let created = in_context(self.raw(), |driver| {
@@ -132,7 +132,7 @@ impl PrimaryContext {
             // The name says this call is the probe's own, not an application's stream being
             // created: a sticky context refuses every creation, so a line reading
             // `cuStreamCreateWithPriority failed` would read as "a stream was created here" when
-            // what happened is that this question was asked and the answer was the fault already
+            // what happened is that this question was asked and the result was the fault already
             // in the context.
             driver.check(
                 status,

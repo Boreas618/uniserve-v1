@@ -54,7 +54,7 @@ struct Image<R, B> {
     owners: Vec<(ClientId, u64, Owner<u32>)>,
     groups: Vec<(ClientId, GroupId, Group<u32>)>,
     copies: Vec<(QueueId, u64, Vec<Copy<u32>>)>,
-    answers: Vec<(QueueId, u64, Vec<Key>)>,
+    responses: Vec<(QueueId, u64, Vec<Key>)>,
     sessions: Vec<(ClientId, u64)>,
     trial: Vec<(u64, bool)>,
     numbers: Vec<(QueueId, (u64, u64))>,
@@ -160,8 +160,8 @@ impl Serialize for BufferPool {
             owners,
             groups,
             copies,
-            answers: self
-                .answers
+            responses: self
+                .responses
                 .iter()
                 .map(|((queue, request), keys)| (*queue, request.0, keys.clone()))
                 .collect(),
@@ -285,8 +285,8 @@ impl BufferPool {
             }
             pool.borrows.insert((peer, client, OwnerId(owner)), holds);
         }
-        pool.answers = image
-            .answers
+        pool.responses = image
+            .responses
             .into_iter()
             .map(|(queue, request, keys)| ((queue, RequestId(request)), keys))
             .collect();

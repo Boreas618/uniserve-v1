@@ -2,11 +2,11 @@
 //! hosts of the ranks of another host that a transfer or a crossing writes
 //! into.
 //!
-//! Every call to another host blocks until it answers, so each conversation
+//! Every call to another host blocks until it responds, so each conversation
 //! runs on a helper thread of its own, never on the server's main loop, and
 //! reports to the main loop through notices ([`Notifier`]). Each connection
 //! fails a call once the protocol's bound of its request passes without an
-//! answer (`storage::protocol::Request::remote_deadline`). A helper that waits
+//! response (`storage::protocol::Request::remote_deadline`). A helper that waits
 //! for another host's task blocks on that connection and on the pipe its main
 //! loop stops it through (`Stop`), until its task's end, its stop or its
 //! deadline.

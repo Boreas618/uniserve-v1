@@ -129,7 +129,7 @@ proto.workspace = true
 # This host's name, which a node of the integration tests finds itself by in `hosts`; the pidfd
 # and the poll the engine test waits on an `engine` process's exit and its links with.
 rustix = { workspace = true, features = ["event", "process"] }
-# The engine test's Storage Server, on a thread of the test process, and the claim it answers.
+# The engine test's Storage Server, on a thread of the test process, and the claim it responds to.
 storage.workspace = true
 tempfile.workspace = true
 # What the engine test serves from: a Storage Server, the launch of a fixture checkpoint, the
@@ -203,7 +203,7 @@ half = "2.5.0"
 actson = "2.1.0"
 anyhow = "1.0.100"
 # The columnar format the observation tables are stored, queried and returned in: the record
-# batches DataFusion scans, the JSON rows and the Arrow IPC stream `/admin/query` answers with.
+# batches DataFusion scans, the JSON rows and the Arrow IPC stream `/admin/query` responds with.
 # The version is the one DataFusion is built on.
 arrow = { version = "59.2.0", default-features = false, features = ["ipc", "json"] }
 async-stream = "0.3.6"
@@ -212,7 +212,7 @@ arc-swap = "1.9.0"
 asynk-strim-attr = "0.1.0"
 axum = { version = "0.8.4", features = ["multipart"] }
 base64 = "0.22.1"
-# Byte views of plain numeric slices handed to device copies.
+# Byte views of plain numeric slices passed to device copies.
 bytemuck = "1.25.0"
 bitflags = { version = "2.10.0", features = ["serde"] }
 bytes = "1.11.1"

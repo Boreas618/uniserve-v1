@@ -34,7 +34,7 @@ enum Pace {
     Delayed(u64),
     /// Completions are held over windows of this many steps, then written in reverse.
     Reordered(u64),
-    /// The answers to one running request's `Allocate`s are withheld until released.
+    /// The responses to one running request's `Allocate`s are withheld until released.
     Withheld,
 }
 
@@ -100,7 +100,7 @@ fn run(deployment: Deployment, images: bool, pace: Pace) -> Run {
     }
 }
 
-/// Withholds the answers to [`STARVED`]'s `Allocate`s once it decodes, until it has been left out
+/// Withholds the responses to [`STARVED`]'s `Allocate`s once it decodes, until it has been left out
 /// of the steps for want of blocks while the other requests ran; then releases them.
 fn withhold_allocations(harness: &mut Harness, step: &mut impl FnMut(&mut Harness)) {
     let decodes = |harness: &Harness| {
@@ -180,17 +180,17 @@ fn ended(mut run: Run) {
     }
     assert_eq!(harness.held(), 0);
 
-    // Every completion the buffer pool wrote answered a request it took, once.
-    let answered: Vec<u64> = harness
+    // Every completion the buffer pool wrote responded to a request it took, once.
+    let responded: Vec<u64> = harness
         .pool
         .completions()
         .iter()
         .map(|(_, id, _)| id.0)
         .collect();
-    let unique: HashSet<u64> = answered.iter().copied().collect();
-    assert_eq!(unique.len(), answered.len());
+    let unique: HashSet<u64> = responded.iter().copied().collect();
+    assert_eq!(unique.len(), responded.len());
     let refused = harness
-        .answers()
+        .responses()
         .into_iter()
         .filter(|(_, completion)| matches!(completion, Completion::Refused { .. }))
         .count();

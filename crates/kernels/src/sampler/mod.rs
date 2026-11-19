@@ -373,7 +373,7 @@ impl Kernel<SamplingFromLogits> for SamplingCuda {
 ///
 /// The program's running index starts at the width, and every tile's index is the smallest column
 /// equal to that tile's largest value, falling back to the width: a row with no numeric value
-/// answers the width.
+/// returns the width.
 struct ArgMaxTriton;
 
 impl Kernel<ArgMax> for ArgMaxTriton {

@@ -437,7 +437,7 @@ pub struct Instance<H: 'static> {
 }
 
 impl<H: Host> Instance<H> {
-    /// Instantiates `module` with `host` answering its host functions and creates the program
+    /// Instantiates `module` with `host` responding to its host functions and creates the program
     /// from the package's `args` table (the `new` export).
     ///
     /// # Errors
@@ -460,7 +460,7 @@ impl<H: Host> Instance<H> {
         }
     }
 
-    /// Instantiates `module` with `host` answering its host functions and restores the program
+    /// Instantiates `module` with `host` responding to its host functions and restores the program
     /// from `state`, which [`Instance::save`] returned, perhaps for an earlier version of the
     /// program (the `restore` export).
     ///

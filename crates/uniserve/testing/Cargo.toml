@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Test support of packages: a base that answers a package's calls natively from request records, options and the positions each group holds, and the views it hands a schedule."
+description = "Test support of packages: a base that serves a package's calls natively from request records, options and the positions each group holds, and the views it hands a schedule."
 
 # A development dependency of packages only, never of a serving build.
 [dependencies]

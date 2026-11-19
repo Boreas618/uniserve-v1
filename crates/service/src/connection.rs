@@ -38,16 +38,16 @@ use std::time::{Duration, Instant};
 use crate::Endpoint;
 use crate::frame::{self, Segment};
 
-/// How a TCP connection notices a peer whose host stopped answering.
+/// How a TCP connection notices a peer whose host stopped responding.
 ///
 /// A host that dies sends no close: without a bound a connection to it would stay open for as long
 /// as nothing is sent on it (the kernel's keepalive default, two hours, is no bound in practice).
 /// An idle connection is probed after half of `bound` and fails when `probes` probes, spread over
-/// the other half, go unanswered; data sent and left unacknowledged fails it after the whole
+/// the other half, go without a response; data sent and left unacknowledged fails it after the whole
 /// `bound` (TCP keepalive and `TCP_USER_TIMEOUT`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Liveness {
-    /// The time after which a connection whose peer stopped answering fails.
+    /// The time after which a connection whose peer stopped responding fails.
     pub bound: Duration,
     /// The keepalive probes an idle connection sends before it fails.
     pub probes: u32,
@@ -630,7 +630,7 @@ impl Connection {
                 &mut self.chunk,
                 &mut self.descriptors,
             ) {
-                // A peer that answers and then exits closes the stream with its last frames
+                // A peer that responds and then exits closes the stream with its last frames
                 // unread, so the bytes already taken stay to be formed into frames.
                 Ok(0) => {
                     self.failure = Some((
@@ -1109,9 +1109,9 @@ pub fn receive_buffer_bytes(socket: BorrowedFd<'_>) -> io::Result<usize> {
     Ok(bytes.max(1))
 }
 
-/// Makes a TCP connection fail when its peer's host stops answering, as `liveness` states: an
+/// Makes a TCP connection fail when its peer's host stops responding, as `liveness` states: an
 /// idle connection is probed after half of the bound and fails when the probes, spread over the
-/// other half, go unanswered; sent data left unacknowledged fails it after the whole bound.
+/// other half, go without a response; sent data left unacknowledged fails it after the whole bound.
 fn keep_alive(stream: &TcpStream, liveness: Liveness) -> io::Result<()> {
     use rustix::net::sockopt;
 

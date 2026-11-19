@@ -303,7 +303,7 @@ def _disconnect(server: Server, payload: dict) -> None:
 
     The engine announces no admission of a request, so the deployment's
     in-flight count (``uniserve_requests_in_flight``) is read until it holds the
-    request; the connection then closes before any answer arrives.
+    request; the connection then closes before any response arrives.
     """  # noqa: D205
     address = urllib.parse.urlsplit(server.base_url)
     connection = http.client.HTTPConnection(address.hostname, address.port)
@@ -478,7 +478,7 @@ def test_replicas_on_two_hosts_serve_complete_media(
     main processes, and the server places each request's stages on the
     replicas of one host (docs/minimax_h3/minimax_h3.md, Two hosts). Twice as
     many concurrent requests as the deployment admits reach both hosts'
-    replicas, and each answer is complete media.
+    replicas, and each response is complete media.
     """
     # Two running requests on each host's replica. One five-second duration
     # and one text capacity keep the startup capture small.

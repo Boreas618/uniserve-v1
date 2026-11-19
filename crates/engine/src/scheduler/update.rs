@@ -1,6 +1,6 @@
 //! What returns to the scheduler, and how a request ends (`specs/scheduler-design.md` §3.5,
 //! §3.7, §7.2, §7.3): a batch's output (`update`, vLLM's `update_from_output`), the buffer pool's
-//! completions (`answered`), the end of a request (`finish`, `release`, `free`), and the messages
+//! completions (`responded`), the end of a request (`finish`, `release`, `free`), and the messages
 //! that end or advance a request from outside its batches (`cancel`, `acknowledge`, `consumed`).
 //!
 //! # A batch's output
@@ -15,14 +15,14 @@
 //! # The buffer pool's completions
 //!
 //! `next_completion` (`mod.rs`) has matched each completion to its request, passed what gives
-//! entries to the executor, and applied what it states of the cache (`learn`); `answered` applies
-//! the rest to the request the owner is for. What an answer holds of the request's tables, and
-//! the requests it calls for, are the KV decisions' (`Kv::filled`, `kv/tables.rs`); `answered` keeps the
-//! request's slots, its admission's count of answers and its transfer.
+//! entries to the executor, and applied what it states of the cache (`learn`); `responded` applies
+//! the rest to the request the owner is for. What a response holds of the request's tables, and
+//! the requests it calls for, are the KV decisions' (`Kv::filled`, `kv/tables.rs`); `responded` keeps the
+//! request's slots, its admission's count of responses and its transfer.
 //!
-//! An admission (a request in `WaitingForRemoteKvs` that is still queued) counts its answers in
-//! `pending`: every completion of one of its requests but a `Copy`, whose `Finish`'s answer is the
-//! request's last, and each request an answer calls for joins it. When the last answer arrives
+//! An admission (a request in `WaitingForRemoteKvs` that is still queued) counts its responses in
+//! `pending`: every completion of one of its requests but a `Copy`, whose `Finish`'s response is the
+//! request's last, and each request a response calls for joins it. When the last response arrives
 //! the request is admitted if its entries hold its first call and low watermark (`settled`);
 //! otherwise the next step's `admit` asks for the rest in one more round, which makes the hit
 //! final. A `Full` returns the request to the waiting queue, detached.
@@ -115,7 +115,7 @@ impl fmt::Display for Failure {
 impl Scheduler {
     /// Applies a batch's output, once, as it arrives: the group has room for one more batch, and
     /// each call's output is applied to its request in row order. The executor that failed the
-    /// batch, or answered it with other calls than it was given, stops the scheduler: the requests
+    /// batch, or responded to it with other calls than it was given, stops the scheduler: the requests
     /// of the epoch end as migratable with the cause `Loss` (SD §7.6), and the error the engine is
     /// told names the batch. A call that computed non-finite logits fails its request, and the
     /// batch and those requests are reported as `Output::NumericalFault`.
@@ -627,7 +627,7 @@ impl Scheduler {
     /// and by `cancel`.
     ///
     /// A preempted video request with a committed step first saves its trajectory, once, and its
-    /// terminal waits for the answer (`saved`). A `Migratable` waits for the calls in flight,
+    /// terminal waits for the response (`saved`). A `Migratable` waits for the calls in flight,
     /// since the request may come back under the same id; a `Finished` under stop strings waits
     /// for the daemon's decoder to pass every output token, which may turn it into a `Stop`. Once
     /// no call of the request is in flight and its terminal is sent, its blocks are given up and
@@ -717,8 +717,8 @@ impl Scheduler {
     }
 
     /// Ends a preempted video request that saved its trajectory: `stored` when its `Save` was
-    /// answered `Saved`, and the request leaves with that step (`denoised_steps`, with no layout:
-    /// the key finds the trajectory under any layout); with any other answer it leaves with no
+    /// responded to with `Saved`, and the request leaves with that step (`denoised_steps`, with no layout:
+    /// the key finds the trajectory under any layout); with any other response it leaves with no
     /// stored step (SD §3.8). Either way its terminal is sent, its blocks are given up and it is
     /// forgotten.
     pub(super) fn saved(&mut self, id: RequestId, stored: bool) {
@@ -977,17 +977,17 @@ impl Scheduler {
     }
 }
 
-/// The buffer pool's completions (SD §3.5 `answered`, §4.1).
+/// The buffer pool's completions (SD §3.5 `responded`, §4.1).
 impl Scheduler {
     /// Applies one completion, as `next_completion` returned it: the number of the request it
-    /// answers, the owner that request acts for, the request and the completion. A refusal that
+    /// responds, the owner that request acts for, the request and the completion. A refusal that
     /// is no miss names something the scheduler chose from its own counts, which is its defect:
     /// the scheduler stops. A block committed, or stored on the host, is stored on as the write
-    /// policy says (`write_policy`), whether or not its owner is still live, and the answer to a
+    /// policy says (`write_policy`), whether or not its owner is still live, and the response to a
     /// handoff's `Import` is counted in the statistics (SD §7.5). Completions of requests that act for no
     /// owner change the scheduler's regions and its admissions' prefetches; the rest apply to the
-    /// request the owner is for, as an admission's, a lend's or a running request's answer.
-    pub(super) fn answered(
+    /// request the owner is for, as an admission's, a lend's or a running request's response.
+    pub(super) fn responded(
         &mut self,
         _: runtime::RequestId,
         owner: Option<OwnerId>,
@@ -1002,22 +1002,22 @@ impl Scheduler {
             )));
         }
 
-        // What the answer shows of the view the scheduler asked it from (SD §4.5 "A stale view"),
+        // What the response shows of the view the scheduler asked it from (SD §4.5 "A stale view"),
         // and the head the buffer pool holds once it took a `Victims`.
         self.kv.judge_view((&request, &completion));
         if let (runtime::Request::Victims { region, keys }, Completion::Done) =
             (&request, &completion)
         {
-            self.kv.victims_answered(*region, keys);
+            self.kv.victims_responded(*region, keys);
         }
 
         let holder = owner
             .and_then(|owner| self.owners.get(&owner))
             .and_then(|id| self.requests.get(id));
-        let answer = (&request, &completion);
+        let response = (&request, &completion);
         if let Some(store) = self
             .kv
-            .write_policy(answer, holder, &self.groups, &self.budget)
+            .write_policy(response, holder, &self.groups, &self.budget)
         {
             self.submit(store);
         }
@@ -1031,7 +1031,7 @@ impl Scheduler {
             (runtime::Request::Prefetch { .. }, Completion::Prefetched { .. }) => {
                 return self.prefetched(&request, &completion);
             }
-            // Every handoff's import is counted by its answer, also the import of a request
+            // Every handoff's import is counted by its response, also the import of a request
             // cancelled meanwhile.
             (runtime::Request::Import { tables, .. }, _) if !tables.is_empty() => {
                 self.count_import(&completion);
@@ -1046,16 +1046,16 @@ impl Scheduler {
             return;
         };
         self.fill(id, owner, &request, &completion);
-        // What the answer holds of the request's tables, and the requests it calls for (§4.4).
+        // What the response holds of the request's tables, and the requests it calls for (§4.4).
         // An encoder output a `Pin` found is held, and the next encoding is of one it lacks.
         let follow = self.filled(id, &request, &completion);
         if let (runtime::Request::Pin { .. }, Some(row)) = (&request, self.requests.get_mut(&id)) {
             skip_held_encodings(row);
         }
 
-        // A crossing's answer is the reading calls' to wait for, whatever the request is doing.
+        // A crossing's response is the reading calls' to wait for, whatever the request is doing.
         if let runtime::Request::Replicate { .. } = request {
-            return self.crossing_answered(id, &request, &completion);
+            return self.crossing_responded(id, &request, &completion);
         }
 
         let Some(row) = self.requests.get(&id) else {
@@ -1063,23 +1063,23 @@ impl Scheduler {
         };
         match row.status {
             RequestStatus::WaitingForRemoteKvs if row.queued => {
-                self.admission_answered(id, owner, &request, &completion, follow);
+                self.admission_responded(id, owner, &request, &completion, follow);
             }
             RequestStatus::WaitingForRemoteKvs => {
                 if let runtime::Request::Lend { .. } = request {
-                    self.lend_answered(id, owner);
+                    self.lend_responded(id, owner);
                 }
             }
             _ => {
                 for ask in follow {
                     self.submit(ask);
                 }
-                self.running_answered(id, &request, &completion);
+                self.running_responded(id, &request, &completion);
             }
         }
     }
 
-    /// The last answer of an admission arrived and its entries hold what its first call needs: it
+    /// The last response of an admission arrived and its entries hold what its first call needs: it
     /// runs from its hit, and its draft cache from the draft blocks its hit pinned (SD §3.5,
     /// §4.4); its queue wait and hit are counted (§7.5).
     pub(super) fn admitted(&mut self, id: RequestId) {
@@ -1108,7 +1108,7 @@ impl Scheduler {
             "an admission ended: the request runs"
         );
         let queued_at = unix_secs(request.arrival);
-        // The hit is final here: every answer of the admission arrived.
+        // The hit is final here: every response of the admission arrived.
         let cached_tokens = request.num_cached_tokens as usize;
         self.waiting.retain(|waiting| *waiting != id);
         self.running.push(id);
@@ -1124,9 +1124,9 @@ impl Scheduler {
         );
     }
 
-    /// What an answer states of the request beyond its tables, whatever the request is doing:
+    /// What a response states of the request beyond its tables, whatever the request is doing:
     /// the slot of an owner's `Attach`, the step a `Restore` brought back (SD §3.8), and the keys
-    /// of the blocks a `Commit` or a `Load` left private to the request, answered `Duplicate`,
+    /// of the blocks a `Commit` or a `Load` left private to the request, responded to with `Duplicate`,
     /// which `cache` does not count it a holder of (BP §9, R4).
     fn fill(
         &mut self,
@@ -1164,10 +1164,10 @@ impl Scheduler {
         }
     }
 
-    /// An answer to a request of an admission (SD §3.5): a `Full` returns the request to the
-    /// waiting queue; the requests the answer calls for (`follow`, from `filled`) join the
-    /// admission; and the last answer settles it.
-    fn admission_answered(
+    /// A response to a request of an admission (SD §3.5): a `Full` returns the request to the
+    /// waiting queue; the requests the response calls for (`follow`, from `filled`) join the
+    /// admission; and the last response settles it.
+    fn admission_responded(
         &mut self,
         id: RequestId,
         owner: OwnerId,
@@ -1193,7 +1193,7 @@ impl Scheduler {
                 {
                     blocks.asked = blocks.end;
                 }
-                return self.answer_arrived(id);
+                return self.response_arrived(id);
             }
         }
         if let Completion::Full { .. } = completion {
@@ -1211,16 +1211,16 @@ impl Scheduler {
         for ask in follow {
             self.ask(id, ask);
         }
-        // A copy's last answer is the answer to its `Finish`.
+        // A copy's last response is the response to its `Finish`.
         if !matches!(completion, Completion::Copy { .. }) {
-            self.answer_arrived(id);
+            self.response_arrived(id);
         }
     }
 
-    /// An answer to a running or finished request: a running request's `Allocate` that found no
+    /// A response to a running or finished request: a running request's `Allocate` that found no
     /// room leaves its class short, and the request preempts (SD §3.6); a `Save` ends its
     /// request.
-    fn running_answered(
+    fn running_responded(
         &mut self,
         id: RequestId,
         request: &runtime::Request,
@@ -1253,10 +1253,10 @@ impl Scheduler {
         }
     }
 
-    /// One more answer of an admission arrived. At the last, the request is admitted when its
+    /// One more response of an admission arrived. At the last, the request is admitted when its
     /// entries hold its first call and low watermark (`settled`); otherwise the next step's
     /// `admit` asks for the rest in one more round, which makes the hit final (§4.4).
-    pub(super) fn answer_arrived(&mut self, id: RequestId) {
+    pub(super) fn response_arrived(&mut self, id: RequestId) {
         let Some(row) = self.requests.get_mut(&id) else {
             return;
         };
@@ -1301,7 +1301,7 @@ impl Scheduler {
         for ask in self.filled(id, request, completion) {
             self.ask(id, ask);
         }
-        self.answer_arrived(id);
+        self.response_arrived(id);
     }
 
     /// A region's units after a `Resize` (SD §3.8): the reply owed to a `Message::Resize` for the
@@ -1323,7 +1323,7 @@ impl Scheduler {
             }
             None => self.emit(Output::Shrunk(region, units)),
         }
-        self.answer_bounds(region);
+        self.respond_to_bounds(region);
     }
 }
 
@@ -1390,7 +1390,7 @@ impl Request {
 }
 
 /// The `Migratable` a request leaves with for `cause`, naming no stored step: a preempted video
-/// request's stored step is written into it when its `Save` is answered.
+/// request's stored step is written into it when its `Save` is responded to.
 pub(super) fn migratable(cause: MigrationCause) -> Event {
     Event::Migratable {
         cause,
@@ -1532,7 +1532,7 @@ fn len32(count: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    //! `update`, `answered` and the ends of a request over the scheduler of
+    //! `update`, `responded` and the ends of a request over the scheduler of
     //! `scheduler::tests::bench`: request 1, attached to group A in slot row 3 under `OWNER_A`,
     //! with a prompt of three tokens and room for four more. Its requests hold no keys and no
     //! blocks, so no call commits or gives up a block.
@@ -1674,9 +1674,9 @@ mod tests {
             .collect()
     }
 
-    /// Writes the requests the scheduler holds, answers them in order with `completions`, and
-    /// applies the answers; returns the requests written.
-    fn answer(bench: &mut Bench, completions: &[Completion]) -> Vec<runtime::Request> {
+    /// Writes the requests the scheduler holds, responds to them in order with `completions`, and
+    /// applies the responses; returns the requests written.
+    fn respond(bench: &mut Bench, completions: &[Completion]) -> Vec<runtime::Request> {
         bench.scheduler.post().unwrap();
         let taken = bench.take();
         for ((id, _), completion) in taken.iter().zip(completions) {
@@ -1685,7 +1685,7 @@ mod tests {
         while let Some((id, owner, request, completion)) =
             bench.scheduler.next_completion().unwrap()
         {
-            bench.scheduler.answered(id, owner, request, completion);
+            bench.scheduler.responded(id, owner, request, completion);
         }
         taken.into_iter().map(|(_, request)| request).collect()
     }
@@ -2140,23 +2140,23 @@ mod tests {
             scheduler.submit(runtime::Request::Attach { owner, group });
         }
 
-        // Both `Attach`es are written together; the first is answered.
+        // Both `Attach`es are written together; the first is responded to.
         bench.scheduler.post().unwrap();
         let [(first, _), (second, _)] = bench.take()[..] else {
             panic!("the two `Attach`es are written");
         };
         bench.complete(first, &Completion::Attached { slot: 5 });
-        answer(&mut bench, &[]);
+        respond(&mut bench, &[]);
         let request = &bench.scheduler.requests[&ID];
         assert_eq!(request.attachment(OWNER_A), Some((A, 5)));
         assert_eq!(request.pending, 1);
 
-        // The second `Attach`'s answer arrives now.
+        // The second `Attach`'s response arrives now.
         bench.complete(second, &Completion::Full { region: 7 });
         while let Some((id, owner, request, completion)) =
             bench.scheduler.next_completion().unwrap()
         {
-            bench.scheduler.answered(id, owner, request, completion);
+            bench.scheduler.responded(id, owner, request, completion);
         }
 
         let scheduler = &bench.scheduler;
@@ -2230,8 +2230,8 @@ mod tests {
         ));
 
         stamp_lend(&mut bench, lease);
-        let answered = answer(&mut bench, &[Completion::Done]);
-        assert!(matches!(answered[..], [runtime::Request::Lend { .. }]));
+        let responded = respond(&mut bench, &[Completion::Done]);
+        assert!(matches!(responded[..], [runtime::Request::Lend { .. }]));
         let [
             Event::Migratable {
                 cause: MigrationCause::Handoff,
@@ -2245,7 +2245,7 @@ mod tests {
         assert_eq!((lend.owner, lend.tokens), (OWNER_A.0, 3));
         assert!(bench.scheduler.requests.is_empty());
         assert!(
-            answer(&mut bench, &[]).is_empty(),
+            respond(&mut bench, &[]).is_empty(),
             "no detach of the lent owner"
         );
     }
@@ -2326,7 +2326,7 @@ mod tests {
             count: 1,
             units: 0,
         });
-        answer(&mut bench, &[Completion::Full { region: 4 }]);
+        respond(&mut bench, &[Completion::Full { region: 4 }]);
         let blocks = bench.scheduler.requests[&ID].blocks[0];
         assert_eq!((blocks.end, blocks.asked), (2, 2));
     }
@@ -2344,7 +2344,7 @@ mod tests {
             at: 0,
             key: super::super::tests::key(1),
         });
-        answer(&mut bench, &[Completion::Refused { cause: Cause::Key }]);
+        respond(&mut bench, &[Completion::Refused { cause: Cause::Key }]);
         assert_eq!(bench.scheduler.requests[&ID].pending, 1);
         assert!(!bench.scheduler.stopped);
 
@@ -2355,7 +2355,7 @@ mod tests {
             count: 1,
             units: 0,
         });
-        answer(
+        respond(
             &mut bench,
             &[Completion::Refused {
                 cause: Cause::Position,
@@ -2369,10 +2369,10 @@ mod tests {
         );
     }
 
-    /// A `Resize` the engine asked for is answered at its `Resized` with the units the region
+    /// A `Resize` the engine asked for is responded to at its `Resized` with the units the region
     /// reached, which set the region's capacity.
     #[test]
-    fn a_resize_is_answered_at_its_resized() {
+    fn a_resize_is_responded_to_at_its_resized() {
         let (mut bench, outputs) = scheduler();
         let (reply, replied) = crossbeam_channel::bounded(1);
         bench.scheduler.resizing.push((5, Some(reply)));
@@ -2380,7 +2380,7 @@ mod tests {
             region: 5,
             units: 32,
         });
-        answer(
+        respond(
             &mut bench,
             &[Completion::Resized {
                 units: 30,
@@ -2397,11 +2397,11 @@ mod tests {
         );
     }
 
-    /// A `Bound` the engine asked for is answered once a `Resized` states that the region holds
+    /// A `Bound` the engine asked for is responded to once a `Resized` states that the region holds
     /// no more than the bound: a shrink that stopped short owes the reply, and the shrink that
     /// follows as units come free pays it.
     #[test]
-    fn a_bound_is_answered_once_the_region_reached_it() {
+    fn a_bound_is_responded_to_once_the_region_reached_it() {
         let (mut bench, outputs) = scheduler();
         let (reply, replied) = crossbeam_channel::bounded(1);
         bench.scheduler.bound(5, 30, reply);
@@ -2411,7 +2411,7 @@ mod tests {
         };
 
         // Requests still hold two units past the bound.
-        answer(&mut bench, &[resized(32)]);
+        respond(&mut bench, &[resized(32)]);
         assert_eq!(bench.scheduler.kv.capacity(1), 32);
         assert!(replied.try_recv().is_err());
 
@@ -2421,7 +2421,7 @@ mod tests {
             region: 5,
             units: 30,
         });
-        answer(&mut bench, &[resized(30)]);
+        respond(&mut bench, &[resized(30)]);
         assert_eq!(replied.try_recv(), Ok(30));
         assert!(bench.scheduler.bounded.is_empty());
         assert!(
@@ -2431,13 +2431,13 @@ mod tests {
         );
     }
 
-    /// A drain ends the bounds, so a `Bound` still owed is answered with what its region holds.
+    /// A drain ends the bounds, so a `Bound` still owed is responded to with what its region holds.
     #[test]
-    fn a_drain_answers_the_bounds_it_ends() {
+    fn a_drain_responds_to_the_bounds_it_ends() {
         let (mut bench, _outputs) = scheduler();
         let (reply, replied) = crossbeam_channel::bounded(1);
         bench.scheduler.bound(5, 10, reply);
-        answer(
+        respond(
             &mut bench,
             &[Completion::Resized {
                 units: 32,
@@ -2493,7 +2493,7 @@ mod tests {
         assert_eq!(request.completed[Phase::VideoEncode.index()], 3);
     }
 
-    /// A block a request's `Commit` left private to it, answered `Duplicate`, was never counted as
+    /// A block a request's `Commit` left private to it, responded to with `Duplicate`, was never counted as
     /// held by it (BP §9, R4): giving the request up leaves the cached block to its other holder,
     /// out of the eviction order.
     #[test]
@@ -2533,11 +2533,11 @@ mod tests {
         bench.scheduler.submit(commit(Vec::new()));
         bench.stamps();
         bench.scheduler.stamped(vec![commit(vec![(A, 1)])]);
-        assert_eq!(answer(&mut bench, &[Completion::Duplicate]).len(), 1);
+        assert_eq!(respond(&mut bench, &[Completion::Duplicate]).len(), 1);
 
         bench.scheduler.cancel(ID, FinishReason::Cancelled);
         bench.scheduler.install_victims();
-        let written = answer(&mut bench, &[]);
+        let written = respond(&mut bench, &[]);
         assert!(
             !written
                 .iter()

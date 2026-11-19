@@ -1,4 +1,4 @@
-//! What the base answers a package: the base's side of every call a package makes to it.
+//! What the base serves a package: the base's side of every call a package makes to it.
 //!
 //! In a package's module the base functions are imports ([`crate::abi`]), which the base links
 //! to a [`Host`]. A package compiled into the base itself, a built-in package, calls the same
@@ -24,16 +24,16 @@ pub enum Argument {
     Text(String),
 }
 
-/// The base's side of an instance: what its embedder holds and answers. The engine's rank
-/// answers tensors, kernels and checkpoints; the control thread answers request records and
+/// The base's side of an instance: what its embedder holds and serves. The engine's rank
+/// serves tensors, kernels and checkpoints; the control thread serves request records and
 /// time series. A function an embedder does not hold fails with the reason, and the package's
 /// call fails with it.
 ///
 /// Every handle is the embedder's; the registry passes them through.
 pub trait Host: Send + 'static {
-    /// What a host that does not hold `function` answers.
+    /// What a host that does not hold `function` returns.
     fn absent(&self, function: &str) -> String {
-        format!("this part of the base answers no `{function}`")
+        format!("this part of the base serves no `{function}`")
     }
 
     /// A file of the checkpoint `checkpoint`.
@@ -318,7 +318,7 @@ pub trait Host: Send + 'static {
 }
 
 /// The base's side of a caller that reads nothing of the base, such as the daemon's calls of a
-/// processor's `render` and `parse`: every function answers that it is absent.
+/// processor's `render` and `parse`: every function reports that it is absent.
 impl Host for () {}
 
 /// The native transport: a built-in package's calls to the base, on the thread the base called
@@ -340,7 +340,7 @@ pub mod native {
         static REGISTRAR: Cell<Option<*mut Registrar>> = const { Cell::new(None) };
     }
 
-    /// Runs `call` with `host` answering the base functions it reaches on this thread.
+    /// Runs `call` with `host` serving the base functions it reaches on this thread.
     pub fn enter<R>(host: &mut dyn Host, call: impl FnOnce() -> R) -> R {
         // SAFETY: the pointer's lifetime is erased for the duration of `call`, after which the
         // previous host is restored; nothing keeps it past that.
@@ -371,34 +371,34 @@ pub mod native {
         result
     }
 
-    /// The error of a base function called where no base answers.
+    /// The error of a base function called where no base serves.
     fn outside(function: &str) -> Error {
         Error::new(format!(
-            "uniserve::base::{function} is answered by the base, which entered no call on this \
+            "uniserve::base::{function} is served by the base, which entered no call on this \
              thread"
         ))
     }
 
-    /// `answer` of the host installed on this thread.
+    /// `serve` of the host installed on this thread.
     ///
     /// # Errors
     ///
     /// No host is installed: the function `function` is called outside a call of the base.
-    pub(crate) fn with<R>(function: &str, answer: impl FnOnce(&mut dyn Host) -> R) -> Result<R> {
+    pub(crate) fn with<R>(function: &str, serve: impl FnOnce(&mut dyn Host) -> R) -> Result<R> {
         let host = HOST.with(Cell::get).ok_or_else(|| outside(function))?;
 
         // SAFETY: `enter` installed the host for the call in progress on this thread, which
         // holds it exclusively; the base functions do not nest.
-        Ok(answer(unsafe { &mut *host }))
+        Ok(serve(unsafe { &mut *host }))
     }
 
-    /// `answer` of the installed host, for a base function that cannot fail: a refusal ends
+    /// `serve` of the installed host, for a base function that cannot fail: a refusal ends
     /// the package's call, as a trap ends a module's.
     pub(crate) fn expect<R>(
         function: &str,
-        answer: impl FnOnce(&mut dyn Host) -> std::result::Result<R, String>,
+        serve: impl FnOnce(&mut dyn Host) -> std::result::Result<R, String>,
     ) -> R {
-        match with(function, answer) {
+        match with(function, serve) {
             Ok(Ok(value)) => value,
             Ok(Err(refusal)) => panic!("uniserve::base::{function}: {refusal}"),
             Err(error) => panic!("{error}"),

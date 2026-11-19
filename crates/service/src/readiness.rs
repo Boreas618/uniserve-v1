@@ -28,7 +28,7 @@ pub enum State {
     /// Every listener is bound and its endpoint stated; connections wait in the kernel's
     /// backlog until the server serves. A deployment's members join the leader from here on.
     Listening,
-    /// The server answers on every endpoint.
+    /// The server responds on every endpoint.
     Serving,
 }
 

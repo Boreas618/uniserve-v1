@@ -3,9 +3,9 @@
 //! `scripts/steps.py` there checks to be a step of `Updater.tla`.
 //!
 //! Each configuration is one update over fake engines and nodes (`testkit::process`): its
-//! serving engines, its targets and the nodes' answers. From the update's apply, every input of
+//! serving engines, its targets and the nodes' responses. From the update's apply, every input of
 //! the configuration's alphabet (one event of one engine in a wake, the operator's commit and
-//! rollback, the trial's beginning and a threshold crossed, a relaunch, an answer to an ask for
+//! rollback, the trial's beginning and a threshold crossed, a relaunch, a response to an ask for
 //! room) is applied to every state reached, breadth first, until no new state is reached or the
 //! depth bound is. A state is the updater's state in the model's terms. Every input sequence is
 //! replayed on a fresh deployment, since the updater cannot be copied.
@@ -397,7 +397,7 @@ impl Deployment {
 }
 
 /// The inputs of `configuration`: what each of its engines may report, the operator's
-/// decisions, and the relaunch and the answers to an ask for room it may see.
+/// decisions, and the relaunch and the responses to an ask for room it may see.
 fn alphabet(configuration: &Configuration) -> Vec<Input> {
     use report::Kind;
 

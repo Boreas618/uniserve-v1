@@ -229,7 +229,7 @@ struct TemplateMessage {
     // Function-call-capable templates commonly expect assistant tool calls
     // under this OpenAI-compatible field name.
     tool_calls: Option<Vec<TemplateToolCall>>,
-    // Tool-role messages refer back to the assistant call they are answering.
+    // Tool-role messages refer back to the assistant call they are responding.
     tool_call_id: Option<String>,
 }
 

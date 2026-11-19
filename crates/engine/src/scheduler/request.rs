@@ -80,7 +80,7 @@ pub(crate) struct Request {
     pub blocks: Vec<Blocks>,
     /// Whether it is in the scheduler's waiting queue.
     pub queued: bool,
-    /// The answers its admission or its lend still waits for.
+    /// The responses its admission or its lend still waits for.
     pub pending: u32,
 
     // Token progress.
@@ -93,11 +93,11 @@ pub(crate) struct Request {
     pub num_cached_tokens: u32,
     /// Of `num_cached_tokens`, the tokens its admission loaded from the host tier: the hit
     /// beyond what its `Pin`s found on the device. Set with the hit once the admission's last
-    /// answer arrived, and counted as host hits at admission.
+    /// response arrived, and counted as host hits at admission.
     pub num_host_tokens: u32,
     /// The `List`s the scheduler had asked when the request arrived. A resumed request whose
     /// expected hit falls short of what its previous life computed is admitted once a `List`
-    /// asked after it arrived has been answered (SD §4.4 "The hit").
+    /// asked after it arrived has been responded to (SD §4.4 "The hit").
     pub listing: u64,
     /// Per cache group, the key of every complete block of `token_ids`.
     pub keys: Vec<Vec<Key>>,
@@ -112,14 +112,14 @@ pub(crate) struct Request {
     /// conditioning, held at its position in the request's product table.
     pub encodings: Vec<(Key, Option<u32>)>,
     /// The keys of blocks the request holds that `Cached::pins` does not count it among the
-    /// holders of: a block answered `Duplicate`, which stays private to it (BP §9, R4), and an
+    /// holders of: a block responded to with `Duplicate`, which stays private to it (BP §9, R4), and an
     /// encoder output it computed and did not commit. Giving up its pins passes over them.
     pub unpinned: Vec<Key>,
     /// The crossings a video request's calls wait for (SD §3.3, BP §15 "A product read in
     /// another process"): per declared result that a group of its placement reads in a memory
     /// its writer does not write it in, the result's position, that group, the region (by its
     /// number) of the run its writer writes it in, and where the crossing is: `None` until it is
-    /// asked, `Some(false)` while it is asked and not answered, `Some(true)` once it was answered
+    /// asked, `Some(false)` while it is asked and not responded to, `Some(true)` once it was responded to
     /// `Replicated`. Set by its admission.
     pub crossings: Vec<(u32, GroupId, u8, Option<bool>)>,
     /// Output tokens the daemon's decoder has passed.
@@ -146,7 +146,7 @@ pub(crate) struct Request {
     /// ahead.
     pub callable: bool,
     /// For a request that imports a lend, how its full pages arrive, as the KV program chose
-    /// (`super::handoff`); `None` until it answered.
+    /// (`super::handoff`); `None` until it responded.
     pub path: Option<scheduling::kv::Path>,
 }
 
@@ -164,7 +164,7 @@ pub(super) fn writes_tokens(phase: Phase) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RequestStatus {
     Waiting,
-    /// Answers of its admission (an import among them) or of its lend are outstanding at the
+    /// Responses of its admission (an import among them) or of its lend are outstanding at the
     /// buffer pool.
     WaitingForRemoteKvs,
     Running,

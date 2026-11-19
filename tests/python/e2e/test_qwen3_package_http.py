@@ -7,12 +7,12 @@ every layer routed over 128 experts) serve as the model package
 ``packages/qwen3``: the deployment is a crate that depends on the interface
 crate and on the package, and whose ``main`` registers it. A request keeps
 the package's one context, every layer's keys and values. Each checkpoint's
-greedy answers, and the most likely tokens the package ranks at every
+greedy responds, and the most likely tokens the package ranks at every
 position of a scored prompt (``prompt_logprobs``, which a prefill that
 scores its prompt computes in the package's own forward), are held to the
 native family's on the same GPU and buckets by vLLM's near-tie rule. Both
-deployments' answers are written to the case's directory
-(``answers.json``).
+deployments' responses are written to the case's directory
+(``responses.json``).
 
 Qwen3-30B-A3B is held to the native family the same way in each parallel
 shape the native family serves it in on two GPUs: a tensor split of two
@@ -88,9 +88,9 @@ def _dependencies(repository: Path) -> dict[str, Any]:
     }
 
 
-def _answers(base_url: str) -> tuple[Ranked, dict[str, Any]]:
+def _responses(base_url: str) -> tuple[Ranked, dict[str, Any]]:
     """Each prompt's greedy tokens with the tokens ranked beside them, and
-    the answer to :data:`SCORED_PROMPT` with its prompt positions scored.
+    the response to :data:`SCORED_PROMPT` with its prompt positions scored.
     """  # noqa: D205
     ranked = [
         chat.ranked_tokens(
@@ -125,13 +125,13 @@ def _answers(base_url: str) -> tuple[Ranked, dict[str, Any]]:
     return ranked, scored
 
 
-def _prompt_ranked(answer: dict[str, Any]) -> list[tuple[str, set[str]]]:
+def _prompt_ranked(response: dict[str, Any]) -> list[tuple[str, set[str]]]:
     """Each scored prompt position's most likely token with the tokens
     ranked beside it: a position states its token's and its most likely
     tokens' log-probabilities by token.
     """  # noqa: D205
     ranked = []
-    for position in answer["prompt_logprobs"]:
+    for position in response["prompt_logprobs"]:
         if not position:
             continue
         likeliest = max(position, key=position.__getitem__)
@@ -146,12 +146,12 @@ def _prompt_ranked(answer: dict[str, Any]) -> list[tuple[str, set[str]]]:
         pytest.param("qwen3", marks=pytest.mark.model("qwen3")),
     ],
 )
-def test_the_qwen3_package_answers_as_the_native_family(
+def test_the_qwen3_package_responds_as_the_native_family(
     deployments: Deployments, repository: Path, checkpoint: str
 ):
     options = _options(checkpoint)
     with deployments.serve(options, name="native") as server:
-        native, native_scored = _answers(server.base_url)
+        native, native_scored = _responses(server.base_url)
 
     with deployments.serve(
         options,
@@ -159,14 +159,14 @@ def test_the_qwen3_package_answers_as_the_native_family(
         dependencies=_dependencies(repository),
         main=MAIN,
     ) as server:
-        answers, scored = _answers(server.base_url)
+        responses, scored = _responses(server.base_url)
         log = Path(server.log_path).read_text(errors="replace")
 
-    (deployments.directory / "answers.json").write_text(
+    (deployments.directory / "responses.json").write_text(
         json.dumps(
             {
-                "native": {"answers": native, "scored": native_scored},
-                "package": {"answers": answers, "scored": scored},
+                "native": {"responses": native, "scored": native_scored},
+                "package": {"responses": responses, "scored": scored},
             },
             default=sorted,
             indent=1,
@@ -175,7 +175,7 @@ def test_the_qwen3_package_answers_as_the_native_family(
     # The rank served the package's model, built from the crate.
     assert SERVED in log
     for index, (expected, actual) in enumerate(
-        zip(native, answers, strict=True)
+        zip(native, responses, strict=True)
     ):
         chat.assert_logprobs_close(expected, actual, f"prompt {index}")
     chat.assert_logprobs_close(
@@ -184,7 +184,7 @@ def test_the_qwen3_package_answers_as_the_native_family(
     chat.assert_logprobs_close(
         chat.ranked_tokens(native_scored),
         chat.ranked_tokens(scored),
-        "the scored answer",
+        "the scored response",
     )
 
 
@@ -222,12 +222,12 @@ SPLITS = {
 @pytest.mark.model("qwen3")
 @pytest.mark.gpus(2)
 @pytest.mark.parametrize("split", sorted(SPLITS))
-def test_the_qwen3_package_answers_as_the_native_family_in_a_split(
+def test_the_qwen3_package_responds_as_the_native_family_in_a_split(
     deployments: Deployments, repository: Path, split: str
 ):
     options = {**_options("qwen3"), **SPLITS[split]}
     with deployments.serve(options, name="native") as server:
-        native, native_scored = _answers(server.base_url)
+        native, native_scored = _responses(server.base_url)
 
     with deployments.serve(
         options,
@@ -235,14 +235,14 @@ def test_the_qwen3_package_answers_as_the_native_family_in_a_split(
         dependencies=_dependencies(repository),
         main=MAIN,
     ) as server:
-        answers, scored = _answers(server.base_url)
+        responses, scored = _responses(server.base_url)
         log = Path(server.log_path).read_text(errors="replace")
 
-    (deployments.directory / "answers.json").write_text(
+    (deployments.directory / "responses.json").write_text(
         json.dumps(
             {
-                "native": {"answers": native, "scored": native_scored},
-                "package": {"answers": answers, "scored": scored},
+                "native": {"responses": native, "scored": native_scored},
+                "package": {"responses": responses, "scored": scored},
             },
             default=sorted,
             indent=1,
@@ -251,7 +251,7 @@ def test_the_qwen3_package_answers_as_the_native_family_in_a_split(
     # Both ranks served the package's model, each at its place in the mesh.
     assert log.count(SERVED) >= 2, log.count(SERVED)
     for index, (expected, actual) in enumerate(
-        zip(native, answers, strict=True)
+        zip(native, responses, strict=True)
     ):
         chat.assert_logprobs_close(expected, actual, f"prompt {index}")
     chat.assert_logprobs_close(
@@ -260,5 +260,5 @@ def test_the_qwen3_package_answers_as_the_native_family_in_a_split(
     chat.assert_logprobs_close(
         chat.ranked_tokens(native_scored),
         chat.ranked_tokens(scored),
-        "the scored answer",
+        "the scored response",
     )

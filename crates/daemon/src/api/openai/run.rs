@@ -74,7 +74,7 @@ impl GenerationRun<ChatStreamEmitter> {
 }
 
 impl GenerationRun<ChatBodySink> {
-    /// Continues the response answered as one JSON body that `state`
+    /// Continues the response responded as one JSON body that `state`
     /// describes, whose engine events arrive on `events`.
     ///
     /// # Errors
@@ -149,7 +149,7 @@ pub trait ResponseSink: Send + 'static {
 
     /// The frames this response writes when it fails, in the sink's own shape:
     /// server-sent events for a streamed response, the one document a
-    /// one-body response answers with.
+    /// one-body response responds with.
     fn failed(&mut self, error: &ApiError) -> Vec<Bytes>;
 
     /// Whether the response's head waits for the body's first output, because
@@ -204,7 +204,7 @@ impl ResponseSink for ChatStreamEmitter {
     }
 }
 
-/// A response answered as one JSON body, collected output by output.
+/// A response responded as one JSON body, collected output by output.
 pub struct ChatBodySink {
     collector: ChatCollector,
     response: handoff::ChatResponseOptions,
@@ -268,7 +268,7 @@ impl ResponseSink for ChatBodySink {
 
     fn failed(&mut self, error: &ApiError) -> Vec<Bytes> {
         // The document `ApiError`'s own response writes, so a failed
-        // generation answers what a refused request answers.
+        // generation returns what a refused request returns.
         let body = serde_json::to_vec(&error.to_error_response()).unwrap_or_else(|_| {
             br#"{"error":{"message":"failed to serialize error response","type":"server_error"}}"#
                 .to_vec()
@@ -346,7 +346,7 @@ impl<S: ResponseSink> GenerationRun<S> {
     /// The step a failed response ends with.
     ///
     /// A response whose head is still held states the failure there, in the
-    /// status it answers with; a response already writing reports it inside
+    /// status it responds with; a response already writing reports it inside
     /// the stream, in its sink's own shape. Either way the sink renders it:
     /// server-sent events inside a stream, one error document for the body
     /// that has none yet.
@@ -381,13 +381,13 @@ impl<S: ResponseSink> Session for GenerationRun<S> {
                 Poll::Ready(EventStep::Ended) => {
                     // The engine stream ends only after the terminal event,
                     // which the decoder checks. An engine stream that ends
-                    // before it is a failed response, and it is answered as
+                    // before it is a failed response, and it is responded to as
                     // one rather than left as a body that stops mid-document.
                     self.ended = true;
                     if self.sink.done() {
                         return Poll::Ready(Step::Ended);
                     }
-                    // The engine dropped the request rather than answering it,
+                    // The engine dropped the request rather than responding to it,
                     // and its own log is where the reason is. This is the last
                     // place the daemon sees the request at all, so it says
                     // which one and which engine, and the two logs can be read
@@ -565,7 +565,7 @@ mod tests {
     use crate::api::processing::Session as Instance;
     use crate::api::test_support::{ChannelEvents, Unrecorded};
 
-    /// Drives a body to its end as its connection does and answers what it
+    /// Drives a body to its end as its connection does and returns what it
     /// wrote, with the failure a held head states.
     async fn responded(run: &mut impl Session) -> (Vec<u8>, Option<ApiError>) {
         let mut bytes = Vec::new();
@@ -640,7 +640,7 @@ mod tests {
         GenerationRun::new(events, output, sink)
     }
 
-    /// The one JSON document a non-streamed request over `events` answers
+    /// The one JSON document a non-streamed request over `events` responds
     /// with, or the failure its held head states.
     async fn document(
         parser: Instance,
@@ -777,7 +777,7 @@ mod tests {
     }
 
     /// A request that finishes without publishing a text token (the engine
-    /// withholds an EOS or excluded stop token) answers no text: the prompt
+    /// withholds an EOS or excluded stop token) responds to no text: the prompt
     /// seeds decoding only.
     #[tokio::test]
     async fn a_request_without_generated_tokens_has_no_text() {
@@ -789,7 +789,7 @@ mod tests {
     }
 
     /// An engine failure of a running request (`Error`, or
-    /// `ArtifactUnavailable` when its output cannot be delivered) answers a
+    /// `ArtifactUnavailable` when its output cannot be delivered) responds to a
     /// server error, in the head of a document and as the error event of a
     /// stream.
     #[tokio::test]
@@ -1037,7 +1037,7 @@ mod tests {
         );
     }
 
-    /// The same response answered as one document lists both calls in its
+    /// The same response responded as one document lists both calls in its
     /// message, with their arguments as JSON text, beside the text before
     /// them.
     #[tokio::test]
@@ -1063,7 +1063,7 @@ mod tests {
         assert_eq!(arguments(&calls[1]), serde_json::json!({"q": "go"}));
     }
 
-    /// Polls a body to its end and answers the bytes it wrote.
+    /// Polls a body to its end and responds to the bytes it wrote.
     fn written(run: &mut impl Session) -> Vec<u8> {
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);

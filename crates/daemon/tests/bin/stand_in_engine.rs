@@ -17,7 +17,7 @@
 //!   end of the pipe closed (its daemon's end), or until it is killed.
 //! - `serves-store`: accepts one peer on the store socket it inherited at the descriptor its
 //!   launch's world states (`world.inherited.store`), as a group's first rank serves the group's
-//!   collective store, answers it `served <engine>` with the engine number its launch states, and
+//!   collective store, responds to it `served <engine>` with the engine number its launch states, and
 //!   exits with status 0.
 
 use std::io::{Read as _, Write as _};
@@ -99,7 +99,7 @@ fn act() -> anyhow::Result<()> {
             let store = std::net::TcpListener::from(self::inherited(inherited.store));
             let (mut peer, _) = store.accept().context("accepting the store's peer")?;
             peer.write_all(format!("served {}\n", launch.engine).as_bytes())
-                .context("answering the store's peer")
+                .context("responding to the store's peer")
         }
         other => anyhow::bail!("no stand-in engine of model {other}"),
     }

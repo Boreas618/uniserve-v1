@@ -2,7 +2,7 @@
 //!
 //! The stub serves a revision's listing (`/api/models/{repo}/revision/{revision}`) and whole or
 //! byte-range file downloads (`/{repo}/resolve/{revision}/{file}`) of one commit's files,
-//! answering an unpublished file with 404 as the Hub does, or answers either kind of request with
+//! responding to an unpublished file with 404 as the Hub does, or responds either kind of request with
 //! a fixed failure status. Tests drive the real Hub client against it, so only the network
 //! boundary is replaced; the cache layout the tests seed is computed through `hf_hub`'s own cache
 //! API.
@@ -28,9 +28,9 @@ pub(super) struct HubStub {
     /// The files the listing names in place of `files`' paths, for a test whose cache holds a
     /// listed file the stub does not serve.
     pub(super) listed: Option<Vec<String>>,
-    /// Status answered for the listing in place of the listing.
+    /// Status responded for the listing in place of the listing.
     pub(super) listing_status: Option<StatusCode>,
-    /// Status answered for every file download in place of its content.
+    /// Status responded for every file download in place of its content.
     pub(super) download_status: Option<StatusCode>,
     /// Commit reported for every revision in place of [`COMMIT`].
     pub(super) commit: Option<&'static str>,
@@ -83,7 +83,7 @@ impl HubStub {
         self.commit.unwrap_or(COMMIT)
     }
 
-    /// Answers one request by its path and `Range` header.
+    /// Responds one request by its path and `Range` header.
     fn respond(&self, uri: &Uri, headers: &HeaderMap) -> Response {
         let path = uri.path();
         if path.starts_with("/api/models/") {
@@ -115,7 +115,7 @@ impl HubStub {
             return StatusCode::NOT_FOUND.into_response();
         };
 
-        // A `bytes=start-end` range is answered as partial content with the end clamped to the
+        // A `bytes=start-end` range is responded to as partial content with the end clamped to the
         // file, as HTTP servers do; the Hub client probes metadata with `bytes=0-0` and requests
         // past the end when it downloads. A request without a range receives the whole file.
         let last = content.len() - 1;

@@ -20,12 +20,12 @@
 //! ## The recordings
 //!
 //! A recording is what a scheduler hands the group's [`Route`]: completions with the requests
-//! they answer (`map`), requests to apply and stamp (`stamp`), batches (`submit`), and the buffer
-//! pool's answers to the `Finish` of the copies the batches ran. Each event waits for what the
+//! they respond (`map`), requests to apply and stamp (`stamp`), batches (`submit`), and the buffer
+//! pool's responses to the `Finish` of the copies the batches ran. Each event waits for what the
 //! buffer pool's order and the scheduler's knowledge make it wait for: the completions of
 //! unstamped requests arrive in the order the requests were submitted; a request names only
 //! entries its owner holds, so a `Commit` follows the completion that gave its block, and in some
-//! recordings a batch that wrote it; the answer to a copy's `Finish` arrives once `completed`
+//! recordings a batch that wrote it; the response to a copy's `Finish` arrives once `completed`
 //! reached the batch that ran the copy. A completion that gives an owner entries is dropped when
 //! the owner's `Detach` or `Lend` was passed before it (§9, obligation 1); a copy's completion
 //! is still passed, so the copy runs and ends.
@@ -61,7 +61,7 @@
 //!    `Imported` and no `Commit` named it since; a batch resets only units `Allocated` gave since
 //!    the rank's previous batch whose entry is still writable, since a reset writes them; it starts
 //!    every copy passed and neither started nor given up, and no other; the destination of a copy
-//!    is no entry until the copy's answer gives it.
+//!    is no entry until the copy's response gives it.
 
 // The helpers below unwrap, as tests do (`clippy.toml`).
 #![cfg(test)]
@@ -111,8 +111,8 @@ const PEER: usize = 1;
 /// The engine number the peer registers under.
 const ENGINE: u64 = 7;
 
-/// The request numbers of the `Finish` requests whose answers are mapped: this plus the copy's.
-const ANSWERS: u64 = 1_000;
+/// The request numbers of the `Finish` requests whose responses are mapped: this plus the copy's.
+const RESPONSES: u64 = 1_000;
 
 /// A position of a rank's tables: slot, class and position.
 type Position = (u32, u8, u32);
@@ -139,16 +139,16 @@ enum Hand {
     Stamp(Request),
     /// The group's next batch.
     Batch,
-    /// The buffer pool's answer to the `Finish` the workers returned for the copies of request
+    /// The buffer pool's response to the `Finish` the workers returned for the copies of request
     /// `copy`, passed under `slot`.
-    Answer {
+    Response {
         slot: u32,
         copy: u64,
-        answer: Completion,
+        response: Completion,
     },
 }
 
-/// What an event waits for, besides an answer's wait for `completed`.
+/// What an event waits for, besides a response's wait for `completed`.
 #[derive(Clone, Copy, Debug)]
 enum Need {
     /// The named event was passed, or dropped.
@@ -229,7 +229,7 @@ fn pin(id: u64, owner: u64, slot: u32, at: u32, keys: u8, units: &[u32]) -> Hand
     map(slot, id, request, pinned)
 }
 
-/// The `Copy` that answers request `id` with one copy of its key from `from` to `to`.
+/// The `Copy` that responds to request `id` with one copy of its key from `from` to `to`.
 fn copied(id: u64, from: Run, to: Run) -> Completion {
     Completion::Copy {
         group: GROUP,
@@ -341,8 +341,12 @@ fn give_up(copy: u64) -> Hand {
     })
 }
 
-fn answer(copy: u64, slot: u32, answer: Completion) -> Hand {
-    Hand::Answer { slot, copy, answer }
+fn respond(copy: u64, slot: u32, response: Completion) -> Hand {
+    Hand::Response {
+        slot,
+        copy,
+        response,
+    }
 }
 
 /// Owner 1 in slot 1 is given two blocks by `Allocated` and one of two keys by `Pinned`. A
@@ -375,7 +379,7 @@ fn entries() -> Vec<Event> {
 }
 
 /// Owner 1 in slot 1 loads a key into position 0 and clones a cached block into position 1; each
-/// copy runs with the first batch after its completion, and its answer (`Loaded`, `Cloned`)
+/// copy runs with the first batch after its completion, and its response (`Loaded`, `Cloned`)
 /// gives the position its destination. A batch writes the clone, a `Commit` names it, and a
 /// later batch may read it.
 fn copies() -> Vec<Event> {
@@ -396,15 +400,15 @@ fn copies() -> Vec<Event> {
         event("b1", Hand::Batch, &[]),
         event("b2", Hand::Batch, &[Passed("b1")]),
         event("b3", Hand::Batch, &[Passed("b2")]),
-        event("loaded", answer(2, 1, Completion::Loaded), &[]),
-        event("cloned", answer(3, 1, Completion::Cloned), &[]),
+        event("loaded", respond(2, 1, Completion::Loaded), &[]),
+        event("cloned", respond(3, 1, Completion::Cloned), &[]),
         event("commit", commit(1, 1), &[Written("cloned")]),
     ]
 }
 
 /// A store of a cached block to the host is given up (`Finish { ok: false }`), before or after a
 /// batch started it, while owner 1 in slot 1 loads a key whose block stays its own (`Duplicate`).
-/// The owner may be detached at any point: the answer that would give it the loaded block is
+/// The owner may be detached at any point: the response that would give it the loaded block is
 /// then dropped, and the load still runs.
 fn give_up_store() -> Vec<Event> {
     use Need::Passed;
@@ -418,7 +422,7 @@ fn give_up_store() -> Vec<Event> {
         ),
         event("store", store(3, (KV, 10, 1), (HOST, 5, 1)), &[]),
         event("give-up", give_up(3), &[Passed("store")]),
-        event("duplicate", answer(2, 1, Completion::Duplicate), &[]),
+        event("duplicate", respond(2, 1, Completion::Duplicate), &[]),
         event("b1", Hand::Batch, &[]),
         event("b2", Hand::Batch, &[Passed("b1")]),
         event("detach", detach(1), &[Passed("attach")]),
@@ -469,7 +473,7 @@ fn gives(recording: &[Event], index: usize) -> Option<u64> {
             completion,
             ..
         } if !matches!(completion, Completion::Copy { .. }) => named(request),
-        Hand::Answer { copy, .. } => recording.iter().find_map(|event| match &event.hand {
+        Hand::Response { copy, .. } => recording.iter().find_map(|event| match &event.hand {
             Hand::Map { id, request, .. } if id == copy => named(request),
             _ => None,
         }),
@@ -551,15 +555,15 @@ impl Progress {
             if self.given[index].is_some() || self.dropped[index] {
                 continue;
             }
-            // A copy's `Finish` is answered once `completed` reached the batch that ran it.
-            let answerable = match &event.hand {
-                Hand::Answer { copy, .. } => self
+            // A copy's `Finish` is responded to once `completed` reached the batch that ran it.
+            let ready = match &event.hand {
+                Hand::Response { copy, .. } => self
                     .started
                     .get(copy)
                     .is_some_and(|batch| self.ended.iter().all(|ended| ended >= batch)),
                 _ => true,
             };
-            if answerable && event.needs.iter().all(|need| self.met(recording, *need)) {
+            if ready && event.needs.iter().all(|need| self.met(recording, *need)) {
                 enabled.push(Step::Hand(index));
             }
         }
@@ -617,7 +621,7 @@ impl Progress {
 fn independent(recording: &[Event], a: Step, b: Step) -> bool {
     match (a, b) {
         (Step::Hand(event), Step::End(_)) | (Step::End(_), Step::Hand(event)) => {
-            !matches!(recording[event].hand, Hand::Answer { .. })
+            !matches!(recording[event].hand, Hand::Response { .. })
         }
         _ => false,
     }
@@ -686,9 +690,9 @@ struct Expected {
     fresh: BTreeSet<Position>,
     /// The copies no batch started, in the order their completions were passed.
     queued: Vec<Copies>,
-    /// Per copy of a load or a clone, its owner and the entries its answer gives.
+    /// Per copy of a load or a clone, its owner and the entries its response gives.
     awaited: BTreeMap<u64, (u64, Vec<Entry>)>,
-    /// The destinations of the copies passed that no answer made entries: their copy alone
+    /// The destinations of the copies passed that no response made entries: their copy alone
     /// writes them.
     destinations: BTreeSet<Run>,
 }
@@ -709,7 +713,7 @@ impl Expected {
             .insert((slot, class, position), (run, writable, owner));
     }
 
-    /// Queues the copies of request `id`, whose answer gives `fills` (owner, class, first
+    /// Queues the copies of request `id`, whose response gives `fills` (owner, class, first
     /// position, whether a batch may write them) their destinations.
     fn queue(&mut self, id: u64, from: &[Run], to: &[Run], fills: Option<(u64, u8, u32, bool)>) {
         let runs = from.iter().copied().zip(to.iter().copied()).collect();
@@ -913,7 +917,7 @@ impl View {
         {
             return Err(format!(
                 "obligation 4: {at} addresses {run:?} at {position:?}, the destination of a copy \
-                 whose answer has not given it"
+                 whose response has not given it"
             ));
         }
         Ok(())
@@ -1486,8 +1490,12 @@ impl<'a> Replay<'a> {
                 self.batches.insert(number, self.jobs.len());
                 self.push(index, submitted, returns);
             }
-            Hand::Answer { slot, copy, answer } => {
-                // The scheduler hands the answer with the `Finish` it submitted: the one the
+            Hand::Response {
+                slot,
+                copy,
+                response,
+            } => {
+                // The scheduler hands the response with the `Finish` it submitted: the one the
                 // batch that ran the copy returned, which every rank has ended.
                 let job = self.batches[&self.started[&copy]];
                 let finish = self.jobs[job]
@@ -1505,11 +1513,15 @@ impl<'a> Replay<'a> {
                         )
                     })?;
 
-                self.expected.map(slot, ANSWERS + copy, &finish, &answer);
-                let submitted =
-                    self.group
-                        .route
-                        .map(GROUP, slot, RequestId(ANSWERS + copy), finish, answer);
+                self.expected
+                    .map(slot, RESPONSES + copy, &finish, &response);
+                let submitted = self.group.route.map(
+                    GROUP,
+                    slot,
+                    RequestId(RESPONSES + copy),
+                    finish,
+                    response,
+                );
                 self.push(index, submitted, Vec::new());
             }
         }
@@ -1652,13 +1664,13 @@ fn allocated_and_pinned_entries_are_read_until_their_release_and_detach_with_ste
 
 /// 4,004 interleavings, with a batch held in its one turn.
 #[test]
-fn a_loaded_or_cloned_block_is_an_entry_only_once_its_copy_is_answered() {
+fn a_loaded_or_cloned_block_is_an_entry_only_once_its_copy_is_responded() {
     replay_all(&copies(), 4_004, Turns::One);
 }
 
 /// The same 4,004 interleavings, with each step in flight across two turns.
 #[test]
-fn a_loaded_or_cloned_block_is_an_entry_only_once_its_copy_is_answered_with_steps_in_flight() {
+fn a_loaded_or_cloned_block_is_an_entry_only_once_its_copy_is_responded_to_with_steps_in_flight() {
     replay_all(&copies(), 4_004, Turns::Two);
 }
 

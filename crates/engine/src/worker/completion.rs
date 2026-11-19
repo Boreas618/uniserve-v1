@@ -231,7 +231,7 @@ impl Submission {
     /// The ranks of a group run one job together, so it has ended when every one of them ended.
     /// The joined status is this submission's, with three exceptions: a peer's failure replaces
     /// it, because a rank that failed leaves the others' output without its part; a call a peer
-    /// that ran the batch answered as failed fails, because the rows a call advances may be
+    /// that ran the batch responded as failed fails, because the rows a call advances may be
     /// shared among the ranks that run it (a decode round's shares, a video encode's units in
     /// each process); and the requests the ranks return are joined, one per request, each with
     /// its stamps joined (the largest stamp each group states, the group's stamp being the
@@ -315,8 +315,8 @@ fn joined_status(
 }
 
 /// Joins `other`, another rank's output of the same batch, into `output`: each call `other`
-/// answered as failed where `output` answered it as performed takes `other`'s answer. A rank
-/// that passed the batch answers no call, and leaves `output`'s calls as they are.
+/// responded as failed where `output` responded to it as performed takes `other`'s response. A rank
+/// that passed the batch responds to no call, and leaves `output`'s calls as they are.
 ///
 /// The expert tokens `other` states join `output`'s: the ranks of a group count the routes of
 /// distinct tokens or layers (pipeline stages, sequence members, a tensor group's first rank),
@@ -538,7 +538,7 @@ mod tests {
         };
         assert_eq!(requests, [release(7), finish(false, 7)]);
 
-        // Ranks that return other requests for one job leave the group's answer unknown.
+        // Ranks that return other requests for one job leave the group's response unknown.
         let diverged = completed(vec![release(5)]).joined(vec![completed(vec![])]);
         assert!(matches!(diverged.status(), Some(Status::Failed(_))));
     }

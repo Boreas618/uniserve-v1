@@ -251,7 +251,7 @@ class Traffic:
                 self._progress.notify_all()
 
     def stop(self) -> None:
-        """End the loop once every request in flight answered."""
+        """End the loop once every request in flight responded."""
         self._stop.set()
         for thread in self._threads:
             thread.join()
@@ -338,7 +338,7 @@ def refused(
     """Serve the deployment registered by `serving`, change its registration
     to the defective kernel while requests run, and return every compared
     pair once the update was abandoned while it prepared and the serving
-    generation kept answering with no failed request.
+    generation kept responding with no failed request.
     """  # noqa: D205
     with served(deployments, repository, serving) as server:
         traffic = Traffic(server.base_url)
@@ -354,7 +354,7 @@ def refused(
                 phase=("committed", "abandoned", "rolled_back"),
             ).fields
 
-            # The serving generation keeps answering.
+            # The serving generation keeps responding.
             completed = traffic.completed
             traffic.served(completed + len(PROMPTS))
         finally:

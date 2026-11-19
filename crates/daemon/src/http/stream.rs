@@ -15,7 +15,7 @@
 //! - the driver polls the session for one step at a time, and the control
 //!   channel before each step, so a pause stops production at the boundary
 //!   just reached;
-//! - a pause asks the session for its state, answers with it, and produces
+//! - a pause asks the session for its state, responds with it, and produces
 //!   nothing until the connection says the next image failed (`Resume`) or the
 //!   response is adopted (`Adopted`);
 //! - a migration of the request's engine stream is performed outside the
@@ -32,7 +32,7 @@
 //! Every response the daemon produces has a state the next image continues
 //! from: a chat completion streamed as server-sent events (the decoder, the
 //! output processors, the assembler and the emitted-chunk counters), a chat
-//! completion answered as one body, and a video artifact's byte position. A
+//! completion responded as one body, and a video artifact's byte position. A
 //! response whose session reports no state at a boundary (its output
 //! processing cannot be continued there) is ended by its driver instead of
 //! being kept: the process that hands the deployment over does not wait for a
@@ -69,12 +69,12 @@ const AHEAD: usize = 1;
 /// A message from the connection to its response's driver.
 ///
 /// The connection has at most one message outstanding: it waits for the
-/// answer of a pause before it sends the decision that follows it, and an
+/// response of a pause before it sends the decision that follows it, and an
 /// abort or an adoption is its last message. The channel therefore holds one
 /// message ([`CONTROL_DEPTH`]), and every send waits for room rather than
 /// assuming it.
 enum Control {
-    /// Stop at the boundary just reached and answer with the frozen state, or
+    /// Stop at the boundary just reached and respond with the frozen state, or
     /// with `None` when this response cannot be passed on.
     Pause(oneshot::Sender<Option<Application>>),
     /// The next image did not take the response over: go on producing.
@@ -82,7 +82,7 @@ enum Control {
     /// The next image owns the response: stop, releasing the request's engine
     /// stream to it (never cancelling the request).
     Adopted,
-    /// The connection answered the response without its body, because the
+    /// The connection responded to the response without its body, because the
     /// deadline of its held head passed: stop and cancel the request. A
     /// connection that drops its handle ends the response the same way.
     Abort,
@@ -95,7 +95,7 @@ const CONTROL_DEPTH: usize = 1;
 /// What a connection's pause of one response found.
 #[expect(
     clippy::large_enum_variant,
-    reason = "a `Pause` answers one handover of one response and is matched at once; boxing \
+    reason = "a `Pause` responds to one handover of one response and is matched at once; boxing \
               `Frozen` would add an allocation to the only variant that carries state"
 )]
 pub(crate) enum Pause {
@@ -123,7 +123,7 @@ pub(crate) struct ResponseStream {
     /// document, whose status is the result.
     head_held: bool,
     /// When a held head must be decided by, and the failure the response
-    /// answers with once that passes first: the server's request timeout,
+    /// responds with once that passes first: the server's request timeout,
     /// which bounds the time until the head is sent ([`Self::bound_head`]).
     head_deadline: Option<(tokio::time::Instant, ApiError)>,
     control: mpsc::Sender<Control>,
@@ -145,7 +145,7 @@ impl ResponseStream {
     }
 
     /// Starts a body whose head the connection holds until the first output
-    /// arrives: a response answered as one document, whose status is its
+    /// arrives: a response returned as one document, whose status is its
     /// result (§7.5.1 step 4 — such a response has not started writing when a
     /// handoff pauses it). One document writes no keep-alive comment.
     pub(crate) fn start_held(session: Box<dyn Session>) -> Self {
@@ -172,7 +172,7 @@ impl ResponseStream {
     }
 
     /// Bounds the wait for a held head: when the body has produced nothing by
-    /// `deadline`, [`Self::opened`] answers `error` in its place and the
+    /// `deadline`, [`Self::opened`] responds `error` in its place and the
     /// request is cancelled. A head written at once has nothing to bound.
     pub(crate) fn bound_head(&mut self, deadline: tokio::time::Instant, error: ApiError) {
         if self.head_held {
@@ -215,7 +215,7 @@ impl ResponseStream {
     }
 
     /// The held head's deadline passed before the body produced anything:
-    /// the driver cancels the request, and the response answers `error` with
+    /// the driver cancels the request, and the response responds `error` with
     /// its document.
     async fn expired(&mut self, error: ApiError) -> Result<Bytes, (ApiError, Vec<Bytes>)> {
         // A driver that already ended has no request left to cancel.
@@ -265,8 +265,8 @@ impl ResponseStream {
             Ok(frame) => frames.push(frame),
             Err((_, failure)) => frames.extend(failure),
         };
-        let (answer, paused) = oneshot::channel();
-        if self.control.send(Control::Pause(answer)).await.is_err() {
+        let (response, paused) = oneshot::channel();
+        if self.control.send(Control::Pause(response)).await.is_err() {
             // The driver ended: the body is over, so there is nothing to
             // hand over but the frames it left.
             while let Ok(produced) = self.frames.try_recv() {
@@ -276,8 +276,8 @@ impl ResponseStream {
         }
         let mut paused = paused;
         let state = loop {
-            // The driver always answers the pause before it ends the body, so
-            // an answer already given outranks a body that ended: without the
+            // The driver always responds to the pause before it ends the body, so
+            // a response already given outranks a body that ended: without the
             // bias both branches are ready in the same poll when the state
             // cannot be frozen and the body then ends, and the pause would
             // report `Complete` instead of `Ended` about half the time —
@@ -349,7 +349,7 @@ impl ResponseBody {
     }
 
     /// Bounds the wait for the body's held head by `deadline`, past which
-    /// the response answers `error` ([`ResponseStream::bound_head`]).
+    /// the response responds `error` ([`ResponseStream::bound_head`]).
     pub(crate) fn bound_head(&self, deadline: tokio::time::Instant, error: ApiError) {
         if let Some(stream) = service::lock(&self.stream).as_mut() {
             stream.bound_head(deadline, error);
@@ -357,7 +357,7 @@ impl ResponseBody {
     }
 }
 
-/// The document a failure answers with when the body produced none: the
+/// The document a failure responds with when the body produced none: the
 /// error's own JSON, which is what a sink's `failed` writes for it.
 pub(crate) fn failure_document(error: &ApiError) -> Bytes {
     #[expect(
@@ -404,10 +404,10 @@ async fn drive(
             // request ends now, as an abort ends it, rather than when its next
             // output finds no reader.
             message = control.recv() => match message.unwrap_or(Control::Abort) {
-                Control::Pause(answer) => {
+                Control::Pause(response) => {
                     let frozen = session.freeze();
                     let handable = frozen.is_some();
-                    let _ = answer.send(frozen);
+                    let _ = response.send(frozen);
                     if !handable {
                         // A response whose state cannot be frozen must not keep
                         // running here: the process that hands the deployment over
@@ -429,7 +429,7 @@ async fn drive(
                                 return;
                             }
                             // A second pause request finds the response already
-                            // frozen; dropping its answer tells the caller that it
+                            // frozen; dropping its response tells the caller that it
                             // cannot be frozen again.
                             Some(Control::Pause(_)) => continue,
                             // The connection went away without a decision: the
@@ -443,7 +443,7 @@ async fn drive(
                     }
                     continue;
                 }
-                // The connection answered without the body: the request ends.
+                // The connection responded without the body: the request ends.
                 Control::Abort => {
                     session.abort();
                     return;

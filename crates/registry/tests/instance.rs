@@ -192,7 +192,7 @@ fn a_model_opens_declares_its_contexts_and_says_what_runs_next() {
             2,
             &(model, Request::new(RequestId(7), None)),
         )
-        .expect("the model answers next");
+        .expect("the model responds next");
     assert_eq!(next, Some(Call::new("forward", 3)));
 }
 
@@ -297,7 +297,7 @@ fn a_trap_ends_the_instance_with_the_package_s_panic() {
     };
     assert!(reason.contains("traps on purpose"), "{reason}");
 
-    // The instance answers nothing more; another instance of the module serves.
+    // The instance responds nothing more; another instance of the module serves.
     assert!(matches!(
         instance.call::<_, u64>("Model", "ToyForCausalLM", 0, &(1u32, WHOLE)),
         Err(Error::Ended(_))
@@ -413,7 +413,7 @@ fn two_waiting() -> (Queue, StepBudget) {
 }
 
 #[test]
-fn a_built_in_package_runs_natively_with_the_base_answering_it() {
+fn a_built_in_package_runs_natively_with_the_base_responding_to_it() {
     let mut registry =
         registry::Registry::new(&[newest], None, Base::default, BUDGET).expect("registers");
     let batches: Vec<Batch> = registry

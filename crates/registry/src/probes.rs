@@ -17,7 +17,7 @@
 //!
 //! A span's fields beyond its times and step (its request, queue, batch, tokens, record and
 //! reference) are read by the probe through the base while `on_close` runs: the embedder's host
-//! answers `Host::span_field` for the span it closes.
+//! returns `Host::span_field` for the span it closes.
 
 use std::collections::BTreeMap;
 
@@ -101,7 +101,7 @@ impl Probes {
     }
 
     /// Hands `span`, a call of `function`, to every probe attached to it, in key order. The
-    /// registry's host answers the span's fields while each `on_close` runs.
+    /// registry's host responds to the span's fields while each `on_close` runs.
     ///
     /// # Errors
     ///

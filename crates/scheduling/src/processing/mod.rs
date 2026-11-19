@@ -275,7 +275,7 @@ pub struct ChatOptions {
     pub template_kwargs: Map<String, Value>,
     /// The shape message content renders in; detected from the template when unset.
     pub content_format: Option<ContentFormat>,
-    /// Whether reasoning is answered apart from content (`chat_config.reasoning_parser`).
+    /// Whether reasoning is responded to apart from content (`chat_config.reasoning_parser`).
     pub reasoning: bool,
 }
 

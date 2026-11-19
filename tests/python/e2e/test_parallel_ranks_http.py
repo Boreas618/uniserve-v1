@@ -66,7 +66,7 @@ def _ranked(base_url: str) -> Ranked:
     cutoff from the checkpoint's generation defaults would leave fewer than
     ``TOP_LOGPROBS`` tokens with a finite score.
     """
-    answer = chat.complete(
+    response = chat.complete(
         base_url,
         chat.body(
             SERVED_MODEL,
@@ -77,7 +77,7 @@ def _ranked(base_url: str) -> Ranked:
             top_logprobs=TOP_LOGPROBS,
         ),
     )
-    return chat.ranked_tokens(answer)
+    return chat.ranked_tokens(response)
 
 
 @pytest.fixture(scope="module")

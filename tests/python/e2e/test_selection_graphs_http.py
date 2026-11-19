@@ -78,7 +78,7 @@ def graphs(module_deployments: Deployments) -> Iterator[str]:
 
 
 def _chat(base_url: str, **fields: Any) -> dict[str, Any]:
-    """The answer to the prompt, with `fields` beside its defaults: at most
+    """The response to the prompt, with `fields` beside its defaults: at most
     ``MAX_TOKENS`` tokens, each reported by its token id.
     """  # noqa: D205
     request = chat.body(
@@ -87,11 +87,11 @@ def _chat(base_url: str, **fields: Any) -> dict[str, Any]:
     return chat.complete(base_url, {**request, **fields})
 
 
-def _ids(answer: dict[str, Any]) -> list[int]:
-    """The ids of the tokens `answer` selected (``token_id:<id>``)."""
+def _ids(response: dict[str, Any]) -> list[int]:
+    """The ids of the tokens `response` selected (``token_id:<id>``)."""
     return [
         int(token.removeprefix("token_id:"))
-        for token, _ in chat.ranked_tokens(answer)
+        for token, _ in chat.ranked_tokens(response)
     ]
 
 

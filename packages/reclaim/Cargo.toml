@@ -10,7 +10,7 @@ description = "Preemption and reclamation as a schedule package: in a shortage e
 uniserve.workspace = true
 
 [dev-dependencies]
-# The base the unit tests answer the schedule's calls from.
+# The base the unit tests serve the schedule's calls from.
 uniserve-testing.workspace = true
 
 [lints]

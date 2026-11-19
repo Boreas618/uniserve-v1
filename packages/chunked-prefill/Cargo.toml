@@ -10,7 +10,7 @@ description = "Chunked prefill as a schedule package: decodes first, each prompt
 uniserve.workspace = true
 
 [dev-dependencies]
-# The base the unit tests answer the schedule's calls from.
+# The base the unit tests serve the schedule's calls from.
 uniserve-testing.workspace = true
 
 [lints]

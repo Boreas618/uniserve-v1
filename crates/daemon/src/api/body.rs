@@ -26,7 +26,7 @@ pub enum Step {
     Migrate,
     /// The response ended; no later frame follows.
     Ended,
-    /// The response failed before anything was written: the connection answers
+    /// The response failed before anything was written: the connection responds
     /// it with `error`'s status and `frames`, which are the sink's own shape of
     /// the failure. Only a response whose head is held reports this — a
     /// response whose head is written reports its failure as frames inside the
@@ -34,7 +34,7 @@ pub enum Step {
     Failed {
         /// The failure, whose status the held head states.
         error: ApiError,
-        /// The body the failure answers with.
+        /// The body the failure responds with.
         frames: Vec<Bytes>,
     },
 }

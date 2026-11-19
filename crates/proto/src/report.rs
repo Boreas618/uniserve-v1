@@ -147,10 +147,10 @@ pub struct SchedulerStats {
     /// Calls left out of a step in the interval because blocks they write had not arrived from
     /// the buffer pool: the request's `Allocate` was still outstanding when the call was due.
     pub calls_without_blocks: u64,
-    /// Imports of a handoff's lend that the buffer pool answered `Imported` in the interval: the
+    /// Imports of a handoff's lend that the buffer pool responded to with `Imported` in the interval: the
     /// prompts this replica continues from what a prefill replica computed.
     pub imports: u64,
-    /// Imports the buffer pool answered `Failed` in the interval; each request computed its
+    /// Imports the buffer pool responded to with `Failed` in the interval; each request computed its
     /// prompt again.
     pub failed_imports: u64,
     /// The blocks the interval's imports filled.

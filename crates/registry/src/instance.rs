@@ -269,7 +269,7 @@ impl<H: Host> Instance<H> {
         observe(self.store.data_mut(), &span);
 
         match result {
-            Ok(message) => answer(&message),
+            Ok(message) => respond(&message),
             Err(error) => {
                 let reason = reason(self.store.data_mut(), &error);
                 self.ended = Some(reason.clone());
@@ -294,7 +294,7 @@ impl<H: Host> Instance<H> {
         let output = self.invoke(interface, key, method, &input)?;
 
         abi::decode(&output).map_err(|error| {
-            let reason = format!("{interface}::{method} at `{key}` answered {error}");
+            let reason = format!("{interface}::{method} at `{key}` responded {error}");
             self.ended = Some(reason.clone());
             Error::Ended(reason)
         })
@@ -323,7 +323,7 @@ impl<H: Host> Instance<H> {
 }
 
 /// The value of a reply `Result<T, String>`: the bytes of `T`, or the implementation's error.
-pub(crate) fn answer(message: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn respond(message: &[u8]) -> Result<Vec<u8>> {
     match message.split_first() {
         Some((0, value)) => Ok(value.to_vec()),
         Some((1, error)) => Err(Error::Call(
@@ -458,7 +458,7 @@ fn launch_module<H: Host>(
         .typed(&*caller)?;
     free.call(&mut *caller, (pointer, len))?;
 
-    Ok(answer(&reply)
+    Ok(respond(&reply)
         .map(|_| ())
         .map_err(|error| error.to_string()))
 }

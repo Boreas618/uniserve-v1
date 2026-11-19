@@ -661,7 +661,7 @@ fn an_exported_block_follows_the_storage_a_restore_maps() {
     let refused = block.export().unwrap_err();
     assert!(
         refused.to_string().contains("suspended"),
-        "an exported answer names the suspension, not a driver error: {refused}"
+        "an exported result names the suspension, not a driver error: {refused}"
     );
 
     // The restore maps new storage; the block the buffer holds must name it.
