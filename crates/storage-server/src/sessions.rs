@@ -1690,8 +1690,10 @@ impl Server {
 
     /// A part of a pool's task ended on a child or on another host, which
     /// touches its blocks no more: the task ends with its last part, as
-    /// having copied everything when every part did. An import from a lend of another host
-    /// returns the lend first ([`Self::import_returned`]).
+    /// having copied everything when every part did. An import's lend ends after its task
+    /// (`specs/kv-data-plane.md` §3, the prefill hold): the pool learns of the task's end, and
+    /// then the lend is given back, by this pool or, for a lend of another host, by the
+    /// helper that borrowed it.
     pub(crate) fn end_pool_task(&mut self, number: u64, ok: bool) {
         self.end_pool_parts(number, 1, ok);
     }
@@ -1707,23 +1709,21 @@ impl Server {
         if running.waiting > 0 {
             return;
         }
-        if running.release.is_some() {
-            // The helper returns the lend once the sender is gone, and ends the task then.
-            running.release = None;
-            return;
-        }
         let Some(running) = self.sessions.running.remove(&number) else {
             return;
         };
         let ((deployment, _), task, ok) = (running.session, running.task, running.ok);
         let lend = running.lend;
         self.sessions.thread.send(move |pools| {
-            // An import's lend of this host ends once the task has, before it is answered.
+            pools.ended(&deployment, task, ok);
+            // An import's lend of this host ends once the pool took the task's end.
             if let Some((session, owner)) = lend {
                 pools.give_back(&deployment, session, owner);
             }
-            pools.ended(&deployment, task, ok);
         });
+        // A lend of another host: the helper returns it once the sender, which `running`
+        // holds, is gone, after the pool's thread took the end sent above.
+        drop(running.release);
     }
 
     /// The child process `pid` that ran a pool's task lost its connection:

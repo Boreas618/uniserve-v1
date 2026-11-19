@@ -313,11 +313,6 @@ impl Server {
         Ok(true)
     }
 
-    /// The helper of the import `number` returned its lend: the task ends.
-    pub(crate) fn import_returned(&mut self, number: u64) {
-        self.end_pool_parts(number, 0, true);
-    }
-
     /// See [`storage::protocol::Request::Borrow`], from the peer `id`.
     pub(crate) fn borrow_lend(
         &mut self,
@@ -476,7 +471,8 @@ fn units(runs: &[NamedRun]) -> Vec<u32> {
 
 /// A helper that borrows the lend of `work.lender` at the Storage Server at `endpoint` for the
 /// import `number` of `deployment` ([`Server::borrowed`]), keeps the borrow until `release`
-/// fires or is dropped, then returns the lend and ends the task ([`Server::import_returned`]).
+/// fires or is dropped, which the task's end does once the pool took it
+/// ([`Server::end_pool_task`]), then returns the lend.
 fn borrow_at(
     notifier: Notifier,
     number: u64,
@@ -512,9 +508,6 @@ fn borrow_at(
             {
                 tracing::warn!(endpoint, %error, "returning a handoff's lend failed");
             }
-            notifier.send(Box::new(move |server: &mut Server| {
-                server.import_returned(number);
-            }));
         })?;
     Ok(())
 }
