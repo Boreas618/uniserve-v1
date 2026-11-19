@@ -24,7 +24,7 @@ max_model_len = 2048
 max_running_requests = 16
 mem_fraction_static = 0.9
 admin_config = { port = 18190 }
-build_config = { source = "/workspace/dev/uniserve-v1/target/agents/dsv4-writer/src2" }
+build_config = { source = "/workspace/dev/uniserve-v1/target/agents/dsv4-writer/src3" }
 kv_cache_config = { prefix_caching = false, host_tier = false, max_tokens = 65536 }
 compile_config = { max_jobs = 16 }
 cuda_graph_config = { prefill_token_sizes = [2048], decode_batch_sizes = [1, 2, 4, 8, 16] }
