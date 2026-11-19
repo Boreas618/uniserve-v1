@@ -28,6 +28,14 @@ which the second host must mount at the same path. Its Transfer Server reads
 the prefill replica's pages through the NIXL package each host has installed
 (``docs/nixl.md``).
 
+The switch case serves the one-host deployment while its prompts are asked
+one round after another: the replicas swap their roles and swap them back
+(``replicas.<id>.role``, which takes effect at each replica's next step),
+and the deployment changes epoch by a build option that keeps its layout
+and weights (:func:`uniserve_testing.updates.epoch_change`), its target
+engines started beside the serving ones; every round answers the
+undivided deployment's tokens and no import fails.
+
 The hybrid case serves Qwen3.6-35B-A3B, whose gated delta layers keep a
 recurrent state beside the attention layers' pages, in the same two replicas:
 the import brings the state's snapshot at the prompt's last block boundary
@@ -39,11 +47,12 @@ replica computes those last tokens in a chunk of its own.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
-from uniserve_testing import admin, chat, client
+from uniserve_testing import admin, chat, client, updates
 from uniserve_testing.assets import CHECKPOINTS
 from uniserve_testing.deployments import Deployments, two_hosts
 from uniserve_testing.packages import merged
@@ -229,6 +238,51 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
         failed = _failed_imports(server, len(PROMPTS))
 
     assert decoded == reference
+    assert failed == 0
+
+
+def test_requests_hand_off_through_role_switches_and_an_epoch_change(
+    deployments: Deployments,
+    reference: Decoded,
+):
+    """While the prompts are asked one after another, the two replicas swap
+    their roles and swap them back, each switch at the next step with no
+    process started and no KV moved, and the deployment changes epoch by its
+    media pool's depth, which keeps the layout: every request
+    hands off and answers the undivided deployment's tokens, whichever replica
+    computed its prompt, and no import fails.
+    """  # noqa: D205
+    # The epoch change's target engines start beside the serving ones on the
+    # same GPUs: a cache of a bounded size leaves them room, and changes no
+    # token.
+    bounded = {"kv_cache_config": {"max_tokens": 32768}}
+    with deployments.serve(
+        merged(OPTIONS, _split(None), bounded),
+        calibration=deployments.calibration(),
+    ) as server:
+        answered: list[Decoded] = []
+        done = threading.Event()
+
+        def ask() -> None:
+            while not done.is_set():
+                answered.append(_decoded(server.base_url))
+
+        asking = threading.Thread(target=ask)
+        asking.start()
+        try:
+            for first, second in (("decode", "prefill"), ("prefill", "decode")):
+                roles = {"0": {"role": first}, "1": {"role": second}}
+                admin.revision(admin.change(server, {"replicas": roles}))
+            epoch = updates.epoch_change(1)
+            admin.revision(admin.change(server, epoch))
+        finally:
+            done.set()
+            asking.join()
+        failed = admin.counter(server, FAILED_IMPORTS)
+
+    assert answered, "no round of the prompts was answered"
+    for decoded in answered:
+        assert decoded == reference
     assert failed == 0
 
 
