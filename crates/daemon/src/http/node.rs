@@ -156,6 +156,9 @@ pub(crate) struct Start {
 /// The node's state.
 pub(crate) struct Node {
     server: ServerConfig,
+    /// The client address the node's listener is bound for (`admin_config`): the next image of
+    /// an exec whose options state another binds its listener there.
+    pub(crate) address: crate::config::AdminConfig,
     pub(crate) deployment: String,
     revisions: Arc<Revisions>,
     recorder: Recorder,
@@ -283,6 +286,7 @@ pub(crate) async fn run(
     ];
     let node = Arc::new(Node {
         server: options.server_config.clone(),
+        address: options.admin_config.clone(),
         deployment,
         revisions,
         recorder,

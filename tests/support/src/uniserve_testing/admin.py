@@ -24,7 +24,7 @@ Beside them, what several cases read of what the deployment executes: the
 state of a replica (:func:`replica`), the latest state of every process it
 launched (:func:`processes`) and the main process that serves
 (:func:`serving_engine`), and the daemon that serves the admin socket
-(:func:`daemon_pid`), which a hot restart replaces.
+(:func:`daemon_pid`), which the daemon's exec keeps.
 """
 
 from __future__ import annotations
@@ -626,9 +626,9 @@ def serving_engine(server: Server, after: int | None = None) -> dict[str, Any]:
 
 def daemon_pid(server: Server) -> int:
     """The process of the daemon that serves `server`'s admin socket now: the
-    credentials of its listener (``SO_PEERCRED``). A hot restart's successor
-    binds the socket over its predecessor's, so this names the successor
-    once it serves there.
+    credentials of its listener (``SO_PEERCRED``). The daemon's exec hands
+    the socket to its next image in the same process, so this names the same
+    process across it.
     """  # noqa: D205
     credentials = struct.Struct("3i")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:

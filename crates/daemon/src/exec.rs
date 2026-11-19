@@ -116,6 +116,9 @@ pub(crate) struct Handoff {
     /// The service's descriptors, in its order.
     service_descriptors: Vec<usize>,
     listener: Indexed<(ListenerHandoff, usize)>,
+    /// The client address the handed listener is bound for (`admin_config`).
+    #[serde(default)]
+    address: crate::config::AdminConfig,
     admin: Indexed<(ListenerHandoff, usize)>,
     command: Indexed<(ListenerHandoff, usize)>,
     /// The connection of the command whose change the exec serves.
@@ -393,6 +396,7 @@ pub(crate) async fn exec(
         api_key: options.server_config.api_key.clone(),
         processes,
         instance: node.instance.clone(),
+        address: node.address.clone(),
         deployment: node.deployment.clone(),
         versions: proto::ENGINE_INTERFACE,
         spoken: versions.into_iter().collect(),
@@ -675,6 +679,7 @@ async fn go_on(
         service,
         service_descriptors,
         listener,
+        address,
         admin,
         command,
         commanded,
@@ -695,8 +700,29 @@ async fn go_on(
         _ => None,
     };
 
-    let listener_resumed =
+    let mut listener_resumed =
         resume_listener(listener, &mut taken).context("resuming the client listener")?;
+    // Options that state another client address move the listener there: the handed one closes,
+    // the connections it accepted go on, and the new one is bound at the address the options
+    // state, as a start binds it.
+    let bound =
+        |admin: &crate::config::AdminConfig| (admin.host.clone(), admin.port, admin.uds.clone());
+    if bound(&address) != bound(&config.admin_config) {
+        drop(listener_resumed);
+        listener_resumed = Listener::bind(&config.admin_config)
+            .await
+            .with_context(|| {
+                format!(
+                    "binding the client listener at {:?}",
+                    bound(&config.admin_config)
+                )
+            })?;
+        info!(
+            host = config.admin_config.host,
+            port = config.admin_config.port,
+            "the client listener moved to the address the options state"
+        );
+    }
     let admin = crate::http::admin::Listener::resume(
         resume_listener(admin, &mut taken).context("resuming the admin socket")?,
         &instance,
@@ -935,7 +961,7 @@ async fn go_on(
         build = proto::BUILD,
         responses = adopted.len(),
         connections = idle.len(),
-        "this image goes on with the deployment the exec handoff over"
+        "this image goes on with the deployment the exec handed over"
     );
 
     let start = crate::http::node::Start {

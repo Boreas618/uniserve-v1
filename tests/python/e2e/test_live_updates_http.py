@@ -1,15 +1,14 @@
 """A deployment's lifecycle and live updates through the admin API.
 
 Qwen3 serves on the GPUs each case leases, as the live-update deployment
-(:data:`uniserve_testing.updates.PROFILE`), with a Storage Server of the
-case's own: a case that reads or restarts it names the runtime
+(:data:`uniserve_testing.updates.PROFILE`), its daemon serving the
+deployment's storage: a case that reads the storage names the runtime
 directory it serves under (the ``runtime`` fixture).
 
-- A deployment's storage belongs to it: once a deployment whose package
-  states ``retire = true`` comes down (its daemon ends on SIGTERM), its
-  Storage Server has stopped, releasing what it held of it, and a
-  deployment whose host regions the host's available storage cannot hold
-  does not come up, with the sizes that decided it.
+- A deployment's storage belongs to it: once the deployment comes down
+  (its daemon ends on SIGTERM), its storage is released with its daemon,
+  and a deployment whose host regions the host's available storage cannot
+  hold does not come up, with the sizes that decided it.
 - A serving deployment responds to its admin API, on the daemon's admin socket:
   new requests wait while the package states ``paused`` and are served once
   it no longer does; a change of ``flush`` evicts the device copies of the
@@ -17,9 +16,10 @@ directory it serves under (the ``runtime`` fixture).
   streams, and a change of the request slots is an epoch change under the
   same stream, which commits once its trial (``update_config.trial``)
   passed; the manager applies a package to the node.
-- A hot restart, which a change of the daemon's own options starts, hands
-  the deployment and its responses in flight to a successor daemon, and a
-  Storage Server restart keeps it serving.
+- The daemon's exec, which a change of the daemon's own options starts,
+  hands the deployment and its responses in flight to the daemon's next
+  image in the same process, and a storage setting the daemon takes at its
+  exec keeps it serving.
 - A target that finds no storage, a lost main process and a fault on trial
   leave the requests in flight whole.
 
@@ -40,7 +40,6 @@ from __future__ import annotations
 
 import json
 import signal
-import subprocess
 import threading
 import time
 from collections.abc import Iterator
@@ -58,12 +57,11 @@ from uniserve_testing.deployments import (
     Deployments,
     free_port,
     runtime_directory,
-    storage_socket,
     storage_status,
 )
 from uniserve_testing.devices import Lease
 from uniserve_testing.packages import Config, merged
-from uniserve_testing.servers import Server, environment
+from uniserve_testing.servers import Server
 from uniserve_testing.updates import Stream, numbers
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
@@ -72,6 +70,10 @@ pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 #: commits soon after its switch, so a case that changes the deployment
 #: several times spends no GPU time waiting.
 TRIAL = "5s"
+
+#: The trial of a case that changes step options under one count, one after
+#: another: each change converges once its trial passed.
+STEP_TRIAL = "1s"
 
 #: A trial no case outlasts, for a case that ends it by a fault or a
 #: threshold of its own and reads what the trial keeps meanwhile.
@@ -128,15 +130,10 @@ RECOVERY_TOKENS = 256
 #: before it ends.
 ADMITTED_S = 60
 
-#: How long a hot restart's successor takes to serve the admin socket and
-#: record that it serves (a ``node`` log of state ``serving``) once the
-#: change that restarted the daemon responded, in seconds.
+#: How long the daemon's next image takes to record that it serves (a
+#: ``node`` log of state ``serving``) once the change that executed it
+#: responded, in seconds.
 TAKEOVER_S = 120
-
-#: How long a Storage Server's successor takes to serve the socket after the
-#: restart command responded, in seconds: the handover waits until no copy of
-#: the deployment is in flight, which a step ends.
-HANDOVER_S = 120
 
 #: How long a standby takes to park, in seconds: it starts as an update's
 #: target does, and the bound is the one a target's preparation has
@@ -288,69 +285,42 @@ def _change_epoch(server: Server, changes: Config) -> dict:
     return update
 
 
-def _restarted(applied: admin.Result) -> dict:
-    """The record of a change whose daemon options a hot restart applies:
-    the command follows the change into the successor, which converges the
-    rest, and ends with the converged record.
+def _executed(server: Server, applied: admin.Result, after: int) -> dict:
+    """The record of a change whose daemon options the daemon's exec applies,
+    once the next image serves: the command follows the change across the
+    exec, which keeps the daemon's process, and ends with the converged
+    record; the next image records that it serves the deployment (a ``node``
+    log of state ``serving``) after the moment `after`.
     """  # noqa: D205
     record = admin.revision(applied)
     assert record["effect"] == "daemon", record
-    return record
-
-
-def _successor(
-    server: Server, previous: int, after: int, successors: list[int]
-) -> int:
-    """The daemon that took the deployment over from daemon `previous` in a
-    hot restart a change applied after the moment `after` started, once it
-    serves; appended to `successors` as soon as it serves the admin socket.
-
-    The change responds ``202`` as soon as the restart began. The successor
-    binds the admin socket over its predecessor's, which names it
-    (:func:`uniserve_testing.admin.daemon_pid`), and records that it serves
-    the deployment as it begins to serve (a ``node`` log of state
-    ``serving``).
-    """  # noqa: D205
-
-    def bound() -> int | None:
-        try:
-            pid = admin.daemon_pid(server)
-        except OSError:
-            return None
-        return None if pid == previous else pid
-
-    server.wait_until(
-        lambda: bound() is not None,
-        TAKEOVER_S,
-        f"no daemon took the admin socket over from {previous}",
-    )
-    pid = bound()
-    assert pid is not None
-    successors.append(pid)
     admin.wait_for_log(
         server,
         "node",
         after=after,
         timeout_s=TAKEOVER_S,
-        what=f"daemon {pid} did not serve the deployment",
+        what="the daemon's next image did not serve the deployment",
         state="serving",
     )
-    return pid
+    assert admin.daemon_pid(server) == server.pid, (
+        "another process serves the admin socket after the exec"
+    )
+    return record
 
 
-def _restart(server: Server, successors: list[int]) -> tuple[int, dict]:
-    """Restart the daemon in place: a change of one of its own options
-    (``logging_config.log_requests``, turned over), responded ``202``; the
-    successor once it serves (:func:`_successor`) and the change's record.
+def _exec(server: Server) -> dict:
+    """Execute the daemon's image again in place: a change of one of its own
+    options (``logging_config.log_requests``, turned over); the change's
+    record once the next image serves (:func:`_executed`).
     """  # noqa: D205
-    previous = admin.daemon_pid(server)
     after = admin.now(server)
     logging = admin.current(server).config.get("logging_config", {})
     stated = logging.get("log_requests", False)
-    record = _restarted(
-        admin.change(server, {"logging_config": {"log_requests": not stated}})
+    return _executed(
+        server,
+        admin.change(server, {"logging_config": {"log_requests": not stated}}),
+        after,
     )
-    return _successor(server, previous, after, successors), record
 
 
 def _held_requests(server: Server) -> int:
@@ -469,16 +439,12 @@ def test_a_deployment_releases_its_storage_and_one_too_large_does_not_come_up(
         (usage,) = admin.gauge(server, "uniserve_host_available_bytes")
         available = int(usage.value)
 
-        # A deployment that retires releases its storage as it comes down,
-        # which its daemon does on SIGTERM: the daemon, whose node serves this
-        # deployment alone, stops the deployment's Storage Server, which
-        # released its weights and caches with it, and ends.
-        retiring = admin.revision(admin.change(server, {"retire": True}))
-        assert retiring["effect"] == "step", retiring
+        # The daemon serves the deployment's storage on a thread of its own,
+        # so its weights and caches are released as it comes down on SIGTERM.
         server.process.send_signal(signal.SIGTERM)
         assert server.process.wait() == 0, "the daemon ended in an error"
     assert storage_status(uniserve, runtime, name) is None, (
-        "the retired deployment's Storage Server outlived it"
+        "the deployment's storage outlived its daemon"
     )
 
     # A host tier the host's available storage cannot hold, under the same
@@ -569,52 +535,46 @@ def test_a_serving_deployment_responds_to_its_admin_api(
         assert _ask(server.base_url, name, "Say hello.")
 
 
-#: The streams a hot restart hands over: three counts of different lengths,
+#: The streams the daemon's exec hands over: three counts of different lengths,
 #: so their event boundaries fall at different points of the response, and
 #: the number each stream must carry with no gap and no repetition.
 ADOPTED_STREAMS = (200, 500, 900)
 
-#: The count a restart hands over with a stop string, and the number whose
+#: The count an exec hands over with a stop string, and the number whose
 #: text stops it: the engine holds a request with stop strings for the
-#: daemon's acknowledgements, so the successor must go on acknowledging its
-#: tokens for the count to reach the stop string well after the restart.
+#: daemon's acknowledgements, so the next image must go on acknowledging its
+#: tokens for the count to reach the stop string well after the exec.
 STOPPED_STREAM = 900
 STOP_AT = 800
 
-#: The prompt of the one-body request a restart hands over: long enough that
+#: The prompt of the one-body request an exec hands over: long enough that
 #: its generation is certainly in flight when the restart pauses it.
 JSON_PROMPT = _counting_to(1500)
 
 
-def test_a_hot_restart_hands_the_deployment_to_a_successor_daemon(
+def test_the_daemons_exec_hands_the_deployment_to_its_next_image(
     deployments: Deployments,
 ):
     name = "qwen3-live-restart"
-    with (
-        _serve(deployments, name) as server,
-        updates.successors() as successors,
-    ):
-        _restart_while_streaming(server, name, successors)
+    with _serve(deployments, name) as server:
+        _exec_while_streaming(server, name)
 
 
-def test_a_switch_after_a_hot_restart_finds_the_storage_of_the_epoch_before(
+def test_a_switch_after_the_daemons_exec_finds_the_storage_of_the_epoch_before(
     deployments: Deployments,
 ):
-    """A successor daemon learns what a target maps from the process that serves.
+    """The daemon's next image learns what a target maps from the process that serves.
 
     The epoch that serves took its storage from the one before it, under that
-    epoch's name. The daemon that switched it is gone, and the next target still
+    epoch's name. The image that switched it is gone, and the next target still
     maps that storage.
     """  # noqa: E501
     name = "qwen3-live-restart-switch"
-    with (
-        _serve(deployments, name) as server,
-        updates.successors() as successors,
-    ):
+    with _serve(deployments, name) as server:
         revisions = [updates.epoch_change(index + 1) for index in range(2)]
         response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
         _change_epoch(server, revisions[0])
-        _restart(server, successors)
+        _exec(server)
         _ask(server.base_url, name, RECOVERY_PROMPT, tokens=8)
         _change_epoch(server, revisions[1])
         assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
@@ -622,23 +582,19 @@ def test_a_switch_after_a_hot_restart_finds_the_storage_of_the_epoch_before(
         )
 
 
-def _restart_while_streaming(
-    server: Server,
-    name: str,
-    successors: list[int],
-) -> None:
+def _exec_while_streaming(server: Server, name: str) -> None:
     engines_before = _engine_pids(server)
     replica = admin.replica(server)
     assert replica.state == "serving", replica
     first = admin.now(server)
 
-    # Three streams in flight at the restart, of different lengths so their
+    # Three streams in flight at the exec, of different lengths so their
     # boundaries fall at different events of different requests.
     streams = [
         _count(server.base_url, name, _counting_to(last))
         for last in ADOPTED_STREAMS
     ]
-    # One more, which a stop string ends after the restart.
+    # One more, which a stop string ends after the exec.
     stopped = Stream(
         server.base_url,
         {
@@ -652,21 +608,22 @@ def _restart_while_streaming(
             lambda streamed: len(streamed.deltas) >= 32,
             "the counts did not stream",
         )
-    successor, _ = _restart(server, successors)
-    assert successor != server.pid
+    # What each stream carried when the exec began: the next image carries
+    # the rest.
     before_restart = [len(stream.deltas) for stream in streams]
     stopped_before = numbers("".join(stopped.deltas))
+    _exec(server)
 
-    # The successor serves the package the old process served rather than a
-    # command line of its own.
+    # The next image serves the package the previous one served rather than
+    # a command line of its own.
     assert (
         admin.current(server).config["model"] == CHECKPOINTS["qwen3"].model
-    ), "the successor serves another package"
+    ), "the next image serves another package"
 
-    # New requests are served while the old daemon finishes its streams.
+    # New requests are served beside the streams the next image took over.
     for _ in range(3):
         assert _ask(server.base_url, name, "Say hello."), (
-            "a new request after the restart responded to an empty completion"
+            "a new request after the exec responded to an empty completion"
         )
     for index, (stream, last) in enumerate(
         zip(streams, ADOPTED_STREAMS, strict=True)
@@ -674,7 +631,7 @@ def _restart_while_streaming(
         stream.join()
         assert stream.error is None, f"stream {index} failed: {stream.error!r}"
         assert len(stream.deltas) > before_restart[index], (
-            f"stream {index} ended at the restart ({len(stream.deltas)} "
+            f"stream {index} ended at the exec ({len(stream.deltas)} "
             f"deltas, {before_restart[index]} before it, last={last})"
         )
         # Every stream carries its count whole: a frame lost, repeated or
@@ -688,17 +645,17 @@ def _restart_while_streaming(
         # `before_restart` counts deltas, and a delta need not hold a number.
         before = numbers("".join(stream.deltas[: before_restart[index]]))
         assert len(counted) > len(before), (
-            f"stream {index} carried no number after the restart"
+            f"stream {index} carried no number after the exec"
         )
         assert counted and counted[-1] >= last // 2, (
             f"stream {index} stopped at {counted[-1] if counted else 0}"
         )
-        # It finished rather than being closed: the successor's last chunk
+        # It finished rather than being closed: the next image's last chunk
         # names why it stopped.
         assert stream.reasons, f"stream {index} ended without a finish reason"
         assert stream.reasons[-1] in ("stop", "length"), stream.reasons
 
-    # The count with a stop string ends at it, under the successor: every
+    # The count with a stop string ends at it, under the next image: every
     # number before it, whole, and a finish by the stop string.
     stopped.join()
     assert stopped.error is None, f"the stopped count failed: {stopped.error!r}"
@@ -709,22 +666,20 @@ def _restart_while_streaming(
     )
     assert stopped.reasons == ["stop"], stopped.reasons
 
-    # A one-body chat response in flight at a further restart is written by
-    # its successor too, whole (design 7.5.1: every response in flight moves).
-    restarted = _restart_with_a_json_body(server, name, successors)
+    # A one-body chat response in flight at a further exec is written by the
+    # next image too, whole (design 7.5.1: every response in flight moves).
+    restarted = _exec_with_a_json_body(server, name)
 
-    # The daemon the case started exits once its requests ended; the engine
-    # and its workers are the same processes throughout. The one-body
-    # restart replaced `successor` in turn, so the daemon that serves now is
-    # the last of them, on the same address.
-    server.process.wait()
-    assert admin.daemon_pid(server) == successors[-1]
+    # The daemon the case started is the process that serves throughout, on
+    # the same address, and the engine and its workers are the same processes.
+    assert server.process.poll() is None, "the daemon's process ended"
+    assert admin.daemon_pid(server) == server.pid
     assert _ask(server.base_url, name, "Say hello.")
     replica = admin.replica(server)
     assert replica.state == "serving", replica
     assert _engine_pids(server) == engines_before
-    # Each successor records the deployment it serves and how the change
-    # that restarted its predecessor ended: the revision converged.
+    # Each next image records the deployment it serves and how the change
+    # that executed it ended: the revision converged.
     serving = admin.logs(server, "node", after=first)
     assert any(event.fields.get("state") == "serving" for event in serving), (
         serving
@@ -738,12 +693,11 @@ def _restart_while_streaming(
         ),
         after=first,
         timeout_s=TAKEOVER_S,
-        what="the successor did not record the restart's revision converged",
+        what="the next image did not record the exec's revision converged",
     )
 
-    # The successor restarts in turn, and takes a change at the next step.
-    _restart(server, successors)
-    updates.wait_for_end(successor)
+    # The next image executes in turn, and takes a change at the next step.
+    _exec(server)
     assert _ask(server.base_url, name, "Say hello.")
     # A scheduling limit takes effect at a scheduler's next step;
     # `max_running_requests` sizes what the engine is started for and would
@@ -751,22 +705,21 @@ def _restart_while_streaming(
     limits = _apply(server, {"scheduler_config": {"max_batch": 4}})
     assert limits["effect"] == "step", limits
 
-    # A change of the listening address restarts the daemon on it: the new
-    # address serves, and the old one closes once the replaced daemon exits.
-    previous = successors[-1]
+    # A change of the listening address executes the daemon on it: the new
+    # address serves, and the old one is closed.
     after = admin.now(server)
     port = free_port()
-    moved = _restarted(
+    moved = _executed(
+        server,
         admin.change(
             server, {"admin_config": {"host": "localhost", "port": port}}
-        )
+        ),
+        after,
     )
-    _successor(server, previous, after, successors)
-    # The successor binds the new address once it holds the deployment, and
+    # The next image binds the new address once it holds the deployment, and
     # records the revision converged.
     moved_url = f"http://localhost:{port}"
     assert _ask(moved_url, name, "Say hello.")
-    updates.wait_for_end(previous)
     with pytest.raises(httpx.ConnectError):
         httpx.get(f"{server.base_url}/health", timeout=5)
     served = admin.current(server).config["admin_config"]
@@ -774,25 +727,25 @@ def _restart_while_streaming(
     server.wait_until(
         lambda: admin.current(server).revision == moved["revision"],
         TAKEOVER_S,
-        "the successor did not record the address's revision converged",
+        "the next image did not record the address's revision converged",
     )
 
     # A change of both the daemon's options and what an epoch executes
-    # restarts the daemon on its new options first, and its successor then
+    # executes the daemon on its new options first, and its next image then
     # changes the epoch in an update of its own, which commits once its
     # trial passed.
-    previous = successors[-1]
     before = admin.now(server)
     port = free_port()
-    both = _restarted(
+    both = _executed(
+        server,
         admin.change(
             server,
             merged(
                 {"admin_config": {"host": "127.0.0.1", "port": port}}, CHANGE
             ),
-        )
+        ),
+        before,
     )
-    _successor(server, previous, before, successors)
     both_url = f"http://127.0.0.1:{port}"
     ended = admin.wait_for_log(
         server,
@@ -804,11 +757,11 @@ def _restart_while_streaming(
     assert update["phase"] == "committed", update
     assert update["change"] == "epoch", update
     # The revision becomes current once the deployment converged to it, and
-    # the update the successor started is numbered by it.
+    # the update the next image started is numbered by it.
     server.wait_until(
         lambda: admin.current(server).revision == both["revision"],
         TAKEOVER_S,
-        "the successor did not record the change's revision converged",
+        "the next image did not record the change's revision converged",
     )
     admin.wait_for(
         server,
@@ -819,7 +772,7 @@ def _restart_while_streaming(
         ),
         after=before,
         timeout_s=TAKEOVER_S,
-        what="the successor recorded no converged revision of the change",
+        what="the next image recorded no converged revision of the change",
     )
     assert ended.labels["update"] == str(both["revision"]), (ended, both)
     # The configuration is the target's from then on: its request slots and
@@ -831,14 +784,11 @@ def _restart_while_streaming(
     assert address.get("host", "127.0.0.1") == "127.0.0.1", served
     assert address["port"] == port, served
     assert _ask(both_url, name, "Say hello.")
-    updates.wait_for_end(previous)
 
 
-def _restart_with_a_json_body(
-    server: Server, name: str, successors: list[int]
-) -> dict:
-    """A non-streaming chat body in flight across a restart is written whole;
-    the record of the change that restarted the daemon.
+def _exec_with_a_json_body(server: Server, name: str) -> dict:
+    """A non-streaming chat body in flight across the daemon's exec is written
+    whole; the record of the change that executed the daemon.
 
     The body is one response built from a collector's state, so a field lost in
     the crossing is silent: the request still responds 200 with a response that
@@ -860,7 +810,7 @@ def _restart_with_a_json_body(
 
     request = threading.Thread(target=collect)
     request.start()
-    # The restart pauses what the engine serves, so it is issued only once the
+    # The exec pauses what the engine serves, so it is issued only once the
     # one-body request is being served: the schedulers' gauge says so, and no
     # event states a single request before it ends.
     server.wait_until(
@@ -876,7 +826,7 @@ def _restart_with_a_json_body(
         ADMITTED_S,
         "the one-body request was never served",
     )
-    _, restarted = _restart(server, successors)
+    restarted = _exec(server)
     request.join()
     assert not failures, failures
     assert bodies, "the one-body request responded nothing"
@@ -934,43 +884,38 @@ def _held(listing: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def test_a_storage_server_restart_keeps_the_deployment_serving(
-    deployments: Deployments, uniserve: Path, runtime: Path
+def test_a_storage_setting_of_the_daemons_exec_keeps_the_deployment_serving(
+    deployments: Deployments, uniserve: Path, runtime: Path, tmp_path: Path
 ):
+    """A storage setting the storage server takes only at its start (its
+    trace's directory) is the daemon's exec: the daemon, which serves the
+    deployment's storage on a thread of its own, executes its image again in
+    place, keeping its process, every block and the streams in flight.
+    """  # noqa: D205
     name = "qwen3-live-storage"
     with _serve(deployments, name, runtime=runtime) as server:
         prompt = SEA * 40
         _ask(server.base_url, name, prompt)
         before = _held(updates.listing(uniserve, runtime))
-        old_server = _storage_pid(uniserve, runtime)
+        storage_pid = _storage_pid(uniserve, runtime)
 
         stream = _streaming(server, name)
-        subprocess.run(
-            [
-                str(uniserve),
-                "storage-server",
-                "restart",
-                "--socket",
-                str(storage_socket(runtime)),
-            ],
-            env=environment(),
-            check=True,
-            capture_output=True,
-            text=True,
+        trace = tmp_path / "storage-trace"
+        trace.mkdir()
+        changed = admin.revision(
+            admin.change(
+                server, {"storage_config": {"server_trace": str(trace)}}
+            )
         )
-        # The successor takes over once nothing is in flight, and no event
-        # announces it: the socket's readiness record names it once it
-        # serves there.
-        server.wait_until(
-            lambda: _storage_pid(uniserve, runtime) not in (None, old_server),
-            HANDOVER_S,
-            "the successor Storage Server did not take over",
+        assert changed["effect"] == "daemon", changed
+        assert _storage_pid(uniserve, runtime) == storage_pid, (
+            "the storage is served by another process after the exec"
         )
         assert _held(updates.listing(uniserve, runtime)) == before
 
         # The deployment serves throughout: the count goes on, a new
         # request is responded to, and an epoch change maps the weights the
-        # successor holds.
+        # storage kept across the exec.
         assert _ask(server.base_url, name, prompt)
         _assert_counts_from_one(stream, 200)
         weights = _bytes_of(server, "weights")
@@ -996,7 +941,8 @@ def test_a_target_that_finds_no_storage_leaves_the_serving_epoch_serving(
     A target prepares beside the serving epoch, which keeps its regions until
     it drains: the target starts with what the GPU has free. With another
     process holding all of it but ``TARGET_ROOM``, room for the target's CUDA
-    context and no more, the target finds no room for its graph pool, so its
+    context and no more, the target's division of its share of the GPU finds
+    no room beside its weights, graph and scratch pools and cache, so its
     start fails, the update is abandoned before any
     switch (the ``PUT`` responds ``409`` with the reason, the update's last
     ``update`` log states it abandoned and the revision stays the current
@@ -1020,10 +966,12 @@ def test_a_target_that_finds_no_storage_leaves_the_serving_epoch_serving(
             update = admin.logs(server, "update")[-1].fields
             print("epoch switch under pressure:", json.dumps(update))
             # The target's start failed before it joined: a failed
-            # preparation, whose reason names the storage it did not find.
+            # preparation, whose reason names the rank's share of its GPU and
+            # the bytes it lacks.
             assert update["phase"] == "abandoned", update
             assert update["failure"]["kind"] == "prepare_failed", update
-            assert "graph pool" in update["failure"]["reason"], update
+            reason = update["failure"]["reason"]
+            assert "share of its GPU" in reason and "short" in reason, update
         _assert_counts_from_one(stream, 200)
         # The serving epoch's quota reserves at least the KV cache it held,
         # and its revision is still the current one.
@@ -1760,7 +1708,10 @@ def test_step_changes_under_a_request_keep_its_stream_whole(
     """  # noqa: D205
     name = "qwen3-live-switches"
     switches = 0
-    with _serve(deployments, name) as server:
+    # A step change is on trial until it commits, so a trial of a second lets
+    # many of them converge under one count.
+    options = merged(OPTIONS, {"update_config": {"trial": STEP_TRIAL}})
+    with _serve(deployments, name, options=options) as server:
         for _ in range(2):
             stream = _start_count(server, name)
             while not stream.ended:
