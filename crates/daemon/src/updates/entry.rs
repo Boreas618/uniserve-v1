@@ -136,14 +136,19 @@ fn serving_nodes_of(replicas: &[Arc<Replica>]) -> Result<Vec<Node>, UpdateError>
         let Some(client) = replica.hold().client() else {
             continue;
         };
-        let config = service::lock(&replica.config)
-            .engine_config()
-            .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
-        // The layout the replica serves in and its epoch, from what its engines were launched
-        // with.
-        let (layout, epoch) = service::lock(&replica.served)
+        // The replica's own world, the layout it serves in and its epoch, from what its engines
+        // were launched with: a replica of a deployment spread over hosts is a world of its own,
+        // whose first rank lies on the host its engine runs on, which the deployment's
+        // configuration numbers otherwise.
+        let (config, layout, epoch) = service::lock(&replica.served)
             .as_ref()
-            .map(|served| (served.engine_config.layout(), served.epoch))
+            .map(|served| {
+                (
+                    served.engine_config.clone(),
+                    served.engine_config.layout(),
+                    served.epoch,
+                )
+            })
             .ok_or_else(|| {
                 UpdateError::Refused("a replica with an engine serves no launch".to_owned())
             })?;
