@@ -2247,6 +2247,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "deployment-qwen3-successor"
+version = "2.0.0"
+dependencies = [
+ "qwen3",
+ "uniserve",
+]
+
+[[package]]
 name = "deployment-qwen3-trap"
 version = "2.0.0"
 dependencies = [

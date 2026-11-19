@@ -67,6 +67,7 @@ members = [
     "tests/deployments/priority",
     "tests/deployments/qwen3",
     "tests/deployments/qwen3-chunked-norm",
+    "tests/deployments/qwen3-successor",
     "tests/deployments/qwen3-trap",
     "tests/deployments/qwen36",
     "tests/deployments/qwen36-mtp",

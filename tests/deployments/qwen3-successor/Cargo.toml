@@ -1,0 +1,14 @@
+[package]
+name = "deployment-qwen3-successor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The deployment an update replaces `deployment-qwen3` with: the dense Qwen3 model alone, built as a module of its own."
+
+[dependencies]
+qwen3 = { path = "../../../packages/qwen3" }
+uniserve.workspace = true
+
+[lints]
+workspace = true
