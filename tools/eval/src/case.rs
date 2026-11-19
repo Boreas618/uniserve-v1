@@ -25,7 +25,9 @@
 //! between two of its tokens; per change window, the requests submitted in it
 //! with their failures, the requests in flight at its start and how many of
 //! them it cut, their times to first token, and the longest gap
-//! between two tokens of any stream that meets it; per mix of a shifting load,
+//! between two tokens of any stream that meets it (a time to first token counts
+//! from the request's arrival, its wait for a slot of the load's concurrency
+//! included); per mix of a shifting load,
 //! the same; and, with latency targets, the goodput of the run, of each window
 //! and of each mix: the requests per second that met both targets.
 //!
@@ -243,13 +245,15 @@ fn mix_windows(timeline: &Map<String, Value>) -> Vec<Window> {
         .collect()
 }
 
-/// Whether a request met both latency targets: its time to first token, and
-/// its mean time per output token after the first.
+/// Whether a request met both latency targets: its time to first token, from
+/// its arrival (time it waited in the client for a slot of the load's
+/// concurrency included, as it waits in any queue of the system), and its mean
+/// time per output token after the first.
 fn on_target(record: &Request, ttft_ms: f64, tpot_ms: f64) -> bool {
     let Some(first) = record.first_s else {
         return false;
     };
-    let ttft = (first - record.send_s) * 1000.0;
+    let ttft = (first - record.submit_s) * 1000.0;
     let tokens = record.token_s.len();
     let tpot = if tokens > 1 {
         (record.end_s - first) / (tokens - 1) as f64 * 1000.0
@@ -277,7 +281,7 @@ fn window_measures(
         .collect();
     let ttfts: Vec<f64> = submitted
         .iter()
-        .filter_map(|record| Some((record.first_s? - record.send_s) * 1000.0))
+        .filter_map(|record| Some((record.first_s? - record.submit_s) * 1000.0))
         .collect();
     let mut gap = 0.0f64;
     for record in requests {

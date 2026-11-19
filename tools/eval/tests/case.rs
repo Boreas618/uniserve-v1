@@ -305,3 +305,26 @@ fn a_plain_load_is_checked_against_its_control_without_windows() {
     assert_eq!(verdict(&report, "agrees_with_control"), (false, 1));
     assert_eq!(report["windows"], json!([]));
 }
+
+#[test]
+fn time_to_first_token_counts_from_arrival_including_the_wait_for_a_slot() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let control = control(directory.path());
+    let run = directory.path().join("run");
+    // Arrived at 1.0 s, sent at 3.0 s once a slot freed, first token at 3.1 s.
+    let mut queued = request("a", 1.0, &[(1, 3.1, &[]), (2, 3.2, &[9]), (3, 3.3, &[])]);
+    queued["client_send_time"] = json!(LOAD_START + 3.0);
+    write_bundle(&run, &[queued], json!([]), false);
+    let report = report(
+        &run,
+        &control,
+        Options {
+            ttft_ms: Some(1000.0),
+            tpot_ms: Some(1000.0),
+            ..Options::default()
+        },
+    );
+    // 2.1 s from its arrival: over the 1 s target, though 0.1 s from its send.
+    assert_eq!(report["run_measures"]["on_target"], 0);
+    assert!((report["run_measures"]["ttft_max_ms"].as_f64().unwrap() - 2100.0).abs() < 1e-6);
+}
