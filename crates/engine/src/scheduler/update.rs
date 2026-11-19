@@ -1745,6 +1745,39 @@ mod tests {
         assert_eq!(bench.stamps(), [(A, detach(OWNER_A))]);
     }
 
+    /// Under `ignore_eos` an end-of-sequence token is a generated token: the one that reaches the
+    /// request's limit is sent with its logprob before the request finishes, so every token the
+    /// usage counts is streamed.
+    #[test]
+    fn an_end_of_sequence_token_at_the_limit_is_sent_under_ignore_eos() {
+        let (mut bench, outputs) = scheduler();
+        running(&mut bench, &[Phase::Prefill, Phase::Decode]);
+        let generation = input(&mut bench);
+        generation.sampling.ignore_eos = true;
+        generation.max_und_tokens = 2;
+
+        schedule(&mut bench, Phase::Decode, 1, 1);
+        apply(&mut bench, batch(Phase::Decode, 3, 1), output(&[EOS]));
+        schedule(&mut bench, Phase::Decode, 1, 1);
+        apply(&mut bench, batch(Phase::Decode, 4, 1), output(&[EOS]));
+        let sent = events(&outputs);
+        assert!(
+            matches!(
+                sent[..],
+                [
+                    Event::TextToken { id: EOS, .. },
+                    Event::TextToken { id: EOS, .. },
+                    Event::Finished {
+                        reason: FinishReason::MaxTokens,
+                        completion_tokens: 2,
+                        ..
+                    }
+                ]
+            ),
+            "{sent:?}"
+        );
+    }
+
     /// A prompt chunk that samples nothing states the position it committed, which the daemon
     /// keeps in the request's record; the chunk that samples states its position by its token.
     #[test]
