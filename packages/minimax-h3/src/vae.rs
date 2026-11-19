@@ -437,14 +437,18 @@ impl VideoDecoder {
             .broadcast_mul(&self.latents_std)?
             .broadcast_add(&self.latents_mean)?
             .to_dtype(ACTIVATION)?;
-        let quantized = made(|out| {
-            call::<uniserve::ops::Gemm>(uniserve::ops::GemmArgs {
-                x: &restored,
-                weight: &self.post_quant_conv,
-                out,
-            })
-        })?
-        .broadcast_add(&self.post_quant_bias)?;
+        // A product writes a temporary of its extents, `[rows, output channels]`.
+        let mut product = Tensor::temporary(
+            &[restored.shape()[0], self.post_quant_conv.shape()[0]],
+            ACTIVATION,
+        );
+        call::<uniserve::ops::Gemm>(uniserve::ops::GemmArgs {
+            x: &restored,
+            weight: &self.post_quant_conv,
+            out: &mut product,
+        })?;
+        let quantized = product.broadcast_add(&self.post_quant_bias)?;
+        drop(product);
         drop(restored);
         let embedded = self.proj_in.forward(&quantized)?;
         drop(quantized);

@@ -319,15 +319,18 @@ impl Opened {
             &(model, function, 0u32, inputs, lent, requests),
         );
         let host = instance.host_mut();
-        let named = outputs.map_err(refused).and_then(|outputs| {
-            outputs
-                .outputs()
-                .map(|(name, tensor)| {
-                    let taken = host.take(tensor.handle()).map_err(refused)?;
-                    Ok((name.to_owned(), taken))
-                })
-                .collect::<nn::Result<Vec<_>>>()
-        });
+        // A refusal names the function it came from: one forward computes every stage.
+        let named = outputs
+            .map_err(|error| refused(format!("`{function}`: {error}")))
+            .and_then(|outputs| {
+                outputs
+                    .outputs()
+                    .map(|(name, tensor)| {
+                        let taken = host.take(tensor.handle()).map_err(refused)?;
+                        Ok((name.to_owned(), taken))
+                    })
+                    .collect::<nn::Result<Vec<_>>>()
+            });
         host.end_lending();
         named
     }
