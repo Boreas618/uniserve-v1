@@ -9,7 +9,7 @@
 use ops::abi;
 use ops::compute::{self, Arg, File, Source};
 use ops::moe::routing::{TopkArgs, TopkSoftmax};
-use ops::{Error, Kernel, LaunchGrid, Operand, Operator, Registry, Result};
+use ops::{Error, Kernel, LaunchGrid, Op, Operand, Registry, Result};
 use platform::DevicePtr;
 use tensor::DType;
 

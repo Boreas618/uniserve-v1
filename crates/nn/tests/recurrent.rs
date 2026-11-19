@@ -568,7 +568,7 @@ fn stated<T>(forward: impl FnOnce() -> nn::Result<T>) -> (nn::Result<T>, Vec<Str
 
     let context = ops::Context::meta(None);
     context.set_kernels(Arc::new(
-        ops::Generation::new(0, []).with_registry(Arc::new(registry)),
+        ops::Generation::new(0).with_registry(Arc::new(registry)),
     ));
     let output = {
         let _guard = context.enter();

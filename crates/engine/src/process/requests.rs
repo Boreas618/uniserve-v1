@@ -725,7 +725,6 @@ mod tests {
             )),
             head: None,
             build: None,
-            kernels: proto::module::Packages::new(),
             remotes: Vec::new(),
             upstream: None,
             prepared: None,

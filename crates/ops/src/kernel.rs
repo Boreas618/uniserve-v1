@@ -1,11 +1,11 @@
-//! Loaded kernels, their metadata, and the launch of a resolved kernel or the call of a native
-//! entry, which [`launch()`](crate::launch()) dispatches and `platform` issues to the driver.
+//! Loaded modules, their metadata, and the launch of a module's kernel or the call of a native
+//! entry, which [`compute::launch`](crate::compute::launch) issues and `platform` hands to the
+//! driver.
 //!
 //! An [`Image`] is a module that has been loaded: a cubin loaded into a device's context, or a
-//! native library opened with the C entry it declares. A
-//! [`Generation`](crate::Generation) holds one per (operator name, descriptor key) and is immutable
-//! once built, so a kernel stays loaded exactly as long as a generation or a captured graph holds
-//! it.
+//! native library opened with the C entry it declares. A [`Generation`](crate::Generation) holds
+//! one per module key and is immutable once built, so a module stays loaded exactly as long as a
+//! generation or a captured graph holds it.
 //!
 //! ## What a cubin launch takes from here and what from the package
 //!
@@ -16,7 +16,7 @@
 //!
 //! ## The native entry ABI
 //!
-//! A native package declares one C entry per descriptor set:
+//! A native module declares one C entry per launch:
 //!
 //! ```c
 //! int32_t <entry>(const <CallStruct>* call, void* stream);
@@ -83,12 +83,12 @@ impl NativeCall for LoadCall {
 
 /// A module's launch metadata, in Triton's field names.
 ///
-/// Triton writes this JSON beside every cubin it compiles, the Build Server's Triton driver adds
-/// the launch signature and the compile-time definitions, and its CUDA driver writes the same
-/// record for a cubin it compiles with nvcc; `ops` reads those fields directly rather than
-/// defining a manifest of its own, so a module's launch shape travels with the module. Every field
-/// below is required: a record that lacks one is refused at load instead of launched with a
-/// guessed shape. The record's other keys (Triton's compile options, its version, the target) are
+/// Triton writes this JSON beside every cubin it compiles, the compile environment's Triton driver
+/// adds the launch signature and the compile-time definitions, and its CUDA driver writes the same
+/// record for a cubin it compiles with nvcc (`crates/compile/python`); `ops` reads those fields
+/// directly rather than defining a manifest of its own, so a module's launch shape travels with
+/// the module. Every field below is required: a record that lacks one is refused at load instead
+/// of launched with a guessed shape. The record's other keys (Triton's compile options, its version, the target) are
 /// the compiler's and are not read.
 #[derive(Clone, PartialEq, Eq, Debug, serde::Deserialize)]
 pub struct CubinMetadata {
@@ -709,7 +709,7 @@ impl Image {
 
     /// Hand this native kernel's module the directory of its files through its load entry.
     ///
-    /// `entry` is the symbol the package declares for [`crate::LOAD_ENTRY`]; the entry records
+    /// `entry` is the module's load entry ([`crate::LOAD_ENTRY`]); the entry records
     /// `directory` and issues no device work, so it is called without a stream.
     ///
     /// # Errors

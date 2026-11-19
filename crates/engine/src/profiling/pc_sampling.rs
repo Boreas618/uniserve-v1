@@ -172,7 +172,6 @@ pub(crate) fn switch(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
 
     use platform::{DeviceAllocation, DeviceId, DevicePtr, Stream};
@@ -232,14 +231,21 @@ mod tests {
     /// sampler, and switching on once more enables one again, which attributes the graphs
     /// captured under it.
     #[test]
-    #[ignore = "requires a GPU and the host's Build Server holding the rms_norm package"]
+    #[ignore = "requires a GPU"]
     fn a_switch_of_pc_sampling_attributes_the_graphs_captured_under_it() {
         let device = DeviceId(0);
         crate::profiling::counters::subscribe();
         let context = platform::PrimaryContext::retain(device).unwrap();
         let _current = context.enter().unwrap();
 
-        // The kernels of the normalization, from the Build Server of `device-cases`.
+        // The kernels of the normalization, compiled through the compile cache of
+        // `device-cases` for the device and loaded on it, as a start of that deployment does.
+        let mut launch = testkit::serving::launch();
+        launch.deployment = "device-cases".to_owned();
+        launch.devices = vec![0];
+        let compiler = crate::modules::kernels::start(&launch, false)
+            .unwrap()
+            .expect("a start of devices compiles");
         let meta = ops::Context::meta(None);
         meta.record_launches();
         {
@@ -256,23 +262,14 @@ mod tests {
             )
             .unwrap();
         }
-        let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (operator, key, _, _) in meta.take_launches() {
-            wanted.entry(operator.to_owned()).or_default().insert(key);
-        }
-        let socket = build_server::socket(
-            &service::RuntimeDirectory::of_user().unwrap(),
-            "device-cases",
-        )
-        .unwrap();
-        let mut client = build_server::Client::connect(&socket).unwrap();
-        let targets = [build_server::Target::arch(device.compute_capability().unwrap()).unwrap()];
-        let (packages, routes) =
-            crate::modules::load::select(&mut client, &targets, &Default::default(), &wanted)
-                .unwrap();
-        let entries =
-            crate::modules::load::install(&mut client, device, &packages, &routes).unwrap();
-        let kernels = Arc::new(ops::Generation::new(1, entries));
+        let launched: crate::process::ranks::rank::text::Keys = meta
+            .take_launches()
+            .into_iter()
+            .map(|(operator, key, _, _)| (operator, key))
+            .collect();
+        let keys = crate::modules::kernels::module_keys(&launched).unwrap();
+        let modules = compiler.load(device, &keys).unwrap();
+        let kernels = Arc::new(crate::modules::kernels::generation(1).with_modules(modules));
 
         let stream = Stream::new(device).unwrap();
         let region = DeviceAllocation::linear(device, 4 * ROWS * HIDDEN * 9).unwrap();

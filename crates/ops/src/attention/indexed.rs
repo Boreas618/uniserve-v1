@@ -22,7 +22,7 @@
 //! each probability is rounded into that type before it multiplies its value, as the reference
 //! casts them (`qsa.py:141-253`), and the output rounds once.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of `index_scores`.
@@ -48,7 +48,7 @@ pub struct IndexScoresArgs {
 /// heads are FP32.
 pub struct IndexScores;
 
-impl Operator for IndexScores {
+impl Op for IndexScores {
     const NAME: &'static str = proto::module::operator::INDEX_SCORES;
 
     type Args<'a> = IndexScoresArgs;
@@ -83,7 +83,7 @@ pub struct IndexedAttentionArgs {
 /// A query whose selection names no token receives zeros.
 pub struct IndexedAttention;
 
-impl Operator for IndexedAttention {
+impl Op for IndexedAttention {
     const NAME: &'static str = proto::module::operator::INDEXED_ATTENTION;
 
     type Args<'a> = IndexedAttentionArgs;

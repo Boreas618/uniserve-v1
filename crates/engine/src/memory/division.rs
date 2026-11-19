@@ -34,16 +34,16 @@
 //!
 //! ## The shadow region's bound
 //!
-//! A paired forward launches every call of one operator whose kernel changed twice: the new
-//! kernel into twins carved from the runner's shadow region (`ops::Op::shadow`), the serving
-//! kernel into the real outputs. Each call is compared as soon as both kernels ran it: its pairs
-//! are copied to page-locked host memory right behind the serving kernel, before any later
-//! launch writes over the real outputs, and compared there (`Graphs::shadow`). The region
-//! therefore holds one call's twins at a time: the call's outputs and the operands it writes in
-//! place, each from an `ops::allocator::ALIGNMENT` boundary.
+//! A paired forward computes every call of a function an update changes twice: the candidate
+//! into twins carved from the runner's shadow region (`ops::comparison`), the reference into the
+//! real tensors. Each call is compared as soon as both sides ran it: its pairs are copied to
+//! page-locked host memory right behind the reference, before any later launch writes over the
+//! real tensors, and compared there (`Graphs::compare`). The region therefore holds one call's
+//! twins at a time: the tensors the call writes (`ops::Args::written`), each from an
+//! `ops::allocator::ALIGNMENT` boundary.
 //!
-//! The figure is the profile run's: each launch of a recorded launch table states the bytes its
-//! shadow carves (`ops::Call::shadow_bytes`, `ops::Context::record_launches`), the request
+//! The figure is the profile run's: each call of a recorded launch table states the bytes its
+//! twins take (`ops::call`, `ops::Context::record_launches`), the request
 //! slots' state a commit writes and the outputs a speculating runner keeps included, and
 //! `Graphs::shadow_peak` takes the largest over every profiled forward. A paired forward
 //! computes over other pages than the profiled one: its cache writes write the scratch page

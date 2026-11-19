@@ -20,7 +20,7 @@
 //! channels-last (a pixel's channels contiguous, [`channels_last_strides`]); the logical axes keep
 //! their meaning in both and the order lives in the strides.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of `frame_pad`.
@@ -46,7 +46,7 @@ pub struct FramePadArgs {
 /// The causal padding of a video convolution's input.
 pub struct FramePad;
 
-impl Operator for FramePad {
+impl Op for FramePad {
     const NAME: &'static str = proto::module::operator::FRAME_PAD;
 
     type Args<'a> = FramePadArgs;
@@ -72,7 +72,7 @@ pub struct FrameMomentsArgs {
 /// The per-frame group statistics of a video convolution's input.
 pub struct FrameMoments;
 
-impl Operator for FrameMoments {
+impl Op for FrameMoments {
     const NAME: &'static str = proto::module::operator::FRAME_MOMENTS;
 
     type Args<'a> = FrameMomentsArgs;
@@ -114,7 +114,7 @@ pub struct FrameNormPadArgs {
 /// The padded, normalized and activated input of a video convolution.
 pub struct FrameNormPad;
 
-impl Operator for FrameNormPad {
+impl Op for FrameNormPad {
     const NAME: &'static str = proto::module::operator::FRAME_NORM_PAD;
 
     type Args<'a> = FrameNormPadArgs;

@@ -9,8 +9,8 @@
 //! state moved into the state laid out for the drafts, and the kept shape again after a
 //! rollback.
 //!
-//! Every case needs GPU 0 and this host's Build Server (`uniserve build-server serve`). Run them
-//! on a GPU host:
+//! Every case needs GPU 0 and compiles its modules through the tree's compile environment. Run
+//! them on a GPU host:
 //!
 //! ```text
 //! cargo test -p engine --test causal_lm_device -- --ignored --test-threads 1
@@ -391,7 +391,9 @@ impl Bench {
             workspace: unread,
         };
 
-        // The profile run states the keys and the peaks before anything touches the device.
+        // The profile run states the keys and the peaks before anything touches the device,
+        // under the base keyed for it.
+        let mut kernels = Kernels::open()?;
         let meta = model(Tiny::meta(drafts > 0)?);
         let state_config =
             StateConfig::of(&meta, SLOTS, &config.buckets.with_drafts(drafts), drafts);
@@ -409,7 +411,7 @@ impl Bench {
         let mut profiled = CausalLmRunner::new(
             Arc::new(meta),
             config.clone(),
-            Graphs::meta(Arc::new(Generation::new(0, [])), inputs),
+            Graphs::meta(Arc::new(Generation::new(0)), inputs),
             None,
             Vec::new(),
             meta_state.as_ref().map(lent).transpose()?,
@@ -420,7 +422,6 @@ impl Bench {
         }
         profiled.graphs().profile_run(&profiled)?;
 
-        let mut kernels = Kernels::open()?;
         let serving = kernels.generation(1, &profiled.graphs().keys())?;
 
         let stream = Stream::new(DEVICE)?;
@@ -448,7 +449,7 @@ impl Bench {
                     &cache,
                     &mut allocator,
                     stream.clone(),
-                    Arc::new(Generation::new(1, [])),
+                    Arc::new(Generation::new(1)),
                 )?;
                 Some(State {
                     memory: Arc::new(Mutex::new(opened)),
@@ -511,8 +512,7 @@ impl Bench {
 
     /// Prepares the runner's shape under `options` for generation `number`, as a worker
     /// prepares a kernel generation of other graph options: the shape is measured over graphs
-    /// that hold no device, its kernels are taken from the Build Server for the keys it
-    /// launches, it computes in the runner's region when that holds its peak and in a region of
+    /// that hold no device, the modules its launches name are compiled and loaded, it computes in the runner's region when that holds its peak and in a region of
     /// its own otherwise, and every bucket of it is captured beside the serving graphs and
     /// installed in its graphs. Nothing switches.
     fn reshape(&mut self, number: u64, options: &GraphOptions) -> Outcome {
@@ -791,7 +791,7 @@ fn step(slot: u32, id: i32, position: i32) -> Batch {
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_prefill_commits_its_first_token_and_a_decode_step_continues_from_it() -> Outcome {
     let mut bench = Bench::open()?;
 
@@ -821,7 +821,7 @@ fn a_prefill_commits_its_first_token_and_a_decode_step_continues_from_it() -> Ou
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_decode_launched_while_the_step_before_is_in_flight_continues_from_its_token() -> Outcome {
     let mut bench = Bench::open()?;
     bench.runner.execute(&prompt(2, &[5, 6, 7]), &tables())?;
@@ -857,7 +857,7 @@ fn a_decode_launched_while_the_step_before_is_in_flight_continues_from_its_token
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_slot_whose_first_step_is_a_decode_starts_from_its_batch_s_row() -> Outcome {
     let mut bench = Bench::open()?;
 
@@ -874,7 +874,7 @@ fn a_slot_whose_first_step_is_a_decode_starts_from_its_batch_s_row() -> Outcome 
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_batch_s_page_work_is_issued_before_and_after_its_replay() -> Outcome {
     let mut bench = Bench::open()?;
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -941,7 +941,7 @@ fn verification(slot: u32, ids: &[i32], position: i32) -> Batch {
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_verification_commits_the_drafts_its_samples_agree_with_and_proposes_the_next() -> Outcome {
     let mut bench = Bench::speculating(2)?;
 
@@ -980,7 +980,7 @@ fn a_verification_commits_the_drafts_its_samples_agree_with_and_proposes_the_nex
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_prompt_of_a_speculating_runner_proposes_the_drafts_after_its_first_token() -> Outcome {
     let mut bench = Bench::speculating(2)?;
 
@@ -1019,7 +1019,7 @@ fn options(decode: &[u32], prefill: &[u32], candidates: u32, drafts: u32) -> Gra
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_generation_of_other_candidates_reports_them_from_its_switch_on() -> Outcome {
     let mut bench = Bench::open()?;
     let output = bench.runner.execute(&prompt(2, &[5, 6, 7]), &tables())?;
@@ -1055,7 +1055,7 @@ fn a_generation_of_other_candidates_reports_them_from_its_switch_on() -> Outcome
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_generation_of_other_buckets_serves_them_whole_from_its_switch_on() -> Outcome {
     let mut bench = Bench::open()?;
     let long: Vec<i32> = (3..15).collect();
@@ -1091,7 +1091,7 @@ fn a_generation_of_other_buckets_serves_them_whole_from_its_switch_on() -> Outco
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_generation_of_other_drafts_verifies_them_from_its_switch_on() -> Outcome {
     let mut bench = Bench::speculating(2)?;
 
@@ -1120,7 +1120,7 @@ fn a_generation_of_other_drafts_verifies_them_from_its_switch_on() -> Outcome {
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_generation_of_drafts_where_none_were_verifies_them_from_its_switch_on() -> Outcome {
     let mut bench = Bench::drafting_later()?;
     let output = bench.runner.execute(&prompt(2, &[5, 6, 7]), &tables())?;
@@ -1162,7 +1162,7 @@ fn a_generation_of_drafts_where_none_were_verifies_them_from_its_switch_on() -> 
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_generation_of_no_drafts_decodes_from_its_switch_on() -> Outcome {
     let mut bench = Bench::speculating(2)?;
     let output = bench
@@ -1193,7 +1193,7 @@ fn a_generation_of_no_drafts_decodes_from_its_switch_on() -> Outcome {
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_generation_of_other_drafts_moves_a_recurrent_state_from_its_switch_on() -> Outcome {
     let mut bench = Bench::stateful(2)?;
     let output = bench

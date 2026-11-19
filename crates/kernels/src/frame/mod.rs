@@ -16,7 +16,7 @@ use ops::frame::{
     FrameMoments, FrameMomentsArgs, FrameNormPad, FrameNormPadArgs, FramePad, FramePadArgs,
     is_channels_last,
 };
-use ops::{Error, Kernel, LaunchGrid, NativeCall, Operand, Operator, Registry, Result};
+use ops::{Error, Kernel, LaunchGrid, NativeCall, Op, Operand, Registry, Result};
 use tensor::DType;
 
 use crate::triton::pointer;

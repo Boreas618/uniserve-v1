@@ -22,7 +22,7 @@
 //! One program produces one element of the output: it walks the window for each head, so a program
 //! reads a strided slice of the row. Rows are `[rows, heads, width]` contiguous.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one `adaptive_pool`.
@@ -38,7 +38,7 @@ pub struct Args {
 /// The head average and the adaptive width pool of an attention projection.
 pub struct AdaptivePool;
 
-impl Operator for AdaptivePool {
+impl Op for AdaptivePool {
     const NAME: &'static str = proto::module::operator::ADAPTIVE_POOL;
 
     type Args<'a> = Args;

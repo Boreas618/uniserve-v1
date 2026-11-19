@@ -22,7 +22,7 @@
 //! One program reads every partial, `tile` at a time: the count is a row count, a few tens of
 //! thousands at most, and the result is two words that the encode and the product wait for.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The range of per-tensor E4M3: its largest finite magnitude.
@@ -59,7 +59,7 @@ pub struct Args {
 /// The factors of a product over an activation encoded at its own measured scale.
 pub struct DynamicScale;
 
-impl Operator for DynamicScale {
+impl Op for DynamicScale {
     const NAME: &'static str = proto::module::operator::DYNAMIC_SCALE;
 
     type Args<'a> = Args;

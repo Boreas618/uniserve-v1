@@ -1,6 +1,6 @@
 [package]
 name = "ops"
-description = "The device side of the tensor library: operators and their kernel packages, generations, the one launch path, the CUDA and meta backends, the allocator of tensor memory, collectives"
+description = "The device side of the tensor library: operators, the registry that resolves their kernels, generations, the CUDA and meta backends, the allocator of tensor memory, collectives"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -31,10 +31,6 @@ ops-derive.workspace = true
 # The meta forwards of `tests/meta_forward.rs` resolve their calls in the built-in kernels.
 compile.workspace = true
 kernels.workspace = true
-# `tests/packages.rs` loads every kernel package's manifest as the Build Server
-# reads it, and reads what each manifest states as written.
-build-server.workspace = true
-toml.workspace = true
 
 [lints]
 workspace = true

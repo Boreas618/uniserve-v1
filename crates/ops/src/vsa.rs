@@ -22,7 +22,7 @@
 //! descending pooled score with ties in ascending tile order, and each query tile's kept tiles
 //! come first in ascending order, followed by the tiles it did not keep.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The rows one program handles at a time: a tile, and on the device each member's rows and
@@ -49,7 +49,7 @@ pub struct ZeroPaddingArgs {
 /// Zero the rows of every tile past its valid size.
 pub struct VsaZeroPadding;
 
-impl Operator for VsaZeroPadding {
+impl Op for VsaZeroPadding {
     const NAME: &'static str = proto::module::operator::VSA_ZERO_PADDING;
 
     type Args<'a> = ZeroPaddingArgs;
@@ -73,7 +73,7 @@ pub struct AddGatedTilesArgs {
 /// type, then the sum does, as two eager operations round them.
 pub struct VsaAddGatedTiles;
 
-impl Operator for VsaAddGatedTiles {
+impl Op for VsaAddGatedTiles {
     const NAME: &'static str = proto::module::operator::VSA_ADD_GATED_TILES;
 
     type Args<'a> = AddGatedTilesArgs;
@@ -108,7 +108,7 @@ pub struct ComposeGatedRowsArgs {
 /// `vsa_add_gated_tiles`.
 pub struct VsaComposeGatedRows;
 
-impl Operator for VsaComposeGatedRows {
+impl Op for VsaComposeGatedRows {
     const NAME: &'static str = proto::module::operator::VSA_COMPOSE_GATED_ROWS;
 
     type Args<'a> = ComposeGatedRowsArgs;
@@ -138,7 +138,7 @@ pub struct SelectTilesArgs {
 /// Choose each query tile's key tiles from its pooled scores.
 pub struct VsaSelectTiles;
 
-impl Operator for VsaSelectTiles {
+impl Op for VsaSelectTiles {
     const NAME: &'static str = proto::module::operator::VSA_SELECT_TILES;
 
     type Args<'a> = SelectTilesArgs;
@@ -188,7 +188,7 @@ pub struct PrepareTilesArgs {
 /// Normalize, rotate, zero and pool whole tiles of projected Q/K/V rows.
 pub struct VsaPrepareTiles;
 
-impl Operator for VsaPrepareTiles {
+impl Op for VsaPrepareTiles {
     const NAME: &'static str = proto::module::operator::VSA_PREPARE_TILES;
 
     type Args<'a> = PrepareTilesArgs;
@@ -220,7 +220,7 @@ pub struct ScoresArgs {
 /// reads one row of `tiles` per (head, query tile) contiguously.
 pub struct VsaScores;
 
-impl Operator for VsaScores {
+impl Op for VsaScores {
     const NAME: &'static str = proto::module::operator::VSA_SCORES;
 
     type Args<'a> = ScoresArgs;
@@ -257,7 +257,7 @@ pub struct CompressPooledArgs {
 /// why the output carries no row axis: the gate step broadcasts it.
 pub struct VsaCompressPooled;
 
-impl Operator for VsaCompressPooled {
+impl Op for VsaCompressPooled {
     const NAME: &'static str = proto::module::operator::VSA_COMPRESS_POOLED;
 
     type Args<'a> = CompressPooledArgs;

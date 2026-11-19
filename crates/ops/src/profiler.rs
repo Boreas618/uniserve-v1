@@ -47,10 +47,11 @@ pub trait Profiler: Send + Sync {
         stream: &Stream,
     ) -> std::result::Result<(), Box<dyn StdError + Send + Sync>>;
 
-    /// A kernel of `operator` under descriptor `key` is about to launch on `stream` inside the
-    /// innermost range at `path` (empty outside every range): launches a probe before it and
-    /// returns the site [`Profiler::launched`] is given, or `None` when the launch carries no
-    /// probe. The default places none.
+    /// A call of `operator` at `key` (the operator's name and the path its arguments specialize
+    /// on, [`crate::call`]) is about to launch on `stream` inside the innermost range at `path`
+    /// (empty outside every range): launches a probe before it and returns the site
+    /// [`Profiler::launched`] is given, or `None` when the call carries no probe. The default
+    /// places none.
     ///
     /// # Errors
     ///
@@ -66,7 +67,7 @@ pub trait Profiler: Send + Sync {
         Ok(None)
     }
 
-    /// The launch [`Profiler::launch`] returned `site` for was issued on `stream`: launches the
+    /// The call [`Profiler::launch`] returned `site` for was issued on `stream`: launches the
     /// probe behind it.
     ///
     /// # Errors
@@ -150,7 +151,7 @@ pub(crate) fn path(paths: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::range;
-    use crate::launch::tests::launch_scale;
+    use crate::registry::tests::{launch_scale, scale_context};
     use crate::{Context, Error, Result};
 
     /// The module paths of the launch table `context` recorded.
@@ -164,7 +165,7 @@ mod tests {
 
     #[test]
     fn a_launch_is_recorded_under_the_innermost_range() {
-        let context = Context::meta(None);
+        let context = scale_context();
         context.record_launches();
         let _guard = context.enter();
 
@@ -188,7 +189,7 @@ mod tests {
     /// enclosed it, and starts over with the next recording.
     #[test]
     fn a_recording_states_the_ranges_entered_and_their_nesting() {
-        let context = Context::meta(None);
+        let context = scale_context();
         context.record_launches();
         let _guard = context.enter();
 
@@ -222,7 +223,7 @@ mod tests {
 
     #[test]
     fn a_range_whose_body_fails_still_ends() {
-        let context = Context::meta(None);
+        let context = scale_context();
         context.record_launches();
         let _guard = context.enter();
 

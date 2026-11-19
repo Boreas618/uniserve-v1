@@ -21,7 +21,7 @@ use ops::moe::grouped::{
     RouteGemmNvfp4, RouteGemmNvfp4Args,
 };
 use ops::moe::{CLUSTER, TILE};
-use ops::{Error, Kernel, LaunchGrid, NativeCall, Operand, Operator, Registry, Result};
+use ops::{Error, Kernel, LaunchGrid, NativeCall, Op, Operand, Registry, Result};
 use tensor::DType;
 
 use super::{address, require_u32_vector, to_i64};

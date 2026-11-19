@@ -7,7 +7,7 @@
 //! Both operators only move values, so two implementations of either
 //! agree bit for bit.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of `logits_gather`.
@@ -25,7 +25,7 @@ pub struct GatherArgs {
 /// Gather the last position of every request into one matrix.
 pub struct LogitsGather;
 
-impl Operator for LogitsGather {
+impl Op for LogitsGather {
     const NAME: &'static str = proto::module::operator::LOGITS_GATHER;
 
     type Args<'a> = GatherArgs;
@@ -51,7 +51,7 @@ pub struct UnpadArgs {
 /// Drop the padding of a gathered sharded vocabulary.
 pub struct VocabUnpad;
 
-impl Operator for VocabUnpad {
+impl Op for VocabUnpad {
     const NAME: &'static str = proto::module::operator::VOCAB_UNPAD;
 
     type Args<'a> = UnpadArgs;

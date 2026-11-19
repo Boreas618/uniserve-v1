@@ -16,7 +16,7 @@
 //! (the channel axis innermost, the other axes row-major outside it); the filter is packed
 //! `[out, in, taps…]` as a checkpoint stores it, in either order; the bias is contiguous.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The precision a convolution's products of FP32 operands may be formed in: a model's
@@ -66,7 +66,7 @@ pub struct Args {
 /// The convolution.
 pub struct Conv;
 
-impl Operator for Conv {
+impl Op for Conv {
     const NAME: &'static str = proto::module::operator::CONV;
 
     type Args<'a> = Args;

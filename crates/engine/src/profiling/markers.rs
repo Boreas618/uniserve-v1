@@ -1819,7 +1819,7 @@ mod tests {
                 (key, Arc::new(image))
             })
             .collect();
-        ops::Generation::new(1, []).with_modules(modules)
+        crate::modules::kernels::generation(1).with_modules(modules)
     }
 
     /// A captured forward carries a probe pair around each launch of its layers' kind's chosen

@@ -24,9 +24,9 @@
 //!   pool, which the second turn writes out, and a token step the device computes while the
 //!   worker issues the next batch behind it, which the second turn reads;
 //! - a **shadow batch** of the generation being prepared: one paired forward
-//!   ([`Graphs::shadow`](crate::runner::graphs::Graphs::shadow)) per operator the batch's bucket
-//!   launches whose kernel the generation replaces. It reads the device block tables, so it takes a
-//!   number;
+//!   ([`Graphs::compare`](crate::runner::graphs::Graphs::compare)) in which every call of a
+//!   function the generation changes is computed by both sides on the same inputs. It reads the
+//!   device block tables, so it takes a number;
 //! - a completion of the buffer pool to **map** into the rank's device block tables, and
 //!   requests to **stamp** ([`BlockTables`]);
 //! - the **capture** of the runners' buckets (warm-up), which hands them to the capture thread;
@@ -41,10 +41,6 @@
 //!   flight on the device: suspending and restoring graph storage, an expert commit. Work a
 //!   storage owner decides on another thread is issued this way too, so nothing but the worker
 //!   issues on the device's streams.
-//!
-//! A shadow batch takes one queue turn per operator and goes back to the tail in between, so
-//! batches submitted meanwhile are executed between two of its turns instead of behind all of
-//! them.
 //!
 //! ## The capture thread
 //!
@@ -286,15 +282,13 @@ pub(crate) enum Job {
     },
     /// Take the number of a batch another rank of the group runs alone, and run nothing.
     Pass(u64),
-    /// Run the paired forwards of one shadow batch: the generation `batch.kernels` names,
-    /// which is being prepared, against the serving one, for each operator the batch's bucket
-    /// launches whose kernel changed. One paired forward per queue turn.
+    /// Run the paired forward of one shadow batch: the generation `batch.kernels` names, which
+    /// is being prepared, computes the batch with every call of a changed function computed by
+    /// both sides on the same inputs.
     Shadow {
         batch: Box<Batch>,
         /// The shadow batch's number, as a batch's.
         sequence: u64,
-        /// The changed operators already compared: zero when the job is submitted.
-        compared: usize,
     },
     /// Map `completion`, the buffer pool's answer to `request` numbered `id`, into the rank's
     /// device block tables under `slot` ([`BlockTables::map`]).
@@ -635,7 +629,6 @@ impl Worker {
             counters: Arc::clone(&counters),
             uncompared: Arc::clone(&uncompared),
             profiled: Arc::clone(&profiled),
-            unmeasured: Vec::new(),
             compared: (Vec::new(), 0.0),
             sticky: None,
             fault: Arc::clone(&fault),
@@ -763,7 +756,6 @@ impl Worker {
         self.queue.submit(Job::Shadow {
             batch: Box::new(batch),
             sequence,
-            compared: 0,
         })
     }
 
@@ -1169,8 +1161,6 @@ struct Thread {
     uncompared: Arc<Mutex<Vec<String>>>,
     /// Whether `session` holds a session, as [`Worker::profiled`] states it.
     profiled: Arc<std::sync::atomic::AtomicBool>,
-    /// The kernels the generation being prepared adds, which nothing serving is compared with.
-    unmeasured: Vec<String>,
     /// The functions the generation being prepared changes and its tolerance ([`Reshape`]):
     /// what its paired forwards compare, when it changes the model.
     compared: (Vec<String>, f32),
@@ -1406,9 +1396,7 @@ impl Thread {
             Job::Execute { sequence, .. } => (*sequence, true),
             Job::Resume { sequence, .. } => (Some(*sequence), false),
             Job::Pass(sequence) => (Some(*sequence), true),
-            Job::Shadow {
-                sequence, compared, ..
-            } => (Some(*sequence), *compared == 0),
+            Job::Shadow { sequence, .. } => (Some(*sequence), true),
             _ => (None, false),
         };
         if let Some(sequence) = sequence
@@ -1486,19 +1474,10 @@ impl Thread {
                 ))
             }
             Job::Pass(_) => Ok(done),
-            Job::Shadow {
-                batch,
-                sequence,
-                compared,
-            } => Ok(if self.shadow(&batch, compared)? {
-                ControlFlow::Continue(Job::Shadow {
-                    batch,
-                    sequence,
-                    compared: compared + 1,
-                })
-            } else {
-                done
-            }),
+            Job::Shadow { batch, .. } => {
+                self.shadow(&batch)?;
+                Ok(done)
+            }
             Job::Map {
                 slot,
                 id,
@@ -1936,9 +1915,10 @@ impl Thread {
         self.runners.iter_mut().position(maps)
     }
 
-    /// One paired forward of the shadow batch `batch`, `compared` of whose changed operators
-    /// were compared in earlier turns. Returns whether an operator is left for a later turn.
-    fn shadow(&mut self, batch: &Batch, compared: usize) -> Result<bool> {
+    /// The paired forward of the shadow batch `batch`: the prepared generation computes it with
+    /// every call of a function it changed computed by both sides on the same inputs
+    /// (`Graphs::compare`).
+    fn shadow(&mut self, batch: &Batch) -> Result<()> {
         let index = self.runner_of(batch.phase)?;
         if !self.kernels.contains_key(&batch.kernels) {
             return Err(Error::Invariant(format!(
@@ -1949,71 +1929,41 @@ impl Thread {
         self.write_tables()?;
         let runner = &mut self.runners[index];
 
-        // The inputs are prepared again for each paired forward, which issues them; a paired
+        // The inputs are prepared again for the paired forward, which issues them; a paired
         // forward writes scratch memory only, which the runner's shadow inputs state.
         let bucket = runner.prepare_shadow_inputs(batch, &self.tables)?;
 
+        // A generation that changes no function has nothing to compare.
+        if self.compared.0.is_empty() {
+            return Ok(());
+        }
+
         // A generation of another model compares the functions it changes, every one in one
         // paired forward of the prepared model over the serving shape's inputs.
-        if !self.compared.0.is_empty() {
-            let graphs = runner.graphs();
-            let Some(forward) = runner.compared(graphs.beside()?)? else {
-                return Ok(false);
-            };
-            // Each call was logged as it was compared; the forward's summary is its count and
-            // its largest difference.
-            let calls = graphs
-                .compare(&*forward, &bucket, (&self.compared.0, self.compared.1))?
-                .unwrap_or_default();
-            let largest = calls
-                .iter()
-                .map(|call| call.difference)
-                .fold(0.0_f32, f32::max);
-            tracing::info!(
-                device = ?self.device,
-                runner = index,
-                calls = calls.len(),
-                largest,
-                %bucket,
-                generation = batch.kernels,
-                "a paired forward compared the changed functions with the ones they replace"
-            );
-            self.publish_uncompared();
-            return Ok(false);
-        }
-        let operators = runner.graphs().replaced(&bucket);
-        let Some(operator) = operators.get(compared).copied() else {
-            return Ok(false);
+        let graphs = runner.graphs();
+        let Some(forward) = runner.compared(graphs.beside()?)? else {
+            return Ok(());
         };
-
-        self.queue.note(format!(
-            "shadowing `{operator}` of generation {} in bucket {bucket} on batch {} (runner {})",
-            batch.kernels, batch.id.0, index
-        ));
-        // A batch the runner could not pair compares nothing: the operator is reported
-        // uncompared with the reason, not as compared over no element.
-        match runner.graphs().shadow(&**runner, &bucket, operator)? {
-            Some(elements) => tracing::info!(
-                device = ?self.device,
-                runner = index,
-                operator,
-                %bucket,
-                generation = batch.kernels,
-                elements,
-                "a replaced kernel was compared with the one it replaces"
-            ),
-            None => tracing::info!(
-                device = ?self.device,
-                runner = index,
-                operator,
-                %bucket,
-                generation = batch.kernels,
-                "a replaced kernel was not compared on this batch, and is reported uncompared"
-            ),
-        }
-
+        // Each call was logged as it was compared; the forward's summary is its count and its
+        // largest difference.
+        let calls = graphs
+            .compare(&*forward, &bucket, (&self.compared.0, self.compared.1))?
+            .unwrap_or_default();
+        let largest = calls
+            .iter()
+            .map(|call| call.difference)
+            .fold(0.0_f32, f32::max);
+        tracing::info!(
+            device = ?self.device,
+            runner = index,
+            calls = calls.len(),
+            largest,
+            %bucket,
+            generation = batch.kernels,
+            "a paired forward compared the changed functions with the ones they replace"
+        );
         self.publish_uncompared();
-        Ok(compared + 1 < operators.len())
+        Ok(())
     }
 
     /// Warms up: hands every bucket a runner states and has no graph of to the capture thread,
@@ -2096,9 +2046,7 @@ impl Thread {
         }
         self.queue.set_phases(phases);
 
-        // The update's evidence starts empty, but for the kernels it adds: nothing serving
-        // computes them, so no paired forward will compare them.
-        self.unmeasured = added_kernels(&serving, next);
+        // The update's evidence starts empty.
         self.compared =
             reshape.map_or_else(|| (Vec::new(), 0.0), |reshape| reshape.compared.clone());
         self.kernels.insert(number, Arc::clone(next));
@@ -2380,7 +2328,6 @@ impl Thread {
             .any(|runner| runner.graphs().generation() == number);
         if !serves {
             self.kernels.remove(&number);
-            self.unmeasured.clear();
             self.publish_uncompared();
             self.readiness.forget(number);
         }
@@ -2407,7 +2354,7 @@ impl Thread {
 
     /// States what the update in flight has no comparison for, for [`Worker::uncompared`].
     fn publish_uncompared(&self) {
-        let mut uncompared = self.unmeasured.clone();
+        let mut uncompared = Vec::new();
         for runner in &self.runners {
             uncompared.extend(runner.graphs().uncompared());
         }
@@ -2472,34 +2419,6 @@ impl Thread {
                 Error::Invariant(format!("no runner of this worker serves phase {phase:?}"))
             })
     }
-}
-
-/// The kernels `next` holds under keys `serving` has none for, each as a statement of what the
-/// update leaves unmeasured, in a stable order.
-fn added_kernels(serving: &Generation, next: &Generation) -> Vec<String> {
-    let mut added: Vec<String> = next
-        .iter()
-        .filter(|(operator, key, _)| !serving.contains(operator, key))
-        .map(|(operator, key, _)| {
-            if serving.keys(operator).next().is_none() {
-                format!(
-                    "operator `{operator}` is new in generation {}: the serving generation \
-                     holds no kernel of it, so its `{key}` kernel is unmeasured",
-                    next.number()
-                )
-            } else {
-                format!(
-                    "`{operator}` `{key}` is new in generation {}: the serving generation \
-                     launches the operator under other keys and none of them computes this one, \
-                     so this kernel is unmeasured",
-                    next.number()
-                )
-            }
-        })
-        .collect();
-
-    added.sort();
-    added
 }
 
 #[cfg(test)]

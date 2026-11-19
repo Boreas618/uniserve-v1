@@ -61,7 +61,7 @@ use crate::worker::watchdog::Watchdog;
 use anyhow::{Context as _, Result, bail};
 use crossbeam_channel::{Receiver, Select, Sender};
 use proto::config::EngineArgs;
-use proto::module::{ModuleSlot, Packages};
+use proto::module::PackageRevision;
 use proto::process::command;
 use proto::request::wire::{self, engine_command, from_engine};
 use proto::request::{ArtifactMedia, RequestId};
@@ -124,23 +124,15 @@ struct Shaped {
     bounds: shapes::Bounds,
 }
 
-/// What a preparation made ready: the generation's packages (the kernels' and, under
-/// [`policy_slot`], the policy's), its policy module and arguments, and its graph options where
-/// they differ from the serving ones.
+/// What a preparation made ready: the generation's policy package, its module and arguments,
+/// and its graph options where they differ from the serving ones.
 struct Prepared {
-    packages: Packages,
+    policy: PackageRevision,
     module: Arc<wasmtime::Module>,
     parameters: Parameters,
     shaped: Option<Shaped>,
 }
 
-/// The slot the scheduling policy's package is kept under in the packages a generation is made
-/// of, beside the kernels' slots: the interface it implements, which no operator is named.
-fn policy_slot() -> ModuleSlot {
-    ModuleSlot::all(proto::module::PROGRAM)
-}
-
-/// `packages` without the policy's slot: the kernel packages of a generation.
 /// The engine configuration `resize` lowers the shares of the GPUs of, and every deployment
 /// rank's share of its GPU under it, by the rank's number (`WorkerGroupConfig::device_fraction`):
 /// the deployment's `mem_fraction_static` and each group's own share the command states.
@@ -179,15 +171,6 @@ fn lowered_shares(
         fractions.insert(u32::try_from(rank)?, fraction);
     }
     Ok((lowered, fractions))
-}
-
-fn kernels_of(packages: &Packages) -> Packages {
-    let policy = policy_slot();
-    packages
-        .iter()
-        .filter(|(slot, _)| **slot != policy)
-        .map(|(slot, package)| (slot.clone(), package.clone()))
-        .collect()
 }
 
 /// Runs the main process `launch` describes, until its daemon commands
@@ -361,12 +344,11 @@ pub(crate) struct MainProcess {
     launch: EngineArgs,
     lifecycle: Lifecycle,
     update: Update,
-    /// The generation that executes, and its packages (the kernels' and, under
-    /// [`policy_slot`], the policy's); the packages a trial keeps; and what a preparation made
-    /// ready.
+    /// The generation that executes, and its policy package; the one a trial keeps; and what a
+    /// preparation made ready.
     generation: u64,
-    serving: Packages,
-    kept: Option<Packages>,
+    serving: PackageRevision,
+    kept: Option<PackageRevision>,
     prepared: Option<Prepared>,
     /// The graph options the executing generation's graphs are captured for, and those a trial
     /// of a generation of other options keeps, with the bounds they held the engine to.
@@ -450,10 +432,7 @@ impl MainProcess {
             })
             .context("starting the operations thread")?;
 
-        // The module set's kernels are candidates, every package installed for an operator; the
-        // kernels the first generation serves are those its start selected, added once it ends
-        // (`started`).
-        let serving = Packages::from([(policy_slot(), launch.modules.policy.clone())]);
+        let serving = launch.modules.policy.clone();
         let report_period = launch.engine_config.worker.report_period;
         let options = launch.engine_config.graph_options();
         Ok(Self {
@@ -844,7 +823,6 @@ impl MainProcess {
                 return self.fail(format!("the start failed: {reason}"), fault);
             }
         };
-        self.serving.extend(engine.kernels.clone());
         // Each worker states its device's fault as it finds one, at once for a fault found
         // during the start, and the control thread fails the epoch then.
         for (rank, worker) in engine.workers.iter().enumerate() {
@@ -1023,17 +1001,17 @@ impl MainProcess {
             }
         };
         let parts = match generation::named(prepare) {
-            Ok((packages, policy)) => self
+            Ok(policy) => self
                 .engine
                 .as_ref()
                 .and_then(|engine| Some((engine, engine.build.clone()?)))
-                .map(|(engine, build)| (engine, build, packages, policy))
+                .map(|(engine, build)| (engine, build, policy))
                 .ok_or_else(|| {
                     "this engine holds no Build Server to resolve modules at".to_owned()
                 }),
             Err(error) => Err(format!("{error:#}")),
         };
-        let (engine, build, _, policy) = match parts {
+        let (engine, build, policy) = match parts {
             Ok(parts) => parts,
             Err(reason) => {
                 lifecycle::prepare_ended(&mut self.update, generation);
@@ -1046,7 +1024,6 @@ impl MainProcess {
         let binding = Arc::clone(&engine.binding);
         let ceilings = engine.ceilings.limits;
         let budget = self.launch.engine_config.scheduler.policy_budget;
-        let serving = kernels_of(&self.serving);
         // A preparation whose shadow pass no running request reaches within the epoch's
         // comparison bound is abandoned, naming the operators it could not compare.
         let bound = self.launch.engine_config.worker.compare_timeout;
@@ -1119,35 +1096,29 @@ impl MainProcess {
                     return done(move |main| main.prepared(generation, Err(error)));
                 }
             }
-            let prepared = generation::kernels(
-                &workers,
-                &serving,
-                (generation, options.as_ref()),
-                &binding,
-                &room,
-            )
-            .and_then(|kernels| {
-                let (module, parameters) =
-                    generation::policy(&build.0, &policy, (&ceilings, &budget))?;
-                // The functions a generation of another deployment module changes are compared
-                // with what serves them now; every peer prepares the generation from its own
-                // daemon's command.
-                let changed = options
-                    .as_ref()
-                    .map(|options| options.compared.0.clone())
-                    .unwrap_or_default();
-                let uncompared =
-                    generation::compare(&shadows, &workers, &binding, generation, &changed, bound)?;
-                let mut packages = kernels;
-                packages.insert(policy_slot(), policy);
-                let prepared = Prepared {
-                    packages,
-                    module,
-                    parameters,
-                    shaped,
-                };
-                Ok((prepared, uncompared))
-            });
+            let prepared =
+                generation::kernels(&workers, (generation, options.as_ref()), &binding, &room)
+                    .and_then(|()| {
+                        let (module, parameters) =
+                            generation::policy(&build, &policy, (&ceilings, &budget))?;
+                        // The functions a generation of another deployment module changes are compared
+                        // with what serves them now; every peer prepares the generation from its own
+                        // daemon's command.
+                        let changed = options
+                            .as_ref()
+                            .map(|options| options.compared.0.clone())
+                            .unwrap_or_default();
+                        let uncompared = generation::compare(
+                            &shadows, &workers, &binding, generation, &changed, bound,
+                        )?;
+                        let prepared = Prepared {
+                            policy,
+                            module,
+                            parameters,
+                            shaped,
+                        };
+                        Ok((prepared, uncompared))
+                    });
             if let (Err(_), Some((on, devices, counters, streams))) = (&prepared, &sampling) {
                 let back = crate::profiling::pc_sampling::switch(devices, !on, (counters, streams));
                 if let Err(error) = back {
@@ -1303,14 +1274,14 @@ impl MainProcess {
         // A peer's ranks switch between the scheduler node's batches, on its frame: its own
         // daemon's command is acknowledged at once.
         let Prepared {
-            packages,
+            policy: package,
             module,
             parameters,
             shaped,
         } = prepared;
         let policy = (module, parameters);
         if engine.upstream.is_some() {
-            return self.switched(generation, (packages, shaped), Ok(()));
+            return self.switched(generation, (package, shaped), Ok(()));
         }
         let schedulers = engine.inboxes();
         let route = engine.groups.clone();
@@ -1334,14 +1305,14 @@ impl MainProcess {
                 &policy,
                 limits.as_ref().map(|(next, kept)| (next, kept)),
             );
-            done(move |main| main.switched(generation, (packages, shaped), switched))
+            done(move |main| main.switched(generation, (package, shaped), switched))
         }));
     }
 
     fn switched(
         &mut self,
         generation: u64,
-        (packages, shaped): (Packages, Option<Shaped>),
+        (package, shaped): (PackageRevision, Option<Shaped>),
         switched: Result<()>,
     ) {
         if let Err(error) = switched {
@@ -1352,7 +1323,7 @@ impl MainProcess {
             return self.discard(generation);
         }
 
-        self.kept = Some(std::mem::replace(&mut self.serving, packages));
+        self.kept = Some(std::mem::replace(&mut self.serving, package));
         self.generation = generation;
         // The engine holds its requests to the generation's graphs from its switch on, and
         // states them to its daemons.
@@ -1496,8 +1467,8 @@ impl MainProcess {
             );
         }
         // A switch that never took effect kept nothing, and nothing returns.
-        if let Some(packages) = self.kept.take() {
-            self.serving = packages;
+        if let Some(package) = self.kept.take() {
+            self.serving = package;
             self.generation = kept;
         }
         if let (Some((options, bounds)), Some(engine)) =
@@ -1863,37 +1834,15 @@ impl MainProcess {
         }));
     }
 
-    /// `MeasureRoom`: what a generation update to the command's kernel packages would take on
-    /// every rank's device beside the serving graphs, measured on a thread of its own, since the
-    /// Build Server selects the packages ([`generation::room`]); nothing is installed.
+    /// `MeasureRoom`: what a generation update that captures the graphs again (`recapture`) or
+    /// of the command's graph options would take on every rank's device beside the serving
+    /// graphs, measured on a thread of its own ([`generation::room`]); nothing is loaded.
     fn measure_room(&mut self, front: usize, measure: proto::request::wire::MeasureRoom) {
-        let named: Packages = measure
-            .kernels
-            .into_iter()
-            .map(|kernel| {
-                let slot = proto::module::ModuleSlot {
-                    op: kernel.op,
-                    key: kernel.key,
-                    part: kernel.part,
-                };
-                let package = proto::module::PackageRevision {
-                    backend: kernel.backend,
-                    revision: kernel.revision,
-                    arguments: toml::Table::new(),
-                };
-                (slot, package)
-            })
-            .collect();
-        let Some((engine, build)) = self
-            .engine
-            .as_ref()
-            .and_then(|engine| Some((engine, engine.build.clone()?)))
-        else {
+        let Some(engine) = self.engine.as_ref() else {
             return self.operated(front, measure.id, Err(starting()));
         };
         let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
-        let serving = kernels_of(&self.serving);
         let (id, recapture) = (measure.id, measure.recapture);
         let stated = measure
             .graphs
@@ -1920,25 +1869,19 @@ impl MainProcess {
             Err(error) => return self.operated(front, id, Err(error)),
         };
         self.work(Box::new(move || {
-            let rooms = generation::room(
-                &workers,
-                &build,
-                (&named, &serving),
-                &binding,
-                (recapture, options.as_ref()),
-            )
-            .map(|rooms| {
-                let devices = rooms
-                    .into_iter()
-                    .map(|room| wire::DeviceRoom {
-                        gpu: room.gpu.to_vec(),
-                        extra: room.extra,
-                        room: room.room,
-                        kv_units: room.kv_units,
-                    })
-                    .collect();
-                Some(wire::operated::Reports::Rooms(wire::Rooms { devices }))
-            });
+            let rooms =
+                generation::room(&workers, &binding, (recapture, options.as_ref())).map(|rooms| {
+                    let devices = rooms
+                        .into_iter()
+                        .map(|room| wire::DeviceRoom {
+                            gpu: room.gpu.to_vec(),
+                            extra: room.extra,
+                            room: room.room,
+                            kv_units: room.kv_units,
+                        })
+                        .collect();
+                    Some(wire::operated::Reports::Rooms(wire::Rooms { devices }))
+                });
             done(move |main| main.operated(front, id, rooms))
         }));
     }

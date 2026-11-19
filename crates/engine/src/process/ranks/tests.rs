@@ -1875,9 +1875,12 @@ fn a_dedicated_expert_rank_maps_no_kv_region() {
     let mut ranks = loaded(&launch);
     assert_eq!(ranks.len(), 2);
 
-    // Both members' profile runs exchange, and every exchange key they record states the
-    // multiprocessors the start states of their devices.
-    let stated = format!("_multiprocessors_{MULTIPROCESSORS}_");
+    // Both members' profile runs exchange, and every exchange module they reach is compiled for
+    // the multiprocessors the start states of their devices.
+    let stated = (
+        "multiprocessors",
+        compile::Value::Integer(i64::from(MULTIPROCESSORS)),
+    );
     for rank in &ranks {
         let exchanges: Vec<&String> = rank
             .keys
@@ -1890,10 +1893,15 @@ fn a_dedicated_expert_rank_maps_no_kv_region() {
             "rank {} records no exchange",
             rank.model_runner.rank()
         );
-        assert!(
-            exchanges.iter().all(|key| key.contains(&stated)),
-            "{exchanges:?}"
-        );
+        for entry in &exchanges {
+            // A launch entry is the path its call resolved to, its kernel's identity and the
+            // key of every module its launch reached (`ops::call`).
+            for word in entry.split(' ').skip(2) {
+                let module = compile::Key::parse(word).unwrap();
+                let request = ops::compute::request(&module).unwrap();
+                assert!(request.constants.contains(&stated), "{entry}");
+            }
+        }
     }
 
     let (mut head, pairs, open, opened) = opened_session(&server, &launch, &ranks);
@@ -2009,21 +2017,21 @@ fn a_host_numbers_its_text_ranks_by_their_places_in_the_deployment() {
 /// A model that keeps a recurrent state copies it between its request slots and the units of its
 /// state region with kernels whose keys carry the region's units (the units' rows are the
 /// checkpoint planes times the units), which the load's profile run, over the fewest units, does
-/// not name. Once the session numbers the state region, the rank's opening asks the Build Server,
-/// for the rank's device, for the kernels its state launches over that numbering that its
-/// generation lacks, and the rank's kernels name them. A dense model's cache launches no such
+/// not name. Once the session numbers the state region, the rank's opening resolves the kernels
+/// its state launches over that numbering that its generation lacks on the rank's device, and the
+/// rank's kernels name them. A dense model's cache launches no such
 /// kernel and asks for none.
 #[test]
 fn a_rank_opening_resolves_the_kernels_of_its_cache_over_its_region_s_units() {
     let fixtures = [
         (
             models::qwen3::family::HYBRID_FAMILY,
-            models::fixtures::qwen3_5_moe(),
+            models::fixtures::qwen3_5_moe_bf16(),
             true,
         ),
         (
             models::qwen3::family::FAMILY,
-            models::fixtures::qwen3_moe(),
+            models::fixtures::qwen3_moe_bf16(),
             false,
         ),
     ];
@@ -2060,7 +2068,7 @@ fn a_rank_opening_resolves_the_kernels_of_its_cache_over_its_region_s_units() {
         let asked: std::sync::Mutex<Vec<(platform::DeviceId, Keys)>> = Default::default();
         let resolve = |device: platform::DeviceId, keys: &Keys| -> anyhow::Result<Resolved> {
             asked.lock().unwrap().push((device, keys.clone()));
-            Ok((Vec::new(), Vec::new()))
+            Ok(Vec::new())
         };
         open_ranks(&mut ranks, &open, &opened, Some(&resolve)).unwrap();
 
@@ -2073,17 +2081,35 @@ fn a_rank_opening_resolves_the_kernels_of_its_cache_over_its_region_s_units() {
         );
         assert_eq!(units, 40 * loaded);
         assert_eq!(states, 40 * loaded_states);
-        let shape = |units: u32| {
-            format!(
-                "shape_{}x{}_",
-                u64::from(layout.checkpoint_planes()) * u64::from(units),
-                layout.plane_bytes
-            )
-        };
-        let copies = |keys: &Keys, units: u32| -> Vec<&'static str> {
+        // The shape of each module the calls of `keys` reach, as its constants state it: a
+        // launch entry names its modules' keys after its path and its kernel's identity
+        // (`ops::call`).
+        let shapes = |keys: &Keys| -> Vec<(&'static str, Vec<i64>)> {
             keys.iter()
-                .filter(|(_, key)| key.contains(&shape(units)))
-                .map(|(operator, _)| *operator)
+                .flat_map(|(operator, entry)| {
+                    entry.split(' ').skip(2).filter_map(move |word| {
+                        let module = compile::Key::parse(word).unwrap();
+                        let request = ops::compute::request(&module).unwrap();
+                        request
+                            .constants
+                            .into_iter()
+                            .find_map(|(name, value)| match value {
+                                compile::Value::List(extents) if name == "shape" => {
+                                    Some((*operator, extents))
+                                }
+                                _ => None,
+                            })
+                    })
+                })
+                .collect()
+        };
+        // The copies compiled for a field of the checkpoint planes of `units` units.
+        let rows = |units: u32| i64::from(layout.checkpoint_planes()) * i64::from(units);
+        let copies = |keys: &Keys, units: u32| -> Vec<(&'static str, i64)> {
+            shapes(keys)
+                .into_iter()
+                .filter(|(_, extents)| extents.first() == Some(&rows(units)))
+                .map(|(operator, extents)| (operator, extents.get(1).copied().unwrap_or(0)))
                 .collect()
         };
 
@@ -2097,11 +2123,17 @@ fn a_rank_opening_resolves_the_kernels_of_its_cache_over_its_region_s_units() {
         assert_eq!(asked.len(), 1, "{asked:?}");
         let (device, keys) = &asked[0];
         assert_eq!(*device, ranks[0].model_runner.devices()[0]);
-        assert_eq!(
-            copies(keys, states),
-            ["cache_block_scatter", "cache_block_snapshot"]
+        let numbered = copies(keys, states);
+        let operators: Vec<&str> = numbered.iter().map(|(operator, _)| *operator).collect();
+        assert_eq!(operators, ["cache_block_scatter", "cache_block_snapshot"]);
+        // No copy of the field over the units the load's profile run numbered is asked again.
+        let width = numbered[0].1;
+        assert!(
+            copies(keys, loaded_states)
+                .iter()
+                .all(|(_, columns)| *columns != width),
+            "{keys:?}"
         );
-        assert!(copies(keys, loaded_states).is_empty(), "{keys:?}");
         assert!(keys.is_subset(&ranks[0].keys));
         drop(cache);
         head.close().unwrap();
@@ -2391,19 +2423,6 @@ fn a_text_group_splits_its_model_along_one_axis_and_every_group_alike() {
     );
 }
 
-/// The key of the one launch of `operator` the profile runs of `ranks` name, the same on every
-/// rank.
-fn rank_key(ranks: &[LoadedRank], operator: &str) -> String {
-    let keys: std::collections::BTreeSet<&String> = ranks
-        .iter()
-        .flat_map(|rank| rank.keys.iter())
-        .filter(|(launched, _)| *launched == operator)
-        .map(|(_, key)| key)
-        .collect();
-    assert_eq!(keys.len(), 1, "{operator}: {keys:?}");
-    keys.into_iter().next().unwrap().clone()
-}
-
 /// A deployment of one scheduler's group of two tensor-parallel ranks over the fixture, with
 /// expert parallelism (`moe_config.expert_parallel`) when `expert_parallel` holds.
 fn tensor_group(expert_parallel: bool) -> EngineArgs {
@@ -2412,34 +2431,15 @@ fn tensor_group(expert_parallel: bool) -> EngineArgs {
     launch
 }
 
-/// With expert parallelism a scheduler's group of two tensor-parallel ranks shards the fixture's
-/// four experts over its ranks (`docs/expert_parallelism.md`): each rank's profile run names the
-/// routed products of two whole experts at the full eight intermediate columns and the sort of a
-/// window of two, where the same group without the flag holds every expert at half its width.
-/// Neither runs an exchange: every rank holds every token.
+/// A scheduler's group of two tensor-parallel ranks runs no exchange, with expert parallelism
+/// (`docs/expert_parallelism.md`) or without: every rank holds every token. Where its experts lie
+/// is the placement's ([`expert_parallelism_places_whole_experts_on_a_tensor_group_and_shares_them_in_a_union`]).
 #[test]
-fn a_tensor_group_with_expert_parallelism_runs_whole_experts_over_every_token() {
+fn a_tensor_group_runs_no_exchange_with_or_without_expert_parallelism() {
     for expert_parallel in [true, false] {
         let ranks = loaded(&tensor_group(expert_parallel));
         assert_eq!(ranks.len(), 2);
 
-        let (local, intermediate, experts) = if expert_parallel {
-            (2, 8, 2)
-        } else {
-            (4, 4, 4)
-        };
-        assert!(
-            rank_key(&ranks, "moe_sort").starts_with(&format!("experts_4_top_2_local_{local}_")),
-            "expert parallelism {expert_parallel}"
-        );
-        for operator in ["gather_gemm", "route_gemm"] {
-            assert!(
-                rank_key(&ranks, operator).starts_with(&format!(
-                    "hidden_16_intermediate_{intermediate}_experts_{experts}_top_2_"
-                )),
-                "{operator}, expert parallelism {expert_parallel}"
-            );
-        }
         assert!(
             ranks.iter().all(|rank| rank
                 .keys

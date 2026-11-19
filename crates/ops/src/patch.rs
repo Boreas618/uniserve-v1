@@ -23,7 +23,7 @@
 //! compiled module serves every request of every raster. `rows` — the packed row count — is the
 //! derived value `frames · height/2 · width/2`.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one mapping.
@@ -63,7 +63,7 @@ impl Args {
 /// The latent-to-rows mapping.
 pub struct Patch;
 
-impl Operator for Patch {
+impl Op for Patch {
     const NAME: &'static str = proto::module::operator::PATCH;
 
     type Args<'a> = Args;

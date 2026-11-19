@@ -12,7 +12,7 @@ use ops::abi::{self, MESSAGE};
 use ops::compute::{self, Arg, File, Source};
 use ops::moe::sort::{MoeSort, SortArgs};
 use ops::moe::{TILE, max_permuted_rows, max_tiles};
-use ops::{Error, Kernel, LaunchGrid, NativeCall, Operator, Registry, Result};
+use ops::{Error, Kernel, LaunchGrid, NativeCall, Op, Registry, Result};
 use tensor::DType;
 
 use super::{address, require_u32_vector, to_i64};

@@ -7,9 +7,9 @@
 //! - **Profile run.** At load the forward runs under a meta context: it launches nothing and
 //!   yields the bucket's launch table (operator, key and module path of every launch, in launch
 //!   order), the peak of the allocator region, the bytes of its host-to-device copies and the
-//!   most one paired call of it carves from a shadow region. The keys are what the engine
-//!   resolves kernels for, and the peaks and the shadow bytes are what a device's memory is
-//!   divided by.
+//!   most the twins of one compared call of it take from a shadow region. The keys name the
+//!   modules the engine compiles and loads, and the peaks and the shadow bytes are what a
+//!   device's memory is divided by.
 //! - **Rehearsal.** A kernel whose first use is host work a capture cannot record (a native
 //!   entry that builds its runner or allocates its workspace on first use) is first used by a
 //!   rehearsal ([`Graphs::rehearse`]): the forward runs eagerly over idle inputs, under a
@@ -63,9 +63,9 @@
 //! ([`Graphs::stamp`]). The replaced graphs stay until the trial is committed, and serve again
 //! after a rollback.
 //!
-//! Before the switch, each operator whose kernel changed runs a paired forward
-//! ([`Graphs::shadow`]): the new kernel beside the one it replaces on the same inputs, compared
-//! under the operator's tolerance.
+//! Before the switch, a generation that changes functions runs a paired forward
+//! ([`Graphs::compare`]): every call of a changed function is computed by both sides on the same
+//! inputs, compared within the update's tolerance (`specs/design.md` §5.4).
 //!
 //! ## Without a device
 //!
@@ -107,7 +107,7 @@ use crate::worker::{Error, Result};
 type Table = Vec<(&'static str, String, String)>;
 
 /// A launch table as a context records it (`ops::Context::record_launches`): each launch with
-/// the bytes a paired launch of it carves from a shadow region (`ops::Call::shadow_bytes`).
+/// the bytes the twins of a compared call of it take from a shadow region (`ops::call`).
 type Recorded = Vec<(&'static str, String, String, u64)>;
 
 /// Input copies: `(offset in a slot's values, device address, bytes)` per copy, in the order the
@@ -678,38 +678,6 @@ impl Graphs {
         self.state.borrow_mut().stamp = Some(kernels);
     }
 
-    /// The operators the generation being prepared launches with another kernel than the
-    /// serving one under the same key in `bucket`'s graph, in launch order, each once: what a
-    /// paired forward of the bucket compares ([`Graphs::shadow`]). A key only one of the two
-    /// generations holds has no pair. Empty when no generation is being prepared.
-    pub(crate) fn replaced(&self, bucket: &Bucket) -> Vec<&'static str> {
-        let state = self.state.borrow();
-        let Update::Preparing { next, .. } = &state.update else {
-            return Vec::new();
-        };
-        let Some((_, graph)) = state.served(bucket) else {
-            return Vec::new();
-        };
-
-        let mut operators = Vec::new();
-        for (operator, key, _) in &graph.table {
-            let (held, new) = (
-                state.serving.images(operator, key),
-                next.images(operator, key),
-            );
-            let replaced = !held.is_empty()
-                && !new.is_empty()
-                && held
-                    .iter()
-                    .zip(&new)
-                    .any(|(held, new)| !Arc::ptr_eq(held, new));
-            if replaced && !operators.contains(operator) {
-                operators.push(*operator);
-            }
-        }
-        operators
-    }
-
     /// The group of the runner's partitioned forwards: this rank is member `rank` of `ranks`,
     /// and collectives are issued through `group`. The meta contexts take the split alone.
     ///
@@ -863,15 +831,15 @@ impl Graphs {
 
     /// The bytes of the shadow region the paired forwards of the profiled buckets need: the most
     /// one launch of any profiled forward carves from it, its outputs and the operands it writes
-    /// in place (`ops::Call::shadow_bytes`), and `cache_writes` beside that.
+    /// in place (`ops::call`), and `cache_writes` beside that.
     ///
     /// A paired forward compares each paired call as soon as both kernels ran it, so the region
-    /// holds one call's twins at a time ([`Graphs::shadow`]). A paired call is a call of the
+    /// holds one call's twins at a time ([`Graphs::compare`]). A paired call is a call of the
     /// profiled forward over other cache pages: `cache_writes` is what a cache write of a
     /// paired forward writes in place beyond what the profiled forward's did, the scratch pages'
     /// planes of one layer (the runner states it), zero for a runner whose paired forwards write
     /// no other pages. A call that needs more compares nothing, and its batch is reported
-    /// uncompared ([`Graphs::shadow`]).
+    /// uncompared ([`Graphs::compare`]).
     pub fn shadow_peak(&self, cache_writes: u64) -> u64 {
         let call = self
             .state
@@ -998,8 +966,8 @@ impl Graphs {
     /// Prepares, in place of inputs, a paired forward of `bucket` that is not run, for
     /// `reason`: its runner cannot compute the shadow batch it was given without writing what a
     /// serving request reads (its rows need more scratch pages than its set holds). The paired
-    /// forward [`Graphs::shadow`] then issues for the bucket runs nothing, and
-    /// [`Graphs::uncompared`] names its operator with the reason.
+    /// forward [`Graphs::compare`] then issues for the bucket runs nothing, and
+    /// [`Graphs::uncompared`] names the bucket with the reason.
     pub(crate) fn unpaired(&self, bucket: &Bucket, reason: String) {
         self.state.borrow_mut().prepared = Some(Prepared::Unpaired(*bucket, reason));
     }
@@ -1516,7 +1484,7 @@ impl Graphs {
     /// generation captures the runner's graphs for another shape of it (`Runner::reshape`): no
     /// bucket of these graphs is examined, since the shape's graphs are captured for graphs of
     /// their own ([`Graphs::over`]), and a paired forward of a bucket of these graphs compares
-    /// each kernel the generation replaces with the serving one ([`Graphs::shadow`]). The
+    /// each function the generation changes with the serving one ([`Graphs::compare`]). The
     /// preparation ends with [`Graphs::rollback`] of `next`, at the switch to the shape as when
     /// the generation is given back. Beginning runs no forward.
     ///
@@ -1633,8 +1601,8 @@ impl Graphs {
         Ok(())
     }
 
-    /// Gives these graphs the region the shadow outputs of paired calls are written in:
-    /// device memory of the scratch pool, which no serving forward reads.
+    /// Gives these graphs the region the twins of compared calls are written in: device memory
+    /// of the scratch pool, which no serving forward reads.
     ///
     /// # Errors
     ///
@@ -1644,90 +1612,6 @@ impl Graphs {
 
         self.state.borrow_mut().shadow = Some(Shadow::new(device, twins));
         Ok(())
-    }
-
-    /// Runs the step [`Graphs::prepare_inputs`] prepared for `bucket` as a paired forward of
-    /// `operator`: an eager forward under the generation being prepared in which every call of
-    /// the operator whose kernel changed is launched with both generations' kernels over the
-    /// same inputs, the serving kernel writing the outputs the forward continues on. The pairs
-    /// are compared within each call's tolerance, and the elements compared are returned;
-    /// `None` when the batch compared no pair, which is then no evidence for the operator.
-    ///
-    /// The runner prepares the inputs of a paired forward so that it writes no state a serving
-    /// request reads. A paired forward it prepared none for ([`Graphs::unpaired`]) runs
-    /// nothing and compares nothing: the operator is named in [`Graphs::uncompared`] with the
-    /// runner's reason, and `None` is returned. So is one a call of which needs more than the
-    /// shadow region ([`Graphs::shadow_peak`]). Each paired call is compared as both kernels
-    /// ran it, so the region holds one call's twins at a time.
-    ///
-    /// # Errors
-    ///
-    /// When no generation is being prepared, no step was prepared for `bucket`, no shadow region
-    /// was given, these graphs hold no device, the forward fails, or a pair differs beyond its
-    /// tolerance.
-    pub fn shadow(
-        &self,
-        runner: &dyn Forward,
-        bucket: &Bucket,
-        operator: &'static str,
-    ) -> Result<Option<u64>> {
-        if !matches!(self.state.borrow().update, Update::Preparing { .. }) {
-            return Err(Error::State("no generation is being prepared"));
-        }
-        let slot = match self.take_step(bucket)? {
-            Prepared::Inputs(_, slot, _) => slot,
-            Prepared::Unpaired(_, reason) => {
-                self.state
-                    .borrow_mut()
-                    .uncompared
-                    .push(format!("`{operator}` in bucket {bucket}: {reason}"));
-                return Ok(None);
-            }
-        };
-
-        let cuda = self.cuda()?;
-        let (serving, next, pairing) = {
-            let state = self.state.borrow();
-            let Update::Preparing { next, .. } = &state.update else {
-                return Err(Error::State("no generation is being prepared"));
-            };
-            let shadow = state
-                .shadow
-                .as_ref()
-                .ok_or(Error::State("the graphs were given no shadow region"))?;
-
-            let serving = Arc::clone(&state.serving);
-            let pairing = shadow.pairing(operator, Arc::clone(&serving));
-            (serving, Arc::clone(next), pairing)
-        };
-
-        self.with_buffer(|buffer| {
-            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), self.inputs, &[])
-        })?;
-        self.lend_values(&cuda.launching, slot)?;
-
-        // A paired forward runs a batch the runner served already, so it counts no expert's
-        // tokens again.
-        let load = cuda.launching.expert_load();
-        cuda.launching.set_expert_load(None);
-        cuda.launching.set_kernels(next);
-        cuda.launching.set_route(Some(
-            Arc::clone(&pairing) as Arc<dyn ops::Route + Send + Sync>
-        ));
-        cuda.launching.reset();
-        let outputs = {
-            let _guard = cuda.launching.enter();
-            runner.forward(bucket)
-        };
-        cuda.launching.set_route(None);
-        cuda.launching.set_kernels(serving);
-        cuda.launching.set_expert_load(load);
-
-        self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
-        cuda.done.record(&cuda.stream)?;
-        outputs?;
-
-        Shadow::finish(&pairing, &mut self.state.borrow_mut().uncompared)
     }
 
     /// Runs the step [`Graphs::prepare_inputs`] prepared for `bucket` as a paired forward of
@@ -1749,10 +1633,9 @@ impl Graphs {
         let slot = match self.take_step(bucket)? {
             Prepared::Inputs(_, slot, _) => slot,
             Prepared::Unpaired(_, reason) => {
-                self.state
-                    .borrow_mut()
-                    .uncompared
-                    .push(format!("the changed functions in bucket {bucket}: {reason}"));
+                self.state.borrow_mut().uncompared.push(format!(
+                    "the changed functions in bucket {bucket}: {reason}"
+                ));
                 return Ok(None);
             }
         };

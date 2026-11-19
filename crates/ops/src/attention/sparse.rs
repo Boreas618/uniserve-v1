@@ -35,7 +35,7 @@
 //! strides it is given, so a fused K/V projection that writes both into one allocation needs no
 //! copy.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one block-sparse attention call.
@@ -68,7 +68,7 @@ pub struct SparseArgs {
 /// Block-sparse attention over selected key blocks.
 pub struct SparseAttention;
 
-impl Operator for SparseAttention {
+impl Op for SparseAttention {
     const NAME: &'static str = proto::module::operator::SPARSE_ATTENTION;
 
     type Args<'a> = SparseArgs;

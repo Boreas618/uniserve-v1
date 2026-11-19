@@ -2,19 +2,20 @@
 //! the jobs that make the next generation of kernel and policy modules ready beside the serving
 //! one, switch to it at one batch boundary, and end its trial in a commit or a rollback.
 //!
-//! The engine numbers its generations and keeps the packages each was built from; the workers
-//! hold each device's generation of kernels (`ops::Generation`): the one that serves and, during
-//! an update, the one prepared beside it or kept through the trial, with the graphs of each. The
+//! The engine numbers its generations and keeps the policy package each runs; the workers hold
+//! each device's generation of kernels (`ops::Generation`): the one that serves and, during an
+//! update, the one prepared beside it or kept through the trial, with the graphs of each. The
 //! schedulers hold the policy's instance, and the one a switch replaced until the commit.
 //!
-//! - **Prepare**: [`named`] reads the packages the daemon's `Prepare` names; [`kernels`] selects
-//!   and installs the kernels of every key the devices launch and has every worker hand the
-//!   buckets whose kernels changed to its capture thread, which captures them while the worker
-//!   serves; [`policy`] resolves the policy package and
+//! - **Prepare**: [`named`] reads the policy package the daemon's `Prepare` names; [`kernels`]
+//!   compiles and loads the modules the generation's launch tables name that the serving one
+//!   lacks and has every worker hand the buckets whose kernels changed to its capture thread,
+//!   which captures them while the worker serves; [`policy`] resolves the policy package and
 //!   instantiates it once against the ceilings, so that a policy that faults fails the
-//!   preparation and not the switch; [`compare`] compares each changed kernel with the serving one
-//!   on the batches the schedulers serve ([`shadow`]) and collects what no rank could compare.
-//!   Serving is untouched, and [`discard`] gives back what a preparation built.
+//!   preparation and not the switch; [`compare`] computes every call of a function the
+//!   generation changes by both sides on the batches the schedulers serve ([`shadow`]) and
+//!   collects what no rank could compare. Serving is untouched, and [`discard`] gives back what
+//!   a preparation built.
 //! - **Switch**: [`switch`]: the policy and the batches' stamps at one boundary of every
 //!   scheduler, then each bucket of the kernels as soon as every rank installed it, then the
 //!   kernels whole; the trial begins once the last bucket switched.
@@ -23,8 +24,8 @@
 //!
 //! A generation of other graph options (`proto::config::GraphOptions`: the bucket catalog, the
 //! candidates, the drafts) shapes the runners otherwise: [`kernels`] measures every runner's
-//! shape under them (`Worker::measure`), selects and installs the kernels their buckets launch
-//! with the serving ones, makes the room their graphs and storage take beside what serves, maps
+//! shape under them (`Worker::measure`), compiles and loads the modules their buckets launch
+//! beside the serving ones, makes the room their graphs and storage take beside what serves, maps
 //! a region for a shape whose peak the runner's region does not hold, lays out the recurrent state
 //! of a shape whose options lay it out otherwise beside the serving one
 //! (`WeightBinding::open_states`), and has every worker prepare the shapes, whose every bucket its
@@ -35,7 +36,7 @@
 //!
 //! The ranks of the epoch's peers switch, commit and roll back with this process's, in the order
 //! of every group's jobs, through the node's route (`Route::switch`); each peer prepares from its
-//! own daemon's command and its own host's Build Server, and a shadow pass waits for every
+//! own daemon's command, and a shadow pass waits for every
 //! peer's preparation before its shadow batches reach them (`WeightBinding::prepared`); what a
 //! peer's ranks could not compare is asked once the pass ended, so it covers the shadow batches
 //! that reached them (`WeightBinding::uncompared_by_peers`).
@@ -46,10 +47,10 @@ use std::time::{Duration, Instant};
 
 use crate::worker::completion::{Outcome, Submission};
 use anyhow::{Context as _, Result, anyhow, bail};
-use build_server::{Client, Target};
+use build_server::Client;
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use proto::config::PolicyBudget;
-use proto::module::{PackageRevision, Packages};
+use proto::module::PackageRevision;
 use scheduling::limits::{Limits, Parameters};
 use scheduling::view::Snapshot;
 use service::lock;
@@ -61,30 +62,21 @@ use crate::worker::{Measured, Reshape, Worker};
 
 use super::operations::{ask, at_boundary, every, stopped};
 use crate::executor::{Route, Shadow};
-use crate::modules::load::{self, select};
-use crate::modules::select::replaced_operators;
+use crate::modules::load;
 use crate::process::binding::{UpdateRoom, WeightBinding};
 use crate::scheduler::Message;
 use crate::scheduler::policy::Policy;
 
-/// The packages the daemon's `Prepare` names: each operator's package under its slot, and the
-/// scheduling policy's package, each argument with the type the configuration gave it
-/// (`proto::module`'s wire form). It carries no module's bytes, which the Build Server resolves.
+/// The scheduling policy's package the daemon's `Prepare` names, each argument with the type the
+/// configuration gave it (`proto::module`'s wire form). It carries no module's bytes, which the
+/// Build Server resolves.
 ///
 /// # Errors
 ///
-/// A kernel or the policy that names no package, a phase that is no phase kind, or an argument
-/// that states no value.
-pub(crate) fn named(prepare: proto::process::Prepare) -> Result<(Packages, PackageRevision)> {
-    let packages = prepare
-        .kernels
-        .into_iter()
-        .map(proto::module::kernel_of)
-        .collect::<std::result::Result<Packages, _>>()
-        .context("the preparation's kernels")?;
+/// A preparation that names no policy, or an argument that states no value.
+pub(crate) fn named(prepare: proto::process::Prepare) -> Result<PackageRevision> {
     let policy = prepare.policy.context("the preparation names no policy")?;
-    let policy = PackageRevision::try_from(policy).context("the preparation's policy")?;
-    Ok((packages, policy))
+    PackageRevision::try_from(policy).context("the preparation's policy")
 }
 
 /// Each worker's runners' shapes under a generation's graph options, in the workers' order
@@ -106,44 +98,41 @@ pub(crate) struct Options {
     pub(crate) compared: (Vec<String>, f32),
 }
 
-/// Makes generation `generation` of kernels ready beside the serving one on every worker and
-/// returns the packages it is built from (`Prepare`, `specs/updates.md` §3.1).
+/// Makes generation `generation` of kernels ready beside the serving one on every worker
+/// (`Prepare`, `specs/updates.md` §3.1).
 ///
-/// Every descriptor key the devices launch is asked of the Build Server once, with the packages
-/// the daemon names (`named`), and the server selects the package of each key. The operators
-/// whose selected packages differ from `serving`'s (the packages the serving generation was built
-/// from) are installed on every device, in its own context; every other operator keeps its
-/// kernels, and with them the graphs that launch them. Each worker then begins the device's
-/// generation beside the serving one and hands its buckets to its capture thread, which
-/// captures again those whose kernels changed while the worker serves ([`Worker::prepare`]);
-/// this returns once every worker began. A worker of no device installs nothing. When no
-/// operator's package changed, the generation changes no kernel: no worker prepares anything,
-/// and the generation's switch takes no graph.
+/// Every call a launch table of the devices names the modules its kernel reached (`ops::call`):
+/// those a device's serving generation lacks are compiled through the compile cache and loaded on
+/// the device, in its own context, and every module the serving generation holds stays the same
+/// loaded image, with the graphs that launch it. Each worker then begins the device's generation
+/// beside the serving one and hands its buckets to its capture thread, which captures again those
+/// whose kernels changed while the worker serves ([`Worker::prepare`]); this returns once every
+/// worker began. A worker of no device loads nothing. When the generation lacks no module, places
+/// the probes where the serving one does and shapes no runner otherwise, it changes no kernel: no
+/// worker prepares anything, and the generation's switch takes no graph.
 ///
 /// With `options`, the generation's graph options where they differ from the serving ones, every
-/// runner they shape is measured under them first ([`Worker::measure`]): the kernels its buckets
-/// launch join the keys asked of the Build Server, an operator that launches under a key the
-/// serving generation holds no kernel for is installed again with all of its keys, and every
-/// worker prepares its runners' shapes, whose every bucket is captured ([`Worker::prepare`]). A
-/// shape whose region's peak the runner's region does not hold computes in a region of its own,
-/// which `binding` maps for the generation once the room is made.
+/// runner they shape is measured under them first ([`Worker::measure`]): the modules its buckets
+/// launch join the ones loaded, and every worker prepares its runners' shapes, whose every bucket
+/// is captured ([`Worker::prepare`]). A shape whose region's peak the runner's region does not
+/// hold computes in a region of its own, which `binding` maps for the generation once the room is
+/// made.
 ///
-/// Before any worker begins, `room` is given the operators whose kernels change and the
-/// measured shapes, so the device memory the update takes beside the serving graphs is made
+/// Before any worker begins, `room` is given the operators whose graphs are captured again and
+/// the measured shapes, so the device memory the update takes beside the serving graphs is made
 /// ([`update_room`]).
 ///
 /// # Errors
 ///
-/// The Build Server's refusal, options a runner cannot serve in place, an install that failed,
-/// the room or a region that could not be made, or a device that did not prepare the generation:
-/// what was prepared is given back on every device, and serving is untouched.
+/// Options a runner cannot serve in place, a module that does not compile or load, the room or
+/// a region that could not be made, or a device that did not prepare the generation: what was
+/// prepared is given back on every device, and serving is untouched.
 pub(crate) fn kernels(
     workers: &[Arc<Worker>],
-    serving: &Packages,
     (generation, options): (u64, Option<&Options>),
     binding: &WeightBinding,
     room: &dyn Fn(&BTreeSet<String>, &Shapes) -> Result<()>,
-) -> Result<Packages> {
+) -> Result<()> {
     // A region of a generation before this one that a peer's process could not give back as its
     // rollback was told, since its ranks still addressed it, is given back now.
     binding
@@ -153,7 +142,7 @@ pub(crate) fn kernels(
         .release_models_before(generation)
         .context("giving back the models of earlier generations")?;
     let held = serving_kernels(workers)?;
-    let serving_keys = launched_keys(&held);
+    let serving_keys = launched_keys(workers)?;
     let shapes = match options {
         Some(options) => measure(workers, binding, &options.runners)?,
         None => Shapes::new(),
@@ -179,7 +168,6 @@ pub(crate) fn kernels(
             }
         }
     }
-    let replaced: BTreeSet<String> = BTreeSet::new();
     // A generation that places the probes elsewhere captures every bucket again, whatever
     // kernels it replaces.
     let moved = held.first().is_some_and(|serving| {
@@ -190,13 +178,11 @@ pub(crate) fn kernels(
         .iter()
         .any(|kernels| wanted.iter().any(|key| kernels.module(key).is_none()));
     if !missing && !moved && !reshaping {
-        return Ok(serving.clone());
+        return Ok(());
     }
-    let recaptured: BTreeSet<String> = if moved || reshaping {
-        keys.keys().cloned().collect()
-    } else {
-        replaced.clone()
-    };
+    // A generation that places the probes elsewhere or shapes the runners otherwise captures
+    // every graph again; one that only adds modules captures the buckets that launch them.
+    let recaptured: BTreeSet<String> = keys.keys().cloned().collect();
 
     // Every device's modules are loaded, each in its own context, before any worker is given
     // its generation, so a failed load leaves nothing to give back.
@@ -243,7 +229,7 @@ pub(crate) fn kernels(
         .zip(installed)
         .zip(workers.iter().zip(reshapes))
         .map(|((kernels, modules), (worker, reshape))| {
-            let next = kernels.replace(generation, []).with_modules(modules);
+            let next = kernels.next(generation).with_modules(modules);
             worker.prepare(Arc::new(next), reshape)
         })
         .collect();
@@ -253,10 +239,7 @@ pub(crate) fn kernels(
         }
         return Err(failure);
     }
-
-    // The kernels' packages are the registry's, which a generation keeps: what serves after the
-    // switch is what serves now.
-    Ok(serving.clone())
+    Ok(())
 }
 
 /// Every worker's runners' shapes under `options`, in the workers' order ([`Worker::measure`]).
@@ -383,61 +366,59 @@ fn regions(
     Ok(reshapes)
 }
 
-/// Every descriptor key the devices' forwards launch, by operator: the keys of the generations
-/// `held` serve. A kernel update changes implementations and keeps the keys; a generation of
-/// other graph options adds its shapes' keys ([`shaped_keys`]).
-fn launched_keys(held: &[Arc<ops::Generation>]) -> BTreeMap<String, BTreeSet<String>> {
+/// Every launch entry the devices' forwards launch, by operator: the entries of every profiled
+/// bucket of every runner of `workers` (`Graphs::keys`). A generation of other graph options adds
+/// its shapes' entries ([`shaped_keys`]).
+///
+/// # Errors
+///
+/// A worker that closed.
+fn launched_keys(workers: &[Arc<Worker>]) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for kernels in held {
-        for (operator, key, _) in kernels.iter() {
-            keys.entry(operator.to_owned())
-                .or_default()
-                .insert(key.to_owned());
+    for worker in workers {
+        let launched = worker.call("reading the kernels the rank launches", |runners| {
+            Ok(runners
+                .iter()
+                .flat_map(|runner| runner.graphs().keys())
+                .collect::<Vec<_>>())
+        })?;
+        for (operator, key) in launched {
+            keys.entry(operator.to_owned()).or_default().insert(key);
         }
     }
-    keys
+    Ok(keys)
 }
 
-/// What a generation update to the packages `named` would take on every rank's device, this
-/// process's ranks then every peer's ([`update_room`]), measured without installing anything:
-/// the Build Server selects the packages of every key the devices launch as the update's
-/// preparation would ([`kernels`]), and the operators whose packages differ from `serving`'s
-/// are those whose graphs it captures again; with `recapture`, a generation that places the
-/// probes elsewhere, every graph is; with `options`, the generation's graph options where they
-/// differ from the serving ones, so are the graphs of every shape they give the runners, beside
-/// the storage and the regions those take ([`kernels`]). None when it replaces no operator and
+/// What a generation update would take on every rank's device, this process's ranks then every
+/// peer's ([`update_room`]), measured without loading anything: with `recapture`, a generation that
+/// places the probes elsewhere, every graph is captured again; with `options`, the generation's
+/// graph options where they differ from the serving ones, so are the graphs of every shape they
+/// give the runners, beside the storage and the regions those take ([`kernels`]). None when it
 /// captures nothing again. What a validation of a change reports before the change begins
 /// (`MeasureRoom`).
 ///
 /// # Errors
 ///
-/// The Build Server's refusal, options a runner cannot serve in place, a worker that closed, or
-/// a rank's quota or device that cannot be read, here or on a peer.
+/// Options a runner cannot serve in place, a worker that closed, or a rank's quota or device that
+/// cannot be read, here or on a peer.
 pub(crate) fn room(
     workers: &[Arc<Worker>],
-    build: &(Arc<Mutex<Client>>, Vec<Target>),
-    (named, serving): (&Packages, &Packages),
     binding: &WeightBinding,
     (recapture, options): (bool, Option<&Options>),
 ) -> Result<Vec<UpdateRoom>> {
-    let (client, targets) = build;
-    let keys = launched_keys(&serving_kernels(workers)?);
     let shapes = match options {
         Some(options) => measure(workers, binding, &options.runners)?,
         None => Shapes::new(),
     };
-    let stated = options.map(|options| &options.stated);
-    if recapture || shapes.iter().flatten().any(Option::is_some) {
-        let every: BTreeSet<String> = shaped_keys(&keys, &shapes).keys().cloned().collect();
-        return update_room(workers, binding, &every, (&shapes, stated));
-    }
-    let (selected, _) = select(&mut lock(client), targets, named, &keys)
-        .context("selecting the generation's packages at the Build Server")?;
-    let replaced = replaced_operators(&selected, serving);
-    if replaced.is_empty() {
+    if !recapture && !shapes.iter().flatten().any(Option::is_some) {
         return Ok(Vec::new());
     }
-    update_room(workers, binding, &replaced, (&shapes, stated))
+    let stated = options.map(|options| &options.stated);
+    let every: BTreeSet<String> = shaped_keys(&launched_keys(workers)?, &shapes)
+        .keys()
+        .cloned()
+        .collect();
+    update_room(workers, binding, &every, (&shapes, stated))
 }
 
 /// The generation of kernels each worker's device serves, in the workers' order: what the
@@ -494,12 +475,12 @@ pub(crate) fn policy(
     Ok((module, parameters))
 }
 
-/// Compares the kernels of generation `generation` that changed (`changed`, the operators whose
-/// package changed) with the serving ones on every rank, this process's and its peers': waits
-/// until every peer's own preparation of the generation ended, runs the shadow pass when an
-/// operator changed ([`shadow`]), and returns what the ranks could not compare once the pass
-/// ended, this process's workers' then every peer's in rank order, without repeats. Nothing is
-/// uncompared when no operator changed.
+/// Compares the functions generation `generation` changes (`changed`, the paths their kernels are
+/// registered at) with the serving ones on every rank, this process's and its peers': waits until
+/// every peer's own preparation of the generation ended, runs the shadow pass when a function
+/// changed ([`shadow`]), and returns what the ranks could not compare once the pass ended, this
+/// process's workers' then every peer's in rank order, without repeats. Nothing is uncompared
+/// when no function changed.
 ///
 /// # Errors
 ///
@@ -543,20 +524,21 @@ pub(crate) fn uncompared(workers: &[Arc<Worker>]) -> Vec<String> {
     uncompared
 }
 
-/// Compares each changed kernel of generation `generation`, which every rank has prepared, with
-/// the serving one on the batches the schedulers serve: a pass of every scheduler's
-/// [`Shadow`] runs each batch of a group and shape it has not shadowed as a shadow batch of the
-/// generation, whose paired forwards compare the pairs within their tolerances. What a rank could
-/// not compare its worker states once the pass ended ([`uncompared`]).
+/// Compares each changed function of generation `generation`, which every rank has prepared, with
+/// the serving one on the batches the schedulers serve: a pass of every scheduler's [`Shadow`]
+/// runs each batch of a group and shape it has not shadowed as a shadow batch of the generation,
+/// whose paired forward computes every call of a changed function by both sides and compares
+/// them within the update's tolerance. What a rank could not compare its worker states once the
+/// pass ended ([`uncompared`]).
 ///
 /// A pass answers once a batch of its scheduler ran, so an engine whose running requests run no
 /// step within `bound` (`worker_config.compare_timeout`) compares nothing: the update is
-/// abandoned, naming the operators that changed (`changed`), rather than passed without the
+/// abandoned, naming the functions that changed (`changed`), rather than passed without the
 /// comparison.
 ///
 /// # Errors
 ///
-/// A pair beyond its tolerance, a shadow batch that failed, or a pass not answered within
+/// A call beyond the tolerance, a shadow batch that failed, or a pass not answered within
 /// `bound`; every pass is ended then.
 pub(crate) fn shadow(
     shadows: &[Arc<Mutex<Shadow>>],
@@ -578,7 +560,7 @@ pub(crate) fn shadow(
             Ok(Ok(())) => continue,
             Ok(Err(error)) => anyhow!("scheduler {index}: {error}"),
             Err(RecvTimeoutError::Timeout) => anyhow!(
-                "the shadow pass of the changed operators ({}) waited {}s: no running request \
+                "the shadow pass of the changed functions ({}) waited {}s: no running request \
                  ran a step on scheduler {index}, so nothing was compared, and the update is \
                  abandoned rather than passed without the comparison",
                 changed.join(", "),

@@ -4,7 +4,7 @@
 //! method here is the launch of one generic primitive operator of `ops` with an output from the
 //! allocator of the thread's context:
 //!
-//! | Primitive | Operator |
+//! | Primitive | Op |
 //! | --- | --- |
 //! | `unary`, `affine`, `powf`, `elu` | `elementwise_unary` |
 //! | `binary`, `cmp` | `elementwise_binary` |
@@ -63,7 +63,7 @@ use crate::fill::Fill;
 use crate::gemm::{Gemm, WeightOrder};
 use crate::index::Index;
 use crate::reduce::Reduce;
-use crate::{Operand, Operator, call, cast, conv, copy_strided, gemm, index, reduce};
+use crate::{Op, Operand, call, cast, conv, copy_strided, gemm, index, reduce};
 use tensor::backend::{BackendDevice, BackendStorage};
 use tensor::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvTranspose2D};
 use tensor::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};

@@ -10,7 +10,6 @@ use std::sync::Arc;
 use crate::batch::{Batch, BatchId, Columns, Extent, MediaRow, Phase, Shape, Variant};
 use nn::vae::TemporalClips;
 use nn::{Clip, Decoder, LatentShape, PixelNorm, Splice, Splicer};
-use ops::Generation;
 use platform::PitchedBatch;
 use proto::module::operator::{PCM_INTERLEAVE, RGB_BYTES};
 use proto::request::RequestId;
@@ -205,7 +204,7 @@ fn decoder(
             timelines: vec![timeline],
             round,
         },
-        Graphs::meta(Arc::new(Generation::new(0, [])), 0),
+        Graphs::meta(Arc::new(crate::modules::kernels::generation(0)), 0),
         (None, None),
         memory,
     )

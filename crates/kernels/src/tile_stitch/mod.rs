@@ -2,7 +2,7 @@
 
 use ops::compute::{self, Arg, File, Source, Value};
 use ops::tile_stitch::{Args, TABLE_WIDTH, TileStitch};
-use ops::{Error, Kernel, LaunchGrid, Operator, Registry, Result};
+use ops::{Error, Kernel, LaunchGrid, Op, Registry, Result};
 use tensor::DType;
 
 use crate::raster::{row_strides, word};

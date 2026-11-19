@@ -28,7 +28,7 @@
 //! Splitting the two writes is what keeps the scale out of the scatter that does not need one:
 //! `kv_write` has no scale operand, and two implementations of it agree bit for bit.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of `kv_write`.
@@ -60,7 +60,7 @@ pub struct Args {
 /// Scatter of the current tokens into the paged cache.
 pub struct KvWrite;
 
-impl Operator for KvWrite {
+impl Op for KvWrite {
     const NAME: &'static str = proto::module::operator::KV_WRITE;
 
     type Args<'a> = Args;
@@ -109,7 +109,7 @@ pub struct ScaledWriteArgs {
 /// The cache's element type is E4M3 by the layout every reader agrees on.
 pub struct KvWriteScaled;
 
-impl Operator for KvWriteScaled {
+impl Op for KvWriteScaled {
     const NAME: &'static str = proto::module::operator::KV_WRITE_SCALED;
 
     type Args<'a> = ScaledWriteArgs;

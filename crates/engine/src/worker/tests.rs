@@ -13,7 +13,7 @@ use crate::batch::{
 };
 use crossbeam_channel::{Receiver, Sender};
 use nn::functional::{embedding, rms_norm};
-use ops::{Generation, KernelEntry};
+use ops::Generation;
 use proto::request::RequestId;
 use storage::QueuePair;
 use storage::runtime::{self, Completion, GroupId, OwnerId, Request, Run, Tier};
@@ -306,39 +306,33 @@ fn completed(token: u64) -> CallOutput {
     }
 }
 
-/// Generation 1, holding a kernel for every key a profile run of the test runner states.
-fn serving() -> Arc<Generation> {
+/// The launch entries a profile run of the test runner states.
+fn profiled_keys() -> std::collections::BTreeSet<(&'static str, String)> {
     let profiled = LoggingRunner::new(
         "profiled",
         Phase::Decode,
-        Arc::new(Generation::new(0, [])),
+        Arc::new(crate::modules::kernels::generation(0)),
         &Log::default(),
     );
     profiled.graphs.profile_run(&profiled).unwrap();
-    let kernel = unlaunched_kernel();
-
-    Arc::new(Generation::new(
-        1,
-        profiled
-            .graphs
-            .keys()
-            .into_iter()
-            .map(|(operator, key)| KernelEntry::keyed(operator, key, Arc::clone(&kernel))),
-    ))
+    profiled.graphs.keys()
 }
 
-/// The generation `number` after `serving` in which every kernel of `operator` is another one.
-fn replacing(serving: &Generation, number: u64, operator: &'static str) -> Arc<Generation> {
+/// Generation 1, holding a kernel for every module a profile run of the test runner names.
+fn serving() -> Arc<Generation> {
     let kernel = unlaunched_kernel();
-    let keys: Vec<String> = serving.keys(operator).map(str::to_owned).collect();
+    let modules = crate::runner::graphs::tests::modules(&profiled_keys(), None, &kernel);
 
-    Arc::new(
-        serving.replace(
-            number,
-            keys.into_iter()
-                .map(|key| KernelEntry::keyed(operator, key, Arc::clone(&kernel))),
-        ),
-    )
+    Arc::new(crate::modules::kernels::generation(1).with_modules(modules))
+}
+
+/// The generation `number` after `serving` in which every module a call of `operator` reaches
+/// is another one.
+fn replacing(serving: &Generation, number: u64, operator: &str) -> Arc<Generation> {
+    let kernel = unlaunched_kernel();
+    let modules = crate::runner::graphs::tests::modules(&profiled_keys(), Some(operator), &kernel);
+
+    Arc::new(serving.next(number).with_modules(modules))
 }
 
 /// The worker with no device of rank `rank` of `sequences`' group over `runners`, mapping
@@ -867,7 +861,7 @@ fn a_switch_before_every_capture_was_installed_switches_no_runner() {
     output_of(&worker.rollback(2).unwrap());
     output_of(
         &worker
-            .prepare(Arc::new(Generation::new(4, [])), None)
+            .prepare(Arc::new(crate::modules::kernels::generation(4)), None)
             .unwrap(),
     );
     let refused = failure_of(&worker.ready(4, None));
@@ -890,11 +884,7 @@ fn a_preparation_that_keeps_every_graph_captures_nothing() {
     output_of(&worker.warm_up().unwrap());
     lock(&log).clear();
 
-    output_of(
-        &worker
-            .prepare(Arc::new(kernels.replace(2, [])), None)
-            .unwrap(),
-    );
+    output_of(&worker.prepare(Arc::new(kernels.next(2)), None).unwrap());
     output_of(&worker.submit(1, batch(1, Phase::Decode, 2)).unwrap());
     output_of(&worker.ready(2, None));
     assert!(captures(&log).is_empty());
@@ -1032,8 +1022,10 @@ fn a_closed_queue_cancels_its_queued_jobs_and_takes_no_other() {
     worker.close().unwrap();
 }
 
+/// A shadow batch of a generation nobody prepares is refused; one of a generation that changes
+/// no function compares nothing and states nothing uncompared.
 #[test]
-fn a_shadow_batch_compares_the_replaced_operators_its_bucket_launches() {
+fn a_shadow_batch_compares_only_what_its_generation_changes() {
     let log = Log::default();
     let (worker, kernels) = worker(&["a"], &log);
     output_of(&worker.warm_up().unwrap());
@@ -1050,44 +1042,15 @@ fn a_shadow_batch_compares_the_replaced_operators_its_bucket_launches() {
     let refused = failure_of(&shadow(2));
     assert!(refused.contains("is not preparing"), "{refused}");
 
-    // The bucket of three rows is the one of four, which launches the replaced normalization
-    // and not a replaced embedding: one paired forward, of that operator. Graphs with no
-    // device run none, which is the failure the pair is named in.
+    // A generation that changes no function runs no paired forward.
     output_of(
         &worker
             .prepare(replacing(&kernels, 2, "rms_norm"), None)
             .unwrap(),
     );
-    let refused = failure_of(&shadow(2));
-    assert!(
-        refused.contains(
-            "shadowing `rms_norm` of generation 2 in bucket decode_greedy/4 rows/4 tokens on \
-             batch 20"
-        ),
-        "{refused}"
-    );
-    output_of(&worker.rollback(2).unwrap());
-
-    // A generation that only adds a kernel replaces nothing the bucket launches: no paired
-    // forward runs, and the update states what it has no comparison for.
-    let adding = Arc::new(kernels.replace(
-        3,
-        [KernelEntry::keyed(
-            "softmax",
-            "dtype_f32".to_owned(),
-            unlaunched_kernel(),
-        )],
-    ));
-    output_of(&worker.prepare(adding, None).unwrap());
-    output_of(&shadow(3));
-
-    let uncompared = worker.uncompared();
-    assert_eq!(uncompared.len(), 1, "{uncompared:?}");
-    assert!(uncompared[0].contains("operator `softmax` is new in generation 3"));
-
-    // The statement belongs to the update: it goes with the generation.
-    output_of(&worker.rollback(3).unwrap());
+    output_of(&shadow(2));
     assert!(worker.uncompared().is_empty());
+    output_of(&worker.rollback(2).unwrap());
 }
 
 #[test]

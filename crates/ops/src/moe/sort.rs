@@ -21,7 +21,7 @@
 //! other's question, and a page that reads one as the other is the shape of defect this crate keeps
 //! removing.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one sort.
@@ -95,7 +95,7 @@ pub struct SortArgs {
 /// agree bit for bit and any difference is a defect rather than a rounding.
 pub struct MoeSort;
 
-impl Operator for MoeSort {
+impl Op for MoeSort {
     const NAME: &'static str = proto::module::operator::MOE_SORT;
 
     type Args<'a> = SortArgs;

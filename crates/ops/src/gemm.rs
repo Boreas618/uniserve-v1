@@ -14,7 +14,7 @@
 //! the weight's element type (`gemm/bf16`), so a package that gives a weight another
 //! representation registers the product that reads it beside the kernel that loads it.
 
-use crate::Operator;
+use crate::Op;
 use crate::abi;
 use crate::operand::Operand;
 
@@ -57,7 +57,7 @@ pub struct Args {
 /// The dense product operator.
 pub struct Gemm;
 
-impl Operator for Gemm {
+impl Op for Gemm {
     const NAME: &'static str = proto::module::operator::GEMM;
 
     type Args<'a> = Args;

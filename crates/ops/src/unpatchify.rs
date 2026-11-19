@@ -29,7 +29,7 @@
 //! The destination may be a block inside a larger raster, as a decoder's tile is inside its clip:
 //! its three outer strides travel as launch words and its rows stay contiguous.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one unpatchify.
@@ -103,7 +103,7 @@ impl Args {
 /// The packed-token to planar-raster mapping, with an optional per-channel denormalization.
 pub struct Unpatchify;
 
-impl Operator for Unpatchify {
+impl Op for Unpatchify {
     const NAME: &'static str = proto::module::operator::UNPATCHIFY_VIDEO;
 
     type Args<'a> = Args;

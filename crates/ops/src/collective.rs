@@ -992,7 +992,7 @@ mod tests {
         registry.kernel::<ExpertExchange, _>("test", "", Counted(Arc::clone(&launched)));
         let context = Context::meta(None);
         context.set_kernels(Arc::new(
-            Generation::new(0, []).with_registry(Arc::new(registry)),
+            Generation::new(0).with_registry(Arc::new(registry)),
         ));
         context.set_exchange(
             None,

@@ -92,8 +92,8 @@ use crate::worker::{Sequences, Worker};
 use anyhow::{Context as _, Result, bail};
 use nn::WeightKey;
 use nn::family::TextModel;
+use ops::Generation;
 use ops::collective::Meet;
-use ops::{Generation, KernelEntry};
 use platform::{DeviceId, Stream};
 use proto::config::{EngineArgs, WorkerGroupConfig};
 use storage::QueuePair;
@@ -118,17 +118,16 @@ use crate::process::start::standby;
 /// A start is not an update (`specs/updates.md` §2): nothing is kept beside it.
 pub(crate) const FIRST_GENERATION: u64 = 1;
 
-/// What resolves kernels a rank launches into kernels loaded on its device, each with its
-/// operator and key: the engine's module load at the Build Server. A rank's start resolves the
-/// kernels its profile run names into the generation it serves (step 9), and once the session
-/// numbered its cache the kernels its cache and recurrent state launch over that numbering that
-/// the generation lacks, into the same generation ([`open_ranks`]).
+/// What resolves the kernels a rank launches into modules loaded on its device: the modules
+/// every call of a launch table names, compiled through the compile cache. A rank's start
+/// resolves the kernels its profile run names into the generation it serves (step 9), and once
+/// the session numbered its cache the kernels its cache and recurrent state launch over that
+/// numbering that the generation lacks, into the same generation ([`open_ranks`]).
 pub(crate) type Resolve<'a> = dyn Fn(DeviceId, &Keys) -> Result<Resolved> + Sync + 'a;
 
-/// What a rank's profiled keys resolve to: the kernels the Build Server selected for the keys of
-/// the operators the base registry does not compute, and the modules the registry's kernels
-/// reached, loaded on the rank's device.
-pub(crate) type Resolved = (Vec<KernelEntry>, Vec<(compile::Key, Arc<ops::Image>)>);
+/// What a rank's profiled keys resolve to: the modules their calls reached, loaded on the rank's
+/// device, by key.
+pub(crate) type Resolved = Vec<(compile::Key, Arc<ops::Image>)>;
 
 /// The workers of the members of the node's expert union, in member order, once they are
 /// spawned: what each member's join hook submits join batches to. Weak, because each member's
@@ -650,7 +649,7 @@ fn load_rank(
     };
     let inputs = CausalLmRunner::input_bytes(&meta_config, meta.as_ref())?;
     crate::modules::kernels::ensure_base();
-    let unserved = Arc::new(Generation::new(0, []));
+    let unserved = Arc::new(crate::modules::kernels::generation(0));
     let mut profiled = model_runner.runner(
         Arc::clone(&meta),
         meta_config.clone(),
@@ -744,7 +743,7 @@ fn load_rank(
                 pool: None,
                 streams: Vec::new(),
                 keys,
-                kernels: Arc::new(Generation::new(FIRST_GENERATION, [])),
+                kernels: Arc::new(crate::modules::kernels::generation(FIRST_GENERATION)),
                 loaded: Loaded::Text(Box::new(TextRank {
                     model: meta,
                     units,
@@ -767,8 +766,9 @@ fn load_rank(
     let client = client.context("a served rank holds its Storage Server client")?;
 
     // Step 9: the generation the rank serves, every kernel it launches resolved.
-    let (entries, modules) = resolve(device, &keys).context("resolving the rank's kernels")?;
-    let kernels = Arc::new(Generation::new(FIRST_GENERATION, entries).with_modules(modules));
+    let modules = resolve(device, &keys).context("resolving the rank's kernels")?;
+    let kernels =
+        Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
 
     // Step 10: the weights, retained at the Storage Server and mapped on the device. A
     // publication the GPU's quota refuses asks the serving epoch for room and is published again.
@@ -1018,7 +1018,7 @@ fn load_video_rank(
                 pool: None,
                 streams: Vec::new(),
                 keys,
-                kernels: Arc::new(Generation::new(FIRST_GENERATION, [])),
+                kernels: Arc::new(crate::modules::kernels::generation(FIRST_GENERATION)),
                 loaded: Loaded::Video(Box::new(video)),
             });
         }
@@ -1026,8 +1026,9 @@ fn load_video_rank(
     let client = client.context("a served rank holds its Storage Server client")?;
 
     // Step 9: the generation the rank serves, every kernel it launches resolved.
-    let (entries, modules) = resolve(device, &keys).context("resolving the rank's kernels")?;
-    let kernels = Arc::new(Generation::new(FIRST_GENERATION, entries).with_modules(modules));
+    let modules = resolve(device, &keys).context("resolving the rank's kernels")?;
+    let kernels =
+        Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
     video.granule = granularity(device)?;
 
     // Step 10: the weights, retained at the Storage Server and mapped on the device.
@@ -2840,20 +2841,9 @@ fn open_rank(
         .collect();
     keys.extend(owned);
     if let Some(resolve) = resolve.filter(|_| !missing.is_empty()) {
-        let (resolved, modules) = resolve(device, &missing)
+        let modules = resolve(device, &missing)
             .context("resolving the kernels of the rank's cache over its region's units")?;
-        let held: Vec<KernelEntry> = kernels
-            .iter()
-            .map(|(operator, key, kernel)| KernelEntry::keyed(operator, key, Arc::clone(kernel)))
-            .collect();
-        let loaded: Vec<_> = kernels
-            .module_keys()
-            .filter_map(|key| Some((key.clone(), kernels.module(key)?)))
-            .collect();
-        *kernels = Arc::new(
-            Generation::new(FIRST_GENERATION, held.into_iter().chain(resolved))
-                .with_modules(loaded.into_iter().chain(modules)),
-        );
+        *kernels = Arc::new(kernels.next(FIRST_GENERATION).with_modules(modules));
         tracing::info!(
             rank = model_runner.rank(),
             units,

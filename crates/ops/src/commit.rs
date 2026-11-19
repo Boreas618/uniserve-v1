@@ -35,7 +35,7 @@
 
 pub use proto::module::commit::COMMIT_FIELDS;
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of `slot_commit`.
@@ -88,7 +88,7 @@ pub struct CommitArgs {
 /// Apply a sampling step's commit rows to the slots' state.
 pub struct SlotCommit;
 
-impl Operator for SlotCommit {
+impl Op for SlotCommit {
     const NAME: &'static str = proto::module::operator::SLOT_COMMIT;
 
     type Args<'a> = CommitArgs;

@@ -22,8 +22,7 @@
 //! The two operands do not overlap. A caller that moves elements within one tensor reads a
 //! source its destination has not reached.
 
-
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one `copy_strided`.
@@ -39,7 +38,7 @@ pub struct Args {
 /// A strided source moved into a row-major window.
 pub struct CopyStrided;
 
-impl Operator for CopyStrided {
+impl Op for CopyStrided {
     const NAME: &'static str = proto::module::operator::COPY_STRIDED;
 
     type Args<'a> = Args;

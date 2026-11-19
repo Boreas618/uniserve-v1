@@ -2,7 +2,7 @@
 
 use ops::compute::{self, Arg, File, Source, Value};
 use ops::pcm::{Args, PcmInterleave};
-use ops::{Error, Kernel, LaunchGrid, Operator, Registry, Result};
+use ops::{Error, Kernel, LaunchGrid, Op, Registry, Result};
 use tensor::DType;
 
 use crate::triton::pointer;

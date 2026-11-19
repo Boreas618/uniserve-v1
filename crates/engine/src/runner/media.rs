@@ -1616,7 +1616,7 @@ mod tests {
     }
 
     fn kernels() -> Arc<Generation> {
-        Arc::new(Generation::new(0, []))
+        Arc::new(crate::modules::kernels::generation(0))
     }
 
     /// The media memory of rank `rank`, which holds no device: a product buffer of `units` units

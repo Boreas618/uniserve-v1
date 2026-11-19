@@ -22,7 +22,7 @@
 //! The arithmetic above *is* the specification, so two implementations of it agree bit for bit or one
 //! of them is wrong.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The lower clamp of the log-variance, as the reference states it.
@@ -55,7 +55,7 @@ pub struct Args {
 /// The posterior sample of the encoder's moments.
 pub struct Posterior;
 
-impl Operator for Posterior {
+impl Op for Posterior {
     const NAME: &'static str = proto::module::operator::POSTERIOR;
 
     type Args<'a> = Args;

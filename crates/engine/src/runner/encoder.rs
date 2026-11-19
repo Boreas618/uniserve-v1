@@ -686,7 +686,6 @@ mod tests {
     use crate::batch::{Batch, BatchId, Columns, Extent, MediaRow, Phase, Rows, Shape, Variant};
     use nn::TokenBatch;
     use nn::capability::{Encoder, EncoderLayout, PatchFormat, PixelNorm};
-    use ops::Generation;
     use proto::request::RequestId;
     use storage::Key;
     use storage::runtime::{Completion, GroupId, OwnerId, Request};
@@ -755,7 +754,7 @@ mod tests {
             warm: Vec::new(),
         };
         let graphs = Graphs::meta(
-            Arc::new(Generation::new(0, [])),
+            Arc::new(crate::modules::kernels::generation(0)),
             EncoderRunner::input_bytes(&config),
         );
         let memory = BufferMemory::meta(0, (PRODUCTS, 64), (SLOTS, 4), 0, &[]).unwrap();
@@ -1000,7 +999,7 @@ mod tests {
             warm,
         };
         let graphs = Graphs::meta(
-            Arc::new(Generation::new(0, [])),
+            Arc::new(crate::modules::kernels::generation(0)),
             EncoderRunner::input_bytes(&config),
         );
         let memory = BufferMemory::meta(0, (PRODUCTS, 64), (SLOTS, 4), 0, &[]).unwrap();

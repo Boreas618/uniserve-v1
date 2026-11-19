@@ -14,7 +14,7 @@ use ops::fp4::{
     BLOCK_ELEMENTS, GemmArgs, Nvfp4Gemm, Nvfp4Quantize, QuantizeArgs, ScaleLayout,
     require_byte_scale,
 };
-use ops::{Error, Kernel, LaunchGrid, NativeCall, Operator, Registry, Result};
+use ops::{Error, Kernel, LaunchGrid, NativeCall, Op, Registry, Result};
 use tensor::DType;
 
 use crate::triton::pointer;

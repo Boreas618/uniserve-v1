@@ -11,7 +11,7 @@
 //! The product and the sum are two FP32 roundings, as two tensor operations compute them, and never
 //! a fused multiply-add; the store rounds into the element type.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one `channel_affine`.
@@ -31,7 +31,7 @@ pub struct Args {
 /// The per-channel affine map.
 pub struct ChannelAffine;
 
-impl Operator for ChannelAffine {
+impl Op for ChannelAffine {
     const NAME: &'static str = proto::module::operator::CHANNEL_AFFINE;
 
     type Args<'a> = Args;

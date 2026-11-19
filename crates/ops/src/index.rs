@@ -49,10 +49,9 @@
 //! bit for bit. The cost of the order is that a column is sequential: a scatter's work is spread
 //! over its columns, not along its axis.
 
-
 use std::fmt;
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The function an `index` performs.
@@ -105,7 +104,7 @@ pub struct Args {
 /// Elements read or written at indexed positions along one axis.
 pub struct Index;
 
-impl Operator for Index {
+impl Op for Index {
     const NAME: &'static str = proto::module::operator::INDEX;
 
     type Args<'a> = Args;

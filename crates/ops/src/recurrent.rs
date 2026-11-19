@@ -61,7 +61,7 @@
 //! is its form's phase, `decode` for the recurrent walk and `prefill` for the chunked one, so a
 //! package replaces either kernel at `gated_delta_rule/decode` or `gated_delta_rule/prefill`.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The batch columns a recurrent operator reads, as paged attention reads them.
@@ -134,7 +134,7 @@ pub struct CausalConv1dArgs {
 /// bank's.
 pub struct CausalConv1d;
 
-impl Operator for CausalConv1d {
+impl Op for CausalConv1d {
     const NAME: &'static str = proto::module::operator::CAUSAL_CONV1D;
 
     type Args<'a> = CausalConv1dArgs;
@@ -216,7 +216,7 @@ pub struct GatedDeltaRuleArgs {
 /// epsilon of `1e-6` under the square root; the query is scaled by `1 / √key_dim`.
 pub struct GatedDeltaRule;
 
-impl Operator for GatedDeltaRule {
+impl Op for GatedDeltaRule {
     const NAME: &'static str = proto::module::operator::GATED_DELTA_RULE;
 
     type Args<'a> = GatedDeltaRuleArgs;

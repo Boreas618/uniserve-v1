@@ -39,7 +39,7 @@ pub use proto::module::sampler::PARAMETER_COLUMNS;
 use tensor::DType;
 
 use crate::operand::Operand;
-use crate::{Error, Operator, Result};
+use crate::{Error, Op, Result};
 
 /// The element type the sampling kernels read an index as: a token id, a slot or a mask index
 /// reaches them as `I32`, where the entry that names nothing is `-1`.
@@ -80,7 +80,7 @@ pub const fn ban_words(vocabulary: u32) -> u32 {
 /// Adjust, penalize and temperature-scale the logits of every row.
 pub struct LogitsShape;
 
-impl Operator for LogitsShape {
+impl Op for LogitsShape {
     const NAME: &'static str = proto::module::operator::LOGITS_SHAPE;
 
     type Args<'a> = ShapeArgs;
@@ -121,7 +121,7 @@ pub struct TopKArgs {
 /// The `width` largest logits of every row, sorted.
 pub struct TopK;
 
-impl Operator for TopK {
+impl Op for TopK {
     const NAME: &'static str = proto::module::operator::TOP_K;
 
     type Args<'a> = TopKArgs;
@@ -168,7 +168,7 @@ pub struct SamplingArgs {
 /// largest logit or NaN, no finite logit) or when its kept candidates hold a NaN or `+inf`.
 pub struct SamplingFromLogits;
 
-impl Operator for SamplingFromLogits {
+impl Op for SamplingFromLogits {
     const NAME: &'static str = proto::module::operator::SAMPLING_FROM_LOGITS;
 
     type Args<'a> = SamplingArgs;
@@ -193,7 +193,7 @@ pub struct ArgMaxArgs {
 /// row, because only the reader can say that the row it sampled had no finite logit.
 pub struct ArgMax;
 
-impl Operator for ArgMax {
+impl Op for ArgMax {
     const NAME: &'static str = proto::module::operator::ARGMAX;
 
     type Args<'a> = ArgMaxArgs;
@@ -212,7 +212,7 @@ pub struct LogSoftmaxArgs {
 /// `log_softmax` over the last axis.
 pub struct LogSoftmax;
 
-impl Operator for LogSoftmax {
+impl Op for LogSoftmax {
     const NAME: &'static str = proto::module::operator::LOG_SOFTMAX;
 
     type Args<'a> = LogSoftmaxArgs;
@@ -239,7 +239,7 @@ pub struct LogprobArgs {
 /// The log-probability of one chosen token per row, and its rank in the row.
 pub struct LogprobGather;
 
-impl Operator for LogprobGather {
+impl Op for LogprobGather {
     const NAME: &'static str = proto::module::operator::LOGPROB_GATHER;
 
     type Args<'a> = LogprobArgs;
@@ -312,7 +312,7 @@ pub struct TopLogprobsArgs {
 /// selects the row's from its chunks' (`nn::functional::top_logprobs`).
 pub struct TopLogprobs;
 
-impl Operator for TopLogprobs {
+impl Op for TopLogprobs {
     const NAME: &'static str = proto::module::operator::TOP_LOGPROBS;
 
     type Args<'a> = TopLogprobsArgs;

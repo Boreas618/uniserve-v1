@@ -27,7 +27,7 @@ use tensor::DType;
 
 use crate::abi;
 use crate::operand::Operand;
-use crate::{Error, Operator, Result};
+use crate::{Error, Op, Result};
 
 /// The row classes the packed product is compiled for.
 ///
@@ -265,7 +265,7 @@ pub struct QuantizeArgs {
 /// contraction and absorbs none of this.
 pub struct Nvfp4Quantize;
 
-impl Operator for Nvfp4Quantize {
+impl Op for Nvfp4Quantize {
     const NAME: &'static str = proto::module::operator::NVFP4_QUANTIZE;
 
     type Args<'a> = QuantizeArgs;
@@ -329,7 +329,7 @@ impl Nvfp4Gemm {
     pub const WEIGHT_VALUES: ValueLayout = ValueLayout::Plain;
 }
 
-impl Operator for Nvfp4Gemm {
+impl Op for Nvfp4Gemm {
     const NAME: &'static str = proto::module::operator::NVFP4_GEMM;
 
     type Args<'a> = GemmArgs;

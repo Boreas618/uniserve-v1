@@ -23,7 +23,7 @@
 
 use std::fmt;
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The activation a gated pair applies to its gate half.
@@ -78,7 +78,7 @@ pub struct ActAndMulArgs {
 /// The activation of the gate half times the value half.
 pub struct ActAndMul;
 
-impl Operator for ActAndMul {
+impl Op for ActAndMul {
     const NAME: &'static str = proto::module::operator::ACT_AND_MUL;
 
     type Args<'a> = ActAndMulArgs;
@@ -102,7 +102,7 @@ pub struct ValueFirstSwigluArgs {
 /// `value · silu(gate)` over a packed `[value, gate]` projection.
 pub struct ValueFirstSwiglu;
 
-impl Operator for ValueFirstSwiglu {
+impl Op for ValueFirstSwiglu {
     const NAME: &'static str = proto::module::operator::VALUE_FIRST_SWIGLU;
 
     type Args<'a> = ValueFirstSwigluArgs;
@@ -130,7 +130,7 @@ pub struct SwigluArgs {
 /// SwiGLU over separate value and gate views, each with its own bias.
 pub struct Swiglu;
 
-impl Operator for Swiglu {
+impl Op for Swiglu {
     const NAME: &'static str = proto::module::operator::SWIGLU;
 
     type Args<'a> = SwigluArgs;

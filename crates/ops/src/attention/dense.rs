@@ -37,7 +37,7 @@
 //! computed by one kernel, a 16-bit one by another.
 
 use crate::operand::Operand;
-use crate::{Operator, abi};
+use crate::{Op, abi};
 
 /// The arguments of one dense attention call.
 #[derive(Clone, crate::Args)]
@@ -75,7 +75,7 @@ pub struct DenseArgs {
 /// Dense attention over packed sequences.
 pub struct DenseAttention;
 
-impl Operator for DenseAttention {
+impl Op for DenseAttention {
     const NAME: &'static str = proto::module::operator::DENSE_ATTENTION;
 
     type Args<'a> = DenseArgs;

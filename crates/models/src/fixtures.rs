@@ -23,8 +23,22 @@ pub fn qwen3_moe() -> PathBuf {
     qwen3().join("qwen3_moe/model")
 }
 
+/// [`qwen3_moe`] in BF16: its configuration and its FP32 shard rounded to the nearest BF16 value
+/// (ties to even), the element type the built-in kernels compute the model's products and
+/// attention in. What a serving start of the engine on the meta device loads, which reads the
+/// shard's headers alone.
+pub fn qwen3_moe_bf16() -> PathBuf {
+    qwen3().join("qwen3_moe/bf16")
+}
+
 /// The Qwen3.5-MoE checkpoint (`Qwen3_5MoeForConditionalGeneration`): gated delta networks,
 /// gated attention, a shared expert, the vision tower and the multi-token-prediction drafter.
 pub fn qwen3_5_moe() -> PathBuf {
     qwen3().join("qwen3_5_moe/model")
+}
+
+/// [`qwen3_5_moe`] in BF16: its configurations and its FP32 shard rounded to the nearest BF16
+/// value (ties to even), as [`qwen3_moe_bf16`] is made.
+pub fn qwen3_5_moe_bf16() -> PathBuf {
+    qwen3().join("qwen3_5_moe/bf16")
 }

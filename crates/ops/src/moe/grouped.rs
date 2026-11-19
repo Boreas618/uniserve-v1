@@ -21,7 +21,7 @@
 //! operands with E4M3 block scales, whose decoding is exact, so their reduction is the dense
 //! form's.
 
-use crate::Operator;
+use crate::Op;
 use crate::activation::Activation;
 use crate::fp4::{ScaleLayout, ValueLayout};
 use crate::operand::Operand;
@@ -60,7 +60,7 @@ pub struct GatherGemmArgs {
 /// The first matrix of a routed expert.
 pub struct GatherGemm;
 
-impl Operator for GatherGemm {
+impl Op for GatherGemm {
     const NAME: &'static str = proto::module::operator::GATHER_GEMM;
 
     type Args<'a> = GatherGemmArgs;
@@ -92,7 +92,7 @@ pub struct RouteGemmArgs {
 /// The second matrix of a routed expert.
 pub struct RouteGemm;
 
-impl Operator for RouteGemm {
+impl Op for RouteGemm {
     const NAME: &'static str = proto::module::operator::ROUTE_GEMM;
 
     type Args<'a> = RouteGemmArgs;
@@ -215,7 +215,7 @@ impl GatherGemmNvfp4 {
     }
 }
 
-impl Operator for GatherGemmNvfp4 {
+impl Op for GatherGemmNvfp4 {
     const NAME: &'static str = proto::module::operator::GATHER_GEMM_NVFP4;
 
     type Args<'a> = GatherGemmNvfp4Args;
@@ -287,7 +287,7 @@ impl RouteGemmNvfp4 {
     }
 }
 
-impl Operator for RouteGemmNvfp4 {
+impl Op for RouteGemmNvfp4 {
     const NAME: &'static str = proto::module::operator::ROUTE_GEMM_NVFP4;
 
     type Args<'a> = RouteGemmNvfp4Args;

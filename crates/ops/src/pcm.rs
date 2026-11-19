@@ -21,7 +21,7 @@
 //! The sample count is a launch value: a request's duration varies while the program's arithmetic
 //! does not, so one compiled module serves every clip.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one interleave.
@@ -41,7 +41,7 @@ pub struct Args {
 /// Quantize two float channels into interleaved 16-bit PCM.
 pub struct PcmInterleave;
 
-impl Operator for PcmInterleave {
+impl Op for PcmInterleave {
     const NAME: &'static str = proto::module::operator::PCM_INTERLEAVE;
 
     type Args<'a> = Args;

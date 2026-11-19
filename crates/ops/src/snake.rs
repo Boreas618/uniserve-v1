@@ -21,7 +21,7 @@
 //! `x` and `out` are row-major, which is what the convolution that feeds the activation
 //! produces.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one `snake`.
@@ -39,7 +39,7 @@ pub struct Args {
 /// The periodic activation `x + sin²(α·x)/(α + 1e-9)`, one linear `α` per channel.
 pub struct Snake;
 
-impl Operator for Snake {
+impl Op for Snake {
     const NAME: &'static str = proto::module::operator::SNAKE;
 
     type Args<'a> = Args;

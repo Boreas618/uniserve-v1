@@ -1086,7 +1086,7 @@ impl ModelRunner {
         // session's answer numbers the rank's memory when it opens.
         let memory = Arc::new(BufferMemory::meta(self.rank, (1, 1), (0, slots), row, &[])?);
         crate::modules::kernels::ensure_base();
-        let unserved = Arc::new(Generation::new(0, []));
+        let unserved = Arc::new(crate::modules::kernels::generation(0));
         let (encoder, denoiser, video, audio) = self.device_runners(
             &model,
             &memory,
