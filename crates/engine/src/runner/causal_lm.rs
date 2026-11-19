@@ -1276,6 +1276,31 @@ impl CausalLmRunner {
         Ok(bans + kept + accepted + features)
     }
 
+    /// A runner of the serving shape that computes with `model` over `graphs`: one side of an
+    /// update's paired forward, over the inputs the serving shape prepared for a batch it
+    /// computed (`Runner::compared`, `Runner::reference`).
+    ///
+    /// # Errors
+    ///
+    /// What allocating the instance's own tensors fails with.
+    fn paired(&self, model: Arc<dyn TextModel>, graphs: Graphs) -> Result<Box<dyn Forward>> {
+        let speculation = instance_speculation(self.speculation.as_ref(), &graphs)?;
+        let shape = Form {
+            model,
+            config: self.config.clone(),
+            graphs,
+            layout: self.layout.clone(),
+            slots: self.slots.shared(),
+            sampler: self.sampler.clone(),
+            buckets: self.buckets.clone(),
+            state: self.state.clone(),
+            speculation,
+            features: self.features.clone(),
+            restates: self.restated,
+        };
+        Ok(Box::new(self.instance(shape)))
+    }
+
     /// A forward instance of the runner computing with `shape` (`Runner::capturer`): the model,
     /// the slot state, the cache and the state buffers, the scratch page set and the union's
     /// regions are the runner's own, and it holds nothing that serves (no stream, page work,
@@ -2552,21 +2577,11 @@ impl Runner for CausalLmRunner {
         if Arc::ptr_eq(&prepared.model, &self.model) {
             return Ok(None);
         }
-        let speculation = instance_speculation(self.speculation.as_ref(), &graphs)?;
-        let shape = Form {
-            model: Arc::clone(&prepared.model),
-            config: self.config.clone(),
-            graphs,
-            layout: self.layout.clone(),
-            slots: self.slots.shared(),
-            sampler: self.sampler.clone(),
-            buckets: self.buckets.clone(),
-            state: self.state.clone(),
-            speculation,
-            features: self.features.clone(),
-            restates: self.restated,
-        };
-        Ok(Some(Box::new(self.instance(shape))))
+        Ok(Some(self.paired(Arc::clone(&prepared.model), graphs)?))
+    }
+
+    fn reference(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
+        Ok(Some(self.paired(Arc::clone(&self.model), graphs)?))
     }
 
     fn switch_shape(&mut self, number: u64) -> Result<bool> {

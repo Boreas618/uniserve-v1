@@ -1847,13 +1847,17 @@ impl Thread {
         let bucket = runner.prepare_shadow_inputs(batch, &self.tables)?;
 
         // A probe of `Model::forward` judges the update by the tokens each side chooses over
-        // the batch's inputs, the step computed whole by each.
+        // the batch's inputs, the step computed whole by each: the reference with the serving
+        // model, the candidate with the prepared one, the serving one when the generation
+        // changes no model.
         if crate::probes::attached(MODEL_FORWARD) {
             let graphs = runner.graphs();
-            if let Some(forward) = runner.compared(graphs.beside()?)? {
+            if let Some(reference) = runner.reference(graphs.beside()?)? {
+                let prepared = runner.compared(graphs.beside()?)?;
+                let candidate = prepared.as_deref().unwrap_or(&*reference);
                 let chosen = |outputs: &[tensor::Tensor]| runner.chosen(outputs);
                 let start = crate::probes::now();
-                let paired = graphs.agreement(&*forward, &bucket, &chosen)?;
+                let paired = graphs.agreement((&*reference, candidate), &bucket, &chosen)?;
                 if let Some((candidate, reference)) = paired {
                     crate::probes::close_pair(batch, start, candidate, reference);
                 }

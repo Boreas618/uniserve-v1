@@ -1676,19 +1676,21 @@ impl Graphs {
         Ok(Some(functions.take()))
     }
 
-    /// The tokens the step of `bucket` chooses over the prepared inputs when `forward`, a paired
-    /// forward, computes it whole with each side of the generation being prepared: the serving
-    /// generation's kernels, the reference, and the prepared one's, the candidate
-    /// (`specs/design.md` §5.4, §9); `chosen` reads a forward's chosen tokens from its outputs.
-    /// Returns `(candidate, reference)`, or `None` when the step has no paired inputs or the
-    /// runner chooses no token.
+    /// The tokens the step of `bucket` chooses over the prepared inputs when each side of the
+    /// generation being prepared computes it whole: the reference, `reference` (a paired forward
+    /// of the serving model) with the serving generation's kernels, and the candidate,
+    /// `candidate` (one of the prepared model, the serving one when the generation changes no
+    /// model) with the prepared generation's (`specs/design.md` §5.4, §9). A kernel a deployment's
+    /// module registers belongs to its model, so each side runs its own model's forward. `chosen`
+    /// reads a forward's chosen tokens from its outputs. Returns `(candidate, reference)`, or
+    /// `None` when the step has no paired inputs or the runner chooses no token.
     ///
     /// # Errors
     ///
     /// When no generation is being prepared, a forward fails, or the device cannot be read.
     pub(crate) fn agreement(
         &self,
-        forward: &dyn Forward,
+        (reference, candidate): (&dyn Forward, &dyn Forward),
         bucket: &Bucket,
         chosen: &dyn Fn(&[Tensor]) -> Option<Tensor>,
     ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
@@ -1708,7 +1710,7 @@ impl Graphs {
         // The reference first, then the candidate, each over the same inputs issued again: a
         // paired forward writes scratch memory only, so the second reads what the first read.
         let mut sides = Vec::with_capacity(2);
-        for kernels in [Arc::clone(&serving), next] {
+        for (forward, kernels) in [(reference, Arc::clone(&serving)), (candidate, next)] {
             self.with_buffer(|buffer| {
                 buffer.issue(slot, &cuda.stream, self.inputs_at.get(), self.inputs, &[])
             })?;
