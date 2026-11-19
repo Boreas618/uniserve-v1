@@ -82,6 +82,7 @@ fn main() -> anyhow::Result<()> {
             image: std::env::current_exe()
                 .context("locating this binary")?
                 .with_file_name("stand-in-engine"),
+            package: None,
         },
         listener,
     )

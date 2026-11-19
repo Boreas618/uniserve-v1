@@ -190,6 +190,9 @@ pub(crate) struct Supervisor {
     /// another node. The asker of the process's launch is not told: it reads an exit as its
     /// engine's unexpected end, and the stop's reply already ended what it asked for.
     stopped: Vec<(Asker, Exit)>,
+    /// This node's copy of the deployment's root package: a launch's package names the
+    /// leader's directory, and the engine this node starts builds the module from this node's.
+    package: Option<proto::config::Package>,
 }
 
 /// A daemon's lifeline: both ends of the pipe, close-on-exec in the
@@ -218,7 +221,8 @@ impl Lifeline {
 
 impl Supervisor {
     /// The supervisor of the processes on host `host`, claiming the GPUs its engines run on in
-    /// `gpus` and running each engine as the `engine` command of `image`.
+    /// `gpus`, running each engine as the `engine` command of `image`, and building the
+    /// deployment's module from `package`, this node's copy of its root package.
     ///
     /// # Errors
     ///
@@ -227,11 +231,13 @@ impl Supervisor {
         host: String,
         gpus: super::gpus::Gpus,
         image: PathBuf,
+        package: Option<proto::config::Package>,
     ) -> std::io::Result<Self> {
         Ok(Self {
             host,
             gpus,
             image,
+            package,
             lifeline: Lifeline::new()?,
             children: HashMap::new(),
             reservations: HashMap::new(),
@@ -243,10 +249,29 @@ impl Supervisor {
     /// The launch the engine `spawn` starts reads ([`crate::engine::launch::memfd`]), once the
     /// GPUs it names are claimed for the deployment.
     fn main_process(&mut self, spawn: &Spawn) -> Result<OwnedFd, String> {
-        let launch: proto::config::EngineArgs =
+        let mut launch: proto::config::EngineArgs =
             serde_json::from_slice(&spawn.launch).map_err(|error| {
                 format!("reading the launch of engine {}: {error}", spawn.generation)
             })?;
+        // The engine builds the deployment's module from this node's copy of the package, which
+        // holds the same source as the one the launch names wherever it lies.
+        if let Some(named) = launch.engine_config.package.as_mut() {
+            let own = self.package.as_ref().ok_or_else(|| {
+                format!(
+                    "engine {} builds the deployment's module, and this node serves no copy of \
+                     its package",
+                    spawn.generation
+                )
+            })?;
+            if own.digest != named.digest {
+                return Err(format!(
+                    "engine {} builds the module of source {}, and this node's copy of the \
+                     package at {} is of source {}",
+                    spawn.generation, named.digest, own.directory, own.digest
+                ));
+            }
+            named.directory.clone_from(&own.directory);
+        }
         // The engine's GPUs are the deployment's before it starts: a GPU of another deployment
         // refuses the spawn, naming that deployment.
         let gpus = launch

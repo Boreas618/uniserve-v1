@@ -52,6 +52,7 @@ pub(crate) fn single_node(
         storage: storage::Settings::default(),
         // Every engine the node starts is the stand-in engine, which the test crate built.
         image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
+        package: None,
     }
 }
 

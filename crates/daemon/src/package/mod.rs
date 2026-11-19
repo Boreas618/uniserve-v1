@@ -603,15 +603,23 @@ fn digest(directory: &Path) -> anyhow::Result<String> {
         .filter_map(|package| package.manifest_path.parent())
         .collect();
     directories.sort_unstable();
+    // Cargo states canonical manifest paths.
+    let base = directory
+        .canonicalize()
+        .unwrap_or_else(|_| directory.to_path_buf());
     for root in directories {
         let mut files = BTreeMap::new();
         collect(root, root, &mut files)?;
+        // A package inside the root package's directory is named by its place there, so copies
+        // of one source at two places (the nodes of one deployment) have one digest; a package
+        // outside it, a path dependency, by its own directory.
+        let named = root.strip_prefix(&base).unwrap_or(root);
         for (path, mut contents) in files {
             if path == Path::new(MANIFEST) {
                 contents = without_options(&contents)
                     .with_context(|| format!("reading {}", root.join(&path).display()))?;
             }
-            hasher.update(root.join(&path).to_string_lossy().as_bytes());
+            hasher.update(named.join(&path).to_string_lossy().as_bytes());
             hasher.update((contents.len() as u64).to_le_bytes());
             hasher.update(&contents);
         }
@@ -740,6 +748,23 @@ mod tests {
             Package::read(&address).unwrap().source.digest,
             first.source.digest
         );
+    }
+
+    /// Copies of one source at two places, as the nodes of one deployment serve it, have one
+    /// digest: the root package's files are named by their place in it.
+    #[test]
+    fn copies_of_a_package_have_one_digest() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for directory in [&first, &second] {
+            write_package(directory.path(), "d", "model = \"m\"", &[("src/lib.rs", "")]);
+        }
+        let digest = |directory: &tempfile::TempDir| {
+            Package::read(&directory.path().to_string_lossy())
+                .unwrap()
+                .source
+                .digest
+        };
+        assert_eq!(digest(&first), digest(&second));
     }
 
     /// The deployment's options are not its module's source: a package that depends on the
