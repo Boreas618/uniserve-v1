@@ -40,13 +40,6 @@ const CONTROLLER: &str = "Controller";
 const PERIOD: u32 = 0;
 const TUNE: u32 = 1;
 
-/// The deployment as the controllers read it: the revision that serves and its package.
-#[derive(Debug)]
-pub(crate) struct Current {
-    pub(crate) revision: u64,
-    pub(crate) package: Package,
-}
-
 /// A submitter's options on their way to the node's apply: the configuration it read and the
 /// one it returned, and where the node answers with the revision it converged to or why it did
 /// not.
@@ -181,7 +174,7 @@ struct Instance {
 /// The controllers the leader runs.
 pub(crate) struct Controllers {
     store: Store,
-    current: watch::Sender<Arc<Current>>,
+    current: watch::Sender<Arc<Package>>,
     outputs: mpsc::UnboundedSender<Output>,
     instance: Arc<Mutex<Instance>>,
     /// The running controllers' tasks, by name.
@@ -201,7 +194,7 @@ impl Controllers {
     /// and handing their options to `outputs`; none runs until [`Self::replace`] starts them.
     pub(crate) fn new(
         store: Store,
-        current: Current,
+        current: Package,
         outputs: mpsc::UnboundedSender<Output>,
     ) -> Self {
         Self {
@@ -217,21 +210,21 @@ impl Controllers {
         }
     }
 
-    /// The revision that serves from now on, as each change replaces it.
-    pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<Current>> {
+    /// The package of the revision that serves from now on, as each change replaces it.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<Package>> {
         self.current.subscribe()
     }
 
-    /// The revision that serves.
-    pub(crate) fn current(&self) -> Arc<Current> {
+    /// The package of the revision that serves.
+    pub(crate) fn current(&self) -> Arc<Package> {
         Arc::clone(&self.current.borrow())
     }
 
     /// Makes `current` the deployment the controllers read from their next call on, and starts
     /// the controllers its module registers: the module is loaded again when what it is built
     /// from changed, and then its controllers start anew; otherwise they go on.
-    pub(crate) async fn replace(&self, current: Current) {
-        let package = current.package.config.package.clone();
+    pub(crate) async fn replace(&self, current: Package) {
+        let package = current.config.package.clone();
         self.current.send_replace(Arc::new(current));
 
         let mut tasks = self.tasks.lock().await;
@@ -363,7 +356,7 @@ async fn run(
     name: String,
     instance: Arc<Mutex<Instance>>,
     store: Store,
-    current: watch::Receiver<Arc<Current>>,
+    current: watch::Receiver<Arc<Package>>,
     outputs: mpsc::UnboundedSender<Output>,
     cancel: CancellationToken,
 ) {
@@ -403,7 +396,7 @@ async fn run(
         }
 
         let input = Arc::clone(&current.borrow());
-        let config = input.package.config.clone();
+        let config = input.config.clone();
         let read = options(&config);
         let tuned = {
             let (instance, store, name) = (Arc::clone(&instance), store.clone(), name.clone());
