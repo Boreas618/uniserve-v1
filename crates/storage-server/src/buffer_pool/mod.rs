@@ -44,6 +44,9 @@ pub mod trace;
 // design model: verification, built for the tests and with the `verification` feature.
 #[cfg(any(test, feature = "verification"))]
 pub mod replay;
+// The pool's part of a trace of the KV data plane, read against the data plane's model.
+#[cfg(any(test, feature = "verification"))]
+pub mod plane;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};

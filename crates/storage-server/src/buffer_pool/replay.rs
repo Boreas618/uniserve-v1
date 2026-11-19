@@ -19,7 +19,7 @@ use storage::protocol::{Key, Segment};
 use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId, Stamps, Tier};
 
 use super::trace::{
-    BORROW, CLOSE, COMPLETED, COMPLETION, DONE, ENDED, GIVE_BACK, GRANT, HOLD, IMAGE, Input, OPEN,
+    BORROW, CLOCK, CLOSE, COMPLETED, COMPLETION, DONE, ENDED, GIVE_BACK, GRANT, HOLD, IMAGE, Input, OPEN,
     PUBLISH, RELEASE_BORROWS, RELEASE_HOLDS, REQUEST, ROLL_BACK, START, TICK, Task, WITHDRAW,
 };
 use super::{Block, BufferPool, ClientId, Copy, Deferred, Held, Memories, QueueId, Target};
@@ -160,6 +160,10 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<Repla
     let bytes = read(inputs)?;
     let mut records = Vec::new();
     for (at, kind, body) in frames(&bytes)? {
+        // A clock record places the trace in time and is no input.
+        if kind == CLOCK {
+            continue;
+        }
         let input = Input::decode(kind, body)
             .map_err(|error| format!("the input at byte {at}: {error}"))?;
         records.push((at, input));
@@ -1594,10 +1598,10 @@ fn named(body: &mut &[u8]) -> Result<String, String> {
 }
 
 /// A record of a file: where it begins, in bytes, its kind and its body.
-type Record<'a> = (u64, u8, &'a [u8]);
+pub(super) type Record<'a> = (u64, u8, &'a [u8]);
 
 /// The records of a file.
-fn frames(bytes: &[u8]) -> Result<Vec<Record<'_>>, String> {
+pub(super) fn frames(bytes: &[u8]) -> Result<Vec<Record<'_>>, String> {
     let mut found = Vec::new();
     let mut at = 0;
     while at < bytes.len() {

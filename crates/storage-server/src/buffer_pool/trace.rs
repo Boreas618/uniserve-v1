@@ -27,6 +27,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use storage::protocol::{Key, Segment};
 use storage::runtime::{Completion, GroupId, Open, OwnerId, RequestId};
@@ -58,6 +59,10 @@ pub(super) const RELEASE_BORROWS: u8 = 20;
 pub(super) const OPEN: u8 = 21;
 pub(super) const GRANT: u8 = 22;
 pub(super) const WITHDRAW: u8 = 23;
+/// The kind of the records that state the host's real-time clock beside the pool's monotonic
+/// one: no input, but what places a trace's inputs on one time line with other hosts' traces and
+/// other processes' records (`super::plane`). A replay skips them.
+pub(super) const CLOCK: u8 = 24;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 pub(crate) enum Input {
@@ -293,6 +298,7 @@ impl Trace {
         };
         let image = rmp_serde::to_vec(pool).map_err(io::Error::other)?;
         trace.record(&Input::Image(image))?;
+        trace.stamp(pool.now)?;
         Ok(trace)
     }
 
@@ -305,11 +311,28 @@ impl Trace {
     pub(crate) fn record(&mut self, input: &Input) -> io::Result<u64> {
         if let Input::Tick(now) = input {
             self.clock = (*now, *now);
+            self.stamp(*now)?;
         } else if self.clock.0 != self.clock.1 {
             self.clock.1 = self.clock.0;
             self.append(&Input::Tick(self.clock.0))?;
+            self.stamp(self.clock.0)?;
         }
         self.append(input)
+    }
+
+    /// States the real-time clock beside `now`, the pool's monotonic clock as the trace records
+    /// it: a record of the kind [`CLOCK`], `now` and the nanoseconds since the Unix epoch, both
+    /// little-endian `u64`s.
+    fn stamp(&mut self, now: u64) -> io::Result<()> {
+        let real = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+            });
+        let mut body = now.to_le_bytes().to_vec();
+        body.extend_from_slice(&real.to_le_bytes());
+        self.position += frame(&mut self.inputs, CLOCK, &body)?;
+        Ok(())
     }
 
     fn append(&mut self, input: &Input) -> io::Result<u64> {
