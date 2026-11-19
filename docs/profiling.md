@@ -40,7 +40,7 @@ A probe first reads a device switch, a word per module class and a master word i
 
 Each probe thus costs about a microsecond of every step even when switched off, and about another microsecond when it records, so the default probes each model's decoder or denoiser stack only; probing every layer costs 1–2% and every module 15–35%.
 
-`profiling_config.fence_probes = false` switches every probe off in place: a package that states it, applied with `PUT /admin/policy`, has the process write its devices' switches, and the graphs keep their probes, each of which then returns at once. Changing `fence_modules` changes which modules carry probes in the captured graphs, which is a new epoch (`docs/admin.md`).
+`profiling_config.fence_probes = false` switches every probe off in place: a package that states it, run with `uniserve serve` while the deployment serves ([Packages](admin.md#packages)), has the process write its devices' switches, and the graphs keep their probes, each of which then returns at once. Changing `fence_modules` changes which modules carry probes in the captured graphs, which is a new epoch (`docs/admin.md`).
 
 ## Expert load
 
@@ -64,10 +64,11 @@ GROUP BY 1 ORDER BY tokens DESC;
 
 ## Profiling sessions
 
-A session attaches collectors to every worker of the executing epoch for a window of steps or seconds, and leaves one SQLite file per worker in a directory it names. A session is the `[profiling_config.session]` table of the deployment's policy package, applied with `PUT /admin/policy` as every change is ([Policy](admin.md#policy)), so one session runs at a time: while the serving revision states the table, the serving epoch's workers run its session from the engine's next step boundary; a package that changes the table ends the running session and starts the one it states, and a package without it ends the running session. The change takes effect at a step and starts no epoch. The table's keys are the fields below:
+A session attaches collectors to every worker of the executing epoch for a window of steps or seconds, and leaves one SQLite file per worker in a directory it names. A session is the `[profiling_config.session]` table of the deployment's package, submitted by running `uniserve serve` on the package again as every change is ([Packages](admin.md#packages)), so one session runs at a time: while the serving revision states the table, the serving epoch's workers run its session from the engine's next step boundary; a package that changes the table ends the running session and starts the one it states, and a package without it ends the running session. The change takes effect at a step and starts no epoch. The table's keys are the fields below:
 
 ```toml
-[profiling_config.session]
+# qwen3/Cargo.toml
+[package.metadata.uniserve.profiling_config.session]
 collectors = ["timeline", "fence_timeline", "pm_sampling"]
 stages = ["decode"]
 start_step = 10
@@ -76,12 +77,13 @@ output_dir = "profiles"
 max_slowdown = 0.1
 ```
 
-`$admin` is the daemon's admin socket, whose path the daemon's readiness record states ([Listeners](admin.md#listeners)). With `next/` the serving package and the table added to its `config.toml`:
+With `./qwen3` the serving package:
 
 ```bash
-tar -cf next.tar -C next .
-curl --unix-socket "$admin" -X PUT --data-binary @next.tar http://admin/admin/policy   # start it
-# remove the table from next/config.toml, then apply next.tar the same way to end it now
+# add the session's table to qwen3/Cargo.toml
+uniserve serve ./qwen3   # start it: the command ends once the change converged
+# remove the table from qwen3/Cargo.toml
+uniserve serve ./qwen3   # end it now
 ```
 
 | Field | Default | Meaning |
@@ -102,7 +104,7 @@ curl --unix-socket "$admin" -X PUT --data-binary @next.tar http://admin/admin/po
 
 The session starts at the engine's next step boundary: the workers prepare their collectors and create their files, and answer with each collector's state, `prepared` or `unavailable` with the reason (a worker without CUPTI's subscription, a metric set that needs more than one pass). Each worker arms its collectors before the forward of the first step its window takes and disarms them after the forward of the last, as jobs that step's forward waits for, so that what CUPTI records begins and ends at step boundaries; it disarms them before a step of another stage and arms them again before the next selected one. A step is one batch's forward; every step during the session is listed in the file with whether the window took it. A session ends when every selected worker's window of steps ended (`end_reason` `window`), its seconds passed (`seconds`), a package changes or removes its table (`changed`, whoever wrote the package), the quality-of-service guard ends it (`quality of service`), or its epoch stops executing: an epoch change ends it before it parks the serving epoch (`epoch change`), and a rollback ends the session of the epoch on trial; neither carries a session into the next epoch. Ending has every worker of a serving epoch disarm, release its collectors, write what remains and close its file.
 
-A session's state is a `log` event of the observation store, whose `source` label is `profile`, for each replica each time its session changes: as it starts, at each of the quality-of-service guard's actions and as it ends. Its labels are `replica` and `session` (the session's identity, the same on every replica), and its fields the replica's session as it stands after the change: `state` (`running` while the replica's session records, `ending` while its workers write their files, `ended`), `epoch`, every worker's answer to its start (`workers`) and, once it ended, why and each worker's file and its rows by table (`end_reason`, `files`); the steps and the bytes the workers recorded so far (`steps`, `bytes_written`), reported with their batch results, and the windows that ended (`windows_ended`); the collectors still running (`collectors`); the step time before the session and over its last `guard_window_s` (`overhead`) and the guard's actions (`guard`); and the device storage it reserved (`device_storage`). A field that is not a string is its JSON text, and `message` is the change as one line. `/admin/query` reads them ([admin](admin.md)):
+A session's state is a `log` event of the observation store, whose `source` label is `profile`, for each replica each time its session changes: as it starts, at each of the quality-of-service guard's actions and as it ends. Its labels are `replica` and `session` (the session's identity, the same on every replica), and its fields the replica's session as it stands after the change: `state` (`running` while the replica's session records, `ending` while its workers write their files, `ended`), `epoch`, every worker's answer to its start (`workers`) and, once it ended, why and each worker's file and its rows by table (`end_reason`, `files`); the steps and the bytes the workers recorded so far (`steps`, `bytes_written`), reported with their batch results, and the windows that ended (`windows_ended`); the collectors still running (`collectors`); the step time before the session and over its last `guard_window_s` (`overhead`) and the guard's actions (`guard`); and the device storage it reserved (`device_storage`). A field that is not a string is its JSON text, and `message` is the change as one line. `/admin/query` reads them ([admin](admin.md)): `$admin` is the daemon's admin socket, whose path the daemon's readiness record states ([Listeners](admin.md#listeners)).
 
 ```bash
 curl --unix-socket "$admin" -G http://admin/admin/query --data-urlencode "q=
@@ -254,7 +256,7 @@ The spread is the standard deviation of the windows (three for the greedy points
 
 Set `profiling_config.nvtx_ranges = true` in the deployment to start its ranges on; a session's `timeline` collector also switches them on while it runs. Each worker, the thread of one device, marks every job it runs with a synchronous range of the `uniserve.worker` domain named for the job's kind: `uniserve.worker.execute`, `resume`, `pass`, `shadow`, `map`, `stamp`, `capture`, `prepare`, `switch`, `commit`, `rollback`, `profile` and `control`; `execute`, `resume` and `shadow` carry the batch ID as a numeric payload. Native ranges use the NVIDIA NVTX SDK directly and issue no CUDA operations. Nsight Systems holds CUPTI's subscription in the processes it traces, so their sessions run no CUPTI collector.
 
-Capture a representative workload with Nsight Systems. `CAPTURE` is an output prefix and `PACKAGE` a policy package whose `config.toml` states `profiling_config.nvtx_ranges = true`; run the fixed workload against the server the command starts.
+Capture a representative workload with Nsight Systems. `CAPTURE` is an output prefix and `PACKAGE` a deployment package whose `Cargo.toml` states `profiling_config.nvtx_ranges = true` under `[package.metadata.uniserve]`; run the fixed workload against the server the command starts.
 
 ```bash
 nsys profile \
