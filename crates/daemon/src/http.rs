@@ -552,93 +552,6 @@ mod tests {
         assert_eq!(body["data"][0]["id"], json!("renamed"), "{body}");
     }
 
-    /// A profiling session runs on every worker while the configuration states it, and a
-    /// change that states none ends it; each state it enters is a `log` event of source
-    /// `profile`. The test engine holds no rank: no worker runs a collector or writes a file.
-    #[tokio::test]
-    async fn a_profiling_session_runs_while_the_configuration_states_it() {
-        let leader = Arc::new(served_engine(crate::test_support::CHAT));
-        let output = tempfile::tempdir().expect("a profile directory");
-        let session = proto::profile::SessionRequest {
-            collectors: vec![
-                proto::profile::Collector::Timeline,
-                proto::profile::Collector::PmSampling,
-            ],
-            stages: vec!["decode".to_owned()],
-            output_dir: output.path().to_owned(),
-            ..proto::profile::SessionRequest::default()
-        };
-        take(&leader, |config| {
-            config.profiling_config.session = Some(session);
-        })
-        .await
-        .unwrap();
-        take(&leader, |config| config.profiling_config.session = None)
-            .await
-            .unwrap();
-
-        let rows = leader
-            .recorder()
-            .store()
-            .query(
-                "SELECT fields['state'] AS state, fields['end_reason'] AS reason FROM events \
-                 WHERE kind = 'log' AND labels['source'] = 'profile' ORDER BY time",
-            )
-            .await
-            .unwrap()
-            .json()
-            .unwrap();
-        let rows: Value = serde_json::from_slice(&rows).unwrap();
-        assert_eq!(
-            rows,
-            json!([
-                {"state": "running", "reason": null},
-                {"state": "ended", "reason": "changed"},
-            ])
-        );
-    }
-
-    /// A session of a window of seconds ends by itself once they passed.
-    #[tokio::test]
-    async fn a_session_ends_after_its_seconds() {
-        let leader = Arc::new(served_engine(crate::test_support::CHAT));
-        let output = tempfile::tempdir().expect("a profile directory");
-        take(&leader, |config| {
-            config.profiling_config.session = Some(proto::profile::SessionRequest {
-                collectors: vec![proto::profile::Collector::PmSampling],
-                seconds: Some(0.5),
-                output_dir: output.path().to_owned(),
-                ..proto::profile::SessionRequest::default()
-            });
-        })
-        .await
-        .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let rows = leader
-                .recorder()
-                .store()
-                .query(
-                    "SELECT fields['end_reason'] AS reason FROM events WHERE kind = 'log' \
-                     AND labels['source'] = 'profile' AND fields['state'] = 'ended'",
-                )
-                .await
-                .unwrap()
-                .json()
-                .unwrap();
-            let rows: Value = serde_json::from_slice(&rows).unwrap();
-            if rows != json!([]) {
-                assert_eq!(rows, json!([{"reason": "seconds"}]));
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the session runs on"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
     /// A LoRA adapter's checkpoint: one tensor in a safetensors file of a
     /// directory of its own, under the PEFT file name the engine reads
     /// (`adapter_model.safetensors`), its header padded to a multiple of eight
@@ -750,10 +663,10 @@ mod tests {
         assert_eq!(prompt_tokens().await, before);
     }
 
-    /// A configuration whose adapter takes the served model's name, or whose profiling session
-    /// runs no collector, is refused as a start refuses it.
+    /// A configuration whose adapter takes the served model's name is refused as a start
+    /// refuses it.
     #[test]
-    fn a_faulty_adapter_or_session_is_refused() {
+    fn a_faulty_adapter_is_refused() {
         let mut named = Config {
             model: Some("org/model".to_owned()),
             ..Config::default()
@@ -766,22 +679,6 @@ mod tests {
             .unwrap_err();
         assert!(
             format!("{error:#}").contains("adapters.org/model"),
-            "{error:#}"
-        );
-
-        let session = Config {
-            model: Some("org/model".to_owned()),
-            profiling_config: proto::config::ProfilingConfig {
-                session: Some(proto::profile::SessionRequest::default()),
-                ..proto::config::ProfilingConfig::default()
-            },
-            ..Config::default()
-        };
-        let error = session
-            .validate(&crate::config::Stated::default())
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("profiling_config.session"),
             "{error:#}"
         );
     }

@@ -1,7 +1,7 @@
 //! The snapshot an installation takes of a package: the files a revision
 //! holds, and the digest that names them among a module's inputs.
 //!
-//! A package (a scheduling policy, the processing program, any program) is a
+//! A package (a scheduling policy, any program) is a
 //! crate of a workspace, and its revision is the **whole workspace**: `package.toml` at the revision's
 //! root and, under [`WORKSPACE`], every file cargo packages of every workspace
 //! member (`cargo package --list`, which honours each crate's `include` and

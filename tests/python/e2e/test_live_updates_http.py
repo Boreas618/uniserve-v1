@@ -595,7 +595,7 @@ def test_a_hot_restart_hands_the_deployment_to_a_successor_daemon(
 
 
 def test_a_switch_after_a_hot_restart_finds_the_storage_of_the_epoch_before(
-    deployments: Deployments, repository: Path
+    deployments: Deployments,
 ):
     """A successor daemon learns what a target maps from the process that serves.
 
@@ -608,10 +608,7 @@ def test_a_switch_after_a_hot_restart_finds_the_storage_of_the_epoch_before(
         _serve(deployments, name) as server,
         updates.successors() as successors,
     ):
-        revisions = [
-            updates.processing_revision(server.build_server, repository)
-            for _ in range(2)
-        ]
+        revisions = [updates.epoch_change(index + 1) for index in range(2)]
         answer = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
         _change_epoch(server, revisions[0])
         _restart(server, successors)
@@ -1264,7 +1261,7 @@ def test_a_lost_main_process_is_relaunched_without_a_standby(
 
 
 def test_a_standby_started_after_a_switch_maps_what_its_epoch_serves_from(
-    deployments: Deployments, repository: Path
+    deployments: Deployments,
 ):
     """A standby of a target maps storage another epoch created.
 
@@ -1275,7 +1272,7 @@ def test_a_standby_started_after_a_switch_maps_what_its_epoch_serves_from(
     name = "qwen3-live-standby-switch"
     options = merged(OPTIONS, {"worker_config": {"standby": True}})
     with _serve(deployments, name, options=options) as server:
-        revision = updates.processing_revision(server.build_server, repository)
+        revision = updates.epoch_change(1)
         first = _wait_for_standby(server)
         _change_epoch(server, revision)
         _wait_for_standby(server, replaced=first)
@@ -1308,7 +1305,7 @@ def _rolled_back(applied: admin.Applied) -> None:
 
 
 def test_a_relaunched_epoch_hands_its_own_storage_to_the_next_target(
-    deployments: Deployments, repository: Path
+    deployments: Deployments,
 ):
     """A process started again keys the storage it creates by its own epoch.
 
@@ -1323,10 +1320,7 @@ def test_a_relaunched_epoch_hands_its_own_storage_to_the_next_target(
         {"update_config": {"previous_epoch": "weights", "trial": FAULT_TRIAL}},
     )
     with _serve(deployments, name, options=options) as server:
-        revisions = [
-            updates.processing_revision(server.build_server, repository)
-            for _ in range(3)
-        ]
+        revisions = [updates.epoch_change(index + 1) for index in range(3)]
         answer = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
         _change_epoch(server, revisions[0])
         _lose_the_serving_engine(
@@ -1345,7 +1339,7 @@ def test_a_relaunched_epoch_hands_its_own_storage_to_the_next_target(
 
 @pytest.mark.parametrize("previous_epoch", ["parked", "weights", "host"])
 def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
-    deployments: Deployments, repository: Path, previous_epoch: str
+    deployments: Deployments, previous_epoch: str
 ):
     """A target lost on trial rolls back with no request lost.
 
@@ -1365,7 +1359,7 @@ def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
         },
     )
     with _serve(deployments, name, options=options) as server:
-        revision = updates.processing_revision(server.build_server, repository)
+        revision = updates.epoch_change(1)
         before = _engine_pids(server)
         previous = admin.replica(server).epoch
         answer = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)

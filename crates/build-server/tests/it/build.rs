@@ -150,9 +150,8 @@ fn a_build_into_an_existing_store_keeps_the_revision_of_an_unchanged_package() {
     );
 }
 
-/// Every program of the release (`crates/scheduling/policies/<name>` and the
-/// processing program `crates/processing/program`, the packages the server
-/// installs from a source tree) is built by the server from the snapshot its
+/// Every program of the release (`crates/scheduling/policies/<name>`, the
+/// packages the server installs from a source tree) is built by the server from the snapshot its
 /// installation took of its whole workspace, with the lockfile's sources
 /// vendored and nothing fetched, into a module that states its kind; a second
 /// server over the same roots resolves the committed modules without building
@@ -168,18 +167,7 @@ fn the_release_programs_are_built_from_their_installed_snapshots() {
         .iter()
         .map(|directory| Manifest::load(directory).unwrap().backend)
         .collect();
-    assert_eq!(
-        names,
-        [
-            "arrival",
-            "chunk",
-            "expert-order",
-            "layout",
-            "role",
-            "ttft",
-            "processing"
-        ]
-    );
+    assert_eq!(names, ["arrival"]);
 
     let server = BuildServer::open(&config).unwrap();
     let mut revisions = Vec::new();

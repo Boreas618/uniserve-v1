@@ -25,69 +25,23 @@ pub struct Budget {
     pub memory: usize,
 }
 
-impl Budget {
-    /// What a control program's call runs within on the leader daemon: a second's worth of
-    /// instructions, ample for a decision over a few series, with the fuel of decoding the
-    /// configuration on top of it; and the memory of a program that keeps moving averages over
-    /// its own history.
-    pub const CONTROL: Budget = Budget {
-        fuel: 1_000_000_000,
-        per_byte: 200,
-        memory: 256 << 20,
-    };
-
-    /// What a routing program's call runs within on the leader daemon: it is on every request's
-    /// path, so its budget is a small fraction of a request's admission, beside decoding the
-    /// replicas' states.
-    pub const ROUTING: Budget = Budget {
-        fuel: 20_000_000,
-        per_byte: 200,
-        memory: 64 << 20,
-    };
-}
-
-/// One call into a program, by the export it enters: a program kind's (`new`, `step`, `save`,
-/// `restore`) or a processing program's (`scheduling::processing::name`).
+/// One call into a program, by the export it enters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Call {
     New,
     Step,
     Save,
     Restore,
-    Inbox,
-    Families,
-    Bind,
-    Render,
-    ParseOpen,
-    ParsePush,
-    ParseFinish,
-    ParseSave,
-    ParseRestore,
-    VideoCheck,
-    VideoProcess,
 }
 
 impl Call {
     /// The export the call enters.
     pub fn name(self) -> &'static str {
-        use scheduling::processing::name as processing;
-
         match self {
             Call::New => name::NEW,
             Call::Step => name::STEP,
             Call::Save => name::SAVE,
             Call::Restore => name::RESTORE,
-            Call::Inbox => processing::INBOX,
-            Call::Families => processing::FAMILIES,
-            Call::Bind => processing::BIND,
-            Call::Render => processing::RENDER,
-            Call::ParseOpen => processing::PARSE_OPEN,
-            Call::ParsePush => processing::PARSE_PUSH,
-            Call::ParseFinish => processing::PARSE_FINISH,
-            Call::ParseSave => processing::PARSE_SAVE,
-            Call::ParseRestore => processing::PARSE_RESTORE,
-            Call::VideoCheck => processing::VIDEO_CHECK,
-            Call::VideoProcess => processing::VIDEO_PROCESS,
         }
     }
 }
@@ -194,8 +148,6 @@ pub(crate) struct Context<H> {
     pub(crate) host: H,
     /// The text of the panic the module handed over before it traps.
     pub(crate) panic: Option<String>,
-    /// The budget's fuel per byte, which a host function's reply adds to the call.
-    pub(crate) per_byte: u64,
     /// The bytes the memory may grow to.
     memory: usize,
     /// Whether a growth past `memory` was refused, which explains the trap that follows.
@@ -247,8 +199,7 @@ pub(crate) fn check(module: &wasmtime::Module, exports: &[&str]) -> Result<(), c
 }
 
 /// What every instance of a module is: its store, its memory and buffer exports, and how a
-/// call into it ends. A program's [`Instance`] and a processing program's
-/// [`crate::Processor`] add the exports of their interface.
+/// call into it ends. A program's [`Instance`] adds the exports of its interface.
 ///
 /// Once a call ends it ([`Error::Ended`]), every later call returns the same reason.
 pub(crate) struct Core<H: 'static> {
@@ -261,20 +212,17 @@ pub(crate) struct Core<H: 'static> {
 }
 
 impl<H: Host> Core<H> {
-    /// Instantiates `module` in a store of its own, whose memory may grow to `memory` bytes and
-    /// whose host functions' replies add `per_byte` fuel per byte, and binds the buffer exports.
-    /// The module's own start code runs under `fuel`.
+    /// Instantiates `module` in a store of its own, whose memory may grow to `memory` bytes, and
+    /// binds the buffer exports. The module's own start code runs under `fuel`.
     pub(crate) fn start(
         module: &Module<H>,
         host: H,
         fuel: u64,
-        per_byte: u64,
         memory: usize,
     ) -> Result<(Self, wasmtime::Instance), Error> {
         let context = Context {
             host,
             panic: None,
-            per_byte,
             memory,
             exceeded: false,
         };
@@ -390,104 +338,6 @@ impl<H: Host> Core<H> {
         Ok(Some(reply))
     }
 
-    /// Writes `message` into a buffer of the module's memory and enters `export` with it, under
-    /// `fuel` plus `per_byte` fuel for each of its bytes, in the processing interface's call
-    /// convention: the export frees its message, and its reply stays in the module's own buffer
-    /// until the module's next call, which this decodes in place as an `O`.
-    pub(crate) fn consume<O: DeserializeOwned>(
-        &mut self,
-        call: Call,
-        export: TypedFunc<(u32, u32), u64>,
-        message: &[u8],
-        inbox: (u32, u32),
-        fuel: u64,
-        per_byte: u64,
-    ) -> Result<O, Error> {
-        self.alive()?;
-
-        let len = u32::try_from(message.len())
-            .map_err(|_| Error::Message("the message is larger than wasm32 addresses".into()))?;
-        let fuel = fuel.saturating_add(per_byte.saturating_mul(u64::from(len)));
-
-        // A message the module's message buffer holds is written there; a longer one into a
-        // buffer of `alloc`, which the export frees.
-        let (place, capacity) = inbox;
-        let ptr = if len <= capacity {
-            place
-        } else {
-            let alloc = self.alloc.clone();
-            self.enter(call, alloc, len, fuel)?
-        };
-        if ptr == 0 && len != 0 {
-            return Err(self.end(call, malformed("it could not hold the message")));
-        }
-        if self
-            .memory
-            .write(&mut self.store, ptr as usize, message)
-            .is_err()
-        {
-            return Err(self.end(
-                call,
-                malformed("its message buffer lies outside its memory"),
-            ));
-        }
-        let packed = self.enter(call, export, (ptr, len), fuel)?;
-        self.read_reply(call, packed)
-    }
-
-    /// Enters `export`, which takes no message, under `fuel`, in the processing interface's call
-    /// convention ([`Self::consume`]).
-    pub(crate) fn consume_empty<O: DeserializeOwned>(
-        &mut self,
-        call: Call,
-        export: TypedFunc<(), u64>,
-        fuel: u64,
-    ) -> Result<O, Error> {
-        self.alive()?;
-        let packed = self.enter(call, export, (), fuel)?;
-        self.read_reply(call, packed)
-    }
-
-    /// The place and length of a buffer of the module that `export` replies, packed, as a
-    /// processing module's `inbox` states its message buffer; `(0, 0)`, which holds no message,
-    /// for a reply outside the module's memory.
-    pub(crate) fn buffer(
-        &mut self,
-        call: Call,
-        export: TypedFunc<(), u64>,
-        fuel: u64,
-    ) -> Result<(u32, u32), Error> {
-        let packed = self.enter(call, export, (), fuel)?;
-        let Some((ptr, len)) = unpack(packed) else {
-            return Ok((0, 0));
-        };
-        let end = ptr as usize + len as usize;
-        if end > self.memory.data_size(&self.store) {
-            return Err(self.end(
-                call,
-                malformed("its message buffer lies outside its memory"),
-            ));
-        }
-        Ok((ptr, len))
-    }
-
-    /// The reply `packed` names in the module's own buffer, decoded in place as an `O`; the
-    /// module keeps the buffer.
-    fn read_reply<O: DeserializeOwned>(&mut self, call: Call, packed: u64) -> Result<O, Error> {
-        let Some((ptr, len)) = unpack(packed) else {
-            return Err(self.end(call, malformed("it replied nothing")));
-        };
-        let (start, end) = (ptr as usize, ptr as usize + len as usize);
-        let decoded = match self.memory.data(&self.store).get(start..end) {
-            Some(reply) => decode(reply)
-                .map_err(|error| malformed(format!("its reply does not decode: {error}"))),
-            None => Err(malformed(format!(
-                "its reply {ptr}+{len} lies outside its memory"
-            ))),
-        };
-        decoded.map_err(|reason| self.end(call, reason))
-    }
-
     /// The reply of `call` decoded as an `O`, ending the instance when it is missing or not one.
     pub(crate) fn decode<O: DeserializeOwned>(
         &mut self,
@@ -573,10 +423,6 @@ impl<H: Host> Core<H> {
         self.usage
     }
 
-    /// The bytes the instance's linear memory holds now.
-    pub(crate) fn memory_size(&self) -> usize {
-        self.memory.data_size(&self.store)
-    }
 }
 
 /// A program's instance: one program, its own linear memory, called one call at a time.
@@ -695,7 +541,7 @@ impl<H: Host> Instance<H> {
     /// Instantiates `module` in a store of its own and binds the exports.
     fn start(module: &Module<H>, host: H, budget: &Budget) -> Result<Self, Error> {
         let (mut core, instance) =
-            Core::start(module, host, budget.fuel, budget.per_byte, budget.memory)?;
+            Core::start(module, host, budget.fuel, budget.memory)?;
         Ok(Self {
             new: core.export(&instance, name::NEW)?,
             step: core.export(&instance, name::STEP)?,

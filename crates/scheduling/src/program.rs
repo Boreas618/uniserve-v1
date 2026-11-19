@@ -2,16 +2,13 @@
 //! program module offers its host, and the host functions it imports.
 //!
 //! A program reads one input and gives one output; its own fields are its state, which the host
-//! saves and restores across restarts and package updates. The four programs differ only in
-//! their input and output and in when the host steps them:
+//! saves and restores across restarts and package updates. The programs differ only in their
+//! input and output and in when the host steps them:
 //!
 //! | Program | Host | Input | Output | Stepped |
 //! | --- | --- | --- | --- | --- |
-//! | control | leader daemon | [`crate::control::State`] | `Option<Config>` | every `period` |
-//! | routing | leader daemon | [`crate::routing::Routing`] | [`crate::routing::Route`] | every request |
 //! | KV | every Storage Server | [`crate::kv::Hook`] | [`crate::kv::Action`] | every handoff; every `period` on the leader |
 //! | scheduling | every scheduler | the scheduling policy interface ([`crate::policy::Policy`]) | | every step |
-//! | processing | leader daemon | the processing interface ([`crate::processing::Processing`]) | | every request |
 //!
 //! # The module
 //!
@@ -45,13 +42,6 @@
 //! | Import | Signature | Programs | Message | Reply |
 //! | --- | --- | --- | --- | --- |
 //! | `log` | `(level: u32, ptr: u32, len: u32)` | all | the record's text | |
-//! | `stats` | `(ptr: u32, len: u32) -> f64` | control | [`crate::control::Query`] | the value |
-//! | `group` | `(ptr: u32, len: u32) -> u64` | control | [`crate::control::Group`] | `BTreeMap<String, f64>` |
-//! | `events` | `(ptr: u32, len: u32) -> u64` | control | [`crate::control::Filter`] | `Vec<Record>` |
-//! | `validate` | `(ptr: u32, len: u32) -> u64` | control | `Config` | `Result<Report, String>` |
-//!
-//! A reply of a host function is a buffer the host allocates with the module's `alloc` export,
-//! packed as an export's reply is, which the module frees once it has decoded it.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -81,50 +71,29 @@ pub trait Program: Serialize + DeserializeOwned {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// The leader daemon's control program: [`crate::control::State`] in, a configuration out.
-    Control,
-    /// The leader daemon's routing program: [`crate::routing::Routing`] in,
-    /// [`crate::routing::Route`] out.
-    Routing,
     /// Every Storage Server's KV program: [`crate::kv::Hook`] in, [`crate::kv::Action`] out.
     Kv,
     /// Every scheduler's scheduling policy ([`crate::policy::Policy`]).
     Scheduling,
-    /// An epoch's request processing on the leader daemon ([`crate::processing::Processing`]),
-    /// which the epoch's module set fixes beside its engine rather than a package's
-    /// `[programs]`.
-    Processing,
 }
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Kind; 5] = [
-        Kind::Control,
-        Kind::Routing,
-        Kind::Kv,
-        Kind::Scheduling,
-        Kind::Processing,
-    ];
+    pub const ALL: [Kind; 2] = [Kind::Kv, Kind::Scheduling];
 
     /// The kind's name, as `events` and the configuration's reports name it.
     pub fn name(self) -> &'static str {
         match self {
-            Kind::Control => "control",
-            Kind::Routing => "routing",
             Kind::Kv => "kv",
             Kind::Scheduling => "scheduling",
-            Kind::Processing => "processing",
         }
     }
 
     /// The kind's number in a module's [`SECTION`].
     pub const fn code(self) -> u8 {
         match self {
-            Kind::Control => 1,
-            Kind::Routing => 2,
             Kind::Kv => 3,
             Kind::Scheduling => 4,
-            Kind::Processing => 5,
         }
     }
 
@@ -133,14 +102,12 @@ impl Kind {
         Kind::ALL.into_iter().find(|kind| kind.code() == code)
     }
 
-    /// The version of the interface a program of this kind speaks: [`INTERFACE_VERSION`], the
-    /// scheduling policy interface's own ([`crate::INTERFACE_VERSION`]), or the processing
-    /// interface's ([`crate::processing::INTERFACE_VERSION`]).
+    /// The version of the interface a program of this kind speaks: [`INTERFACE_VERSION`], or the
+    /// scheduling policy interface's own ([`crate::INTERFACE_VERSION`]).
     pub fn interface_version(self) -> u32 {
         match self {
-            Kind::Control | Kind::Routing | Kind::Kv => INTERFACE_VERSION,
+            Kind::Kv => INTERFACE_VERSION,
             Kind::Scheduling => crate::INTERFACE_VERSION,
-            Kind::Processing => crate::processing::INTERFACE_VERSION,
         }
     }
 }
@@ -149,14 +116,6 @@ impl Kind {
 pub trait Input: DeserializeOwned {
     /// The kind of program that reads it.
     const KIND: Kind;
-}
-
-impl Input for crate::control::State {
-    const KIND: Kind = Kind::Control;
-}
-
-impl Input for crate::routing::Routing {
-    const KIND: Kind = Kind::Routing;
 }
 
 impl Input for crate::kv::Hook {
@@ -173,9 +132,9 @@ impl Input for crate::kv::Tiering {
     const KIND: Kind = Kind::Kv;
 }
 
-/// The version of the program interface of the control, routing and KV programs: the exports,
-/// the host functions and the messages of this module and of [`crate::control`],
-/// [`crate::routing`] and [`crate::kv`]. Every change that is not an addition raises it.
+/// The version of the program interface of the KV program: the exports, the host functions and
+/// the messages of this module and of [`crate::kv`]. Every change that is not an addition raises
+/// it.
 pub const INTERFACE_VERSION: u32 = 1;
 
 /// The custom section of a program module that states what it is: its [`Kind`]'s code, then the
@@ -213,10 +172,6 @@ pub mod name {
     pub const RESTORE: &str = "restore";
 
     pub const LOG: &str = "log";
-    pub const STATS: &str = "stats";
-    pub const GROUP: &str = "group";
-    pub const EVENTS: &str = "events";
-    pub const VALIDATE: &str = "validate";
 }
 
 /// The functions a program module exports beside its `memory`.
@@ -345,16 +300,15 @@ macro_rules! export {
 }
 
 /// The module side of the exports and the host functions, which [`export!`](crate::export)
-/// expands into calls of, and through which the views of [`crate::control`] call the host.
+/// expands into calls of.
 pub mod guest {
     use std::sync::Once;
 
     use serde::Serialize;
-    use serde::de::DeserializeOwned;
 
     use super::{Level, PANIC, Program};
     use crate::abi::{hand, message};
-    use crate::wire::{decode, encode, unpack};
+    use crate::wire::{decode, encode};
 
     /// Installs, once per module, the panic hook that hands the host a panic's text before the
     /// module traps, and the logger that forwards the `log` crate's records to `uniserve.log`.
@@ -475,57 +429,6 @@ pub mod guest {
         }
     }
 
-    /// Calls the host function `function` with `request` encoded and decodes the buffer it
-    /// replies; a trap when either does not code, since host and program are built from the
-    /// same types.
-    pub(crate) fn exchange<T: DeserializeOwned>(
-        function: fn(u32, u32) -> u64,
-        request: &impl Serialize,
-        what: &str,
-    ) -> T {
-        let bytes =
-            encode(request).unwrap_or_else(|error| panic!("the {what} does not encode: {error}"));
-        let Ok(len) = u32::try_from(bytes.len()) else {
-            panic!("a {what} fits in a u32 length");
-        };
-
-        let packed = function(bytes.as_ptr() as usize as u32, len);
-        let (ptr, len) =
-            unpack(packed).unwrap_or_else(|| panic!("the host replied nothing to the {what}"));
-        // SAFETY: the host wrote the reply into a buffer of this module's `alloc` export.
-        let reply = unsafe { message(ptr, len) };
-        let value = decode(reply)
-            .unwrap_or_else(|error| panic!("the reply to the {what} does not decode: {error}"));
-        // SAFETY: the buffer came from `alloc` with this length and is no longer read.
-        unsafe { crate::abi::release(ptr, len) };
-        value
-    }
-
-    /// `uniserve.stats`: the value of one aggregate over one window of a series.
-    pub fn stats(query: &crate::control::Query) -> f64 {
-        let bytes =
-            encode(query).unwrap_or_else(|error| panic!("the query does not encode: {error}"));
-        let Ok(len) = u32::try_from(bytes.len()) else {
-            panic!("a query fits in a u32 length");
-        };
-        imports::stats(bytes.as_ptr() as usize as u32, len)
-    }
-
-    /// `uniserve.group`: one aggregate of each value of a label among a selection's series.
-    pub fn group(group: &crate::control::Group) -> std::collections::BTreeMap<String, f64> {
-        exchange(imports::group, group, "grouping")
-    }
-
-    /// `uniserve.events`: the records of one kind a filter selects.
-    pub fn events(filter: &crate::control::Filter) -> Vec<crate::control::Record> {
-        exchange(imports::events, filter, "filter")
-    }
-
-    /// `uniserve.validate`: what applying `config` would do, or why it is rejected.
-    pub fn validate(config: &crate::control::Config) -> Result<crate::control::Report, String> {
-        exchange(imports::validate, config, "configuration")
-    }
-
     /// The host functions. They exist only in a wasm32 module, where the host links them; a
     /// native build of a program has no host to call.
     #[cfg(target_arch = "wasm32")]
@@ -534,39 +437,11 @@ pub mod guest {
         unsafe extern "C" {
             #[link_name = "log"]
             fn host_log(level: u32, ptr: u32, len: u32);
-            #[link_name = "stats"]
-            fn host_stats(ptr: u32, len: u32) -> f64;
-            #[link_name = "group"]
-            fn host_group(ptr: u32, len: u32) -> u64;
-            #[link_name = "events"]
-            fn host_events(ptr: u32, len: u32) -> u64;
-            #[link_name = "validate"]
-            fn host_validate(ptr: u32, len: u32) -> u64;
         }
 
         pub(super) fn log(level: u32, text: &str) {
             // SAFETY: the host reads `len` bytes at `ptr` during the call; `text` outlives it.
             unsafe { host_log(level, text.as_ptr() as u32, text.len() as u32) }
-        }
-
-        pub(super) fn stats(ptr: u32, len: u32) -> f64 {
-            // SAFETY: the host reads the message during the call; the caller keeps it alive.
-            unsafe { host_stats(ptr, len) }
-        }
-
-        pub(super) fn group(ptr: u32, len: u32) -> u64 {
-            // SAFETY: as in `stats`.
-            unsafe { host_group(ptr, len) }
-        }
-
-        pub(super) fn events(ptr: u32, len: u32) -> u64 {
-            // SAFETY: as in `stats`.
-            unsafe { host_events(ptr, len) }
-        }
-
-        pub(super) fn validate(ptr: u32, len: u32) -> u64 {
-            // SAFETY: as in `stats`.
-            unsafe { host_validate(ptr, len) }
         }
     }
 
@@ -576,22 +451,6 @@ pub mod guest {
                                 host; a native build has none";
 
         pub(super) fn log(_: u32, _: &str) {
-            panic!("{HOSTLESS}")
-        }
-
-        pub(super) fn stats(_: u32, _: u32) -> f64 {
-            panic!("{HOSTLESS}")
-        }
-
-        pub(super) fn group(_: u32, _: u32) -> u64 {
-            panic!("{HOSTLESS}")
-        }
-
-        pub(super) fn events(_: u32, _: u32) -> u64 {
-            panic!("{HOSTLESS}")
-        }
-
-        pub(super) fn validate(_: u32, _: u32) -> u64 {
             panic!("{HOSTLESS}")
         }
     }

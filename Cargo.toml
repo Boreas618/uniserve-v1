@@ -18,14 +18,10 @@ members = [
     "crates/ops",
     "crates/ops/derive",
     "crates/processing",
-    "crates/processing/program",
     "crates/processing/testing",
     "crates/program",
     "crates/registry",
     "crates/registry/tests/deployment",
-    "crates/program/testing",
-    "crates/program/tests/programs/chunk",
-    "crates/program/tests/programs/fastest",
     "crates/program/tests/programs/kv",
     "crates/build-server",
     "crates/compile",
@@ -34,11 +30,6 @@ members = [
     "crates/proto/derive",
     "crates/scheduling",
     "crates/scheduling/policies/arrival",
-    "crates/scheduling/policies/chunk",
-    "crates/scheduling/policies/expert-order",
-    "crates/scheduling/policies/layout",
-    "crates/scheduling/policies/role",
-    "crates/scheduling/policies/ttft",
     "crates/service",
     "crates/storage",
     "crates/storage-server",
@@ -159,7 +150,6 @@ models = { path = "crates/models" }
 processing = { path = "crates/processing" }
 processing-testing = { path = "crates/processing/testing" }
 program = { path = "crates/program" }
-program-testing = { path = "crates/program/testing" }
 registry = { path = "crates/registry" }
 build-server = { path = "crates/build-server" }
 compile = { path = "crates/compile" }
@@ -225,7 +215,6 @@ fastokens = "0.3.2"
 futures = "0.3.31"
 # The randomness interface the JSON Schema validator seeds its hash maps through, whose `custom`
 # backend a processing program's wasm32 module links from `crates/processing/src/entropy.rs`.
-getrandom = "0.3.4"
 hf-hub = { version = "0.5.0", default-features = false, features = ["tokio", "ureq", "rustls-tls"] }
 http-body = "1.0.1"
 http-body-util = "0.1.3"

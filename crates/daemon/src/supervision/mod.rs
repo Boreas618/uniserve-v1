@@ -1048,8 +1048,6 @@ mod tests {
         };
         let modules = proto::module::ModuleSet {
             policy: package("fcfs", 2),
-            programs: Default::default(),
-            processing: None,
         };
         let prepared = ask(
             &mut client,

@@ -163,8 +163,6 @@ pub fn launch() -> EngineArgs {
     );
     let modules = proto::module::ModuleSet {
         policy: policy_revision(""),
-        programs: Default::default(),
-        processing: None,
     };
     let sizes = |sizes: &[u32]| {
         Some(

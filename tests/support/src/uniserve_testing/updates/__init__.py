@@ -5,9 +5,8 @@ The update modules (``test_live_updates_http.py`` and
 they serve. They share:
 
 - :data:`PROFILE`, the options of the deployment the live-update cases serve;
-- :func:`processing_revision`, a new revision of the tree's processing
-  program built at the run's Build Server, which changes an epoch's request
-  side and nothing it computes;
+- :func:`epoch_change`, options whose change is an epoch and changes nothing
+  a chat engine computes;
 - :class:`Stream`, a streamed completion read on a thread of its own that
   wakes its waiters at each frame, so a case acts a number of tokens into a
   response without polling it, and :func:`numbers`, a count's numbers;
@@ -38,8 +37,7 @@ from typing import Any
 
 import httpx
 
-from uniserve_testing import builds, chat
-from uniserve_testing.builds import BuildServer
+from uniserve_testing import chat
 from uniserve_testing.deployments import storage_socket
 from uniserve_testing.devices import Lease
 from uniserve_testing.servers import environment
@@ -63,20 +61,22 @@ PROFILE: dict[str, Any] = {
 BALLAST = "uniserve_testing.updates.ballast"
 
 
-def processing_revision(
-    build_server: BuildServer, repository: Path
-) -> dict[str, Any]:
-    """The options that select a new revision of the processing program.
+#: The media pool's queue depth a deployment states none of
+#: (``proto::config::DEFAULT_HOST_QUEUE_DEPTH``).
+HOST_QUEUE_DEPTH = 4
 
-    The revision is installed and its module built now, at `build_server`.
-    It runs the same code as the serving one under another revision, which
-    is an epoch that changes nothing the engines compute, and an update to it
-    builds nothing while it prepares: a request started after this still
-    streams when the switch comes.
+
+def epoch_change(index: int) -> dict[str, Any]:
+    """The options of the `index`-th epoch change of a chat deployment.
+
+    The media pool's queue depth (``worker_config.host_queue_depth``) builds
+    the main process, so its change is an epoch; a chat model's engines use
+    no media pool, so the target computes what the serving epoch computes,
+    and an update to it builds nothing while it prepares: a request started
+    before it still streams when the switch comes. Each `index` states
+    another depth, so successive changes each move the deployment.
     """
-    installed = build_server.install(repository / builds.PROCESSING_PACKAGE)
-    build_server.resolve(installed.op, installed.backend, installed.revision)
-    return {"worker_config": {"processing_revision": installed.revision}}
+    return {"worker_config": {"host_queue_depth": HOST_QUEUE_DEPTH + index}}
 
 
 def listing(uniserve: Path, runtime: Path) -> dict[str, Any]:

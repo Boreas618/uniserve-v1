@@ -296,10 +296,6 @@ role = \"prefill\"
                 "decode_batch_szes",
             ),
             ("max_running_requests = 0\n", "max_running_requests"),
-            (
-                "[programs.chunk]\nsource = \"chunk\"\n",
-                "programs.chunk.source",
-            ),
             ("max_batch = 4\n", "max_batch"),
             ("[quantization]\nmode = \"fastest\"\n", "quantization.mode"),
             (

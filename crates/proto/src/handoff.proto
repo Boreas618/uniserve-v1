@@ -201,7 +201,7 @@ message Lowering {
   // The response's OpenAI fields.
   ChatResponseOptions response = 6;
   // The response's clock is its assembly's (`Assembly.started_unix_us`). Its
-  // parsers are the processing program's, whose state is `Processor`.
+  // parsers are the request's processor's, whose state is `Processor`.
   reserved 5, 7, 8;
   reserved "parser", "compile_us", "started_unix_us";
 }
@@ -291,18 +291,19 @@ message IncrementalDecode {
   uint64 min_bytes_to_buffer = 9;
 }
 
-// The parsers of a response's reasoning and tool calls, which the epoch's
-// processing program holds: their state as the program saved it, opaque to the
-// daemon, and the program that saved it, which restores it. A successor
-// restores it in the same program, which its epoch's module set fixes, so a
-// new tool-call or reasoning format changes nothing here.
+// The parsers of a response's reasoning and tool calls, which the request's
+// processor holds: their state as the processor saved it, opaque to the daemon,
+// and the processor that saved it, which restores it. A successor restores it
+// in a processor of the same identity, so a new tool-call or reasoning format
+// changes nothing here.
 message Processor {
   reserved 1, 2;
   reserved "reasoning", "tools";
-  // The parsers' state (`scheduling::processing`'s `parse_save`).
+  // The parsers' state, as the processor saved it.
   bytes state = 3;
-  // The SHA-256 of the processing program's module that saved it, in hex.
-  string program = 4;
+  // The processor that saved it: `builtin`, or the digest of the deployment's
+  // module whose processor did.
+  string processor = 4;
 }
 
 // The assistant blocks a chat response assembled.

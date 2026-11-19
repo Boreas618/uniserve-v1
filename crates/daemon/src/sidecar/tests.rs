@@ -594,7 +594,7 @@ async fn the_planners_decision_is_written_as_the_replicas_roles() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    assert_eq!(written.writer, "dynamo");
+    assert_eq!(written.submitter, "dynamo");
     let roles: HashMap<String, Role> = revisions
         .load(2)
         .unwrap()

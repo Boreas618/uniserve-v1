@@ -1,22 +1,21 @@
 //! The program host: runs a policy package's programs, each a wasm32 module built from a crate
 //! that implements `scheduling::program::Program`.
 //!
-//! The leader daemon hosts the control and routing programs, every Storage Server the KV
-//! program, and every scheduler the scheduling policy; this library is the one mechanism they
-//! share. The interface is the `scheduling` crate's: the exports a module offers, the host
+//! Every Storage Server hosts the KV program, and every scheduler the scheduling policy; this
+//! library is the one mechanism they share. The interface is the `scheduling` crate's: the exports a module offers, the host
 //! functions it imports, and the messages, JSON of the SDK's types in buffers of the module's
 //! linear memory (`scheduling::program`).
 //!
 //! # Use
 //!
 //! ```ignore
-//! let module = Module::<Leader>::control(&bytes)?;          // compiled once, instantiated often
-//! let mut chunk = match Instance::restore(&module, leader, &budget, &saved) {
-//!     Err(Error::State(_)) => Instance::new(&module, leader, &budget, &args)?,
+//! let module = Module::<Server>::new(&bytes)?;          // compiled once, instantiated often
+//! let mut kv = match Instance::restore(&module, server, &budget, &saved) {
+//!     Err(Error::State(_)) => Instance::new(&module, server, &budget, &args)?,
 //!     instance => instance?,
 //! };
-//! let config: Option<Config> = chunk.step(&State::new("chunk", now, config))?;
-//! let saved = chunk.save()?;
+//! let action: Action = kv.step(&hook)?;
+//! let saved = kv.save()?;
 //! ```
 //!
 //! - One wasmtime engine per process ([`engine`]) compiles every module; a [`Module`] is linked
@@ -25,13 +24,7 @@
 //!   WASI: it reaches nothing but its host functions. Its calls run one at a time (`&mut self`).
 //! - Every call is given a fuel budget ([`Budget`]), the instructions it may execute, and its
 //!   memory is bounded.
-//! - The host functions are answered by the embedder: `uniserve.log` by [`Host`], which every
-//!   program may call, `uniserve.stats`, `uniserve.group`, `uniserve.events` and
-//!   `uniserve.validate` by [`Control`], which only a control program's module is linked with,
-//!   and `uniserve.token` and `uniserve.encode` by [`Vocabulary`], which only a processing
-//!   program's module is linked with ([`Module::processing`]).
-//! - A processing program (`scheduling::processing`) has exports of its own: its instance is a
-//!   [`Processor`], whose calls each run within the budget of their export ([`Budgets`]).
+//! - The host function `uniserve.log` is answered by the embedder ([`Host`]).
 //! - A program that panics, runs past its fuel, traps or breaks the protocol ends its instance
 //!   ([`Error::Ended`] with its [`Reason`]); the embedder records it. The host never panics on
 //!   a program's behaviour.
@@ -41,39 +34,17 @@
 
 mod host;
 mod instance;
-mod processing;
 
 use std::sync::OnceLock;
 
-pub use host::{Control, Host};
+pub use host::Host;
 pub use instance::{Budget, Call, Error, Instance, Reason, Usage};
-pub use processing::{Budgets, Fuel, Processor, Vocabulary};
-pub use scheduling::control::{
-    Config, Filter, Function, Group, Query, Record, Report, Room, State,
-};
 pub use scheduling::program::{Kind, Level};
 
-/// The versions of the processing interface (`scheduling::processing`) this host runs a
-/// processing program of. A module states the one version its SDK was compiled for
-/// (`scheduling::processing::INTERFACE_VERSION`, in its section), and the host runs a module of
-/// any version of the window: its newest is this build's SDK's, and its oldest the previous
-/// release's. A version changes the exports and their JSON messages only by additions (a field
-/// with a default, an export the host calls only of a module that states a version with it), so
-/// the host reads a module's replies of every version of the window with its own types; a
-/// change that is not an addition keeps the previous version's handling beside its own, selected
-/// by the module's version ([`Module::version`]), until the window's oldest passes it.
-pub const PROCESSING: service::Versions =
-    service::Versions::new(1, scheduling::processing::INTERFACE_VERSION);
-
-/// The versions of the interface of programs of `kind` this host runs: [`PROCESSING`] for a
-/// processing program, and the one version of this build's SDK for every other kind.
+/// The versions of the interface of programs of `kind` this host runs: the one version of this
+/// build's SDK.
 pub fn versions(kind: Kind) -> service::Versions {
-    match kind {
-        Kind::Processing => PROCESSING,
-        Kind::Control | Kind::Routing | Kind::Kv | Kind::Scheduling => {
-            service::Versions::one(kind.interface_version())
-        }
-    }
+    service::Versions::one(kind.interface_version())
 }
 
 /// The process's one wasmtime engine, which compiles and runs every program module.
@@ -175,7 +146,7 @@ impl<H: 'static> Module<H> {
 
 impl<H: Host> Module<H> {
     /// Compiles `bytes`, a wasm32 module of a routing or KV program: linked with `uniserve.log`
-    /// only. A processing program's module is compiled by [`Module::processing`].
+    /// only.
     ///
     /// # Errors
     ///
@@ -186,7 +157,7 @@ impl<H: Host> Module<H> {
     pub fn new(bytes: &[u8]) -> Result<Self, Error> {
         let mut linker = wasmtime::Linker::new(engine()?);
         host::log(&mut linker)?;
-        Self::link(bytes, &linker, &[Kind::Routing, Kind::Kv])
+        Self::link(bytes, &linker, &[Kind::Kv])
     }
 
     fn link(
@@ -212,12 +183,7 @@ impl<H: Host> Module<H> {
 
         let module = wasmtime::Module::new(engine()?, bytes)
             .map_err(|error| Error::Load(format!("the bytes are not a program module: {error}")))?;
-        let exports: &[&str] = if kind == Kind::Processing {
-            &scheduling::processing::EXPORTS
-        } else {
-            &scheduling::program::EXPORTS
-        };
-        instance::check(&module, exports)?;
+        instance::check(&module, &scheduling::program::EXPORTS)?;
 
         let pre = linker
             .instantiate_pre(&module)
@@ -226,17 +192,3 @@ impl<H: Host> Module<H> {
     }
 }
 
-impl<H: Control> Module<H> {
-    /// Compiles `bytes`, a wasm32 module, as a control program: linked with `uniserve.log`,
-    /// `uniserve.stats`, `uniserve.group`, `uniserve.events` and `uniserve.validate`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Module::new`].
-    pub fn control(bytes: &[u8]) -> Result<Self, Error> {
-        let mut linker = wasmtime::Linker::new(engine()?);
-        host::log(&mut linker)?;
-        host::control(&mut linker)?;
-        Self::link(bytes, &linker, &[Kind::Control])
-    }
-}

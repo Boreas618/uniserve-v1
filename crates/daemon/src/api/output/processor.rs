@@ -28,7 +28,7 @@ use crate::api::output::chat::ChatParser;
 use crate::api::output::chat::structured::StructuredEventState;
 use crate::api::output::text::{DecodeStream, DecodedTextEvent};
 use crate::api::output::{OutputError, RequestOutput, RequestUsage};
-use crate::api::program::{Binding, Session};
+use crate::api::processing::{Binding, Session};
 use crate::api::tokenizer::DynTokenizer;
 
 /// The output processing of one token request.

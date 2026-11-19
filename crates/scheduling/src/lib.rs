@@ -8,17 +8,15 @@
 //!
 //! Every program implements [`program::Program`] (`new`, `step`) and exports itself with
 //! [`export!`]; [`program`] states the exports, the host functions and the call convention, and
-//! [`prelude`] is what a program crate starts from. The inputs and outputs of the programs are
-//! [`control`] (the leader daemon's control programs: [`control::State`] in, a configuration
-//! out), [`routing`] (the leader daemon's routing program: [`routing::Routing`] in,
-//! [`routing::Route`] out) and [`kv`] (the Storage Servers' KV program: handoff paths and
-//! tiering moves).
+//! [`prelude`] is what a program crate starts from. The input and output of the KV program, the
+//! Storage Servers' handoff paths and tiering moves, are [`kv`]; a replica's role is
+//! [`routing::Role`].
 //!
 //! # Request processing
 //!
-//! An epoch's request processing is a program too, with an interface of its own
-//! ([`processing`]): the leader daemon asks it for the epoch's model families, binds one to a
-//! checkpoint, renders chat requests, parses completions and applies a video family's rules.
+//! The messages between the leader daemon and the built-in processor ([`processing`]): a
+//! family's declaration, its binding to a checkpoint, a chat request's render, a completion's
+//! parse and a video family's rules.
 //!
 //! # The scheduling policy
 //!
@@ -52,7 +50,6 @@
 pub const INTERFACE_VERSION: u32 = 9;
 
 pub mod abi;
-pub mod control;
 pub mod decision;
 pub mod event;
 pub mod ids;

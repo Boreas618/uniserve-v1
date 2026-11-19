@@ -46,7 +46,7 @@ use crate::api::input::{
 };
 use crate::api::model::ModelConfig;
 use crate::api::output::RequestOutputStream;
-use crate::api::program::Program;
+use crate::api::processing::Processors;
 use crate::api::protocol::VideoGenerationRequest;
 use crate::config::{Config, Stated};
 use crate::engine::client::{EngineClient, EngineReport, EngineState, StatsSink, SubmitError};
@@ -76,11 +76,6 @@ pub struct Leader {
     log_requests: bool,
     /// The deployment's writer of the observation store.
     recorder: Recorder,
-    /// The routing program every new request is routed through, while one runs
-    /// (`crate::programs`).
-    router: Arc<crate::programs::Router>,
-    /// The cluster directory the routing program's prefix hits are read from.
-    directory: Arc<crate::directory::Directory>,
     /// Periodic throughput logging, stopped with the engine.
     _stats_logger: Option<StatsLogger>,
 }
@@ -99,9 +94,6 @@ pub(crate) struct Replicas {
     /// generation is paused, the engine sleeps, or no engine is ready
     /// (`DeploymentStatus::held`).
     pub(crate) held: AtomicUsize,
-    /// The last profiling session's identity, which every replica's session of it states
-    /// (`crate::profiling`).
-    profile_sessions: std::sync::atomic::AtomicU64,
     /// The request processor of the model files the serving epoch runs (its tokenizer, chat
     /// template and model facts): a request takes the one that serves when it arrives and keeps
     /// it to its end, and an epoch switch to model files that process requests otherwise
@@ -121,11 +113,6 @@ impl Replicas {
     /// the requests processed with that one keep it to their ends.
     pub(crate) fn process_with(&self, processor: Arc<Processor>) -> Arc<Processor> {
         std::mem::replace(&mut *service::lock(&self.processor), processor)
-    }
-
-    /// The identity of the deployment's next profiling session.
-    pub(crate) fn next_profile(&self) -> u64 {
-        self.profile_sessions.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// The replicas that serve requests now.
@@ -151,19 +138,12 @@ impl crate::migration::Reroute for Replicas {
 }
 
 /// One scheduler of a serving replica, as a route chooses among them: the replica, the
-/// scheduler's index in its engine and in the deployment, its role, its requests in flight and
-/// its latest report's load.
+/// scheduler's index in its engine and in the deployment, its role and its requests in flight.
 struct Candidate {
     replica: Arc<Replica>,
     scheduler: u32,
-    /// The deployment's index of the scheduler, which `replicas.<id>` names it by.
-    index: usize,
     role: Role,
     running: u32,
-    load: Option<crate::observe::Load>,
-    /// How its prefix is looked up in the cluster directory; `None` for an engine run elsewhere
-    /// or one that keys no pages.
-    placed: Option<crate::directory::Placed>,
 }
 
 /// Every scheduler of `serving`'s engines, in the deployment's order of replicas and schedulers.
@@ -173,32 +153,14 @@ fn candidates(serving: &[Arc<Replica>]) -> Vec<Candidate> {
         let Some(client) = replica.hold.client() else {
             continue;
         };
-        let epoch = client.epoch();
         let running = client.in_flight_by_scheduler();
-        // Every scheduler of an engine keys its pages from the engine's seeds, on the engine's
-        // node: its scheduler node.
-        let placed = {
-            let served = service::lock(&replica.served);
-            let seed = client.info().prefix_seeds.first().copied();
-            served
-                .as_ref()
-                .zip(seed)
-                .map(|(args, seed)| crate::directory::Placed {
-                    seed,
-                    block: args.engine_config.kv_cache.block_tokens(),
-                    host: args.engine_config.parallel.engine_host.clone(),
-                })
-        };
         for (scheduler, running) in running.into_iter().enumerate() {
             let scheduler = u32::try_from(scheduler).unwrap_or(u32::MAX);
             candidates.push(Candidate {
-                index: replica_id(replica.ordinal, scheduler) as usize,
                 role: replica.role(scheduler),
-                load: replica.observer.load(epoch, scheduler),
                 replica: Arc::clone(replica),
                 scheduler,
                 running,
-                placed: placed.clone(),
             });
         }
     }
@@ -210,81 +172,6 @@ fn candidates(serving: &[Arc<Replica>]) -> Vec<Candidate> {
 fn loads(candidates: &[Candidate]) -> Vec<(Role, u32)> {
     let load = |candidate: &Candidate| (candidate.role, candidate.running);
     candidates.iter().map(load).collect()
-}
-
-/// The prefix of the prompt `tokens` of isolation key `isolation` the cluster directory knows
-/// each candidate holds, by tier, with the prompt's page keys
-/// (`crate::directory::Directory::hits`); a candidate whose `placed` entry is `None` holds none.
-/// Blocks on the directory's answer.
-fn prefix(
-    directory: &crate::directory::Directory,
-    (tokens, isolation): (&[u32], Option<u64>),
-    placed: &[Option<crate::directory::Placed>],
-) -> (Vec<storage::Key>, Vec<Vec<scheduling::routing::Hit>>) {
-    let known: Vec<(usize, crate::directory::Placed)> = placed
-        .iter()
-        .enumerate()
-        .filter_map(|(index, placed)| Some((index, placed.clone()?)))
-        .collect();
-    let replicas: Vec<crate::directory::Placed> =
-        known.iter().map(|(_, placed)| placed.clone()).collect();
-    let (keys, found) = directory.hits(tokens, isolation, &replicas);
-    let mut hits = vec![Vec::new(); placed.len()];
-    for ((index, _), found) in known.iter().zip(found) {
-        hits[*index] = found;
-    }
-    (keys, hits)
-}
-
-/// The routing program's input for `request` of session `session` over `candidates`: each
-/// scheduler's role, requests in flight and latest report's load, and the prefix the cluster
-/// directory knows it holds (`prefix`: the prompt's page keys and each candidate's hits).
-fn routing(
-    request: &Request,
-    session: Option<&str>,
-    candidates: &[Candidate],
-    (keys, hits): (Vec<storage::Key>, Vec<Vec<scheduling::routing::Hit>>),
-) -> scheduling::routing::Routing {
-    let prompt = match request {
-        Request::Generation(generation) => generation.prompt_token_ids.len(),
-        Request::Diffusion(_) => 0,
-    };
-    let replicas = candidates
-        .iter()
-        .zip(hits)
-        .map(|(candidate, hits)| {
-            let load = candidate.load.unwrap_or_default();
-            let usage = |tier, pages: proto::report::Pages| scheduling::routing::Usage {
-                tier,
-                used: pages.used,
-                capacity: pages.capacity,
-            };
-            scheduling::routing::Replica {
-                id: candidate.index.to_string(),
-                role: candidate.role,
-                queued: load.queued_tokens,
-                remaining: scheduling::time::Duration(load.step_us.saturating_mul(1_000)),
-                running: candidate.running,
-                usage: vec![
-                    usage(scheduling::kv::Tier::Device, load.device),
-                    usage(scheduling::kv::Tier::Host, load.host),
-                ],
-                reservable: load.device.capacity.saturating_sub(load.device.used),
-                hits,
-            }
-        })
-        .collect();
-    scheduling::routing::Routing {
-        request: scheduling::routing::Request {
-            prompt: u32::try_from(prompt).unwrap_or(u32::MAX),
-            prefix: keys
-                .into_iter()
-                .map(|key| scheduling::kv::Key(key.0))
-                .collect(),
-            session: session.map(str::to_owned),
-        },
-        replicas,
-    }
 }
 
 /// The deployment's own route of `request` among `candidates`, each scheduler's role and requests
@@ -518,32 +405,26 @@ pub(crate) async fn fix_modules(
     fixed.map_err(|error| UpdateError::Refused(format!("fixing the module set: {error:#}")))
 }
 
-/// The processing program `modules` fixes (`ModuleSet::processing`), resolved at the Build
-/// Server at `socket`, which builds its module first when its store does not hold it, and
-/// loaded: the request side of the epoch the set is of.
+/// The processors `config`'s requests are processed with: the built-in processor over the
+/// families this executable serves (`processing::FAMILIES`), and the processors the deployment's
+/// module registers, which is built and loaded off the runtime's threads.
 ///
 /// # Errors
 ///
-/// Fails when the set fixes no processing program, or the program cannot be resolved or loaded.
-pub(crate) async fn load_program(
-    socket: &std::path::Path,
-    modules: &crate::epoch::ModuleSet,
-) -> anyhow::Result<Arc<Program>> {
-    let revision = modules
-        .processing
-        .clone()
-        .context("the epoch's module set fixes no processing program")?;
-    let socket = socket.to_owned();
-    let program =
-        tokio::task::spawn_blocking(move || crate::api::program::fetch(&socket, &revision))
-            .await
-            .context("loading the processing program did not complete")??;
+/// Fails when the deployment's module does not build or load.
+pub(crate) async fn processors(config: &Config) -> anyhow::Result<Arc<Processors>> {
+    let package = config.package.clone();
+    let processors = tokio::task::spawn_blocking(move || {
+        Processors::load(&processing::FAMILIES, package.as_ref())
+    })
+    .await
+    .context("loading the deployment's processors did not complete")??;
     info!(
-        program = %format!("{}@{}", program.revision().backend, program.revision().revision),
-        families = program.families().len(),
-        "the epoch's processing program is loaded"
+        processors = processors.identity(),
+        families = processors.families().len(),
+        "the deployment's request side is loaded"
     );
-    Ok(program)
+    Ok(processors)
 }
 
 /// The hosts the processes of an epoch of `config` run on, each once, in the order its replicas
@@ -649,7 +530,7 @@ pub(crate) fn epoch_launches(
 pub(crate) struct Prepared {
     pub(crate) model_config: ModelConfig,
     tokenizer: crate::api::tokenizer::DynTokenizer,
-    /// The checkpoint's family in the epoch's processing program.
+    /// The checkpoint's family, bound or to bind.
     binding: LoadedBinding,
     /// The deployment's engine configuration, with the facts the model's files determine.
     pub(crate) engine: proto::config::EngineConfig,
@@ -714,13 +595,11 @@ impl Leader {
         }
     }
 
-    /// Where a new request goes ([`Target`]): the routing program's choice among every serving
-    /// replica's schedulers while one runs (`crate::programs::Router`), and otherwise, or when
-    /// its route is refused, the deployment's own rule ([`Rotation`]): the least loaded
-    /// scheduler whose role takes the request, equally loaded ones in turn. The route names the
-    /// scheduler, so an engine of several schedulers makes no choice of its own. Only while no
-    /// serving engine states its schedulers does the request go to the least loaded ready
-    /// replica, whose engine gives it to its least loaded scheduler.
+    /// Where a new request goes ([`Target`]): the deployment's own rule ([`Rotation`]), the
+    /// least loaded scheduler whose role takes the request, equally loaded ones in turn. The
+    /// route names the scheduler, so an engine of several schedulers makes no choice of its own.
+    /// Only while no serving engine states its schedulers does the request go to the least loaded
+    /// ready replica, whose engine gives it to its least loaded scheduler.
     ///
     /// A route that names two replicas computes the prompt on the first, which hands the KV off
     /// once the first token is sampled, and generates the tokens on the second
@@ -728,39 +607,12 @@ impl Leader {
     async fn route(
         &self,
         request: &Request,
-        session: Option<&str>,
     ) -> Result<(Arc<Replica>, Target), SubmitError> {
         let least = self.replica_for_request().await?;
         let serving = self.replicas.serving_now();
         let candidates = candidates(&serving);
 
-        let route = if self.router.routes() {
-            // The directory answers over a socket: the question waits off the runtime's threads.
-            let directory = Arc::clone(&self.directory);
-            let prompt = match request {
-                Request::Generation(generation) => (
-                    generation.prompt_token_ids.clone(),
-                    generation.cache.isolation_key,
-                ),
-                Request::Diffusion(_) => (Vec::new(), None),
-            };
-            let placed: Vec<_> = candidates
-                .iter()
-                .map(|candidate| candidate.placed.clone())
-                .collect();
-            let hits = tokio::task::spawn_blocking(move || {
-                prefix(&directory, (&prompt.0, prompt.1), &placed)
-            })
-            .await
-            .map_err(|error| SubmitError::Unavailable(format!("routing failed: {error}")))?;
-            self.router
-                .route(&routing(request, session, &candidates, hits))
-        } else {
-            None
-        };
-        let route = route
-            .map(|route| (route.prefill, route.decode))
-            .or_else(|| self.replicas.rotation.route(&loads(&candidates), request));
+        let route = self.replicas.rotation.route(&loads(&candidates), request);
         Ok(match route {
             Some(route) => target(&candidates, route),
             None => {
@@ -1015,56 +867,6 @@ impl Leader {
             .context("the change of the Storage Servers' settings did not complete")?
     }
 
-    /// Has the deployment's Storage Server on every node run `program` as the deployment's KV
-    /// program from now on, or none (`EngineControl::program`): the leader's node steps its
-    /// tiering hook, and every node saves its state in its own `program-state/`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the deployment's engines have not started, so no node's daemon is known yet,
-    /// or a node's server refuses the program.
-    pub(crate) async fn set_kv_program(
-        &self,
-        program: Option<crate::programs::KvSetup>,
-    ) -> anyhow::Result<()> {
-        let Some(control) = self.replicas()[0].control.get().cloned() else {
-            anyhow::ensure!(
-                program.is_none(),
-                "the deployment's engines have not started: no node's Storage Server runs yet"
-            );
-            return Ok(());
-        };
-        let started = tokio::task::spawn_blocking(move || control.program(program.as_ref()))
-            .await
-            .context("setting the KV program did not complete")??;
-        for (host, start) in started {
-            info!(
-                host,
-                ?start,
-                "the node's Storage Server runs the KV program"
-            );
-        }
-        Ok(())
-    }
-
-    /// What the deployment's KV program logged and how its outputs fared on every node since the
-    /// last call, each record with its node's host (`EngineControl::program_records`); none
-    /// before the deployment's engines started.
-    ///
-    /// # Errors
-    ///
-    /// Fails when a node's records cannot be read.
-    pub(crate) async fn kv_records(
-        &self,
-    ) -> anyhow::Result<Vec<(String, storage::protocol::ProgramRecord)>> {
-        let Some(control) = self.replicas()[0].control.get().cloned() else {
-            return Ok(Vec::new());
-        };
-        tokio::task::spawn_blocking(move || control.program_records())
-            .await
-            .context("reading the KV program's records did not complete")?
-    }
-
     /// Loads the configured model and starts the engine process that serves
     /// it, with its schedulers and worker processes.
     ///
@@ -1138,10 +940,10 @@ impl Leader {
             policy = %modules.policy.backend,
             "the epoch's module set is fixed"
         );
-        // The epoch's request side is the processing program its module set fixed, built from
-        // the same tree as its engine; the checkpoint resolves among its families.
-        let program = load_program(control.build_server(), &modules).await?;
-        let prepared = Self::prepare(&program, config, stated).await?;
+        // The request side: the built-in processor's families, which the checkpoint resolves
+        // among, and the processors the deployment's module registers.
+        let processors = processors(config).await?;
+        let prepared = Self::prepare(&processors, config, stated).await?;
         info!(parallel = ?prepared.engine.parallel, "starting the engine process");
 
         // The deployment's first epoch takes the number of its first engine, and every replica
@@ -1260,7 +1062,7 @@ impl Leader {
     ///
     /// As [`Leader::start`], before the engine starts.
     pub(crate) async fn prepare(
-        program: &Arc<Program>,
+        processors: &Arc<Processors>,
         config: &Config,
         stated: &Stated,
     ) -> anyhow::Result<Prepared> {
@@ -1279,7 +1081,7 @@ impl Leader {
             config.max_model_len,
             &config.chat_config,
             &config.mm_processor_kwargs,
-            program,
+            processors,
         )
         .await
         .with_context(|| format!("failed to resolve model assets for `{}`", config.model()))?;
@@ -1390,7 +1192,7 @@ impl Leader {
         // binding's video service.
         let (binding, video) = match binding {
             LoadedBinding::Chat(binding) => (binding, None),
-            LoadedBinding::Video { program, bind } => {
+            LoadedBinding::Video { processors, bind } => {
                 anyhow::ensure!(
                     !info.video_denoiser.is_empty(),
                     "the video worker reported no video denoiser"
@@ -1407,8 +1209,8 @@ impl Leader {
                     video: Some(video),
                     ..*bind
                 };
-                let binding = program
-                    .bind(bind, Arc::clone(&tokenizer))
+                let binding = processors
+                    .bind(bind, Arc::clone(&tokenizer), None)
                     .context("binding the video processor")?;
                 let service = VideoService::new(Arc::clone(&binding), &config.media_config)
                     .context("failed to bind the video service")?;
@@ -1476,14 +1278,12 @@ impl Leader {
             adapters: Arc::clone(&adapters),
             updates: Arc::downgrade(&updates),
             held: AtomicUsize::new(0),
-            profile_sessions: std::sync::atomic::AtomicU64::new(0),
             processor: std::sync::Mutex::new(Arc::new(processor)),
             rotation: Rotation::default(),
         });
         for replica in replicas.serving.borrow().iter() {
             replica.monitor();
         }
-        let directory = Arc::new(crate::directory::Directory::new(updates.deployment()));
         Ok(Self {
             served_model_name: std::sync::Mutex::new(Arc::from(served_model_name)),
             replicas,
@@ -1491,21 +1291,46 @@ impl Leader {
             updates,
             log_requests: logging.log_requests,
             recorder,
-            router: Arc::default(),
-            directory,
             _stats_logger: stats_logger,
         })
-    }
-
-    /// The slot of the routing program every new request is routed through.
-    pub(crate) fn router(&self) -> &Arc<crate::programs::Router> {
-        &self.router
     }
 
     /// The request processor of the model files the serving epoch runs: new requests are
     /// processed with it, and a request keeps the one it arrived with to its end.
     pub fn processor(&self) -> Arc<Processor> {
         self.replicas.processor()
+    }
+
+    /// Processes new requests with the processors `config`'s module registers from now on, when
+    /// they are not the ones that serve: what a converged change of the deployment's module does
+    /// to the request side. The requests in flight keep the processor they arrived with.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the module does not build or load, the model files do not resolve, or no
+    /// engine serves to bind the processor to.
+    pub(crate) async fn reprocess(&self, config: &Config, stated: &Stated) -> anyhow::Result<()> {
+        let processors = processors(config).await?;
+        if processors.identity() == self.processor().processors().identity() {
+            return Ok(());
+        }
+        let prepared = Self::prepare(&processors, config, stated).await?;
+        let replica = Arc::clone(
+            self.replicas()
+                .first()
+                .context("the deployment has no replica")?,
+        );
+        let served = service::lock(&replica.served)
+            .clone()
+            .context("no engine serves the deployment")?;
+        let client = replica.hold.client().context("no engine serves the deployment")?;
+        let processor = Self::processor_of(config, prepared, client.info(), &served)?;
+        self.replicas.process_with(Arc::new(processor));
+        info!(
+            processors = processors.identity(),
+            "new requests are processed with the deployment's processors"
+        );
+        Ok(())
     }
 
     /// The deployment's writer of the observation store.
@@ -1604,7 +1429,7 @@ impl Leader {
 
         let compile_us = elapsed_us(started);
         let (events, placement) = self
-            .submit(request.into(), session.as_deref())
+            .submit(request.into())
             .await
             .map_err(ServeError::from)?;
         let log = self.log_requests.then_some(request_id);
@@ -1708,7 +1533,7 @@ impl Leader {
             .await?;
         let prompt_tokens = request.prompt_token_ids.len();
         let (events, placement) = self
-            .submit(Request::Diffusion(Box::new(request)), None)
+            .submit(Request::Diffusion(Box::new(request)))
             .await?;
         let output = crate::api::output::media_output(
             request_id.clone(),
@@ -1739,8 +1564,7 @@ impl Leader {
         Box::pin(Recorded::new(output, request))
     }
 
-    /// Submits one tokenized request of session `session` (the caller's `prompt_cache_key`, the
-    /// routing program's session hint) to the engine, which routes it to its
+    /// Submits one tokenized request to the engine, which routes it to its
     /// least loaded live scheduler; while no engine is ready, the request
     /// waits in the hold until one is.
     ///
@@ -1753,14 +1577,13 @@ impl Leader {
     pub(crate) async fn submit(
         &self,
         request: Request,
-        session: Option<&str>,
     ) -> Result<(RequestEvents, Placement), SubmitError> {
         use service::span::{Stage, enter};
 
-        // The route the routing program chose, then the hand-over until the engine accepted.
+        // The route, then the hand-over until the engine accepted.
         let trace = request.trace();
         let route = (trace != 0).then(|| enter(Stage::Route, trace));
-        let (replica, target) = self.route(&request, session).await?;
+        let (replica, target) = self.route(&request).await?;
         drop(route);
         let submit = (trace != 0).then(|| enter(Stage::Submit, trace));
         let (events, scheduler) = replica
@@ -2072,11 +1895,11 @@ pub(crate) enum UpdateError {
 }
 
 /// Whether the daemon processes requests for the checkpoint in the directory `path` as it does
-/// for the served checkpoint in the directory `served`, whose family of the epoch's processing
-/// `program` both must declare: the files its family reads to process a request, each the same
-/// in both, byte for byte, and published by both or by neither.
+/// for the served checkpoint in the directory `served`, whose family among `processors` both
+/// must declare: the files its family reads to process a request, each the same in both, byte
+/// for byte, and published by both or by neither.
 ///
-/// What a family reads is declared by the program, not probed: a chat family's request
+/// What a family reads is declared by the family, not probed: a chat family's request
 /// processing reads the checkpoint's tokenizer and the files its binding reads (its tokenizer
 /// settings, generation defaults and chat template where the family keeps them,
 /// [`crate::api::model::assets::ChatFiles`]); a video family's reads its pipeline index and
@@ -2089,12 +1912,12 @@ pub(crate) enum UpdateError {
 /// The reason the checkpoints differ, or the reason a checkpoint's files cannot be resolved or
 /// read.
 pub(crate) async fn same_processing(
-    program: &Program,
+    processors: &Processors,
     served: &str,
     path: &str,
 ) -> Result<(), String> {
     let declared = |directory: &str| {
-        crate::api::model::assets::declared_family(std::path::Path::new(directory), program)
+        crate::api::model::assets::declared_family(std::path::Path::new(directory), processors)
             .map_err(|error| format!("resolving the family of {directory}: {error}"))
     };
     let family = declared(served)?;
@@ -2268,9 +2091,6 @@ pub(crate) struct Replica {
     /// The deployment's writer of the observation store, which the statistics sinks of the
     /// engines this replica starts record through.
     pub(crate) recorder: Recorder,
-    /// The profiling session that runs, or the last that ended
-    /// (`crate::profiling`).
-    pub(crate) profiles: crate::profiling::Profiles,
     /// The parked standby standing beside the serving engine, if one is
     /// live. Started by [`Replica::keep_standby`], taken by
     /// [`Replica::promote_standby`].
@@ -2331,7 +2151,6 @@ impl Replica {
             adapters,
             observer,
             recorder,
-            profiles: crate::profiling::Profiles::default(),
             standby: std::sync::Mutex::new(None),
             domain: std::sync::Mutex::new(None),
             standby_starting: tokio::sync::Mutex::new(()),
@@ -4223,7 +4042,7 @@ mod tests {
         }
         assert!(!engine.is_healthy());
 
-        let error = engine.submit(text_request(), None).await.err();
+        let error = engine.submit(text_request()).await.err();
         assert!(matches!(
             error,
             Some(crate::engine::client::SubmitError::Unavailable(_))
@@ -4251,7 +4070,7 @@ mod tests {
         let mut serving = Vec::new();
         for _ in 0..2 {
             let (stream, core) = engine
-                .submit(text_request(), None)
+                .submit(text_request())
                 .await
                 .expect("submit request");
             streams.push(stream);
@@ -4275,7 +4094,7 @@ mod tests {
             states.changed().await.expect("the client states its end");
         }
         assert!(engine.is_healthy());
-        let (mut stream, replica) = engine.submit(text_request(), None).await.unwrap();
+        let (mut stream, replica) = engine.submit(text_request()).await.unwrap();
         assert_eq!(replica.replica, 1);
         let mut finished = false;
         while let Some(event) = stream.recv().await {
@@ -4783,8 +4602,8 @@ mod tests {
     /// part the family does not declare decides nothing.
     #[tokio::test]
     async fn a_pipeline_differs_by_a_part_file_either_side_holds_alone() {
-        // The tests' program's video family declares its `processor` part.
-        let program = crate::api::test_support::program();
+        // The tests' video family declares its `processor` part.
+        let processors = crate::api::test_support::processors();
         let checkpoint = |files: &[(&str, &str)]| {
             let directory = tempfile::tempdir().unwrap();
             std::fs::write(
@@ -4802,10 +4621,10 @@ mod tests {
             directory
         };
         let compare = |served: &tempfile::TempDir, other: &tempfile::TempDir| {
-            let program = Arc::clone(&program);
+            let processors = Arc::clone(&processors);
             let served = served.path().to_str().unwrap().to_owned();
             let other = other.path().to_str().unwrap().to_owned();
-            async move { super::same_processing(&program, &served, &other).await }
+            async move { super::same_processing(&processors, &served, &other).await }
         };
 
         let processor = ("processor/preprocessor_config.json", "{}");

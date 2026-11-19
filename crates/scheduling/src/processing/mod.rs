@@ -1,59 +1,15 @@
-//! The processing program's interface: how the leader daemon asks an epoch's request processing
-//! (`crates/processing/program`, a wasm32 module) what the epoch's model families are, binds one
+//! The messages of request processing: how the leader daemon binds a model family's request side
 //! to a checkpoint, renders chat requests into prompts, parses completions into reasoning,
 //! content and tool calls, and applies a video family's request rules.
 //!
 //! The daemon holds what is common to every model (the OpenAI protocol, tokenization and
 //! detokenization, stop strings, sampling, media fetching and decoding, response assembly); a
-//! family's request side is this program's, fixed with the epoch's module set from the same
-//! source tree as the epoch's engine. A module states [`Kind::Processing`](crate::program::Kind)
-//! and [`INTERFACE_VERSION`] in its [`SECTION`](crate::program::SECTION), which the daemon checks
-//! before it links it.
-//!
-//! # Exports
-//!
-//! A processing program implements [`Processing`] and invokes
-//! [`export_processing!`](crate::export_processing) once. Every message and reply is JSON of the
-//! named type in a buffer of the module's memory, as for every program
-//! ([`crate::program`]); `alloc` and `free` are the same exports. A processing export is called
-//! once per decoded update of every streaming response, so its convention takes one entry into
-//! the module: the host writes a message of at most the module's message buffer's length into
-//! that buffer (the `inbox` export, `() -> u64`, its place and length packed, which the host reads
-//! once per instance), and a longer one into a buffer of `alloc`, which the export frees once it
-//! decoded it; its reply is the module's one reply buffer, which lives until the module's next
-//! call and which the host reads in place and does not free.
-//!
-//! | Export | Message | Reply | Called |
-//! | --- | --- | --- | --- |
-//! | `families` | | `Vec<`[`Family`]`>` | once per module |
-//! | `bind` | [`Bind`] | `Result<`[`Bound`]`, String>` | once per instance, before every other call |
-//! | `render` | [`Render`] | `Result<`[`Prompt`]`, `[`Refusal`]`>` | once per chat request |
-//! | `parse_open` | [`Open`] | `Result<(), String>` | once per chat response |
-//! | `parse_push` | `String`, decoded text | `Result<Vec<`[`Event`]`>, String>` | every decoded update |
-//! | `parse_finish` | | `Result<Vec<`[`Event`]`>, String>` | at the end of generation |
-//! | `parse_save` | | `Vec<u8>`, the parser's state | at a handoff |
-//! | `parse_restore` | `Vec<u8>` | `Result<(), String>` | in the successor, in place of `parse_open` |
-//! | `video_check` | [`video::VideoSpec`] | `Result<(), `[`video::InputError`]`>` | before a video request's media are fetched |
-//! | `video_process` | [`video::Process`] | `Result<`[`video::VideoInput`]`, `[`video::InputError`]`>` | once its media are probed |
-//!
-//! An instance serves one bound family and holds at most one parser: the daemon checks an
-//! instance out of its epoch's pool for one request and keeps it to the request's end, so a
-//! parser's state needs no identity, and a trap in a family's code fails the request the
-//! instance served alone. `parse_open` and `parse_restore` replace the parser the instance held.
-//!
-//! # Host functions
-//!
-//! Beside `uniserve.log`, a processing program may import the vocabulary of the bound
-//! checkpoint's tokenizer, which the daemon holds: `uniserve.token` (`(ptr, len) -> i64`, the id
-//! of the token whose text is the UTF-8 bytes at `ptr`, or -1) and `uniserve.encode`
-//! (`(ptr, len) -> u64`: the message is the text as a JSON string, the reply
-//! `Result<Vec<u32>, String>` its encoding without special tokens, in a buffer of the module's
-//! `alloc`). A video family's prompt is tokenized through them ([`guest::token`],
-//! [`guest::encode_text`]); a chat prompt is returned as text, which the daemon tokenizes
-//! ([`Prompt`]).
+//! family's request side is the built-in processor's (`processing::processor`), which states the
+//! families it serves ([`Family`]), binds one to a checkpoint ([`Bind`], [`Bound`]), renders
+//! ([`Render`], [`Prompt`]), parses ([`Open`], [`Event`]) and applies a video family's rules
+//! ([`video`]).
 
 pub mod chat;
-pub mod guest;
 pub mod video;
 
 use serde::{Deserialize, Serialize};
@@ -63,47 +19,6 @@ pub use chat::{
     Content, ContentPart, Event, Function, FunctionCall, ImageBlock, ImageSize, Message, Open,
     Prompt, Refusal, Render, Segment, Tool, ToolCall,
 };
-
-/// The version of the processing interface: the exports, the host functions and the messages of
-/// this module, which a program module states. Every change a host must act on raises it, and a
-/// daemon loads a program of any version of the window its host runs (`program::PROCESSING`),
-/// whose newest is this version.
-pub const INTERFACE_VERSION: u32 = 1;
-
-/// The names of the exports and of the host functions only a processing program has.
-pub mod name {
-    pub const FAMILIES: &str = "families";
-    pub const BIND: &str = "bind";
-    pub const RENDER: &str = "render";
-    pub const PARSE_OPEN: &str = "parse_open";
-    pub const PARSE_PUSH: &str = "parse_push";
-    pub const PARSE_FINISH: &str = "parse_finish";
-    pub const PARSE_SAVE: &str = "parse_save";
-    pub const PARSE_RESTORE: &str = "parse_restore";
-    pub const VIDEO_CHECK: &str = "video_check";
-    pub const VIDEO_PROCESS: &str = "video_process";
-    pub const INBOX: &str = "inbox";
-
-    pub const TOKEN: &str = "token";
-    pub const ENCODE: &str = "encode";
-}
-
-/// The functions a processing module exports beside its `memory`.
-pub const EXPORTS: [&str; 13] = [
-    crate::program::name::ALLOC,
-    crate::program::name::FREE,
-    name::INBOX,
-    name::FAMILIES,
-    name::BIND,
-    name::RENDER,
-    name::PARSE_OPEN,
-    name::PARSE_PUSH,
-    name::PARSE_FINISH,
-    name::PARSE_SAVE,
-    name::PARSE_RESTORE,
-    name::VIDEO_CHECK,
-    name::VIDEO_PROCESS,
-];
 
 /// A file at a checkpoint's root that names the checkpoint's class.
 ///
@@ -143,7 +58,7 @@ impl RootFile {
     }
 }
 
-/// One model family as a processing program declares it (`families`): its identity, the classes
+/// One model family as the built-in processor declares it: its identity, the classes
 /// its checkpoints declare, and what the daemon reads of a checkpoint to bind it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Family {
@@ -224,7 +139,7 @@ pub enum ResolveError {
 }
 
 /// A family as [`resolve`] reads it: the root file it declares in and the classes it claims
-/// there. Both a program's declarations ([`Family`]) and the native families a build links
+/// there. Both a declaration ([`Family`]) and the native families a build links
 /// implement it, so one rule resolves a checkpoint wherever it is resolved.
 pub trait Claim {
     /// The family's identity.
@@ -421,186 +336,6 @@ pub struct SamplingDefaults {
     pub repetition_penalty: Option<f32>,
     /// Generation length (`max_new_tokens`), used when a request states none.
     pub max_output_tokens: Option<u32>,
-}
-
-/// A family's request processing, bound to one checkpoint: what a processing program implements
-/// and [`export_processing!`](crate::export_processing) exports.
-///
-/// A program fails a call by returning its error, which fails the request the call served; a
-/// panic traps and ends the instance, which also fails only that request.
-pub trait Processing: Sized {
-    /// The families the program serves.
-    fn families() -> Vec<Family>;
-
-    /// Binds `bind.family` to the checkpoint `bind` states, and the facts the daemon serves it
-    /// with.
-    ///
-    /// # Errors
-    ///
-    /// Why the checkpoint or the options are not the family's.
-    fn bind(bind: Bind) -> Result<(Self, Bound), String>;
-
-    /// The prompt of one chat request.
-    ///
-    /// # Errors
-    ///
-    /// Refuses a request the family's prompt cannot be made of.
-    fn render(&mut self, render: Render) -> Result<Prompt, Refusal>;
-
-    /// Opens the parser of one response, replacing the one the instance held.
-    ///
-    /// # Errors
-    ///
-    /// Why the request's tools cannot be parsed against.
-    fn open(&mut self, open: Open) -> Result<(), String>;
-
-    /// The events one decoded update parses into.
-    ///
-    /// # Errors
-    ///
-    /// Fails the response, naming the malformed output.
-    fn push(&mut self, text: &str) -> Result<Vec<Event>, String>;
-
-    /// The events the parser held back, at the end of generation.
-    ///
-    /// # Errors
-    ///
-    /// Fails the response when the output ended inside a structure.
-    fn finish(&mut self) -> Result<Vec<Event>, String>;
-
-    /// The open parser's state, which [`Self::restore`] takes back.
-    fn save(&self) -> Vec<u8>;
-
-    /// Restores a parser from the state [`Self::save`] returned.
-    ///
-    /// # Errors
-    ///
-    /// Why the state is not one this program saved.
-    fn restore(&mut self, state: &[u8]) -> Result<(), String>;
-
-    /// Applies the bound video family's rules that need no media.
-    ///
-    /// # Errors
-    ///
-    /// Refuses the request, naming the parameter at fault.
-    fn check_video(&self, spec: &video::VideoSpec) -> Result<(), video::InputError>;
-
-    /// Processes a video request whose references were probed.
-    ///
-    /// # Errors
-    ///
-    /// Refuses the request, naming the parameter at fault, or fails processing valid input.
-    fn process_video(
-        &self,
-        process: video::Process,
-    ) -> Result<video::VideoInput, video::InputError>;
-}
-
-/// Generates the exports of the [`Processing`] type `$program` (see [`crate::processing`]).
-///
-/// A processing program crate invokes it once, at its root; the exports exist only in the
-/// wasm32 module, as [`export!`](crate::export)'s do.
-#[macro_export]
-macro_rules! export_processing {
-    ($program:ty) => {
-        const _: fn() = || {
-            fn program<P: $crate::processing::Processing>() {}
-            program::<$program>();
-        };
-
-        // The module's statement of its kind and interface version, which its host reads before
-        // it links it.
-        #[cfg(target_arch = "wasm32")]
-        #[used]
-        #[unsafe(link_section = "uniserve.program")]
-        static PROGRAM_SECTION: [u8; 5] = $crate::program::section(
-            $crate::program::Kind::Processing,
-            $crate::processing::INTERFACE_VERSION,
-        );
-
-        #[cfg(target_arch = "wasm32")]
-        const _: () = {
-            // The bound family of this instance, which `bind` fills. wasm32 without threads runs
-            // one export at a time and the host binds an instance before any other call of it,
-            // which makes the one mutable slot sound.
-            static mut BOUND: ::core::option::Option<$program> = ::core::option::Option::None;
-
-            #[unsafe(no_mangle)]
-            extern "C" fn alloc(len: u32) -> u32 {
-                $crate::abi::allocate(len)
-            }
-
-            #[unsafe(no_mangle)]
-            unsafe extern "C" fn free(ptr: u32, len: u32) {
-                // SAFETY: the host hands back a buffer `alloc` or a reply made.
-                unsafe { $crate::abi::release(ptr, len) }
-            }
-
-            #[unsafe(no_mangle)]
-            extern "C" fn inbox() -> u64 {
-                $crate::processing::guest::inbox()
-            }
-
-            #[unsafe(no_mangle)]
-            extern "C" fn families() -> u64 {
-                $crate::processing::guest::families::<$program>()
-            }
-
-            #[unsafe(no_mangle)]
-            extern "C" fn bind(ptr: u32, len: u32) -> u64 {
-                // SAFETY: the host's message lives for this call, and the slot is this module's.
-                unsafe { $crate::processing::guest::bind::<$program>(&raw mut BOUND, ptr, len) }
-            }
-
-            #[unsafe(no_mangle)]
-            extern "C" fn render(ptr: u32, len: u32) -> u64 {
-                // SAFETY: as in `bind`.
-                unsafe { $crate::processing::guest::render::<$program>(&raw mut BOUND, ptr, len) }
-            }
-
-            #[unsafe(no_mangle)]
-            extern "C" fn parse_open(ptr: u32, len: u32) -> u64 {
-                // SAFETY: as in `bind`.
-                unsafe { $crate::processing::guest::open::<$program>(&raw mut BOUND, ptr, len) }
-            }
-
-            #[unsafe(no_mangle)]
-            extern "C" fn parse_push(ptr: u32, len: u32) -> u64 {
-                // SAFETY: as in `bind`.
-                unsafe { $crate::processing::guest::push::<$program>(&raw mut BOUND, ptr, len) }
-            }
-
-            #[unsafe(no_mangle)]
-            extern "C" fn parse_finish() -> u64 {
-                // SAFETY: as in `bind`.
-                unsafe { $crate::processing::guest::finish::<$program>(&raw mut BOUND) }
-            }
-
-            #[unsafe(no_mangle)]
-            extern "C" fn parse_save() -> u64 {
-                // SAFETY: as in `bind`.
-                unsafe { $crate::processing::guest::save::<$program>(&raw mut BOUND) }
-            }
-
-            #[unsafe(no_mangle)]
-            extern "C" fn parse_restore(ptr: u32, len: u32) -> u64 {
-                // SAFETY: as in `bind`.
-                unsafe { $crate::processing::guest::restore::<$program>(&raw mut BOUND, ptr, len) }
-            }
-
-            #[unsafe(no_mangle)]
-            extern "C" fn video_check(ptr: u32, len: u32) -> u64 {
-                // SAFETY: as in `bind`.
-                unsafe { $crate::processing::guest::check::<$program>(&raw mut BOUND, ptr, len) }
-            }
-
-            #[unsafe(no_mangle)]
-            extern "C" fn video_process(ptr: u32, len: u32) -> u64 {
-                // SAFETY: as in `bind`.
-                unsafe { $crate::processing::guest::process::<$program>(&raw mut BOUND, ptr, len) }
-            }
-        };
-    };
 }
 
 #[cfg(test)]

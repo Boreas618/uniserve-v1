@@ -29,7 +29,7 @@
 //!   Dynamo's KV events, and publishes each rank's KV pages in use as its load (`kv_metrics`).
 //! - **Planning.** Dynamo's planner states how many prefill and decode workers it wants through
 //!   its virtual connector (`v1/<namespace>/planner/...`). Each new decision becomes the roles
-//!   of the replicas ([`roles`]), written as a change of the deployment by the writer `dynamo`,
+//!   of the replicas ([`roles`]), written as a change of the deployment by the submitter `dynamo`,
 //!   and acknowledged (`scaled_decision_id`) once the change converged; the workers are then
 //!   registered again under their new roles. A replica the decision gives no role serves on as
 //!   a mixed replica that Dynamo does not reach.
@@ -58,10 +58,10 @@ use tracing::{info, warn};
 use crate::api::events::Events as _;
 use crate::config::{DynamoConfig, ReplicaConfig, Workers};
 use crate::leader::Leader;
-use crate::programs::{Output, Programs};
+use crate::controllers::{Controllers, Output};
 
-/// The writer the revisions of the planner's decisions record.
-pub(crate) const WRITER: &str = "dynamo";
+/// The submitter the revisions of the planner's decisions record.
+pub(crate) const SUBMITTER: &str = "dynamo";
 
 /// How long a prefill half waits for its decode half's request to compute the prompt.
 const PREFILL_WAIT: Duration = Duration::from_secs(120);
@@ -74,19 +74,19 @@ pub(crate) struct Sidecar {
 
 impl Sidecar {
     /// Starts the sidecar of the deployment `leader` serves, which `settings` configure; `None`
-    /// when they name no etcd. `programs` reads the current revision and writes the planner's
+    /// when they name no etcd. `controllers` reads the current revision and submits the planner's
     /// decisions.
     pub(crate) fn start(
         settings: &DynamoConfig,
         leader: Arc<Leader>,
-        programs: Arc<Programs>,
+        controllers: Arc<Controllers>,
     ) -> Option<Self> {
         let endpoint = settings.etcd.as_deref()?;
         let core = Arc::new(Core {
             settings: settings.clone(),
             etcd: etcd::Etcd::new(endpoint),
             leader,
-            programs,
+            controllers,
             address: Mutex::new(String::new()),
             workers: Mutex::new(HashMap::new()),
             rooms: Mutex::new(HashMap::new()),
@@ -136,7 +136,7 @@ struct Core {
     settings: DynamoConfig,
     etcd: etcd::Etcd,
     leader: Arc<Leader>,
-    programs: Arc<Programs>,
+    controllers: Arc<Controllers>,
     /// The request plane's address, `host:port`.
     address: Mutex<String>,
     /// The registered workers, by their endpoint's path.
@@ -175,7 +175,7 @@ impl Core {
         let dispatch: plane::Dispatch = Arc::new(move |incoming| core.dispatch(incoming));
         tokio::spawn(plane::serve(listener, dispatch, stop.clone()));
 
-        let mut current = self.programs.subscribe();
+        let mut current = self.controllers.subscribe();
         let mut handled: Option<i64> = None;
         loop {
             let decided = match self.plan_decision(&mut handled).await {
@@ -209,7 +209,7 @@ impl Core {
 
     /// The roles of the deployment's schedulers in the current revision, by number.
     fn current_roles(&self, numbers: &[u32]) -> BTreeMap<u32, Role> {
-        let current = self.programs.current();
+        let current = self.controllers.current();
         let stated = &current.package.config.replicas;
         numbers
             .iter()
@@ -551,10 +551,10 @@ impl Core {
         Ok(true)
     }
 
-    /// Writes `roles` as the next revision of the deployment, by the writer `dynamo`: the
+    /// Writes `roles` as the next revision of the deployment, by the submitter `dynamo`: the
     /// revision it converged to, or why it did not.
     async fn write_roles(&self, roles: &BTreeMap<u32, Role>) -> Result<u64, String> {
-        let current = self.programs.current();
+        let current = self.controllers.current();
         let input = current.package.config.clone();
         let mut output = input.clone();
         for (number, role) in roles {
@@ -563,10 +563,10 @@ impl Core {
                 .insert(number.to_string(), ReplicaConfig { role: *role });
         }
         let (done, result) = oneshot::channel();
-        self.programs
-            .writer()
+        self.controllers
+            .outputs()
             .send(Output {
-                writer: WRITER.to_owned(),
+                submitter: SUBMITTER.to_owned(),
                 input,
                 output,
                 done,
@@ -648,7 +648,7 @@ impl Core {
             }
             None => self
                 .leader
-                .submit(generation.into(), None)
+                .submit(generation.into())
                 .await
                 .map(|(events, _)| events),
         };

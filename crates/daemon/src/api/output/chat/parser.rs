@@ -1,9 +1,9 @@
 //! Assistant output processing for chat generation.
 //!
-//! [`ChatParser`] parses one request's decoded text through the request's instance of the
-//! epoch's processing program, which holds the parsers of the formats its family writes: the
-//! program splits reasoning from visible text and extracts tool calls from the visible text, and
-//! states each update as events (`scheduling::processing::Event`). The parser frames them as the
+//! [`ChatParser`] parses one request's decoded text through the request's processor, which
+//! holds the parsers of the formats its family writes: the processor splits reasoning from
+//! visible text and extracts tool calls from the visible text, and states each update as events
+//! (`scheduling::processing::Event`). The parser frames them as the
 //! [`AssistantEvent`]s the request's `OutputProcessor` assembles into content blocks and tool
 //! calls (`structured`), naming each call as it opens.
 
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::api::error::{Error, Result};
 use crate::api::output::chat::AssistantBlockKind;
-use crate::api::program::{Binding, Session};
+use crate::api::processing::{Binding, Session};
 
 /// Parsed assistant output of one decoded update.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,8 +41,8 @@ pub enum AssistantEvent {
     },
 }
 
-/// The parser of one chat request's decoded text: the request's instance of the processing
-/// program, whose parser `Processor::process` opened for the request's prompt.
+/// The parser of one chat request's decoded text: the request's processor, whose parser
+/// `Processor::process` opened for the request's prompt.
 pub struct ChatParser {
     session: Session,
 }
@@ -53,17 +53,17 @@ impl ChatParser {
         Self { session }
     }
 
-    /// The parser a handed-over response's `state` states, restored in an instance of
+    /// The parser a handed-over response's `state` states, restored in a processor of
     /// `binding`, the family the next image binds the request's checkpoint to.
     ///
     /// # Errors
     ///
-    /// Fails with [`Error::Lowering`] when the state names another program than `binding`'s or
-    /// states none, and with [`Error::Output`] when the program does not restore it.
+    /// Fails with [`Error::Lowering`] when the state names another processor than `binding`'s
+    /// or states none, and with [`Error::Output`] when the processor does not restore it.
     pub fn resume(binding: &Arc<Binding>, state: &handoff::Processor) -> Result<Self> {
-        if state.program != binding.program().digest() {
+        if state.processor != binding.identity() {
             return Err(Error::Lowering {
-                part: "parser state of this deployment's processing program",
+                part: "parser state of this deployment's processor",
             });
         }
         let mut session = binding.checkout()?;
@@ -72,15 +72,15 @@ impl ChatParser {
     }
 
     /// The parser's state, for the process that goes on writing the response after a handoff:
-    /// the program's opaque bytes and the program that saved them.
+    /// the processor's opaque bytes and the processor that saved them.
     ///
     /// # Errors
     ///
-    /// Fails when the program's instance ended.
+    /// Fails when the session's processor is gone.
     pub fn state(&mut self) -> Result<handoff::Processor> {
         Ok(handoff::Processor {
             state: self.session.save()?,
-            program: self.session.binding().program().digest().to_owned(),
+            processor: self.session.binding().identity().to_owned(),
         })
     }
 
@@ -90,7 +90,7 @@ impl ChatParser {
     /// # Errors
     ///
     /// Fails with [`Error::Output`] for output the family's parsers refuse, such as a malformed
-    /// tool call, and with [`Error::Processing`] when the program's instance ended.
+    /// tool call, and with [`Error::Processing`] when the processor fails.
     pub fn push(&mut self, delta: &str) -> Result<Vec<AssistantEvent>> {
         let events = self.session.push(delta)?.map_err(Error::output)?;
         Ok(events.into_iter().map(assistant_event).collect())

@@ -66,7 +66,6 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -570,7 +569,6 @@ def _reused_by_the_migrated_request(
 )
 def test_an_epoch_change_continues_a_streaming_request_and_commits(
     deployments: Deployments,
-    repository: Path,
     topology: str,
 ):
     with _serve(deployments, _topology(topology), READ_TRIAL) as server:
@@ -582,14 +580,14 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
         for item in EPOCH_ITEMS:
             assert _epochs_of(quotas, item) == {(serving,)}, quotas
 
-        change = updates.processing_revision(server.build_server, repository)
+        change = updates.epoch_change(1)
         streaming = Streaming(server)
         streaming.wait_for(EARLY_TOKENS)
         _query_reported(
             server, 0, "the original request's cache query was not reported"
         )
         counters = _counters(server)
-        # A change of the processing program alone keeps the layout.
+        # A change of the media pool's depth alone keeps the layout.
         with _on_trial(server, change) as trial:
             streaming.mark()
             assert trial.epoch != serving
@@ -618,8 +616,8 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
         assert _executing(server) == trial.epoch
         configured = admin.current(server).config["worker_config"]
         assert (
-            configured["processing_revision"]
-            == change["worker_config"]["processing_revision"]
+            configured["host_queue_depth"]
+            == change["worker_config"]["host_queue_depth"]
         ), configured
         # The commit released everything only the previous epoch held: the
         # segments the target mapped are its own on the quota now, and the
@@ -636,7 +634,7 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
 
 
 def test_a_target_continues_a_request_from_its_predecessors_device_blocks(
-    deployments: Deployments, repository: Path
+    deployments: Deployments,
 ):
     """A target of the same layout reads the streaming request's blocks
     where the serving epoch left them: with no host tier, every token the
@@ -646,7 +644,7 @@ def test_a_target_continues_a_request_from_its_predecessors_device_blocks(
     with _serve(
         deployments, {"kv_cache_config": {"host_tier": False}}, SHORT_TRIAL
     ) as server:
-        change = updates.processing_revision(server.build_server, repository)
+        change = updates.epoch_change(1)
         streaming = Streaming(server)
         streaming.wait_for(EARLY_TOKENS)
         _query_reported(
@@ -722,7 +720,7 @@ def test_a_resource_change_continues_requests_with_a_smaller_cache(
 
 
 def test_a_change_of_the_engine_alone_invalidates_nothing(
-    deployments: Deployments, repository: Path
+    deployments: Deployments,
 ):
     with _serve(deployments, READ_TRIAL) as server:
         serving = _executing(server)
@@ -740,9 +738,9 @@ def test_a_change_of_the_engine_alone_invalidates_nothing(
         _, host_before = _found(server, lambda: _chat(server, CACHED_PROMPT))
         assert host_before["host_hits"] > 0, host_before
 
-        # Another processing revision changes none of the weights or keys: the
+        # Another media pool depth changes none of the weights or keys: the
         # target maps every weight the serving epoch holds.
-        change = updates.processing_revision(server.build_server, repository)
+        change = updates.epoch_change(1)
         with _on_trial(server, change) as trial:
             weights = _epochs_of(_quotas(server, trial.began), "weights")
             assert weights == {(serving, trial.epoch)}, weights

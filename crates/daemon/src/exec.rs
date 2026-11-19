@@ -108,9 +108,6 @@ pub(crate) struct Handoff {
     /// The version of the storage protocol the claim's connection agreed on, once an engine
     /// claimed the node.
     storage: Option<u32>,
-    /// The processing program the serving epoch processes requests through, which the next image
-    /// loads from the deployment's Build Server.
-    processing: proto::module::PackageRevision,
     /// The request socket's address, whose listening descriptor travels.
     requests: Indexed<String>,
     replicas: Vec<ReplicaHandoff>,
@@ -295,9 +292,8 @@ pub(crate) async fn exec(
         .and_then(Daemon::address)
         .context("this daemon serves no process socket")?
         .to_owned();
-    // No epoch change runs meanwhile (`quiesce`), so the serving processor's program is the one
-    // every response in flight parses in, and the versions of what crosses hold until the exec.
-    let processing = leader.processor().program().revision().clone();
+    // No epoch change runs meanwhile (`quiesce`), so the versions of what crosses hold until the
+    // exec.
     let spoken = ::service::lock(&node.daemon)
         .as_ref()
         .map(Daemon::spoken)
@@ -430,7 +426,6 @@ pub(crate) async fn exec(
         versions: proto::ENGINE_INTERFACE,
         spoken: versions.into_iter().collect(),
         storage: spoken.storage,
-        processing,
         requests,
         replicas,
         adapters: service::lock(&leader.replicas.adapters).clone(),
@@ -450,8 +445,6 @@ pub(crate) async fn exec(
             .serving()
             .map(|(_, record)| proto::module::ModuleSet {
                 policy: record.policy,
-                programs: Default::default(),
-                processing: record.processing,
             }),
         previous,
         descriptors: Vec::new(),
@@ -713,7 +706,6 @@ async fn go_on(
         processes,
         instance,
         deployment,
-        processing,
         requests,
         replicas,
         adapters,
@@ -761,12 +753,10 @@ async fn go_on(
         build_server::socket(&service::RuntimeDirectory::of_user()?, &deployment)
             .with_context(|| format!("finding the Build Server socket of {deployment}"))?,
     )?;
-    let socket = control.build_server().to_owned();
-    let program =
-        tokio::task::spawn_blocking(move || crate::api::program::fetch(&socket, &processing))
-            .await
-            .context("loading the processing program did not complete")??;
-    let prepared = crate::leader::Leader::prepare(&program, &config, &stated).await?;
+    // The next image processes requests with the processors the deployment's module registers,
+    // which it builds from the same source, and so finds in the base's cache.
+    let processors = crate::leader::processors(&config).await?;
+    let prepared = crate::leader::Leader::prepare(&processors, &config, &stated).await?;
 
     let replicas = replicas
         .into_iter()
@@ -1066,7 +1056,6 @@ fn adopted_epoch(
     let record = crate::epoch::EpochRecord {
         config: deployment.engine.clone(),
         policy: modules.policy,
-        processing: modules.processing,
         previous: None,
         status: proto::admin::EpochState::Serving,
         generation: None,

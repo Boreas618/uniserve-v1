@@ -52,7 +52,7 @@ use serde_json::{Value, json};
 
 use crate::api::input::media::{FetchedMedia, MediaConnector};
 use crate::api::input::{ServeError, TokenizeError};
-use crate::api::program::Binding;
+use crate::api::processing::Binding;
 use crate::api::protocol::{VideoGenerationRequest, request_field_names};
 use proto::config::MediaConfig;
 

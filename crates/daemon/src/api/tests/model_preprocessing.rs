@@ -10,7 +10,7 @@ use crate::api::input::{LoadedBinding, ModelResolutionError, Processor};
 use crate::api::model::ModelConfig;
 use crate::api::model::assets::{Hub, HubSettings, Source};
 use crate::api::openai::ApiError;
-use crate::api::program::Session;
+use crate::api::processing::Session;
 use crate::api::tokenizer::DynTokenizer;
 use proto::handoff::Lowering;
 use proto::request::{GenerationLimits, GenerationRequest};
@@ -149,7 +149,7 @@ fn bound(
             std::num::NonZeroU32::new(options.max_model_len),
             &chat,
             &serde_json::Map::new(),
-            &crate::api::test_support::program(),
+            &crate::api::test_support::processors(),
         ))?;
     let LoadedBinding::Chat(binding) = loaded.binding else {
         panic!("a chat checkpoint binds a chat family");

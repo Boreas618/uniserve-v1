@@ -1,10 +1,10 @@
-//! The processing program over the release's families, driven through its interface as the
-//! module's exports drive it, with a vocabulary of the tests' own in place of the daemon's.
+//! The built-in processor over the release's families, driven as the daemon drives it, with a
+//! vocabulary of the tests' own in place of the daemon's.
 
 use std::collections::BTreeMap;
 
 use scheduling::processing::video::Binding as VideoBinding;
-use scheduling::processing::{ChatOptions, Event, ImageBlock, Processing};
+use scheduling::processing::{ChatOptions, Event, ImageBlock};
 use serde_json::{Map, json};
 
 use super::*;
@@ -12,9 +12,6 @@ use crate::chat::CHATML_TEMPLATE;
 use crate::minimax_h3::{ConditionPacking, DenoiserInfo, ReferenceLimits, ServedCanvas, VideoTask};
 use crate::qwen_vl::ProcessorConfig;
 use crate::testing::{Characters, chat};
-
-/// The program of the release's families.
-type Release = Program<super::Release>;
 
 /// The id of `<think>`, of `</think>` and of `<|im_end|>` in [`Characters::chat`].
 const THINK: u32 = 5;
@@ -102,8 +99,8 @@ fn binding(family: &str, files: BTreeMap<String, String>) -> Bind {
 }
 
 /// The instance `bind` binds, and its facts.
-fn bound(bind: Bind) -> (Release, Bound) {
-    Release::bind_with(bind, &Characters::chat()).unwrap()
+fn bound(bind: Bind) -> (Processor, Bound) {
+    Processor::bind(&crate::FAMILIES, bind, &Characters::chat()).unwrap()
 }
 
 /// The facts of a chat binding.
@@ -128,7 +125,7 @@ fn hello(bind: Bind) -> Vec<Segment> {
 /// it.
 #[test]
 fn every_family_is_declared_with_its_claims_and_files() {
-    let declared = Release::families();
+    let declared: Vec<interface::Family> = crate::FAMILIES.iter().map(declare).collect();
     let ids: Vec<&str> = declared.iter().map(|family| family.id.as_str()).collect();
     assert_eq!(ids, ["qwen3", "qwen3_5_moe", "qwen4_exp", "minimax_h3"]);
 
@@ -197,7 +194,7 @@ fn a_qwen3_checkpoint_binds_to_the_facts_its_files_state() {
 /// so are options the family does not take.
 #[test]
 fn a_checkpoint_without_what_its_family_reads_is_refused() {
-    let refused = |bind: Bind| match Release::bind_with(bind, &Characters::chat()) {
+    let refused = |bind: Bind| match Processor::bind(&crate::FAMILIES, bind, &Characters::chat()) {
         Ok(_) => panic!("the binding is refused"),
         Err(error) => error,
     };
@@ -284,7 +281,7 @@ fn a_template_renders_from_where_its_checkpoint_keeps_it() {
 
     let mut neither = qwen3_export_files();
     neither.remove("chat_template.jinja");
-    let Err(error) = Release::bind_with(binding("qwen3", neither), &Characters::chat()) else {
+    let Err(error) = Processor::bind(&crate::FAMILIES, binding("qwen3", neither), &Characters::chat()) else {
         panic!("a checkpoint without a template is refused");
     };
     assert!(
@@ -377,7 +374,7 @@ fn merged(events: Vec<Event>) -> Vec<Event> {
 /// Opens `program`'s parser for a prompt that ends inside reasoning, with `tools`, and parses
 /// `deltas`.
 fn parse(
-    program: &mut Release,
+    program: &mut Processor,
     tools: Option<Vec<interface::Tool>>,
     deltas: &[&str],
 ) -> Vec<Event> {
@@ -587,7 +584,7 @@ fn a_minimax_h3_pipeline_binds_to_its_denoiser_and_processes_requests() {
         }),
         ..Bind::default()
     };
-    let (program, bound) = Release::bind_with(bind.clone(), &Characters::chat()).unwrap();
+    let (program, bound) = Processor::bind(&crate::FAMILIES, bind.clone(), &Characters::chat()).unwrap();
     let Bound::Video(facts) = bound else {
         panic!("a video family binds to video facts");
     };
@@ -610,7 +607,7 @@ fn a_minimax_h3_pipeline_binds_to_its_denoiser_and_processes_requests() {
         Err(InputError::Invalid { .. })
     ));
     let input = program
-        .process_with(
+        .process_video(
             &Process {
                 spec: spec(None),
                 media: Vec::new(),
@@ -626,5 +623,5 @@ fn a_minimax_h3_pipeline_binds_to_its_denoiser_and_processes_requests() {
         video: None,
         ..bind
     };
-    assert!(Release::bind_with(unbound, &Characters::chat()).is_err());
+    assert!(Processor::bind(&crate::FAMILIES, unbound, &Characters::chat()).is_err());
 }

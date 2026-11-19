@@ -6,7 +6,6 @@
 //! the `Value` of its kind, a datetime as its RFC 3339 text in a kind of its own, so a parameter
 //! reads back as exactly the value it was.
 
-use std::collections::BTreeMap;
 
 use crate::process as wire;
 
@@ -72,8 +71,6 @@ impl TryFrom<wire::ModuleSet> for ModuleSet {
         let policy = modules.policy.ok_or(WireError::Missing("policy"))?;
         Ok(Self {
             policy: policy.try_into()?,
-            programs: BTreeMap::new(),
-            processing: None,
         })
     }
 }
@@ -159,8 +156,6 @@ mod tests {
         };
         let modules = ModuleSet {
             policy: package("fcfs", 1),
-            programs: Default::default(),
-            processing: None,
         };
 
         let wire = wire::ModuleSet::from(&modules);

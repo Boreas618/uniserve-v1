@@ -1207,17 +1207,6 @@ impl TryFrom<crate::request::wire::GraphOptions> for GraphOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
-    /// The processing program the leader daemon serves the epoch's requests through: the name
-    /// of a program package installed at the Build Server, which a source tree installs
-    /// (`crates/processing/program/package.toml`).
-    #[reload(epoch)]
-    pub processing: String,
-    /// The revision of the processing program to run. Unset, a start fixes the latest installed
-    /// one, and every later apply keeps the serving epoch's, so a revision installed later runs
-    /// only once a configuration names it. Its change, compared as the deployment runs it, is
-    /// an epoch: stating the serving revision changes nothing.
-    #[reload(epoch)]
-    pub processing_revision: Option<u32>,
     /// Time a job of a rank's worker may stay in flight before it is reported `Stalled`, which
     /// fails the epoch: its worker group is replaced, and an update on trial rolls back. Every
     /// main process's watchdog takes a change at its engine's next step values ([`Tuning`]).
@@ -1307,8 +1296,6 @@ pub struct WorkerConfig {
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
-            processing: DEFAULT_PROCESSING.to_owned(),
-            processing_revision: None,
             watchdog_timeout: DEFAULT_WATCHDOG_TIMEOUT,
             join_timeout: DEFAULT_JOIN_TIMEOUT,
             compare_timeout: DEFAULT_COMPARE_TIMEOUT,
@@ -1368,10 +1355,6 @@ pub const DEFAULT_COMPARE_TIMEOUT: Duration = Duration::from_secs(300);
 /// once every host prepared the epoch's modules, and each process registers before it loads
 /// anything) and below what an operator waits before replacing a start by hand.
 pub const DEFAULT_JOIN_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// The processing program a deployment serves its requests through when its configuration names
-/// none: the one this tree holds (`crates/processing/program/package.toml`).
-pub const DEFAULT_PROCESSING: &str = "processing";
 
 /// What the server logs about its serving (`logging_config`). A process's
 /// log levels are options of the binary that runs it.
@@ -2275,9 +2258,6 @@ impl EngineConfig {
             expert_order: _,
         } = moe;
         let WorkerConfig {
-            // The leader daemon's, not the engines': the epoch's module set fixes it.
-            processing: _,
-            processing_revision: _,
             watchdog_timeout: _,
             join_timeout: _,
             compare_timeout: _,

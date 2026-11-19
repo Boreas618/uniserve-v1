@@ -153,8 +153,8 @@ message Node {
 message Request {
   // Chosen by the sender; the reply repeats it.
   uint64 id = 1;
-  reserved 10;
-  reserved "devices";
+  reserved 10, 14, 15;
+  reserved "devices", "configure_program", "program_records";
   oneof kind {
     Spawn spawn = 2;
     Stop stop = 3;
@@ -167,8 +167,6 @@ message Request {
     PublishEpochs publish_epochs = 11;
     PrepareModules prepare_modules = 12;
     ConfigureStorage configure_storage = 13;
-    ConfigureProgram configure_program = 14;
-    ProgramRecordsQuery program_records = 15;
     SpansQuery spans = 16;
   }
 }
@@ -178,8 +176,8 @@ message Reply {
   uint64 id = 1;
   // Why the request failed; empty when it succeeded.
   string error = 2;
-  reserved 11;
-  reserved "devices";
+  reserved 11, 15, 16;
+  reserved "devices", "program_configured", "program_records";
   oneof kind {
     Spawned spawned = 3;
     Stopped stopped = 4;
@@ -192,8 +190,6 @@ message Reply {
     EpochsPublished epochs_published = 12;
     ModulesPrepared modules_prepared = 13;
     StorageConfigured storage_configured = 14;
-    ProgramConfigured program_configured = 15;
-    ProgramRecords program_records = 16;
     NodeSpans spans = 17;
   }
 }
@@ -476,46 +472,6 @@ message ConfigureStorage {
 
 message StorageConfigured {}
 
-// Have the deployment's Storage Server on a node run `program` as the
-// deployment's KV program from now on, or none when it is absent
-// (`storage::protocol::Request::Program`). The node's daemon names the
-// directory the program's state is saved in: the deployment's
-// `program-state/` on that node.
-message ConfigureProgram {
-  string host = 1;
-  string deployment = 2;
-  optional KvProgram program = 3;
-}
-
-// A deployment's KV program as the leader hands it to each node.
-message KvProgram {
-  // Its name in the package (`[programs.<name>]`).
-  string name = 1;
-  // The wasm32 module.
-  bytes module = 2;
-  // The package's `args` table for it, as JSON.
-  string args = 3;
-  // How often its periodic work runs, in milliseconds.
-  uint64 period_ms = 4;
-  // Whether the node's server steps the tiering hook: the leader's node.
-  bool tiering = 5;
-}
-
-message ProgramConfigured {
-  // How the program's instance started, as the storage protocol names it
-  // (`storage::protocol::ProgramStart`: `kept`, `restored`, `created`);
-  // empty when the node runs no KV program.
-  string start = 1;
-}
-
-// What the deployment's KV program on a node logged and how its outputs
-// fared since the last such query (`storage::protocol::Request::ProgramRecords`);
-// the node's server keeps them no longer.
-message ProgramRecordsQuery {
-  string host = 1;
-  string deployment = 2;
-}
-
 // The spans a node's daemon and the deployment's Storage Server on the node
 // keep in their rings (`docs/profiling.md`).
 // One page of a node's spans (`service::span::page`): its daemon's and its
@@ -533,13 +489,6 @@ message NodeSpans {
   bytes spans = 1;
   // The `since` of the next page; unset on the last page.
   optional uint64 next = 2;
-}
-
-message ProgramRecords {
-  // The records (`Vec<storage::protocol::ProgramRecord>`) in the storage
-  // protocol's own encoding (`storage::protocol::encode`), relayed unchanged:
-  // the message has one definition, the storage protocol's.
-  bytes records = 1;
 }
 
 message UsageReport {
