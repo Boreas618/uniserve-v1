@@ -112,6 +112,16 @@ pub(crate) fn name_of(value: &impl serde::Serialize) -> String {
     digest
 }
 
+/// The short name of an epoch's build configuration as the model names it (`mods`, `tmods` and
+/// `prev` of `Updater.tla`): the name of what built the epoch apart from the build its engines
+/// run. The trace states that build apart (`build`), and the first target engine's hello writes
+/// it into the epoch's record (`Update::hello`), which leaves what built the epoch as it was.
+pub(crate) fn config_name(config: &proto::config::EngineConfig) -> String {
+    let mut built = config.clone();
+    built.executable = String::new();
+    name_of(&built)
+}
+
 /// The scopes `scopes` as the model names them: `group/rank`.
 pub(crate) fn scopes(scopes: &[process::Scope]) -> Value {
     let mut names: Vec<String> = scopes

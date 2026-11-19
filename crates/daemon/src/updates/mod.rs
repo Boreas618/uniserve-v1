@@ -187,7 +187,7 @@ impl Updater {
                 let previous = record
                     .previous
                     .as_ref()
-                    .map_or_else(|| "none".to_owned(), trace::name_of);
+                    .map_or_else(|| "none".to_owned(), trace::config_name);
                 let status = match record.status {
                     proto::admin::EpochState::Preparing => "preparing",
                     proto::admin::EpochState::Serving => "serving",
@@ -196,7 +196,7 @@ impl Updater {
                 };
                 let fields = serde_json::json!({
                     "status": status,
-                    "mods": trace::name_of(&record.config),
+                    "mods": trace::config_name(&record.config),
                     "prev": previous,
                     "gen": record.generation.unwrap_or(0),
                 });
