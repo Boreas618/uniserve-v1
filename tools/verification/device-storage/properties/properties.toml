@@ -105,6 +105,5 @@ whose connection closed."""
 formulas = ["TaskFinality"]
 violated_by = ["BusyHandover"]
 guarantee_to = ["buffer-pool A5 (liveness)", "buffer-pool P4"]
-status = "running"
-configurations = []
-running = ["MC_Finality"]
+status = "checked"
+configurations = ["MC_Finality"]
