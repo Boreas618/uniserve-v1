@@ -85,8 +85,12 @@ for part in $parts; do
                 done
             done <<< "$witnesses" ;;
         finality)
-            # Liveness checked once, on the whole state graph.
-            TLC_WORKERS=16 TLC_HEAP=96g run MC_Finality MC_Finality none -- -lncheck final & ;;
+            # Liveness checked once, on the whole state graph: S7 in every configuration
+            # with a task, `MC_Tasks` and `MC_Restart` under `FairSpec` on their own constants.
+            TLC_WORKERS=16 TLC_HEAP=96g run MC_Finality MC_Finality none -- -lncheck final &
+            for config in MC_Tasks MC_Restart; do
+                TLC_WORKERS=16 TLC_HEAP=64g LIVE=1 run "$config FairSpec" "$config" none &
+            done ;;
     esac
 done
 wait
