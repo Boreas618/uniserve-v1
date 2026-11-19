@@ -1,4 +1,4 @@
-//! The process interface's wire form of the module vocabulary (`process.proto`'s `ModuleSet`,
+//! The process interface's wire form of the module vocabulary (`process.proto`'s
 //! `PackageRevision` and `Value`), and the one conversion between it and the Rust values the
 //! daemon, the engine and the Build Server work with.
 //!
@@ -6,10 +6,9 @@
 //! the `Value` of its kind, a datetime as its RFC 3339 text in a kind of its own, so a parameter
 //! reads back as exactly the value it was.
 
-
 use crate::process as wire;
 
-use super::{ModuleSet, PackageRevision};
+use super::PackageRevision;
 
 /// Why a wire form is no module vocabulary value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -52,25 +51,6 @@ impl TryFrom<wire::PackageRevision> for PackageRevision {
             backend: package.backend,
             revision: package.revision,
             arguments,
-        })
-    }
-}
-
-impl From<&ModuleSet> for wire::ModuleSet {
-    fn from(modules: &ModuleSet) -> Self {
-        Self {
-            policy: Some((&modules.policy).into()),
-        }
-    }
-}
-
-impl TryFrom<wire::ModuleSet> for ModuleSet {
-    type Error = WireError;
-
-    fn try_from(modules: wire::ModuleSet) -> Result<Self, WireError> {
-        let policy = modules.policy.ok_or(WireError::Missing("policy"))?;
-        Ok(Self {
-            policy: policy.try_into()?,
         })
     }
 }
@@ -133,10 +113,10 @@ fn value_of(name: &str, value: wire::Value) -> Result<toml::Value, WireError> {
 mod tests {
     use super::*;
 
-    /// A module set crosses the wire and reads back as itself, every parameter with the type its
-    /// configuration gave it.
+    /// A package revision crosses the wire and reads back as itself, every parameter with the
+    /// type its configuration gave it.
     #[test]
-    fn a_module_set_reads_back_as_itself() {
+    fn a_package_revision_reads_back_as_itself() {
         let parameters: toml::Table = toml::from_str(
             r#"
             chunked_prefill_size = 4096
@@ -154,24 +134,11 @@ mod tests {
             revision,
             arguments: parameters.clone(),
         };
-        let modules = ModuleSet {
-            policy: package("fcfs", 1),
-        };
+        let revision = package("processing", 1);
 
-        let wire = wire::ModuleSet::from(&modules);
+        let wire = wire::PackageRevision::from(&revision);
         let encoded = prost::Message::encode_to_vec(&wire);
-        let decoded: wire::ModuleSet = prost::Message::decode(encoded.as_slice()).unwrap();
-        assert_eq!(ModuleSet::try_from(decoded).unwrap(), modules);
-    }
-
-    /// A set that leaves out a package it always fills is refused rather than read with a
-    /// default.
-    #[test]
-    fn an_incomplete_module_set_is_refused() {
-        let empty = wire::ModuleSet::default();
-        assert_eq!(
-            ModuleSet::try_from(empty),
-            Err(WireError::Missing("policy"))
-        );
+        let decoded: wire::PackageRevision = prost::Message::decode(encoded.as_slice()).unwrap();
+        assert_eq!(PackageRevision::try_from(decoded).unwrap(), revision);
     }
 }

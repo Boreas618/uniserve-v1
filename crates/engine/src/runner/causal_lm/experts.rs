@@ -386,7 +386,7 @@ impl Member {
             group: step.group,
             phase: step.phase,
             kernels: step.kernels,
-            policy: step.policy,
+            schedule: step.schedule,
             revision: step.revision,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: BatchShape::decode(1, Variant::ExpertJoin),

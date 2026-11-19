@@ -22,6 +22,12 @@ pub struct Module {
     pub(crate) bytes: std::sync::Arc<[u8]>,
 }
 
+impl std::fmt::Debug for Module {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Module").finish_non_exhaustive()
+    }
+}
+
 impl Module {
     /// Compiles the module `bytes`.
     ///

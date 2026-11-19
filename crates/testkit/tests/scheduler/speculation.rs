@@ -2,8 +2,8 @@
 //! caches (SD §3.3 `Verify`, `Refill`; §3.4 "Speculation rows"; §3.7 `update_decode`; §7.1 "A
 //! refill chunk"; §7.2 "Speculation"). A verification commits the drafts its own samples confirm
 //! and the token after them, and what it rejects is computed again; a call's proposals are the
-//! next verification's drafts; a draft cache with a gap is refilled from its valid end, and only
-//! when the policy names the refill, which it does not when the refill does not pay.
+//! next verification's drafts; a draft cache with a gap is refilled from its valid end, in place
+//! of the request's verification while the gap lasts.
 //!
 //! The drafter of these cases ([`drafter`]) proposes the tokens the model samples next, of which
 //! the first `right` are right and the others a token the model never samples. The model's token
@@ -15,9 +15,7 @@ use std::sync::Arc;
 
 use engine::batch::philox::DrawAddress;
 use engine::batch::{Batch, Phase};
-use engine::scheduler::{Message, policy};
 use proto::request::{Event, RequestId};
-use scheduling::limits::Parameters;
 use storage::runtime::Request;
 use testkit::executor::output_of;
 use testkit::text::scored;
@@ -329,42 +327,6 @@ fn a_draft_cache_with_a_gap_is_refilled_from_its_valid_end_when_the_policy_names
     assert!(
         after.iter().any(|(_, drafts)| drafts.len() == 2),
         "{after:?}"
-    );
-    assert_eq!(harness.tokens(id).len(), 8);
-}
-
-/// A policy that finds a refill does not pay never names it, and the scheduler runs none: the
-/// request verifies no drafts to its end, and still generates every token (SD §3.4: refills are
-/// the policy's `refill` alone; §8.1 "no refill when it does not pay"; the packaged policies
-/// weigh `expected_speedup` and `refill_token_cost`, `G/arrival.rs` `refill_due`).
-#[test]
-fn a_refill_that_does_not_pay_is_never_run() {
-    let mut harness = refilling().build();
-    // A verification saves nothing over a decode: no refill is worth a token.
-    let module = Arc::new(policy::load(&testkit::packaged_module()).unwrap());
-    harness.tune(|tuning| {
-        tuning.chunked_prefill_size = std::num::NonZeroUsize::new(8);
-        tuning.max_batch = std::num::NonZeroUsize::new(8).unwrap();
-        tuning.max_num_batched_tokens = std::num::NonZeroUsize::new(8);
-    });
-    let parameters = Parameters {
-        expected_speedup: Some(1.0),
-        refill_token_cost: Some(1.0),
-        ..testkit::packaged_parameters()
-    };
-    let (reply, replied) = crossbeam_channel::bounded(1);
-    harness.apply(Message::SetPolicy(module, parameters, reply));
-    assert!(replied.try_recv().unwrap().is_ok());
-    harness.apply(Message::CommitPolicy);
-
-    let id = with_a_gap(&mut harness);
-    harness.settle(300);
-    assert!(refills(&harness, id).is_empty());
-    let verifications = verifications(&harness, id);
-    assert!(!verifications.is_empty());
-    assert!(
-        verifications.iter().all(|(_, drafts)| drafts.is_empty()),
-        "{verifications:?}"
     );
     assert_eq!(harness.tokens(id).len(), 8);
 }

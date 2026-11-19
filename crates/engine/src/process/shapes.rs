@@ -26,7 +26,7 @@ use crate::batch::capacity::variants;
 use crate::batch::{Capacity, Phase, Shape};
 use crate::runner::GraphOptions;
 use crate::scheduler::GraphLimits;
-use crate::scheduler::policy::{Ceilings, ceilings};
+use crate::scheduler::{Ceilings, ceilings};
 
 /// The options the runners of a deployment of `config` take under `options`, a generation's
 /// graph options: the catalog of their sizes within the deployment's bounds, their candidates
@@ -130,8 +130,7 @@ impl Bounds {
             })
             .collect();
 
-        let budget = &config.scheduler.policy_budget;
-        let ceilings = ceilings(capacities.iter().map(|(_, capacity)| capacity), budget);
+        let ceilings = ceilings(capacities.iter().map(|(_, capacity)| capacity));
         let mut limits = lowered(
             GenerationLimits {
                 max_logprobs,

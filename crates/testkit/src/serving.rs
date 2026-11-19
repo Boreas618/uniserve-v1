@@ -115,41 +115,15 @@ impl Drop for StorageServer {
     }
 }
 
-/// A revision of the workspace's default policy package (`crate::policy::package`) whose arguments
-/// are `stated` (TOML) over the package's declared defaults, as the Build Server states a
-/// revision's arguments to the daemon that launches it.
-///
-/// # Panics
-///
-/// When the package's manifest cannot be read, or `stated` is not a TOML table.
-#[expect(clippy::unwrap_used, reason = "test support fails the test that asks")]
-pub fn policy_revision(stated: &str) -> proto::module::PackageRevision {
-    let manifest = build_server::manifest::Manifest::load(&crate::policy::package(
-        proto::config::DEFAULT_SCHEDULING,
-    ))
-    .unwrap();
-    let mut arguments: toml::Table = manifest.parameters.into_iter().collect();
-    arguments.extend(toml::from_str::<toml::Table>(stated).unwrap());
-    proto::module::PackageRevision {
-        backend: manifest.backend,
-        revision: 1,
-        arguments,
-    }
-}
-
 /// The launch of epoch 1's one main process, engine 1, serving the Qwen3-MoE fixture in BF16
 /// (`models::fixtures::qwen3_moe_bf16`) on one rank of one group of [`SLOTS`] request slots, on
 /// the device the configuration defaults to: decode buckets of one and two rows, prefill buckets
-/// of up to 32 tokens, and the `arrival` policy package, whose limits the deployment pins to
-/// what those buckets serve.
+/// of up to 32 tokens.
 ///
 /// # Panics
 ///
-/// Never: the policy's arguments, the slots and the bucket sizes are positive constants.
-#[expect(
-    clippy::unwrap_used,
-    reason = "constant arguments, slots and bucket sizes"
-)]
+/// Never: the slots and the bucket sizes are positive constants.
+#[expect(clippy::unwrap_used, reason = "constant slots and bucket sizes")]
 pub fn launch() -> EngineArgs {
     let checkpoint = models::fixtures::qwen3_moe_bf16()
         .to_string_lossy()
@@ -161,9 +135,6 @@ pub fn launch() -> EngineArgs {
         2,
         WorkerGroupConfig::single_block(proto::config::DEFAULT_BLOCK, 1),
     );
-    let modules = proto::module::ModuleSet {
-        policy: policy_revision(""),
-    };
     let sizes = |sizes: &[u32]| {
         Some(
             sizes
@@ -222,7 +193,7 @@ pub fn launch() -> EngineArgs {
         package: None,
     };
 
-    let mut launch = EngineArgs::new(config, modules);
+    let mut launch = EngineArgs::new(config);
     launch.deployment = DEPLOYMENT.to_owned();
     launch.epoch = 1;
     launch.engine = 1;

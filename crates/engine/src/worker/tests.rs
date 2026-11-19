@@ -380,7 +380,7 @@ fn batch(id: u64, phase: Phase, rows: u32) -> Batch {
         group: GROUP,
         phase,
         kernels: 1,
-        policy: 1,
+        schedule: 1,
         revision: 0,
         copy_budget: BUDGET,
         shape: BatchShape::decode(rows, Variant::DecodeGreedy),

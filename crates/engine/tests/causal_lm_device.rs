@@ -711,7 +711,7 @@ fn batch(kind: Phase, variant: Variant, slot: u32, mut columns: Columns) -> Batc
         group: GroupId(0),
         phase: kind,
         kernels: 1,
-        policy: 1,
+        schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
         shape: BatchShape::prefill(1, tokens, variant),

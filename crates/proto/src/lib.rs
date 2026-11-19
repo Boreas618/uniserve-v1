@@ -35,6 +35,7 @@ pub mod config;
 pub mod histogram;
 pub mod media;
 pub mod module;
+pub mod phase;
 pub mod reload;
 pub mod report;
 pub mod request;

@@ -36,12 +36,9 @@ use service::{Connection, Listener};
 use testkit::LONG;
 use testkit::serving::{DEPLOYMENT, StorageServer};
 
-/// A Build Server on a thread of the test process at `directory`'s socket, holding the
-/// workspace's `arrival` policy package (`testkit::policy::package`) as revision 1 with its module
-/// built, as a daemon's prepare step leaves
-/// a deployment's packages before it starts the engine, so an engine's start resolves a module
-/// the store holds. The server serves until the returned stop end is dropped. Returns its socket
-/// and that end.
+/// A Build Server on a thread of the test process at `directory`'s socket, as a daemon starts one
+/// before it starts the engine. The server serves until the returned stop end is dropped.
+/// Returns its socket and that end.
 fn build_server(directory: &Path) -> (PathBuf, std::os::unix::net::UnixStream) {
     let config = build_server::server::ServerConfig {
         package_root: directory.join("packages"),
@@ -53,7 +50,6 @@ fn build_server(directory: &Path) -> (PathBuf, std::os::unix::net::UnixStream) {
         read_only_stores: Vec::new(),
         limits: build_server::builder::Limits::default(),
         cache: directory.join("cache"),
-        // The policy package is built from its own workspace, which needs no source tree.
         source: None,
     };
     let socket = directory.join("build-server.sock");
@@ -75,25 +71,6 @@ fn build_server(directory: &Path) -> (PathBuf, std::os::unix::net::UnixStream) {
             eprintln!("the Build Server stopped: {error}");
         }
     });
-
-    let mut client = build_server::protocol::Client::connect(&socket).unwrap();
-    let installed = client
-        .install(&testkit::policy::package(proto::config::DEFAULT_SCHEDULING))
-        .unwrap();
-    assert_eq!(installed.revision, 1);
-
-    // The policy module the launches resolve, built from the package's snapshot now: its first
-    // build vendors the snapshot's registry sources and compiles the crate for wasm32.
-    let policy = testkit::serving::launch().modules.policy;
-    client
-        .resolve(
-            proto::module::PROGRAM,
-            &policy,
-            &build_server::Target::wasm(),
-            build_server::manifest::SINGLE_KEY,
-            &mut |_| {},
-        )
-        .unwrap();
     (socket, stop)
 }
 

@@ -14,7 +14,7 @@ use proto::report::SchedulerStats;
 use testkit::process::Refusals;
 
 use crate::config::{Config, UpdateConfig};
-use crate::epoch::{Epoch, EpochRecord, Epochs, PackageRevision, Recorded};
+use crate::epoch::{Epoch, EpochRecord, Epochs, Recorded};
 use crate::observe::Observer;
 use crate::supervision::processes::Processes;
 use crate::test_support::{Engines, Seen};
@@ -78,18 +78,17 @@ impl Deployment {
             SERVING,
             EpochRecord {
                 config: serving.engine.clone(),
-                policy: serving.modules.policy.clone(),
                 previous: None,
                 status: EpochState::Serving,
                 generation: Some(1),
             },
         );
-        // The target runs another revision of the scheduling policy.
+        // The target serves another module of the deployment's root package.
         let mut target = serving.clone();
-        target.modules.policy = PackageRevision {
-            revision: serving.modules.policy.revision + 1,
-            ..serving.modules.policy.clone()
-        };
+        target.engine.package = Some(proto::config::Package {
+            directory: "/deployment".to_owned(),
+            digest: "next".to_owned(),
+        });
         Self {
             epochs,
             updater,
@@ -192,7 +191,6 @@ impl Deployment {
             .into_iter()
             .map(|(mut launch, inherit)| {
                 launch.engine_config = self.target.engine.clone();
-                launch.modules = self.target.modules.clone();
                 (launch, inherit)
             })
             .collect();
@@ -243,7 +241,6 @@ impl Deployment {
                 }
                 let mut launch = target_launch(HOST, index, generation);
                 launch.engine_config = self.serving.engine.clone();
-                launch.modules = self.serving.modules.clone();
                 launch.epoch = SERVING;
                 launch.predecessor = None;
                 launch.replica = index;
@@ -264,13 +261,12 @@ impl Deployment {
     }
 
     /// The launches of `count` target replicas on [`HOST`]: target `j` is one engine of launch
-    /// generation [`SPAWNED`]` + j` holding group rank `j`, running the target's modules.
+    /// generation [`SPAWNED`]` + j` holding group rank `j`, running the target's package.
     fn target_replicas(&self, count: u32) -> Vec<proto::config::EngineArgs> {
         (0..count)
             .map(|index| {
                 let mut launch = target_launch(HOST, index, SPAWNED + u64::from(index));
                 launch.engine_config = self.target.engine.clone();
-                launch.modules = self.target.modules.clone();
                 launch.replica = index;
                 launch
             })
@@ -363,7 +359,6 @@ fn target_launch(host: &str, rank: u32, launch: u64) -> proto::config::EngineArg
     let options = Config::default();
     let mut args = proto::config::EngineArgs::new(
         options.engine_config().expect("the configuration resolves"),
-        crate::epoch::modules_of(&options),
     );
     args.epoch = TARGET;
     args.host = host.to_owned();
@@ -425,11 +420,8 @@ fn a_generation_update_serves_on_trial_and_a_commit_keeps_it() {
     // On trial the record names the new modules and keeps the previous ones.
     let record = deployment.record(SERVING);
     assert_eq!(record.status, EpochState::Trial);
-    assert_eq!(record.policy, deployment.target.modules.policy);
-    assert_eq!(
-        record.previous,
-        Some(deployment.serving.modules.policy.clone())
-    );
+    assert_eq!(record.config, deployment.target.engine);
+    assert_eq!(record.previous, Some(deployment.serving.engine.clone()));
 
     assert!(deployment.updater.commit().is_some());
     deployment.run();
@@ -440,7 +432,7 @@ fn a_generation_update_serves_on_trial_and_a_commit_keeps_it() {
     );
     let record = deployment.record(SERVING);
     assert_eq!(record.status, EpochState::Serving);
-    assert_eq!(record.policy, deployment.target.modules.policy);
+    assert_eq!(record.config, deployment.target.engine);
     assert_eq!(record.previous, None);
     assert_eq!(deployment.updater.in_flight(), None);
     assert_eq!(deployment.status()["phase"], "committed");
@@ -462,7 +454,7 @@ fn a_failed_preparation_abandons_the_update_and_nothing_changed() {
     assert_eq!(deployment.engines.engine(PREVIOUS).generation(), 1);
     let record = deployment.record(SERVING);
     assert_eq!(record.status, EpochState::Serving);
-    assert_eq!(record.policy, deployment.serving.modules.policy);
+    assert_eq!(record.config, deployment.serving.engine);
     let status = deployment.status();
     assert_eq!(status["phase"], "abandoned");
     assert_eq!(status["failure"]["kind"], "prepare_failed");
@@ -580,7 +572,7 @@ fn a_fault_on_trial_rolls_a_generation_update_back() {
     );
     let record = deployment.record(SERVING);
     assert_eq!(record.status, EpochState::Serving);
-    assert_eq!(record.policy, deployment.serving.modules.policy);
+    assert_eq!(record.config, deployment.serving.engine);
     assert_eq!(record.previous, None);
     let mark = deployment
         .updater
@@ -719,10 +711,7 @@ fn an_engine_lost_on_trial_rolls_the_record_back() {
     deployment.run();
     assert_eq!(deployment.status()["phase"], "rolled_back");
     assert_eq!(deployment.status()["failure"]["kind"], "process_exit");
-    assert_eq!(
-        deployment.record(SERVING).policy,
-        deployment.serving.modules.policy
-    );
+    assert_eq!(deployment.record(SERVING).config, deployment.serving.engine);
 }
 
 // --- the epoch form -----------------------------------------------------------------------------
@@ -779,7 +768,7 @@ fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
         .expect("no update is in flight");
     assert_eq!(deployment.status()["change"], "epoch");
 
-    // Preparing: one spawn, whose launch states the modules, and the claim.
+    // Preparing: one spawn, whose launch states the target's configuration, and the claim.
     let spawns = deployment.engines.spawns();
     assert_eq!(spawns.len(), 1);
     assert_eq!(
@@ -789,7 +778,6 @@ fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
     let launch: proto::config::EngineArgs =
         serde_json::from_slice(&spawns[0].launch).expect("a launch file");
     assert_eq!((launch.engine, launch.epoch), (SPAWNED, TARGET));
-    assert_eq!(launch.modules, deployment.target.modules);
     assert!(launch.parked());
     assert_eq!(deployment.engines.claims()[0].epoch, TARGET);
 

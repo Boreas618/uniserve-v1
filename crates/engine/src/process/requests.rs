@@ -691,7 +691,7 @@ mod tests {
         let (inbox, mailbox) = crossbeam_channel::unbounded();
         let (_output, outputs) = crossbeam_channel::unbounded();
         let limits = proto::request::GenerationLimits::default();
-        let ceilings = crate::scheduler::policy::ceilings([], &config.scheduler.policy_budget);
+        let ceilings = crate::scheduler::ceilings([]);
         let scheduling = proto::config::SchedulerConfig::of(
             config,
             config.scheduler.max_batch.get(),

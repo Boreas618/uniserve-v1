@@ -402,6 +402,41 @@ impl Scheduler {
     }
 }
 
+/// What a scheduler's groups bound its steps to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ceilings {
+    /// Tokens of one step, and of one prefill chunk: the widest prefill bucket the workers
+    /// captured; `u32::MAX` when they captured none, and nothing binds.
+    pub tokens: u32,
+    /// Calls of one step: the largest bucket's rows; `usize::MAX` when none binds.
+    pub rows: usize,
+}
+
+/// The ceilings of a scheduler whose workers captured the buckets of `capacities`: the step's
+/// tokens and a prefill chunk at most the widest prefill bucket's tokens, its calls at most the
+/// largest bucket's rows. A bound no captured bucket states (no group captured a prefill, or any,
+/// bucket: no such batch is formed) does not bind.
+pub fn ceilings<'a>(capacities: impl IntoIterator<Item = &'a Capacity>) -> Ceilings {
+    let buckets: Vec<&crate::batch::Shape> = capacities
+        .into_iter()
+        .flat_map(|capacity| &capacity.buckets)
+        .collect();
+
+    let tokens = buckets
+        .iter()
+        .filter(|shape| shape.variant.stage() == crate::batch::Stage::Prefill)
+        .map(|shape| shape.tokens)
+        .max()
+        .unwrap_or(u32::MAX);
+    let rows = buckets
+        .iter()
+        .map(|shape| shape.rows as usize)
+        .max()
+        .unwrap_or(usize::MAX);
+
+    Ceilings { tokens, rows }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -569,8 +604,7 @@ mod tests {
             0,
             QueuePair::create(4096, 1).unwrap(),
             groups,
-            crate::scheduler::tests::idle_policy(),
-            scheduling::Parameters::default(),
+            None,
             Box::new(Idle),
             output,
             Arc::new(crate::batch::Generations::default()),
@@ -632,7 +666,6 @@ mod tests {
             event_window: 64,
             draft_limit: 0,
             last_progress: now,
-            dirty: false,
             callable: true,
             path: None,
         }
@@ -658,7 +691,7 @@ mod tests {
             group: GroupId(0),
             phase,
             kernels: 0,
-            policy: 0,
+            schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape::decode(0, Variant::DecodeGreedy),

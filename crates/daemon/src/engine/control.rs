@@ -114,7 +114,7 @@ pub struct EngineControl {
     /// The deployment the engines serve.
     deployment: String,
     /// This node's Build Server socket, which every engine process is told
-    /// to resolve an epoch's modules from.
+    /// to resolve its kernels at.
     build_server: PathBuf,
     next_engine: AtomicU64,
     /// Engine handoffs can connect in any order. Reading and assigning
@@ -159,7 +159,7 @@ enum Exits<'a> {
 impl EngineControl {
     /// Binds the request socket at `socket` for the engines of `deployment`,
     /// which run on host `host` through the daemon whose process socket is
-    /// `processes` and resolve their modules at the Build Server on
+    /// `processes` and resolve their kernels at the Build Server on
     /// `build_server` ([`ensure_build_server`]).
     ///
     /// # Errors
@@ -469,11 +469,6 @@ impl EngineControl {
         &self.host
     }
 
-    /// This node's Build Server socket.
-    pub fn build_server(&self) -> &std::path::Path {
-        &self.build_server
-    }
-
     pub fn request_address(&self) -> &str {
         &self.request_address
     }
@@ -520,7 +515,7 @@ impl EngineControl {
 
     /// Joins the one target engine `engine` of [`Self::join_target`].
     ///
-    /// The start itself has no bound: an engine loads its ranks, resolves its modules and
+    /// The start itself has no bound: an engine loads its ranks, its package's module and
     /// captures its graphs before it states that it parked, and one that exits meanwhile closes
     /// its request link, which ends the wait ([`await_start`]).
     fn join(
@@ -849,57 +844,6 @@ impl EngineControl {
             spans.push((node.host.clone(), read));
         }
         Ok(spans)
-    }
-
-    /// Has the daemon of `host` prepare the module set `filled` at its own Build Server
-    /// (`Request::PrepareModules`), and returns the set as that Build Server prepared it.
-    ///
-    /// The wait has no deadline: the node's Build Server reports each module's build as it goes.
-    /// It ends with
-    /// the node's reply, which the leader's service gives with a failure when the node's daemon is
-    /// lost first, or with this connection's end when this daemon's service ends.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the daemon cannot be reached, when the node cannot prepare the set, with its
-    /// reason, and when its answer holds no module set.
-    pub(crate) fn prepare_on(
-        &self,
-        host: &str,
-        filled: &crate::epoch::ModuleSet,
-    ) -> anyhow::Result<crate::epoch::ModuleSet> {
-        let modules = Some(filled.into());
-        let (mut control, _) = self.connect()?;
-        control.deliver(&process::Upstream {
-            kind: Some(upstream::Kind::Request(process::Request {
-                id: 1,
-                kind: Some(request::Kind::PrepareModules(process::PrepareModules {
-                    host: host.to_owned(),
-                    modules,
-                })),
-            })),
-        })?;
-        tracing::info!(
-            host,
-            "asking a host's daemon to prepare the epoch's modules at its Build Server"
-        );
-        let reply = await_reply(&mut control, 1)
-            .with_context(|| format!("awaiting the preparation at {host}"))?;
-        anyhow::ensure!(
-            reply.error.is_empty(),
-            "preparing the epoch's modules at {host}: {}",
-            reply.error
-        );
-        let Some(reply::Kind::ModulesPrepared(prepared)) = reply.kind else {
-            anyhow::bail!("the daemon of {host} answered the preparation with no module set");
-        };
-        let prepared = prepared
-            .modules
-            .context("the answer holds no module set")
-            .and_then(|modules| Ok(crate::epoch::ModuleSet::try_from(modules)?))
-            .with_context(|| format!("reading the module set {host} prepared"))?;
-        tracing::info!(host, "a host's daemon prepared the epoch's modules");
-        Ok(prepared)
     }
 
     /// What an epoch update starts the world of one target replica with: the launch file of each of
@@ -1337,234 +1281,6 @@ fn exited(control: &mut Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One host's Build Server, as the daemon of that host reaches it.
-#[derive(Debug, Clone)]
-pub struct BuildServer {
-    /// The host's identity in the deployment.
-    pub host: String,
-    /// Its Build Server's socket, on that host.
-    pub socket: PathBuf,
-}
-
-/// Prepares the module set `filled`, whose revisions are fixed ([`with_store_modules`]), at the
-/// Build Server of every host in `hosts`, and returns it with the parameters each package runs
-/// with. The daemon calls it before it spawns any process of the epoch, at a start and at every
-/// apply, so that every host the epoch's engines run on holds the revisions they are told to
-/// resolve.
-///
-/// `local` is this daemon's own host's Build Server, which it reaches at its socket and which
-/// prepares in any case: its answer is the set the epoch records. Every other host of `hosts`
-/// prepares at its own Build Server through its daemon (`Request::PrepareModules`), which `nodes`, this
-/// daemon's engine control, reaches over the process socket. The hosts prepare at once. The same
-/// revision names the same module on every host, so a host whose Build Server lacks one fails the
-/// preparation rather than choosing another.
-///
-/// Every wait ends with a reply or a connection's end: a Build Server answers a prepare once it
-/// selected every revision, and another host's daemon answers once its Build Server did, or the
-/// leader's service fails the request with that daemon's loss.
-///
-/// # Errors
-///
-/// Fails when a Build Server refuses a revision, when no daemon runs on a host of `hosts` or it
-/// is lost before it answers, when another host is named and no `nodes` reaches it, and when a
-/// host prepares other modules than this host's.
-pub fn prepare_epoch(
-    local: &BuildServer,
-    nodes: Option<&EngineControl>,
-    hosts: &[String],
-    filled: &crate::epoch::ModuleSet,
-) -> anyhow::Result<crate::epoch::ModuleSet> {
-    let mut others: Vec<&str> = Vec::new();
-    for host in hosts {
-        if *host != local.host && !others.contains(&host.as_str()) {
-            others.push(host);
-        }
-    }
-    tracing::info!(
-        host = %local.host,
-        others = ?others,
-        policy = %filled.policy.backend,
-        "preparing the epoch's modules at every host's Build Server"
-    );
-
-    // Every other host prepares on a thread of its own while this one prepares here: the hosts do
-    // not wait on one another.
-    let (pinned, remote) = std::thread::scope(|scope| {
-        let waits: Vec<_> = others
-            .iter()
-            .map(|&host| {
-                let wait = scope.spawn(move || {
-                    let nodes = nodes.with_context(|| {
-                        format!("no daemon of the deployment reaches host {host}")
-                    })?;
-                    nodes.prepare_on(host, filled)
-                });
-                (host, wait)
-            })
-            .collect();
-        let pinned = prepare_at(local, filled);
-        let remote: Vec<_> = waits
-            .into_iter()
-            .map(|(host, wait)| (host, wait.join()))
-            .collect();
-        (pinned, remote)
-    });
-    let pinned = pinned?;
-    for (host, prepared) in remote {
-        let prepared =
-            prepared.map_err(|_| anyhow::anyhow!("the preparation at {host} panicked"))??;
-        anyhow::ensure!(
-            prepared == pinned,
-            "the Build Server of {host} prepared other modules than the Build Server of {}",
-            local.host
-        );
-    }
-    tracing::info!(
-        hosts = others.len() + 1,
-        policy = %pinned.policy.backend,
-        "the epoch's modules are prepared at every host"
-    );
-    Ok(pinned)
-}
-
-/// Prepares the module set a node request names (`Request::PrepareModules`) at this node's Build Server,
-/// which `settings` states and which is started when none serves there, and returns the set as
-/// that Build Server prepared it. A node's daemon runs it for the leader, off its service.
-///
-/// # Errors
-///
-/// The reason the reply states: the request's set does not read, this node's daemon states no
-/// Build Server, or the Build Server cannot be started or refuses a revision.
-pub(crate) fn prepare_node(
-    runtime: &service::RuntimeDirectory,
-    deployment: &str,
-    settings: Option<&build_server::command::Settings>,
-    prepare: &process::PrepareModules,
-) -> Result<process::ModulesPrepared, String> {
-    let filled = prepare
-        .modules
-        .clone()
-        .ok_or_else(|| "the request names no module set to prepare".to_owned())
-        .and_then(|modules| {
-            crate::epoch::ModuleSet::try_from(modules)
-                .map_err(|error| format!("reading the module set to prepare: {error}"))
-        })?;
-    let settings =
-        settings.ok_or_else(|| "this node's daemon states no Build Server".to_owned())?;
-    let socket = ensure_build_server(runtime, deployment, settings)
-        .map_err(|error| format!("starting this node's Build Server: {error:#}"))?;
-    let server = BuildServer {
-        host: prepare.host.clone(),
-        socket,
-    };
-    let prepared = prepare_at(&server, &filled).map_err(|error| format!("{error:#}"))?;
-    Ok(process::ModulesPrepared {
-        modules: Some((&prepared).into()),
-    })
-}
-
-/// `filled` as a fixed module set: every package it names at the revision `server`, the leader
-/// daemon's own host's Build Server, holds for it.
-///
-/// This is the one selection of an apply. A package the deployment names, the policy or the
-/// processing program, takes the revision it states, else its latest installed one; the set is
-/// part of the epoch's record, so a revision installed after this call is run by nobody until a
-/// configuration is applied again, and a later revision is a package change a configuration
-/// comparison sees. Every other host is then asked for exactly these revisions
-/// ([`prepare_epoch`]).
-///
-/// # Errors
-///
-/// Fails when the Build Server cannot be reached, or holds no package, or not the revision, the
-/// deployment names for an interface.
-pub fn with_store_modules(
-    server: &BuildServer,
-    filled: &crate::epoch::ModuleSet,
-) -> anyhow::Result<crate::epoch::ModuleSet> {
-    let mut client = build_server::Client::connect(&server.socket).with_context(|| {
-        format!(
-            "connecting to the Build Server of {} at {}",
-            server.host,
-            server.socket.display()
-        )
-    })?;
-
-    let mut complete = filled.clone();
-    fix_revision(&mut client, proto::module::PROGRAM, &mut complete.policy)?;
-    Ok(complete)
-}
-
-/// Fixes the revision of the package `package` names for `op`: the one it states, checked to be
-/// installed, or its latest installed one, as the Build Server's listing states them.
-pub(crate) fn fix_revision(
-    client: &mut build_server::Client,
-    op: &str,
-    package: &mut proto::module::PackageRevision,
-) -> anyhow::Result<()> {
-    let installed: Vec<u32> = client
-        .list()
-        .with_context(|| format!("asking the Build Server for the packages of {op}"))?
-        .into_iter()
-        .map(|entry| entry.package)
-        .filter(|installed| installed.op == op && installed.backend == package.backend)
-        .map(|installed| installed.revision)
-        .collect();
-    let selected = match package.revision {
-        0 => installed.into_iter().max(),
-        stated => installed.into_iter().find(|revision| *revision == stated),
-    };
-    package.revision = selected.with_context(|| match package.revision {
-        0 => format!("no {op} package {} is installed", package.backend),
-        stated => format!(
-            "no {op} package {} at revision {stated} is installed",
-            package.backend
-        ),
-    })?;
-    Ok(())
-}
-
-/// Runs `prepare` at one host's Build Server, which this process reaches at its socket, for the
-/// module set `filled`, whose revisions are fixed, and returns it with the parameters each
-/// package runs with: its manifest's defaults under the deployment's arguments.
-fn prepare_at(
-    server: &BuildServer,
-    filled: &crate::epoch::ModuleSet,
-) -> anyhow::Result<crate::epoch::ModuleSet> {
-    let request = build_server::PackageRequest {
-        op: proto::module::PROGRAM.to_owned(),
-        selector: build_server::Selector::Fixed(filled.policy.clone()),
-    };
-    // Before the connect, not after it: a daemon that blocks opening the
-    // socket names the host it was reaching from this line alone, and the
-    // server it never reached logs nothing at all.
-    tracing::info!(
-        host = %server.host,
-        socket = %server.socket.display(),
-        "connecting to a Build Server"
-    );
-    let mut client = build_server::Client::connect(&server.socket).with_context(|| {
-        format!(
-            "connecting to the Build Server of {} at {}",
-            server.host,
-            server.socket.display()
-        )
-    })?;
-    let policy = client
-        .prepare(&[request])
-        .with_context(|| format!("preparing the epoch's modules at {}", server.host))?
-        .into_iter()
-        .next()
-        .map(|(_, package)| package)
-        .context("the Build Server selected no scheduling policy package")?;
-    tracing::info!(
-        host = %server.host,
-        policy = %policy.backend,
-        revision = policy.revision,
-        "a Build Server responded"
-    );
-    Ok(crate::epoch::ModuleSet { policy })
-}
-
 /// One engine process on a node, by the engine number its process link is
 /// registered under, which a command names and a report carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1824,10 +1540,7 @@ mod tests {
             ..Default::default()
         };
         options.device_config.devices = vec![6, 7];
-        let args = EngineArgs::new(
-            options.engine_config().expect("the configuration resolves"),
-            crate::epoch::modules_of(&options),
-        );
+        let args = EngineArgs::new(options.engine_config().expect("the configuration resolves"));
         let interfaces = Interfaces {
             deployment: "",
             requests: "",
@@ -1881,11 +1594,6 @@ mod tests {
         );
     }
 
-    /// The epoch's module set every launch file states.
-    fn modules() -> proto::module::ModuleSet {
-        crate::epoch::modules_of(&Config::default())
-    }
-
     /// A worker group `id` of `role` whose ranks are `ranks`, each a host and a GPU of it, in rank
     /// order.
     fn group(
@@ -1923,7 +1631,7 @@ mod tests {
         };
         let mut config = options.engine_config().expect("the configuration resolves");
         config.parallel.worker_groups = groups;
-        let args = EngineArgs::new(config, modules());
+        let args = EngineArgs::new(config);
         let interfaces = Interfaces {
             deployment: "",
             requests: "",
@@ -1987,10 +1695,10 @@ mod tests {
     }
 
     /// An epoch update's target starts from a launch that states its own launch generation, the
-    /// epoch, the daemon's interfaces and the epoch's module set; one that names the engine it
+    /// epoch and the daemon's interfaces; one that names the engine it
     /// succeeds starts parked, and one that names none serves.
     #[test]
-    fn a_targets_launch_states_its_generation_its_modules_and_whether_it_parks() {
+    fn a_targets_launch_states_its_generation_and_whether_it_parks() {
         let directory = tempfile::tempdir().unwrap();
         let control = EngineControl::new(
             &directory.path().join("requests.sock"),
@@ -2007,10 +1715,8 @@ mod tests {
             ..Default::default()
         };
         options.device_config.devices = vec![0];
-        let mut args = EngineArgs::new(
-            options.engine_config().expect("the configuration resolves"),
-            modules(),
-        );
+        let mut args =
+            EngineArgs::new(options.engine_config().expect("the configuration resolves"));
         args.epoch = 3;
 
         let world = control.target_world(&args, &[9]).unwrap();
@@ -2025,7 +1731,6 @@ mod tests {
         );
         assert_eq!(launch.requests, control.request_address());
         assert_eq!(launch.world_size, 1);
-        assert_eq!(launch.modules, modules());
         assert!(!launch.parked());
 
         args.predecessor = Some(wire::Predecessor { epoch: 3 });
@@ -2064,7 +1769,7 @@ mod tests {
 
         // The deployment's first epoch is numbered as its first engine is.
         let epoch = control.next_engine();
-        let launches = crate::leader::epoch_launches(&config, &modules(), epoch, 0).unwrap();
+        let launches = crate::leader::epoch_launches(&config, epoch, 0).unwrap();
         assert_eq!(launches.len(), 2, "two independent replicas");
         let placed: Vec<EngineArgs> = launches
             .iter()

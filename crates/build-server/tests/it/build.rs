@@ -167,7 +167,7 @@ fn the_release_programs_are_built_from_their_installed_snapshots() {
         .iter()
         .map(|directory| Manifest::load(directory).unwrap().backend)
         .collect();
-    assert_eq!(names, ["arrival"]);
+    assert_eq!(names, Vec::<String>::new());
 
     let server = BuildServer::open(&config).unwrap();
     let mut revisions = Vec::new();

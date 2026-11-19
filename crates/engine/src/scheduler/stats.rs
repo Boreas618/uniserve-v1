@@ -9,7 +9,7 @@
 //! and starts the next interval from an empty one that keeps the lifetime values (the batches
 //! submitted, the longest queue wait, each domain's credits in flight and their peak); the gauges
 //! (requests running and waiting, the cache's usage) and the lifetime counts other parts of the
-//! scheduler keep (its steps, its policy's calls and fuel) are read as the report leaves.
+//! scheduler keep (its steps, its schedule's calls) are read as the report leaves.
 //!
 //! A call is counted in the domain of its batch's phase: `prefill` for context ingestion
 //! (prefills, refills, encodes), `decode` for decodes and verifications, `flow` for media work and
@@ -21,9 +21,9 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use crate::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Phase};
+use proto::phase::PhaseClass;
 use proto::report::{DomainSchedulerStats, ForwardStats, Pages, SchedulerStats};
 use proto::request::RequestId;
-use scheduling::PhaseClass;
 use storage::runtime::{Completion, Tier};
 
 use super::{Output, Scheduler};
@@ -314,8 +314,7 @@ impl Scheduler {
         report.steps = self.step;
         // The interval ran under the step values the scheduler last read.
         report.revision = self.budget.revision;
-        report.policy_calls = self.policy.calls;
-        report.policy_fuel = self.policy.fuel;
+        report.schedule_calls = self.schedule.calls;
         // What the engine's probes wrote leaves with the first scheduler's report after it.
         report.samples = crate::probes::take()
             .into_iter()
@@ -506,7 +505,7 @@ mod tests {
             group: GroupId(0),
             phase,
             kernels: 0,
-            policy: 0,
+            schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape {
@@ -801,8 +800,7 @@ mod tests {
         request.num_prompt_tokens = 300;
         request.num_computed_tokens = 100;
         scheduler.step = 17;
-        scheduler.policy.calls = 34;
-        scheduler.policy.fuel = 5_000;
+        scheduler.schedule.calls = 34;
         scheduler.publish_stats(start + Duration::from_secs(1));
 
         let [report] = reports(&outputs).try_into().unwrap();
@@ -819,6 +817,6 @@ mod tests {
         );
         assert_eq!(report.host_pages, Pages::default());
         assert_eq!(report.steps, 17);
-        assert_eq!((report.policy_calls, report.policy_fuel), (34, 5_000));
+        assert_eq!(report.schedule_calls, 34);
     }
 }

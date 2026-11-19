@@ -41,8 +41,6 @@ use crate::config::{Config, LoggingConfig, ServerConfig, VideoJobConfig};
 use crate::engine::client::{EngineClient, EngineInfo, EngineState};
 use crate::leader::Leader;
 
-pub(crate) mod build_server;
-
 /// Served model name the test engines serve under.
 pub(crate) const SERVED_MODEL: &str = "sim-model";
 
@@ -130,10 +128,6 @@ pub(crate) fn fake_engine(
     Receiver<proto::process::Report>,
 ) {
     let (engine, epoch) = (launch.engine, launch.epoch);
-    // The policy module the engine's schedulers instantiate is made on the test's own thread, so
-    // that a module that cannot be made fails the test rather than the engine's start.
-    testkit::packaged_module();
-
     let (mut reader, process, _) =
         testkit::spawn(launch, testkit::fake_start(fixture)).expect("start the test's engine");
 

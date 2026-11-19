@@ -274,8 +274,8 @@ pub enum FailureKind {
     Stalled,
     /// A request's logits were not finite.
     NonFiniteLogits,
-    /// A scheduling policy failed and its engine went back to the previous policy.
-    PolicyRolledBack,
+    /// A schedule faulted and its engine went back to the previous one.
+    ScheduleRolledBack,
     /// A main process exited, as its daemon observed it.
     ProcessExit,
     /// The update could not prepare: a serving engine its modules, or a target engine its start.
@@ -317,7 +317,7 @@ impl FailureKind {
         Self::Fault(FaultKind::Unspecified),
         Self::Stalled,
         Self::NonFiniteLogits,
-        Self::PolicyRolledBack,
+        Self::ScheduleRolledBack,
         Self::ProcessExit,
         Self::PrepareFailed,
         Self::RolledBack,
@@ -354,7 +354,7 @@ impl FailureKind {
             },
             Self::Stalled => "stalled",
             Self::NonFiniteLogits => "non_finite_logits",
-            Self::PolicyRolledBack => "policy_rolled_back",
+            Self::ScheduleRolledBack => "schedule_rolled_back",
             Self::ProcessExit => "process_exit",
             Self::PrepareFailed => "prepare_failed",
             Self::RolledBack => "rolled_back",
@@ -456,11 +456,11 @@ impl Failure {
                 FailureKind::NonFiniteLogits,
                 format!("non-finite logits for request {}", logits.request),
             )),
-            Kind::PolicyRolledBack(policy) => Some(Self::new(
-                FailureKind::PolicyRolledBack,
+            Kind::ScheduleRolledBack(schedule) => Some(Self::new(
+                FailureKind::ScheduleRolledBack,
                 format!(
-                    "the policy of scheduler {} (backend {} revision {}) failed: {}",
-                    policy.scheduler, policy.backend, policy.revision, policy.reason
+                    "the schedule of scheduler {} faulted: {}",
+                    schedule.scheduler, schedule.reason
                 ),
             )),
             Kind::Parked(_)
@@ -533,21 +533,19 @@ mod tests {
             Some(FailureKind::Stalled)
         );
 
-        // The policy's failure names the scheduler, the backend and the
-        // revision.
+        // The schedule's fault names the scheduler and the fault.
         let rolled_back = crate::process::Report {
-            kind: Some(Kind::PolicyRolledBack(crate::process::PolicyRolledBack {
-                scheduler: 2,
-                backend: "attention-c".to_owned(),
-                revision: 7,
-                reason: "the fuel budget is exhausted".to_owned(),
-            })),
+            kind: Some(Kind::ScheduleRolledBack(
+                crate::process::ScheduleRolledBack {
+                    scheduler: 2,
+                    reason: "the fuel budget is exhausted".to_owned(),
+                },
+            )),
         };
-        let failure = Failure::of_report(&rolled_back).expect("a policy rollback fails the update");
-        assert_eq!(failure.kind, FailureKind::PolicyRolledBack);
+        let failure =
+            Failure::of_report(&rolled_back).expect("a schedule's rollback fails the update");
+        assert_eq!(failure.kind, FailureKind::ScheduleRolledBack);
         assert!(failure.reason.contains("scheduler 2"), "{}", failure.reason);
-        assert!(failure.reason.contains("attention-c"), "{}", failure.reason);
-        assert!(failure.reason.contains("revision 7"), "{}", failure.reason);
         assert!(
             failure.reason.contains("the fuel budget is exhausted"),
             "{}",

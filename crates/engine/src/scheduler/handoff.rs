@@ -114,7 +114,6 @@ impl Scheduler {
             lease,
             after: Vec::new(),
         });
-        self.mark(id);
     }
 
     /// The answer to request `id`'s `Lend` of `owner`, which took effect (a refusal names the
@@ -194,7 +193,6 @@ impl Scheduler {
             }
             self.answer_arrived(id);
         }
-        self.mark(id);
     }
 
     /// The first round of the admission of request `id`, which imports a lend once its path is
@@ -216,7 +214,7 @@ impl Scheduler {
             groups: &self.groups,
             config: &self.config,
             budget: &self.budget,
-            prefetch_min_tokens: self.policy.limits.prefetch_min_tokens,
+            prefetch_min_tokens: self.config.prefetch_min_tokens,
         };
         let Some(request) = self.requests.get_mut(&id) else {
             return Vec::new();

@@ -25,7 +25,6 @@
 //! - `config`: the serving option tree (`config::Config`);
 //! - `observation`: the deployment's observation store, the `stats` and
 //!   `events` tables queried with SQL, and its writers (`observation::record`);
-//! - `origins`: where the modules each replica runs come from (`uniserve_replica_module`);
 //! - `controllers`: the controllers the deployment's module registers, which the leader calls
 //!   every period and whose returned options it submits as updates;
 //! - `probes`: the probes of the functions the daemon calls, the built-in request probes and
@@ -48,7 +47,6 @@ mod leader;
 pub mod migration;
 pub mod observation;
 pub mod observe;
-pub(crate) mod origins;
 pub mod package;
 pub(crate) mod probes;
 pub(crate) mod sidecar;

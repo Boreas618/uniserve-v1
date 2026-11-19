@@ -28,8 +28,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use proto::phase::Phase;
 use proto::video::Layout;
-pub use scheduling::Phase;
 use serde::{Deserialize, Serialize};
 use storage::runtime::GroupId;
 
@@ -91,21 +91,21 @@ pub use capacity::Capacity;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub struct BatchId(pub u64);
 
-/// The kernel and policy generations a scheduler stamps on the batches it forms
-/// ([`Batch::kernels`], [`Batch::policy`]): one value per engine, shared by its schedulers and
+/// The kernel and schedule generations a scheduler stamps on the batches it forms
+/// ([`Batch::kernels`], [`Batch::schedule`]): one value per engine, shared by its schedulers and
 /// set by the generation update at a batch boundary of every scheduler.
 #[derive(Debug, Default)]
 pub struct Generations {
     kernels: AtomicU64,
-    policy: AtomicU64,
+    schedule: AtomicU64,
 }
 
 impl Generations {
-    /// Stamps of `kernels` and `policy`.
-    pub fn new(kernels: u64, policy: u64) -> Self {
+    /// Stamps of `kernels` and `schedule`.
+    pub fn new(kernels: u64, schedule: u64) -> Self {
         Self {
             kernels: AtomicU64::new(kernels),
-            policy: AtomicU64::new(policy),
+            schedule: AtomicU64::new(schedule),
         }
     }
 
@@ -114,9 +114,9 @@ impl Generations {
         self.kernels.load(Ordering::Acquire)
     }
 
-    /// The policy generation the next batch is stamped with.
-    pub fn policy(&self) -> u64 {
-        self.policy.load(Ordering::Acquire)
+    /// The schedule generation the next batch is stamped with.
+    pub fn schedule(&self) -> u64 {
+        self.schedule.load(Ordering::Acquire)
     }
 
     /// Stamps the batches formed from here on with kernel generation `kernels`.
@@ -124,9 +124,9 @@ impl Generations {
         self.kernels.store(kernels, Ordering::Release);
     }
 
-    /// Stamps the batches formed from here on with policy generation `policy`.
-    pub fn set_policy(&self, policy: u64) {
-        self.policy.store(policy, Ordering::Release);
+    /// Stamps the batches formed from here on with schedule generation `schedule`.
+    pub fn set_schedule(&self, schedule: u64) {
+        self.schedule.store(schedule, Ordering::Release);
     }
 }
 
@@ -150,9 +150,9 @@ pub struct Batch {
     /// effect at, so no batch formed after a rollback replays a graph of the rolled-back
     /// generation.
     pub kernels: u64,
-    /// The generation of the scheduling program the batch was formed under. It changes at one
-    /// batch boundary of every scheduler and involves no graph.
-    pub policy: u64,
+    /// The generation of the schedule the batch was formed under. It changes at one batch
+    /// boundary of every scheduler and involves no graph.
+    pub schedule: u64,
     /// The configuration revision of the step values the batch was assembled under: the
     /// snapshot its step began with (`proto::config::Tuning`), the same on every rank.
     pub revision: u64,
@@ -1400,7 +1400,7 @@ mod tests {
             group: GroupId(1),
             phase: Phase::Verify,
             kernels: 0,
-            policy: 0,
+            schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape::prefill(4, 8, Variant::VerifyGreedy),
@@ -1528,7 +1528,7 @@ mod tests {
             group: GroupId(0),
             phase: Phase::Denoise,
             kernels: 0,
-            policy: 0,
+            schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape {

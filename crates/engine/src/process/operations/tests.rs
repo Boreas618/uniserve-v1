@@ -25,7 +25,7 @@ use crate::executor::WorkerExecutor;
 use crate::executor::tests::{GROUP, node};
 use crate::memory::client::StorageClient;
 use crate::process::binding::{Target, WeightBinding};
-use crate::scheduler::tests::{capacity, idle_policy};
+use crate::scheduler::tests::capacity;
 use crate::scheduler::{Message, Output, Scheduler};
 use testkit::LONG;
 use testkit::serving::{DEPLOYMENT, StorageServer};
@@ -185,8 +185,7 @@ impl Node {
             0,
             pairs.remove(0),
             vec![(config, capacity())],
-            idle_policy(),
-            scheduling::Parameters::default(),
+            None,
             Box::new(groups),
             output,
             Arc::clone(&served),

@@ -52,7 +52,7 @@ mod events;
 mod group;
 mod handoff;
 mod kv;
-pub mod policy;
+mod package;
 mod probes;
 mod request;
 mod resize;
@@ -64,7 +64,6 @@ pub(crate) use stats::STATS_PERIOD;
 pub(crate) mod tests;
 mod update;
 mod video;
-mod view;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -81,13 +80,14 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use proto::config::{SchedulerConfig, Tuning, WorkerGroupConfig};
 use proto::report::SchedulerStats;
 use proto::request::{Event, FinishReason, GenerationLimits, MigrationCause, RequestId};
-use scheduling::Parameters;
 use storage::runtime::{self, Cause, Completion, GroupId, OwnerId, Tier};
 use storage::{Interest, Key, QueuePair, Signals};
 
 pub(crate) use group::WorkerGroup;
+pub use group::{Ceilings, ceilings};
 use kv::{Kv, Step};
-use policy::{Ceilings, Policy, PolicyError, ceilings};
+pub use package::Fault;
+use package::Schedule;
 pub(crate) use request::{Blocks, Request, RequestStatus};
 use schedule::Deferred;
 
@@ -102,8 +102,8 @@ const SEQUENCE_PHASES: [Phase; 4] = [Phase::Prefill, Phase::Decode, Phase::Verif
 /// The engine's error: what ends a scheduler, fails a batch or refuses an operation.
 #[derive(Debug)]
 pub enum Error {
-    /// The scheduling policy faulted.
-    Policy(PolicyError),
+    /// The schedule faulted (`specs/design.md` §4.4).
+    Schedule(Fault),
     /// The executor failed a batch or its group.
     Executor(String),
     /// The buffer pool or the queue pair broke the interface, or answered a request the
@@ -116,7 +116,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Policy(error) => write!(formatter, "the scheduling policy faulted: {error}"),
+            Self::Schedule(fault) => write!(formatter, "the schedule faulted: {fault}"),
             Self::Executor(message) => write!(formatter, "an executor failed: {message}"),
             Self::Storage(message) => write!(formatter, "the buffer pool failed: {message}"),
             Self::InvalidRequest(message) => write!(formatter, "invalid request: {message}"),
@@ -170,13 +170,14 @@ pub enum Message {
     /// with `true`, give device memory back by `Resize`. The reply is sent once no request
     /// remains.
     Drain(MigrationCause, Option<Instant>, bool, Sender<()>),
-    /// A policy generation that serves from the next step; the reply is the outcome of its
-    /// instantiation, and the serving policy is untouched on failure.
-    SetPolicy(Arc<wasmtime::Module>, Parameters, Sender<Result<(), Error>>),
-    /// Serve the policy the last `SetPolicy` replaced.
-    RollbackPolicy(Sender<Result<(), Error>>),
-    /// Drop the policy kept for rollback.
-    CommitPolicy,
+    /// The schedule of a generation's module (the deployment's, or none for the built-in
+    /// package alone) serves from the next step; the reply is the outcome of its registration,
+    /// and the serving schedule is untouched on failure.
+    SetSchedule(Option<registry::Module>, Sender<Result<(), Error>>),
+    /// Serve the schedule the last `SetSchedule` replaced.
+    RollbackSchedule(Sender<Result<(), Error>>),
+    /// Drop the schedule kept for rollback.
+    CommitSchedule,
     /// Form every batch from the next step on within what a kernel generation's graphs capture
     /// (`GraphLimits`): the generation of other graph options that switches, or the one a
     /// rollback serves again. The reply is sent once the scheduler took them.
@@ -216,9 +217,9 @@ pub enum Output {
     Events(Vec<(RequestId, Event)>),
     /// The statistics of the last second.
     Stats(SchedulerStats),
-    /// The serving policy faulted, with this fault, and the policy it replaced serves again, or
-    /// with none a fresh instance of it (SD §5.2 "Faults").
-    PolicyRolledBack(String),
+    /// The serving schedule faulted, with this fault, and the schedule it replaced serves again,
+    /// or with none a fresh instance of it (SD §5.2 "Faults").
+    ScheduleRolledBack(String),
     /// A batch computed non-finite logits for these requests.
     NumericalFault(BatchId, Vec<RequestId>),
     /// A region, by its number, and its units after a shrink of a drain.
@@ -408,7 +409,8 @@ pub struct Scheduler {
     /// more `Resize`, whose answer is read with words that do (SD §3.8).
     released: Vec<bool>,
 
-    policy: Policy,
+    /// The schedule every step calls (`package`).
+    schedule: Schedule,
     executor: Box<dyn Executor>,
     output: Sender<Output>,
     /// While `update` applies a batch's output, the events it has produced, which leave together
@@ -418,7 +420,7 @@ pub struct Scheduler {
     stats: SchedulerStats,
     /// When `stats` started counting: the scheduler's start, then its last `Output::Stats`.
     published: Instant,
-    /// The kernel and policy generations batches are stamped with.
+    /// The kernel and schedule generations batches are stamped with.
     generations: Arc<Generations>,
     paused: bool,
     /// Whether the scheduler stopped, on a fault (`fail`), once a `Shutdown` settled
@@ -489,7 +491,7 @@ impl Scheduler {
     #[expect(
         clippy::too_many_arguments,
         reason = "the scheduler's parts come from five owners: the configuration, the session \
-                  with the buffer pool, the policy package, the executor and the engine's \
+                  with the buffer pool, the deployment's module, the executor and the engine's \
                   channels"
     )]
     pub fn new(
@@ -500,8 +502,7 @@ impl Scheduler {
         scheduler: usize,
         queue: QueuePair,
         groups: Vec<(WorkerGroupConfig, Capacity)>,
-        module: Arc<wasmtime::Module>,
-        parameters: Parameters,
+        module: Option<registry::Module>,
         executor: Box<dyn Executor>,
         output: Sender<Output>,
         generations: Arc<Generations>,
@@ -543,20 +544,9 @@ impl Scheduler {
         let given = config.clone();
         let config = resolved(config, &workers)?;
 
-        // A scheduler that holds no request and knows no cached block yet is told its groups.
-        let bounds = ceilings(
-            workers.iter().map(|worker| &worker.capacity),
-            &config.policy_budget,
-        );
-        let snapshot = view::snapshot_of(&workers);
-        let policy = Policy::new(
-            module,
-            parameters,
-            snapshot,
-            &bounds.limits,
-            &config.policy_budget,
-        )
-        .map_err(Error::Policy)?;
+        let bounds = ceilings(workers.iter().map(|worker| &worker.capacity));
+        let schedule =
+            Schedule::new(module, config.schedule_fuel.get()).map_err(Error::Schedule)?;
         let budget = Budget::of(&tuning.load(), &bounds, &config);
 
         // The groups of a media deployment serve parts of one pipeline, whose products the
@@ -609,7 +599,7 @@ impl Scheduler {
             copies: HashMap::new(),
             unmapped: HashMap::new(),
             released: vec![false; layout.regions.len()],
-            policy,
+            schedule,
             executor,
             output,
             outbox: None,
@@ -726,10 +716,7 @@ fn resolved(mut config: SchedulerConfig, groups: &[WorkerGroup]) -> Result<Sched
         config.max_running_requests = config.max_running_requests.min(slots).max(1);
     }
 
-    let ceilings = ceilings(
-        groups.iter().map(|group| &group.capacity),
-        &config.policy_budget,
-    );
+    let ceilings = ceilings(groups.iter().map(|group| &group.capacity));
     let tokens = usize::try_from(ceilings.tokens).unwrap_or(usize::MAX);
     config.max_num_batched_tokens = config.max_num_batched_tokens.clamp(1, tokens.max(1));
     if let Some(rows) = NonZeroUsize::new(ceilings.rows) {
@@ -887,14 +874,14 @@ impl Scheduler {
             Message::Drain(cause, deadline, shrink, reply) => {
                 self.drain(cause, deadline, shrink, reply);
             }
-            Message::SetPolicy(module, parameters, reply) => {
-                let _ = reply.send(self.set_policy(module, parameters));
+            Message::SetSchedule(module, reply) => {
+                let switched = self.schedule.switch(module).map_err(Error::Schedule);
+                let _ = reply.send(switched);
             }
-            Message::RollbackPolicy(reply) => {
-                let snapshot = self.snapshot();
-                let _ = reply.send(self.policy.rollback(snapshot));
+            Message::RollbackSchedule(reply) => {
+                let _ = reply.send(self.schedule.rollback());
             }
-            Message::CommitPolicy => self.policy.commit(),
+            Message::CommitSchedule => self.schedule.commit(),
             Message::SetGraphs(limits, reply) => {
                 self.set_graphs(&limits);
                 let _ = reply.send(());
@@ -952,10 +939,7 @@ impl Scheduler {
                 tracing::error!(%error, "a generation's graphs give no configuration");
             }
         }
-        self.ceilings = ceilings(
-            self.groups.iter().map(|group| &group.capacity),
-            &self.config.policy_budget,
-        );
+        self.ceilings = ceilings(self.groups.iter().map(|group| &group.capacity));
         self.limits.max_logprobs = limits.max_logprobs;
 
         // A verification carries at most the generation's drafts, which its graphs hold.
@@ -1121,8 +1105,8 @@ impl Scheduler {
             if let Some(start) = picked {
                 self.close_pick(start);
             }
-            // A policy that faulted decided nothing: its step is rolled back or fails.
-            let answered = !self.stopped && self.policy.recoverable();
+            // A schedule that faulted decided nothing: its step is rolled back or fails.
+            let answered = !self.stopped && self.schedule.recoverable();
             trace_view((self.index, self.step), (ready, answered), &view, &batches);
             batches
         };
@@ -1212,7 +1196,6 @@ impl Scheduler {
             if let Some(request) = self.requests.get_mut(&id) {
                 request.callable = callable;
             }
-            self.mark(id);
         }
     }
 
@@ -1258,7 +1241,7 @@ impl Scheduler {
 
         let judges = !self.paused && self.groups.iter().any(schedule::queue_open);
         // A request waiting for the buffer pool's import or lend is exempt from the bound.
-        let timeout = Duration::from_nanos(self.policy.limits.timeout.0);
+        let timeout = self.config.starvation_timeout;
         let starves = self
             .running
             .iter()
@@ -2147,10 +2130,9 @@ impl Scheduler {
         let holder = owner_of(asked)
             .and_then(|owner| self.owners.get(&owner))
             .and_then(|id| self.requests.get(id));
-        let told = &mut self.policy.events;
         let evicted = self
             .kv
-            .learn((asked, copy), holder, completion, &self.groups, told);
+            .learn((asked, copy), holder, completion, &self.groups);
         self.count_evicted(evicted);
     }
 
@@ -2691,7 +2673,7 @@ impl Scheduler {
             groups: &self.groups,
             config: &self.config,
             budget: &self.budget,
-            prefetch_min_tokens: self.policy.limits.prefetch_min_tokens,
+            prefetch_min_tokens: self.config.prefetch_min_tokens,
         }
     }
 
@@ -2707,7 +2689,7 @@ impl Scheduler {
             groups: &self.groups,
             config: &self.config,
             budget: &self.budget,
-            prefetch_min_tokens: self.policy.limits.prefetch_min_tokens,
+            prefetch_min_tokens: self.config.prefetch_min_tokens,
         };
         let Some(request) = self.requests.get_mut(&id) else {
             return Vec::new();
@@ -2724,13 +2706,12 @@ impl Scheduler {
             groups: &self.groups,
             config: &self.config,
             budget: &self.budget,
-            prefetch_min_tokens: self.policy.limits.prefetch_min_tokens,
+            prefetch_min_tokens: self.config.prefetch_min_tokens,
         };
         let Some(request) = self.requests.get_mut(&id) else {
             return Vec::new();
         };
-        let told = &mut self.policy.events;
-        self.kv.missing_requests(request, &step, told)
+        self.kv.missing_requests(request, &step)
     }
 
     /// What the answer `completion` to `asked`, one of request `id`'s memory requests, states of
@@ -2745,13 +2726,12 @@ impl Scheduler {
             groups: &self.groups,
             config: &self.config,
             budget: &self.budget,
-            prefetch_min_tokens: self.policy.limits.prefetch_min_tokens,
+            prefetch_min_tokens: self.config.prefetch_min_tokens,
         };
         let Some(request) = self.requests.get_mut(&id) else {
             return Vec::new();
         };
-        let told = &mut self.policy.events;
-        self.kv.filled(request, (asked, completion), &step, told)
+        self.kv.filled(request, (asked, completion), &step)
     }
 
     /// Whether the admission of request `id`, whose hit `cache` expects to be `expected` tokens,
@@ -2865,9 +2845,8 @@ impl Scheduler {
         let Some(request) = self.requests.get_mut(&id) else {
             return;
         };
-        let told = &mut self.policy.events;
         let context = (&self.groups[..], &self.config);
-        let releases = self.kv.give_up_behind(request, (batch, row), context, told);
+        let releases = self.kv.give_up_behind(request, (batch, row), context);
         for release in releases {
             self.submit(release);
         }
@@ -2880,24 +2859,20 @@ impl Scheduler {
         let Some(request) = self.requests.get_mut(&id) else {
             return none;
         };
-        let told = &mut self.policy.events;
-        let Some((releases, freed, blocks)) = self.kv.give_up_draft(request, &self.groups, told)
-        else {
+        let Some((releases, freed, blocks)) = self.kv.give_up_draft(request, &self.groups) else {
             return none;
         };
         self.count_given_up_drafts(blocks);
         for release in releases {
             self.submit(release);
         }
-        self.mark(id);
         freed
     }
 
     /// Request `id` gave up the read-only blocks of `keys` ([`Kv::unpin`]).
     pub(super) fn unpin(&mut self, id: RequestId, keys: &[Key]) {
         let request = self.requests.get_mut(&id);
-        let told = &mut self.policy.events;
-        self.kv.unpin(request, keys, &self.groups, told);
+        self.kv.unpin(request, keys, &self.groups);
     }
 }
 

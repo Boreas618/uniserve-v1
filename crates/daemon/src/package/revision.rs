@@ -5,8 +5,8 @@
 //! ```text
 //! <state>/
 //!   revisions/
-//!     41/  source/  lock.toml  revision.toml
-//!     42/  source/  lock.toml  revision.toml
+//!     41/  source/  revision.toml
+//!     42/  source/  revision.toml
 //!   current -> revisions/41
 //! ```
 //!
@@ -33,7 +33,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use anyhow::{Context as _, ensure};
-use proto::module::ModuleSet;
 use proto::reload::{Change, Effect, Effects};
 use serde::{Deserialize, Serialize};
 
@@ -44,9 +43,6 @@ const RECORD: &str = "revision.toml";
 
 /// The directory of a revision that holds the root package's files.
 const SOURCE: &str = "source";
-
-/// The file of a revision that holds the module revisions its apply fixed.
-const LOCK: &str = "lock.toml";
 
 /// The link to the revision that serves.
 const CURRENT: &str = "current";
@@ -121,11 +117,10 @@ pub struct Record {
     pub changes: Vec<Changed>,
 }
 
-/// A stored revision: its package, the modules its apply fixed and its record.
+/// A stored revision: its package and its record.
 #[derive(Debug, Clone)]
 pub struct Stored {
     pub package: Package,
-    pub lock: Option<ModuleSet>,
     pub record: Record,
 }
 
@@ -178,15 +173,15 @@ impl Revisions {
         }
     }
 
-    /// Records that a start brings up revision `number`, the current one, with the lock its
-    /// apply fixed (`locked`), or resolving its modules again without one.
-    pub(crate) fn started(&self, number: u64, locked: bool) {
-        self.traced(serde_json::json!({"k": "start", "rev": number, "locked": locked}));
+    /// Records that a start brings up revision `number`, the current one, from its stored
+    /// package.
+    pub(crate) fn started(&self, number: u64) {
+        self.traced(serde_json::json!({"k": "start", "rev": number}));
     }
 
     /// The revisions in the terms of the convergence model (`tools/verification/convergence`,
     /// `cur` and `revs` of `Updater.tla`): the revision `current` names (0 for none), and each
-    /// stored revision's result and whether its lock is written.
+    /// stored revision's result.
     fn model(&self) -> anyhow::Result<serde_json::Value> {
         let mut revisions = serde_json::Map::new();
         for number in self.numbers()? {
@@ -196,11 +191,7 @@ impl Revisions {
                 Outcome::RolledBack => "rolled_back",
                 Outcome::Abandoned => "abandoned",
             };
-            let locked = self.path(number).join(LOCK).is_file();
-            revisions.insert(
-                number.to_string(),
-                serde_json::json!({"result": result, "locked": locked}),
-            );
+            revisions.insert(number.to_string(), serde_json::json!({"result": result}));
         }
         Ok(serde_json::json!({"cur": self.current()?.unwrap_or(0), "revs": revisions}))
     }
@@ -304,7 +295,7 @@ impl Revisions {
         toml::from_str(&text).with_context(|| format!("reading {}", path.display()))
     }
 
-    /// Revision `number`: its package, lock and record.
+    /// Revision `number`: its package and record.
     ///
     /// # Errors
     ///
@@ -316,22 +307,7 @@ impl Revisions {
         super::collect(&path.join(SOURCE), &path.join(SOURCE), &mut files)?;
         let package = Package::from_files(files, record.source.clone())
             .with_context(|| format!("reading revision {number}'s package"))?;
-        let lock = match std::fs::read_to_string(path.join(LOCK)) {
-            Ok(text) => Some(
-                toml::from_str(&text)
-                    .with_context(|| format!("reading {}", path.join(LOCK).display()))?,
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("reading {}", path.join(LOCK).display()));
-            }
-        };
-        Ok(Stored {
-            package,
-            lock,
-            record,
-        })
+        Ok(Stored { package, record })
     }
 
     /// Writes the next revision, `package` as `submitter` submitted it, with the `changes` it makes of
@@ -414,19 +390,6 @@ impl Revisions {
         sync_directory(&self.root.join(REVISIONS))?;
         self.traced(serde_json::json!({"k": "begin", "rev": number}));
         Ok(number)
-    }
-
-    /// Records the module revisions revision `number`'s apply fixed, which every restart of it
-    /// runs rather than resolving `latest` again.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the lock cannot be written.
-    pub fn lock(&self, number: u64, modules: &ModuleSet) -> anyhow::Result<()> {
-        let text = toml::to_string_pretty(modules).context("printing the lock")?;
-        write_synced(&self.path(number).join(LOCK), text.as_bytes())?;
-        self.traced(serde_json::json!({"k": "lock", "rev": number}));
-        Ok(())
     }
 
     /// Records that the deployment converged to revision `number` after `seconds`, and makes it
@@ -654,25 +617,6 @@ mod tests {
         revisions.abandon().unwrap();
         assert_eq!(revisions.current().unwrap(), Some(1));
         assert_eq!(revisions.record(2).unwrap().result, Outcome::Abandoned);
-    }
-
-    /// The lock a revision's apply fixed reads back with it.
-    #[test]
-    fn a_revision_keeps_its_lock() {
-        let state = tempfile::tempdir().unwrap();
-        let revisions = Revisions::open(state.path().to_owned()).unwrap();
-        let one = revisions
-            .begin(&package("model = \"m\"\n"), "start", None, &[], false)
-            .unwrap();
-        let modules = ModuleSet {
-            policy: proto::module::PackageRevision {
-                backend: "arrival".to_owned(),
-                revision: 1,
-                arguments: toml::Table::new(),
-            },
-        };
-        revisions.lock(one, &modules).unwrap();
-        assert_eq!(revisions.load(one).unwrap().lock, Some(modules));
     }
 
     /// Pruning keeps the newest revisions and the current one, however old.

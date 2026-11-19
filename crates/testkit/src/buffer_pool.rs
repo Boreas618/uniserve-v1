@@ -684,7 +684,7 @@ mod tests {
             group: A,
             phase: Phase::Prefill,
             kernels: 0,
-            policy: 0,
+            schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape::prefill(1, tokens as u32, Variant::PrefillOutput),

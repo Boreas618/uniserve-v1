@@ -8,7 +8,6 @@
 //! | Program | Host | Input | Output | Stepped |
 //! | --- | --- | --- | --- | --- |
 //! | KV | every Storage Server | [`crate::kv::Hook`] | [`crate::kv::Action`] | every handoff; every `period` on the leader |
-//! | scheduling | every scheduler | the scheduling policy interface ([`crate::policy::Policy`]) | | every step |
 //!
 //! # The module
 //!
@@ -73,19 +72,16 @@ pub trait Program: Serialize + DeserializeOwned {
 pub enum Kind {
     /// Every Storage Server's KV program: [`crate::kv::Hook`] in, [`crate::kv::Action`] out.
     Kv,
-    /// Every scheduler's scheduling policy ([`crate::policy::Policy`]).
-    Scheduling,
 }
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Kind; 2] = [Kind::Kv, Kind::Scheduling];
+    pub const ALL: [Kind; 1] = [Kind::Kv];
 
     /// The kind's name, as `events` and the configuration's reports name it.
     pub fn name(self) -> &'static str {
         match self {
             Kind::Kv => "kv",
-            Kind::Scheduling => "scheduling",
         }
     }
 
@@ -93,7 +89,6 @@ impl Kind {
     pub const fn code(self) -> u8 {
         match self {
             Kind::Kv => 3,
-            Kind::Scheduling => 4,
         }
     }
 
@@ -102,12 +97,10 @@ impl Kind {
         Kind::ALL.into_iter().find(|kind| kind.code() == code)
     }
 
-    /// The version of the interface a program of this kind speaks: [`INTERFACE_VERSION`], or the
-    /// scheduling policy interface's own ([`crate::INTERFACE_VERSION`]).
+    /// The version of the interface a program of this kind speaks: [`INTERFACE_VERSION`].
     pub fn interface_version(self) -> u32 {
         match self {
             Kind::Kv => INTERFACE_VERSION,
-            Kind::Scheduling => crate::INTERFACE_VERSION,
         }
     }
 }
@@ -139,7 +132,7 @@ pub const INTERFACE_VERSION: u32 = 1;
 
 /// The custom section of a program module that states what it is: its [`Kind`]'s code, then the
 /// version of the interface it was compiled against as a little-endian `u32` ([`section`]). The
-/// export macros write it ([`export!`](crate::export), [`export_policy!`](crate::export_policy));
+/// export macro writes it ([`export!`](crate::export));
 /// a host reads it before it links the module, and a Build Server records it.
 pub const SECTION: &str = "uniserve.program";
 

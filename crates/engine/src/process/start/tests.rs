@@ -9,7 +9,7 @@
 //! The text model is the Qwen3-MoE fixture of the `qwen3` crate, the media model a released
 //! FastH3 checkpoint (`crate::process::ranks::tests::fast_h3`) and the model with a vision tower
 //! a released Qwen3.6 checkpoint ([`qwen_vision`]), neither of which the repository holds, each
-//! loaded from its shard headers alone, and the policy the packaged `arrival`; no GPU and no Build
+//! loaded from its shard headers alone, and the schedule the built-in one; no GPU and no Build
 //! Server is touched.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,15 +60,9 @@ fn storage_launch(server: &StorageServer, launch: &EngineArgs) -> StorageLaunch 
     }
 }
 
-/// `launch`'s engine, started on the meta device at `server` with the packaged policy the launch
-/// names.
+/// `launch`'s engine, started on the meta device at `server` with the built-in schedule.
 fn start_on_meta(server: &StorageServer, launch: &EngineArgs) -> Engine {
     let registry = nn::family::Registry::new([models::qwen3::family::FAMILY]).unwrap();
-    let parameters = crate::modules::load::parameters(&launch.modules.policy).unwrap();
-    let policy = (
-        crate::scheduler::policy::tests::packaged("arrival"),
-        parameters,
-    );
     // An engine of one main process has no peer link to lose.
     let liveness = Liveness::new(Arc::new(|| {}));
     start(
@@ -76,7 +70,7 @@ fn start_on_meta(server: &StorageServer, launch: &EngineArgs) -> Engine {
         &registry,
         &storage_launch(server, launch),
         None,
-        policy,
+        None,
         liveness,
         no_room(),
     )
@@ -302,12 +296,6 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     };
     // An engine of one main process has no peer link to lose.
     let liveness = Liveness::new(Arc::new(|| {}));
-    // The packaged policy the launch names, with the arguments the launch pins on it.
-    let parameters = crate::modules::load::parameters(&launch.modules.policy).unwrap();
-    let policy = (
-        crate::scheduler::policy::tests::packaged("arrival"),
-        parameters,
-    );
 
     // One scheduler over the one group of the one rank, assembling batches for the start's
     // generation.
@@ -316,7 +304,7 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
         &registry,
         &storage,
         None,
-        policy,
+        None,
         liveness,
         no_room(),
     )
@@ -408,13 +396,6 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
         standby: false,
         standby_storage: Default::default(),
     };
-    let parameters = crate::modules::load::parameters(&launch.modules.policy).unwrap();
-    let policy = || {
-        (
-            crate::scheduler::policy::tests::packaged("arrival"),
-            parameters.clone(),
-        )
-    };
     let session = |engine: &super::Engine| {
         let head = service::lock(engine.head.as_ref().unwrap());
         let (open, opened) = head.session().unwrap();
@@ -427,7 +408,7 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
         &registry,
         &storage,
         None,
-        policy(),
+        None,
         liveness,
         no_room(),
     )
@@ -446,7 +427,7 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
         &registry,
         &storage,
         None,
-        policy(),
+        None,
         liveness,
         no_room(),
     )
@@ -494,11 +475,6 @@ fn a_meta_start_of_a_media_launch_builds_one_engine_whose_close_ends_the_session
         standby_storage: Default::default(),
     };
     let liveness = Liveness::new(Arc::new(|| {}));
-    let parameters = crate::modules::load::parameters(&launch.modules.policy).unwrap();
-    let policy = (
-        crate::scheduler::policy::tests::packaged("arrival"),
-        parameters,
-    );
 
     // One scheduler over the one media group of the one rank, whose worker is warm, with no
     // KV region to grow: every video phase on the group, with its steps and product sizes.
@@ -507,7 +483,7 @@ fn a_meta_start_of_a_media_launch_builds_one_engine_whose_close_ends_the_session
         &registry,
         &storage,
         None,
-        policy,
+        None,
         liveness,
         no_room(),
     )
@@ -570,17 +546,12 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
         standby_storage: Default::default(),
     };
     let liveness = Liveness::new(Arc::new(|| {}));
-    let parameters = crate::modules::load::parameters(&launch.modules.policy).unwrap();
-    let policy = (
-        crate::scheduler::policy::tests::packaged("arrival"),
-        parameters,
-    );
     let engine = start(
         &launch,
         &registry,
         &storage,
         None,
-        policy,
+        None,
         liveness,
         no_room(),
     )
@@ -712,10 +683,7 @@ fn the_limits_an_engine_reports_are_the_lower_of_the_launch_s_and_its_groups() {
         GroupId(0),
         capacity(&[Phase::Prefill, Phase::Decode], 2048, 0),
     )];
-    let ceilings = crate::scheduler::policy::ceilings(
-        text.iter().map(|(_, capacity)| capacity),
-        &proto::config::PolicyBudget::default(),
-    );
+    let ceilings = crate::scheduler::ceilings(text.iter().map(|(_, capacity)| capacity));
     let limits = lowered(unbounded(), &text, &ceilings);
     assert_eq!(
         (limits.max_vit_grid_tokens, limits.max_vision_feature_bytes),
@@ -738,10 +706,7 @@ fn the_limits_an_engine_reports_are_the_lower_of_the_launch_s_and_its_groups() {
             4096,
         ),
     )];
-    let ceilings = crate::scheduler::policy::ceilings(
-        vision.iter().map(|(_, capacity)| capacity),
-        &proto::config::PolicyBudget::default(),
-    );
+    let ceilings = crate::scheduler::ceilings(vision.iter().map(|(_, capacity)| capacity));
     let limits = lowered(unbounded(), &vision, &ceilings);
     assert_eq!(limits.max_vit_grid_tokens, 2048);
     assert_eq!(limits.max_vision_feature_bytes, 2048 * 4096);

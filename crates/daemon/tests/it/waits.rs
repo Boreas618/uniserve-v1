@@ -35,7 +35,7 @@ struct Leader {
 impl Leader {
     fn start() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let build_server = BuildServerStandIn::serve(directory.path(), false, 0);
+        let build_server = BuildServerStandIn::serve(directory.path());
         // The host a default launch places its engine on.
         let host = daemon::config::Config::default().leader_host();
         let daemon = Daemon::start(

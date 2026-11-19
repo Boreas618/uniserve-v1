@@ -94,21 +94,15 @@ impl MainProcess {
     /// the metrics state the sum over the schedulers; its tokens are the interval's, which the
     /// metrics sum since the start.
     pub(super) fn stats(&mut self, scheduler: usize, stats: SchedulerStats) {
-        let lifetime = [
-            stats.steps,
-            stats.step_counter,
-            stats.policy_calls,
-            stats.policy_fuel,
-        ];
+        let lifetime = [stats.steps, stats.step_counter, stats.schedule_calls];
         if self.lifetime.len() <= scheduler {
-            self.lifetime.resize(scheduler + 1, [0; 4]);
+            self.lifetime.resize(scheduler + 1, [0; 3]);
         }
         let before = std::mem::replace(&mut self.lifetime[scheduler], lifetime);
         let grown = |index: usize| lifetime[index].saturating_sub(before[index]);
         self.metrics.steps += grown(0);
         self.metrics.batches += grown(1);
-        self.metrics.policy_calls += grown(2);
-        self.metrics.policy_fuel += grown(3);
+        self.metrics.schedule_calls += grown(2);
         self.metrics.tokens += stats.batch_tokens;
 
         let rank = u32::try_from(scheduler).unwrap_or(u32::MAX);
@@ -288,23 +282,19 @@ impl MainProcess {
         }
     }
 
-    /// The scheduling policy of scheduler `scheduler` faulted and the previous policy serves
-    /// again. Reported with the serving policy package; a generation on trial rolls back by
-    /// itself.
-    pub(super) fn policy_rolled_back(&mut self, scheduler: usize, reason: String) {
-        let policy = &self.serving;
-        let report = lifecycle::report(report::Kind::PolicyRolledBack(
-            proto::process::PolicyRolledBack {
+    /// The schedule of scheduler `scheduler` faulted and the previous one serves again; a
+    /// generation on trial rolls back by itself.
+    pub(super) fn schedule_rolled_back(&mut self, scheduler: usize, reason: String) {
+        let report = lifecycle::report(report::Kind::ScheduleRolledBack(
+            proto::process::ScheduleRolledBack {
                 scheduler: u32::try_from(scheduler).unwrap_or(u32::MAX),
-                backend: policy.backend.clone(),
-                revision: policy.revision,
                 reason: reason.clone(),
             },
         ));
         self.report(report);
 
         if let Some(generation) = lifecycle::fault_on_trial(self.lifecycle, &mut self.update) {
-            let reason = format!("the policy of generation {generation} faulted: {reason}");
+            let reason = format!("the schedule of generation {generation} faulted: {reason}");
             self.roll_back(generation, true, reason);
         }
     }

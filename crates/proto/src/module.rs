@@ -14,21 +14,18 @@
 
 mod wire;
 
-
 use serde::{Deserialize, Serialize};
 
 pub use wire::WireError;
 
-/// Which phase of a request an operator call belongs to: the scheduling interface's one phase
-/// vocabulary ([`scheduling::view::Phase`]), which the scheduler, the policies and a kernel's key
-/// name work by alike.
-pub use scheduling::view::Phase;
+/// Which phase of a request an operator call belongs to ([`crate::phase::Phase`]), which the
+/// scheduler and a kernel's key name work by alike.
+pub use crate::phase::Phase;
 
 /// One package: the backend that implements an interface, the backend's revision, and the
 /// arguments given to it.
 ///
-/// `backend` is the name of an installed implementation, such as `"arrival"` for the scheduling
-/// policy (design section 5.1). `arguments` are the package's parameters, which come from the
+/// `backend` is the name of an installed implementation (design section 5.1). `arguments` are the package's parameters, which come from the
 /// configuration fields that are not part of the build config.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PackageRevision {
@@ -41,26 +38,11 @@ pub struct PackageRevision {
 }
 
 /// The interface every program package implements, as its packages are filed: a wasm32 program
-/// module of any kind (control, routing, KV, scheduling, processing), which states its kind in
-/// its own section (`scheduling::program::SECTION`). The release's programs are installed under
-/// their names; a policy package's own program crates under `programs.<dir>`.
+/// module, which states its kind in its own section (`scheduling::program::SECTION`).
 pub const PROGRAM: &str = "program";
 
 /// The key of the one module a program package builds: it fills a whole interface.
 pub const SINGLE_KEY: &str = "default";
-
-/// A module set: for every interface a deployment uses, the package revision selected for it and
-/// its arguments.
-///
-/// The daemon fixes a module set once, when a configuration is applied: it asks the Build Server
-/// which installed revision each named implementation is at, and records what it returns. The set is part of the epoch's record and of every launch file made from it,
-/// so a relaunch and a standby run exactly what their epoch runs, and a revision installed later is
-/// run by nobody until a configuration is applied again.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ModuleSet {
-    /// The scheduling policy's package.
-    pub policy: PackageRevision,
-}
 
 /// The operators of this build, by the name a kernel's key starts with.
 ///

@@ -14,7 +14,7 @@
 //! of the deployment's persistent state ([`crate::package::revision`]), executed, and made current
 //! once the deployment converged to it. A start is the first apply, from nothing
 //! ([`Node::start`]); a node that starts with the package its current revision holds starts
-//! that revision as its apply fixed it. `PUT /admin/policy` is every later one.
+//! that revision from its stored package. `PUT /admin/policy` is every later one.
 //!
 //! Where the deployment is in its life (coming up, serving, coming down, failed) is a `log`
 //! event of source `node` of the observation store (`crate::status`), and what it executes and
@@ -180,8 +180,6 @@ pub(crate) struct Node {
     /// Held by the change that converges: changes converge one after another, a change that
     /// arrives meanwhile converging once the one before it ended.
     applying: tokio::sync::Mutex<()>,
-    /// The modules each replica runs, as `uniserve_replica_module` last stated them.
-    origins: Arc<crate::origins::Origins>,
     /// The trace of convergence the deployment's `update_config.trace` names, opened once for the
     /// node's life ([`Node::trace`]); `None` inside when it names none.
     trace: std::sync::OnceLock<Option<Arc<crate::updates::trace::Trace>>>,
@@ -296,7 +294,6 @@ pub(crate) async fn run(
         shutdown,
         serving: Mutex::new(Serving::Idle),
         applying: tokio::sync::Mutex::new(()),
-        origins: Arc::default(),
         trace: std::sync::OnceLock::new(),
     });
 
@@ -538,15 +535,8 @@ impl Node {
                 revision = stored.record.revision,
                 "the package is the current revision, which starts as its apply fixed it"
             );
-            self.revisions
-                .started(stored.record.revision, stored.lock.is_some());
-            return match Box::pin(self.bring(
-                &stored.package,
-                stored.record.revision,
-                join,
-                stored.lock.clone(),
-            ))
-            .await?
+            self.revisions.started(stored.record.revision);
+            return match Box::pin(self.bring(&stored.package, stored.record.revision, join)).await?
             {
                 Some(brought) => self.serve(brought, None).await,
                 None => Ok(()),
@@ -563,11 +553,8 @@ impl Node {
             revision = number,
             "the deployment starts with a new revision"
         );
-        match Box::pin(self.bring(&package, number, join, None)).await {
+        match Box::pin(self.bring(&package, number, join)).await {
             Ok(Some(brought)) => {
-                if let Some(modules) = brought.leader.modules() {
-                    self.revisions.lock(number, &modules)?;
-                }
                 self.revisions
                     .converged(number, began.elapsed().as_secs_f64(), KEPT)?;
                 self.recorder.serve(number, brought.leader.replicas().len());
@@ -598,16 +585,8 @@ impl Node {
                     revision = stored.record.revision,
                     "the package did not come up ({error:#}); the current revision starts"
                 );
-                self.revisions
-                    .started(stored.record.revision, stored.lock.is_some());
-                match Box::pin(self.bring(
-                    &stored.package,
-                    stored.record.revision,
-                    None,
-                    stored.lock.clone(),
-                ))
-                .await?
-                {
+                self.revisions.started(stored.record.revision);
+                match Box::pin(self.bring(&stored.package, stored.record.revision, None)).await? {
                     Some(brought) => self.serve(brought, None).await,
                     None => Ok(()),
                 }
@@ -616,9 +595,9 @@ impl Node {
     }
 
     /// Brings the deployment of `package`, revision `revision`, up, as its start: its daemon, its
-    /// engines (with the module revisions `lock` fixed, or those its apply fixes now), its admin
-    /// state and video jobs; `None` when the node stopped first. `join` is the join listener the node bound at
-    /// start, or `None` to bind one now for a deployment of several nodes.
+    /// engines, its admin state and video jobs; `None` when the node stopped first. `join` is the
+    /// join listener the node bound at start, or `None` to bind one now for a deployment of several
+    /// nodes.
     ///
     /// The deployment's daemon starts first and, on a deployment of several nodes, waits until
     /// every other node's daemon joined; its engines and first epoch follow.
@@ -631,18 +610,13 @@ impl Node {
         package: &Package,
         revision: u64,
         join: Option<(::service::Listener, ::service::Endpoint)>,
-        lock: Option<crate::epoch::ModuleSet>,
     ) -> Result<Option<Brought>> {
         let config = package.config.clone();
         let stated = package.stated.clone();
         let name = config.served_model_name().to_owned();
         self.set(Serving::Starting);
         status::node(&self.recorder, NodeState::Starting, &name, None);
-        let brought = async {
-            let named = lock.unwrap_or_else(|| crate::epoch::modules_of(&package.config));
-            Box::pin(self.bring_up(config, stated, revision, join, Some(named))).await
-        };
-        let brought = Box::pin(brought).await;
+        let brought = Box::pin(self.bring_up(config, stated, revision, join)).await;
         match &brought {
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -678,7 +652,6 @@ impl Node {
         stated: Stated,
         revision: u64,
         join: Option<(::service::Listener, ::service::Endpoint)>,
-        lock: Option<crate::epoch::ModuleSet>,
     ) -> Result<Option<Brought>> {
         let token = self.shutdown.clone();
         let identity = config.identity()?;
@@ -715,7 +688,7 @@ impl Node {
         Daemon::advance_updates(Arc::clone(&updates), awake)
             .context("starting the updater's thread")?;
         let leader = tokio::select! {
-            leader = Leader::start(&config, &stated, address, &self.instance, updates, self.recorder.clone(), revision, lock) => leader,
+            leader = Leader::start(&config, &stated, address, &self.instance, updates, self.recorder.clone(), revision) => leader,
             () = token.cancelled() => {
                 stop_daemon(Some(daemon)).await?;
                 return Ok(None);
@@ -963,25 +936,14 @@ impl Node {
             .transpose()
             .map_err(Refused::state)?;
         // The current package again changes nothing unless the serving engines run another
-        // build than this daemon's image, or the policy resolves to another revision.
+        // build than this daemon's image.
         let image = submission.and_then(Submission::other_image).cloned();
         if let Some(stored) = &stored
             && stored.package.same(&package)
             && image.is_none()
+            && !routes.leader.runs_other_build()
         {
-            let reselects = routes
-                .leader
-                .reselects(&package.config)
-                .await
-                .map_err(|error| {
-                    Refused::new(
-                        super::admin::update_status(&error),
-                        format!("{:#}", anyhow::Error::from(error)),
-                    )
-                })?;
-            if !reselects {
-                return Ok(stored.record.clone());
-            }
+            return Ok(stored.record.clone());
         }
         let previous = stored.as_ref().map(|stored| &stored.package);
         // The revision records what the change does to the deployment.
@@ -1180,11 +1142,6 @@ impl Node {
         let seconds = began.elapsed().as_secs_f64();
         let recorded = match &ended {
             Ok(()) => {
-                if let Some(modules) = leader.modules() {
-                    self.revisions
-                        .lock(number, &modules)
-                        .map_err(Refused::state)?;
-                }
                 // A change of the module may register other processors: new requests take them.
                 let previous = routes.controllers.current();
                 if previous.package.config.package != package.config.package
@@ -1204,7 +1161,6 @@ impl Node {
                         package: package.clone(),
                     })
                     .await;
-                self.observe_modules(leader, number).await;
                 self.revisions.converged(number, seconds, KEPT)
             }
             Err(refused) => self.revisions.ended(
@@ -1529,36 +1485,6 @@ impl Node {
             probes.load(current.package.config.package.as_ref());
         }
         controllers.replace(current).await;
-    }
-
-    /// States the modules each replica of `leader` runs at revision `revision`, with where they
-    /// came from (`crate::origins`); a failure is logged, the deployment serves on.
-    async fn observe_modules(&self, leader: &Leader, revision: u64) {
-        let replicas: Vec<(usize, crate::epoch::ModuleSet)> = leader
-            .replicas()
-            .iter()
-            .filter_map(|replica| {
-                service::lock(&replica.served)
-                    .as_ref()
-                    .map(|served| (replica.ordinal, served.modules.clone()))
-            })
-            .collect();
-        let store = self.recorder.store().clone();
-        let origins = Arc::clone(&self.origins);
-        let deployment = self.deployment.clone();
-        let recorded = tokio::task::spawn_blocking(move || {
-            let runtime = service::RuntimeDirectory::of_user()
-                .context("finding the user's runtime directory")?;
-            let socket = build_server::socket(&runtime, &deployment)
-                .context("finding the deployment's Build Server")?;
-            origins.record(&store, revision, &socket, &replicas)
-        })
-        .await;
-        match recorded {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!("the replicas' modules are not recorded: {error:#}"),
-            Err(error) => warn!("recording the replicas' modules did not complete: {error}"),
-        }
     }
 
     /// Submits the controllers' options, each as a change [`Node::apply`] makes with the

@@ -4,13 +4,11 @@
 use std::sync::Arc;
 
 use crate::worker::completion::Outcome;
-use scheduling::limits::Parameters;
 
-use super::{commit, named, rollback, switch};
+use super::{commit, rollback, switch};
 use crate::process::operations::ask;
 use crate::process::operations::tests::Node;
 use crate::scheduler::Message;
-use crate::scheduler::policy::tests::{Fixture, fixture};
 use testkit::LONG;
 
 /// The generation every rank's graphs serve, in rank order.
@@ -55,16 +53,22 @@ fn holds_one(node: &Node) -> bool {
     steady
 }
 
-/// Whether some scheduler keeps a policy to roll back to. Asked of a scheduler that keeps none,
-/// the rollback is refused and changes nothing.
-fn keeps_a_policy(node: &Node) -> bool {
-    let replies = ask(&node.schedulers, Message::RollbackPolicy).unwrap();
+/// Whether some scheduler keeps a schedule to roll back to. Asked of a scheduler that keeps
+/// none, the rollback is refused and changes nothing.
+fn keeps_a_schedule(node: &Node) -> bool {
+    let replies = ask(&node.schedulers, Message::RollbackSchedule).unwrap();
     replies.iter().any(Result::is_ok)
 }
 
-/// A policy module the schedulers take: it admits nothing.
-fn policy() -> (Arc<wasmtime::Module>, Parameters) {
-    (fixture(Fixture::Idle), Parameters::default())
+/// A deployment's module whose `main` traps: no registry of it is made.
+fn trapping() -> registry::Module {
+    let text = r#"(module
+        (memory (export "memory") 1)
+        (func (export "uniserve_alloc") (param i32) (result i32) i32.const 0)
+        (func (export "uniserve_free") (param i32 i32))
+        (func (export "uniserve_invoke") (param i32 i32 i32 i32 i32) (result i64) i64.const 0)
+        (func (export "main") (param i32 i32) (result i32) unreachable))"#;
+    registry::Module::new(&wat::parse_str(text).unwrap()).unwrap()
 }
 
 /// The node with generation 2 switched to: on trial, generation 1 kept.
@@ -78,7 +82,7 @@ fn on_trial() -> Node {
         &node.binding,
         &node.served,
         2,
-        &policy(),
+        &None,
         None,
     )
     .unwrap();
@@ -109,7 +113,7 @@ fn a_commit_leaves_the_generation_on_trial_alone() {
     assert_eq!(node.served.kernels(), 2);
     assert_eq!(serving(&node), [2]);
     assert!(holds_one(&node));
-    assert!(!keeps_a_policy(&node));
+    assert!(!keeps_a_schedule(&node));
 }
 
 #[test]
@@ -128,15 +132,15 @@ fn a_rollback_leaves_the_kept_generation_alone() {
     assert_eq!(node.served.kernels(), 1);
     assert_eq!(serving(&node), [1]);
     assert!(holds_one(&node));
-    assert!(!keeps_a_policy(&node));
+    assert!(!keeps_a_schedule(&node));
 }
 
 #[test]
-fn a_policy_a_scheduler_refuses_rolls_the_switch_back() {
+fn a_schedule_a_scheduler_refuses_rolls_the_switch_back() {
     let node = Node::start();
     assert!(prepares(&node, 2));
 
-    let refused = (fixture(Fixture::Trap), Parameters::default());
+    let refused = Some(trapping());
     let failed = switch(
         &node.schedulers,
         Some(&node.route),
@@ -149,33 +153,9 @@ fn a_policy_a_scheduler_refuses_rolls_the_switch_back() {
     );
     assert!(failed.is_err());
 
-    // Generation 1 serves alone, under the policy it had, and the batches carry it.
+    // Generation 1 serves alone, under the schedule it had, and the batches carry it.
     assert_eq!(node.served.kernels(), 1);
     assert_eq!(serving(&node), [1]);
     assert!(holds_one(&node));
-    assert!(!keeps_a_policy(&node));
-}
-
-/// A preparation's policy reads back as the daemon named it, its arguments as the TOML values
-/// whose text the Protobuf carries; a preparation that names no policy is refused.
-#[test]
-fn a_preparation_names_its_policy_with_its_arguments() {
-    use proto::module::PackageRevision;
-    use proto::process::Prepare;
-
-    let fcfs = PackageRevision {
-        backend: "fcfs".to_owned(),
-        revision: 2,
-        arguments: toml::from_str("chunked_prefill_size = 4096").unwrap(),
-    };
-    let prepare = Prepare {
-        policy: Some((&fcfs).into()),
-        ..Prepare::default()
-    };
-    assert_eq!(named(prepare.clone()).unwrap(), fcfs);
-
-    let mut unnamed = prepare;
-    unnamed.policy = None;
-    let refused = format!("{:#}", named(unnamed).unwrap_err());
-    assert!(refused.contains("no policy"), "{refused}");
+    assert!(!keeps_a_schedule(&node));
 }

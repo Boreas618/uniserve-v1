@@ -40,10 +40,9 @@ use prost::Message as _;
 use proto::process::refusal::Reason;
 use proto::process::{
     self, Downstream, Event, Exit, Exited, Forwarded, FromMember, Hello, Interface, Node,
-    NodeSpans, NodesKnown, Refusal, Released, Replied, Reply,
-    Request, Spawned, Stopped, StorageConfigured, ToMember, TransfersThrottled, Unnumbered,
-    Unserved, Upstream, UsageReport, Welcome, downstream, event, from_member, hello, reply,
-    request, to_member, upstream,
+    NodeSpans, NodesKnown, Refusal, Released, Replied, Reply, Request, Spawned, Stopped,
+    StorageConfigured, ToMember, TransfersThrottled, Unnumbered, Unserved, Upstream, UsageReport,
+    Welcome, downstream, event, from_member, hello, reply, request, to_member, upstream,
 };
 use service::{Connection, Handed, Listener, Waker};
 
@@ -79,30 +78,20 @@ pub(crate) struct Local {
     pub(crate) claims: ClaimHolder,
     /// This node's address other nodes reach; `None` on a single node.
     pub(crate) address: Option<IpAddr>,
-    /// Where each preparation this node runs off its service sends its reply, with its asker
-    /// (`Local::prepare`), and the wake that tells the service thread one ended.
-    preparations: super::ToService<(Asker, Reply)>,
-    /// The replies of the preparations that ended, which the service delivers (`Local::prepared`).
-    prepared: Receiver<(Asker, Reply)>,
 }
 
 impl Local {
-    /// This node's local part: its supervisor and claims, its address other nodes reach (`None`
-    /// on a single node); `wake` wakes the service thread once a preparation
-    /// ended.
+    /// This node's local part: its supervisor and claims, and its address other nodes reach
+    /// (`None` on a single node).
     pub(crate) fn new(
         supervisor: Supervisor,
         claims: ClaimHolder,
         address: Option<IpAddr>,
-        wake: service::Wake,
     ) -> Self {
-        let (preparations, prepared) = std::sync::mpsc::channel();
         Self {
             supervisor,
             claims,
             address,
-            preparations: super::ToService::new(preparations, wake),
-            prepared,
         }
     }
 
@@ -129,7 +118,6 @@ impl Local {
         host: String,
         handoff: LocalHandoff,
         descriptors: &mut std::vec::IntoIter<OwnedFd>,
-        wake: service::Wake,
     ) -> anyhow::Result<Self> {
         let claims: Vec<OwnedFd> = descriptors
             .by_ref()
@@ -148,7 +136,6 @@ impl Local {
             Supervisor::adopt(host, handoff.processes, processes)?,
             ClaimHolder::adopt(handoff.address, handoff.claims, claims)?,
             handoff.address,
-            wake,
         ))
     }
 
@@ -163,10 +150,6 @@ impl Local {
             ..Reply::default()
         };
         match &request.kind {
-            Some(request::Kind::PrepareModules(prepare)) => {
-                self.prepare(asker, request.id, prepare.clone());
-                return None;
-            }
             Some(request::Kind::Spawn(spawn)) => match self.supervisor.spawn(owner, asker, spawn) {
                 Ok(pid) => reply.kind = Some(reply::Kind::Spawned(Spawned { pid })),
                 Err(error) => reply.error = error,
@@ -272,55 +255,6 @@ impl Local {
             None => reply.error = "an empty request".to_owned(),
         }
         Some(reply)
-    }
-
-    /// Prepares the module set `prepare` names at this node's Build Server on a thread of its
-    /// own, which sends the reply to request `id` of `asker` to [`Local::prepared`] once the
-    /// Build Server answered: a store that misses the engine's executable builds it for minutes,
-    /// while the service goes on serving the node's other requests and reporting its processes'
-    /// exits.
-    ///
-    /// A preparation in flight when the service hands over to the next image sends its reply to no
-    /// one: the leader's wait for it ends with the connection that asked.
-    fn prepare(&self, asker: Asker, id: u64, prepare: process::PrepareModules) {
-        let settings = self.supervisor.build_server().cloned();
-        let deployment = self.supervisor.deployment().to_owned();
-        let runtime = self.supervisor.runtime().clone();
-        let finished = self.preparations.clone();
-        let started = std::thread::Builder::new()
-            .name("prepare".into())
-            .spawn(move || {
-                let mut reply = Reply {
-                    id,
-                    ..Reply::default()
-                };
-                match crate::engine::control::prepare_node(
-                    &runtime,
-                    &deployment,
-                    settings.as_ref(),
-                    &prepare,
-                ) {
-                    Ok(prepared) => reply.kind = Some(reply::Kind::ModulesPrepared(prepared)),
-                    Err(error) => reply.error = error,
-                }
-                // A service that ended reads no reply: its asker sees the connection close.
-                let _ = finished.send((asker, reply));
-            });
-        if let Err(error) = started {
-            let _ = self.preparations.send((
-                asker,
-                Reply {
-                    id,
-                    error: format!("starting this node's preparation: {error}"),
-                    kind: None,
-                },
-            ));
-        }
-    }
-
-    /// The replies of the preparations that ended since the last call, each with its asker.
-    fn prepared(&self) -> Vec<(Asker, Reply)> {
-        self.prepared.try_iter().collect()
     }
 
     /// The descriptors whose readiness this node's part acts on: one per supervised process,
@@ -871,10 +805,6 @@ impl LeaderService {
             );
         }
 
-        // This node's preparations that ended.
-        for (asker, reply) in self.local.prepared() {
-            self.deliver(asker, reply);
-        }
         Ok(())
     }
 
@@ -1264,7 +1194,6 @@ impl LeaderService {
             Some(request::Kind::KeepWeights(keep)) => Some(keep.host.as_str()),
             Some(request::Kind::ThrottleTransfers(throttle)) => Some(throttle.host.as_str()),
             Some(request::Kind::PublishEpochs(publish)) => Some(publish.host.as_str()),
-            Some(request::Kind::PrepareModules(prepare)) => Some(prepare.host.as_str()),
             Some(request::Kind::ConfigureStorage(configure)) => Some(configure.host.as_str()),
             Some(request::Kind::Spans(query)) => Some(query.host.as_str()),
             Some(request::Kind::Stop(_) | request::Kind::Nodes(_)) | None => None,
@@ -1402,14 +1331,6 @@ pub(crate) fn serve_member(
                 kind: Some(from_member::Kind::Exited(Exited {
                     connection: asker.wire(),
                     exit: Some(exit),
-                })),
-            })?;
-        }
-        for (asker, reply) in local.prepared() {
-            leader.deliver(&FromMember {
-                kind: Some(from_member::Kind::Replied(Replied {
-                    connection: asker.wire(),
-                    reply: Some(reply),
                 })),
             })?;
         }
@@ -1683,7 +1604,7 @@ pub(crate) fn resume(
                 });
             }
             let mut rest: std::vec::IntoIter<OwnedFd> = descriptors.collect::<Vec<_>>().into_iter();
-            let local = Local::adopt(host, local, &mut rest, stop.waker.wake())?;
+            let local = Local::adopt(host, local, &mut rest)?;
             let nodes = nodes
                 .iter()
                 .map(|node| Node::decode(node.as_slice()))
@@ -1731,7 +1652,7 @@ pub(crate) fn resume(
         } => {
             let leader = leader.resume(next()?)?;
             let mut rest: std::vec::IntoIter<OwnedFd> = descriptors.collect::<Vec<_>>().into_iter();
-            let local = Local::adopt(host, local, &mut rest, stop.waker.wake())?;
+            let local = Local::adopt(host, local, &mut rest)?;
             tracing::info!("the service goes on from the previous daemon");
             serve_member(local, leader, version, stop)
         }

@@ -221,7 +221,7 @@ pub(crate) struct RoomWanted {
 
 /// What `Preparing` and `Switching` do.
 enum Form {
-    /// Kernel or policy packages: the serving engines prepare the next
+    /// The root package's module or the graphs' options: the serving engines prepare the next
     /// generation and switch to it at a batch boundary.
     Generation,
     /// The engines' build, the build configuration or the checkpoint: target
@@ -319,7 +319,7 @@ pub(crate) struct Update {
 
 impl Update {
     /// A generation update: the serving engines `nodes` prepare `target`'s
-    /// kernel and policy modules and switch to them.
+    /// root package's module and graphs and switch to them.
     pub(crate) fn generation(
         number: u64,
         target: Epoch,
@@ -577,7 +577,7 @@ impl Update {
             "switchBegan": self.switch_began.is_some(),
             "nodes": nodes(&self.nodes),
             "acked": indices(&self.acknowledged),
-            "tmods": name_of(&self.target.modules.policy),
+            "tmods": name_of(&self.target.engine),
             "te": 0, "launches": [], "targets": [], "build": "", "parked": [], "tserving": [],
             "draining": false, "drained": [], "tdraining": false, "tleft": [],
             "prevStopped": false, "prevExited": [], "weightsKept": [], "relaunchDue": [],
@@ -601,7 +601,8 @@ impl Update {
                     })
                 })
                 .collect();
-            let mut layouts: Vec<String> = trial.switch.target_layouts.iter().map(name_of).collect();
+            let mut layouts: Vec<String> =
+                trial.switch.target_layouts.iter().map(name_of).collect();
             layouts.sort();
             layouts.dedup();
             let mut retire = trial.switch.retire.clone();
@@ -609,7 +610,7 @@ impl Update {
             retire.dedup();
             let entries = [
                 ("te", json!(trial.switch.epoch)),
-                ("tmods", json!(name_of(&trial.switch.record.policy))),
+                ("tmods", json!(name_of(&trial.switch.record.config))),
                 ("launches", json!(launches)),
                 ("targets", json!(nodes(&trial.targets))),
                 ("build", json!(trial.build.clone().unwrap_or_default())),
@@ -846,12 +847,11 @@ impl Update {
         }
     }
 
-    /// `Prepare` to every serving engine, with the target's policy and the options its graphs
-    /// are captured for, its package among them, whose probes place the graphs' probe points.
+    /// `Prepare` to every serving engine, with the options the target's graphs are captured
+    /// for, its package among them, whose module the engines load: its model, its schedule and
+    /// the probes that place the graphs' probe points.
     fn prepare_generation(&mut self, processes: &mut Processes) {
-        let modules = &self.target.modules;
         let prepare = command(command::Kind::Prepare(process::Prepare {
-            policy: Some((&modules.policy).into()),
             graphs: Some((&self.target.engine.graph_options()).into()),
         }));
         for node in &self.nodes {
@@ -1731,7 +1731,7 @@ impl Update {
         match &mut self.form {
             Form::Generation => {
                 for epoch in self.previous_records() {
-                    self.epochs.switched(epoch, self.target.modules.clone());
+                    self.epochs.switched(epoch, self.target.engine.clone());
                 }
             }
             Form::Epoch(trial) => {

@@ -22,6 +22,7 @@ members = [
     "crates/program",
     "crates/registry",
     "crates/registry/tests/deployment",
+    "crates/testkit/tests/deployment",
     "crates/program/tests/programs/kv",
     "crates/build-server",
     "crates/compile",
@@ -29,7 +30,6 @@ members = [
     "crates/proto",
     "crates/proto/derive",
     "crates/scheduling",
-    "crates/scheduling/policies/arrival",
     "crates/service",
     "crates/storage",
     "crates/storage-server",
@@ -40,6 +40,7 @@ members = [
     "crates/uniserve/macros",
     "crates/uniserve/testing",
     "packages/agreement",
+    "packages/arrival",
     "packages/cache-aware",
     "packages/chunk",
     "packages/chunked-prefill",
@@ -159,6 +160,7 @@ registry = { path = "crates/registry" }
 # The built-in probes: the request probes the daemon runs, the step probes the engine runs.
 request-probes = { path = "packages/request-probes" }
 step-probes = { path = "packages/step-probes" }
+arrival = { path = "packages/arrival" }
 build-server = { path = "crates/build-server" }
 compile = { path = "crates/compile" }
 kernels = { path = "crates/kernels" }

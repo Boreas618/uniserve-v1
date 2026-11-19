@@ -110,7 +110,7 @@ pub struct Block {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pipeline {
     /// Every phase of a request, in the order a request offers the ones that are ready: the
-    /// first is its next phase, which the scheduling policy reads.
+    /// first is its next phase, which the scheduler reads.
     pub phases: Vec<Phase>,
     /// The products, in the order of their session classes.
     pub products: Vec<ProductSpec>,

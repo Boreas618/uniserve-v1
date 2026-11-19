@@ -353,44 +353,6 @@ pub(crate) fn request_counts() -> (u64, u64) {
     )
 }
 
-/// Fixes the module set `named` states: every interface's revision as
-/// `local`, this daemon's own host's Build Server, holds it
-/// ([`crate::engine::control::with_store_modules`]), then the set prepared
-/// at the Build Server of every host in `hosts`, the hosts the epoch's
-/// processes run on, before any of them is spawned
-/// ([`crate::engine::control::prepare_epoch`]): `local` at its socket, and
-/// every other host through its daemon, which `nodes` reaches.
-///
-/// This is the one place a deployment's packages are selected: when a
-/// configuration is applied, at startup and at every later apply. The set it
-/// returns is part of the epoch's record and of every launch file made from
-/// it.
-///
-/// The wait ends with the Build Servers' answers (`engine::control::prepare_epoch`), and a host
-/// whose daemon is lost fails the preparation.
-///
-/// # Errors
-///
-/// `UpdateError::Refused` when a Build Server holds no package, or not the
-/// revision, the deployment names, or cannot build a module, and when a host
-/// of `hosts` cannot prepare: no daemon runs there, it is lost, or its Build
-/// Server prepares other modules than `local`; `UpdateError::Failed` when the
-/// preparation's thread ended without an answer.
-pub(crate) async fn fix_modules(
-    local: crate::engine::control::BuildServer,
-    nodes: Option<Arc<EngineControl>>,
-    hosts: Vec<String>,
-    named: crate::epoch::ModuleSet,
-) -> Result<crate::epoch::ModuleSet, UpdateError> {
-    let fixed = tokio::task::spawn_blocking(move || {
-        let complete = crate::engine::control::with_store_modules(&local, &named)?;
-        crate::engine::control::prepare_epoch(&local, nodes.as_deref(), &hosts, &complete)
-    })
-    .await
-    .map_err(|error| UpdateError::Failed(anyhow::anyhow!("fixing the module set: {error}")))?;
-    fixed.map_err(|error| UpdateError::Refused(format!("fixing the module set: {error:#}")))
-}
-
 /// The processors `config`'s requests are processed with: the built-in processor over the
 /// families this executable serves (`processing::FAMILIES`), and the processors the deployment's
 /// module registers, which is built and loaded off the runtime's threads.
@@ -415,8 +377,7 @@ pub(crate) async fn processors(config: &Config) -> anyhow::Result<Arc<Processors
 
 /// The hosts the processes of an epoch of `config` run on, each once, in the order its replicas
 /// and their worlds name them: every replica's scheduler node and its peers'
-/// ([`crate::engine::control::world_hosts`]). Each prepares the epoch's module set before any of
-/// them is spawned ([`fix_modules`]).
+/// ([`crate::engine::control::world_hosts`]).
 ///
 /// # Errors
 ///
@@ -482,7 +443,7 @@ pub(crate) fn replica_configs(
 }
 
 /// The launch arguments of every replica of an epoch numbered `epoch`: each replica's engine
-/// configuration ([`replica_configs`]) running `modules`, every one stating the epoch's one number.
+/// configuration ([`replica_configs`]), every one stating the epoch's one number.
 ///
 /// An epoch numbers one engine build with its build configuration (`docs/admin.md`), however many
 /// independent replicas that configuration divides into: their storages, their claims and their
@@ -495,7 +456,6 @@ pub(crate) fn replica_configs(
 /// Fails as [`replica_configs`] fails.
 pub(crate) fn epoch_launches(
     config: &proto::config::EngineConfig,
-    modules: &crate::epoch::ModuleSet,
     epoch: u64,
     revision: u64,
 ) -> anyhow::Result<Vec<proto::config::EngineArgs>> {
@@ -503,7 +463,7 @@ pub(crate) fn epoch_launches(
         .into_iter()
         .zip(0u32..)
         .map(|(replica, ordinal)| {
-            let mut args = proto::config::EngineArgs::new(replica, modules.clone());
+            let mut args = proto::config::EngineArgs::new(replica);
             args.epoch = epoch;
             args.revision = revision;
             args.replica = ordinal;
@@ -859,10 +819,8 @@ impl Leader {
     /// start, and `instance` the daemon's instance directory, where the engines' request socket
     /// lies. `recorder` writes the deployment's observation store, which the engines' reports,
     /// its requests and its HTTP layer record into. `revision` is the configuration revision the
-    /// deployment starts at, whose step values the engines' schedulers begin with, and `lock` the
-    /// module revisions its apply fixed when it starts again, `None` to fix them now. The
-    /// engine's start blocks until every rank has loaded the model, so it runs on the blocking
-    /// pool.
+    /// deployment starts at, whose step values the engines' schedulers begin with. The engine's
+    /// start blocks until every rank has loaded the model, so it runs on the blocking pool.
     ///
     /// # Errors
     ///
@@ -872,12 +830,6 @@ impl Leader {
     /// ([`Config::engine_config`]), when the engine process fails to
     /// start, or when the model cannot be bound to the capabilities its
     /// workers report.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the options as validated and as stated, the node's daemon and instance, the \
-                  deployment's updater and observation writer, and the revision started with \
-                  its module lock"
-    )]
     pub(crate) async fn start(
         config: &Config,
         stated: &Stated,
@@ -886,7 +838,6 @@ impl Leader {
         updates: Arc<crate::updates::Updater>,
         recorder: Recorder,
         revision: u64,
-        lock: Option<crate::epoch::ModuleSet>,
     ) -> anyhow::Result<Self> {
         // The deployment's name is the updater's: every node's daemon and servers know it by it.
         let deployment = updates.deployment().to_owned();
@@ -900,29 +851,10 @@ impl Leader {
             daemon,
             config.leader_host(),
             deployment,
-            build_server.clone(),
+            build_server,
         )?);
 
-        // The epoch's whole module set is fixed before any engine starts: the
-        // policy and processing revisions the Build Server holds, prepared at
-        // every host the epoch runs on. Every launch file states it, so a
-        // relaunch and a standby run exactly what their epoch runs. A revision
-        // that starts again runs the revisions its apply fixed (`lock`), never
-        // what `latest` names by now.
-        let local = crate::engine::control::BuildServer {
-            host: control.host().to_owned(),
-            socket: build_server,
-        };
         let hosts = epoch_hosts(&config.engine_config()?)?;
-        let named = lock.unwrap_or_else(|| crate::epoch::modules_of(config));
-        let modules = fix_modules(local, Some(Arc::clone(&control)), hosts.clone(), named)
-            .await
-            .map_err(anyhow::Error::from)
-            .context("fixing the deployment's module set")?;
-        info!(
-            policy = %modules.policy.backend,
-            "the epoch's module set is fixed"
-        );
         // The request side: the built-in processor's families, which the checkpoint resolves
         // among, and the processors the deployment's module registers.
         let processors = processors(config).await?;
@@ -932,7 +864,7 @@ impl Leader {
         // The deployment's first epoch takes the number of its first engine, and every replica
         // starts in it.
         let epoch = control.next_engine();
-        let launches = epoch_launches(&prepared.engine, &modules, epoch, revision)?;
+        let launches = epoch_launches(&prepared.engine, epoch, revision)?;
         // Each replica's statistics are kept for the longest span its updates read back.
         let span = crate::observe::span(&config.update_config);
         let clients =
@@ -984,10 +916,9 @@ impl Leader {
                 .send_modify(|replicas| replicas.push(replica));
         }
 
-        // The daemon's record of what executes: the epoch's build
-        // configuration and the module set its launch files stated, which
-        // the status rows report and a later change is compared with.
-        let deployment = crate::epoch::Epoch::with_modules(config.clone(), modules)?;
+        // The daemon's record of what executes: the epoch's build configuration, which the status
+        // rows report and a later change is compared with.
+        let deployment = crate::epoch::Epoch::of(config.clone())?;
         leader.epochs().install(epoch, &deployment, &[]);
         // The process table names every engine this daemon manages, and the
         // serving one is the first: an update addresses the engine it drains
@@ -1025,16 +956,8 @@ impl Leader {
             .await
             .context("publishing the first epoch")?
             .context("publishing the first epoch")?;
-        info!(epoch, "the engines serve the epoch's module set");
+        info!(epoch, "the engines serve the epoch");
         Ok(leader)
-    }
-
-    /// The module set the deployment's first replica serves: what its epoch's apply fixed, and a
-    /// committed generation since. `None` before an engine serves.
-    pub(crate) fn modules(&self) -> Option<crate::epoch::ModuleSet> {
-        let replicas = self.replicas();
-        let served = service::lock(&replicas.first()?.served);
-        served.as_ref().map(|args| args.modules.clone())
     }
 
     /// What a leader prepares before it has an engine: the model's files
@@ -2271,7 +2194,6 @@ impl Replica {
         number: u64,
         options: &crate::config::UpdateConfig,
         config: Config,
-        modules: crate::epoch::ModuleSet,
     ) {
         let mut phases = updater.watch();
         // The reports the trial reads, once it began.
@@ -2306,13 +2228,11 @@ impl Replica {
                     }
                 }
                 Some(Phase::Committed) => {
-                    // The configuration and the module set are what the next
-                    // apply compares with, what a relaunch and a standby
+                    // The configuration is what the next apply compares with, what a relaunch and a standby
                     // start from and what the daemon's next image takes over.
                     let target = config.engine_config();
                     *service::lock(&self.config) = config;
                     if let Some(args) = service::lock(&self.served).as_mut() {
-                        args.modules = modules;
                         // The options the graphs were captured with, which a relaunch starts
                         // with.
                         if let Ok(target) = &target {
@@ -2406,8 +2326,8 @@ impl Replica {
         ));
 
         // Every target replica's engines dial this daemon's request socket as
-        // they start, and state that they parked once they resolved their
-        // modules and captured their graphs. The update supervises their
+        // they start, and state that they parked once they loaded their
+        // package's module and captured their graphs. The update supervises their
         // processes on a connection of its own, so a target that exits before
         // it dials is the update's to judge, which abandons itself: nothing
         // else would end the wait for that dial. The update's end, or this
@@ -2857,8 +2777,8 @@ fn keeps_standby(wanted: bool, serving: EngineState, epoch_serves: bool) -> bool
 
 /// The standby started beside this replica's serving engine: a parked engine of the serving
 /// epoch on every host its worker group spans, started as an epoch update's target is (its launch
-/// file states the epoch's module set and the engine it succeeds, so it resolves its modules,
-/// captures its graphs and parks by itself), promoted in place together when the serving engine
+/// file states the epoch's build configuration and the engine it succeeds, so it loads its
+/// package's module, captures its graphs and parks by itself), promoted in place together when the serving engine
 /// is lost.
 pub(crate) struct Standby {
     /// The standby world's scheduler node client, which holds its peers'.
@@ -3059,7 +2979,7 @@ impl Replica {
 
     /// Replaces the parked standby with one prepared from what the deployment
     /// runs now: a generation update moves the serving engine in place, and a
-    /// standby started before it holds the modules the update replaced. A
+    /// standby started before it holds the module the update replaced. A
     /// promoted standby would then serve kernels the epoch's record no longer
     /// names, so the parked processes are dropped and others started.
     pub(crate) fn restart_standby(self: &Arc<Self>) {
@@ -4552,8 +4472,7 @@ mod tests {
     #[test]
     fn tensor_parallel_replicas_sharding_their_experts_are_independent() {
         let config = deployment(2, 2, true);
-        let modules = crate::epoch::modules_of(&crate::config::Config::default());
-        let launches = super::epoch_launches(&config, &modules, 7, 0).unwrap();
+        let launches = super::epoch_launches(&config, 7, 0).unwrap();
         let devices: Vec<Vec<String>> = launches
             .iter()
             .map(|launch| {

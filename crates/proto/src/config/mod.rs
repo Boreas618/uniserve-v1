@@ -321,12 +321,6 @@ pub const DEFAULT_MAX_BATCH: usize = 128;
 pub const DEFAULT_MAX_NUM_BATCHED_TOKENS: usize = 8192;
 /// Default maximum number of concurrently running requests.
 pub const DEFAULT_MAX_RUNNING_REQUESTS: usize = 128;
-/// The order a scheduling policy's waiting queue admits by, which its `order` argument states.
-pub use scheduling::QueueOrder;
-
-/// The installed scheduling program a deployment runs when its policy package lists none
-/// (`uniserve:arrival`, `crates/scheduling/policies/arrival`).
-pub const DEFAULT_SCHEDULING: &str = "arrival";
 
 /// Admission and batching (`scheduler_config`), and the limits a scheduler runs with once the
 /// engine resolved them.
@@ -376,10 +370,19 @@ pub struct SchedulerConfig {
     #[serde(skip)]
     #[reload(generation)]
     pub graph_tiers: Vec<u32>,
-    /// What the scheduling policy module runs within: the fuel of each call into it, and the
-    /// bounds of the starvation timeout and the prefetch threshold its limits may declare.
-    #[reload(program)]
-    pub policy_budget: PolicyBudget,
+    /// The fuel (wasmtime's count of executed instructions) of each call into the deployment's
+    /// schedule (`specs/design.md` §4.4); a call that runs past it is the package's fault.
+    #[reload(generation)]
+    pub schedule_fuel: NonZeroU64,
+    /// How long a running request that waits for no transfer may go without progressing before
+    /// the scheduler ends it as starved.
+    #[serde(with = "values::duration")]
+    #[reload(step)]
+    pub starvation_timeout: Duration,
+    /// The smallest prefix-hit deepening worth fetching from another tier, in tokens: a shorter
+    /// hit is computed faster than it is fetched.
+    #[reload(step)]
+    pub prefetch_min_tokens: u32,
     /// The tokens of the deployment's KV page, resolved from `kv_cache_config.block_size`
     /// ([`KvCacheConfig::block_tokens`]): the block a class whose blocks hold no tokens is counted
     /// in.
@@ -420,67 +423,21 @@ pub struct SchedulerConfig {
 /// The requests a replica takes (`replicas.<id>.role`).
 pub use scheduling::routing::Role;
 
-/// The budget a scheduling policy module runs under (`scheduler_config.policy_budget`): the
-/// engine's policy host meters every call into the module by fuel, wasmtime's count of executed
-/// instructions, and checks the limits the module declares against these bounds. A call that
-/// runs past its fuel is the module's fault, which ends its instance (`specs/scheduler-design.md`
-/// §5.2, "Faults").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PolicyBudget {
-    /// The fuel one call into the module may consume, and each export the host enters for that
-    /// call (the allocation of its message buffer, and the release of that buffer and of its
-    /// reply), before the message's own share.
-    pub call_fuel: NonZeroU64,
-    /// The fuel a call, and the allocation of the buffer its message is written into, are given
-    /// beyond `call_fuel` for every byte of the message, so that receiving and decoding a message
-    /// that grows with the cache (an instantiation's snapshot of every cached block, the events of
-    /// a scheduler that starts beside a warm cache) is not cut short.
-    pub message_fuel_per_byte: u64,
-    /// The longest starvation timeout a policy may declare (its limits' `timeout`).
-    #[serde(with = "values::duration")]
-    pub max_timeout: Duration,
-    /// The smallest prefix-hit deepening a policy may declare worth a prefetch (its limits'
-    /// `prefetch_min_tokens`), in tokens.
-    pub min_prefetch_tokens: u32,
-}
-
-/// The fuel of one call into a scheduling policy module when the deployment states none
-/// (`scheduler_config.policy_budget.call_fuel`): far above what a real policy's `observe` and
-/// `dispatch` of a step consume (the packaged `fcfs` stays below half of it for a step over a
-/// thousand running requests), and a bound on a call that never returns.
-pub const DEFAULT_POLICY_CALL_FUEL: NonZeroU64 = match NonZeroU64::new(10_000_000) {
+/// The fuel of one call into the deployment's schedule when the deployment states none
+/// (`scheduler_config.schedule_fuel`): far above what a schedule's `pick` of a step over a
+/// thousand running requests consumes, and a bound on a call that never returns.
+pub const DEFAULT_SCHEDULE_FUEL: NonZeroU64 = match NonZeroU64::new(10_000_000) {
     Some(fuel) => fuel,
     None => NonZeroU64::MIN,
 };
 
-/// The fuel a call is given for each byte of its message when the deployment states none
-/// (`scheduler_config.policy_budget.message_fuel_per_byte`): typed JSON decoding in a wasm32
-/// module costs 50 to 100 fuel a byte, and the packaged `fcfs` spends about 70 a byte of cached
-/// blocks on its whole `init`. Twice the decoding's dearest leaves a policy as much again for its
-/// own state, so a policy instantiates on, and observes, a warm cache of any size.
-pub const DEFAULT_POLICY_MESSAGE_FUEL_PER_BYTE: u64 = 200;
+/// The starvation bound when the deployment states none (`scheduler_config.starvation_timeout`):
+/// 30 seconds, past which a starved request is better refused than kept.
+pub const DEFAULT_STARVATION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The longest starvation timeout a policy may declare when the deployment states none
-/// (`scheduler_config.policy_budget.max_timeout`): 30 seconds, as `sched_ext` caps a BPF
-/// scheduler's `timeout_ms`, a bound past which a starved request is better refused than kept.
-pub const DEFAULT_POLICY_MAX_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The smallest prefetch threshold a policy may declare when the deployment states none
-/// (`scheduler_config.policy_budget.min_prefetch_tokens`): a prefix hit deepened by fewer tokens
-/// is computed faster than it is fetched from another tier.
-pub const DEFAULT_POLICY_MIN_PREFETCH_TOKENS: u32 = 256;
-
-impl Default for PolicyBudget {
-    fn default() -> Self {
-        Self {
-            call_fuel: DEFAULT_POLICY_CALL_FUEL,
-            message_fuel_per_byte: DEFAULT_POLICY_MESSAGE_FUEL_PER_BYTE,
-            max_timeout: DEFAULT_POLICY_MAX_TIMEOUT,
-            min_prefetch_tokens: DEFAULT_POLICY_MIN_PREFETCH_TOKENS,
-        }
-    }
-}
+/// The smallest prefetch worth its copy when the deployment states none
+/// (`scheduler_config.prefetch_min_tokens`).
+pub const DEFAULT_PREFETCH_MIN_TOKENS: u32 = 256;
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
@@ -492,7 +449,9 @@ impl Default for SchedulerConfig {
             max_running_requests: DEFAULT_MAX_RUNNING_REQUESTS,
             draft_tokens: 0,
             graph_tiers: Vec::new(),
-            policy_budget: PolicyBudget::default(),
+            schedule_fuel: DEFAULT_SCHEDULE_FUEL,
+            starvation_timeout: DEFAULT_STARVATION_TIMEOUT,
+            prefetch_min_tokens: DEFAULT_PREFETCH_MIN_TOKENS,
             block_tokens: DEFAULT_BLOCK_SIZE,
             prefetch_timeout_base: DEFAULT_PREFETCH_TIMEOUT_BASE,
             prefetch_timeout_per_ki_token: DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
@@ -526,7 +485,9 @@ impl SchedulerConfig {
             max_running_requests: engine.max_running_requests.get(),
             draft_tokens: engine.speculative.num_draft_tokens as usize,
             graph_tiers,
-            policy_budget: engine.scheduler.policy_budget,
+            schedule_fuel: engine.scheduler.schedule_fuel,
+            starvation_timeout: engine.scheduler.starvation_timeout,
+            prefetch_min_tokens: engine.scheduler.prefetch_min_tokens,
             block_tokens: engine.kv_cache.block_tokens(),
             prefetch_timeout_base: engine.kv_cache.prefetch_timeout_base,
             prefetch_timeout_per_ki_token: engine.kv_cache.prefetch_timeout_per_ki_token,
@@ -725,16 +686,6 @@ pub struct SpeculativeConfig {
     /// cache is laid out whatever the drafts.
     #[reload(generation)]
     pub num_draft_tokens: u32,
-    /// The speedup speculation gives a request, the decode steps' time one
-    /// of its verification steps takes the place of, stated in place of
-    /// the one the epoch measures; at least one, measured when unset.
-    #[reload(program)]
-    pub expected_speedup: Option<f64>,
-    /// The time of evaluating one context token in a refill, in steps of
-    /// decoding, stated in place of the one the epoch measures; not
-    /// negative, measured when unset.
-    #[reload(program)]
-    pub refill_token_cost: Option<f64>,
 }
 
 /// The kind of device the command line's shorthand places every rank on (`device_config.device`).
@@ -2196,8 +2147,6 @@ impl EngineConfig {
         } = device;
         let SpeculativeConfig {
             num_draft_tokens: _,
-            expected_speedup: _,
-            refill_token_cost: _,
         } = speculative;
         let ProfilingConfig {
             nvtx_ranges: _,
@@ -2384,10 +2333,6 @@ pub struct EngineArgs {
     pub engine: u64,
     /// The Build Server's socket.
     pub build_server: String,
-    /// The epoch's module set, as the daemon fixed it at the Build Server when the epoch's
-    /// configuration was applied: the engine resolves the policy package it names, at the
-    /// revision it names, before it serves or parks.
-    pub modules: crate::module::ModuleSet,
     /// The devices this rank serves, as CUDA ordinals.
     pub devices: Vec<u32>,
     /// This rank's worker group, which keys its storage claims.
@@ -2448,10 +2393,10 @@ pub struct Inherited {
 }
 
 impl EngineArgs {
-    /// The arguments of an engine process of `engine_config` that runs `modules`, before the
-    /// daemon's engine control states the process's place and interfaces: a new epoch, succeeding
-    /// no process, with the expert order its configuration states (`moe.expert_order`).
-    pub fn new(engine_config: EngineConfig, modules: crate::module::ModuleSet) -> Self {
+    /// The arguments of an engine process of `engine_config`, before the daemon's engine control
+    /// states the process's place and interfaces: a new epoch, succeeding no process, with the
+    /// expert order its configuration states (`moe.expert_order`).
+    pub fn new(engine_config: EngineConfig) -> Self {
         Self {
             engine_config,
             epoch: 0,
@@ -2464,7 +2409,6 @@ impl EngineArgs {
             processes: String::new(),
             engine: 0,
             build_server: String::new(),
-            modules,
             devices: Vec::new(),
             group: String::new(),
             rank: 0,

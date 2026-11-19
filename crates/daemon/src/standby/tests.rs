@@ -323,7 +323,7 @@ fn a_request_level_failure_promotes_nothing() {
     parked(&mut standbys);
     for kind in [
         FailureKind::NonFiniteLogits,
-        FailureKind::PolicyRolledBack,
+        FailureKind::ScheduleRolledBack,
         FailureKind::Fault(FaultKind::Work),
     ] {
         assert!(

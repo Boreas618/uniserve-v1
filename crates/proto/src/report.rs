@@ -14,9 +14,7 @@
 mod forward;
 mod wire;
 
-pub use forward::{
-    BlockingCall, ForwardStats, KernelLaunch, StreamTime,
-};
+pub use forward::{BlockingCall, ForwardStats, KernelLaunch, StreamTime};
 use serde::{Deserialize, Serialize};
 
 /// Cache query and hit counters for one reporting interval.
@@ -180,11 +178,9 @@ pub struct SchedulerStats {
     /// value). The main process reports it as `Metrics::steps`, `step_counter` as
     /// `Metrics::batches` and the sum of `batch_tokens` as `Metrics::tokens`.
     pub steps: u64,
-    /// The calls into the scheduler's policy since it started, over every policy generation it
-    /// served (a lifetime value).
-    pub policy_calls: u64,
-    /// The fuel those calls consumed (a lifetime value).
-    pub policy_fuel: u64,
+    /// The calls into the scheduler's schedule since it started, over every generation it served
+    /// (a lifetime value).
+    pub schedule_calls: u64,
     /// The prompt tokens the scheduler has yet to compute (gauge): every token of a waiting
     /// request's prompt and the uncomputed rest of a running request's, which a routing program
     /// reads as the replica's prefill queue.

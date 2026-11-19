@@ -153,8 +153,8 @@ message Node {
 message Request {
   // Chosen by the sender; the reply repeats it.
   uint64 id = 1;
-  reserved 10, 14, 15;
-  reserved "devices", "configure_program", "program_records";
+  reserved 10, 12, 14, 15;
+  reserved "devices", "prepare_modules", "configure_program", "program_records";
   oneof kind {
     Spawn spawn = 2;
     Stop stop = 3;
@@ -165,7 +165,6 @@ message Request {
     ThrottleTransfers throttle_transfers = 8;
     NodesQuery nodes = 9;
     PublishEpochs publish_epochs = 11;
-    PrepareModules prepare_modules = 12;
     ConfigureStorage configure_storage = 13;
     SpansQuery spans = 16;
   }
@@ -176,8 +175,8 @@ message Reply {
   uint64 id = 1;
   // Why the request failed; empty when it succeeded.
   string error = 2;
-  reserved 11, 15, 16;
-  reserved "devices", "program_configured", "program_records";
+  reserved 11, 13, 15, 16;
+  reserved "devices", "modules_prepared", "program_configured", "program_records";
   oneof kind {
     Spawned spawned = 3;
     Stopped stopped = 4;
@@ -188,7 +187,6 @@ message Reply {
     TransfersThrottled transfers_throttled = 9;
     NodesKnown nodes = 10;
     EpochsPublished epochs_published = 12;
-    ModulesPrepared modules_prepared = 13;
     StorageConfigured storage_configured = 14;
     NodeSpans spans = 17;
   }
@@ -211,34 +209,6 @@ message PublishEpochs {
 }
 
 message EpochsPublished {}
-
-// Have a node's daemon prepare an epoch's module set at its own host's Build Server (`prepare`):
-// every package at the revision the set fixes. The leader's daemon asks every host of an epoch
-// before it spawns any of the epoch's processes, at a start and at every apply. A node prepares off
-// its service: its other requests and its processes' exits are served while its Build Server
-// builds. The reply comes once every package is prepared, or with the Build Server's failure; a
-// node whose daemon is lost first fails it.
-message PrepareModules {
-  string host = 1;
-  // The module set, every revision fixed.
-  ModuleSet modules = 2;
-}
-
-message ModulesPrepared {
-  // The module set as the node's Build Server prepared it: each package at its revision, with
-  // the parameters its manifest gives it under the deployment's arguments. Every host of an
-  // epoch answers the same set.
-  ModuleSet modules = 1;
-}
-
-// A module set (`proto::module::ModuleSet`): the package of every interface an epoch uses, each
-// at the revision the daemon fixed when the epoch's configuration was applied.
-message ModuleSet {
-  reserved 1, 3;
-  reserved "engine", "kernels";
-  // The scheduling policy's package.
-  PackageRevision policy = 2;
-}
 
 // Start one engine process of a worker group on a node, as a child of its daemon.
 message Spawn {
@@ -551,8 +521,8 @@ message Table {
 // only downward: the engine reports on `Upstream`'s `Report` and never
 // commands the daemon.
 //
-// The first four move a serving engine's generation (its kernel and policy
-// modules); the rest move the engine's lifecycle. An engine acknowledges each
+// The first four move a serving engine's generation (its kernel modules and
+// the deployment's module its schedulers serve); the rest move the engine's lifecycle. An engine acknowledges each
 // with the report named beside it, and a phase of the daemon's update ends
 // only on those acknowledgements.
 message Command {
@@ -560,12 +530,12 @@ message Command {
   reserved "serve";
   oneof kind {
     // Make the next generation ready beside the serving one: resolve and load
-    // the modules, instantiate the policy, begin capturing the buckets whose
+    // the modules, build the deployment's module, begin capturing the buckets whose
     // kernels changed on each worker's capture thread, and shadow each changed
     // kernel on a paired forward. Serving is untouched. Acknowledged with
     // `Prepared`, or `PrepareFailed` when nothing changed.
     Prepare prepare = 1;
-    // Execute generation `generation`: its policy from the next batch
+    // Execute generation `generation`: its schedule from the next batch
     // boundary, its kernels bucket by bucket as every rank captured each, then
     // whole, keeping the previous one. Acknowledged with `Switched` once the
     // last bucket switched, which begins the trial.
@@ -606,13 +576,12 @@ message Command {
   }
 }
 
-// The modules of the next generation: the scheduling policy, and the graphs'
-// options it is captured with, the deployment's package among them, whose
-// probes place the graphs' probe points.
+// The next generation: the graphs' options it is captured with, the
+// deployment's package among them, whose probes place the graphs' probe
+// points and whose schedule the schedulers serve.
 message Prepare {
-  reserved 1, 3, 4;
-  reserved "kernels", "kernel_instance", "fence_modules";
-  PackageRevision policy = 2;
+  reserved 1, 2, 3, 4;
+  reserved "kernels", "policy", "kernel_instance", "fence_modules";
   // The options the generation's graphs are captured for; the serving
   // generation's when absent. A generation of other options captures every
   // bucket of the shapes they give the runners.
@@ -738,9 +707,9 @@ message Report {
     Fault fault = 11;
     // The engine computed non-finite logits for `request`.
     NonFiniteLogits non_finite_logits = 12;
-    // The scheduling policy failed and the engine instantiated the previous
-    // one again on the current state.
-    PolicyRolledBack policy_rolled_back = 13;
+    // A scheduler's schedule faulted and the engine serves the previous one
+    // again.
+    ScheduleRolledBack schedule_rolled_back = 13;
     // A draining engine released segments of its KV planes that its
     // regions, shrunk by `Drain`'s `shrink`, no longer cover: the head
     // withdrew them from the buffer pool and every rank of the region gave
@@ -827,17 +796,15 @@ message Drained {
   reserved 2;
 }
 
-// The scheduling policy failed: the engine instantiated the previous policy
-// again on the current state. During a trial this is the update's first
-// failure; with `fatal` set no previous policy module is left and the daemon
-// treats it as the engine's failure.
-message PolicyRolledBack {
-  reserved 5;
-  reserved "fatal";
-  // The scheduler thread whose policy call failed.
+// A scheduler's schedule faulted (`specs/design.md` §4.4): a trap, exhausted
+// fuel, or a value the interface does not allow. The scheduler serves the
+// schedule a trial kept, or a fresh instance of the serving one. During a trial
+// this is the update's first failure.
+message ScheduleRolledBack {
+  reserved 2, 3, 5;
+  reserved "backend", "revision", "fatal";
+  // The scheduler whose schedule faulted.
   uint32 scheduler = 1;
-  string backend = 2;
-  uint32 revision = 3;
   string reason = 4;
 }
 

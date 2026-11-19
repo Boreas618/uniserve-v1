@@ -11,7 +11,7 @@ use storage::runtime::GroupId;
 use super::{Bounds, runner_options};
 use crate::batch::capacity::variants;
 use crate::batch::{Capacity, Phase, Shape, Variant};
-use crate::scheduler::policy::ceilings;
+use crate::scheduler::ceilings;
 
 fn config() -> EngineConfig {
     testkit::serving::launch().engine_config
@@ -54,8 +54,7 @@ fn serving(config: &EngineConfig) -> Bounds {
         .iter()
         .fold(0, |phases, phase| phases | 1 << phase.index());
     let capacities = vec![(GroupId(0), capacity)];
-    let budget = config.scheduler.policy_budget;
-    let ceilings = ceilings(capacities.iter().map(|(_, capacity)| capacity), &budget);
+    let ceilings = ceilings(capacities.iter().map(|(_, capacity)| capacity));
     let limits = GenerationLimits {
         max_logprobs: config.max_logprobs,
         ..GenerationLimits::default()

@@ -2,7 +2,7 @@
 //!
 //! An engine has two sides. The schedulers' side is one [`Scheduler`] per data-parallel rank on
 //! a thread of its own, each over its end of a queue pair of the epoch's session with the buffer
-//! pool and an executor of its worker groups, and the routing policy of a node with several.
+//! pool and an executor of its worker groups.
 //! [`Engine::new`] builds it over a session and one executor per scheduler, which is where the
 //! binary and a test of the control thread part: the binary's executors are the ranks', a test's
 //! are fakes, and everything above them is the same. The ranks' side is what the rank start
@@ -72,7 +72,6 @@ use proto::config::{
     DeviceKind, EngineArgs, EngineConfig, SchedulerConfig, Tuning, WorkerGroupConfig,
 };
 use proto::request::{GenerationFeatures, GenerationLimits};
-use scheduling::limits::Parameters;
 use storage::QueuePair;
 use storage::runtime::{GroupId, Open, Opened, Segments};
 
@@ -88,7 +87,7 @@ use crate::parallel::Rendezvous;
 use crate::process::binding::{Target as LoadTarget, WeightBinding};
 use crate::process::ranks::rank::ModelRunner;
 use crate::process::ranks::rank::text::Keys;
-use crate::scheduler::policy::{self, Ceilings};
+use crate::scheduler::{Ceilings, ceilings};
 use crate::scheduler::{Message, Output, Scheduler};
 
 /// The started epoch: its schedulers and the ranks they drive (module documentation).
@@ -99,8 +98,7 @@ pub struct Engine {
     pub(crate) limits: GenerationLimits,
     /// What each worker group of the session serves, by its number.
     pub(crate) capacities: Vec<(GroupId, Capacity)>,
-    /// What every group's captured buckets bound a step to, and the bounds a policy of this
-    /// engine declares its limits within.
+    /// What every group's captured buckets bound a step to.
     pub(crate) ceilings: Ceilings,
     /// What the serving generation's graphs bound every scheduler to (`Message::SetGraphs`):
     /// what a rollback of a generation of other graph options restores.
@@ -125,8 +123,7 @@ pub struct Engine {
     pub(crate) binding: Arc<WeightBinding>,
     /// The head of the session with the buffer pool, which grants and withdraws its segments.
     pub(crate) head: Option<Arc<Mutex<StorageClient>>>,
-    /// The Build Server's client, which a generation's scheduling policy is resolved through; a
-    /// preparation fails without it.
+    /// The Build Server's client.
     pub(crate) build: Option<Arc<Mutex<build_server::Client>>>,
     /// On the scheduler node, the links to the epoch's other main processes.
     pub(crate) remotes: Vec<Arc<Remote>>,
@@ -212,23 +209,21 @@ impl Engine {
     /// `pairs` and the executor `executor_of(index, groups, inbox)` gives it: the executor of
     /// its worker groups `groups`, which sends to its channel `inbox`, and the shadow pass over
     /// its batches. `capacities` is what each worker group of the session serves, by its number;
-    /// `policy` the module set's policy module and its parameters, which every scheduler
-    /// instantiates; `session` what ends the session.
+    /// `schedule` the deployment's module, whose schedule every scheduler serves over the built-in
+    /// one (none for the built-in schedule alone); `session` what ends the session.
     ///
-    /// Each scheduler's policy is instantiated on the scheduler's own state, so the replicas and
-    /// the phases its groups serve are what it starts from. The generation batches are assembled
-    /// for is [`FIRST_GENERATION`]. The ranks' side is empty: no worker, a weight binding of no
+    /// The generation batches are assembled for is [`FIRST_GENERATION`]. The ranks' side is empty: no worker, a weight binding of no
     /// rank, no head, Build Server, kernel package or peer link.
     ///
     /// # Errors
     ///
     /// A layout whose schedulers, groups or queue pairs do not match, an executor that cannot be
-    /// built, a policy that does not instantiate or declares limits outside a scheduler's
-    /// ceilings, a scheduler the startup checks refuse, or a thread that cannot start.
+    /// built, a module whose `main` fails, a scheduler the startup checks refuse, or a thread that
+    /// cannot start.
     #[expect(
         clippy::too_many_arguments,
         reason = "the schedulers' side comes from five owners: the launch, the session with its \
-                  queue pairs, the groups' capacities, the policy and the executors"
+                  queue pairs, the groups' capacities, the deployment's module and the executors"
     )]
     pub fn new(
         launch: &EngineArgs,
@@ -236,7 +231,7 @@ impl Engine {
         opened: &Opened,
         pairs: Vec<QueuePair>,
         capacities: Vec<(GroupId, Capacity)>,
-        (module, parameters): (Arc<wasmtime::Module>, Parameters),
+        schedule: Option<registry::Module>,
         mut executor_of: impl FnMut(
             usize,
             &[GroupId],
@@ -261,8 +256,7 @@ impl Engine {
         // for. The model's facts state no feature before its workers do: the engine serves the
         // features its schedulers' groups serve, which each scheduler resolves for its own. Every
         // numeric limit is the lower of the launch's and what the groups were sized for.
-        let budget = &config.scheduler.policy_budget;
-        let ceilings = policy::ceilings(capacities.iter().map(|(_, capacity)| capacity), budget);
+        let ceilings = ceilings(capacities.iter().map(|(_, capacity)| capacity));
         let mut limits = lowered(
             GenerationLimits {
                 max_logprobs: config.max_logprobs,
@@ -314,7 +308,6 @@ impl Engine {
             let (output, outputs) = crossbeam_channel::unbounded();
             let (executor, shadow) = executor_of(index, listed, inbox.clone())?;
 
-            // The scheduler instantiates its policy on its own state.
             let mut scheduler = Scheduler::new(
                 scheduling.clone(),
                 limits.clone(),
@@ -323,8 +316,7 @@ impl Engine {
                 index,
                 pair,
                 groups,
-                Arc::clone(&module),
-                parameters.clone(),
+                schedule.clone(),
                 executor,
                 output,
                 Arc::clone(&served),
@@ -528,9 +520,8 @@ impl Engine {
 /// pool, the workers and the schedulers (module documentation). Its checkpoint is served by
 /// the family of `registry` that claims the class it declares, its ranks' storage is at the
 /// Storage Server the daemon's claim answered with (`storage`), their kernels are compiled through
-/// the compile cache, `build` is the Build Server's client a generation's policy is resolved
-/// through, and `policy` is the module set's scheduling policy, resolved through the same client
-/// (`modules::load::policy`). `liveness` is what a lost
+/// the compile cache, `build` is the Build Server's client, and `schedule` is the deployment's
+/// module every scheduler's schedule is registered from. `liveness` is what a lost
 /// peer link marks; an engine of one main process holds it nowhere.
 ///
 /// The ranks load onto the meta device when the launch's `engine_config.device.device` is
@@ -543,7 +534,7 @@ impl Engine {
 /// # Errors
 ///
 /// What the family, a rank's load or opening, the session, a warm-up, a scheduler or the
-/// policy refuses; a module a rank's calls reach that does not compile or load; a peer that
+/// deployment's module refuses; a module a rank's calls reach that does not compile or load; a peer that
 /// failed its start or whose link was lost; and segments the ranks of one region created
 /// differently, here and on peers.
 pub(crate) fn start(
@@ -551,7 +542,7 @@ pub(crate) fn start(
     registry: &nn::family::Registry,
     storage: &crate::memory::client::StorageLaunch,
     build: Option<Arc<Mutex<build_server::Client>>>,
-    policy: (Arc<wasmtime::Module>, Parameters),
+    schedule: Option<registry::Module>,
     liveness: Arc<Liveness>,
     room: Arc<dyn RoomAsk>,
 ) -> Result<Engine> {
@@ -769,7 +760,7 @@ pub(crate) fn start(
         &opened,
         pairs,
         capacities,
-        policy,
+        schedule,
         |_, groups, inbox| {
             let shadow = Arc::new(Mutex::new(Shadow::default()));
             let groups =
@@ -973,10 +964,7 @@ fn start_peer(
     let hosts = Mutex::new(hosts);
     let session: Box<dyn FnOnce() -> Result<()> + Send> =
         Box::new(move || service::lock(&hosts).close());
-    let ceilings = policy::ceilings(
-        capacities.iter().map(|(_, capacity)| capacity),
-        &launch.engine_config.scheduler.policy_budget,
-    );
+    let ceilings = ceilings(capacities.iter().map(|(_, capacity)| capacity));
     let limits = launch.engine_config.model.generation_limits.clone();
     // A peer runs no scheduler, whose limits a generation would move: its own are the launch's.
     let graphs = super::shapes::Bounds::of(

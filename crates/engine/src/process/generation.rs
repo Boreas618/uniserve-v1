@@ -1,22 +1,24 @@
 //! A serving engine's generation update (`specs/updates.md` §3.1, `docs/admin.md` "Updates"):
-//! the jobs that make the next generation of kernel and policy modules ready beside the serving
-//! one, switch to it at one batch boundary, and end its trial in a commit or a rollback.
+//! the jobs that make the next generation of kernel modules and of the deployment's schedule
+//! ready beside the serving one, switch to it at one batch boundary, and end its trial in a commit
+//! or a rollback.
 //!
-//! The engine numbers its generations and keeps the policy package each runs; the workers hold
+//! The engine numbers its generations; the workers hold
 //! each device's generation of kernels (`ops::Generation`): the one that serves and, during an
 //! update, the one prepared beside it or kept through the trial, with the graphs of each. The
-//! schedulers hold the policy's instance, and the one a switch replaced until the commit.
+//! schedulers hold the schedule (`uniserve::schedule::Schedule`, through a registry of the built-in
+//! package and the deployment's module), and the one a switch replaced until the commit.
 //!
-//! - **Prepare**: [`named`] reads the policy package the daemon's `Prepare` names; [`kernels`]
+//! - **Prepare**: [`kernels`]
 //!   compiles and loads the modules the generation's launch tables name that the serving one
 //!   lacks and has every worker hand the buckets whose kernels changed to its capture thread,
-//!   which captures them while the worker serves; [`policy`] resolves the policy package and
-//!   instantiates it once against the ceilings, so that a policy that faults fails the
-//!   preparation and not the switch; [`compare`] computes every call of a function the
+//!   which captures them while the worker serves; [`schedule`] builds the deployment's module and
+//!   registers it once, so that a module that fails fails the preparation and not the switch;
+//!   [`compare`] computes every call of a function the
 //!   generation changes by both sides on the batches the schedulers serve ([`shadow`]) and
 //!   collects what no rank could compare. Serving is untouched, and [`discard`] gives back what
 //!   a preparation built.
-//! - **Switch**: [`switch`]: the policy and the batches' stamps at one boundary of every
+//! - **Switch**: [`switch`]: the schedule and the batches' stamps at one boundary of every
 //!   scheduler, then each bucket of the kernels as soon as every rank installed it, then the
 //!   kernels whole; the trial begins once the last bucket switched.
 //! - **Trial**: [`commit`] releases the kept generation after its last batch; [`rollback`] serves
@@ -29,8 +31,8 @@
 //! a region for a shape whose peak the runner's region does not hold, lays out the recurrent state
 //! of a shape whose options lay it out otherwise beside the serving one
 //! (`WeightBinding::open_states`), and has every worker prepare the shapes, whose every bucket its
-//! capture thread captures. Such a generation switches whole, at the boundary its policy switches
-//! at, with every scheduler's limits ([`Message::SetGraphs`]), every slot's state moving into the
+//! capture thread captures. Such a generation switches whole, at the boundary its schedule
+//! switches at, with every scheduler's limits ([`Message::SetGraphs`]), every slot's state moving into the
 //! state laid out for it; its commit releases the regions and the state it replaced, and its
 //! rollback, which moves the slots' state back, the ones it mapped.
 //!
@@ -47,12 +49,7 @@ use std::time::{Duration, Instant};
 
 use crate::worker::completion::{Outcome, Submission};
 use anyhow::{Context as _, Result, anyhow, bail};
-use build_server::Client;
 use crossbeam_channel::{RecvTimeoutError, Sender};
-use proto::config::PolicyBudget;
-use proto::module::PackageRevision;
-use scheduling::limits::{Limits, Parameters};
-use scheduling::view::Snapshot;
 use service::lock;
 
 use crate::batch::Generations;
@@ -62,22 +59,8 @@ use crate::worker::{Measured, Reshape, Worker};
 
 use super::operations::{ask, at_boundary, every, stopped};
 use crate::executor::{Route, Shadow};
-use crate::modules::load;
 use crate::process::binding::{UpdateRoom, WeightBinding};
 use crate::scheduler::Message;
-use crate::scheduler::policy::Policy;
-
-/// The scheduling policy's package the daemon's `Prepare` names, each argument with the type the
-/// configuration gave it (`proto::module`'s wire form). It carries no module's bytes, which the
-/// Build Server resolves.
-///
-/// # Errors
-///
-/// A preparation that names no policy, or an argument that states no value.
-pub(crate) fn named(prepare: proto::process::Prepare) -> Result<PackageRevision> {
-    let policy = prepare.policy.context("the preparation names no policy")?;
-    PackageRevision::try_from(policy).context("the preparation's policy")
-}
 
 /// Each worker's runners' shapes under a generation's graph options, in the workers' order
 /// ([`Worker::measure`]); empty for a generation of the serving options.
@@ -442,37 +425,29 @@ fn serving_kernels(workers: &[Arc<Worker>]) -> Result<Vec<Arc<ops::Generation>>>
         .collect()
 }
 
-/// Resolves the policy package `package` at the Build Server and returns its module with the
-/// arguments it was given (`Prepare`'s policy half). The module is instantiated once against
-/// `ceilings`, the limits the workers hold, under the deployment's `budget`, and dropped: a policy
-/// that faults at its start or
-/// declares limits outside the ceilings fails the preparation, with serving untouched, rather
-/// than the switch (`specs/scheduler-design.md` §3.9).
+/// The deployment's module of `package`, its root package, built and registered once on a
+/// registry of the built-in packages, so that a module that does not build or whose `main` fails
+/// fails the preparation, with serving untouched, rather than the switch; `None` for a deployment
+/// without one, whose schedulers serve the built-in schedule.
 ///
 /// # Errors
 ///
-/// The Build Server's refusal, or the policy's fault.
-pub(crate) fn policy(
-    build: &Arc<Mutex<Client>>,
-    package: &PackageRevision,
-    (ceilings, budget): (&Limits, &PolicyBudget),
-) -> Result<(Arc<wasmtime::Module>, Parameters)> {
-    let named = format!(
-        "the policy package {}@{}",
-        package.backend, package.revision
-    );
-    let (module, parameters) =
-        load::policy(&mut lock(build), package).with_context(|| format!("resolving {named}"))?;
-
-    Policy::new(
-        Arc::clone(&module),
-        parameters.clone(),
-        Snapshot::default(),
-        ceilings,
-        budget,
-    )
-    .map_err(|fault| anyhow!("{named}: {fault}"))?;
-    Ok((module, parameters))
+/// The build's failure, or the module's.
+pub(crate) fn schedule(
+    package: Option<&proto::config::Package>,
+) -> Result<Option<registry::Module>> {
+    let Some(package) = package else {
+        return Ok(None);
+    };
+    let module = crate::package::module(package).with_context(|| {
+        format!(
+            "building the deployment's module from {}",
+            package.directory
+        )
+    })?;
+    crate::scheduler::Scheduler::check_schedule(&module)
+        .map_err(|fault| anyhow!("the deployment's schedule: {fault}"))?;
+    Ok(Some(module))
 }
 
 /// Compares the functions generation `generation` changes (`changed`, the paths their kernels are
@@ -654,9 +629,9 @@ const SWITCHED_TOGETHER: usize = 16;
 
 /// Switches every scheduler and every worker to generation `generation` (`Switch`).
 ///
-/// At one batch boundary every scheduler instantiates `policy`, the generation's module and
-/// arguments, on its state, keeping the one it replaces, and the batches formed from there on
-/// carry `generation` as their policy and kernel stamps (`served`). When the generation changes
+/// At one batch boundary every scheduler serves `schedule`, the generation's module, keeping the
+/// one it replaces, and the batches formed from there on carry `generation` as their schedule and
+/// kernel stamps (`served`). When the generation changes
 /// kernels on this process's workers, each bucket then switches to its new graph as soon as every
 /// rank of every group installed it (`Worker::ready`, through `route`, the peers' ranks
 /// included), in the order the first worker's capture thread takes them, a few buckets per job
@@ -672,7 +647,7 @@ const SWITCHED_TOGETHER: usize = 16;
 /// # Errors
 ///
 /// A device that did not switch or whose capture failed, or a scheduler that refused the
-/// policy: the switch is rolled back, so every scheduler serves its previous policy and every
+/// schedule: the switch is rolled back, so every scheduler serves its previous schedule and every
 /// worker the generation that served (the prepared one is given back), and the stamps are the
 /// previous generation's; or a rank whose cache and state did not take the kernels, with the
 /// switch made.
@@ -687,7 +662,7 @@ pub(crate) fn switch(
     binding: &WeightBinding,
     served: &Generations,
     generation: u64,
-    policy: &(Arc<wasmtime::Module>, Parameters),
+    schedule: &Option<registry::Module>,
     limits: Option<(&Arc<GraphLimits>, &Arc<GraphLimits>)>,
 ) -> Result<()> {
     if let Some(limits) = limits {
@@ -696,15 +671,14 @@ pub(crate) fn switch(
             route,
             binding,
             served,
-            (generation, policy),
+            (generation, schedule),
             limits,
         );
     }
-    let kept = served.policy();
+    let kept = served.schedule();
     let set = at_boundary(schedulers, || {
-        let (module, parameters) = policy;
         let replies = ask(schedulers, |reply| {
-            Message::SetPolicy(Arc::clone(module), parameters.clone(), reply)
+            Message::SetSchedule(schedule.clone(), reply)
         })?;
         let took: Vec<Sender<Message>> = schedulers
             .iter()
@@ -713,17 +687,17 @@ pub(crate) fn switch(
             .map(|(inbox, _)| inbox.clone())
             .collect();
 
-        // A scheduler that refuses the policy serves its own, and so do the others.
-        if let Err(failure) = every(replies, "the generation's policy") {
-            let back = ask(&took, Message::RollbackPolicy)
-                .and_then(|replies| every(replies, "the previous policy"));
+        // A scheduler that refuses the schedule serves its own, and so do the others.
+        if let Err(failure) = every(replies, "the generation's schedule") {
+            let back = ask(&took, Message::RollbackSchedule)
+                .and_then(|replies| every(replies, "the previous schedule"));
             if let Err(error) = back {
-                tracing::error!(%error, generation, "a scheduler did not serve its policy again");
+                tracing::error!(%error, generation, "a scheduler did not serve its schedule again");
             }
             return Err(failure);
         }
 
-        served.set_policy(generation);
+        served.set_schedule(generation);
         served.set_kernels(generation);
         Ok(())
     });
@@ -748,11 +722,11 @@ pub(crate) fn switch(
                 on_ranks(route, |route| route.rollback(generation)),
                 &format!("rolling generation {generation} back"),
             );
-            served.set_policy(kept);
+            served.set_schedule(kept);
             served.set_kernels(kept);
-            let policies = ask(schedulers, Message::RollbackPolicy)
-                .and_then(|replies| every(replies, "the previous policy"));
-            devices.and(policies)
+            let schedules = ask(schedulers, Message::RollbackSchedule)
+                .and_then(|replies| every(replies, "the previous schedule"));
+            devices.and(schedules)
         });
         if let Err(error) = back {
             tracing::error!(%error, generation, "a switch that failed was not rolled back");
@@ -763,25 +737,25 @@ pub(crate) fn switch(
 }
 
 /// [`switch`] of a generation of other graph options, whose runners' shapes switch whole: once
-/// every rank installed every bucket of the generation, every scheduler instantiates the policy
-/// at one batch boundary, every rank switches to the generation whole, its shapes included, and
+/// every rank installed every bucket of the generation, every scheduler takes the schedule at one
+/// batch boundary, every rank switches to the generation whole, its shapes included, and
 /// the batches formed from there on carry `generation` as their stamps and fit `next`, the
 /// generation's limits ([`Message::SetGraphs`]). The trial begins with the boundary's end.
 ///
 /// # Errors
 ///
-/// As [`switch`]: a rank that did not prepare or switch, or a scheduler that refused the policy,
-/// rolls the switch back, every scheduler serving its previous policy within `kept`, the
+/// As [`switch`]: a rank that did not prepare or switch, or a scheduler that refused the schedule,
+/// rolls the switch back, every scheduler serving its previous schedule within `kept`, the
 /// serving limits, and every rank the generation and the shapes that served.
 fn switch_whole(
     schedulers: &[Sender<Message>],
     route: Option<&Route>,
     binding: &WeightBinding,
     served: &Generations,
-    (generation, policy): (u64, &(Arc<wasmtime::Module>, Parameters)),
+    (generation, schedule): (u64, &Option<registry::Module>),
     (next, kept): (&Arc<GraphLimits>, &Arc<GraphLimits>),
 ) -> Result<()> {
-    let kept_policy = served.policy();
+    let kept_generation = served.schedule();
     let give_back = || {
         let rolled = ended(
             on_ranks(route, |route| route.rollback(generation)),
@@ -807,9 +781,8 @@ fn switch_whole(
     }
 
     let switched = at_boundary(schedulers, || {
-        let (module, parameters) = policy;
         let replies = ask(schedulers, |reply| {
-            Message::SetPolicy(Arc::clone(module), parameters.clone(), reply)
+            Message::SetSchedule(schedule.clone(), reply)
         })?;
         let took: Vec<Sender<Message>> = schedulers
             .iter()
@@ -818,14 +791,14 @@ fn switch_whole(
             .map(|(inbox, _)| inbox.clone())
             .collect();
         let back = |failure: anyhow::Error| {
-            let previous = ask(&took, Message::RollbackPolicy)
-                .and_then(|replies| every(replies, "the previous policy"));
+            let previous = ask(&took, Message::RollbackSchedule)
+                .and_then(|replies| every(replies, "the previous schedule"));
             if let Err(error) = previous {
-                tracing::error!(%error, generation, "a scheduler did not serve its policy again");
+                tracing::error!(%error, generation, "a scheduler did not serve its schedule again");
             }
             Err(failure)
         };
-        if let Err(failure) = every(replies, "the generation's policy") {
+        if let Err(failure) = every(replies, "the generation's schedule") {
             return back(failure);
         }
 
@@ -838,7 +811,7 @@ fn switch_whole(
         if let Err(failure) = devices {
             return back(failure);
         }
-        served.set_policy(generation);
+        served.set_schedule(generation);
         served.set_kernels(generation);
         ask(schedulers, |reply| {
             Message::SetGraphs(Arc::clone(next), reply)
@@ -848,14 +821,14 @@ fn switch_whole(
     if let Err(failure) = switched {
         let back = at_boundary(schedulers, || {
             give_back();
-            served.set_policy(kept_policy);
-            served.set_kernels(kept_policy);
+            served.set_schedule(kept_generation);
+            served.set_kernels(kept_generation);
             let limits = ask(schedulers, |reply| {
                 Message::SetGraphs(Arc::clone(kept), reply)
             });
-            let policies = ask(schedulers, Message::RollbackPolicy)
-                .and_then(|replies| every(replies, "the previous policy"));
-            limits.map(drop).and(policies)
+            let schedules = ask(schedulers, Message::RollbackSchedule)
+                .and_then(|replies| every(replies, "the previous schedule"));
+            limits.map(drop).and(schedules)
         });
         if let Err(error) = back {
             tracing::error!(%error, generation, "a switch that failed was not rolled back");
@@ -906,7 +879,7 @@ fn switch_kernels(
 /// Ends the trial of generation `generation` in its favour (`Commit`): every worker releases the
 /// generation it kept, behind the batches it holds and so after the kept generation's last one,
 /// the regions of the shapes the generation replaced are given back (`binding`), and every
-/// scheduler drops the policy it kept.
+/// scheduler drops the schedule it kept.
 ///
 /// # Errors
 ///
@@ -936,7 +909,7 @@ pub(crate) fn commit(
 
     for (index, inbox) in schedulers.iter().enumerate() {
         inbox
-            .send(Message::CommitPolicy)
+            .send(Message::CommitSchedule)
             .map_err(|_| stopped(index))?;
     }
     Ok(())
@@ -945,7 +918,7 @@ pub(crate) fn commit(
 /// Ends the trial of generation `generation` against it (`Rollback`): at one batch boundary every
 /// worker serves `kept`, the generation the trial kept, again and releases `generation`'s
 /// graphs, the batches formed from here on carry `kept`, every rank's cache and state launch
-/// their own work from it, and every scheduler serves the policy it kept again.
+/// their own work from it, and every scheduler serves the schedule it kept again.
 ///
 /// A generation of other graph options rolls the runners' shapes back with it, and every
 /// scheduler forms its batches within `limits`, the kept generation's, from the boundary on; the
@@ -955,7 +928,7 @@ pub(crate) fn commit(
 ///
 /// A device that did not roll back, which has no consistent generation, so the epoch must end;
 /// a rank whose memories did not take the kernels; a scheduler that stopped or whose previous
-/// policy faults again. Each part is done whatever another did.
+/// schedule faults again. Each part is done whatever another did.
 pub(crate) fn rollback(
     schedulers: &[Sender<Message>],
     route: Option<&Route>,
@@ -970,7 +943,7 @@ pub(crate) fn rollback(
             &format!("rolling generation {generation} back"),
         );
         served.set_kernels(kept);
-        served.set_policy(kept);
+        served.set_schedule(kept);
 
         let memories = binding
             .set_kernels()
@@ -982,8 +955,8 @@ pub(crate) fn rollback(
             .map(drop),
             None => Ok(()),
         };
-        let policies = ask(schedulers, Message::RollbackPolicy)
-            .and_then(|replies| every(replies, "the previous policy"));
+        let schedules = ask(schedulers, Message::RollbackSchedule)
+            .and_then(|replies| every(replies, "the previous schedule"));
         let regions = binding
             .release_regions(generation)
             .with_context(|| format!("giving back the regions of generation {generation}"));
@@ -993,7 +966,7 @@ pub(crate) fn rollback(
         devices
             .and(memories)
             .and(shaped)
-            .and(policies)
+            .and(schedules)
             .and(regions)
             .and(models)
     })

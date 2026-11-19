@@ -47,14 +47,11 @@ use proto::request::{
     ArtifactEvent, Event, FinishReason, MediaKind, MigrationCause, PositionLogprobs, RejectionKind,
     RequestId, StopReason, TokenLogprob,
 };
-use scheduling::{End, Event as Change, Nanos, RequestId as PolicyRequestId};
 use storage::Key;
 use storage::runtime::{self, Cause, Completion, GroupId, OwnerId};
 
 use super::kv;
-use super::{
-    Error, Output, Request, RequestStatus, Scheduler, WorkerGroup, monotonic_nanos, unix_secs,
-};
+use super::{Error, Output, Request, RequestStatus, Scheduler, WorkerGroup, unix_secs};
 
 /// Why a request fails once its execution began (SD §7.2 "A call's failure"): the message of its
 /// `Error` event is this failure's statement.
@@ -219,12 +216,6 @@ impl Scheduler {
             }
 
             request.last_progress = Instant::now();
-            self.mark(id);
-            self.policy.events.push(Change::Advanced {
-                request: PolicyRequestId(id.0),
-                phase: batch.phase.id(),
-                tokens: tokens_of(&batch, row),
-            });
 
             match batch.phase {
                 Phase::Prefill | Phase::Refill => self.update_prefill(id, &batch, row, call),
@@ -411,24 +402,6 @@ impl Scheduler {
                             candidates,
                         },
                     );
-                }
-                // The tokens one call published are one emission, at the last of them.
-                let request = PolicyRequestId(id.0);
-                let now = Nanos(monotonic_nanos(Instant::now()));
-                match self.policy.events.last_mut() {
-                    Some(Change::Emitted {
-                        request: emitted,
-                        tokens,
-                        at,
-                    }) if *emitted == request => {
-                        *tokens = tokens.saturating_add(1);
-                        *at = now;
-                    }
-                    _ => self.policy.events.push(Change::Emitted {
-                        request,
-                        tokens: 1,
-                        at: now,
-                    }),
                 }
             }
 
@@ -630,7 +603,7 @@ impl Scheduler {
 
 /// The ends of a request (SD §3.7, §3.8).
 impl Scheduler {
-    /// Ends a request with `terminal`, once: it leaves the queues, the policy is told, and its
+    /// Ends a request with `terminal`, once: it leaves the queues, and its
     /// terminal and its blocks are given up as soon as each may be (`release`). A request still
     /// waiting, or admitting, has nothing in flight and is gone at once.
     pub(super) fn finish(&mut self, id: RequestId, terminal: Event) {
@@ -642,10 +615,6 @@ impl Scheduler {
         }
         request.status = RequestStatus::Finished;
         request.queued = false;
-        self.policy.events.push(Change::Finished {
-            request: PolicyRequestId(id.0),
-            end: end_of(&terminal),
-        });
         request.terminal = Some(terminal);
 
         self.waiting.retain(|waiting| *waiting != id);
@@ -816,8 +785,6 @@ impl Scheduler {
         request.num_acknowledged_tokens = request.num_acknowledged_tokens.max(tokens);
         if request.status == RequestStatus::Finished {
             self.release(id);
-        } else {
-            self.mark(id);
         }
     }
 
@@ -917,7 +884,6 @@ impl Scheduler {
             request.scheduled[Phase::Denoise.index()] = 0;
             request.completed[Phase::Denoise.index()] = 0;
         }
-        self.mark(id);
     }
 
     /// Takes a request out of the scheduler: off every group it is placed on, and its owners out
@@ -1115,9 +1081,7 @@ impl Scheduler {
 
     /// The last answer of an admission arrived and its entries hold what its first call needs: it
     /// runs from its hit, and its draft cache from the draft blocks its hit pinned (SD §3.5,
-    /// §4.4); its queue wait and hit are counted (§7.5). The policy is told `Admitted`, and the
-    /// request is marked: `Admitted` carries no phase, and the view the policy last had of the
-    /// admission may name none (SD §5.2).
+    /// §4.4); its queue wait and hit are counted (§7.5).
     pub(super) fn admitted(&mut self, id: RequestId) {
         let now = Instant::now();
         let drafted = self
@@ -1158,10 +1122,6 @@ impl Scheduler {
                 cached_tokens,
             },
         );
-        self.policy.events.push(Change::Admitted {
-            request: PolicyRequestId(id.0),
-        });
-        self.mark(id);
     }
 
     /// What an answer states of the request beyond its tables, whatever the request is doing:
@@ -1286,7 +1246,7 @@ impl Scheduler {
                     self.preempt(id, index);
                 }
             }
-            (R::Allocate { .. }, Completion::Allocated { .. }) => self.mark(id),
+            (R::Allocate { .. }, Completion::Allocated { .. }) => {}
             (R::Save { .. }, Completion::Saved) => self.saved(id, true),
             (R::Save { .. }, Completion::Done | Completion::Full { .. }) => self.saved(id, false),
             _ => {}
@@ -1311,15 +1271,12 @@ impl Scheduler {
             .is_some_and(|row| kv::settled(row, &self.groups, &self.budget));
         if settled {
             self.admitted(id);
-        } else {
-            self.mark(id);
         }
     }
 
     /// A `Prefetch` ended (SD §3.5): the found keys are on the host (`learn` recorded them). An
     /// admission waiting for it is the one whose lookup keys of the class hold its first key, and
-    /// its next round loads them. A
-    /// prefetch the policy asked for a waiting request answers no admission.
+    /// its next round loads them.
     fn prefetched(&mut self, request: &runtime::Request, completion: &Completion) {
         let runtime::Request::Prefetch { class, keys, .. } = request else {
             return;
@@ -1440,24 +1397,6 @@ pub(super) fn migratable(cause: MigrationCause) -> Event {
         denoised_steps: 0,
         stored_layout: Vec::new(),
         lend: None,
-    }
-}
-
-/// How the policy is told a request ended (`S/terminal.rs:79-93`).
-fn end_of(terminal: &Event) -> End {
-    match terminal {
-        Event::Migratable { .. } => End::Migratable,
-        Event::Rejected { .. } => End::Rejected,
-        Event::Error { .. } => End::Failed,
-        Event::Finished {
-            reason: FinishReason::Cancelled,
-            ..
-        } => End::Cancelled,
-        Event::Finished {
-            reason: FinishReason::Error,
-            ..
-        } => End::Failed,
-        _ => End::Completed,
     }
 }
 
@@ -1672,7 +1611,7 @@ mod tests {
             group: A,
             phase,
             kernels: 0,
-            policy: 0,
+            schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape {

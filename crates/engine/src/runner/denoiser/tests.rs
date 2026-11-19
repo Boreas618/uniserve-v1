@@ -252,7 +252,7 @@ fn batch(variant: Variant, step: u32, results: Vec<u32>, reads: u32) -> Batch {
         group: GROUP,
         phase,
         kernels: 0,
-        policy: 0,
+        schedule: 0,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
         shape: Shape {

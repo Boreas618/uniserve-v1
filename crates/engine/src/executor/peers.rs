@@ -1160,7 +1160,7 @@ mod tests {
             group: GROUP,
             phase: Phase::Decode,
             kernels: 0,
-            policy: 0,
+            schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape::decode(1, Variant::DecodeGreedy),
