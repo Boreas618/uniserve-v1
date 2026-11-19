@@ -6,8 +6,8 @@
 //! Build Server and its clients of one release speak it.
 //!
 //! The script also records the Rust target triple the crate is compiled for,
-//! cargo's `TARGET`, as `BUILD_SERVER_HOST_TARGET`: the target of a module that
-//! runs on this host's CPU, the engine's executable (`Target::host`).
+//! cargo's `TARGET`, as `BUILD_SERVER_HOST_TARGET`: the target a host's wasmtime
+//! compiles a program's wasm32 module for (`Target::host`).
 
 use std::path::PathBuf;
 

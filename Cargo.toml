@@ -34,7 +34,6 @@ members = [
     "crates/proto/derive",
     "crates/scheduling",
     "crates/scheduling/policies/arrival",
-    "crates/scheduling/policies/backend",
     "crates/scheduling/policies/chunk",
     "crates/scheduling/policies/expert-order",
     "crates/scheduling/policies/layout",

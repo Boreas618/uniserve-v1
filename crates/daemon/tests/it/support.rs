@@ -455,8 +455,6 @@ fn answer(
         .into_iter()
         .map(|requested| wire::SlotPackage {
             op: requested.op,
-            key: requested.key,
-            part: requested.part,
             package: match requested.selector {
                 Some(wire::package_request::Selector::Package(mut revision)) => {
                     revision.revision += raise;
@@ -473,8 +471,7 @@ fn answer(
     });
 }
 
-/// The module set of an epoch: a scheduling policy and one kernel package, each at a fixed
-/// revision.
+/// The module set of an epoch: a scheduling policy at a fixed revision.
 pub(crate) fn module_set() -> proto::module::ModuleSet {
     let package = |backend: &str, revision| proto::module::PackageRevision {
         backend: backend.to_owned(),
@@ -483,12 +480,6 @@ pub(crate) fn module_set() -> proto::module::ModuleSet {
     };
     proto::module::ModuleSet {
         policy: package("fcfs", 2),
-        kernels: [(
-            proto::module::ModuleSlot::all("rms_norm"),
-            package("triton", 4),
-        )]
-        .into_iter()
-        .collect(),
         programs: Default::default(),
         processing: None,
     }

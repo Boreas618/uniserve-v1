@@ -52,9 +52,8 @@ fn build_server(directory: &Path) -> (PathBuf, std::os::unix::net::UnixStream) {
         upstream: None,
         read_only_stores: Vec::new(),
         limits: build_server::builder::Limits::default(),
-        targets: Vec::new(),
         cache: directory.join("cache"),
-        // The policy package is built by cargo, which needs no Python environment.
+        // The policy package is built from its own workspace, which needs no source tree.
         source: None,
     };
     let socket = directory.join("build-server.sock");

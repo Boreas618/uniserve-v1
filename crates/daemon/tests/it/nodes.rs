@@ -304,7 +304,6 @@ fn an_epoch_is_prepared_at_every_host_it_runs_on_at_once() {
     let local = BuildServer {
         host: "leader".into(),
         socket: leader_modules.socket(),
-        targets: Vec::new(),
     };
     let set = module_set();
     let hosts = ["leader".to_owned(), "member".to_owned()];
@@ -341,7 +340,6 @@ fn a_host_that_prepares_other_modules_fails_the_preparation() {
     let local = BuildServer {
         host: "leader".into(),
         socket: leader_modules.socket(),
-        targets: Vec::new(),
     };
 
     let refused = prepare_epoch(

@@ -10,12 +10,10 @@
 op = "program"
 backend = "arrival"
 
-# The policy is built with the workspace's pinned Rust toolchain.
-[toolchain]
-kind = "cargo"
-
-[module]
-form = "wasm"
+# The package is this crate: the Build Server snapshots its whole workspace when
+# it is installed and builds the crate for wasm32 from that snapshot; the engine
+# compiles the module when it loads it. The crate's files are the ones cargo
+# packages, so none is listed here.
 
 # Every parameter the policy requires, with its default: the arguments a
 # revision runs with are these, replaced by the ones the deployment states
@@ -34,10 +32,3 @@ timeout = 30_000_000_000
 # Batches carrying prefill work that may be in flight before ready token
 # progress takes the step instead.
 prefill_window = 2
-
-# The package is this crate: the Build Server snapshots its whole workspace when
-# it is installed and builds the crate for wasm32 from that snapshot; the engine
-# compiles the module when it loads it. The crate's files are the ones cargo
-# packages, so none is listed here.
-[source]
-kind = "wasm"

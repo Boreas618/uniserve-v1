@@ -1,5 +1,5 @@
-//! The Build Server (design section 6): it compiles package revisions, keeps them,
-//! and hands them out.
+//! The Build Server (design section 6): it compiles package revisions, keeps
+//! them, and hands them out.
 //!
 //! One process per deployment on each of its nodes, beside the deployment's
 //! daemon and Storage Server there: a server of the deployment (`service::host`)
@@ -7,58 +7,44 @@
 //! by the deployment's daemon when none serves. It compiles and keeps its
 //! modules in the deployment's own directories, so no deployment builds for or
 //! reads the store of another; a release's read-only stores are read by every
-//! deployment that names them. It
-//! does three things: compile a package into the modules of its descriptors,
-//! keep those modules, and answer `install`, `prepare`, `resolve`, `list` and
-//! `cover` on its Unix socket. It launches no kernel and allocates no device
-//! memory, and it is not on the serving path: a main process asks it for
-//! modules when it starts and when a package revision changes.
-//!
-//! `python/` holds the Build Server's own Python environment: its toolchain
-//! description and the compile drivers of [`source`]. Triton, CuTe DSL and
-//! CUDA compilation are the only Python in the system, and they run there,
-//! never in the main process. A server takes the environment and the serving
-//! packages from the source tree it is started with ([`tree`]).
+//! deployment that names them. It does three things: compile a program package
+//! into its wasm32 module, keep the modules, and answer `install`, `prepare`,
+//! `resolve` and `list` on its Unix socket. It allocates no device memory, and
+//! it is not on the serving path: a process asks it for a module when it
+//! starts and when a package revision changes. A server takes the serving
+//! packages and the program SDK from the source tree it is started with
+//! ([`tree`]).
 //!
 //! The pieces of the design:
 //!
 //! - [`server`]: the object model of section 6.2, and `install`, `prepare`,
-//!   `resolve`, `list` (section 6.3) and `cover`, which returns the package
-//!   whose manifest covers each of an operator's descriptor keys.
+//!   `resolve` and `list` (section 6.3).
 //! - [`store`]: the module store of section 5.3, whose paths are made of the
-//!   operator's and backend's names, the revision, the digest of its build
-//!   inputs, the target and the descriptor key, and whose every directory ends
+//!   interface's and backend's names, the revision, the digest of its build
+//!   inputs, the target and the module's key, and whose every directory ends
 //!   in a `.committed` mark.
-//! - [`inputs`]: what a module is built from (the package's files, the
-//!   toolchain, the compile driver and its pins) and the digest that names it.
-//! - [`snapshot`]: the files an installation takes of a package, which for a
-//!   package cargo builds is its whole workspace, and the vendored sources of
-//!   its lockfile.
-//! - [`build`]: `uniserve build-server build`, which fills a store from
-//!   descriptor key lists.
-//! - [`builder`]: the compile queue of section 6.2, with its urgencies, its
-//!   deduplication by module path and its host-memory limit.
-//! - [`source`] and [`toolchain`]: how a package's sources become a module,
-//!   through a build module's typed compile request or a cargo build, and the
-//!   declared toolchains that compile them.
-//! - [`target`]: what a module is compiled for, and each GPU target's
-//!   hardware facts.
-//! - [`manifest`]: the `package.toml` of section 5.2, with a Triton
-//!   package's launch table ([`launch`]) and a CUDA package's declared
-//!   compilation ([`compile`]).
+//! - [`inputs`]: what a module is built from (the package's files and the
+//!   toolchain) and the digest that names it.
+//! - [`snapshot`]: the files an installation takes of a package, which is its
+//!   whole workspace, and the vendored sources of its lockfile.
+//! - [`build`]: `uniserve build-server build`, which fills a store with the
+//!   modules of package directories.
+//! - [`builder`]: the compile queue of section 6.2, with its deduplication by
+//!   module path and its host-memory limit.
+//! - [`source`] and [`toolchain`]: how a package's workspace becomes its
+//!   module through a cargo build, and the toolchain that compiles it.
+//! - [`target`]: what a module is compiled for.
+//! - [`manifest`]: the `package.toml` of section 5.2.
 //! - [`protocol`]: the Protobuf protocol and its client, which the daemon and
 //!   the main process use.
 //!
-//! The package revisions it serves, the slots they fill and the keys they are pinned for are
-//! `proto::module`'s (section 5.1), which the daemon and the main process
-//! name them with too.
+//! The package revisions it serves are `proto::module`'s (section 5.1), which
+//! the daemon and the main process name them with too.
 
 pub mod build;
 pub mod builder;
 pub mod command;
-pub mod compile;
 pub mod inputs;
-pub mod launch;
 pub mod manifest;
 pub mod protocol;
 pub mod server;
@@ -69,16 +55,14 @@ pub mod target;
 pub mod toolchain;
 pub mod tree;
 
-pub use builder::{BuildState, Limits, Urgency};
-pub use manifest::{Manifest, ManifestError, ModuleForm, SourceKind, ToolchainKind};
+pub use builder::{BuildState, Limits};
+pub use manifest::{Manifest, ManifestError};
 pub use protocol::{
-    Client, CoverRequest, Coverage, Descriptors, Module, ModuleEntry, ModuleFile, PackageEntry,
-    PackageRequest, PrepareRequest, Progress, Selector,
+    Client, Module, ModuleEntry, ModuleFile, PackageEntry, PackageRequest, Progress, Selector,
 };
 pub use server::{BuildServer, ServerConfig};
 pub use store::{ModulePath, Root, Store};
 pub use target::Target;
-pub use toolchain::Toolchains;
 
 /// The server name of the Build Server: its command and the name of its socket and the files
 /// beside it in its deployment's runtime directory.
@@ -149,17 +133,9 @@ pub enum Error {
         backend: String,
         revision: u32,
     },
-    /// No revision of a backend is installed for an operator.
+    /// No revision of a backend is installed for an interface.
     #[error("no {op} package of backend {backend} is installed")]
     NotInstalled { op: String, backend: String },
-    /// The package revision does not cover a descriptor the caller needs.
-    #[error("{op} {backend} revision {revision} covers no descriptor {descriptor}")]
-    UnsupportedDescriptor {
-        op: String,
-        backend: String,
-        revision: u32,
-        descriptor: String,
-    },
     /// A module could not be built or found.
     #[error("building {op} {backend} revision {revision} for {target} {descriptor}: {message}")]
     Build {
@@ -170,38 +146,25 @@ pub enum Error {
         descriptor: String,
         message: String,
     },
-    /// A store build failed somewhere: the keys no installed backend built,
-    /// and how many prepares or resolves failed in all. A key a second
-    /// backend built still counts its first backend's failure.
+    /// A store build failed somewhere: the packages whose module did not
+    /// build, and how many prepares or resolves failed in all.
     #[error(
         "{failures} build failure(s), and {} of {total} modules did not build: [{}]",
-        keys.len(),
-        keys.join(", ")
+        packages.len(),
+        packages.join(", ")
     )]
     Unbuilt {
-        /// Each key no backend built, as `operator key`.
-        keys: Vec<String>,
-        /// How many keys the build was given.
+        /// Each package whose module did not build, as its directory.
+        packages: Vec<String>,
+        /// How many packages the build was given.
         total: usize,
         /// How many failures the build reported.
         failures: usize,
     },
-    /// A toolchain is missing or is not the version the package declares.
-    #[error("toolchain {kind}: {message}")]
-    Toolchain {
-        kind: ToolchainKind,
-        message: String,
-    },
-    /// A package's launches cannot be stated outside a build: it has no
-    /// launch table, the target is no GPU target, or the driver that states
-    /// them failed (`command::state_launches`).
-    #[error("{op} {backend} states no launch for {target}: {message}")]
-    Launch {
-        op: String,
-        backend: String,
-        target: String,
-        message: String,
-    },
+    /// The toolchain is missing, or is not the one a revision was installed
+    /// for.
+    #[error("toolchain cargo: {message}")]
+    Toolchain { message: String },
 }
 
 /// What an operation of the Build Server returns.

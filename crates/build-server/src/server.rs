@@ -2,28 +2,23 @@
 //! operations (design section 6.3).
 //!
 //! A [`BuildServer`] keeps what is installed — one [`Package`] per
-//! `(operator, backend, revision)`, each holding its manifest, its directory
-//! and its [`Source`] — the module [`Store`] of section 5.3, the host's
-//! [`Toolchains`] and the compile [`Queue`] of section 6.2, whose driver
-//! thread runs for the server's life. A store build calls its operations in
-//! process; `serve_on` serves `install`, `prepare`, `resolve`, `list` and
-//! `cover` on a Unix socket to any number of clients, one thread per
-//! connection.
+//! `(interface, backend, revision)`, each holding its manifest and its
+//! directory — the module [`Store`] of section 5.3 and the compile [`Queue`]
+//! of section 6.2, whose driver thread runs for the server's life. A store
+//! build calls its operations in process; `serve_on` serves `install`,
+//! `prepare`, `resolve` and `list` on a Unix socket to any number of clients,
+//! one thread per connection.
 //!
-//! The server compiles, keeps and provides. It launches no kernel and
-//! allocates no device memory (section 6.1), and it never starts an update of
-//! a deployment (section 7.2): a package installed here changes nothing until
-//! a daemon asks for its revision.
+//! The server compiles, keeps and provides. It allocates no device memory
+//! (section 6.1), and it never starts an update of a deployment (section
+//! 7.2): a package installed here changes nothing until a daemon asks for its
+//! revision.
 //!
-//! `prepare` is the daemon's call. It selects the package revision that fills each
-//! operator — the latest installed revision of a backend, or the exact
-//! package revision the daemon names — checks that each package revision covers every
-//! descriptor the epoch needs, and commits every missing module: those builds
-//! are `Background`, ahead-of-time work, and the call returns once they are
-//! committed so that the daemon's later `resolve` calls are all store hits
-//! (section 7.3, step 1). `resolve` is the main process's call: it returns a
-//! module's files as descriptors, and a module that is not in the store yet
-//! is built first as `Waiting` work, ahead of every `Background` build.
+//! `prepare` is the daemon's call. It selects the package revision that fills
+//! each interface — the latest installed revision of a backend, or the exact
+//! package revision the daemon names — with its parameter defaults. `resolve`
+//! is the main process's and the daemon's call: it returns a module's files as
+//! descriptors, and a module that is not in the store yet is built first.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -34,21 +29,18 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
-use crate::builder::{Build, BuildState, Builder, Limits, Urgency};
+use crate::builder::{Build, BuildState, Builder, Limits};
 use crate::inputs::{Inputs, Origin};
-use crate::manifest::{Manifest, ToolchainKind};
+use crate::manifest::{Manifest, SINGLE_KEY};
 use service::Connection;
 
-use crate::protocol::{
-    self, Descriptors, Module, ModuleFile, PrepareRequest, Progress, Selector, wire,
-};
+use crate::protocol::{self, Module, ModuleFile, PackageRequest, Progress, Selector, wire};
 use crate::snapshot::WORKSPACE;
-use crate::source::{Cache, Source, Workspace};
+use crate::source::{Cache, Workspace};
 use crate::store::{ModulePath, Root, Staging, Store, directories, file_name};
 use crate::target::Target;
-use crate::toolchain::Toolchains;
 use crate::{Error, Result};
-use proto::module::{ModuleSlot, PROGRAM, PackageRevision};
+use proto::module::{PROGRAM, PackageRevision};
 
 /// How long the queue's driver waits before it reads the host's memory again
 /// while builds wait for memory and none of its own runs. The host states no
@@ -57,14 +49,14 @@ use proto::module::{ModuleSlot, PROGRAM, PackageRevision};
 /// it at once.
 const MEMORY_RECHECK: Duration = Duration::from_secs(1);
 
-/// One installed package: its manifest, its directory and how its
-/// sources become modules (design sections 5.2 and 6.2).
+/// One installed package: its manifest and its directory (design sections
+/// 5.2 and 6.2).
 pub struct Package {
     pub manifest: Manifest,
     /// The package's directory: a copy of the installed package under the
-    /// server's package root.
+    /// server's package root, whose workspace snapshot builds its module
+    /// ([`crate::source::build`]).
     pub root: PathBuf,
-    pub source: Box<dyn Source>,
     /// What the revision's modules are built from, as its installation
     /// recorded it; its digest is in every module path of the revision.
     pub inputs: Inputs,
@@ -74,21 +66,10 @@ pub struct Package {
 }
 
 impl Package {
-    /// The toolchain this package's sources compile with, as its manifest
-    /// declares it.
-    pub fn toolchain(&self) -> ToolchainKind {
-        self.manifest.toolchain.kind
-    }
-
-    /// Where the package's toolchain runs: the workspace of a cargo package's
-    /// snapshot, whose `rust-toolchain.toml` selects cargo's release, and the
-    /// package's root otherwise.
+    /// Where the package's toolchain runs: the workspace of its snapshot,
+    /// whose `rust-toolchain.toml` selects cargo's release.
     fn toolchain_directory(&self) -> PathBuf {
-        if self.manifest.source.kind.builds_with_cargo() {
-            self.root.join(crate::snapshot::WORKSPACE)
-        } else {
-            self.root.clone()
-        }
+        self.root.join(crate::snapshot::WORKSPACE)
     }
 
     /// The directory an installed revision of a package lives in.
@@ -100,8 +81,8 @@ impl Package {
     }
 }
 
-/// How a Build Server works: its roots, its upstream, its limits, its targets
-/// and its cache.
+/// How a Build Server works: its roots, its upstream, its limits and its
+/// cache.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     /// The package root. It is writable on the upstream Build Server, which
@@ -124,27 +105,22 @@ pub struct ServerConfig {
     pub read_only_stores: Vec<PathBuf>,
     /// The queue's limits (design section 6.2).
     pub limits: Limits,
-    /// The GPU targets this host builds for (design section 5.3).
-    pub targets: Vec<Target>,
-    /// The root of what builds keep between them ([`Cache`]): pinned sources,
-    /// cargo's target directory, vendored registry sources and workspaces.
+    /// The root of what builds keep between them ([`Cache`]): cargo's target
+    /// directory, vendored registry sources and workspaces.
     pub cache: PathBuf,
-    /// The source tree whose Python environment compiles Triton, CuTe DSL and
-    /// CUDA packages ([`crate::tree`]); `None` for a server with no such
-    /// toolchain, which serves what is installed and the read-only stores.
+    /// The source tree whose serving packages the upstream installs and whose
+    /// workspace holds the program SDK ([`crate::tree`]); `None` for a server
+    /// that serves what is installed and the read-only stores.
     pub source: Option<PathBuf>,
 }
 
-/// A Build Server: what is installed, the module store, the toolchains and
-/// the compile queue.
+/// A Build Server: what is installed, the module store and the compile queue.
 pub struct BuildServer {
     package_root: PathBuf,
     /// Whether this server accepts `install`, and where the upstream is.
     upstream: Option<PathBuf>,
     packages: RwLock<BTreeMap<(String, String, u32), Arc<Package>>>,
     store: Arc<Store>,
-    toolchains: Arc<Toolchains>,
-    targets: Vec<Target>,
     queue: Arc<Queue>,
     /// The queue's driver, which runs until the server is dropped.
     driver: Option<std::thread::JoinHandle<()>>,
@@ -180,8 +156,8 @@ struct Sdk {
 
 impl BuildServer {
     /// Opens a server over its configuration: loads the installed packages
-    /// from the package root, reads the toolchains, opens the store and starts
-    /// the compile queue's driver, which runs until the server is dropped.
+    /// from the package root, opens the store and starts the compile queue's
+    /// driver, which runs until the server is dropped.
     pub fn open(config: &ServerConfig) -> Result<BuildServer> {
         let package_root = match config.upstream {
             None => Some(crate::store::hold(&config.package_root)?),
@@ -213,10 +189,8 @@ impl BuildServer {
             }
         }
         let store = Arc::new(Store::open(roots)?);
-        let toolchains = Arc::new(Toolchains::discover(config.source.as_deref()));
         let queue = Queue::new(
             Arc::clone(&store),
-            Arc::clone(&toolchains),
             config.limits,
             Cache::new(config.cache.clone()),
         );
@@ -229,8 +203,6 @@ impl BuildServer {
             upstream: config.upstream.clone(),
             packages: RwLock::new(packages),
             store,
-            toolchains,
-            targets: config.targets.clone(),
             queue,
             driver: Some(driver),
             source: config.source.clone(),
@@ -371,20 +343,13 @@ impl BuildServer {
                 })?)
             }
             wire::request::Request::Prepare(prepare) => {
-                let request = prepare_request(prepare)?;
-                let mut sender = ProgressSender::new(connection);
-                let prepared = self.prepare(&request, &mut |progress| {
-                    sender.progress(progress);
-                })?;
-                sender.check()?;
+                let prepared = self.prepare(&prepare_request(prepare)?)?;
                 let prepared = wire::PrepareResponse {
                     packages: prepared
                         .into_iter()
-                        .map(|(slot, package)| wire::SlotPackage {
-                            op: slot.op,
-                            key: slot.key,
+                        .map(|(op, package)| wire::SlotPackage {
+                            op,
                             package: Some((&package).into()),
-                            part: slot.part.unwrap_or_default(),
                         })
                         .collect(),
                 };
@@ -423,10 +388,7 @@ impl BuildServer {
                 let response = wire::ServerMessage {
                     message: Some(wire::server_message::Message::Resolved(
                         wire::ResolveResponse {
-                            form: wire::ModuleForm::from(module.form) as i32,
                             files,
-                            entries: module.entries.into_iter().collect(),
-                            metadata: module.metadata.unwrap_or_default(),
                             interface_version: module.interface.newest(),
                             interface_oldest: module.interface.oldest(),
                             commit: module.origin.commit,
@@ -439,59 +401,6 @@ impl BuildServer {
                     descriptors.iter().map(std::os::fd::AsFd::as_fd).collect();
                 connection.send_with(&response, &borrowed)?;
                 Ok(connection.flush()?)
-            }
-            wire::request::Request::Cover(cover) => {
-                let pins = cover
-                    .pins
-                    .into_iter()
-                    .map(|pin| {
-                        let pinned = proto::module::Pin {
-                            backend: pin.backend,
-                            revision: (pin.revision != 0).then_some(pin.revision),
-                        };
-                        (pin.key, pinned)
-                    })
-                    .collect();
-                let coverage = self.cover(&protocol::CoverRequest {
-                    op: cover.op,
-                    targets: cover.targets.into_iter().map(Target::new).collect(),
-                    keys: cover.keys,
-                    interface_version: (cover.interface_version != 0)
-                        .then_some(cover.interface_version),
-                    pins,
-                    fixed: cover
-                        .fixed
-                        .into_iter()
-                        .map(|fixed| (fixed.backend, fixed.revision))
-                        .collect(),
-                })?;
-                let coverage = wire::Coverage {
-                    covered: coverage
-                        .covered
-                        .into_iter()
-                        .map(|(package, keys)| wire::PackageKeys {
-                            package: Some(wire::Package {
-                                op: package.op,
-                                backend: package.backend,
-                                revision: package.revision,
-                            }),
-                            keys,
-                        })
-                        .collect(),
-                    uncovered: coverage.uncovered,
-                    candidates: coverage
-                        .candidates
-                        .into_iter()
-                        .map(|package| wire::Package {
-                            op: package.op,
-                            backend: package.backend,
-                            revision: package.revision,
-                        })
-                        .collect(),
-                };
-                Ok(connection.deliver(&wire::ServerMessage {
-                    message: Some(wire::server_message::Message::Coverage(coverage)),
-                })?)
             }
             wire::request::Request::List(_) => {
                 let listing = wire::ListResponse {
@@ -510,7 +419,6 @@ impl BuildServer {
                                 .map(|module| wire::ModuleEntry {
                                     target: module.target.to_string(),
                                     descriptor: module.descriptor,
-                                    form: wire::ModuleForm::from(module.form) as i32,
                                     interface_version: module.interface.newest(),
                                     interface_oldest: module.interface.oldest(),
                                 })
@@ -529,11 +437,11 @@ impl BuildServer {
     /// 6.3).
     ///
     /// Only the upstream Build Server installs; every other one refuses and
-    /// names the upstream. A revision fixes the package's sources, tuning data
-    /// and toolchain versions, so an installed revision is never overwritten:
-    /// each installation of the same operator and backend is the next
-    /// revision (design section 5.1), numbered after every revision directory
-    /// the package root holds.
+    /// names the upstream. A revision fixes the package's workspace and
+    /// toolchain release, so an installed revision is never overwritten: each
+    /// installation of the same interface and backend is the next revision
+    /// (design section 5.1), numbered after every revision directory the
+    /// package root holds.
     ///
     /// The revision records its build inputs ([`Inputs`]): the digest of the
     /// package's files and this host's identity of the toolchain that builds
@@ -546,18 +454,15 @@ impl BuildServer {
             package: directory.to_path_buf(),
             source: Box::new(source),
         })?;
-        // A cargo package's toolchain is the one its workspace's
-        // `rust-toolchain.toml` selects, which cargo finds from the package's
-        // own directory.
-        let toolchain = self
-            .toolchains
-            .identity(manifest.toolchain.kind, directory)?;
-        let files = crate::snapshot::package_files(directory, &manifest)?;
+        // The toolchain is the one the workspace's `rust-toolchain.toml`
+        // selects, which cargo finds from the package's own directory.
+        let toolchain = crate::toolchain::identity(directory)?;
+        let files = crate::snapshot::package_files(directory)?;
         let inputs = Inputs {
             package: crate::snapshot::files_digest(&files)?,
             toolchain,
         };
-        let origin = Origin::of(&crate::snapshot::source_root(directory, &manifest)?);
+        let origin = Origin::of(&crate::snapshot::source_root(directory)?);
         self.install_files(manifest, &files, inputs, origin)
     }
 
@@ -718,9 +623,7 @@ impl BuildServer {
         );
         let inputs = Inputs {
             package: crate::snapshot::files_digest(&snapshot)?,
-            toolchain: self
-                .toolchains
-                .identity(manifest.toolchain.kind, &crate_root)?,
+            toolchain: crate::toolchain::identity(&crate_root)?,
         };
 
         let latest = {
@@ -854,14 +757,12 @@ impl BuildServer {
             revision,
         );
         install_package(files, &root, &inputs, &origin)?;
-        // The source compiles the installed copy, not the tree the install
-        // named: a downstream server's package root is a read-only mount of the
+        // A build compiles the installed copy, not the tree the install named:
+        // a downstream server's package root is a read-only mount of the
         // upstream's, and the publisher's directory need not exist there.
-        let source = manifest.source(&root);
         let package = Arc::new(Package {
             manifest,
             root,
-            source,
             inputs,
             origin,
         });
@@ -893,11 +794,7 @@ impl BuildServer {
         let Some(installed) = self.installed(directory)? else {
             return self.install(directory);
         };
-        let manifest = Manifest::load(directory).map_err(|source| Error::Manifest {
-            package: directory.to_path_buf(),
-            source: Box::new(source),
-        })?;
-        let origin = Origin::of(&crate::snapshot::source_root(directory, &manifest)?);
+        let origin = Origin::of(&crate::snapshot::source_root(directory)?);
         if origin.clean {
             self.adopt_origin(&installed, origin)?;
         }
@@ -926,7 +823,6 @@ impl BuildServer {
         let adopted = Arc::new(Package {
             manifest: package.manifest.clone(),
             root: package.root.clone(),
-            source: package.manifest.source(&package.root),
             inputs: package.inputs.clone(),
             origin,
         });
@@ -956,9 +852,8 @@ impl BuildServer {
                     revision = package.revision,
                     "a package of the source tree is installed"
                 ),
-                Err(Error::Toolchain { kind, message }) => tracing::warn!(
+                Err(Error::Toolchain { message }) => tracing::warn!(
                     package = %directory.display(),
-                    toolchain = %kind,
                     "a package of the source tree is not installed, for this host lacks its \
                      toolchain: {message}"
                 ),
@@ -972,10 +867,9 @@ impl BuildServer {
     /// revision was installed from the same build inputs, and `None` otherwise.
     ///
     /// A revision fixes what its modules are built from (design section 5.1):
-    /// the package's files, and the toolchain with its compile driver and pins.
-    /// Its record of them ([`Inputs`]) is compared with the directory's files
-    /// and this host's toolchain as they are now, so a changed kernel source,
-    /// driver, pin or toolchain is a new revision. Only the latest revision is
+    /// the package's files and the toolchain. Its record of them ([`Inputs`])
+    /// is compared with the directory's files and this host's toolchain as
+    /// they are now, so a changed source or toolchain is a new revision. Only the latest revision is
     /// compared, because it is the one `prepare` selects by backend: modules
     /// built under an older revision with the same inputs are not the ones a
     /// later `prepare` would reach.
@@ -1003,10 +897,10 @@ impl BuildServer {
         let Some((revision, package)) = latest else {
             return Ok(None);
         };
-        let Ok(toolchain) = self.toolchains.identity(package.toolchain(), directory) else {
+        let Ok(toolchain) = crate::toolchain::identity(directory) else {
             return Ok(None);
         };
-        if Inputs::of(directory, &manifest, toolchain)? != package.inputs {
+        if Inputs::of(directory, toolchain)? != package.inputs {
             return Ok(None);
         }
         Ok(Some(protocol::Package {
@@ -1016,142 +910,31 @@ impl BuildServer {
         }))
     }
 
-    /// Selects the package revisions of an epoch's operators and commits every module
-    /// their descriptors need that the store misses (design section 6.3).
+    /// Selects the package revision each request names (design section
+    /// 6.3), and returns each requested interface with it, its manifest's
+    /// parameter defaults filled in under the arguments the request gives.
+    /// Nothing is built: a module is built when it is first resolved.
     ///
-    /// Each build is reported through `progress` as it is queued and as it
-    /// ends; the call returns each requested slot with the package revision
-    /// selected for it once every module is committed, and fails with the
-    /// first build that failed.
-    pub fn prepare(
-        &self,
-        request: &PrepareRequest,
-        progress: &mut dyn FnMut(Progress),
-    ) -> Result<Vec<(ModuleSlot, PackageRevision)>> {
-        let mut chosen = Vec::with_capacity(request.packages.len());
-        for entry in &request.packages {
-            let revision = self.select(&entry.slot.op, &entry.selector)?;
-            chosen.push((entry.slot.clone(), revision));
-        }
-
-        // Asking for the descriptors of a slot no package revision fills would
-        // silently leave the epoch without its modules; it is the request's
-        // inconsistency, not a missing build.
-        for descriptors in &request.descriptors {
-            if !chosen.iter().any(|(slot, _)| *slot == descriptors.slot) {
-                return Err(Error::Protocol(format!(
-                    "prepare asks for the descriptors of {:?} and no package fills that slot",
-                    descriptors.slot
-                )));
-            }
-        }
-
-        let mut builds: Vec<(ModulePath, Receiver<BuildState>)> = Vec::new();
-        let mut failures: Vec<Error> = Vec::new();
-        for (slot, revision) in &chosen {
-            let package = self.package(&slot.op, revision)?;
-            // A slot's package revision builds the keys named for that slot alone: two
-            // slots of one operator, one per pinned key or per part, hold disjoint
-            // keys, and a package is never asked for another slot's.
-            let mut keys = Vec::new();
-            for descriptors in request
-                .descriptors
-                .iter()
-                .filter(|descriptors| descriptors.slot == *slot)
-            {
-                for key in &descriptors.keys {
-                    if !keys.contains(key) {
-                        keys.push(key.clone());
-                    }
-                }
-            }
-            for key in keys {
-                if !package.manifest.covers(&key) {
-                    return Err(Error::UnsupportedDescriptor {
-                        op: slot.op.clone(),
-                        backend: revision.backend.clone(),
-                        revision: revision.revision,
-                        descriptor: key,
-                    });
-                }
-                for target in self.targets(&package, &request.targets)? {
-                    let path = ModulePath::new(
-                        slot.op.clone(),
-                        revision.backend.clone(),
-                        revision.revision,
-                        package.inputs.digest(),
-                        target.to_string(),
-                        key.clone(),
-                    )?;
-                    if self.store.contains(&path) {
-                        progress(Progress {
-                            path,
-                            state: BuildState::Committed,
-                            detail: String::new(),
-                        });
-                        continue;
-                    }
-                    if let Some(BuildState::Failed(detail)) = self.queue.state(&path) {
-                        // A build that failed stays failed: `prepare` reports
-                        // it and does not retry it, so a broken package cannot
-                        // spin.
-                        progress(Progress {
-                            path: path.clone(),
-                            state: BuildState::Failed(detail.clone()),
-                            detail: detail.clone(),
-                        });
-                        failures.push(Error::Build {
-                            op: path.op.clone(),
-                            backend: path.backend.clone(),
-                            revision: path.revision,
-                            target: path.target.clone(),
-                            descriptor: path.descriptor.clone(),
-                            message: detail,
-                        });
-                        continue;
-                    }
-                    let receiver =
-                        self.queue
-                            .submit(Arc::clone(&package), &path, Urgency::Background);
-                    builds.push((path, receiver));
-                }
-            }
-        }
-
-        for (path, receiver) in builds {
-            let state = receiver.recv().unwrap_or(BuildState::Failed(
-                "the build's queue ended without a response".into(),
-            ));
-            progress(Progress {
-                path: path.clone(),
-                state: state.clone(),
-                detail: match &state {
-                    BuildState::Failed(detail) => detail.clone(),
-                    _ => String::new(),
-                },
-            });
-            if let BuildState::Failed(detail) = state {
-                failures.push(Error::Build {
-                    op: path.op.clone(),
-                    backend: path.backend.clone(),
-                    revision: path.revision,
-                    target: path.target.clone(),
-                    descriptor: path.descriptor.clone(),
-                    message: detail,
-                });
-            }
-        }
-        if let Some(failure) = failures.into_iter().next() {
-            return Err(failure);
-        }
-        Ok(chosen)
+    /// # Errors
+    ///
+    /// Fails when a request names a backend with no installed revision, or a
+    /// revision that is not installed.
+    pub fn prepare(&self, requests: &[PackageRequest]) -> Result<Vec<(String, PackageRevision)>> {
+        requests
+            .iter()
+            .map(|request| {
+                Ok((
+                    request.op.clone(),
+                    self.select(&request.op, &request.selector)?,
+                ))
+            })
+            .collect()
     }
 
     /// Resolves one module, building it first when the store misses it
-    /// (design section 6.3).
-    ///
-    /// A missing module is `Waiting` work, ahead of every `Background` build
-    /// queued for `prepare`, and the call returns after it is committed.
+    /// (design section 6.3): a package's one module, [`SINGLE_KEY`] for
+    /// [`Target::wasm`]. The call returns after a missing module is
+    /// committed.
     pub fn resolve(
         &self,
         op: &str,
@@ -1161,31 +944,17 @@ impl BuildServer {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Module> {
         let package = self.package(op, revision)?;
-        if !package.manifest.builds_for(target.as_str()) {
+        if *target != Target::wasm() || descriptor != SINGLE_KEY {
             return Err(Error::Build {
                 op: op.to_owned(),
                 backend: revision.backend.clone(),
                 revision: revision.revision,
                 target: target.to_string(),
                 descriptor: descriptor.to_owned(),
-                message: match &package.manifest.kernel {
-                    Some(kernel) => format!(
-                        "the package requires {:?} of a target, which {target} does not meet",
-                        crate::target::named(&kernel.requires)
-                    ),
-                    None => format!(
-                        "the package builds for {} alone",
-                        package.manifest.single_target()
-                    ),
-                },
-            });
-        }
-        if !package.manifest.covers(descriptor) {
-            return Err(Error::UnsupportedDescriptor {
-                op: op.to_owned(),
-                backend: revision.backend.clone(),
-                revision: revision.revision,
-                descriptor: descriptor.to_owned(),
+                message: format!(
+                    "the package builds one module, {SINGLE_KEY} for {}",
+                    Target::wasm()
+                ),
             });
         }
         let path = ModulePath::new(
@@ -1211,9 +980,7 @@ impl BuildServer {
                     message: detail,
                 });
             }
-            let receiver = self
-                .queue
-                .submit(Arc::clone(&package), &path, Urgency::Waiting);
+            let receiver = self.queue.submit(Arc::clone(&package), &path);
             let state = receiver.recv().unwrap_or(BuildState::Failed(
                 "the build's queue ended without a response".into(),
             ));
@@ -1255,21 +1022,9 @@ impl BuildServer {
                 path,
             });
         }
-        let directory = self.store.find(&path).ok_or_else(|| Error::Build {
-            op: path.op.clone(),
-            backend: path.backend.clone(),
-            revision: path.revision,
-            target: path.target.clone(),
-            descriptor: path.descriptor.clone(),
-            message: "the module left the store while it was resolved".into(),
-        })?;
-        let entries = crate::source::entries(&package.manifest, &directory)?;
         Ok(Module {
             origin: package.origin.clone(),
-            form: package.manifest.module.form,
             files: module_files,
-            metadata: package.manifest.module.metadata_name(&path.descriptor),
-            entries,
             // The record written with the module when it was built: every
             // committed module states the interface versions it was built for.
             interface: self.store.interface(&path).ok_or_else(|| Error::Build {
@@ -1297,13 +1052,12 @@ impl BuildServer {
             let key = (path.op.clone(), path.backend.clone(), path.revision);
             // A module under the revision's number and other inputs was built
             // by another installation, and is not this revision's.
-            let Some(package) = packages
+            if packages
                 .get(&key)
-                .filter(|package| package.inputs.digest() == path.inputs)
-            else {
+                .is_none_or(|package| package.inputs.digest() != path.inputs)
+            {
                 continue;
-            };
-            let form = package.manifest.module.form;
+            }
             let Some(modules) = listed.get_mut(&key) else {
                 continue;
             };
@@ -1314,7 +1068,6 @@ impl BuildServer {
             modules.push(protocol::ModuleEntry {
                 target: Target::new(path.target),
                 descriptor: path.descriptor,
-                form,
                 interface,
             });
         }
@@ -1339,242 +1092,7 @@ impl BuildServer {
             .collect())
     }
 
-    /// Selects the installed package of each of an operator's descriptor keys:
-    /// the one rule by which a key's package revision is chosen (design section 6.3).
-    ///
-    /// The candidates are the packages a module set fixed for the operator,
-    /// when the request states them, and otherwise each backend's latest
-    /// installed revision, or the revision a pin states; of those, the ones
-    /// that build for every requested target. A request that states the
-    /// version of the operator's interface it launches considers only the
-    /// revisions that implement it (the manifest's `interface_version`): a
-    /// backend's latest revision is its latest of that version, and a backend
-    /// installed at other versions alone is no candidate, since the requester
-    /// refuses the modules of any other version. The response lists them in
-    /// selection order, which is what the daemon fixes a module set from: the
-    /// manifest's `priority`, highest first, then the backend whose name sorts
-    /// first. A key the request pins (the deployment's `[kernels]` table, by the
-    /// key's exact text) goes to its pinned backend; every other key goes to the
-    /// first candidate in selection order whose manifest covers it. A key no
-    /// candidate covers is returned in `uncovered`. Nothing is built, and the
-    /// response does not depend on what the store has built: every host
-    /// selects alike.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the request pins or fixes a revision of a backend that is
-    /// not installed, or one of another interface version than it states, pins
-    /// a backend installed at no revision of that version, or pins a key to a
-    /// backend that is no candidate for the targets or does not cover the key.
-    pub fn cover(&self, request: &protocol::CoverRequest) -> Result<protocol::Coverage> {
-        let packages = self
-            .packages
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        // The revision a pin states of each backend. One backend serves an operator at one
-        // revision, so its pins state one, and its unpinned keys are selected at it too.
-        let mut pinned: BTreeMap<&str, Option<u32>> = BTreeMap::new();
-        for (key, pin) in &request.pins {
-            let held = *pinned.entry(pin.backend.as_str()).or_insert(pin.revision);
-            if held != pin.revision {
-                return Err(Error::Refused {
-                    reason: format!(
-                        "{} key {key} pins {pin}, and another key pins {} at another revision: \
-                         one backend serves an operator at one revision",
-                        request.op, pin.backend
-                    ),
-                    upstream: None,
-                });
-            }
-        }
-
-        // Whether the requester loads a package's modules: the package implements the version of
-        // the operator's interface the request launches. A package whose manifest states no
-        // version (a program) is checked by its loader alone.
-        let loadable = |package: &Package| match (
-            request.interface_version,
-            package.manifest.interface_version,
-        ) {
-            (Some(launched), Some(implemented)) => implemented.get() == launched,
-            _ => true,
-        };
-        // The backends with a revision of another version: a pin of one that has no revision of
-        // the request's version is refused as such, rather than as uninstalled.
-        let mut other_versions: std::collections::BTreeSet<&str> = Default::default();
-
-        // Each backend's revision: the one a module set fixed, when the
-        // request states them, and otherwise the one a pin states, else the
-        // latest installed of the version the request launches.
-        let mut revisions: BTreeMap<&str, (u32, &Arc<Package>)> = BTreeMap::new();
-        for ((op, backend, revision), package) in packages.iter() {
-            if *op != request.op {
-                continue;
-            }
-            let stated = if request.fixed.is_empty() {
-                pinned.get(backend.as_str()).copied().flatten()
-            } else {
-                // A package the set does not hold is no candidate at all.
-                match request.fixed.iter().find(|(fixed, _)| fixed == backend) {
-                    Some((_, fixed)) => Some(*fixed),
-                    None => continue,
-                }
-            };
-            if stated.is_some_and(|stated| stated != *revision) {
-                continue;
-            }
-            if !loadable(package) {
-                // A revision the request names is refused, naming both versions; any other one
-                // is no candidate.
-                if let (Some(launched), Some(implemented)) = (
-                    request.interface_version.filter(|_| stated.is_some()),
-                    package.manifest.interface_version,
-                ) {
-                    return Err(Error::Refused {
-                        reason: format!(
-                            "{op} package {backend} revision {revision} implements version \
-                             {implemented} of the operator's interface, and the request launches \
-                             version {launched}"
-                        ),
-                        upstream: None,
-                    });
-                }
-                other_versions.insert(backend.as_str());
-                continue;
-            }
-            let held = revisions
-                .entry(backend.as_str())
-                .or_insert((*revision, package));
-            if *revision > held.0 {
-                *held = (*revision, package);
-            }
-        }
-        let stated = pinned
-            .iter()
-            .filter(|_| request.fixed.is_empty())
-            .filter_map(|(backend, revision)| Some(((*backend).to_owned(), (*revision)?)))
-            .chain(request.fixed.iter().cloned());
-        for (backend, revision) in stated {
-            if !revisions.contains_key(backend.as_str()) {
-                return Err(Error::UnknownRevision {
-                    op: request.op.clone(),
-                    backend,
-                    revision,
-                });
-            }
-        }
-        for backend in pinned.keys() {
-            if revisions.contains_key(backend) {
-                continue;
-            }
-            if let Some(launched) = request
-                .interface_version
-                .filter(|_| other_versions.contains(backend))
-            {
-                return Err(Error::Refused {
-                    reason: format!(
-                        "{} package {backend} is installed at no revision that implements version \
-                         {launched} of the operator's interface, the version the request launches",
-                        request.op
-                    ),
-                    upstream: None,
-                });
-            }
-            return Err(Error::NotInstalled {
-                op: request.op.clone(),
-                backend: (*backend).to_owned(),
-            });
-        }
-        let mut candidates: Vec<(&str, u32, &Arc<Package>)> = revisions
-            .into_iter()
-            .filter(|(_, (_, package))| {
-                request
-                    .targets
-                    .iter()
-                    .all(|target| package.manifest.builds_for(target.as_str()))
-            })
-            .map(|(backend, (revision, package))| (backend, revision, package))
-            .collect();
-        candidates.sort_by(|left, right| {
-            right
-                .2
-                .manifest
-                .priority
-                .cmp(&left.2.manifest.priority)
-                .then_with(|| left.0.cmp(right.0))
-        });
-
-        // The keys selected for each candidate, index for index.
-        let mut chosen: Vec<Vec<String>> = vec![Vec::new(); candidates.len()];
-        let mut uncovered: Vec<String> = Vec::new();
-        let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for key in &request.keys {
-            if !seen.insert(key.as_str()) {
-                continue;
-            }
-            let covering = |index: &usize| candidates[*index].2.manifest.covers(key);
-            if let Some(pin) = request.pins.get(key) {
-                // A pinned key is the pin's alone: a backend that cannot build it for these
-                // targets refuses the selection rather than handing the key to another.
-                let index = candidates
-                    .iter()
-                    .position(|(backend, _, _)| *backend == pin.backend)
-                    .ok_or_else(|| Error::Refused {
-                        reason: format!(
-                            "{} key {key} is pinned to {}, which builds for none of the targets \
-                             {:?}",
-                            request.op, pin.backend, request.targets
-                        ),
-                        upstream: None,
-                    })?;
-                if !covering(&index) {
-                    return Err(Error::UnsupportedDescriptor {
-                        op: request.op.clone(),
-                        backend: pin.backend.clone(),
-                        revision: candidates[index].1,
-                        descriptor: key.clone(),
-                    });
-                }
-                chosen[index].push(key.clone());
-                continue;
-            }
-            match (0..candidates.len()).find(covering) {
-                Some(index) => chosen[index].push(key.clone()),
-                None => uncovered.push(key.clone()),
-            }
-        }
-
-        let selected = candidates
-            .iter()
-            .map(|(backend, revision, _)| protocol::Package {
-                op: request.op.clone(),
-                backend: (*backend).to_owned(),
-                revision: *revision,
-            })
-            .collect();
-        let covered = candidates
-            .iter()
-            .zip(chosen)
-            .filter(|(_, keys)| !keys.is_empty())
-            .map(|((backend, revision, _), keys)| {
-                (
-                    protocol::Package {
-                        op: request.op.clone(),
-                        backend: (*backend).to_owned(),
-                        revision: *revision,
-                    },
-                    keys,
-                )
-            })
-            .collect();
-        Ok(protocol::Coverage {
-            covered,
-            uncovered,
-            candidates: selected,
-        })
-    }
-
-    /// The package revision a `prepare` names for an operator, with the package's
+    /// The package revision a `prepare` names for an interface, with the package's
     /// parameter defaults filled in for every argument the request leaves out
     /// (design section 5.2): what the daemon records is the package revision the
     /// package will run, not a partial one.
@@ -1634,72 +1152,6 @@ impl BuildServer {
                 revision: revision.revision,
             })
     }
-
-    /// The targets a package is built for: those the request names, checked
-    /// against this host, or every target of the host that the package
-    /// supports (design section 5.3). A scheduling policy is built once, for
-    /// wasm32, whatever the host's GPUs are.
-    fn targets(&self, package: &Package, requested: &[Target]) -> Result<Vec<Target>> {
-        let Some(kernel) = &package.manifest.kernel else {
-            // A package of one module, a program, has one target, whatever the
-            // host's GPUs are: wasm32.
-            // The targets a request names are its kernel packages', so they
-            // do not select among this package's.
-            return Ok(vec![package.manifest.single_target()]);
-        };
-        let refused = |target: String, message: String| Error::Build {
-            op: package.manifest.op.clone(),
-            backend: package.manifest.backend.clone(),
-            revision: 0,
-            target,
-            descriptor: String::new(),
-            message,
-        };
-        for target in requested {
-            if !self.targets.contains(target) {
-                return Err(refused(
-                    target.to_string(),
-                    format!(
-                        "this host builds for {:?} and not for {target}",
-                        self.targets
-                    ),
-                ));
-            }
-        }
-        let wanted = if requested.is_empty() {
-            &self.targets
-        } else {
-            requested
-        };
-        let mut selected = Vec::new();
-        for target in wanted {
-            if package.manifest.builds_for(target.as_str()) {
-                selected.push(target.clone());
-            } else if !requested.is_empty() {
-                // A target the epoch names and the package cannot build for
-                // is a missing module the daemon must be told about, not a
-                // target to skip.
-                return Err(refused(
-                    target.to_string(),
-                    format!(
-                        "the package requires {:?} of a target",
-                        crate::target::named(&kernel.requires)
-                    ),
-                ));
-            }
-        }
-        if selected.is_empty() {
-            return Err(refused(
-                String::new(),
-                format!(
-                    "the package requires {:?} of a target, and this host builds for {:?}",
-                    crate::target::named(&kernel.requires),
-                    self.targets
-                ),
-            ));
-        }
-        Ok(selected)
-    }
 }
 
 impl Drop for BuildServer {
@@ -1716,11 +1168,9 @@ impl Drop for BuildServer {
 /// The queue's side of a build: what is being built, and who waits for it.
 struct Queue {
     store: Arc<Store>,
-    toolchains: Arc<Toolchains>,
     cache: Cache,
     /// The compiler processes each build may run, the queue's job limit.
     jobs: usize,
-    peaks: crate::toolchain::PeakMemory,
     state: Mutex<QueueState>,
     wake: Condvar,
 }
@@ -1737,18 +1187,11 @@ struct QueueState {
 }
 
 impl Queue {
-    fn new(
-        store: Arc<Store>,
-        toolchains: Arc<Toolchains>,
-        limits: Limits,
-        cache: Cache,
-    ) -> Arc<Queue> {
+    fn new(store: Arc<Store>, limits: Limits, cache: Cache) -> Arc<Queue> {
         Arc::new(Queue {
             store,
-            toolchains,
             cache,
             jobs: limits.max_jobs,
-            peaks: limits.peaks,
             state: Mutex::new(QueueState {
                 builder: Builder::new(limits),
                 packages: HashMap::new(),
@@ -1761,13 +1204,8 @@ impl Queue {
     }
 
     /// Submits a build for a module path, or joins the one queued or running
-    /// for it and raises its urgency. Returns when the build ends.
-    fn submit(
-        &self,
-        package: Arc<Package>,
-        path: &ModulePath,
-        urgency: Urgency,
-    ) -> Receiver<BuildState> {
+    /// for it. The receiver is told when the build ends.
+    fn submit(&self, package: Arc<Package>, path: &ModulePath) -> Receiver<BuildState> {
         let (sender, receiver) = mpsc::channel();
         let mut state = self.lock();
         if self.store.contains(path)
@@ -1778,7 +1216,7 @@ impl Queue {
         }
         let waiter = state.next_waiter;
         state.next_waiter += 1;
-        state.builder.submit(path, urgency, waiter);
+        state.builder.submit(path, waiter);
         state.waiters.insert(waiter, sender);
         state.packages.entry(path.clone()).or_insert(package);
         drop(state);
@@ -1827,11 +1265,7 @@ impl Queue {
             let QueueState {
                 builder, packages, ..
             } = &mut *state;
-            let started = builder.start(available, |build| {
-                packages
-                    .get(&build.path)
-                    .map_or(0, |package| self.peaks.of(package.toolchain()))
-            });
+            let started = builder.start(available);
             if started.is_empty() {
                 // A running build's end frees what it reserved and wakes the
                 // driver; with none running, only the host's other processes
@@ -1913,17 +1347,12 @@ impl Queue {
 
     /// Compiles one module into the store.
     fn compile(&self, package: &Package, path: &ModulePath) -> Result<()> {
-        let kind = package.toolchain();
         let workspace = Workspace::new(&self.cache)?;
-        let target = Target::new(path.target.clone());
-        let directory = package.toolchain_directory();
         // A module is stored under the inputs its revision recorded, so only
-        // the toolchain and compile driver the revision was installed with may
-        // build it.
-        let identity = self.toolchains.identity(kind, &directory)?;
+        // the toolchain the revision was installed with may build it.
+        let identity = crate::toolchain::identity(&package.toolchain_directory())?;
         if identity != package.inputs.toolchain {
             return Err(Error::Toolchain {
-                kind,
                 message: format!(
                     "the package {} {} revision {} was installed for {} and this host builds \
                      with {identity}: install the package again",
@@ -1934,39 +1363,13 @@ impl Queue {
                 ),
             });
         }
-        self.toolchains.check_packages(
-            &package.manifest.op,
-            &package.manifest.backend,
-            &package.manifest.toolchain,
-        )?;
-        let built = package.source.build(&crate::source::Build {
-            op: &path.op,
-            key: &path.descriptor,
-            target: &target,
-            toolchains: &self.toolchains,
-            cache: &self.cache,
-            jobs: self.jobs,
-            workspace: &workspace,
-        })?;
-        if built.is_empty() {
-            return Err(Error::Build {
-                op: path.op.clone(),
-                backend: path.backend.clone(),
-                revision: path.revision,
-                target: path.target.clone(),
-                descriptor: path.descriptor.clone(),
-                message: "the build wrote no file".into(),
-            });
-        }
-        let interface = crate::source::stated_interface(&package.manifest, workspace.path())
-            .map_err(|message| Error::Build {
-                op: path.op.clone(),
-                backend: path.backend.clone(),
-                revision: path.revision,
-                target: path.target.clone(),
-                descriptor: path.descriptor.clone(),
-                message,
+        let built = crate::source::build(&package.root, &self.cache, self.jobs, &workspace)
+            .map_err(|error| match error {
+                Error::Build { message, .. } => failed(path, message),
+                other => other,
             })?;
+        let interface = crate::source::stated_interface(workspace.path())
+            .map_err(|message| failed(path, message))?;
         self.store
             .publish(path, workspace.path(), &built, interface)?;
         Ok(())
@@ -2026,6 +1429,18 @@ impl<'a> ProgressSender<'a> {
     }
 }
 
+/// The failure of the build of the module at `path`, for `message`.
+fn failed(path: &ModulePath, message: String) -> Error {
+    Error::Build {
+        op: path.op.clone(),
+        backend: path.backend.clone(),
+        revision: path.revision,
+        target: path.target.clone(),
+        descriptor: path.descriptor.clone(),
+        message,
+    }
+}
+
 /// The error a client is told about a failed request.
 fn refusal(error: &Error) -> wire::Refusal {
     match error {
@@ -2052,12 +1467,12 @@ pub fn program_backend(directory: &str) -> String {
 }
 
 /// The `package.toml` of a policy package's program crate installed as
-/// `backend`: a wasm source of the program interface, whose module states its
+/// `backend`: a package of the program interface, whose module states its
 /// kind and interface version itself.
 fn program_manifest(backend: &str) -> String {
     format!(
         "# A policy package's program crate, as the Build Server installed it.\n\
-         op = \"{PROGRAM}\"\nbackend = \"{backend}\"\n\n[source]\nkind = \"wasm\"\n"
+         op = \"{PROGRAM}\"\nbackend = \"{backend}\"\n"
     )
 }
 
@@ -2097,13 +1512,11 @@ fn load_packages(root: &Path) -> Result<BTreeMap<(String, String, u32), Arc<Pack
                 // the modules it builds.
                 let inputs = Inputs::read(&revision)?;
                 let origin = Origin::read(&revision)?;
-                let source = manifest.source(&revision);
                 packages.insert(
                     (op_name.clone(), backend_name.clone(), number),
                     Arc::new(Package {
                         manifest,
                         root: revision.clone(),
-                        source,
                         inputs,
                         origin,
                     }),
@@ -2121,7 +1534,6 @@ fn load_packages(root: &Path) -> Result<BTreeMap<(String, String, u32), Arc<Pack
 ///
 /// A symbolic link is copied as what it names: an installed revision holds
 /// every byte it builds from, so a source several packages share in the tree
-/// (an operator's ABI header, one convolution source behind three operators)
 /// is one file there and a file of each package's revision.
 fn install_package(
     files: &[(String, PathBuf)],
@@ -2144,12 +1556,11 @@ fn install_package(
     Ok(())
 }
 
-/// The descriptors a `prepare` asks for, as the server's request.
-fn prepare_request(message: wire::Prepare) -> Result<PrepareRequest> {
+/// The package requests a `prepare` names, as the server's.
+fn prepare_request(message: wire::Prepare) -> Result<Vec<PackageRequest>> {
     let mut packages = Vec::with_capacity(message.packages.len());
-    for revision in message.packages {
-        let slot = protocol::slot_of(revision.op, revision.key, revision.part);
-        let selector = match revision.selector {
+    for request in message.packages {
+        let selector = match request.selector {
             Some(wire::package_request::Selector::Backend(backend)) => Selector::Latest {
                 backend: backend.backend,
                 arguments: arguments(&backend.arguments)?,
@@ -2163,20 +1574,12 @@ fn prepare_request(message: wire::Prepare) -> Result<PrepareRequest> {
                 ));
             }
         };
-        packages.push(crate::protocol::PackageRequest { slot, selector });
-    }
-    let mut descriptors = Vec::with_capacity(message.descriptors.len());
-    for entry in message.descriptors {
-        descriptors.push(Descriptors {
-            slot: protocol::slot_of(entry.op, entry.key, entry.part),
-            keys: entry.keys,
+        packages.push(PackageRequest {
+            op: request.op,
+            selector,
         });
     }
-    Ok(PrepareRequest {
-        targets: message.targets.into_iter().map(Target::new).collect(),
-        packages,
-        descriptors,
-    })
+    Ok(packages)
 }
 
 /// A package revision's arguments, which travel as a TOML table.

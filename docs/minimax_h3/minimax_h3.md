@@ -19,7 +19,7 @@ apt-get install -y build-essential python3.12-dev pkg-config cmake git curl ca-c
 rustup toolchain install
 ```
 
-`rustup toolchain install` installs the Rust release `rust-toolchain.toml` pins. `uv run uniserve serve PACKAGE` from the repository root builds the `uniserve` executable the first time and serves the package, whose `build_config = { source = "." }` names the repository as the source tree of the host's Build Server. The host's Build Server, which the daemon starts, creates its own environment from the source tree with uv, the locked compilers of the kernel packages (Triton, the CuTe DSL, FlashInfer and FlashAttention-4), and installs the tree's packages. It compiles a kernel the first time a deployment asks for it, for the target GPU, with that environment and the CUDA toolkit NVIDIA's packages register with pkg-config.
+`rustup toolchain install` installs the Rust release `rust-toolchain.toml` pins. `uv run uniserve serve PACKAGE` from the repository root builds the `uniserve` executable the first time and serves the package, whose `build_config = { source = "." }` names the repository as the source tree of the host's Build Server. The host's Build Server, which the daemon starts, installs the tree's programs. A kernel compiles through the compile cache the first time an engine's forward reaches it, for the target GPU, with the cache's locked environment of compilers (Triton, the CuTe DSL, FlashInfer and FlashAttention-4, [its README](../../crates/compile/python/README.md)) and the CUDA toolkit NVIDIA's packages register with pkg-config.
 
 ## Checkpoints
 

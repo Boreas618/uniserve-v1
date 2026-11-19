@@ -1,10 +1,9 @@
-//! What a deployment executes and owns, as its observation rows state it: the module sets its
-//! epochs run, the GPUs and storage of its nodes, its epochs' records and the processes its
-//! daemons manage (`process` events).
+//! What a deployment executes and owns, as its observation rows state it: the GPUs and storage of
+//! its nodes, its epochs' records and the processes its daemons manage (`process` events).
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::module::{ModuleSlot, PackageRevision};
+use crate::module::PackageRevision;
 
 /// How the requests in flight at an epoch's switch continue when the new
 /// epoch computes other numerics than the one they ran on.
@@ -17,21 +16,6 @@ pub enum InFlight {
     Keep,
     /// Each computes its state again from its tokens, exactly.
     Recompute,
-}
-
-/// A module set: the kernel package of each slot and the scheduling policy package.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Modules {
-    pub kernels: Vec<KernelPackage>,
-    pub policy: PackageRevision,
-}
-
-/// The kernel package that fills a slot: an operator, or a phase of one.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct KernelPackage {
-    #[serde(flatten)]
-    pub slot: ModuleSlot,
-    pub package: PackageRevision,
 }
 
 /// A GPU of a deployment's hosts: the host it is on, as rank layouts name it, and its UUID. A
@@ -109,16 +93,13 @@ pub struct NodeUsage {
 }
 
 /// One epoch's record (`uniserve_epoch_state` names its state): its number, the build
-/// configuration, the modules by slot, the modules a generation's trial keeps, the generation
+/// configuration, its scheduling policy, the policy a generation's trial keeps, the generation
 /// its engines numbered, and where the epoch is in its life.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EpochStatus {
     pub epoch: u64,
     pub engine_config: crate::config::EngineConfig,
-    pub kernels: Vec<KernelPackage>,
     pub policy: PackageRevision,
-    /// The kernel packages a generation's trial keeps for a rollback.
-    pub previous_kernels: Vec<KernelPackage>,
     /// The scheduling policy package a generation's trial keeps for a rollback.
     pub previous_policy: Option<PackageRevision>,
     /// The generation the epoch's own engines numbered the modules they execute with.

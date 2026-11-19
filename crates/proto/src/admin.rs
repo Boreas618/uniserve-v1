@@ -19,8 +19,7 @@ mod state;
 mod update;
 
 pub use config::{
-    EpochState, EpochStatus, Gpu, GpuUuid, InFlight, KernelPackage, ManagedProcess, Modules,
-    NodeUsage, ProcessState,
+    EpochState, EpochStatus, Gpu, GpuUuid, InFlight, ManagedProcess, NodeUsage, ProcessState,
 };
 pub use state::ServingState;
 pub use update::{

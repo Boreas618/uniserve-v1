@@ -238,13 +238,10 @@ message ModulesPrepared {
 // A module set (`proto::module::ModuleSet`): the package of every interface an epoch uses, each
 // at the revision the daemon fixed when the epoch's configuration was applied.
 message ModuleSet {
-  reserved 1;
-  reserved "engine";
+  reserved 1, 3;
+  reserved "engine", "kernels";
   // The scheduling policy's package.
   PackageRevision policy = 2;
-  // The kernel packages, one per slot: an operator, the descriptor key a pin names, and the
-  // backend when the operator's packages divide its descriptors between them.
-  repeated KernelPackage kernels = 3;
 }
 
 // Start one engine process of a worker group on a node, as a child of its daemon.
@@ -601,24 +598,6 @@ message Table {
   map<string, Value> entries = 1;
 }
 
-// One operator's kernel package in its slot: the descriptor key the
-// deployment's `[kernels]` table pins it for, or the part of the operator's
-// keys the Build Server's selection gives it.
-message KernelPackage {
-  reserved 2;
-  reserved "phase";
-  // The operator's name, as the `ops` crate names it.
-  string op = 1;
-  // The descriptor key, in its canonical text, the `[kernels]` table pins
-  // the package for; absent for a package the selection fills keys with.
-  optional string key = 5;
-  PackageRevision package = 3;
-  // The package itself, for a candidate the epoch's module set fixed for an
-  // operator: the engine selects among the operator's candidates for each
-  // descriptor key no pin names.
-  optional string part = 4;
-}
-
 // A command for one engine, from the daemon that supervises it. Commands go
 // only downward: the engine reports on `Upstream`'s `Report` and never
 // commands the daemon.
@@ -678,10 +657,11 @@ message Command {
   }
 }
 
-// The modules of the next generation: one kernel package per operator (and,
-// for attention, per phase), and the scheduling policy.
+// The modules of the next generation: the scheduling policy, and the graphs'
+// options and probes it is captured with.
 message Prepare {
-  repeated KernelPackage kernels = 1;
+  reserved 1;
+  reserved "kernels";
   PackageRevision policy = 2;
   // Which instance of each kind of layer carries the generation's kernel
   // probes (`profiling_config.kernel_instance`); none when absent. A bucket

@@ -163,7 +163,6 @@ pub fn launch() -> EngineArgs {
     );
     let modules = proto::module::ModuleSet {
         policy: policy_revision(""),
-        kernels: Default::default(),
         programs: Default::default(),
         processing: None,
     };

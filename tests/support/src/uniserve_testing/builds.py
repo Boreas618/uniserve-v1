@@ -1,26 +1,25 @@
 """The Build Servers of a test session, through their command-line interface.
 
 A deployment's epoch is resolved at its own Build Server on its node before its
-main processes serve: the deployment's daemon starts it, and it compiles and
+main processes serve: the deployment's daemon starts it, and it builds and
 keeps its modules apart from every other deployment's. A run starts one Build
 Server of its own (:func:`build_server`) over a fresh store under its work
 directory (``store/packages`` and ``store/modules``, the layout of a
 ``build-server build --store`` store), with the repository as its source tree
-(``--source``): its Build Server environment compiles, and the server installs
-the tree's serving packages (the scheduling policy and the processing program)
-before it serves. Every deployment of the run reads that store as a read-only
-store (``build_config.read_only_stores``, :func:`deployment_config`), so its
-own Build Server finds the tree's packages installed and installs none of them
-again, and keeps what it compiles in the run's data directory for deployments
-(:attr:`BuildServer.data`, which holds the ``XDG_DATA_HOME`` and
-``XDG_CACHE_HOME`` of the run's daemons), under the deployment's name: the
-cases of a run that serve a deployment of one name compile its modules once,
-and deployments of other names never read them. A deployment's packages are its
-case's own (``build_config.package_root``), so a revision one case installs is
-selected by no other case. :class:`BuildServer` installs further packages and
-resolves modules with the ``--json`` forms of ``uniserve build-server install``
-and ``resolve``, at the run's server or at a deployment's
-(:meth:`BuildServer.of`).
+(``--source``): the server installs the tree's serving packages (the scheduling
+policy and the processing program) before it serves. Every deployment of the
+run reads that store as a read-only store (``build_config.read_only_stores``,
+:func:`deployment_config`), so its own Build Server finds the tree's packages
+installed and installs none of them again, and keeps what it compiles in the
+run's data directory for deployments (:attr:`BuildServer.data`, which holds the
+``XDG_DATA_HOME`` and ``XDG_CACHE_HOME`` of the run's daemons), under the
+deployment's name: the cases of a run that serve a deployment of one name
+compile its modules once, and deployments of other names never read them. A
+deployment's packages are its case's own (``build_config.package_root``), so a
+revision one case installs is selected by no other case. :class:`BuildServer`
+installs further packages and resolves modules with the ``--json`` forms of
+``uniserve build-server install`` and ``resolve``, at the run's server or at a
+deployment's (:meth:`BuildServer.of`).
 """
 
 from __future__ import annotations
@@ -64,18 +63,14 @@ class Installed:
 
 @dataclasses.dataclass(frozen=True)
 class Resolved:
-    """A module a Build Server resolved: its form and its files in the
-    store.
-    """  # noqa: D205
+    """A module a Build Server resolved: its files in the store."""
 
-    form: str
     files: tuple[Path, ...]
 
     @property
     def directory(self) -> Path:
         """The store directory that holds the module's files: their common
-        parent, since a module may keep files in directories of its own (a
-        trtllm-gen module's ``cubins/``).
+        parent, since a module may keep files in directories of its own.
         """  # noqa: D205
         return (
             Path(os.path.commonpath(self.files))
@@ -134,38 +129,22 @@ class BuildServer:
         installed = self._command("install", str(package))
         return Installed(**installed)
 
-    def resolve(
-        self,
-        op: str,
-        backend: str,
-        revision: int,
-        key: str | None = None,
-        target: str | None = None,
-    ) -> Resolved:
-        """The module of descriptor `key` (a single-module package's when
-        unset) of a package revision, built for `target` (this host's
-        devices' when unset), which the server builds first when its store
-        misses it.
+    def resolve(self, op: str, backend: str, revision: int) -> Resolved:
+        """The wasm32 module of a package revision, which the server builds
+        first when its store misses it.
 
         Raises:
             RuntimeError: With the server's reason, when it cannot build or
                 resolve the module.
         """  # noqa: D205
-        keyed = ["--key", key] if key is not None else []
-        targeted = ["--target", target] if target is not None else []
-        resolved = self._command(
-            "resolve", op, backend, str(revision), *keyed, *targeted
-        )
-        return Resolved(
-            form=resolved["form"],
-            files=tuple(Path(file) for file in resolved["files"]),
-        )
+        resolved = self._command("resolve", op, backend, str(revision))
+        return Resolved(files=tuple(Path(file) for file in resolved["files"]))
 
     def list(self) -> list[dict]:
         """Every package revision the server installed, with the modules
         its store holds of it, as ``build-server list --json`` prints them:
         each ``{op, backend, revision, modules}``, each module ``{target,
-        descriptor, form, interface_version}``.
+        descriptor, interface_version}``.
         """  # noqa: D205
         return self._command("list")
 

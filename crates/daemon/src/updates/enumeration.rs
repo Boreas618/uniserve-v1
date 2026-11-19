@@ -202,21 +202,11 @@ impl Deployment {
         updater.seed_retire(&configuration.retire);
         let trace = Trace::memory();
 
-        // Both epochs pin a kernel package, so that the records the trace states hold kernels.
-        let mut serving = Epoch::of(Config::default()).expect("the configuration resolves");
-        serving.modules.kernels.insert(
-            crate::epoch::KernelKey::all("rms_norm"),
-            PackageRevision {
-                backend: "base".to_owned(),
-                revision: 1,
-                arguments: toml::Table::new(),
-            },
-        );
+        let serving = Epoch::of(Config::default()).expect("the configuration resolves");
         let recorded = epochs.record(
             SERVING,
             EpochRecord {
                 config: serving.engine.clone(),
-                kernels: serving.modules.kernels.clone(),
                 policy: serving.modules.policy.clone(),
                 processing: serving.modules.processing.clone(),
                 previous: None,
@@ -255,7 +245,6 @@ impl Deployment {
             Form::Epoch => {
                 let mut record = epochs.get(SERVING).expect("the serving record");
                 record.generation = None;
-                record.kernels = target.modules.kernels.clone();
                 record.policy = target.modules.policy.clone();
                 let mut target_config = target.engine.clone();
                 if configuration.across {

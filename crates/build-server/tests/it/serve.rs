@@ -7,12 +7,9 @@ use build_server::Error;
 use build_server::protocol::Client;
 use build_server::server::BuildServer;
 
-use crate::support::{self, arch};
+use proto::module::PROGRAM;
 
-/// The manifest of a vendor cubin `rms_norm` package.
-fn manifest() -> String {
-    support::vendor_manifest("rms_norm", "vendor", 0, r#"{ dtype = ["bf16"] }"#, &arch())
-}
+use crate::support::{self, BACKEND};
 
 #[test]
 fn a_server_serves_an_installation_and_a_listing_over_its_socket() {
@@ -22,10 +19,10 @@ fn a_server_serves_an_installation_and_a_listing_over_its_socket() {
     let serving = support::serve(server, &temporary.path().join("build-server.sock"));
     let mut client = serving.client();
 
-    let directory = support::vendor_package(&temporary.path().join("package"), &manifest(), &[]);
+    let directory = support::program_workspace(&temporary.path().join("package"));
     let installed = client.install(&directory).unwrap();
-    assert_eq!(installed.op, "rms_norm");
-    assert_eq!(installed.backend, "vendor");
+    assert_eq!(installed.op, PROGRAM);
+    assert_eq!(installed.backend, BACKEND);
     assert_eq!(installed.revision, 1);
 
     let listing = client.list().unwrap();
@@ -46,18 +43,15 @@ fn a_refused_request_is_answered_and_the_connection_serves_the_next_one() {
     let server = BuildServer::open(&support::config(temporary.path())).unwrap();
     let serving = support::serve(server, &temporary.path().join("build-server.sock"));
     let mut client = serving.client();
-    let directory = support::vendor_package(&temporary.path().join("package"), &manifest(), &[]);
+    let directory = support::program_workspace(&temporary.path().join("package"));
     client.install(&directory).unwrap();
 
     let refused = client
-        .prepare(
-            &support::latest("rms_norm", "cuda", &["dtype_bf16"], vec![arch()]),
-            &mut |_| {},
-        )
-        .expect_err("no cuda backend was installed");
+        .prepare(&[support::latest(PROGRAM, "arrival")])
+        .expect_err("no arrival backend was installed");
     match refused {
         Error::Refused { reason, upstream } => {
-            assert!(reason.contains("backend cuda"), "{reason}");
+            assert!(reason.contains("backend arrival"), "{reason}");
             assert_eq!(upstream, None);
         }
         other => panic!("the refusal was {other:?}"),

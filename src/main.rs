@@ -82,28 +82,10 @@ fn main() -> Result<std::process::ExitCode> {
         }
         Command::StorageServer(args) => storage_server::command::run(*args, &cli.log.levels())
             .map(|()| std::process::ExitCode::SUCCESS),
-        Command::BuildServer(args) => {
-            build_server::command::run(*args, &host_targets, &cli.log.levels())
-                .map(|()| std::process::ExitCode::SUCCESS)
-                .map_err(anyhow::Error::new)
-        }
+        Command::BuildServer(args) => build_server::command::run(*args, &cli.log.levels())
+            .map(|()| std::process::ExitCode::SUCCESS)
+            .map_err(anyhow::Error::new),
     }
-}
-
-/// The architecture target of each device of this host, read from the driver: what a Build
-/// Server this executable runs builds for when no `--target` names one.
-fn host_targets() -> std::result::Result<Vec<build_server::Target>, String> {
-    let count = platform::DeviceId::count()
-        .map_err(|error| format!("counting this host's devices: {error}"))?;
-    (0..count)
-        .map(|ordinal| {
-            let capability = platform::DeviceId(ordinal)
-                .compute_capability()
-                .map_err(|error| format!("reading device {ordinal}'s architecture: {error}"))?;
-            build_server::Target::arch(capability)
-                .map_err(|error| format!("device {ordinal}: {error}"))
-        })
-        .collect()
 }
 
 /// The daemon's Tokio runtime: one worker per CPU this process may run on (Tokio's default,

@@ -7,26 +7,23 @@ publish = false
 
 # The Build Server: the object model, module store, compile queue, package
 # manifest and protobuf protocol of design section 6, its client (the daemon
-# prepares package revisions with it, the main process resolves them), and the
-# `uniserve build-server` command. Sources and toolchains compile a package
-# with the Build Server's own Python environment under `python/` and with
-# cargo.
+# prepares package revisions with it, the processes that run programs resolve
+# them), and the `uniserve build-server` command. It builds program packages
+# with cargo, for wasm32.
 #
-# The package revisions, slots and phases it serves are `proto::module`'s, which the
-# daemon, the main process and the kernel library name them with (design 5.1,
-# 5.2); the server links no part of the computation library.
+# The package revisions it serves are `proto::module`'s, which the daemon and
+# the main process name them with (design 5.1, 5.2).
 [dependencies]
 clap.workspace = true
 libc.workspace = true
-# The host's available memory, which gates the compile queue, and the ELF
-# reader that checks a native module defines the entries it is launched
-# through; no device driver is opened.
+# The host's available memory, which gates the compile queue; no device
+# driver is opened.
 platform.workspace = true
 # The program host's reader of a program module's own section, which states the module's kind
 # and the interface version a wasm package's build records.
 program.workspace = true
 prost.workspace = true
-# The module vocabulary: package revisions, slots and phases (`proto::module`).
+# The module vocabulary: package revisions and the program interface (`proto::module`).
 proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -4,11 +4,12 @@
 //! engines on every node, their graphs and the storage they create. The
 //! leader's daemon keeps one [`EpochRecord`] per epoch: the
 //! [`proto::config::EngineConfig`] it was built from, the module set it runs,
-//! the modules a trial keeps as the previous generation, and its [`EpochState`].
+//! the policy a trial keeps as the previous generation, and its [`EpochState`].
 //!
 //! A configuration change is routed by comparing what it moves ([`change`]):
-//! with the build configuration unchanged and only the kernel or policy
-//! modules different, the serving engines take them as a generation; with a
+//! with the build configuration unchanged and only the root package's module,
+//! the policy or the graphs' options different, the serving engines take them
+//! as a generation; with a
 //! different build configuration or engines of another build, a new epoch is started
 //! beside the serving one; a change of the daemon's own options is an exec
 //! of the daemon. Nothing about a change is declared by the change itself. The
@@ -18,34 +19,25 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use proto::admin::{EpochState, EpochStatus, KernelPackage, ManagedProcess};
-pub use proto::module::{ModuleSet, ModuleSlot, PackageRevision};
+use proto::admin::{EpochState, EpochStatus, ManagedProcess};
+pub use proto::module::{ModuleSet, PackageRevision};
 use serde::Serialize;
 
 use crate::config::Config;
-
-/// The key an epoch's modules are stored under: the operator, and the
-/// descriptor key the configuration's `[kernels]` table pins its package
-/// for. Modules and slots are `proto::module`'s types, which the daemon, the
-/// engine and the Build Server all name modules with.
-pub type KernelKey = ModuleSlot;
 
 /// What the leader's daemon records of one epoch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EpochRecord {
     /// What built the epoch, with the build its engines run (`executable`).
     pub config: proto::config::EngineConfig,
-    /// The kernel package that fills each operator, or each phase of one;
-    /// a phase of `None` covers every phase of its operator.
-    pub kernels: BTreeMap<KernelKey, PackageRevision>,
     /// The scheduling policy package.
     pub policy: PackageRevision,
     /// The processing program the leader daemon serves the epoch's requests through, at the
     /// revision fixed when the epoch's configuration was applied.
     pub processing: Option<PackageRevision>,
-    /// The modules a generation's trial keeps as the previous generation: a
-    /// rollback returns to them, and a commit drops them.
-    pub previous: Option<Generation>,
+    /// The scheduling policy package a generation's trial keeps as the
+    /// previous generation's: a rollback returns to it, and a commit drops it.
+    pub previous: Option<PackageRevision>,
     /// Where the epoch is in its life.
     pub status: EpochState,
     /// The generation: the number the epoch's own engines gave the modules
@@ -54,16 +46,6 @@ pub struct EpochRecord {
     /// [`ManagedProcess::generation`], the launch generation, allocated by
     /// the deployment's engine control (`EngineControl::launch_number`).
     pub generation: Option<u64>,
-}
-
-/// The modules one generation of an epoch executes, which a generation update's trial keeps for
-/// a rollback.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Generation {
-    /// The kernel package that fills each operator, or each phase of one.
-    pub kernels: BTreeMap<KernelKey, PackageRevision>,
-    /// The scheduling policy package.
-    pub policy: PackageRevision,
 }
 
 /// An epoch the daemon keeps a record of. Records are never removed, so an operation on a
@@ -144,13 +126,10 @@ impl Epochs {
     }
 
     /// Records that epoch `epoch` switched to `modules` on trial, keeping
-    /// what it executed before as the previous generation.
+    /// the policy it executed before as the previous generation's.
     pub fn switched(&self, epoch: Recorded, modules: ModuleSet) {
         self.change_record(epoch, |record| {
-            record.previous = Some(Generation {
-                kernels: std::mem::replace(&mut record.kernels, modules.kernels),
-                policy: std::mem::replace(&mut record.policy, modules.policy),
-            });
+            record.previous = Some(std::mem::replace(&mut record.policy, modules.policy));
             if record.status == EpochState::Serving {
                 record.status = EpochState::Trial;
             }
@@ -172,8 +151,7 @@ impl Epochs {
     pub fn rolled_back(&self, epoch: Recorded) {
         self.change_record(epoch, |record| {
             if let Some(previous) = record.previous.take() {
-                record.kernels = previous.kernels;
-                record.policy = previous.policy;
+                record.policy = previous;
             }
             record.status = EpochState::Serving;
         });
@@ -189,7 +167,6 @@ impl Epochs {
             epoch,
             EpochRecord {
                 config: deployment.engine.clone(),
-                kernels: deployment.modules.kernels.clone(),
                 policy: deployment.modules.policy.clone(),
                 processing: deployment.modules.processing.clone(),
                 previous: None,
@@ -291,17 +268,8 @@ impl Epochs {
             .map(|(epoch, record)| EpochStatus {
                 epoch: *epoch,
                 engine_config: record.config.clone(),
-                kernels: kernel_packages(&record.kernels),
                 policy: record.policy.clone(),
-                previous_kernels: record
-                    .previous
-                    .as_ref()
-                    .map(|previous| kernel_packages(&previous.kernels))
-                    .unwrap_or_default(),
-                previous_policy: record
-                    .previous
-                    .as_ref()
-                    .map(|previous| previous.policy.clone()),
+                previous_policy: record.previous.clone(),
                 generation: record.generation,
                 status: record.status,
             })
@@ -324,46 +292,15 @@ fn keep(revision: &mut Option<u32>, backend: &str, serving: Option<&PackageRevis
     }
 }
 
-/// The kernel packages of `kernels` by slot, in the slots' order, as a report states them.
-pub fn kernel_packages(kernels: &BTreeMap<KernelKey, PackageRevision>) -> Vec<KernelPackage> {
-    kernels
-        .iter()
-        .map(|(slot, package)| KernelPackage {
-            slot: slot.clone(),
-            package: package.clone(),
-        })
-        .collect()
-}
-
-/// The module set `config` names: the scheduling policy's package, the processing program and the kernel package its `[kernels]` table pins for each descriptor key it lists.
+/// The module set `config` names: the scheduling policy's package and the processing program.
 ///
 /// The revisions are fixed when the configuration is applied, at the Build Server: a package's
-/// `revision` is zero until then, unless the configuration states one, and a pin of `latest`
-/// becomes the latest installed revision. An apply to a deployment that serves names the set of
-/// the configuration as it runs there ([`Epochs::kept`]), whose engine and processing revisions
-/// are the serving epoch's where the configuration leaves them unset, so only a start fixes
-/// those at the latest installed revisions. A key the table does not list is absent: the
-/// deployment names nothing for it, and the Build Server selects its package among the packages
-/// that cover it, by manifest priority. An operator's names are those of the module vocabulary
-/// (`proto::module::operator`), which [`Config::validate`] holds the table to, so the daemon, the
-/// Build Server and the engine cannot disagree about a slot's name.
+/// `revision` is zero until then, unless the configuration states one. An apply to a deployment
+/// that serves names the set of the configuration as it runs there ([`Epochs::kept`]), whose
+/// processing revision is the serving epoch's where the configuration leaves it unset, so only a
+/// start fixes it at the latest installed revision.
 pub fn modules_of(config: &Config) -> ModuleSet {
-    let kernels = config
-        .kernels
-        .iter()
-        .flat_map(|(op, pins)| {
-            pins.iter().map(move |(key, pin)| {
-                let package = PackageRevision {
-                    backend: pin.backend.clone(),
-                    revision: pin.revision.unwrap_or(0),
-                    arguments: toml::Table::new(),
-                };
-                (KernelKey::key(op.as_str(), key.as_str()), package)
-            })
-        })
-        .collect();
     ModuleSet {
-        kernels,
         // The installed default until the package's programs are fixed ([`with_programs`]).
         policy: PackageRevision {
             backend: proto::config::DEFAULT_SCHEDULING.to_owned(),
@@ -441,8 +378,8 @@ fn toml_arguments<T: Serialize>(value: &T) -> toml::Table {
 pub enum Change {
     /// Nothing an engine executes changed.
     None,
-    /// Only kernel or policy modules changed: the serving engines take them
-    /// as a generation.
+    /// Only the root package's module, the policy or the graphs' options
+    /// changed: the serving engines take them as a generation.
     Generation,
     /// The build configuration or the engines' build changed: a new epoch
     /// starts beside the serving one.
@@ -498,8 +435,8 @@ impl Epoch {
 /// ([`proto::reload`]) and the module sets both fix: the daemon's own options
 /// first, then an epoch (an option that builds the engine, a replaced Storage
 /// Server, another build of the engines, or another processing program, the
-/// request side of the model families), then the kernel and program modules
-/// and the kernel probes' placement. A change of options that take effect at the
+/// request side of the model families), then the program modules, the options
+/// a generation takes and the kernel probes' placement. A change of options that take effect at the
 /// next step alone is `None`: no update moves it. An apply compares both configurations as the
 /// deployment runs them ([`Epochs::kept`]), so a revision one leaves unset compares as the
 /// serving epoch's.
@@ -522,8 +459,8 @@ pub fn change(previous: &Epoch, next: &Epoch) -> Change {
         || previous.modules != next.modules
         || previous.engine.profiling.kernel_instance != next.engine.profiling.kernel_instance
     {
-        // Another kernel package, or the kernel probes placed elsewhere: the graphs are
-        // captured again.
+        // Another policy or program, another root package's module, or the kernel probes placed
+        // elsewhere: the graphs are captured again.
         Change::Generation
     } else {
         Change::None
@@ -536,11 +473,6 @@ mod tests {
 
     use super::*;
     use crate::config::SchedulerConfig;
-
-    /// The pin `text` states (`backend@revision`).
-    fn pin(text: &str) -> proto::module::Pin {
-        text.parse().expect("a pin reads")
-    }
 
     /// A package of backend `backend` at revision 1 with no parameters.
     fn package(backend: &str) -> PackageRevision {
@@ -556,7 +488,6 @@ mod tests {
         let config = Config::default();
         EpochRecord {
             config: config.engine_config().expect("the configuration resolves"),
-            kernels: BTreeMap::from([(KernelKey::all("rms_norm"), package("base"))]),
             policy: package("fcfs"),
             processing: Some(package("processing")),
             previous: None,
@@ -854,16 +785,6 @@ mod tests {
             ("profiling_config.fence_modules", |config: &mut Config| {
                 config.profiling_config.fence_modules = Some(vec!["*.Attention".to_owned()])
             }),
-            ("kernels", |config: &mut Config| {
-                config.kernels.insert(
-                    "paged_attention".to_owned(),
-                    [(
-                        "phase_decode_head_128".to_owned(),
-                        pin("attention-a@latest"),
-                    )]
-                    .into(),
-                );
-            }),
         ];
 
         // The step values: in place, at the schedulers' next step.
@@ -1019,21 +940,9 @@ mod tests {
 
         // A package's revision is a generation change: the same backend
         // and parameters at a newly installed revision move the modules.
-        let named_base = Epoch::of(set(|config: &mut Config| {
-            config.kernels.insert(
-                "paged_attention".to_owned(),
-                [(
-                    "phase_decode_head_128".to_owned(),
-                    pin("attention-c@latest"),
-                )]
-                .into(),
-            );
-        }))
-        .expect("the configuration resolves");
+        let named_base = Epoch::of(Config::default()).expect("the configuration resolves");
         let mut installed = named_base.clone();
-        for package in installed.modules.kernels.values_mut() {
-            package.revision = 3;
-        }
+        installed.modules.policy.revision = 3;
         assert_eq!(
             change(&named_base, &installed),
             Change::Generation,
@@ -1041,46 +950,14 @@ mod tests {
         );
     }
 
-    /// The modules a configuration fills are the pins of its `[kernels]` table, one slot per
-    /// pinned descriptor key at the revision the pin states (zero for `latest`, which the apply
-    /// fixes), and none for a key the table leaves to the Build Server; the scheduling policy
-    /// package carries the values that only inform its decisions.
+    /// The modules a configuration fills are the scheduling policy's package, which carries the
+    /// values that only inform its decisions, and the processing program.
     #[test]
-    fn the_filled_modules_are_the_pinned_keys() {
+    fn the_filled_modules_are_the_policy_and_the_processing_program() {
         let modules = crate::epoch::modules_of(&Config::default());
-        assert!(
-            modules.kernels.is_empty(),
-            "a deployment that pins nothing leaves every key to the Build Server"
-        );
-
-        let prefill = "phase_prefill_head_128";
-        let decode = "phase_decode_head_128";
-        let mut pinned = Config::default();
-        pinned.kernels.insert(
-            "paged_attention".to_owned(),
-            [
-                (prefill.to_owned(), pin("trtllm@7")),
-                (decode.to_owned(), pin("triton@latest")),
-            ]
-            .into(),
-        );
-        pinned.kernels.insert(
-            "gather_gemm".to_owned(),
-            [("m_64".to_owned(), pin("grouped@2"))].into(),
-        );
-        let modules = crate::epoch::modules_of(&pinned);
-        let held: Vec<(KernelKey, &str, u32)> = modules
-            .kernels
-            .iter()
-            .map(|(slot, package)| (slot.clone(), package.backend.as_str(), package.revision))
-            .collect();
         assert_eq!(
-            held,
-            vec![
-                (KernelKey::key("gather_gemm", "m_64"), "grouped", 2),
-                (KernelKey::key("paged_attention", decode), "triton", 0),
-                (KernelKey::key("paged_attention", prefill), "trtllm", 7),
-            ]
+            modules.processing.map(|processing| processing.backend),
+            Some(Config::default().worker_config.processing)
         );
 
         // The scheduling policy package's backend is the policy's name, and its
@@ -1104,60 +981,17 @@ mod tests {
         );
     }
 
-    /// A table that pins an empty key or one backend of an operator at two revisions is refused
-    /// before anything is selected. Which operators it may name is the build's to state when the
-    /// apply fixes the set (`tests/it/modules.rs`).
+    /// Each epoch is reported with its policy and status; the epoch that
+    /// serves is the one of the highest number that is serving or on trial.
     #[test]
-    fn a_table_the_build_server_could_not_select_by_is_refused() {
-        let stated = crate::config::Stated::from_paths(Vec::new());
-        let refused = |op: &str, pins: &[(&str, &str)]| {
-            let mut config = Config {
-                model: Some("org/model".to_owned()),
-                ..Config::default()
-            };
-            config.kernels.insert(
-                op.to_owned(),
-                pins.iter()
-                    .map(|(key, text)| ((*key).to_owned(), pin(text)))
-                    .collect(),
-            );
-            config
-                .validate(&stated)
-                .err()
-                .map(|error| error.to_string())
-        };
-        assert_eq!(
-            refused("paged_attention", &[("a", "trtllm@7"), ("b", "triton@2")]),
-            None
-        );
-        for (op, pins, named) in [
-            ("paged_attention", vec![("", "trtllm@7")], "empty"),
-            (
-                "paged_attention",
-                vec![("a", "trtllm@7"), ("b", "trtllm@latest")],
-                "one revision",
-            ),
-        ] {
-            let error = refused(op, &pins).expect("the table is refused");
-            assert!(error.contains(named), "{error}");
-        }
-    }
-
-    /// Modules are recorded per operator and, where the configuration pins
-    /// a descriptor key, per key; the epoch that serves is the one of the
-    /// highest number that is serving or on trial.
-    #[test]
-    fn epochs_are_reported_by_operator_key_and_status() {
+    fn epochs_are_reported_by_policy_and_status() {
         let epochs = Epochs::default();
         let mut first = record();
         first.status = EpochState::Trial;
         epochs.record(1, first);
         let mut second = record();
         second.status = EpochState::Preparing;
-        second.kernels.insert(
-            KernelKey::key("paged_attention", "phase_decode_head_128"),
-            package("attention-c"),
-        );
+        second.policy = package("ttft");
         epochs.record(2, second);
         assert_eq!(
             epochs
@@ -1175,9 +1009,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(1, EpochState::Trial), (2, EpochState::Preparing)]
         );
-        let decode = &statuses[1].kernels[0];
-        assert_eq!(decode.slot.key.as_deref(), Some("phase_decode_head_128"));
-        assert_eq!(decode.package.backend, "attention-c");
+        assert_eq!(statuses[1].policy.backend, "ttft");
     }
 
     /// The epoch's engine configuration is written by the daemon into each

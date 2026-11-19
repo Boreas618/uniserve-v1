@@ -502,8 +502,7 @@ impl Recorder {
             at.insert("state".to_owned(), time.state.clone());
             self.add("uniserve_stream_seconds_total", &at, revision, seconds(us));
         }
-        // The kernel inventory: what each operator launched under each descriptor key, which
-        // `uniserve build-server build --keys` reads a deployment's key list from.
+        // The kernel inventory: what each operator launched under each descriptor key.
         for (launch, &count) in &worker.kernel_launches {
             let mut at = with(labels, "op", &launch.operator);
             at.insert("descriptor".to_owned(), launch.key.clone());

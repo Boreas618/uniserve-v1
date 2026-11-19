@@ -76,7 +76,6 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
     };
     let modules = proto::module::ModuleSet {
         policy: package("arrival"),
-        kernels: Default::default(),
         programs: Default::default(),
         processing: None,
     };

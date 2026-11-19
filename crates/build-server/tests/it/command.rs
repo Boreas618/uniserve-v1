@@ -4,13 +4,10 @@
 
 use std::path::PathBuf;
 
+use build_server::builder::Limits;
 use build_server::command::{Args, Command, ServeArgs, Settings};
-use build_server::manifest::ToolchainKind;
 use build_server::store::Root;
-use build_server::toolchain::PeakMemory;
 use clap::Parser as _;
-
-use crate::support::{arch, other_arch};
 
 const GIB: u64 = 1 << 30;
 
@@ -32,8 +29,7 @@ fn serve(arguments: &[&str]) -> ServeArgs {
 }
 
 #[test]
-fn serve_takes_the_roots_the_targets_and_the_limits() {
-    let arch = arch();
+fn serve_takes_the_roots_and_the_limits() {
     let serve = serve(&[
         "--socket",
         "/run/uniserve/build-server.sock",
@@ -43,16 +39,12 @@ fn serve_takes_the_roots_the_targets_and_the_limits() {
         "/var/lib/uniserve/modules",
         "--store-root",
         "/shared/uniserve/modules",
-        "--target",
-        arch.as_str(),
         "--max-jobs",
         "4",
         "--host-reserve",
         "8589934592",
         "--peak-memory",
-        "triton=12884901888",
-        "--peak-memory",
-        "cargo=34359738368",
+        "34359738368",
     ]);
     assert!(!serve.daemon);
     assert_eq!(serve.deployment, DEPLOYMENT);
@@ -61,13 +53,7 @@ fn serve_takes_the_roots_the_targets_and_the_limits() {
         Some(PathBuf::from("/run/uniserve/build-server.sock"))
     );
 
-    let targets = serve
-        .settings
-        .targets(&|| panic!("named targets read no host device"))
-        .expect("named targets need no driver");
-    assert_eq!(targets, std::slice::from_ref(&arch));
-
-    let config = serve.settings.config(Some(DEPLOYMENT), targets).unwrap();
+    let config = serve.settings.config(Some(DEPLOYMENT)).unwrap();
     assert_eq!(
         config.package_root,
         PathBuf::from("/var/lib/uniserve/packages")
@@ -87,37 +73,20 @@ fn serve_takes_the_roots_the_targets_and_the_limits() {
             },
         ]
     );
-    assert_eq!(config.targets, [arch]);
     assert_eq!(config.limits.max_jobs, 4);
     assert_eq!(config.limits.host_reserve, 8 * GIB);
-    // A stated peak replaces its toolchain's default; the others keep theirs.
-    let defaults = PeakMemory::default_for(4);
-    assert_eq!(config.limits.peaks.triton, 12 * GIB);
-    assert_eq!(config.limits.peaks.cargo, 32 * GIB);
-    assert_eq!(config.limits.peaks.nvcc, defaults.nvcc);
-    assert_eq!(config.limits.peaks.cute_dsl, defaults.cute_dsl);
+    assert_eq!(config.limits.peak_memory, 32 * GIB);
     assert!(config.upstream.is_none(), "the upstream is optional");
 }
 
-/// Without a `--target` the server builds for the architecture of each of
-/// the host's devices, each once, and a host whose devices cannot be read is
-/// an error that says why.
+/// A build reserves the larger of `max_jobs` × 2 GiB and 16 GiB unless the
+/// settings state its peak.
 #[test]
-fn serve_without_a_target_builds_for_the_hosts_devices() {
-    let settings = serve(&[]).settings;
-    let devices = [arch(), arch(), other_arch()];
-    assert_eq!(
-        settings.targets(&|| Ok(devices.to_vec())).unwrap(),
-        [arch(), other_arch()]
-    );
-
-    let refused = settings
-        .targets(&|| Err("no CUDA driver on this host".to_owned()))
-        .unwrap_err();
-    assert!(
-        refused.to_string().contains("no CUDA driver on this host"),
-        "{refused}"
-    );
+fn a_builds_peak_memory_follows_its_jobs_unless_stated() {
+    let unstated = serve(&["--max-jobs", "16"]).settings;
+    let config = unstated.config(Some(DEPLOYMENT)).unwrap();
+    assert_eq!(config.limits.peak_memory, 32 * GIB);
+    assert_eq!(Limits::default().peak_memory, 16 * GIB);
 }
 
 /// The settings a daemon starts a host's Build Server with.
@@ -131,13 +100,9 @@ fn deployment() -> Settings {
         upstream: Some(PathBuf::from("/run/uniserve/leader.sock")),
         source: Some(PathBuf::from("/srv/uniserve")),
         read_only_stores: vec![PathBuf::from("/opt/uniserve/store")],
-        targets: vec![arch().to_string(), other_arch().to_string()],
         max_jobs: Some(2),
         host_reserve: Some(GIB),
-        peak_memory: vec![
-            (ToolchainKind::Triton, 12 * GIB),
-            (ToolchainKind::Cargo, 32 * GIB),
-        ],
+        peak_memory: Some(32 * GIB),
     }
 }
 
@@ -152,46 +117,17 @@ fn settings_survive_the_command_line() {
     assert!(Settings::default().arguments().is_empty());
 }
 
-/// A deployment states the peak memory of its builds in its `build_config` as
-/// a table of toolchain kind to bytes, which reads back as written; a kind no
-/// toolchain has is refused, in the table as on the command line.
+/// A deployment's `build_config` reads back as written, and a key no setting
+/// has is refused.
 #[test]
-fn a_deployment_states_peak_memory_as_a_table_of_toolchain_kinds() {
-    let settings: Settings = toml::from_str(
-        r#"
-max_jobs = 2
-
-[peak_memory]
-cargo = 34359738368
-triton = 12884901888
-"#,
-    )
-    .unwrap();
-    assert_eq!(settings.max_jobs, Some(2));
-    assert_eq!(
-        settings.peak_memory,
-        [
-            (ToolchainKind::Triton, 12 * GIB),
-            (ToolchainKind::Cargo, 32 * GIB)
-        ]
-    );
-
+fn a_deployments_build_config_reads_back_as_written() {
     let written = toml::to_string(&deployment()).unwrap();
-    let table: toml::Table = toml::from_str(&written).unwrap();
-    assert_eq!(
-        table["peak_memory"]["cargo"].as_integer(),
-        Some(32 << 30),
-        "{written}"
-    );
     assert_eq!(toml::from_str::<Settings>(&written).unwrap(), deployment());
-
-    assert!(toml::from_str::<Settings>("[peak_memory]\nwasm = 1\n").is_err());
-    for refused in ["wasm=1", "triton", "triton=a lot"] {
-        assert!(
-            Args::try_parse_from(["build-server", "serve", "--peak-memory", refused]).is_err(),
-            "--peak-memory {refused} is refused"
-        );
-    }
+    assert!(toml::from_str::<Settings>("compilers = [\"nvcc\"]\n").is_err());
+    assert!(
+        Args::try_parse_from(["build-server", "serve", "--peak-memory", "cargo=1"]).is_err(),
+        "--peak-memory is a number of bytes"
+    );
 }
 
 /// A Build Server serves one deployment, which it is told; told nothing else, its roots and its
@@ -205,7 +141,7 @@ fn serve_needs_its_deployment_alone() {
     let serve = serve(&[]);
     assert_eq!(serve.socket, None);
 
-    let config = serve.settings.config(Some(DEPLOYMENT), Vec::new()).unwrap();
+    let config = serve.settings.config(Some(DEPLOYMENT)).unwrap();
     assert!(
         config
             .package_root
@@ -224,7 +160,7 @@ fn serve_needs_its_deployment_alone() {
             .ends_with("uniserve/deployments/qwen3/build-server")
     );
 
-    let other = serve.settings.config(Some("other"), Vec::new()).unwrap();
+    let other = serve.settings.config(Some("other")).unwrap();
     assert_ne!(other.package_root, config.package_root);
     assert_ne!(other.store_roots, config.store_roots);
     assert_ne!(other.cache, config.cache);
@@ -252,7 +188,7 @@ fn the_command_makes_every_path_absolute_before_the_server_sees_it() {
     // The directory this test runs in is the one the paths were typed in.
     let typed_in = std::env::current_dir().unwrap();
 
-    let config = serve.settings.config(Some(DEPLOYMENT), Vec::new()).unwrap();
+    let config = serve.settings.config(Some(DEPLOYMENT)).unwrap();
     assert_eq!(config.package_root, typed_in.join("relative/packages"));
     assert_eq!(
         config.store_roots[0].path,
@@ -262,40 +198,17 @@ fn the_command_makes_every_path_absolute_before_the_server_sees_it() {
     assert_eq!(config.read_only_stores, [typed_in.join("relative/shipped")]);
 }
 
-/// A store build names what it builds: kernel keys are built for a named
-/// target from a named package tree, and a build of nothing is refused, each
-/// before the store is touched.
+/// A store build names the packages it builds: a build of nothing is refused
+/// before its store is touched.
 #[test]
-fn a_store_build_names_its_keys_target_and_package_tree() {
+fn a_store_build_names_its_packages() {
     let temporary = tempfile::tempdir().unwrap();
-    let keys = temporary.path().join("keys.txt");
-    std::fs::write(&keys, "rms_norm\tdtype_bf16\n").unwrap();
     let store = temporary.path().join("store");
-    let keys = keys.to_str().unwrap();
-    let arch = arch();
-    let build = |arguments: &[&str]| {
-        let args = Args::try_parse_from(
-            ["build-server", "build", "--store", store.to_str().unwrap()]
-                .iter()
-                .chain(arguments),
-        )
-        .expect("the build command parses");
-        // Every refusal comes before the host's devices would be read.
-        build_server::command::run(
-            args,
-            &|| panic!("a refused build reads no device"),
-            &service::logging::Levels::new(None),
-        )
-        .expect_err("the build is refused")
-        .to_string()
-    };
-
-    let nothing = build(&[]);
-    assert!(nothing.contains("nothing to build"), "{nothing}");
-    let no_target = build(&["--keys", keys, "--packages", "kernels"]);
-    assert!(no_target.contains("--target"), "{no_target}");
-    let no_tree = build(&["--keys", keys, "--target", arch.as_str()]);
-    assert!(no_tree.contains("--packages"), "{no_tree}");
+    assert!(
+        Args::try_parse_from(["build-server", "build", "--store", store.to_str().unwrap()])
+            .is_err(),
+        "a build names a package"
+    );
     assert!(!store.exists(), "a refused build touched its store");
 }
 
@@ -304,7 +217,7 @@ fn install_names_a_package_on_the_server_host_and_list_needs_nothing() {
     let args = Args::try_parse_from([
         "build-server",
         "install",
-        "/var/lib/uniserve/upload/rms_norm-triton",
+        "/var/lib/uniserve/upload/arrival",
         "--socket",
         "/run/uniserve/build-server.sock",
     ])
@@ -317,10 +230,7 @@ fn install_names_a_package_on_the_server_host_and_list_needs_nothing() {
                 server.socket().unwrap(),
                 PathBuf::from("/run/uniserve/build-server.sock")
             );
-            assert_eq!(
-                package,
-                PathBuf::from("/var/lib/uniserve/upload/rms_norm-triton")
-            );
+            assert_eq!(package, PathBuf::from("/var/lib/uniserve/upload/arrival"));
         }
         other => panic!("an install command, not {other:?}"),
     }

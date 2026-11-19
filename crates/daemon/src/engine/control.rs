@@ -1452,42 +1452,37 @@ fn exited(control: &mut Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One host's Build Server, as the daemon of that host reaches it, and the targets that host's
-/// devices build for.
+/// One host's Build Server, as the daemon of that host reaches it.
 #[derive(Debug, Clone)]
 pub struct BuildServer {
     /// The host's identity in the deployment.
     pub host: String,
     /// Its Build Server's socket, on that host.
     pub socket: PathBuf,
-    /// The targets its devices compile for, which `prepare` builds the epoch's modules for; empty
-    /// for the Build Server's own: no daemon queries another host's devices to name them.
-    pub targets: Vec<build_server::Target>,
 }
 
 /// Prepares the module set `filled`, whose revisions are fixed ([`with_store_modules`]), at the
 /// Build Server of every host in `hosts`, and returns it with the parameters each package runs
 /// with. The daemon calls it before it spawns any process of the epoch, at a start and at every
-/// apply, so that the main process a node later starts reads its engine's module from that node's
-/// store and a spawn builds nothing.
+/// apply, so that every host the epoch's engines run on holds the revisions they are told to
+/// resolve.
 ///
 /// `local` is this daemon's own host's Build Server, which it reaches at its socket and which
 /// prepares in any case: its answer is the set the epoch records. Every other host of `hosts`
 /// prepares at its own Build Server through its daemon (`Request::PrepareModules`), which `nodes`, this
-/// daemon's engine control, reaches over the process socket. The hosts prepare at once, each for
-/// its own platform and devices, so the set is ready when the slowest host's store is. The same
+/// daemon's engine control, reaches over the process socket. The hosts prepare at once. The same
 /// revision names the same module on every host, so a host whose Build Server lacks one fails the
 /// preparation rather than choosing another.
 ///
 /// Every wait ends with a reply or a connection's end: a Build Server answers a prepare once it
-/// built every module, reporting each build as it goes, and another host's daemon answers once
-/// its Build Server did, or the leader's service fails the request with that daemon's loss.
+/// selected every revision, and another host's daemon answers once its Build Server did, or the
+/// leader's service fails the request with that daemon's loss.
 ///
 /// # Errors
 ///
-/// Fails when a Build Server refuses or cannot build a module, when no daemon runs on a host of
-/// `hosts` or it is lost before it answers, when another host is named and no `nodes` reaches it,
-/// and when a host prepares other modules than this host's.
+/// Fails when a Build Server refuses a revision, when no daemon runs on a host of `hosts` or it
+/// is lost before it answers, when another host is named and no `nodes` reaches it, and when a
+/// host prepares other modules than this host's.
 pub fn prepare_epoch(
     local: &BuildServer,
     nodes: Option<&EngineControl>,
@@ -1503,7 +1498,6 @@ pub fn prepare_epoch(
     tracing::info!(
         host = %local.host,
         others = ?others,
-        kernels = filled.kernels.len(),
         policy = %filled.policy.backend,
         "preparing the epoch's modules at every host's Build Server"
     );
@@ -1546,7 +1540,6 @@ pub fn prepare_epoch(
     }
     tracing::info!(
         hosts = others.len() + 1,
-        kernels = pinned.kernels.len(),
         policy = %pinned.policy.backend,
         "the epoch's modules are prepared at every host"
     );
@@ -1560,7 +1553,7 @@ pub fn prepare_epoch(
 /// # Errors
 ///
 /// The reason the reply states: the request's set does not read, this node's daemon states no
-/// Build Server, or the Build Server cannot be started or refuses or cannot build a module.
+/// Build Server, or the Build Server cannot be started or refuses a revision.
 pub(crate) fn prepare_node(
     runtime: &service::RuntimeDirectory,
     deployment: &str,
@@ -1582,7 +1575,6 @@ pub(crate) fn prepare_node(
     let server = BuildServer {
         host: prepare.host.clone(),
         socket,
-        targets: Vec::new(),
     };
     let prepared = prepare_at(&server, &filled).map_err(|error| format!("{error:#}"))?;
     Ok(process::ModulesPrepared {
@@ -1591,31 +1583,19 @@ pub(crate) fn prepare_node(
 }
 
 /// `filled` as a fixed module set: every package it names at the revision `server`, the leader
-/// daemon's own host's Build Server, selects for it, and every installed kernel package of every
-/// operator of this build at its selected revision.
+/// daemon's own host's Build Server, holds for it.
 ///
-/// This is the one selection of an apply. The daemon asks `cover` for each interface the
-/// deployment uses: the scheduling policy, the processing program and every kernel operator of
-/// this build's vocabulary ([`proto::module::operator::ALL`]), which is the engines' too: every
-/// engine a daemon starts runs its own image. Each operator is asked at the version of its
-/// interface this build launches ([`proto::module::operator::version`]), so only the package
-/// revisions that implement it are candidates. A package the deployment names, the policy or a pin
-/// of its `[kernels]` table, takes the revision it states, else its latest installed one (of the
-/// operator's version, for a pin); a pin of an operator this build does not launch, or of a
-/// revision of another version, is refused. Every candidate of an operator is recorded as well,
-/// one slot per package with the package as its part, a pinned backend at its pinned revision: for
-/// each descriptor key the engine later asks `cover` to select among exactly these revisions, so a
-/// package or a revision installed after this call is run by nobody until a configuration is
-/// applied again, and a later revision of one of them is a package change a configuration
+/// This is the one selection of an apply. A package the deployment names, the policy or the
+/// processing program, takes the revision it states, else its latest installed one; the set is
+/// part of the epoch's record, so a revision installed after this call is run by nobody until a
+/// configuration is applied again, and a later revision is a package change a configuration
 /// comparison sees. Every other host is then asked for exactly these revisions
 /// ([`prepare_epoch`]).
 ///
 /// # Errors
 ///
 /// Fails when the Build Server cannot be reached, or holds no package, or not the revision, the
-/// deployment names for an interface, or refuses the pins of an operator, and when the
-/// deployment pins an operator this build does not launch or a revision of another version of the
-/// operator's interface than this build launches.
+/// deployment names for an interface.
 pub fn with_store_modules(
     server: &BuildServer,
     filled: &crate::epoch::ModuleSet,
@@ -1629,270 +1609,39 @@ pub fn with_store_modules(
     })?;
 
     let mut complete = filled.clone();
-    // The programs state the versions of their interfaces in their modules, which their loader
-    // checks; their manifests state none to select by.
-    fix_revision(
-        &mut client,
-        proto::module::PROGRAM,
-        None,
-        &mut complete.policy,
-    )?;
+    fix_revision(&mut client, proto::module::PROGRAM, &mut complete.policy)?;
     if let Some(processing) = complete.processing.as_mut() {
-        fix_revision(&mut client, proto::module::PROGRAM, None, processing)?;
-    }
-    for (slot, package) in &mut complete.kernels {
-        let operator = proto::module::operator::named(&slot.op).with_context(|| {
-            format!(
-                "`kernels.{}` names no operator this build launches",
-                slot.op
-            )
-        })?;
-        let version = proto::module::operator::version(operator);
-        fix_revision(&mut client, operator, Some(version), package).with_context(|| {
-            format!(
-                "`kernels.{operator}`, of which this build launches version {version} of the \
-                 interface"
-            )
-        })?;
-    }
-    for &operator in proto::module::operator::ALL {
-        // The operator's pins, at their fixed revisions: a pinned backend is the operator's
-        // candidate at the revision its pins state.
-        let pins = complete
-            .kernels
-            .iter()
-            .filter(|(slot, _)| slot.op == operator)
-            .filter_map(|(slot, package)| {
-                let pin = proto::module::Pin {
-                    backend: package.backend.clone(),
-                    revision: Some(package.revision),
-                };
-                Some((slot.key.clone()?, pin))
-            })
-            .collect();
-        let selected = candidates(
-            &mut client,
-            operator,
-            Some(proto::module::operator::version(operator)),
-            pins,
-            Vec::new(),
-        )?;
-        for candidate in selected {
-            complete.kernels.insert(
-                proto::module::ModuleSlot {
-                    op: candidate.op,
-                    key: None,
-                    part: Some(candidate.backend.clone()),
-                },
-                proto::module::PackageRevision {
-                    backend: candidate.backend,
-                    revision: candidate.revision,
-                    arguments: toml::Table::new(),
-                },
-            );
-        }
+        fix_revision(&mut client, proto::module::PROGRAM, processing)?;
     }
     Ok(complete)
 }
 
-/// The candidates the Build Server selects among for `op`: every installed package of the
-/// interface that `fixed` leaves a candidate, each at its latest revision, the revision `pins`
-/// state of a pinned backend, or the revision `fixed` states, of the interface version
-/// `interface_version` when it states one.
-fn candidates(
-    client: &mut build_server::Client,
-    op: &str,
-    interface_version: Option<u32>,
-    pins: std::collections::BTreeMap<String, proto::module::Pin>,
-    fixed: Vec<(String, u32)>,
-) -> anyhow::Result<Vec<build_server::protocol::Package>> {
-    let coverage = client
-        .cover(&build_server::CoverRequest {
-            op: op.to_owned(),
-            // No target: a module set fixes revisions for every host of the deployment, and each
-            // engine selects among them for its own devices.
-            targets: Vec::new(),
-            keys: Vec::new(),
-            pins,
-            fixed,
-            interface_version,
-        })
-        .with_context(|| format!("asking the Build Server for the packages of {op}"))?;
-    Ok(coverage.candidates)
-}
-
-/// The kernel packages of a fixed module set, by slot ([`crate::epoch::ModuleSet::kernels`]).
-type Kernels = std::collections::BTreeMap<crate::epoch::KernelKey, proto::module::PackageRevision>;
-
-/// Whether the kernels `target` fixes select, for every descriptor key, the package the kernels
-/// `serving` fixes select: an engine of either set would launch the same kernel under every key,
-/// so a generation from `serving` to `target` would replace nothing.
-///
-/// Both are fixed sets ([`with_store_modules`]): each operator's candidates (the slots of no
-/// key, one revision of each backend) and the keys the `[kernels]` table pins. An engine selects a
-/// key's package as the Build Server's `cover` does (`engine::modules::load::select`): a pinned
-/// key goes to its pin, and every other key to the first candidate whose manifest covers it, so
-/// the candidates and the pins are all a selection reads. Two sets of different candidates may
-/// select otherwise for a key neither pins, which no daemon knows the engines launch, so they do
-/// not select alike. With the same candidates, a key neither set pins is selected alike, and a
-/// key either pins is compared by what each set selects for it: its pin, or the package `cover`
-/// at `server`, this daemon's own host's Build Server, covers it with among the set's candidates
-/// and pins. A table that comes to pin the packages the serving kernels select for their keys, or
-/// ceases to, therefore selects alike.
-///
-/// The selection reads no device's target, as the sets' own fixing does: every host selects among
-/// the same candidates, and the engines refuse a pin to a backend that builds for none of their
-/// devices when they select it.
-///
-/// # Errors
-///
-/// Fails when the Build Server cannot be reached, or refuses a set's pins or revisions.
-pub fn kernels_alike(
-    server: &BuildServer,
-    serving: &Kernels,
-    target: &Kernels,
-) -> anyhow::Result<bool> {
-    if serving == target {
-        return Ok(true);
-    }
-    if candidate_slots(serving).ne(candidate_slots(target)) {
-        return Ok(false);
-    }
-
-    // Every key either set pins, by operator.
-    let mut pinned: BTreeMap<&str, std::collections::BTreeSet<&str>> = BTreeMap::new();
-    for slot in serving.keys().chain(target.keys()) {
-        if let Some(key) = &slot.key {
-            pinned
-                .entry(slot.op.as_str())
-                .or_default()
-                .insert(key.as_str());
-        }
-    }
-    // The Build Server is reached only for a key one set leaves to the candidates.
-    let mut client = None;
-    for (op, keys) in pinned {
-        let served = selected(server, &mut client, op, &keys, serving)?;
-        if served != selected(server, &mut client, op, &keys, target)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// The candidates of `kernels`, every operator's slots of no key, in their order.
-fn candidate_slots(
-    kernels: &Kernels,
-) -> impl Iterator<Item = (&crate::epoch::KernelKey, &proto::module::PackageRevision)> {
-    kernels.iter().filter(|(slot, _)| slot.key.is_none())
-}
-
-/// The package, as its backend and revision, that `kernels` select for each of `op`'s `keys`:
-/// a pinned key's pin, and each other key the package the Build Server's `cover` covers it with
-/// among the set's candidates and pins, as an engine's selection asks it (no key is selected for
-/// a key no candidate covers). `client` is the connection to `server`, opened at the first key
-/// that needs it.
-fn selected(
-    server: &BuildServer,
-    client: &mut Option<build_server::Client>,
-    op: &str,
-    keys: &std::collections::BTreeSet<&str>,
-    kernels: &Kernels,
-) -> anyhow::Result<BTreeMap<String, (String, u32)>> {
-    let pins: BTreeMap<String, proto::module::Pin> = kernels
-        .iter()
-        .filter(|(slot, _)| slot.op == op)
-        .filter_map(|(slot, package)| {
-            let pin = proto::module::Pin {
-                backend: package.backend.clone(),
-                revision: Some(package.revision),
-            };
-            Some((slot.key.clone()?, pin))
-        })
-        .collect();
-    let mut selection = BTreeMap::new();
-    let mut unpinned = Vec::new();
-    for key in keys {
-        match pins.get(*key) {
-            Some(pin) => {
-                let package = (pin.backend.clone(), pin.revision.unwrap_or_default());
-                selection.insert((*key).to_owned(), package);
-            }
-            None => unpinned.push((*key).to_owned()),
-        }
-    }
-    if unpinned.is_empty() {
-        return Ok(selection);
-    }
-
-    // The candidates are exactly the set's revisions of the operator, as an engine names them.
-    let mut fixed: Vec<(String, u32)> = kernels
-        .iter()
-        .filter(|(slot, _)| slot.op == op)
-        .map(|(_, package)| (package.backend.clone(), package.revision))
-        .collect();
-    fixed.sort();
-    fixed.dedup();
-    let client = match client {
-        Some(client) => client,
-        None => client.insert(build_server::Client::connect(&server.socket).with_context(
-            || {
-                format!(
-                    "connecting to the Build Server of {} at {}",
-                    server.host,
-                    server.socket.display()
-                )
-            },
-        )?),
-    };
-    let coverage = client
-        .cover(&build_server::CoverRequest {
-            op: op.to_owned(),
-            targets: Vec::new(),
-            keys: unpinned,
-            pins,
-            fixed,
-            // The candidates are the set's own revisions, which its fixing held to the interface
-            // version this build launches.
-            interface_version: None,
-        })
-        .with_context(|| format!("asking the Build Server which packages cover {op}'s keys"))?;
-    for (package, keys) in coverage.covered {
-        for key in keys {
-            selection.insert(key, (package.backend.clone(), package.revision));
-        }
-    }
-    Ok(selection)
-}
-
-/// Fixes the revision of the package `package` names for `op`: the one it states, checked, or
-/// its latest installed one; of the version `interface_version` of the operator's interface
-/// when it states one, so a stated revision of another version is refused.
+/// Fixes the revision of the package `package` names for `op`: the one it states, checked to be
+/// installed, or its latest installed one, as the Build Server's listing states them.
 pub(crate) fn fix_revision(
     client: &mut build_server::Client,
     op: &str,
-    interface_version: Option<u32>,
     package: &mut proto::module::PackageRevision,
 ) -> anyhow::Result<()> {
-    let stated = (package.revision != 0).then(|| (package.backend.clone(), package.revision));
-    let selected = candidates(
-        client,
-        op,
-        interface_version,
-        Default::default(),
-        stated.into_iter().collect(),
-    )?
-    .into_iter()
-    .find(|candidate| candidate.backend == package.backend)
-    .with_context(|| match interface_version {
-        Some(version) => format!(
-            "no {op} package {} implementing version {version} of the operator's interface is \
-             installed",
+    let installed: Vec<u32> = client
+        .list()
+        .with_context(|| format!("asking the Build Server for the packages of {op}"))?
+        .into_iter()
+        .map(|entry| entry.package)
+        .filter(|installed| installed.op == op && installed.backend == package.backend)
+        .map(|installed| installed.revision)
+        .collect();
+    let selected = match package.revision {
+        0 => installed.into_iter().max(),
+        stated => installed.into_iter().find(|revision| *revision == stated),
+    };
+    package.revision = selected.with_context(|| match package.revision {
+        0 => format!("no {op} package {} is installed", package.backend),
+        stated => format!(
+            "no {op} package {} at revision {stated} is installed",
             package.backend
         ),
-        None => format!("no {op} package {} is installed", package.backend),
     })?;
-    package.revision = selected.revision;
     Ok(())
 }
 
@@ -1903,24 +1652,9 @@ fn prepare_at(
     server: &BuildServer,
     filled: &crate::epoch::ModuleSet,
 ) -> anyhow::Result<crate::epoch::ModuleSet> {
-    let policy_slot = proto::module::ModuleSlot::all(proto::module::PROGRAM);
-    let mut requests = Vec::with_capacity(filled.kernels.len() + 1);
-    for (slot, package) in &filled.kernels {
-        requests.push(build_server::PackageRequest {
-            slot: slot.clone(),
-            selector: build_server::Selector::Fixed(package.clone()),
-        });
-    }
-    requests.push(build_server::PackageRequest {
-        slot: policy_slot.clone(),
+    let request = build_server::PackageRequest {
+        op: proto::module::PROGRAM.to_owned(),
         selector: build_server::Selector::Fixed(filled.policy.clone()),
-    });
-    // The kernels' modules are built for the keys each engine's profile runs name, which an
-    // engine resolves when it starts, so nothing is built here.
-    let request = build_server::PrepareRequest {
-        targets: server.targets.clone(),
-        packages: requests,
-        descriptors: Vec::new(),
     };
     // Before the connect, not after it: a daemon that blocks opening the
     // socket names the host it was reaching from this line alone, and the
@@ -1937,69 +1671,20 @@ fn prepare_at(
             server.socket.display()
         )
     })?;
+    let policy = client
+        .prepare(&[request])
+        .with_context(|| format!("preparing the epoch's modules at {}", server.host))?
+        .into_iter()
+        .next()
+        .map(|(_, package)| package)
+        .context("the Build Server selected no scheduling policy package")?;
     tracing::info!(
         host = %server.host,
-        socket = %server.socket.display(),
-        targets = ?server.targets,
-        modules = request.packages.len(),
-        "asking a Build Server to prepare the epoch's modules"
-    );
-    // A cold prepare builds every module it was asked for, which on this host
-    // is minutes per package; the server reports each step as it goes. At
-    // `debug` those steps were invisible in a deployment's log, so a prepare
-    // that was working looked exactly like one that had died. The three states
-    // that change what a reader waits for are at `info`, and `Queued` — one
-    // line per module before anything happens — stays at `debug`.
-    let mut progress = |step: build_server::Progress| {
-        let building = matches!(
-            step.state,
-            build_server::BuildState::Building
-                | build_server::BuildState::Committed
-                | build_server::BuildState::Failed(_)
-        );
-        if building {
-            tracing::info!(
-                host = %server.host,
-                module = %step.path,
-                state = ?step.state,
-                "preparing a package's module"
-            );
-        } else {
-            tracing::debug!(
-                host = %server.host,
-                module = %step.path,
-                state = ?step.state,
-                "a package's module is queued"
-            );
-        }
-    };
-    let prepared = client
-        .prepare(&request, &mut progress)
-        .with_context(|| format!("preparing the epoch's modules at {}", server.host))?;
-    tracing::info!(
-        host = %server.host,
-        prepared = prepared.len(),
+        policy = %policy.backend,
+        revision = policy.revision,
         "a Build Server responded"
     );
-    let mut kernels = BTreeMap::new();
-    let mut policy = None;
-    for (slot, package) in prepared {
-        if slot == policy_slot {
-            policy = Some(package);
-        } else {
-            kernels.insert(slot, package);
-        }
-    }
-    let policy = policy.context("the Build Server selected no scheduling policy package")?;
-    anyhow::ensure!(
-        kernels.len() == filled.kernels.len(),
-        "the Build Server of {} selected modules for {} of the {} slots asked",
-        server.host,
-        kernels.len(),
-        filled.kernels.len()
-    );
     Ok(crate::epoch::ModuleSet {
-        kernels,
         policy,
         // The programs were fixed before the set: the Build Servers prepare the engines' modules,
         // and the leader daemon resolves the processing program itself.

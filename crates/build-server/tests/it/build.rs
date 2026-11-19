@@ -1,197 +1,75 @@
-//! Builds through the server (design sections 5.3 and 6.2): a vendor cubin is
-//! installed, stored and resolved as it is, a failed
-//! build stays failed for the server's life, and a store build
-//! (`build_server::build`) fills and extends a store from key lists.
+//! Builds through the server (design sections 5.3 and 6.2): a program is built
+//! from its installed workspace snapshot, a failed build stays failed for the
+//! server's life, and a store build (`build_server::build`) fills and extends
+//! a store from package directories.
 
 use std::path::{Path, PathBuf};
 
-use build_server::Error;
 use build_server::builder::BuildState;
-use build_server::manifest::{Manifest, ModuleForm, SINGLE_KEY};
+use build_server::manifest::{Manifest, SINGLE_KEY};
 use build_server::server::{BuildServer, ServerConfig};
 use build_server::source::MODULE_WASM;
 use build_server::target::Target;
+use proto::module::PROGRAM;
 
-use crate::support::{self, arch};
+use crate::support::{self, BACKEND, program_workspace};
 
-/// The operator and backend of the vendor cubin package these tests build.
-const OP: &str = "paged_attention";
-const BACKEND: &str = "trtllm";
+/// A program crate's source that does not compile.
+const BROKEN: &[u8] = b"pub extern \"C\" fn decide( -> i32 {}\n";
 
-/// Two keys of the package, and one it does not cover.
-const PAGE_64: &str = "dtype_bf16_page_64";
-const PAGE_128: &str = "dtype_bf16_page_128";
-const PAGE_32: &str = "dtype_bf16_page_32";
-
-/// The vendor cubin package of [`OP`] for two page sizes, carrying the cubin
-/// of each, in `directory`.
-fn cubin_package(directory: &Path) -> PathBuf {
-    let manifest = support::vendor_manifest(
-        OP,
-        BACKEND,
-        0,
-        r#"{ dtype = ["bf16"], page = ["64", "128"] }"#,
-        &arch(),
-    );
-    support::vendor_package(directory, &manifest, &[PAGE_64, PAGE_128])
-}
-
-#[test]
-fn a_vendor_cubin_is_installed_stored_and_resolved_as_it_is() {
-    let _exclusive = support::exclusive();
-    let temporary = tempfile::tempdir().unwrap();
-    let config = support::config(temporary.path());
-    let server = BuildServer::open(&config).unwrap();
-    let serving = support::serve(server, &temporary.path().join("build-server.sock"));
-    let mut client = serving.client();
-
-    let package = cubin_package(&temporary.path().join("package"));
-    let installed = client.install(&package).unwrap();
-    assert_eq!(installed.revision, 1);
-
-    let mut progress = Vec::new();
-    let prepared = client
-        .prepare(
-            &support::latest(OP, BACKEND, &[PAGE_64], vec![arch()]),
-            &mut |step| progress.push(step),
-        )
-        .unwrap();
-    assert_eq!(prepared.len(), 1);
-    assert_eq!(progress.len(), 1);
-    assert_eq!(progress[0].state, BuildState::Committed);
-    assert_eq!(progress[0].path.target, arch().to_string());
-    assert_eq!(progress[0].path.descriptor, PAGE_64);
-
-    let resolved = client
-        .resolve(OP, &prepared[0].1, &arch(), PAGE_64, &mut |_| {})
-        .unwrap();
-    assert_eq!(resolved.form, ModuleForm::Cubin);
-    assert_eq!(resolved.interface, service::Versions::one(1));
-    let names: Vec<&str> = resolved
-        .files
-        .iter()
-        .map(|file| file.name.as_str())
-        .collect();
-    assert_eq!(
-        names,
-        [format!("metadata_{PAGE_64}.json").as_str(), "module.cubin"]
-    );
-    assert_eq!(
-        resolved.metadata.as_deref(),
-        Some(format!("metadata_{PAGE_64}.json").as_str()),
-        "the resolve response names the metadata the module holds"
-    );
-    assert_eq!(
-        support::file_of(&resolved, "module.cubin"),
-        support::cubin(PAGE_64),
-        "the module is the package's cubin, byte for byte"
-    );
-    assert!(
-        resolved
-            .files
-            .iter()
-            .all(|file| file.path.starts_with(&config.store_roots[0].path)),
-        "the module is in this host's writable store root"
-    );
-
-    let listing = client.list().unwrap();
-    assert_eq!(listing[0].modules.len(), 1);
-    assert_eq!(listing[0].modules[0].descriptor, PAGE_64);
-    assert_eq!(listing[0].modules[0].form, ModuleForm::Cubin);
-
-    drop(client);
-    serving.stop().unwrap();
-}
-
-/// A failed build stays failed for the server's life, for `resolve` as for
-/// `prepare`, so a broken package cannot spin; a server opened again builds
-/// it anew.
+/// A failed build stays failed for the server's life, so a broken package
+/// cannot spin; a server opened again builds it anew.
 #[test]
 fn a_failed_build_stays_failed_for_the_servers_life() {
     let _exclusive = support::exclusive();
     let temporary = tempfile::tempdir().unwrap();
     let config = support::config(temporary.path());
     let server = BuildServer::open(&config).unwrap();
-    let package = cubin_package(&temporary.path().join("package"));
-    // Launch metadata that names no kernel: a module nothing can launch,
-    // which the build refuses.
-    let metadata = format!("artifact/metadata_{PAGE_64}.json");
-    std::fs::write(package.join(&metadata), br#"{"shared": 0}"#).unwrap();
+    let package = program_workspace(&temporary.path().join("source"));
+    support::write(&package, &[("src/lib.rs", BROKEN)]);
     let installed = server.install(&package).unwrap();
     let revision = support::revision(BACKEND, installed.revision);
+    // The error as its text: what a client is told of a failed build.
+    let resolve = |server: &BuildServer, progress: &mut Vec<_>| {
+        server
+            .resolve(
+                PROGRAM,
+                &revision,
+                &Target::wasm(),
+                SINGLE_KEY,
+                &mut |step| progress.push(step),
+            )
+            .map_err(|error| error.to_string())
+    };
 
     let mut progress = Vec::new();
-    let failed = server
-        .resolve(OP, &revision, &arch(), PAGE_64, &mut |step| {
-            progress.push(step)
-        })
-        .expect_err("a module nothing can launch is not built");
-    assert!(matches!(&failed, Error::Build { .. }), "{failed}");
-    assert!(failed.to_string().contains("no name field"), "{failed}");
+    let failed = resolve(&server, &mut progress).expect_err("a crate that does not compile");
+    assert!(
+        failed.starts_with(&format!("building {PROGRAM} {BACKEND} revision 1 for")),
+        "{failed}"
+    );
+    assert!(failed.contains("cargo build failed"), "{failed}");
     assert!(matches!(progress[..], [ref step] if matches!(step.state, BuildState::Failed(_))));
 
     // An installed revision is never edited in service; the test repairs this
     // one so that a build retried now would succeed, which leaves the
     // remembered failure as the only reason for another.
-    let installed_directory = config
-        .package_root
-        .join(format!("{OP}/{BACKEND}/{}", installed.revision));
-    std::fs::write(installed_directory.join(&metadata), support::METADATA).unwrap();
+    let installed_directory = support::revision_directory(&config.package_root, installed.revision);
+    support::write(
+        &installed_directory.join("workspace/policy"),
+        &[("src/lib.rs", support::SOURCE)],
+    );
 
     let mut retried = Vec::new();
-    let again = server
-        .resolve(OP, &revision, &arch(), PAGE_64, &mut |step| {
-            retried.push(step)
-        })
-        .expect_err("the failure stays");
-    assert_eq!(again.to_string(), failed.to_string());
+    let again = resolve(&server, &mut retried).expect_err("the failure stays");
+    assert_eq!(again, failed);
     assert!(retried.is_empty(), "no build ran again");
-    let prepared = server.prepare(
-        &support::latest(OP, BACKEND, &[PAGE_64], vec![arch()]),
-        &mut |_| {},
-    );
-    assert!(matches!(prepared, Err(Error::Build { .. })));
 
     drop(server);
     let reopened = BuildServer::open(&config).unwrap();
-    let module = reopened
-        .resolve(OP, &revision, &arch(), PAGE_64, &mut |_| {})
-        .unwrap();
-    assert_eq!(
-        support::file_of(&module, "module.cubin"),
-        support::cubin(PAGE_64)
-    );
-}
-
-/// What one store build reported: each key with the backends that built it.
-type Reports = Vec<(String, Vec<String>)>;
-
-/// Builds the [`OP`] `keys` from the package tree `tree` into the store
-/// directory `store`, for [`arch`], and returns the failures and what was
-/// reported of each key.
-fn store_build(store: &Path, cache: &Path, tree: &Path, keys: &[&str]) -> (Vec<String>, Reports) {
-    let keys: Vec<(String, String)> = keys
-        .iter()
-        .map(|key| (OP.to_owned(), (*key).to_owned()))
-        .collect();
-    let mut reports = Reports::new();
-    let failures = build_server::build::build(
-        &store_config(store, cache),
-        tree,
-        &keys,
-        Some(&arch()),
-        &[],
-        &mut |op, key, backends| {
-            assert_eq!(op, OP);
-            let backends = backends
-                .iter()
-                .map(|(backend, _)| backend.clone())
-                .collect();
-            reports.push((key.to_owned(), backends));
-        },
-    )
-    .unwrap();
-    (failures, reports)
+    let mut rebuilt = Vec::new();
+    resolve(&reopened, &mut rebuilt).expect("a server opened again builds the revision anew");
+    assert!(matches!(rebuilt[..], [ref step] if step.state == BuildState::Committed));
 }
 
 /// The configuration of a server over the store directory `store`.
@@ -201,29 +79,44 @@ fn store_config(store: &Path, cache: &Path) -> ServerConfig {
     config
 }
 
-/// What a server over the store directory `store` serves: each revision of
-/// the [`OP`] package with the keys of its modules.
-fn served(store: &Path, cache: &Path) -> Vec<(u32, Vec<String>)> {
+/// What a server over the store directory `store` serves: each revision with
+/// the number of its modules.
+fn served(store: &Path, cache: &Path) -> Vec<(u32, usize)> {
     let server = BuildServer::open(&store_config(store, cache)).unwrap();
     server
         .list()
         .unwrap()
         .into_iter()
-        .map(|entry| {
-            let keys = entry
-                .modules
-                .into_iter()
-                .map(|module| module.descriptor)
-                .collect();
-            (entry.package.revision, keys)
-        })
+        .map(|entry| (entry.package.revision, entry.modules.len()))
         .collect()
 }
 
-/// A store is extended by building more keys into it: a package whose files
-/// are unchanged keeps its installed revision, so the modules built earlier
-/// stay under the revision the store serves, and Python bytecode beside the
-/// sources is not a change. A changed package is installed as a new revision.
+/// Builds `packages` into the store directory `store`, and returns the
+/// failures and what was reported of each package: its backend and the number
+/// of files its module holds.
+fn store_build(
+    store: &Path,
+    cache: &Path,
+    packages: &[PathBuf],
+) -> (Vec<String>, Vec<(String, Option<usize>)>) {
+    let mut reports = Vec::new();
+    let failures = build_server::build::build(
+        &store_config(store, cache),
+        packages,
+        &mut |op, backend, files| {
+            assert_eq!(op, PROGRAM);
+            reports.push((backend.to_owned(), files));
+        },
+    )
+    .unwrap();
+    (failures, reports)
+}
+
+/// A store is extended by building into it: a package whose files are
+/// unchanged keeps its installed revision, so the module built earlier stays
+/// the one the store serves, and a changed package is installed as a new
+/// revision with a module of its own. A package that does not build is
+/// reported among the failures, and the rest still build.
 #[test]
 fn a_build_into_an_existing_store_keeps_the_revision_of_an_unchanged_package() {
     let _exclusive = support::exclusive();
@@ -232,127 +125,45 @@ fn a_build_into_an_existing_store_keeps_the_revision_of_an_unchanged_package() {
         temporary.path().join("store"),
         temporary.path().join("cache"),
     );
-    let tree = temporary.path().join("kernels");
-    let package = cubin_package(&tree.join(OP).join(BACKEND));
+    let package = program_workspace(&temporary.path().join("source"));
 
-    let (failures, _) = store_build(&store, &cache, &tree, &[PAGE_64]);
+    let (failures, reports) = store_build(&store, &cache, std::slice::from_ref(&package));
     assert!(failures.is_empty(), "{failures:?}");
-    assert_eq!(served(&store, &cache), [(1, vec![PAGE_64.to_owned()])]);
+    assert_eq!(reports, [(BACKEND.to_owned(), Some(1))]);
+    assert_eq!(served(&store, &cache), [(1, 1)]);
 
-    // Bytecode a Python build or check left beside the sources.
-    support::write(&package, &[("__pycache__/build.cpython-312.pyc", b"\0")]);
-    store_build(&store, &cache, &tree, &[PAGE_128]);
+    store_build(&store, &cache, std::slice::from_ref(&package));
     assert_eq!(
         served(&store, &cache),
-        [(1, vec![PAGE_128.to_owned(), PAGE_64.to_owned()])],
+        [(1, 1)],
         "an unchanged package was installed again"
     );
 
-    support::write(
-        &package,
-        &[(
-            &format!("artifact/metadata_{PAGE_64}.json"),
-            br#"{"name": "edited"}"#,
-        )],
-    );
-    store_build(&store, &cache, &tree, &[PAGE_64]);
+    support::write(&package, &[("src/lib.rs", BROKEN)]);
+    let (failures, reports) = store_build(&store, &cache, std::slice::from_ref(&package));
+    assert_eq!(reports, [(BACKEND.to_owned(), None)]);
+    assert_eq!(failures.len(), 1, "{failures:?}");
     assert_eq!(
         served(&store, &cache),
-        [
-            (1, vec![PAGE_128.to_owned(), PAGE_64.to_owned()]),
-            (2, vec![PAGE_64.to_owned()])
-        ],
+        [(1, 1), (2, 0)],
         "a changed package kept its revision"
     );
 }
 
-/// A store's modules are found by what built them, not by a revision number
-/// alone: a package root installed again from other files numbers its
-/// revision 1 again, and the store returns the module of those files rather
-/// than the one the earlier revision 1 committed.
-#[test]
-fn a_revision_numbered_again_never_serves_the_module_of_other_files() {
-    let _exclusive = support::exclusive();
-    let temporary = tempfile::tempdir().unwrap();
-    let (store, cache) = (
-        temporary.path().join("store"),
-        temporary.path().join("cache"),
-    );
-    let tree = temporary.path().join("kernels");
-    let package = cubin_package(&tree.join(OP).join(BACKEND));
-    store_build(&store, &cache, &tree, &[PAGE_64]);
-
-    std::fs::remove_dir_all(store.join(build_server::build::PACKAGES)).unwrap();
-    let edited = [support::cubin(PAGE_64).as_slice(), b"edited"].concat();
-    support::write(
-        &package,
-        &[(&format!("artifact/module_{PAGE_64}.cubin"), &edited)],
-    );
-    store_build(&store, &cache, &tree, &[PAGE_64]);
-    assert_eq!(served(&store, &cache), [(1, vec![PAGE_64.to_owned()])]);
-
-    let server = BuildServer::open(&store_config(&store, &cache)).unwrap();
-    let module = server
-        .resolve(
-            OP,
-            &support::revision(BACKEND, 1),
-            &arch(),
-            PAGE_64,
-            &mut |_| {},
-        )
-        .unwrap();
-    assert_eq!(
-        support::file_of(&module, "module.cubin"),
-        edited,
-        "the store served the module of the earlier installation's files"
-    );
-}
-
-/// A store build reports each key with the backends that built it, names a
-/// key no package built among its failures, and still builds the rest.
-#[test]
-fn a_build_reports_the_keys_no_package_built_and_builds_the_rest() {
-    let _exclusive = support::exclusive();
-    let temporary = tempfile::tempdir().unwrap();
-    let (store, cache) = (
-        temporary.path().join("store"),
-        temporary.path().join("cache"),
-    );
-    let tree = temporary.path().join("kernels");
-    cubin_package(&tree.join(OP).join(BACKEND));
-
-    let (failures, reports) = store_build(&store, &cache, &tree, &[PAGE_64, PAGE_32]);
-    assert_eq!(
-        reports,
-        [
-            (PAGE_64.to_owned(), vec![BACKEND.to_owned()]),
-            (PAGE_32.to_owned(), Vec::new()),
-        ]
-    );
-    assert_eq!(failures.len(), 1, "{failures:?}");
-    assert!(failures[0].contains(PAGE_32), "{failures:?}");
-    assert_eq!(served(&store, &cache), [(1, vec![PAGE_64.to_owned()])]);
-}
-
 /// Every program of the release (`crates/scheduling/policies/<name>` and the
 /// processing program `crates/processing/program`, the packages the server
-/// installs from a source tree) is built by the server
-/// from the snapshot its installation took of its whole workspace, with the
-/// lockfile's sources vendored and nothing fetched, into a module that states
-/// its kind; a second server over the same roots resolves the committed
-/// modules without building them.
+/// installs from a source tree) is built by the server from the snapshot its
+/// installation took of its whole workspace, with the lockfile's sources
+/// vendored and nothing fetched, into a module that states its kind; a second
+/// server over the same roots resolves the committed modules without building
+/// them.
 #[test]
 #[ignore = "builds the workspace's programs for wasm32 with cargo: run with --ignored"]
 fn the_release_programs_are_built_from_their_installed_snapshots() {
     let _exclusive = support::exclusive();
     let temporary = tempfile::tempdir().unwrap();
     let config = support::config(temporary.path());
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let programs: Vec<PathBuf> = build_server::tree::packages(&source)
-        .unwrap()
-        .into_iter()
-        .filter(|directory| Manifest::load(directory).unwrap().op == "program")
-        .collect();
+    let programs = build_server::tree::packages(&support::repository()).unwrap();
     let names: Vec<String> = programs
         .iter()
         .map(|directory| Manifest::load(directory).unwrap().backend)
@@ -361,7 +172,6 @@ fn the_release_programs_are_built_from_their_installed_snapshots() {
         names,
         [
             "arrival",
-            "backend",
             "chunk",
             "expert-order",
             "layout",
@@ -375,18 +185,16 @@ fn the_release_programs_are_built_from_their_installed_snapshots() {
     let mut revisions = Vec::new();
     for directory in &programs {
         let installed = server.install(directory).unwrap();
+        let revision = support::revision(&installed.backend, installed.revision);
         server
-            .prepare(
-                &support::latest("program", &installed.backend, &[SINGLE_KEY], Vec::new()),
-                &mut |_| {},
-            )
+            .resolve(PROGRAM, &revision, &Target::wasm(), SINGLE_KEY, &mut |_| {})
             .unwrap_or_else(|error| {
                 panic!(
                     "the server builds {} from its snapshot: {error}",
                     installed.backend
                 )
             });
-        revisions.push(support::revision(&installed.backend, installed.revision));
+        revisions.push(revision);
     }
     drop(server);
 
@@ -395,7 +203,7 @@ fn the_release_programs_are_built_from_their_installed_snapshots() {
         let mut progress = Vec::new();
         let module = server
             .resolve(
-                "program",
+                PROGRAM,
                 revision,
                 &Target::wasm(),
                 SINGLE_KEY,
@@ -403,7 +211,6 @@ fn the_release_programs_are_built_from_their_installed_snapshots() {
             )
             .unwrap();
         assert!(progress.is_empty(), "the committed module was built again");
-        assert_eq!(module.form, ModuleForm::Wasm);
         assert!(
             support::file_of(&module, MODULE_WASM).starts_with(b"\0asm"),
             "the module is a wasm32 binary"

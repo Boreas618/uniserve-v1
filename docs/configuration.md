@@ -133,7 +133,6 @@ args = { ranks = 4 }
 | `chunk` | control | `uniserve_ttft_seconds` and `uniserve_tpot_seconds` p99 by `replica` | `scheduler_config.chunked_prefill_size` |
 | `expert-order` | control | `uniserve_expert_tokens_total` by `layer` and `expert` | `moe_config.expert_order` |
 | `layout` | control | `uniserve_scheduler_running_requests` mean, `uniserve_generation_tokens_total` rate | the options of the named layouts (`worker_groups`, ...) |
-| `backend` | control | `uniserve_step_device_seconds` p50 of phase `decode` by `module`, `uniserve_kernel_launches_total` of its operator by `descriptor` | `profiling_config.fence_modules`, `fence_probes`, `fence_probes_off`; `[kernels.<op>]` |
 | `role` | control (planning) | `uniserve_ttft_seconds` and `uniserve_tpot_seconds` p99, `uniserve_scheduler_running_requests` by `replica` | `replicas.<id>.role` |
 | `ttft` | routing | each request and the replicas' roles, queued prefill tokens, remaining batch time, running requests, reservable pages and prefix hits | the request's prefill and decode replicas |
 
@@ -188,23 +187,6 @@ worker_groups = [
 | `weight` | `0.2` | The weight of each new throughput in a record's moving average |
 | `pause` | `"1h"` | How long a rolled-back change holds the program back |
 
-**`backend`** deepens observation when the decode step slows and moves the attention kernels to the faster backend. Every period it compares the decode step's median device time over the last `window` with its median over the last `baseline`; when it is more than `slowdown` slower, and no probe opened within `interval`, it opens a probe: `profiling_config.fence_modules` becomes `modules`, `fence_probes` true and `fence_probes_off` empty. From the step that reads the probe in the configuration it runs for `probe`, and then the program writes the three options back to the values they had before it and reads what it measured: each module class's median device time per decode step (a class slower than its record of earlier probes by more than `slowdown` is logged as slowed), the descriptor keys its operator `op` launched, and the device time of the `attention` classes, which is averaged into the record of the backend these keys ran on (the one `[kernels.<op>]` pins, or the first of `backends`, which the Build Server selects by priority, for a key it does not pin). When the keys ran on one backend and the next of `backends` has a record on them faster than this probe by more than `margin`, or no record while an attention class is among the slowed ones, the program pins the keys in `[kernels.<op>]` to that backend, at the revision the table already pins it at for the operator or at `latest`, in the same change as the probe's end; the move takes effect as a kernel generation. Closing a probe is never held back.
-
-| Argument | Default | Meaning |
-| --- | --- | --- |
-| `slowdown` | `0.1` | How much slower the decode step, and a module class against its record, counts as slowed |
-| `window` | `"10s"` | The span of the step time compared with the baseline |
-| `baseline` | `"1h"` | The span of the baseline |
-| `probe` | `"30s"` | How long a probe measures |
-| `modules` | `["*"]` | The module class patterns a probe places probes on |
-| `attention` | `["*.Attention"]` | The patterns of the attention module classes |
-| `op` | `"paged_attention"` | The attention operator |
-| `backends` | `["trtllm", "triton"]` | The backends the keys move between, the one the Build Server selects for an unpinned key first |
-| `margin` | `0.05` | How much faster, as a fraction of the probe's time, the other backend's record must be |
-| `interval` | `"10m"` | The least time between two probes |
-| `weight` | `0.3` | The weight of each probe's time in a record's moving average |
-| `pause` | `"1h"` | How long a rolled-back change holds the program back |
-
 **`role`** plans the replicas' roles in place. Every period it reads the deployment's p99 TTFT and TPOT over the last `window`: when TTFT is over `ttft` while TPOT is below `(1 - room)` times `tpot`, the decode replica with the fewest running requests becomes a prefill replica; when TPOT is over `tpot` while TTFT is below `(1 - room)` times `ttft`, the prefill replica with the fewest running requests becomes a decode replica. Each role keeps at least `keep` replicas, mixed replicas never change, and a change waits `interval` after the program's last one. A replica is built mixed, so the change takes effect at its next step: it finishes the requests of its former role and admits those of its new one, its process, weights and KV staying.
 
 | Argument | Default | Meaning |
@@ -251,34 +233,11 @@ The deployment's Build Server (`uniserve build-server serve --deployment NAME`, 
 
 The deployment's Build Server settings are those of the daemon that serves the deployment. A change of `build_config` is the daemon's exec: the server serves on as it is until the next image went on with the deployment, and is replaced then; an image that refuses the exec leaves it as it was ([The daemon's exec](admin.md#the-daemons-exec)).
 
-A store is built for a deployment from its kernel inventory. Every kernel a serving deployment's main processes launch is counted in its observation store as `uniserve_kernel_launches_total`, labelled by its operator (`op`) and its descriptor key (`descriptor`) ([admin](admin.md)), so the inventory is one query of `/admin/query`. Each row of the answer, written as one `operator<TAB>descriptor key` line, is the key list `build-server build --keys` reads; a store built from it holds the modules of every kernel the deployment launched, for the target it is built for:
-
-```bash
-curl --unix-socket "$admin" -G http://admin/admin/query --data-urlencode "q=
-  SELECT labels['op'] AS op, labels['descriptor'] AS descriptor, sum(value) AS launches
-  FROM stats WHERE name = 'uniserve_kernel_launches_total' GROUP BY 1, 2 ORDER BY 1, 2" \
-  | jq -r '.[] | "\(.op)\t\(.descriptor)"' > keys.txt
-uniserve build-server build --keys keys.txt --packages crates/ops/kernels --target sm_100a \
-  --source . --store store
-```
-
-`build --package DIR` installs a package that fills a whole interface with one module, a program such as a scheduling policy, and builds that module for `wasm32-unknown-unknown` with cargo; it is repeatable and combines with `--keys`.
-
 Some options configure one kind of model, by what the served model family serves: `max_num_batched_tokens`, `scheduler_config.chunked_prefill_size`, `speculative_config`, `chat_config` and `image_fetch_config` configure chat models (Qwen3-MoE); `video_config`, `media_config` and `video_job_config` configure video generation (MiniMax-H3). Startup refuses such an option stated for a model of the other kind, naming the option and the served family.
 
 ## Options
 
 Each option's destination follows what its value is used for: a value that builds the main process is **build config**; one that selects an implementation is a **module selection**; one that only steers a decision is a **package parameter**; what the daemon reads stays in the **host layer**. An option a section does not name separately has the destination stated under that section's heading; the sections whose options split state it per field below.
-
-The `[kernels]` table is the one module selection of kernels (`modules_of`, `crates/daemon/src/epoch.rs`): each sub-table is an operator, by its name, one the build of `uniserve` launches (`crates/proto/src/module/operators.toml`; a pin of another operator is refused when the epoch's modules are fixed), and each key in it is one descriptor key of the operator, in the canonical text the kernel observations label it by (`op` and `descriptor` of `uniserve_kernel_launches_total`), matched exactly; its value pins the key to `backend@revision`, or `backend@latest`, which the apply fixes to the latest installed revision that implements the version of the operator's interface the build launches and records in the revision's `lock.toml`; a pin of a revision of another interface version is refused, naming both versions. Every key the table does not list takes the installed package that covers it with the highest manifest `priority`, the backend whose name sorts first among equal priorities (`cover`, `architecture.md`, the Build Server). A pinned backend that is not installed, not at the pinned revision, or does not cover its key is refused when the epoch's modules are prepared, and one backend serves an operator at one revision, so the pins of an operator state one revision of each backend. A key no device launches pins nothing. A change of the table that selects other kernels is a kernel generation: the serving engines capture the buckets whose kernels change in the background and switch bucket by bucket. A change whose pins select, for every key, the package the serving epoch selects for it (pins of the serving kernels added or removed, with every operator's candidates unchanged) is no generation: the revision records the table, and no engine is asked anything.
-
-```toml
-[kernels.paged_attention]
-"phase_decode_dtype_bf16_kv_bf16_out_bf16_head_dim_128_page_64_q_heads_32_kv_heads_4_mask_causal_window_false_len_40960" = "trtllm@7"
-
-[kernels.expert_exchange]
-"mode_dispatch_hidden_2048_intermediate_768_top_8_experts_128_max_tokens_512_ranks_2_attention_0_multiprocessors_148_dtype_bf16" = "deepep@latest"
-```
 
 ### Top level
 
@@ -287,7 +246,7 @@ The `[kernels]` table is the one module selection of kernels (`modules_of`, `cra
 | Operations the daemon applies in place (`step`, [admin API](admin.md#operations)) | `served_model_name`, `paused`, `asleep`, `flush`, `adapters` |
 | Build config | `model`, `model_dir`, `max_model_len`, `lora`, `lora_dir`, `dtype`, `quantization`, `max_running_requests`, `mem_fraction_static`, `tensor_parallel_size`, `data_parallel_size`, `worker_groups`, `hosts`, `engine_host` |
 | Host layer | `mm_processor_kwargs` |
-| Module selection | `kernels`, the `[kernels]` table (above), `package` |
+| Module selection | `package` |
 | Package parameter | `max_num_batched_tokens` (the scheduling policy's bound); read at `crates/daemon/src/epoch.rs:1364-1366` |
 | Retired, refused by name | `quantization_config`: the option is stated as `quantization`, and the retired spelling is refused with the name to state instead |
 
@@ -302,7 +261,6 @@ The `[kernels]` table is the one module selection of kernels (`modules_of`, `cra
 | `dtype` | `"bfloat16"` | Element type of parameters and activations: `bfloat16`, `float16` or `float32` |
 | `quantization` | `{}` | Precision policy: `mode` (`quality`, `balanced`, `performance`, `maximum`) and representations selected by module under `modules` (`bf16`, `fp16`, `fp8`, `nvfp4`); empty selects the checkpoint's own quantization. The model family interprets it when the engine opens the checkpoint and refuses a policy it does not serve, naming each module: MiniMax-H3 serves every mode and selection but `video_vae = "bf16"` over a dense checkpoint, converting its FP8 and NVFP4 modules' projections at load and measuring each activation's scale on every call ([FastH3 precision](minimax_h3/minimax_h3.md#precision)); the chat families state no mode and no module, and a checkpoint that declares its own quantization takes no policy |
 | `mm_processor_kwargs` | `{}` | Options of the model's multimodal processor; MiniMax-H3 takes `reference_image_short_edge` and `enlarge_references` ([FastH3 guide](minimax_h3/minimax_h3.md#startup-and-capacity)) |
-| `kernels` | `{}` | The package each listed descriptor key of each operator is pinned to, `backend@revision` or `backend@latest` (above); a key it does not list is the Build Server's to select by manifest priority |
 | `package` | Unset | The deployment's root crate, by its absolute directory: a program whose `main` calls the `register` of the packages the deployment is composed of (`crates/uniserve`, the interface crate). The engines build it with cargo for `wasm32-unknown-unknown` into `packages` of the cache directory (`$XDG_CACHE_HOME/uniserve`), run its `main` in an instance of the module on each rank, and serve the model it registers for the checkpoint's architecture (`architectures[0]` of `config.json`) in place of their own family of it: the model's `forward` runs in the module once per captured bucket and is replayed from then on. A model package is served whole on one rank (no tensor, pipeline, sequence or expert split). Its memory is laid out from the contexts its `state` declares: one appended context of every attention layer's keys and values, its cache, and any number of overwritten contexts, each a recurrent state a request keeps, whose snapshots are checkpoints at page boundaries: the layers its forward writes through the recurrent operators (`causal_conv1d`'s window of a convolution's last inputs, `gated_delta_rule`'s FP32 matrices), each with the fields they write and the declared bytes in all, or one field of its bytes when no such operator writes it; a context with a window or keyed by content refuses the model, and so does an appended context neither the forward's attention, the draft's attention, nor the forward's kept rows write. A model whose `forward` is called with the function `draft` and writes keys and values into an appended context of its own there has a drafter (`packages/qwen36-mtp`): that context is the draft cache, an appended context its forward copies its last hidden states into (`compute::copy`) is the rows the draft continues from, and a deployment that speculates (`speculative_config`) verifies through the model's forward and drafts through its `draft`, each choosing its tokens through the runner's selection; which drafts stand is the runner's rejection rule. A prefill that scores its prompt (`prompt_logprobs`) computes every token's logits in the package's forward, its batch naming every token a logits row. A routed block's experts are held in the checkpoint's order. A forward that traps ends the package's instance: the engine loads the package again in a new instance over the weights the first one read, runs the forward again when the trapped one launched nothing, and the requests in flight go on with the blocks they hold. A change to another crate is a kernel generation: the serving engines open the model in the new module beside the serving one over the same weights, capture every graph with it, and switch to it whole at a step boundary, the requests in flight continuing; the trial and its rollback are a generation's ([Updates](admin.md#updates)) |
 | `max_running_requests` | `128` | Concurrently resident requests, clamped to what the workers hold: each worker group holds this many request slots, or as many as its ranks' shares of their GPUs hold beside the weights, the graph pools and the fewest KV units when fewer fit (a slot holds a token request's slot state and, for a model that keeps a recurrent state, one checkpoint of it, or a video request's trajectory and its products on the rank), and a start whose share holds no slot fails, naming the bytes one slot needs |
 | `max_logprobs` | `20` | The most likely tokens a request may ask for at a generated or a prompt position (`top_logprobs`, `prompt_logprobs`), which every sampling graph computes for each row it samples; a request asking for more is refused. A change is a kernel generation (`generation`): the serving engines capture every graph again for the new candidates in the background, with the kept rows of a speculating runner sized for them, and switch to them whole at one batch boundary; until the update commits the API admits requests within the lower of the two counts, and after a rollback within the serving one |
@@ -507,7 +465,7 @@ Each entry is the median over the point's reports of the step time over its run'
 
 ### `moe_config`
 
-**Destination, per field:** `expert_parallel` is build config; `microbatches` shapes the graphs an expert union captures and takes effect as a kernel generation (`generation`). Which exchange package fills each of the `expert_exchange` operator's keys is the `[kernels]` table's pin, else the Build Server's selection by manifest priority.
+**Destination, per field:** `expert_parallel` is build config; `microbatches` shapes the graphs an expert union captures and takes effect as a kernel generation (`generation`).
 
 
 [Expert parallelism](expert_parallelism.md) describes each exchange.
@@ -549,7 +507,7 @@ Each entry is the median over the point's reports of the step time over its run'
 | `standby` | `false` | Keep a parked standby beside every node's main process of the serving epoch. The standby is a second child of the same group, rank and epoch at the next launch generation, with its own CUDA contexts: it maps the epoch's weights, captures its graphs on the warmup scratch units, keeps its graph pools, scratch and communicators resident or suspended per `standby_storage`, and parks; it reports `Parked` when it is ready, and `Promoted` when the promotion took effect: an update's target is parked by the switch that starts it and answers those reports to it, while the standby a serving epoch keeps parks while it starts and is promoted in place when its failure domain fails, without an update in flight. When the serving main process fails with a process-fatal fault, its whole failure domain — the node's main process plus every cross-node group it is in — promotes one parked child per node, every promotion issued before any answer is awaited, and each node then starts a new standby at the generation after the promoted one. A member of the domain without a parked standby makes the domain relaunch instead, and a GPU that needs a reset takes its node's standby with it, so only migration to another node or replica helps. No standby exists while the epoch is in precopy or on probation: a fault there reverts the update, and the epoch is started again rather than promoted. Each standby child holds a CUDA context, graph pools and workspaces of its own, which the device storage `mem_fraction_static` leaves must hold. The workers a main process still starts keep their standby by the same rule until the worker process is retired: a group that is its own failure domain and runs on one node keeps a standby rank group, and the groups of an expert epoch or on several nodes keep a standby epoch of the domain |
 | `standby_storage` | `auto` | How a parked standby (a node's standby child, a group's standby rank group or a failure domain's standby epoch) keeps the device storage of its graph pools, operator scratch, expert all-to-all workspaces and NCCL communicators: `resident`; `suspended`, released on the device and restored at the promotion, before its graphs run (the graph storage is copied to host storage and back with its contents at unchanged addresses; the `alltoall` exchange's MNNVL workspace is unmapped and mapped again at its addresses by every rank of the epoch together; NCCL communicators are suspended and resumed, and every engine captures their collectives without NCCL graph buffer registration (the engine process states `NCCL_GRAPH_REGISTER=0` for its NCCL library itself), since a registered buffer's peers keep mapping the storage the suspension gave back; the `deepep` exchange's windows and the colocated `megamoe` exchange's NVSHMEM heap, which cannot keep their addresses, are freed, and the promotion creates them again and captures the graphs that run expert steps anew); or `auto`, resident while every device keeps beside it a tenth of its storage, the share a serving worker leaves for graphs and activations, and suspended otherwise. The ranks of an epoch, group or domain take one mode: one rank's crowded device suspends them all. A standby that lacks that share even suspended is not kept |
 
-A worker compiles no kernel. A main process resolves the modules its forwards launch at its host's Build Server, which builds a module its store lacks within `build_config`'s `max_jobs` and `host_reserve` ([Host services](#host-services), [The Build Server](architecture.md#the-build-server)).
+A worker compiles no kernel: the kernels a main process's forwards launch are compiled while it prepares, before its first serving step, through the compile cache (`crates/compile`).
 
 ### `profiling_config`
 

@@ -78,7 +78,6 @@ impl Deployment {
             SERVING,
             EpochRecord {
                 config: serving.engine.clone(),
-                kernels: serving.modules.kernels.clone(),
                 policy: serving.modules.policy.clone(),
                 processing: serving.modules.processing.clone(),
                 previous: None,
@@ -429,7 +428,7 @@ fn a_generation_update_serves_on_trial_and_a_commit_keeps_it() {
     assert_eq!(record.status, EpochState::Trial);
     assert_eq!(record.policy, deployment.target.modules.policy);
     assert_eq!(
-        record.previous.map(|previous| previous.policy),
+        record.previous,
         Some(deployment.serving.modules.policy.clone())
     );
 

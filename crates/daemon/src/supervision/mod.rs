@@ -1048,12 +1048,6 @@ mod tests {
         };
         let modules = proto::module::ModuleSet {
             policy: package("fcfs", 2),
-            kernels: [(
-                proto::module::ModuleSlot::all("rms_norm"),
-                package("triton", 4),
-            )]
-            .into_iter()
-            .collect(),
             programs: Default::default(),
             processing: None,
         };
