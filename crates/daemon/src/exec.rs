@@ -445,12 +445,15 @@ pub(crate) async fn exec(
         jobs: job_records,
         then,
         admissions_paused: leader.paused(),
-        modules: leader.epochs().serving().map(|(_, record)| proto::module::ModuleSet {
-            kernels: record.kernels,
-            policy: record.policy,
-            programs: Default::default(),
-            processing: record.processing,
-        }),
+        modules: leader
+            .epochs()
+            .serving()
+            .map(|(_, record)| proto::module::ModuleSet {
+                kernels: record.kernels,
+                policy: record.policy,
+                programs: Default::default(),
+                processing: record.processing,
+            }),
         previous,
         descriptors: Vec::new(),
     };
@@ -492,8 +495,8 @@ fn exec_with(
     image: &OwnedFd,
 ) -> anyhow::Result<std::convert::Infallible> {
     let encoded = service::msgpack::encode(handoff).context("encoding the handoff")?;
-    let mut file = proto::shared_memory::anonymous(encoded.len())
-        .context("creating the handoff's file")?;
+    let mut file =
+        proto::shared_memory::anonymous(encoded.len()).context("creating the handoff's file")?;
     file.write_all(&encoded).context("writing the handoff")?;
     file.rewind().context("writing the handoff")?;
     let file = OwnedFd::from(file);
@@ -602,8 +605,7 @@ pub async fn resume(descriptor: RawFd, shutdown: CancellationToken) -> anyhow::R
     file.read_to_end(&mut encoded)
         .context("reading the handoff")?;
     drop(file);
-    let handoff: Handoff =
-        service::msgpack::decode(&encoded).context("decoding the handoff")?;
+    let handoff: Handoff = service::msgpack::decode(&encoded).context("decoding the handoff")?;
     // Every descriptor the handoff names is this image's from here, close-on-exec again.
     let taken = Taken(
         handoff
@@ -740,8 +742,8 @@ async fn go_on(
         _ => None,
     };
 
-    let listener_resumed = resume_listener(listener, &mut taken)
-        .context("resuming the client listener")?;
+    let listener_resumed =
+        resume_listener(listener, &mut taken).context("resuming the client listener")?;
     let admin = crate::http::admin::Listener::resume(
         resume_listener(admin, &mut taken).context("resuming the admin socket")?,
         &instance,
@@ -972,13 +974,19 @@ async fn go_on(
         records,
         &video_jobs,
         config.server_config.stream_keep_alive,
-        &mut || sockets.next().context("the handoff lacks a response's socket"),
+        &mut || {
+            sockets
+                .next()
+                .context("the handoff lacks a response's socket")
+        },
     )?;
     let idle = idle
         .into_iter()
         .map(|idle| Ok((taken.take(idle.at)?, idle.value)))
         .collect::<anyhow::Result<Vec<_>>>()?;
     info!(
+        pid = std::process::id(),
+        build = proto::BUILD,
         responses = adopted.len(),
         connections = idle.len(),
         "this image goes on with the deployment the exec handed over"
@@ -1031,7 +1039,9 @@ fn resume_listener(
     } = indexed;
     let mut next = at..at + count;
     Listener::resume(handoff, &mut || {
-        let index = next.next().context("the listener's handoff lacks a descriptor")?;
+        let index = next
+            .next()
+            .context("the listener's handoff lacks a descriptor")?;
         taken.take(index)
     })
 }

@@ -42,10 +42,9 @@
 //! it; an engine whose connection closes takes its remaining processes with
 //! it.
 //!
-//! Only a process's parent reaps it, so a daemon that handed its processes
-//! over goes on reaping each it spawned once that exits, for as long as it
-//! lives (`reap`); once it exited, the host's init is the parent of those
-//! still running.
+//! Only a process's parent reaps it, and the exec keeps the daemon's pid: every process the
+//! daemon supervises is its child whichever image spawned it, and the image that runs reaps it
+//! through its pidfd (`waitid(P_PIDFD)`) and reads its exit status.
 
 use proto::process::{Exit, Reserve, Reserved, Spawn};
 use std::collections::HashMap;
@@ -513,15 +512,7 @@ impl Supervisor {
         let mut exited = Vec::new();
         for (key, child) in &mut self.children {
             let (status, success) = match child.try_wait() {
-                Ok(Some(Exited::Status(status))) => (status.to_string(), status.success()),
-                // An adopted process's parent was the daemon this one
-                // replaced: it exited while it should have run.
-                Ok(Some(Exited::Unread)) => (
-                    "exited (adopted from the previous daemon, whose child it was; its \
-                     status is not readable here)"
-                        .to_owned(),
-                    false,
-                ),
+                Ok(Some(status)) => (status.to_string(), status.success()),
                 Ok(None) => continue,
                 Err(error) => (format!("exit status unreadable: {error}"), false),
             };
@@ -572,12 +563,7 @@ impl Supervisor {
             .into_iter()
             .map(|(key, mut child)| {
                 let status = match child.wait() {
-                    Ok(Exited::Status(status)) => status.to_string(),
-                    Ok(Exited::Unread) => {
-                        "stopped (adopted from the previous daemon, whose child it was; its \
-                         status is not readable here)"
-                            .to_owned()
-                    }
+                    Ok(status) => status.to_string(),
                     Err(error) => format!("exit status unreadable: {error}"),
                 };
                 (key, status)
@@ -605,9 +591,6 @@ impl Supervisor {
     /// The next image that predates the exit reason files takes the descriptors it knows by their
     /// places from both ends and drops these.
     /// This daemon supervises nothing afterwards.
-    ///
-    /// It goes on reaping each process it spawned once that exits, for as long as it lives
-    /// ([`reap`]): only a process's parent reaps it.
     ///
     /// # Errors
     ///
@@ -640,18 +623,9 @@ impl Supervisor {
         descriptors.extend(reasons);
         let (gpus, registration) = self.gpus.hand_over()?;
         descriptors.push(registration);
-        // The next image supervises them now, through their pidfds, and cannot reap them: this
-        // process is their parent.
-        reap(
-            self.children
-                .drain()
-                .filter_map(|(_, child)| match child.process {
-                    Process::Spawned { child, pidfd } => Some((child, pidfd)),
-                    // A daemon this one replaced spawned it: its parent is another process.
-                    Process::Adopted { .. } => None,
-                })
-                .collect(),
-        );
+        // The next image supervises and reaps them now, through their pidfds: the exec keeps
+        // this process their parent.
+        self.children.clear();
         Ok((
             ProcessesHandoff {
                 runtime: self.runtime.clone(),
@@ -857,83 +831,25 @@ fn inherit_listener(command: &mut Command, listener: TcpListener) {
     }
 }
 
-/// A process this daemon supervises: one it spawned and reaps as its
-/// parent, or one a daemon it replaced spawned (adopted), whose parent is
-/// the host's init and whose exit this daemon observes through its pidfd.
+/// A process this daemon supervises, a child of this process: one this image spawned, or one an
+/// image this process ran before its exec spawned, which the exec keeps a child of the same
+/// process (`Supervisor::adopt`). Either is waited for, and reaped, through its pidfd, so the
+/// image that reaps it never depends on the image that spawned it.
 ///
 /// What a process holds of the host is its own to release: a rank that ends
 /// in order destroys its NCCL communicators and its CUDA contexts, which
 /// removes the shared memory the libraries keep for them. The daemon reaps
 /// and reports; it releases nothing on a rank's behalf.
 pub(crate) struct Child {
-    process: Process,
-    /// How the process ended, once it did; a reaped child's id may name
-    /// another process from then on, so it is never waited on again.
-    exited: Option<Exited>,
-    /// The exit reason file the process inherited (`service::exit_reason`): none for one a
-    /// previous that predates the files spawned.
+    pid: u32,
+    /// Names the process whatever process later takes its id; turns readable once it exited,
+    /// which is what the service's wait observes.
+    pidfd: OwnedFd,
+    /// How the process ended, once it was reaped; its id may name another process from then on,
+    /// so it is never waited on again.
+    exited: Option<ExitStatus>,
+    /// The exit reason file the process inherited (`service::exit_reason`).
     reason: Option<OwnedFd>,
-}
-
-enum Process {
-    /// Spawned by this daemon, which reaps it; its pidfd turns readable when it exits, which is
-    /// what the service's wait observes.
-    Spawned {
-        child: std::process::Child,
-        pidfd: OwnedFd,
-    },
-    /// Spawned by a daemon this one replaced, observed through its pidfd.
-    Adopted { pid: u32, pidfd: OwnedFd },
-}
-
-/// Reaps each of `children`, processes this daemon spawned, with their pidfds, once it exits,
-/// on a thread of its own, for as long as this process lives: children an exec handed
-/// over, which the next image supervises through their pidfds but cannot reap, since only a
-/// parent can. One left unreaped stays a zombie of this process until it exits. The thread holds
-/// nothing but the children and ends once each is reaped, or with the process, which it never
-/// holds up.
-fn reap(mut children: Vec<(std::process::Child, OwnedFd)>) {
-    if children.is_empty() {
-        return;
-    }
-    let reaping = std::thread::Builder::new()
-        .name("reaper".into())
-        .spawn(move || {
-            while !children.is_empty() {
-                // A pidfd turns readable once its process exited, reaped or not.
-                let mut descriptors: Vec<libc::pollfd> = children
-                    .iter()
-                    .map(|(_, pidfd)| libc::pollfd {
-                        fd: pidfd.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    })
-                    .collect();
-                if let Err(error) = ::service::wait_ready(&mut descriptors, None) {
-                    tracing::warn!(%error, "the processes handed over are reaped no more");
-                    return;
-                }
-                // Reaps every child that exited; one whose status cannot be read is not this
-                // process's to wait for any more.
-                children.retain_mut(|(child, _)| matches!(child.try_wait(), Ok(None)));
-            }
-        });
-    if let Err(error) = reaping {
-        tracing::warn!(
-            %error,
-            "no thread reaps the processes handed over: each that exits stays a zombie until \
-             this daemon exits"
-        );
-    }
-}
-
-/// How a supervised process ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Exited {
-    /// Its status, which this daemon read when it reaped it.
-    Status(ExitStatus),
-    /// An adopted process, whose status only its parent reads.
-    Unread,
 }
 
 impl Child {
@@ -950,8 +866,10 @@ impl Child {
                 return Err(error);
             }
         };
+        // Dropping the handle neither waits for nor signals the process: the pidfd waits for it.
         Ok(Self {
-            process: Process::Spawned { child, pidfd },
+            pid: child.id(),
+            pidfd,
             exited: None,
             reason: Some(reason),
         })
@@ -968,16 +886,15 @@ impl Child {
 
     /// The descriptor that turns readable once the process exited.
     fn exit_descriptor(&self) -> std::os::fd::RawFd {
-        match &self.process {
-            Process::Spawned { pidfd, .. } | Process::Adopted { pidfd, .. } => pidfd.as_raw_fd(),
-        }
+        self.pidfd.as_raw_fd()
     }
 
-    /// Supervises process `pid`, which a daemon this one replaced spawned,
+    /// Supervises process `pid`, a child of this process that its image before the exec spawned,
     /// through its pidfd, with the exit reason file it inherited when the handoff holds it.
     fn adopt(pid: u32, pidfd: OwnedFd, reason: Option<OwnedFd>) -> Self {
         Self {
-            process: Process::Adopted { pid, pidfd },
+            pid,
+            pidfd,
             exited: None,
             reason,
         }
@@ -985,18 +902,12 @@ impl Child {
 
     /// The rank's process id.
     pub(crate) fn id(&self) -> u32 {
-        match &self.process {
-            Process::Spawned { child, .. } => child.id(),
-            Process::Adopted { pid, .. } => *pid,
-        }
+        self.pid
     }
 
-    /// A pidfd of the process, which names it whatever process later takes
-    /// its id, for a daemon's next image to adopt it with.
+    /// A pidfd of the process, for the process's next image to adopt it with.
     fn pidfd(&self) -> std::io::Result<OwnedFd> {
-        match &self.process {
-            Process::Spawned { pidfd, .. } | Process::Adopted { pidfd, .. } => pidfd.try_clone(),
-        }
+        self.pidfd.try_clone()
     }
 
     /// Sends the rank SIGKILL, unless it already ended.
@@ -1004,84 +915,86 @@ impl Child {
         if self.exited.is_some() {
             return Ok(());
         }
-        match &mut self.process {
-            Process::Spawned { child, .. } => child.kill(),
-            Process::Adopted { pidfd, .. } => {
-                // SAFETY: the call takes a live pidfd and no pointers but a
-                // null `siginfo`.
-                let sent = unsafe {
-                    libc::syscall(
-                        libc::SYS_pidfd_send_signal,
-                        pidfd.as_raw_fd(),
-                        libc::SIGKILL,
-                        std::ptr::null::<libc::siginfo_t>(),
-                        0,
-                    )
-                };
-                if sent == -1 {
-                    let error = std::io::Error::last_os_error();
-                    // A process that already exited cannot be signaled.
-                    if error.raw_os_error() != Some(libc::ESRCH) {
-                        return Err(error);
-                    }
-                }
-                Ok(())
+        // SAFETY: the call takes a live pidfd and no pointers but a null `siginfo`.
+        let sent = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pidfd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if sent == -1 {
+            let error = std::io::Error::last_os_error();
+            // A process that already exited cannot be signaled.
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
             }
         }
+        Ok(())
     }
 
-    /// Returns how the rank ended if it has (reaping it, when this daemon is
-    /// its parent), and `None` while it runs.
-    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<Exited>> {
+    /// Returns how the rank ended if it has, reaping it, and `None` while it runs.
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         if self.exited.is_none() {
-            self.exited = match &mut self.process {
-                Process::Spawned { child, .. } => child.try_wait()?.map(Exited::Status),
-                Process::Adopted { pidfd, .. } => {
-                    pidfd_exited(pidfd, false)?.then_some(Exited::Unread)
-                }
-            };
+            self.exited = pidfd_wait(&self.pidfd, false)?;
         }
         Ok(self.exited)
     }
 
-    /// Waits for the rank to exit, reaps it when this daemon is its parent,
-    /// and returns how it ended.
-    pub(crate) fn wait(&mut self) -> std::io::Result<Exited> {
+    /// Waits for the rank to exit, reaps it, and returns how it ended.
+    pub(crate) fn wait(&mut self) -> std::io::Result<ExitStatus> {
         if let Some(exited) = self.exited {
             return Ok(exited);
         }
-        let exited = match &mut self.process {
-            Process::Spawned { child, .. } => Exited::Status(child.wait()?),
-            Process::Adopted { pidfd, .. } => {
-                pidfd_exited(pidfd, true)?;
-                Exited::Unread
-            }
-        };
+        let exited = pidfd_wait(&self.pidfd, true)?.ok_or_else(|| {
+            std::io::Error::other("a blocking wait for a process returned before it exited")
+        })?;
         self.exited = Some(exited);
         Ok(exited)
     }
 }
 
-/// Whether the process `pidfd` names has exited: a pidfd turns readable once
-/// its process exited, whichever process's child it is. Blocks until it exits
-/// when `block`.
-pub(crate) fn pidfd_exited(pidfd: &OwnedFd, block: bool) -> std::io::Result<bool> {
-    let mut polled = libc::pollfd {
-        fd: pidfd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
+/// Reaps the child of this process that `pidfd` names once it exited (`waitid(P_PIDFD)`), and
+/// returns its status; `None` while it runs. Blocks until it exits when `block`.
+fn pidfd_wait(pidfd: &OwnedFd, block: bool) -> std::io::Result<Option<ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let options = libc::WEXITED | if block { 0 } else { libc::WNOHANG };
     loop {
-        // SAFETY: one valid pollfd for the call.
-        let ready = unsafe { libc::poll(&mut polled, 1, if block { -1 } else { 0 }) };
-        if ready == -1 {
+        // SAFETY: a zeroed siginfo is valid; `waitid` fills it when a child changed state.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: the call takes a live pidfd and the siginfo above.
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PIDFD,
+                pidfd.as_raw_fd() as libc::id_t,
+                &mut info,
+                options,
+            )
+        };
+        if waited == -1 {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(error);
         }
-        return Ok(ready > 0);
+        // SAFETY: `waitid` filled the child fields of the siginfo, or left them zero when no
+        // child exited under WNOHANG.
+        let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
+        if pid == 0 {
+            return Ok(None);
+        }
+        // The raw wait status the kernel encodes: the exit code in the second byte, or the
+        // terminating signal in the low seven bits with the core flag beside them.
+        let raw = match info.si_code {
+            libc::CLD_EXITED => (status & 0xff) << 8,
+            libc::CLD_DUMPED => (status & 0x7f) | 0x80,
+            _ => status & 0x7f,
+        };
+        return Ok(Some(ExitStatus::from_raw(raw)));
     }
 }
 
@@ -1117,27 +1030,33 @@ mod tests {
         parent != Some(std::process::id())
     }
 
-    /// A process this daemon spawned and handed over to the next image is reaped by this daemon once
-    /// it exits: the next image supervises it through its pidfd but cannot reap it, and one left
-    /// unreaped would stay a zombie of this process for as long as it lives.
+    /// A process its image before the exec spawned is reaped by the image that supervises it
+    /// after the exec, which reads its exit status: the exec keeps this process its parent, and
+    /// one left unreaped would stay a zombie of the daemon for as long as it lives.
     #[test]
-    fn a_process_handed_over_is_reaped_once_it_exits() {
-        // A child that runs until its standard input, whose write end the test holds, ends.
+    fn a_process_spawned_before_the_exec_is_reaped_with_its_status() {
+        // A child that exits with status 3 once its standard input, whose write end the test
+        // holds, ends.
         let (input, holder) = std::io::pipe().unwrap();
-        let child = Command::new("cat")
+        let spawned = Command::new("sh")
+            .args(["-c", "cat >/dev/null; exit 3"])
             .stdin(Stdio::from(input))
-            .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let pid = child.id();
-        reap(vec![(child, pidfd_open(pid).unwrap())]);
+        let pid = spawned.id();
+        // The handoff carries the process as its pid and a pidfd; the spawning handle is gone.
+        let mut child = Child::adopt(pid, pidfd_open(pid).unwrap(), None);
+        drop(spawned);
+        assert_eq!(child.try_wait().unwrap(), None);
 
         drop(holder);
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(3));
         let deadline = Instant::now() + Duration::from_secs(30);
         while !reaped(pid) {
             assert!(
                 Instant::now() < deadline,
-                "the process handed over stayed a zombie of the daemon that spawned it"
+                "the process stayed a zombie of the daemon after it exited"
             );
             std::thread::sleep(Duration::from_millis(10));
         }

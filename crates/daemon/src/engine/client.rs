@@ -1860,10 +1860,7 @@ mod tests {
         // acknowledgement under the next image's identity.
         assert_eq!(next_acknowledged(&engine, next.id()), 3);
         for _ in 0..2 {
-            assert!(matches!(
-                next.recv().await,
-                Some(Event::TextToken { .. })
-            ));
+            assert!(matches!(next.recv().await, Some(Event::TextToken { .. })));
         }
         next.acknowledge_consumed_prefix();
         assert_eq!(next_acknowledged(&engine, next.id()), 5);
