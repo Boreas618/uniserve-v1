@@ -375,10 +375,10 @@ pub(crate) struct Modulation {
     time: uniserve::nn::TimestepEmbedding,
     blocks: Vec<Linear>,
     output: Linear,
-    frequency_dim: usize,
-    /// The distinct levels, in the order the schedule first reaches them, and each
-    /// `(step, group)`'s entry among them.
-    times: Vec<f32>,
+    /// Each distinct level's sinusoid, `[levels, frequency_dim]` FP32 on the device, the levels
+    /// in the order the schedule first reaches them, and each `(step, group)`'s entry among
+    /// them.
+    sinusoid: Tensor,
     entries: Vec<Vec<u32>>,
     /// Each block's table and the output norm's, `[levels, features]`: reserved when the model
     /// opens and written in place by [`Modulation::fill`] once the weights are read.
@@ -435,12 +435,23 @@ impl Modulation {
             table(&output)?,
         );
 
+        // The levels' sinusoid is computed on the host when the model opens, a constant of the
+        // model, as the reference computes it at load.
+        let levels = Tensor::host(&times, &[times.len()])?;
+        let sinusoid = made(|out| {
+            call::<Sinusoidal>(SinusoidalArgs {
+                times: &levels,
+                dim: transformer.frequency_dim as usize,
+                out,
+            })
+        })?
+        .to_device(output.weight())?;
+
         Ok(Self {
             time: uniserve::nn::TimestepEmbedding::new(weights.at("time_embedder"), DType::F32)?,
             blocks,
             output,
-            frequency_dim: transformer.frequency_dim as usize,
-            times,
+            sinusoid,
             entries,
             tables: std::cell::RefCell::new(tables),
         })
@@ -461,19 +472,8 @@ impl Modulation {
     /// Writes the tables on the device the weights lie on: each level's sinusoid embedded, and
     /// projected by every block's and the output's modulation.
     pub(crate) fn fill(&self) -> Result<()> {
-        let like = self.output.weight();
         let dtype = self.output.dtype();
-        let times = Tensor::host(&self.times, &[self.times.len()])?;
-        let sinusoid = made(|out| {
-            call::<Sinusoidal>(SinusoidalArgs {
-                times: &times,
-                dim: self.frequency_dim,
-                out,
-            })
-        })?
-        .to_device(like)?;
-
-        let time = self.time.forward(&sinusoid)?;
+        let time = self.time.forward(&self.sinusoid)?;
         let activated = silu(&time)?.to_dtype(dtype)?;
         let mut tables = self.tables.borrow_mut();
         let (blocks, output) = &mut *tables;
