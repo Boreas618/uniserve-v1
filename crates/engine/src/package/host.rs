@@ -87,9 +87,10 @@ pub(crate) struct TensorHost {
     /// The checkpoint tensor each handle of the `open` in progress names, by handle: the
     /// tensor read, and a view or a load of it. A cast of one is a conversion at load.
     read: HashMap<u32, String>,
-    /// The host values the `open` in progress moved to the device, each published as a
-    /// constant named by its place in that order, which an `open` again repeats.
-    constants: usize,
+    /// The tensors the `open` in progress made: host values it moved to the device, each
+    /// published as a constant, and tables it reserved, each writable. Each is named by its
+    /// place in that order, which an `open` again repeats.
+    made: usize,
     /// The base's kernels the call in progress launched: whether a forward that trapped left
     /// work on the stream.
     pub(crate) launched: u64,
@@ -185,7 +186,7 @@ impl TensorHost {
             opened: HashMap::new(),
             opening: false,
             read: HashMap::new(),
-            constants: 0,
+            made: 0,
             launched: 0,
             batch: None,
             cache: None,
@@ -252,13 +253,28 @@ impl TensorHost {
     /// The host tensor `values` the `open` in progress moves to the device, published through
     /// the loader as a constant of the model: the next in the order this `open` makes them.
     pub(crate) fn opened_values(&mut self, values: &Tensor) -> Result<Tensor, String> {
-        let name = format!("constant/{}", self.constants);
-        self.constants += 1;
+        let name = format!("constant/{}", self.made);
+        self.made += 1;
 
         self.opened(name.clone(), |loader| {
             loader
                 .root()
                 .constant_from(&name, values)
+                .map_err(|error| format!("{name}: {error}"))
+        })
+    }
+
+    /// A table of zeros the `open` in progress reserves, which the model's launches write after
+    /// the load (`initialize`): writable on the device for as long as the model, the next in the
+    /// order this `open` makes them.
+    pub(crate) fn opened_table(&mut self, shape: &[usize], dtype: DType) -> Result<Tensor, String> {
+        let name = format!("table/{}", self.made);
+        self.made += 1;
+
+        self.opened(name.clone(), |loader| {
+            loader
+                .root()
+                .writable_zeros(&name, dtype, Shape::from(shape.to_vec()))
                 .map_err(|error| format!("{name}: {error}"))
         })
     }
@@ -329,7 +345,7 @@ impl TensorHost {
         self.loader = None;
         self.opening = false;
         self.read.clear();
-        self.constants = 0;
+        self.made = 0;
         self.batch = None;
         self.cache = None;
         self.select = None;
@@ -1311,20 +1327,9 @@ fn read_tensor(
     name: &str,
     pinned: Option<DType>,
 ) -> Result<Tensor, String> {
-    let pin = |root| pin(root, pinned);
     let checkpoint = loader.checkpoint();
-    if let Some(stored) = checkpoint.tensor(name) {
-        return pin(loader.root())
-            .get(stored.shape.clone(), name)
-            .map_err(|error| format!("loading `{name}`: {error}"));
-    }
-
-    // A weight PyTorch's weight normalization parametrizes is stored as its direction
-    // (`<name>_v`) and its gain (`<name>_g`): the weight is their product, computed in FP32.
-    let (direction, gain) = (format!("{name}_v"), format!("{name}_g"));
-    if checkpoint.tensor(&direction).is_some() && checkpoint.tensor(&gain).is_some() {
-        return loader
-            .weight_norm(name, &direction, &gain, Some(pinned.unwrap_or(DType::F32)))
+    if holds(checkpoint, name) {
+        return read_stored(loader, name, pinned)
             .map_err(|error| format!("loading `{name}`: {error}"));
     }
 
@@ -1334,17 +1339,45 @@ fn read_tensor(
     let stage = checkpoint
         .stage(component)
         .map_err(|_| format!("the checkpoint holds no tensor `{name}`"))?;
-    let stored = stage
-        .tensor(tensor)
-        .ok_or_else(|| format!("the checkpoint's {component} holds no tensor `{tensor}`"))?;
-    let shape = stored.shape.clone();
+    if !holds(stage, tensor) {
+        return Err(format!(
+            "the checkpoint's {component} holds no tensor `{tensor}`"
+        ));
+    }
     let loader = loader
         .reborrow(stage)
         .map_err(|error| format!("loading `{name}`: {error}"))?;
 
-    pin(loader.root())
-        .get(shape, tensor)
-        .map_err(|error| format!("loading `{name}`: {error}"))
+    read_stored(&loader, tensor, pinned).map_err(|error| format!("loading `{name}`: {error}"))
+}
+
+/// Whether `checkpoint`'s own shards hold the tensor `name`, stored or weight-normalized.
+fn holds(checkpoint: &nn::Checkpoint, name: &str) -> bool {
+    let (direction, gain) = weight_normalized(name);
+    checkpoint.tensor(name).is_some()
+        || (checkpoint.tensor(&direction).is_some() && checkpoint.tensor(&gain).is_some())
+}
+
+/// The tensors PyTorch's weight normalization stores a weight `name` as: its direction and its
+/// gain.
+fn weight_normalized(name: &str) -> (String, String) {
+    (format!("{name}_v"), format!("{name}_g"))
+}
+
+/// The tensor `name` of the shards `loader` reads ([`holds`]): as stored, or, for a weight that
+/// PyTorch's weight normalization parametrizes, the product of its direction and its gain,
+/// computed in FP32.
+fn read_stored(
+    loader: &WeightLoader<'_>,
+    name: &str,
+    pinned: Option<DType>,
+) -> Result<Tensor, nn::Error> {
+    if let Some(stored) = loader.checkpoint().tensor(name) {
+        return pin(loader.root(), pinned).get(stored.shape.clone(), name);
+    }
+
+    let (direction, gain) = weight_normalized(name);
+    loader.weight_norm(name, &direction, &gain, Some(pinned.unwrap_or(DType::F32)))
 }
 
 /// `root` with every tensor read as `pinned`, when that states a type.

@@ -380,8 +380,9 @@ pub(crate) struct Modulation {
     /// `(step, group)`'s entry among them.
     times: Vec<f32>,
     entries: Vec<Vec<u32>>,
-    /// The tables, once computed ([`Modulation::fill`]).
-    tables: std::cell::RefCell<Option<(Vec<Tensor>, Tensor)>>,
+    /// Each block's table and the output norm's, `[levels, features]`: reserved when the model
+    /// opens and written in place by [`Modulation::fill`] once the weights are read.
+    tables: std::cell::RefCell<(Vec<Tensor>, Tensor)>,
 }
 
 impl Modulation {
@@ -411,24 +412,37 @@ impl Modulation {
             })
             .collect();
 
+        let blocks = (0..transformer.num_hidden_layers)
+            .map(|index| {
+                projection(
+                    weights
+                        .at("transformer_blocks")
+                        .at(index)
+                        .at("adaln_proj")
+                        .at("linear"),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let output = projection(weights.at("norm_out").at("linear"))?;
+
+        // One row per distinct level, in the projection's element type.
+        let table = |projection: &Linear| {
+            let like = projection.weight();
+            like.zeros_on(&[times.len(), projection.features()], like.dtype())
+        };
+        let tables = (
+            blocks.iter().map(table).collect::<Result<Vec<_>>>()?,
+            table(&output)?,
+        );
+
         Ok(Self {
             time: uniserve::nn::TimestepEmbedding::new(weights.at("time_embedder"), DType::F32)?,
-            blocks: (0..transformer.num_hidden_layers)
-                .map(|index| {
-                    projection(
-                        weights
-                            .at("transformer_blocks")
-                            .at(index)
-                            .at("adaln_proj")
-                            .at("linear"),
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?,
-            output: projection(weights.at("norm_out").at("linear"))?,
+            blocks,
+            output,
             frequency_dim: transformer.frequency_dim as usize,
             times,
             entries,
-            tables: std::cell::RefCell::new(None),
+            tables: std::cell::RefCell::new(tables),
         })
     }
 
@@ -444,7 +458,7 @@ impl Modulation {
         Tensor::host(row, &[row.len()])?.to_device(like)
     }
 
-    /// Computes the tables on the device the weights lie on: each level's sinusoid embedded, and
+    /// Writes the tables on the device the weights lie on: each level's sinusoid embedded, and
     /// projected by every block's and the output's modulation.
     pub(crate) fn fill(&self) -> Result<()> {
         let like = self.output.weight();
@@ -461,31 +475,26 @@ impl Modulation {
 
         let time = self.time.forward(&sinusoid)?;
         let activated = silu(&time)?.to_dtype(dtype)?;
-        let blocks = self
-            .blocks
-            .iter()
-            .map(|block| block.forward(&activated))
-            .collect::<Result<Vec<_>>>()?;
-        let output = self.output.forward(&activated)?;
-
-        *self.tables.borrow_mut() = Some((blocks, output));
+        let mut tables = self.tables.borrow_mut();
+        let (blocks, output) = &mut *tables;
+        for (block, table) in self.blocks.iter().zip(blocks.iter_mut()) {
+            table.slice_set(&block.forward(&activated)?, 0, 0)?;
+        }
+        output.slice_set(&self.output.forward(&activated)?, 0, 0)?;
         Ok(())
     }
 
     /// Block `index`'s table.
     fn block(&self, index: usize) -> Result<std::cell::Ref<'_, Tensor>> {
-        std::cell::Ref::filter_map(self.tables.borrow(), |tables| {
-            tables.as_ref().and_then(|(blocks, _)| blocks.get(index))
-        })
-        .map_err(|_| Error::new("the modulation is read before it was computed"))
+        std::cell::Ref::filter_map(self.tables.borrow(), |(blocks, _)| blocks.get(index))
+            .map_err(|_| Error::new(format!("the modulation holds no block {index}")))
     }
 
     /// The output norm's table.
     fn output(&self) -> Result<std::cell::Ref<'_, Tensor>> {
-        std::cell::Ref::filter_map(self.tables.borrow(), |tables| {
-            tables.as_ref().map(|(_, output)| output)
-        })
-        .map_err(|_| Error::new("the modulation is read before it was computed"))
+        Ok(std::cell::Ref::map(self.tables.borrow(), |(_, output)| {
+            output
+        }))
     }
 }
 
