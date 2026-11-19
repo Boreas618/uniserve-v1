@@ -49,6 +49,16 @@ impl Request {
         base::request_field(self, RequestField::Generated) as u32
     }
 
+    /// The tokens of the request's prompt.
+    pub fn prompt(&self) -> u32 {
+        base::request_field(self, RequestField::Prompt) as u32
+    }
+
+    /// When the request was admitted, its first step computed; when it arrived if it waits.
+    pub fn admitted_at(&self) -> Instant {
+        base::instant(base::request_field(self, RequestField::AdmittedAt))
+    }
+
     /// The tokens waiting to be computed by the function `Model::next` named for the request.
     pub fn pending(&self) -> u32 {
         base::request_field(self, RequestField::Pending) as u32

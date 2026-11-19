@@ -1,0 +1,17 @@
+[package]
+name = "step-probes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The base's step probes, always attached: the running and waiting requests each step and the tokens of each batch, under vLLM's metric names."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base's side of the probes, which the unit tests close spans through.
+registry.workspace = true
+
+[lints]
+workspace = true

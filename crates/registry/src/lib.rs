@@ -35,7 +35,10 @@ use std::sync::OnceLock;
 pub use binding::Binding;
 pub use handles::Handles;
 pub use instance::{Budget, Instance, Module, Span};
-pub use probes::{Probes, interface_functions, kernel_function};
+pub use probes::{
+    Closed, Kind, Observer, Probes, Record, Runtime, Sample, Series, Unread, interface_functions,
+    kernel_function,
+};
 pub use rewrite::PROBE;
 pub use registry::{Builtin, Registry};
 pub use table::{Entry, Native, Table};

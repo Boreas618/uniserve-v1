@@ -686,6 +686,8 @@ pub(crate) enum RequestField {
     EmittedAt = 2,
     Generated = 3,
     Pending = 4,
+    Prompt = 5,
+    AdmittedAt = 6,
 }
 
 /// The field `field` of the request record of `request`.
