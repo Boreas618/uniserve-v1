@@ -2190,6 +2190,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepseek-v4"
+version = "2.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uniserve",
+]
+
+[[package]]
+name = "deepseek-v4-flash"
+version = "2.0.0"
+dependencies = [
+ "deepseek-v4",
+ "uniserve",
+]
+
+[[package]]
 name = "deployment-cache-aware"
 version = "2.0.0"
 dependencies = [
