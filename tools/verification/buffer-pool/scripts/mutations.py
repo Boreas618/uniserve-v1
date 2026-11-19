@@ -122,13 +122,16 @@ MUTATIONS = {
     )]),
     "R10": ("a unit joins a region whatever holds its bytes", [(
         "mod.rs",
-        """                remove_range(quota, offset, bytes)""",
-        """                remove_range(quota, offset, bytes) || true""",
+        """                take_units(quota, offset, unit_bytes, units)""",
+        """                {
+                    take_units(quota, offset, unit_bytes, units);
+                    units
+                }""",
     )]),
     "R11": ("a host copy is loaded and restored whatever host parts hold it", [(
         "mod.rs",
-        """        host.valid.get() & parts == parts""",
-        """        true || host.valid.get() & parts == parts""",
+        """        host.valid.get().holds(self.parts(client, group, class))""",
+        """        true || host.valid.get().holds(self.parts(client, group, class))""",
     )]),
 }
 
