@@ -60,7 +60,7 @@ use platform::DeviceId;
 use tensor::Device;
 
 use crate::operand::Operand;
-use crate::{Error, Operator, Result, abi};
+use crate::{Error, Op, Result, abi};
 
 /// The bytes of one arrival counter of a decode's multi-block reduction.
 const COUNTER_BYTES: u64 = 4;
@@ -165,7 +165,7 @@ pub struct Args {
 /// Paged attention.
 pub struct PagedAttention;
 
-impl Operator for PagedAttention {
+impl Op for PagedAttention {
     const NAME: &'static str = proto::module::operator::PAGED_ATTENTION;
 
     type Args<'a> = Args;

@@ -19,7 +19,7 @@
 //! input. `add_rms_norm` adds in FP32 and rounds once on the way to the output dtype, which is the
 //! fused residual normalization every model here uses.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of `rms_norm`.
@@ -43,7 +43,7 @@ pub struct RmsNormArgs {
 /// Row-wise RMS normalization.
 pub struct RmsNorm;
 
-impl Operator for RmsNorm {
+impl Op for RmsNorm {
     const NAME: &'static str = proto::module::operator::RMS_NORM;
 
     type Args<'a> = RmsNormArgs;
@@ -73,7 +73,7 @@ pub struct AddRmsNormArgs {
 /// Residual add fused into a row-wise RMS normalization.
 pub struct AddRmsNorm;
 
-impl Operator for AddRmsNorm {
+impl Op for AddRmsNorm {
     const NAME: &'static str = proto::module::operator::ADD_RMS_NORM;
 
     type Args<'a> = AddRmsNormArgs;
@@ -106,7 +106,7 @@ pub struct GatedRmsNormArgs {
 /// the output rounds once.
 pub struct GatedRmsNorm;
 
-impl Operator for GatedRmsNorm {
+impl Op for GatedRmsNorm {
     const NAME: &'static str = proto::module::operator::GATED_RMS_NORM;
 
     type Args<'a> = GatedRmsNormArgs;
@@ -131,7 +131,7 @@ pub struct LayerNormArgs {
 /// Row-wise layer normalization: mean and variance over the whole row.
 pub struct LayerNorm;
 
-impl Operator for LayerNorm {
+impl Op for LayerNorm {
     const NAME: &'static str = proto::module::operator::LAYER_NORM;
 
     type Args<'a> = LayerNormArgs;
@@ -150,7 +150,7 @@ pub struct SoftmaxArgs {
 /// Softmax over the last axis: a row that sums to one. A row may be a whole vocabulary.
 pub struct Softmax;
 
-impl Operator for Softmax {
+impl Op for Softmax {
     const NAME: &'static str = proto::module::operator::SOFTMAX;
 
     type Args<'a> = SoftmaxArgs;

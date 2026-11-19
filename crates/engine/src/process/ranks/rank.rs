@@ -42,7 +42,6 @@ use crate::runner::buckets::Buckets;
 use crate::runner::causal_lm::experts::{JoinHook, Member};
 use crate::runner::thread_pool::ThreadPool;
 use anyhow::{Context as _, Result, bail};
-use build_server::Target;
 use nn::Split;
 use nn::family::{ExpertOrder, Family, Model, Projection, SequenceSplit, TextModel, TextPlacement};
 use platform::DeviceId;
@@ -944,26 +943,6 @@ impl ModelRunner {
     pub(crate) fn media_tasks(&self) -> Result<usize> {
         let depth = self.engine_config().worker.host_queue_depth.get();
         Ok(self.host_threads()?.get().saturating_mul(depth))
-    }
-
-    /// The Build Server's targets this rank resolves a module for: the architecture-specific
-    /// instruction set of every device the rank serves, each once.
-    ///
-    /// # Errors
-    ///
-    /// When a device does not state its architecture.
-    pub(crate) fn targets(&self) -> Result<Vec<Target>> {
-        let mut targets: Vec<Target> = Vec::with_capacity(self.devices.len());
-        for device in &self.devices {
-            let capability = device
-                .compute_capability()
-                .with_context(|| format!("reading device {}'s architecture", device.0))?;
-            let target = Target::arch(capability)?;
-            if !targets.contains(&target) {
-                targets.push(target);
-            }
-        }
-        Ok(targets)
     }
 }
 

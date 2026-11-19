@@ -3,8 +3,8 @@
 //! state; a switch to the state of other drafts moves each slot's standing state into it, and a
 //! switch back returns it.
 //!
-//! Every case needs GPU 0; the cases that launch the block-copy kernels also need this host's
-//! Build Server (`uniserve build-server serve`). Run them on a GPU host:
+//! Every case needs GPU 0; the cases that launch the block-copy kernels compile their modules
+//! through the tree's compile environment. Run them on a GPU host:
 //!
 //! ```text
 //! cargo test -p engine --test state_device -- --ignored --test-threads 1
@@ -143,15 +143,16 @@ fn write_row(stream: &Stream, buffer: &Tensor, row: usize, values: &[f32]) -> Ou
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_keep_and_a_restore_move_a_checkpoint_through_a_state_unit() -> Outcome {
     let stream = Stream::new(DEVICE)?;
     let cache_config = cache()?;
     let cache = KvCacheMemory::open(cache_config.clone(), (DEVICE, &[]), &LocalStorage, &stream)?;
 
     // The generation holds the kernels the state's own profile states.
+    let mut kernels = Kernels::open()?;
     let keys = StateMemory::meta(config(0), &cache_config)?.keys()?;
-    let kernels = Kernels::open()?.generation(1, &keys)?;
+    let kernels = kernels.generation(1, &keys)?;
 
     let mut allocator = allocator()?;
     let mut state = StateMemory::open(
@@ -187,7 +188,7 @@ fn a_settle_takes_the_trails_entry_as_the_slots_live_state() -> Outcome {
         &cache_config,
         &mut allocator,
         stream.clone(),
-        Arc::new(Generation::new(1, [])),
+        Arc::new(Generation::new(1)),
     )?;
 
     let pattern: Vec<f32> = (0..10).map(|value| 0.5 * value as f32).collect();
@@ -303,14 +304,15 @@ fn counting(from: usize, count: usize) -> Vec<f32> {
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_keep_and_a_restore_move_a_windows_history_and_leave_its_draft_rows() -> Outcome {
     let stream = Stream::new(DEVICE)?;
     let cache_config = drafting_cache()?;
     let cache = KvCacheMemory::open(cache_config.clone(), (DEVICE, &[]), &LocalStorage, &stream)?;
 
+    let mut kernels = Kernels::open()?;
     let keys = StateMemory::meta(drafting_config(2), &cache_config)?.keys()?;
-    let kernels = Kernels::open()?.generation(1, &keys)?;
+    let kernels = kernels.generation(1, &keys)?;
     let mut allocator = allocator()?;
     let mut state = StateMemory::open(
         drafting_config(2),
@@ -346,7 +348,7 @@ fn a_switch_moves_each_slots_standing_state_into_the_other_drafts_and_back() -> 
         &cache_config,
         &mut allocator,
         stream.clone(),
-        Arc::new(Generation::new(1, [])),
+        Arc::new(Generation::new(1)),
     )?;
 
     // Under two drafts a request owns three slots of the state, rows 3 + 2(s − 1) .. beside its

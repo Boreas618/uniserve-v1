@@ -51,7 +51,6 @@
 //! [`Engine::close`] ends the epoch in the order its parts depend on one another: the schedulers,
 //! then the workers, the peer links, the session, and the devices' contexts.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -67,7 +66,6 @@ use crate::worker::Worker;
 use crate::worker::completion::Outcome;
 use anyhow::{Context as _, Result, bail};
 use arc_swap::ArcSwap;
-use build_server::Target;
 use crossbeam_channel::{Receiver, Sender};
 use platform::DeviceId;
 use proto::config::{
@@ -86,7 +84,6 @@ use super::{epoch, operations};
 use crate::executor::{Executor, Shadow, WorkerExecutor};
 use crate::memory::client::{StorageClient, StorageLaunch};
 use crate::memory::room::RoomAsk;
-use crate::modules::load;
 use crate::parallel::Rendezvous;
 use crate::process::binding::{Target as LoadTarget, WeightBinding};
 use crate::process::ranks::rank::ModelRunner;
@@ -128,13 +125,9 @@ pub struct Engine {
     pub(crate) binding: Arc<WeightBinding>,
     /// The head of the session with the buffer pool, which grants and withdraws its segments.
     pub(crate) head: Option<Arc<Mutex<StorageClient>>>,
-    /// The Build Server's client and the targets of the node's devices, which a generation's
-    /// kernels are selected and installed through; a preparation fails without it.
-    pub(crate) build: Option<(Arc<Mutex<build_server::Client>>, Vec<Target>)>,
-    /// The kernel packages the first generation serves, by slot: what the ranks' selections of
-    /// their profiled keys name together (`crate::modules::select::served`); none for ranks that
-    /// resolve no kernel, as on the meta device.
-    pub(crate) kernels: proto::module::Packages,
+    /// The Build Server's client, which a generation's scheduling policy is resolved through; a
+    /// preparation fails without it.
+    pub(crate) build: Option<Arc<Mutex<build_server::Client>>>,
     /// On the scheduler node, the links to the epoch's other main processes.
     pub(crate) remotes: Vec<Arc<Remote>>,
     /// On a peer, its link to the scheduler node.
@@ -380,7 +373,6 @@ impl Engine {
             )),
             head: None,
             build: None,
-            kernels: proto::module::Packages::new(),
             remotes: Vec::new(),
             upstream: None,
             prepared: None,
@@ -448,7 +440,6 @@ impl Engine {
             tuning: _,
             max_running_requests: _,
             served: _,
-            kernels: _,
             video: _,
             shares_regions: _,
         } = self;
@@ -536,9 +527,10 @@ impl Engine {
 /// Starts the epoch `launch` describes on this node: its ranks, the session with the buffer
 /// pool, the workers and the schedulers (module documentation). Its checkpoint is served by
 /// the family of `registry` that claims the class it declares, its ranks' storage is at the
-/// Storage Server the daemon's claim answered with (`storage`), their kernels are resolved
-/// through `build`, the Build Server's client, and `policy` is the module set's scheduling
-/// policy, resolved through the same client (`modules::load::policy`). `liveness` is what a lost
+/// Storage Server the daemon's claim answered with (`storage`), their kernels are compiled through
+/// the compile cache, `build` is the Build Server's client a generation's policy is resolved
+/// through, and `policy` is the module set's scheduling policy, resolved through the same client
+/// (`modules::load::policy`). `liveness` is what a lost
 /// peer link marks; an engine of one main process holds it nowhere.
 ///
 /// The ranks load onto the meta device when the launch's `engine_config.device.device` is
@@ -551,7 +543,7 @@ impl Engine {
 /// # Errors
 ///
 /// What the family, a rank's load or opening, the session, a warm-up, a scheduler or the
-/// policy refuses; a rank on a device with no Build Server to resolve its kernels; a peer that
+/// policy refuses; a module a rank's calls reach that does not compile or load; a peer that
 /// failed its start or whose link was lost; and segments the ranks of one region created
 /// differently, here and on peers.
 pub(crate) fn start(
@@ -597,47 +589,15 @@ pub(crate) fn start(
         Links::Registered(channel) => (Vec::new(), Some(channel)),
     };
 
-    // Step 9 of each rank: the kernels its profile run names, selected for the devices'
-    // architectures and installed on its own device as the start's generation, and once the
-    // session numbered the rank's cache the kernels its cache launches over that numbering. Each
-    // selection is kept: together they are what the first generation serves, which an update is
-    // compared with, and not the module set's candidates, which name every package installed.
-    let selections: Mutex<Vec<proto::module::Packages>> = Mutex::new(Vec::new());
-    let targets = if meta {
-        Vec::new()
-    } else {
-        model_runner.targets()?
-    };
-    let build = build.map(|client| (client, targets));
+    // Step 9 of each rank: the modules the calls of its profile run reached, compiled through
+    // the compile cache and loaded on its own device as the start's generation, and once the
+    // session numbered the rank's cache the modules its cache launches over that numbering.
     let resolve = |device: DeviceId, keys: &Keys| -> Result<Resolved> {
-        // The calls the base registry's kernels compute name the modules they reached, which the
-        // compile cache compiles and the device loads; the Build Server selects the rest.
-        let (keys, module_keys) = crate::modules::kernels::module_keys(keys)?;
-        let modules = match &compiler {
-            Some(compiler) if !module_keys.is_empty() => compiler.load(device, &module_keys)?,
-            _ => Vec::new(),
-        };
-        if keys.is_empty() {
-            return Ok((Vec::new(), modules));
+        let modules = crate::modules::kernels::module_keys(keys)?;
+        match &compiler {
+            Some(compiler) if !modules.is_empty() => compiler.load(device, &modules),
+            _ => Ok(Vec::new()),
         }
-
-        let (build, targets) = build
-            .as_ref()
-            .context("the start holds no Build Server client to resolve a device's kernels")?;
-        let mut by_operator: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (operator, key) in &keys {
-            by_operator
-                .entry((*operator).to_owned())
-                .or_default()
-                .insert(key.clone());
-        }
-
-        let mut client = service::lock(build);
-        let (packages, routes) =
-            load::select(&mut client, targets, &launch.modules.kernels, &by_operator)?;
-        let entries = load::install(&mut client, device, &packages, &routes)?;
-        service::lock(&selections).push(packages);
-        Ok((entries, modules))
     };
     let backing = if meta {
         // The ranks are placed on this host's CUDA devices whatever they load onto: a member of
@@ -655,18 +615,15 @@ pub(crate) fn start(
     };
     let mut ranks = load_ranks(model_runner.ranks()?, backing, launch, meeting)?;
     let resolved = (!meta).then_some(&resolve as &Resolve<'_>);
-    let served = || crate::modules::select::served(service::lock(&selections).iter());
     if let Some(channel) = upstream {
-        let mut engine = start_peer(
+        return start_peer(
             launch,
             storage,
             (&model_runner, ranks),
             (build.clone(), resolved),
             channel,
             liveness,
-        )?;
-        engine.kernels = served();
-        return Ok(engine);
+        );
     }
 
     // The session, opened before the ranks map memory: its device KV regions state no segment.
@@ -696,7 +653,6 @@ pub(crate) fn start(
     // engine shares the serving epoch's regions rather than holding its own.
     let shares_regions = shares_regions(&open, &opened, launch.epoch);
     let mut created = open_ranks(&mut ranks, &open, &opened, resolved)?;
-    let kernels = served();
     bind(&mut ranks, &open, &opened, true)?;
 
     // Range markers, PC sampling and the tracing mode of a graph's launch attach to what a graph
@@ -829,7 +785,6 @@ pub(crate) fn start(
     engine.counters = Arc::new(Mutex::new(counters));
     engine.streams = Arc::new(streams);
     engine.head = Some(head);
-    engine.kernels = kernels;
     engine.video = video;
     engine.shares_regions = Some(shares_regions);
     engine.build = build;
@@ -925,17 +880,12 @@ fn agree(created: &mut Vec<(String, Segments)>, region: String, segments: Segmen
 /// # Errors
 ///
 /// As [`start`]'s steps, or a session that does not arrive.
-#[expect(
-    clippy::type_complexity,
-    reason = "the Build Server's client with the devices' targets, and the resolution of the \
-              ranks' kernels through it"
-)]
 fn start_peer(
     launch: &EngineArgs,
     storage: &StorageLaunch,
     (model_runner, mut ranks): (&ModelRunner, Vec<LoadedRank>),
     (build, resolve): (
-        Option<(Arc<Mutex<build_server::Client>>, Vec<Target>)>,
+        Option<Arc<Mutex<build_server::Client>>>,
         Option<&Resolve<'_>>,
     ),
     mut channel: service::Connection,
@@ -1058,8 +1008,6 @@ fn start_peer(
         binding,
         head: None,
         build,
-        // The caller states what the peer's ranks selected.
-        kernels: proto::module::Packages::new(),
         video: Vec::new(),
         shares_regions: None,
         remotes: Vec::new(),

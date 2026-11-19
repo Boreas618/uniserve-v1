@@ -26,7 +26,7 @@
 //! `extent` positions blend and the rest copy. Every view is read or written a row at a time: its
 //! last axis is unit-strided and its rows do not overlap.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one blend.
@@ -50,7 +50,7 @@ pub struct Args {
 /// The seam between two decoded tiles.
 pub struct CrossFade;
 
-impl Operator for CrossFade {
+impl Op for CrossFade {
     const NAME: &'static str = proto::module::operator::CROSS_FADE;
 
     type Args<'a> = Args;

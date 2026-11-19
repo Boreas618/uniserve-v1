@@ -12,7 +12,7 @@ use nn::modules::Linear;
 use nn::{CausalLm, ExpertExchange, KvCache, RecurrentState, TokenBatch};
 use ops::fill;
 use ops::norm::{RmsNorm, RmsNormArgs};
-use ops::{Generation, KernelEntry};
+use ops::{Generation, Image};
 use tensor::{DType, Device, Tensor};
 
 use storage::runtime::GroupId;
@@ -232,32 +232,46 @@ fn tables() -> BlockTables {
     BlockTables::new(GroupId(0), &[], &[])
 }
 
-/// Generation `number` holding one kernel for every key a profile run of the runner states.
+/// The modules the launch entries `keys` name, of `operator` alone when one is named, each
+/// loaded as `kernel`: an entry is the path its call resolved to, its kernel's identity and the
+/// key of every module its launch reached (`ops::call`).
+pub(crate) fn modules(
+    keys: &std::collections::BTreeSet<(&'static str, String)>,
+    operator: Option<&str>,
+    kernel: &Arc<Image>,
+) -> Vec<(compile::Key, Arc<Image>)> {
+    keys.iter()
+        .filter(|(launched, _)| operator.is_none_or(|operator| *launched == operator))
+        .flat_map(|(_, entry)| entry.split(' ').skip(2))
+        .map(|word| (compile::Key::parse(word).unwrap(), Arc::clone(kernel)))
+        .collect()
+}
+
+/// Generation `number` holding one kernel for every module a profile run of the runner names.
 fn generation_of(runner: &TinyRunner, number: u64) -> Arc<Generation> {
     let kernel = unlaunched_kernel();
 
-    Arc::new(Generation::new(
-        number,
-        runner
-            .graphs
-            .keys()
-            .into_iter()
-            .map(|(operator, key)| KernelEntry::keyed(operator, key, Arc::clone(&kernel))),
-    ))
+    Arc::new(
+        crate::modules::kernels::generation(number).with_modules(modules(
+            &runner.graphs.keys(),
+            None,
+            &kernel,
+        )),
+    )
 }
 
-/// The generation after `serving` in which every kernel of `operator` is another one.
-fn replacing(serving: &Generation, number: u64, operator: &'static str) -> Arc<Generation> {
+/// The generation after `serving` in which every module a call of `operator` by `runner`
+/// reaches is another one.
+fn replacing(
+    runner: &TinyRunner,
+    serving: &Generation,
+    number: u64,
+    operator: &str,
+) -> Arc<Generation> {
     let kernel = unlaunched_kernel();
-    let keys: Vec<String> = serving.keys(operator).map(str::to_owned).collect();
+    let replaced = modules(&runner.graphs.keys(), Some(operator), &kernel);
 
-    Arc::new(
-        serving.replace(
-            number,
-            keys.into_iter()
-                .map(|key| KernelEntry::keyed(operator, key, Arc::clone(&kernel))),
-        ),
-    )
+    Arc::new(serving.next(number).with_modules(replaced))
 }
 
 /// Warms `bucket` of `runner` up as its worker's capture thread does: a capture instance of its
@@ -311,7 +325,7 @@ fn captured_beside(
 fn captured() -> (TinyRunner, Arc<Generation>) {
     // The keys come from a profile run, which needs no kernel: the first runner states them and
     // the second serves a generation that holds them.
-    let profiled = TinyRunner::new(Arc::new(Generation::new(0, [])));
+    let profiled = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
     profiled.graphs.profile_run(&profiled).unwrap();
     let serving = generation_of(&profiled, 1);
 
@@ -367,7 +381,7 @@ fn operators(table: &[(&'static str, String, String)]) -> Vec<&'static str> {
 
 #[test]
 fn a_profile_run_states_keys_the_region_and_the_input_copy_bytes() {
-    let runner = TinyRunner::new(Arc::new(Generation::new(0, [])));
+    let runner = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
     runner.graphs.profile_run(&runner).unwrap();
 
     let large = Bucket::decode(ROWS as u32, Variant::DecodeGreedy);
@@ -418,7 +432,7 @@ struct Writes {
 impl Writes {
     fn new(norms: usize) -> Self {
         Self {
-            graphs: Graphs::meta(Arc::new(Generation::new(0, [])), 4 * 64 * 2),
+            graphs: Graphs::meta(Arc::new(crate::modules::kernels::generation(0)), 4 * 64 * 2),
             weight: weight(0x4_0000, &[64]),
             norms,
         }
@@ -537,7 +551,7 @@ fn a_capture_records_the_profile_run_s_launches_and_the_forward_s_input_copies()
 
 #[test]
 fn a_capture_whose_launches_differ_from_the_profile_run_is_refused() {
-    let runner = TinyRunner::new(Arc::new(Generation::new(0, [])));
+    let runner = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
     runner.graphs.profile_run(&runner).unwrap();
 
     // The forward the capture runs is not the one the profile run stated keys for.
@@ -616,26 +630,33 @@ fn graphs_with_no_device_replay_nothing() {
     assert!(runner.graphs.enter().is_err());
 }
 
-/// A batch the runner could not pair compares nothing: its paired forward reports no element
-/// count, and the update names the operator uncompared with the runner's reason.
+/// A batch the runner could not pair compares nothing: its paired forward reports no call, and
+/// the update names the bucket uncompared with the runner's reason.
 #[test]
 fn an_unpaired_batch_is_reported_uncompared_and_not_compared() {
     let (runner, serving) = captured();
     runner
         .graphs
-        .prepare(&runner, replacing(&serving, 2, "rms_norm"))
+        .prepare(&runner, replacing(&runner, &serving, 2, "rms_norm"))
         .unwrap();
 
     let bucket = runner.buckets()[0];
     runner
         .graphs
         .unpaired(&bucket, "its rows hold no scratch page".to_owned());
-    let compared = runner.graphs.shadow(&runner, &bucket, "rms_norm").unwrap();
+    let changed = ["rms_norm".to_owned()];
+    let compared = runner
+        .graphs
+        .compare(&runner, &bucket, (&changed, 1.6e-2))
+        .unwrap();
 
     assert_eq!(compared, None);
     let uncompared = runner.graphs.uncompared();
     assert_eq!(uncompared.len(), 1, "{uncompared:?}");
-    assert!(uncompared[0].contains("`rms_norm`"), "{uncompared:?}");
+    assert!(
+        uncompared[0].contains(&bucket.to_string()),
+        "{uncompared:?}"
+    );
     assert!(
         uncompared[0].contains("its rows hold no scratch page"),
         "{uncompared:?}"
@@ -645,7 +666,7 @@ fn an_unpaired_batch_is_reported_uncompared_and_not_compared() {
 #[test]
 fn a_changed_kernel_is_captured_again_beside_the_serving_graph_and_rehearsed_first() {
     let (runner, serving) = captured();
-    let next = replacing(&serving, 2, "rms_norm");
+    let next = replacing(&runner, &serving, 2, "rms_norm");
 
     // Both buckets launch the normalization, whose kernel is another: each is captured again,
     // and rehearsed first, since the new kernel is a native entry nothing has used.
@@ -669,15 +690,13 @@ fn a_changed_kernel_is_captured_again_beside_the_serving_graph_and_rehearsed_fir
 fn a_generation_that_changes_no_launched_kernel_keeps_every_graph() {
     let (runner, serving) = captured();
 
-    // Another kernel for an operator the runner never launches.
-    let next = Arc::new(serving.replace(
-        2,
-        [KernelEntry::keyed(
-            "softmax",
-            "dtype_f32".to_owned(),
-            unlaunched_kernel(),
-        )],
-    ));
+    // Another module that no call of the runner reaches.
+    let unlaunched = compile::Key::parse(&"0".repeat(64)).unwrap();
+    let next = Arc::new(
+        serving
+            .next(2)
+            .with_modules([(unlaunched, unlaunched_kernel())]),
+    );
 
     let (_, plans) = prepared(&runner, &serving, &next);
     assert!(plans.iter().all(|plan| !plan.capture && !plan.rehearse));
@@ -697,7 +716,7 @@ fn a_generation_that_changes_no_launched_kernel_keeps_every_graph() {
 #[test]
 fn a_changed_launch_table_is_captured_again() {
     let (runner, serving) = captured();
-    let next = Arc::new(serving.replace(2, []));
+    let next = Arc::new(serving.next(2));
     let bucket = Bucket::decode(4, Variant::DecodeGreedy);
 
     // The forward itself launches differently for the new generation, under the same kernels:
@@ -720,7 +739,7 @@ fn a_changed_launch_table_is_captured_again() {
 #[test]
 fn a_bucket_switches_ahead_of_the_others_within_its_batches_stamp() {
     let (mut runner, serving) = captured();
-    let next = replacing(&serving, 2, "rms_norm");
+    let next = replacing(&runner, &serving, 2, "rms_norm");
     let (large, small) = (
         Bucket::decode(4, Variant::DecodeGreedy),
         Bucket::decode(2, Variant::DecodeGreedy),
@@ -749,7 +768,7 @@ fn a_bucket_switches_ahead_of_the_others_within_its_batches_stamp() {
 #[test]
 fn after_a_rollback_no_step_replays_the_rolled_back_generation() {
     let (mut runner, serving) = captured();
-    let next = replacing(&serving, 2, "rms_norm");
+    let next = replacing(&runner, &serving, 2, "rms_norm");
     let (buckets, _) = prepared(&runner, &serving, &next);
     runner.graphs.switch_buckets(2, &buckets).unwrap();
 
@@ -777,7 +796,7 @@ fn a_rollback_on_trial_serves_the_kept_generation_again() {
     let kept = runner.graphs.launch_table(&bucket).unwrap();
 
     runner.model.deep.store(true, Ordering::Relaxed);
-    let next = replacing(&serving, 2, "rms_norm");
+    let next = replacing(&runner, &serving, 2, "rms_norm");
     prepared(&runner, &serving, &next);
     runner.graphs.switch(2).unwrap();
     assert_ne!(runner.graphs.launch_table(&bucket).unwrap(), kept);
@@ -798,7 +817,7 @@ fn a_rollback_on_trial_serves_the_kept_generation_again() {
 #[test]
 fn a_prepared_generation_is_rolled_back_without_touching_the_serving_one() {
     let (runner, serving) = captured();
-    let next = replacing(&serving, 2, "rms_norm");
+    let next = replacing(&runner, &serving, 2, "rms_norm");
     let buckets = runner.graphs.prepare(&runner, Arc::clone(&next)).unwrap();
     captured_beside(&runner, &buckets[..1], Some(&serving), &next);
 
@@ -813,14 +832,14 @@ fn a_prepared_generation_is_rolled_back_without_touching_the_serving_one() {
     assert!(runner.graphs.switch(2).is_err());
 
     // The next update starts from the serving generation.
-    let again = replacing(&serving, 3, "rms_norm");
+    let again = replacing(&runner, &serving, 3, "rms_norm");
     assert_eq!(runner.graphs.prepare(&runner, again).unwrap(), buckets);
 }
 
 #[test]
 fn a_generation_missing_a_launched_kernel_is_refused() {
     let (runner, serving) = captured();
-    let next = Arc::new(Generation::new(2, []));
+    let next = Arc::new(crate::modules::kernels::generation(2));
     let buckets = runner.graphs.prepare(&runner, Arc::clone(&next)).unwrap();
 
     // The bucket it is examined at is refused, and the generation cannot be switched to.
@@ -853,7 +872,7 @@ fn a_generation_examines_the_most_replayed_bucket_first() {
 
     let order = runner
         .graphs
-        .prepare(&runner, replacing(&serving, 2, "rms_norm"))
+        .prepare(&runner, replacing(&runner, &serving, 2, "rms_norm"))
         .unwrap();
     assert_eq!(
         order,
@@ -866,7 +885,7 @@ fn a_generation_examines_the_most_replayed_bucket_first() {
 
 #[test]
 fn an_input_tensor_lies_inside_the_runner_s_input_block() {
-    let runner = TinyRunner::new(Arc::new(Generation::new(0, [])));
+    let runner = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
 
     assert!(runner.graphs.input(IDS, ROWS, DType::U32).is_ok());
     // Unaligned, and past the block.

@@ -137,11 +137,11 @@ pub fn policy_revision(stated: &str) -> proto::module::PackageRevision {
     }
 }
 
-/// The launch of epoch 1's one main process, engine 1, serving the Qwen3-MoE fixture
-/// (`models::fixtures::qwen3_moe`) on one rank of one group of [`SLOTS`] request slots, on the
-/// device the configuration defaults to: decode buckets of one and two rows, prefill buckets of
-/// up to 32 tokens, and the `arrival` policy package, whose limits the deployment pins to what
-/// those buckets serve.
+/// The launch of epoch 1's one main process, engine 1, serving the Qwen3-MoE fixture in BF16
+/// (`models::fixtures::qwen3_moe_bf16`) on one rank of one group of [`SLOTS`] request slots, on
+/// the device the configuration defaults to: decode buckets of one and two rows, prefill buckets
+/// of up to 32 tokens, and the `arrival` policy package, whose limits the deployment pins to
+/// what those buckets serve.
 ///
 /// # Panics
 ///
@@ -151,7 +151,9 @@ pub fn policy_revision(stated: &str) -> proto::module::PackageRevision {
     reason = "constant arguments, slots and bucket sizes"
 )]
 pub fn launch() -> EngineArgs {
-    let checkpoint = models::fixtures::qwen3_moe().to_string_lossy().into_owned();
+    let checkpoint = models::fixtures::qwen3_moe_bf16()
+        .to_string_lossy()
+        .into_owned();
     let group = WorkerGroupConfig::placed(
         &["localhost".to_owned()],
         proto::config::DeviceKind::Cuda,

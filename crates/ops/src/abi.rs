@@ -1,9 +1,9 @@
-//! The package ABI: what a kernel package and this crate agree on outside a call's values.
+//! The native ABI: what a kernel's source and this crate agree on outside a call's values.
 //!
-//! The element type itself is the tensor library's [`DType`]. What a kernel package knows of it is
-//! fixed outside this crate: a native package reads the number of each element type a call names
-//! ([`ElementType`]), a module is stored under the key its descriptor prints ([`name`]), and a
-//! build module receives the key's fields. The functions here are the one statement of those
+//! The element type itself is the tensor library's [`DType`]. What a kernel's source knows of it
+//! is fixed outside this crate: a native module reads the number of each element type a call names
+//! ([`ElementType`]), and a kernel spells an element type in its key and its constants by
+//! [`name`]. The functions here are the one statement of those
 //! numbers and spellings, so the tensor library may name or order its element types as it likes.
 //! The numbers never move: a stored module was compiled against them, and an element type added
 //! to the ABI takes the next number.
@@ -28,8 +28,7 @@
 //! rendered with its enumerators named `<ENUMERATION>_<VARIANT>` in capitals: the element type a
 //! key spells `bf16` is `UNISERVE_DTYPE_BF16`, the weight order `nxk` is
 //! `UNISERVE_WEIGHT_ORDER_NXK`. A variant's name is its spelling in a kernel key, so a build module
-//! spells the enumerator a descriptor field names by that one rule
-//! (`uniserve_build_server.request.Request.enumerator`).
+//! spells the enumerator a constant names by that one rule.
 
 use std::ffi::{CStr, c_char};
 
@@ -126,8 +125,8 @@ pub fn code(dtype: DType) -> Result<i64> {
 
 /// The spelling of `dtype` inside a kernel key, and in a refusal that names an element type.
 ///
-/// It is the tensor library's own spelling except for the NVFP4 element, which the stored
-/// modules and their manifests spell with its exponent and mantissa widths.
+/// It is the tensor library's own spelling except for the NVFP4 element, which the kernels spell
+/// with its exponent and mantissa widths.
 pub fn name(dtype: DType) -> &'static str {
     match dtype {
         DType::F4 => "f4e2m1",

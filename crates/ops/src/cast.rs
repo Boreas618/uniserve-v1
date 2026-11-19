@@ -21,8 +21,7 @@
 //!
 //! A conversion between one type and itself moves elements and is `copy_strided`'s.
 
-
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one `cast`.
@@ -39,7 +38,7 @@ pub struct Args {
 /// Element type conversion over a strided input.
 pub struct Cast;
 
-impl Operator for Cast {
+impl Op for Cast {
     const NAME: &'static str = proto::module::operator::CAST;
 
     type Args<'a> = Args;

@@ -653,7 +653,6 @@ pub(crate) mod tests {
     use nn::capability::{CausalLm, PatchFormat, PixelNorm, Vision};
     use nn::family::{CacheShape, ExpertShape, StateShape, TextModel, TokenHistory};
     use nn::{Drafter, ExpertExchange, KvCache, RecurrentState, TokenBatch};
-    use ops::Generation;
     use proto::request::RequestId as CallRequest;
     use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId, Run};
     use tensor::{DType, Device, Tensor};
@@ -896,7 +895,7 @@ pub(crate) mod tests {
     /// a product buffer of 64 units.
     fn runner(rows: u32) -> VisionRunner {
         let graphs = Graphs::meta(
-            Arc::new(Generation::new(0, [])),
+            Arc::new(crate::modules::kernels::generation(0)),
             VisionRunner::input_bytes(&Seeing, rows).unwrap(),
         );
         let memory = BufferMemory::meta(0, (PRODUCTS, 64), (SLOTS, 4), 0, &[]).unwrap();

@@ -32,13 +32,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use platform::{DeviceRange, Stream};
 
+use crate::Generation;
 use crate::allocator::{ALIGNMENT, Allocator};
 use crate::breaks::HostWork;
 use crate::collective::{Group, Meet};
 use crate::moe::{ExchangeTransport, ExpertLoad};
 use crate::profiler::Profiler;
 use crate::{Error, Result};
-use crate::{Generation, Route};
 
 thread_local! {
     /// The context installed on this thread, or none.
@@ -70,8 +70,6 @@ pub(crate) struct State {
     /// The keys of the modules the call being recorded reached, which its launch-table entry
     /// names ([`crate::call`]).
     pub(crate) reached: Option<Vec<compile::Key>>,
-    /// Where launches are offered first, when execution routes some of them itself.
-    pub(crate) route: Option<Arc<dyn Route + Send + Sync>>,
     /// The comparison of an update's two sides a paired forward computes under
     /// ([`crate::comparison`]).
     pub(crate) comparison: Option<Arc<dyn crate::comparison::Comparison>>,
@@ -172,7 +170,7 @@ impl Context {
     /// kernels, axes, expert exchange and expert load, each group's collectives issued through a
     /// group beside it ([`Group::beside`]), on `stream`, and an allocator of its own over this
     /// context's region, which hands out the addresses this one's does for the same forward. It
-    /// holds no route, break taker, profiler, meeting or input buffer: whoever captures under it
+    /// holds no break taker, profiler, meeting or input buffer: whoever captures under it
     /// sets those it needs.
     ///
     /// Nothing is shared with this context but the kernels, the communicators and the region's
@@ -229,7 +227,7 @@ impl Context {
     /// allocations are laid out otherwise (a kernel generation that captures its graphs for other
     /// buckets, candidates or drafts): its forwards and this one's issue on one stream through
     /// the same communicators, so the runner runs them in turn, never at once. It holds no
-    /// route, break taker, profiler or input buffer, and setting one on either context leaves
+    /// break taker, profiler or input buffer, and setting one on either context leaves
     /// the other's as it is.
     ///
     /// The caller keeps `region` mapped for as long as any tensor of the context, or any graph
@@ -271,7 +269,7 @@ impl Context {
 
     /// A rehearsal of this launching context: the same GPU, kernels and splits, launching on
     /// `stream` and allocating in `region`, with no group, no expert exchange and no expert load,
-    /// so its idle forwards count no route. Its collectives check their buffers against the split
+    /// so its idle forwards count no expert route. Its collectives check their buffers against the split
     /// and issue nothing, as a meta context's do, and so does its expert exchange: a forward run
     /// under it computes this rank's share of each launch alone, so the first use of a kernel
     /// happens there, on a stream no serving forward uses, without any rank's device waiting for
@@ -316,7 +314,7 @@ impl Context {
         Self {
             device: None,
             allocator: Arc::new(region.map_or_else(Allocator::counting, allocator)),
-            state: Arc::new(Mutex::new(State::new(Some(Arc::new(Generation::new(0, [])))))),
+            state: Arc::new(Mutex::new(State::new(Some(Arc::new(Generation::new(0)))))),
             rehearsal: false,
         }
     }
@@ -381,9 +379,9 @@ impl Context {
     /// Starts the recording of a launch table: `(operator, key, module path, bytes)` per launch,
     /// in launch order. A table already being recorded is dropped.
     ///
-    /// `bytes` is what a paired launch of the call carves from a twin region
-    /// ([`Call::shadow_bytes`](crate::Call::shadow_bytes)): its outputs and the operands it
-    /// writes in place, each twin from a 256-byte boundary. A graph break's entry states zero.
+    /// `bytes` is what the twins of the call take when an update compares it ([`crate::call`]):
+    /// the tensors it writes ([`crate::Args::written`]), each twin from a 256-byte boundary. A
+    /// graph break's entry, and a call of a deployment module's kernel, states zero.
     ///
     /// Execution starts and takes a table outside the forward it records, so a profiler range
     /// lies wholly inside or wholly outside the recording.
@@ -415,13 +413,6 @@ impl Context {
     /// The generation launches resolve from, from the next launch on: set at a switch.
     pub fn set_kernels(&self, kernels: Arc<Generation>) {
         self.state().kernels = Some(kernels);
-    }
-
-
-    /// Where launches are offered before the context launches them itself, or `None` to launch
-    /// every call once with the generation's kernel.
-    pub fn set_route(&self, route: Option<Arc<dyn Route + Send + Sync>>) {
-        self.state().route = route;
     }
 
     /// The comparison of an update's two sides the forwards under this context compute, or
@@ -600,7 +591,7 @@ impl Context {
 
     /// The changing part of the context, for one short section.
     ///
-    /// The lock is never held across a call that leaves this crate (a route, a profiler, a
+    /// The lock is never held across a call that leaves this crate (a profiler, a
     /// kernel launch, the CUDA boundary): such a call may come back to the context. A panic
     /// while it was held leaves fields that the next forward's reset and setters overwrite, so a
     /// poisoned lock gives the state as it stands.
@@ -615,7 +606,6 @@ impl State {
         Self {
             kernels,
             reached: None,
-            route: None,
             comparison: None,
             group: None,
             split: None,

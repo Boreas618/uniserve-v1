@@ -1,10 +1,10 @@
 //! `Graphs` on a device: a capture launches what its profile run stated and a replay computes
 //! what the eager forward computes; a replay's columns and host values reach the device through
 //! the input buffer; a generation is rehearsed and captured on a thread beside the one that
-//! replays, shadowed, switched to bucket by bucket and whole, and rolled back.
+//! replays, switched to bucket by bucket and whole, and rolled back.
 //!
-//! Every case needs GPU 0; the cases that launch kernels also need this host's Build Server
-//! (`uniserve build-server serve`). Run them on a GPU host:
+//! Every case needs GPU 0; the cases that launch kernels compile their modules through the
+//! tree's compile environment. Run them on a GPU host:
 //!
 //! ```text
 //! cargo test -p engine --test graphs_device -- --ignored --test-threads 1
@@ -16,7 +16,7 @@
 mod device;
 
 use std::cell::Cell;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use engine::batch::{Batch, BatchId, BatchOutput, Columns, Phase, Shape as BatchShape, Variant};
 use engine::memory::tables::BlockTables;
@@ -28,7 +28,7 @@ use nn::functional::{WeightOrder, embedding, rms_norm};
 use nn::modules::Linear;
 use nn::{CausalLm, ExpertExchange, KvCache, RecurrentState, TokenBatch};
 use ops::Generation;
-use platform::{Budget, DeviceAllocation, DeviceId, DeviceRange, PoolKind, Stream};
+use platform::{DeviceAllocation, DeviceRange, Stream};
 use storage::runtime::GroupId;
 use tensor::{DType, Device, Tensor};
 
@@ -321,27 +321,27 @@ fn tables() -> BlockTables {
     BlockTables::new(GroupId(0), &[], &[])
 }
 
-/// A runner on the device with both buckets captured, the Build Server its kernels come from
-/// and the region its graphs address.
+/// A runner on the device with both buckets captured, the compile jobs its modules come from and
+/// the region its graphs address.
 struct Bench {
     runner: TinyRunner,
     serving: Arc<Generation>,
     kernels: Kernels,
-    stream: Stream,
     _region: DeviceAllocation,
 }
 
 impl Bench {
     fn open() -> Outcome<Self> {
-        // The profile run states the keys and the peaks before anything touches the device.
+        // The profile run states the keys and the peaks before anything touches the device,
+        // under the base keyed for it.
+        let mut kernels = Kernels::open()?;
         let profiled = TinyRunner {
             model: Arc::new(Tiny::meta()),
-            graphs: Graphs::meta(Arc::new(Generation::new(0, [])), INPUTS),
+            graphs: Graphs::meta(Arc::new(Generation::new(0)), INPUTS),
             bound: Cell::new(16),
         };
         profiled.graphs.profile_run(&profiled)?;
 
-        let mut kernels = Kernels::open()?;
         let serving = kernels.generation(1, &profiled.graphs.keys())?;
 
         let stream = Stream::new(DEVICE)?;
@@ -373,7 +373,6 @@ impl Bench {
             runner,
             serving,
             kernels,
-            stream,
             _region: region,
         })
     }
@@ -517,7 +516,7 @@ fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> Outcome {
     let mut runner = Copies {
         graphs: Graphs::new(
             stream,
-            Arc::new(Generation::new(1, [])),
+            Arc::new(Generation::new(1)),
             range,
             COLUMN,
             COLUMN,
@@ -526,7 +525,7 @@ fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> Outcome {
         value: Cell::new(0.0),
     };
     let bucket = runner.buckets()[0];
-    let graph = beside(&runner, &bucket, None, &Arc::new(Generation::new(1, [])))?;
+    let graph = beside(&runner, &bucket, None, &Arc::new(Generation::new(1)))?;
     runner.graphs.install(&bucket, 1, graph)?;
 
     // The graph launches no kernel and has one input copy: the host value.
@@ -547,7 +546,7 @@ fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> Outcome {
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> Outcome {
     let mut bench = Bench::open()?;
 
@@ -595,7 +594,7 @@ fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> Ou
 /// bucket is captured again on a thread beside the one that replays, rehearsed first (the
 /// product is a native entry), and the steps replayed meanwhile compute what they computed.
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolled_back() -> Outcome
 {
     let mut bench = Bench::open()?;
@@ -695,10 +694,10 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
 /// builds its plan at its first run, so the bucket is rehearsed before the capture thread
 /// captures it, and the capture succeeds.
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn a_generation_rehearses_a_bucket_it_adds_before_capturing_it() -> Outcome {
     let bench = Bench::open()?;
-    let next = Arc::new(bench.serving.replace(2, Vec::new()));
+    let next = Arc::new(bench.serving.next(2));
     let added = Bucket::decode(3, Variant::DecodeGreedy);
 
     let (capture, rehearsal) = instances(&bench.runner)?;
@@ -726,54 +725,5 @@ fn a_generation_rehearses_a_bucket_it_adds_before_capturing_it() -> Outcome {
         &next,
     )?;
     assert!(!plan.capture && !plan.rehearse, "{plan:?}");
-    Ok(())
-}
-
-/// A budget that never refuses: the case is about a comparison, not about memory.
-#[derive(Default)]
-struct Unbounded(Mutex<u64>);
-
-impl Budget for Unbounded {
-    fn book(&self, _device: DeviceId, _pool: PoolKind, bytes: u64) -> platform::Result<()> {
-        *self.0.lock().unwrap() = bytes;
-        Ok(())
-    }
-}
-
-#[test]
-#[ignore = "requires a GPU and a Build Server"]
-fn a_shadow_of_one_implementation_loaded_twice_compares_every_element() -> Outcome {
-    let mut bench = Bench::open()?;
-
-    // The shadow region is what the profile run states: the most one paired call carves.
-    let device = platform::Device::new(DEVICE)?;
-    let mut allocator = platform::Allocator::new(&device, &[], Arc::new(Unbounded::default()))?;
-    allocator.reserve(PoolKind::Scratch, 1 << 26)?;
-    let region = bench.runner.graphs.shadow_peak(0);
-    bench
-        .runner
-        .graphs
-        .set_shadow(ops::Twins::new(&mut allocator, region)?)?;
-
-    let keys = bench.runner.graphs.keys();
-    let next = bench.kernels.generation(2, &keys)?;
-    bench.runner.graphs.prepare(&bench.runner, next)?;
-
-    // The normalization's two kernels are one implementation: every element of its output
-    // agrees, and nothing is left uncompared.
-    let bucket = bench
-        .runner
-        .prepare_inputs(&batch(&[1, 2, 3, 4], 32), &tables())?;
-    let compared = bench
-        .runner
-        .graphs
-        .shadow(&bench.runner, &bucket, "rms_norm")?;
-    assert_eq!(compared, Some((ROWS * HIDDEN) as u64));
-    assert!(bench.runner.graphs.uncompared().is_empty());
-
-    // The paired forward left the serving graphs as they were.
-    bench.stream.synchronize()?;
-    let served = bench.step(&[1, 2, 3, 4], 32)?;
-    assert!(close(&served, &host_logits(&[1, 2, 3, 4], 32)?));
     Ok(())
 }

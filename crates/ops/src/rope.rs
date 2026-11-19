@@ -15,7 +15,7 @@
 //! A model that rotates several axes with different factors (multimodal position embeddings) cuts
 //! the rotated columns into one section per position axis ([`FactorsArgs::sections`]).
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// How the rotation pairs the elements of a head.
@@ -109,7 +109,7 @@ pub struct FactorsArgs<'a> {
 /// Position to rotary factor.
 pub struct RotaryFactors;
 
-impl Operator for RotaryFactors {
+impl Op for RotaryFactors {
     const NAME: &'static str = proto::module::operator::ROTARY_FACTORS;
 
     type Args<'a> = FactorsArgs<'a>;
@@ -164,7 +164,7 @@ pub struct QkNormRopeArgs {
 /// Per-head RMS normalization fused with the rotary rotation.
 pub struct QkNormRope;
 
-impl Operator for QkNormRope {
+impl Op for QkNormRope {
     const NAME: &'static str = proto::module::operator::QK_NORM_ROPE;
 
     type Args<'a> = QkNormRopeArgs;
@@ -197,7 +197,7 @@ pub struct RopeApplyArgs {
 /// one rounding into the output type.
 pub struct RopeApply;
 
-impl Operator for RopeApply {
+impl Op for RopeApply {
     const NAME: &'static str = proto::module::operator::ROPE_APPLY;
 
     type Args<'a> = RopeApplyArgs;

@@ -62,8 +62,8 @@ use std::fmt;
 
 use tensor::DType;
 
+use crate::Op;
 use crate::operand::Operand;
-use crate::Operator;
 
 /// The function an `elementwise_unary` evaluates.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -196,7 +196,7 @@ pub struct UnaryArgs {
 /// `out[i] = f(x[i])` over a strided input.
 pub struct ElementwiseUnary;
 
-impl Operator for ElementwiseUnary {
+impl Op for ElementwiseUnary {
     const NAME: &'static str = proto::module::operator::ELEMENTWISE_UNARY;
 
     type Args<'a> = UnaryArgs;
@@ -320,7 +320,7 @@ pub struct BinaryArgs {
 /// `out[i] = lhs[i] ∘ rhs[i]` over two strided inputs.
 pub struct ElementwiseBinary;
 
-impl Operator for ElementwiseBinary {
+impl Op for ElementwiseBinary {
     const NAME: &'static str = proto::module::operator::ELEMENTWISE_BINARY;
 
     type Args<'a> = BinaryArgs;
@@ -344,7 +344,7 @@ pub struct WhereArgs {
 /// `out[i] = condition[i] ≠ 0 ? on_true[i] : on_false[i]` over three strided inputs.
 pub struct ElementwiseWhere;
 
-impl Operator for ElementwiseWhere {
+impl Op for ElementwiseWhere {
     const NAME: &'static str = proto::module::operator::ELEMENTWISE_WHERE;
 
     type Args<'a> = WhereArgs;

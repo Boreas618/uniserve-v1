@@ -5,7 +5,7 @@
 //! the ranks then all-reduce, which the layer performs. The operator
 //! is therefore a gather with a mask, and two implementations of it agree bit for bit.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of `embedding`.
@@ -26,7 +26,7 @@ pub struct Args {
 /// Vocabulary-sharded embedding lookup.
 pub struct Embedding;
 
-impl Operator for Embedding {
+impl Op for Embedding {
     const NAME: &'static str = proto::module::operator::EMBEDDING;
 
     type Args<'a> = Args;

@@ -27,7 +27,7 @@
 //! The program multiplies in FP32 and rounds once into the output's dtype. The weights of one output
 //! point are the caller's normalization too: a clamped point is not a uniform four-way average.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// Taps one output point reads: four for a bilinear resample of a two-dimensional grid.
@@ -54,7 +54,7 @@ pub struct Args {
 /// Bilinear resample of a learned position table.
 pub struct PositionInterpolate;
 
-impl Operator for PositionInterpolate {
+impl Op for PositionInterpolate {
     const NAME: &'static str = proto::module::operator::POSITION_INTERPOLATE;
 
     type Args<'a> = Args;

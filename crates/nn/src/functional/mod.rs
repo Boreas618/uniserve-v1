@@ -10,9 +10,9 @@
 //! - the **CPU device** computes the operator's formula with the tensor library's operations, in
 //!   FP32, rounding where the kernel rounds ([`Fused::cpu`]);
 //! - the **device backend** takes the outputs from the context's allocator (`ops::empty`),
-//!   states the arguments (`ops::operand`) and launches the operator (`ops::launch`), with the
-//!   descriptor the operator derives from the call ([`Fused::launch`]). Under a meta context the
-//!   launch states its key and computes nothing.
+//!   states the arguments (`ops::operand`) and calls the operator (`ops::call`), whose kernel the
+//!   call's key resolves ([`Fused::launch`]). Under a meta context the call states the modules it
+//!   reaches and computes nothing.
 //!
 //! [`compute`] is the one place the implementation is chosen, by the device of the call's tensors;
 //! mixing devices is refused by the tensor operation or the operand that meets the other device.

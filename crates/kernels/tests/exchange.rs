@@ -148,7 +148,7 @@ fn generations(
     mode: Mode,
 ) -> Vec<Arc<Generation>> {
     let base = || {
-        Generation::new(1, [])
+        Generation::new(1)
             .with_registry(Arc::clone(registry))
             .with_build(Arc::clone(build))
     };

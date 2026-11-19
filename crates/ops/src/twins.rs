@@ -1,32 +1,25 @@
-//! Shadow buffers for shadow execution.
+//! Twins: the tensors an update's candidate writes instead of the real ones.
 //!
-//! During a generation update, the new kernel of an operator runs beside the old one on the same
-//! inputs: the old kernel writes the real outputs, the new one writes twins of them, and the two are
-//! compared within the operator's [`Tolerance`]. Because the
-//! new kernel's result is never fed on, the difference of one operator does not accumulate through
-//! the rest of the forward.
+//! While an update prepares, each call of a function it changed is computed by both sides on the
+//! same inputs ([`crate::comparison`]): the candidate writes twins of the tensors the call writes,
+//! each holding its real tensor's bytes before the call, and the reference then writes the real
+//! tensors, which the forward goes on with. Nothing reads a twin but the comparison, so the
+//! difference of one function does not accumulate through the next.
 //!
-//! A [`Twins`] is one region of device memory from which [`Op::shadow`](crate::Op::shadow) carves the
-//! twins of one paired call. It comes from the worker's scratch pool, so shadow buffers never
-//! touch the resident memory of the serving model and never enter the graph pool. The region holds
-//! one call's twins at a time: the caller compares a call's pairs before the next paired call
-//! carves the region again ([`Twins::reset`]), while the real outputs are still where the serving
-//! kernel wrote them.
-//!
-//! ## Why the carving does not return a result
-//!
-//! `Op::shadow` returns the operator's arguments, not a result: shadow execution happens inside an
-//! operator, which cannot fail the caller. So a carving that cannot fit records the failure in the
-//! region and hands back the real view; the paired launch then launches no new kernel
-//! ([`Call::launch_redirected`](crate::Call::launch_redirected)) and the harness reads
-//! [`Twins::failure`] after the call. A region that is too small therefore cannot turn into a
-//! comparison of a buffer against itself, nor into a second write of an operand updated in place.
+//! A [`Twins`] is one region of device memory the twins of one call are carved from
+//! ([`Twins::in_place`]). It comes from the worker's scratch pool, so twins never touch the
+//! resident memory of the serving model and never enter the graph pool. The region holds one
+//! call's twins at a time: the caller compares a call's pairs before the next call carves the
+//! region again ([`Twins::reset`]), while the real tensors are still where the reference wrote
+//! them. A carving that does not fit records the failure in the region ([`Twins::failure`]) and
+//! hands back the real tensor, so a region that is too small never turns into a comparison of a
+//! tensor against itself.
 //!
 //! ## Counting
 //!
 //! A region made by [`Twins::counting`] holds no memory: it carves addresses from zero and states
-//! how many bytes a call's shadow takes ([`Twins::used`]). A profile run counts every launch this
-//! way, which is what sizes the region a paired call is carved from.
+//! how many bytes a call's twins take ([`Twins::used`]). A profile run counts every call this way
+//! (`crate::call`), which is what sizes the region a compared call is carved from.
 
 use platform::{Allocator, Buffer, DevicePtr, PoolKind, Stream};
 
@@ -35,19 +28,19 @@ use crate::allocator::ALIGNMENT;
 use crate::operand::Operand;
 use crate::{Error, Result};
 
-/// One shadow buffer and the real buffer it shadows.
+/// One twin and the real tensor it stands for.
 #[derive(Clone, Debug)]
 pub struct Twin {
-    /// Where the new implementation writes.
+    /// Where the candidate writes.
     pub shadow: Operand,
-    /// Where the old implementation writes, and what the comparison reads as the reference.
+    /// Where the reference writes, and what the comparison reads as the reference.
     pub real: Operand,
 }
 
-/// The shadow buffers of one paired call.
+/// The twins of one compared call.
 ///
-/// The region is the worker's scratch pool, never the graph pool: a paired call writes resident
-/// memory not at all, and `Twins` only carves views of the bytes the worker gave it.
+/// The region is the worker's scratch pool, never the graph pool: a compared call's candidate writes
+/// resident memory not at all, and `Twins` only carves views of the bytes the worker gave it.
 pub struct Twins {
     /// The region's memory; `None` for a region that only counts ([`Twins::counting`]).
     buffer: Option<Buffer>,
@@ -56,8 +49,8 @@ pub struct Twins {
     /// The first byte not handed out in this call.
     cursor: u64,
     pairs: Vec<Twin>,
-    /// `(twin, real, bytes)` of each operand the call modifies in place, whose current bytes are
-    /// copied into its twin before the new kernel runs ([`Twins::copy_in`]).
+    /// `(twin, real, bytes)` of each tensor the call writes, whose current bytes are copied into
+    /// its twin before the candidate runs ([`Twins::copy_in`]).
     copies: Vec<(DevicePtr, DevicePtr, u64)>,
     failure: Option<Error>,
 }
@@ -65,8 +58,8 @@ pub struct Twins {
 impl Twins {
     /// A twin region of `bytes` from `allocator`'s scratch pool.
     ///
-    /// The size is the most one paired call of the runner's forwards carves; a call whose shadow
-    /// needs more records the failure in the region rather than allocating during a step. The
+    /// The size is the most one call of the runner's forwards carves; a call whose twins need
+    /// more records the failure in the region rather than allocating during a step. The
     /// allocation is the worker's, made once per runner and owned by the `Twins`.
     pub fn new(allocator: &mut Allocator, bytes: u64) -> Result<Self> {
         let bytes = usize::try_from(bytes.max(ALIGNMENT))
@@ -82,7 +75,7 @@ impl Twins {
         })
     }
 
-    /// A region that holds no memory and every carving: what a call's shadow takes is read from
+    /// A region that holds no memory and every carving: what a call's twins take is read from
     /// [`Twins::used`]. Its views address nothing and are never launched.
     pub fn counting() -> Self {
         Self {
@@ -115,39 +108,10 @@ impl Twins {
         self.cursor
     }
 
-    /// A shadow buffer of the same geometry as `real`, recorded as its twin.
-    pub fn shadow_of(&mut self, real: Operand) -> Operand {
-        // The buffer carved below holds the operand's elements back to back. A strided operand
-        // reaches further than that, so a kernel writing through its strides would write past
-        // the buffer: such an output is refused by name.
-        if !crate::strided::is_contiguous(&real) {
-            self.fail(Error::Shape(format!(
-                "a strided output of {:?} elements has no shadow buffer of its own extent: its \
-                 operator shadows it through the storage it reaches",
-                real.dims()
-            )));
-            return real;
-        }
-
-        match self.carve(&real) {
-            Ok(address) => {
-                let shadow = real.at(address);
-                self.pairs.push(Twin {
-                    shadow: shadow.clone(),
-                    real,
-                });
-                shadow
-            }
-            Err(error) => {
-                self.fail(error);
-                real
-            }
-        }
-    }
-
-    /// A shadow buffer of an operand this operator modifies in place, recorded as its twin. The
-    /// operand's current bytes are copied into it by [`Twins::copy_in`], before the new kernel
-    /// launches and after every launch before the call.
+    /// A twin of `real`, a tensor one call writes, recorded as its pair: the call's candidate
+    /// writes the twin instead. The tensor's current bytes are copied into it by
+    /// [`Twins::copy_in`], after every launch before the call, so a tensor the call updates in
+    /// place is read alike by both sides.
     pub fn in_place(&mut self, real: Operand) -> Operand {
         let copied = real
             .byte_len()
@@ -171,7 +135,7 @@ impl Twins {
     }
 
     /// Issues on `stream` the copies of the in-place operands carved since the last call into
-    /// their twins, so the new kernel reads the bytes the serving kernel will.
+    /// their twins, so the candidate reads the bytes the reference will.
     ///
     /// # Errors
     ///
@@ -279,15 +243,15 @@ mod tests {
     use super::{ALIGNMENT, Twins};
     use crate::Operand;
 
-    /// A counting region states the bytes a call's shadow carves: each twin from a 256-byte
-    /// boundary, an output and an operand written in place alike.
+    /// A counting region states the bytes a call's twins take: each twin from a 256-byte
+    /// boundary.
     #[test]
     fn a_counting_region_states_the_aligned_bytes_of_a_calls_twins() {
         let mut twins = Twins::counting();
         let output = Operand::new(DevicePtr::from_address(0x1000), DType::BF16, &[3, 50]);
         let state = Operand::new(DevicePtr::from_address(0x8000), DType::I32, &[129]);
 
-        twins.shadow_of(output);
+        twins.in_place(output);
         assert_eq!(twins.used(), 300);
         twins.in_place(state);
         assert_eq!(twins.used(), ALIGNMENT * 2 + 129 * 4);

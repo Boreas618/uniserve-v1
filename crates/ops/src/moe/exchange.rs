@@ -47,7 +47,7 @@ use crate::fp4::{ScaleLayout, ValueLayout};
 use crate::generation::Generation;
 use crate::kernel::{Image, NativeCall};
 use crate::operand::Operand;
-use crate::{Error, Operator, Result};
+use crate::{Error, Op, Result};
 
 /// Which direction of the exchange one launch performs.
 ///
@@ -697,7 +697,7 @@ impl ExpertExchange {
     pub const FUSED_TOKEN_SCALES: ScaleLayout = ScaleLayout::Linear;
 }
 
-impl Operator for ExpertExchange {
+impl Op for ExpertExchange {
     const NAME: &'static str = proto::module::operator::EXPERT_EXCHANGE;
 
     type Args<'a> = ExchangeArgs;
@@ -731,8 +731,8 @@ impl Transport {
         shape: &TransportShape,
         mode: Mode,
     ) -> Result<Arc<Image>> {
-        let mut resolving = Generation::new(generation.number(), [])
-            .with_registry(Arc::clone(generation.registry()));
+        let mut resolving =
+            Generation::new(generation.number()).with_registry(Arc::clone(generation.registry()));
         if let Some(build) = generation.build() {
             resolving = resolving.with_build(Arc::clone(build));
         }

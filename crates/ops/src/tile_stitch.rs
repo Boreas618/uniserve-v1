@@ -23,7 +23,7 @@
 //! lies in, zero outside one. A table is the model's arithmetic on its canvas, so the kernel holds no
 //! tile logic and one module serves every canvas of one element type, channel count and patch.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The words of one axis table's row: tile, position inside it, seam width.
@@ -58,7 +58,7 @@ pub struct Args {
 /// A clip's tiles into its raster.
 pub struct TileStitch;
 
-impl Operator for TileStitch {
+impl Op for TileStitch {
     const NAME: &'static str = proto::module::operator::TILE_STITCH;
 
     type Args<'a> = Args;

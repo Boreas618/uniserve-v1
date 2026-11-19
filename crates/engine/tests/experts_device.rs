@@ -2,8 +2,8 @@
 //! router's top-k in replays of a captured graph and in eager forwards, read back by the runner's
 //! graphs without waiting for a step.
 //!
-//! Every case needs GPU 0 and this host's Build Server (`uniserve build-server serve`). Run them
-//! on a GPU host:
+//! Every case needs GPU 0 and compiles its modules through the tree's compile environment. Run
+//! them on a GPU host:
 //!
 //! ```text
 //! cargo test -p engine --test experts_device -- --ignored --test-threads 1
@@ -263,15 +263,16 @@ fn slots(runner: &RouterRunner, outputs: &[Tensor], rows: usize) -> Outcome<Vec<
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server"]
+#[ignore = "requires a GPU"]
 fn replays_and_eager_forwards_count_each_live_route_by_its_logical_expert() -> Outcome {
-    // The profile run states the keys and the peaks before anything touches the device.
+    // The profile run states the keys and the peaks before anything touches the device, under
+    // the base keyed for it.
+    let mut kernels = Kernels::open()?;
     let profiled = RouterRunner {
         router: Arc::new(Router::meta()),
-        graphs: Graphs::meta(Arc::new(Generation::new(0, [])), INPUTS),
+        graphs: Graphs::meta(Arc::new(Generation::new(0)), INPUTS),
     };
     profiled.graphs.profile_run(&profiled)?;
-    let mut kernels = Kernels::open()?;
     let serving = kernels.generation(1, &profiled.graphs.keys())?;
 
     let stream = Stream::new(DEVICE)?;

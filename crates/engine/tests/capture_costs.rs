@@ -4,8 +4,8 @@
 //! of the serving steps while the capture runs beside them against their time without it.
 //!
 //! A measurement, not a check of behavior: it prints one JSON line per measured item and asserts
-//! only that the steps computed what they computed before. Needs GPU 0 and this host's Build
-//! Server of the device cases (`device::DEPLOYMENT`):
+//! only that the steps computed what they computed before. Needs GPU 0; its modules compile
+//! through the tree's compile environment:
 //!
 //! ```text
 //! cargo test -p engine --release --test capture_costs -- --ignored --nocapture
@@ -291,16 +291,17 @@ fn print_capture(phase: &str, bucket: &Bucket, timed: (Plan, Duration, Duration)
 }
 
 #[test]
-#[ignore = "requires a GPU and a Build Server; a measurement"]
+#[ignore = "requires a GPU; a measurement"]
 fn capture_costs_beside_serving_steps() -> Outcome {
-    // The profile run states the keys and the region before anything touches the device.
+    // The profile run states the keys and the region before anything touches the device, under
+    // the base keyed for it.
+    let mut kernels = Kernels::open()?;
     let profiled = LayeredRunner {
         model: Arc::new(Layered::meta()),
-        graphs: Graphs::meta(Arc::new(Generation::new(0, [])), INPUTS),
+        graphs: Graphs::meta(Arc::new(Generation::new(0)), INPUTS),
     };
     profiled.graphs.profile_run(&profiled)?;
     let keys = profiled.graphs.keys();
-    let mut kernels = Kernels::open()?;
     let serving = kernels.generation(1, &keys)?;
 
     let stream = Stream::new(DEVICE)?;
@@ -362,13 +363,11 @@ fn capture_costs_beside_serving_steps() -> Outcome {
         .cloned()
         .collect();
     let fresh = kernels.generation(3, &compiled)?;
-    let entries: Vec<ops::KernelEntry> = fresh
-        .iter()
-        .map(|(operator, key, kernel)| {
-            ops::KernelEntry::keyed(operator, key.to_owned(), Arc::clone(kernel))
-        })
+    let modules: Vec<_> = fresh
+        .module_keys()
+        .filter_map(|key| Some((key.clone(), fresh.module(key)?)))
         .collect();
-    let cubins = Arc::new(reloaded.replace(3, entries));
+    let cubins = Arc::new(reloaded.next(3).with_modules(modules));
     let (mut beside, _) = update_beside(&mut runner, instances, &cubins, &served)?;
     print_steps("compiled", &mut alone, &mut beside);
     Ok(())

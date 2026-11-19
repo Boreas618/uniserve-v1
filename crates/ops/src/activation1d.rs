@@ -34,7 +34,7 @@
 //! length, and a span shorter than the filter has nothing to convolve and is refused by name.
 
 use crate::operand::Operand;
-use crate::{Error, Operator, Result};
+use crate::{Error, Op, Result};
 
 /// The reciprocal gain's floor, as the reference writes it: `exp(beta) + 1e-9`.
 pub const BETA_FLOOR: f32 = 1e-9;
@@ -120,7 +120,7 @@ pub struct Args {
 /// The decoder's upsampled SnakeBeta and its low-pass, as one program.
 pub struct Activation1d;
 
-impl Operator for Activation1d {
+impl Op for Activation1d {
     const NAME: &'static str = proto::module::operator::ACTIVATION1D;
 
     type Args<'a> = Args;

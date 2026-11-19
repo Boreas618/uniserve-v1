@@ -9,7 +9,7 @@ use std::ffi::{c_char, c_void};
 use ops::abi::{self, MESSAGE};
 use ops::compute::{self, Arg, File, Source};
 use ops::moe::combine::{Layout, MoeUnpermute, UnpermuteArgs};
-use ops::{Error, Kernel, LaunchGrid, NativeCall, Operator, Registry, Result};
+use ops::{Error, Kernel, LaunchGrid, NativeCall, Op, Registry, Result};
 use tensor::DType;
 
 use super::{address, to_i64};

@@ -178,7 +178,7 @@ impl Bench {
 
     /// The launching context of the bench's generation over `region`.
     fn context(&self, region: DeviceRange) -> Context {
-        let generation = Generation::new(1, [])
+        let generation = Generation::new(1)
             .with_registry(Arc::clone(&self.registry))
             .with_build(Arc::clone(&self.build))
             .with_modules(
@@ -273,7 +273,7 @@ impl Bench {
     fn prepare<T>(&mut self, forward: &impl Fn() -> nn::Result<T>) {
         let context = Context::meta(None);
         context.set_kernels(Arc::new(
-            Generation::new(1, [])
+            Generation::new(1)
                 .with_registry(Arc::clone(&self.registry))
                 .with_build(Arc::clone(&self.build)),
         ));

@@ -53,6 +53,14 @@ pub(crate) fn ensure_base() {
     }
 }
 
+/// Generation `number` of the process's base: the base a start set, or the built-in kernels keyed
+/// for no device when no start set one ([`ensure_base`]). Every generation of the engine is made
+/// here, so none resolves its calls in an empty registry.
+pub(crate) fn generation(number: u64) -> ops::Generation {
+    ensure_base();
+    ops::Generation::new(number)
+}
+
 /// Sets the process's base for the epoch `launch` starts, and returns the compiler of its
 /// devices; `None` for a start onto the meta device, which compiles nothing.
 ///
@@ -78,16 +86,20 @@ pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compil
         models.insert((target, device.name()?));
     }
     let (target, name) = match models.len() {
-        1 => models.into_iter().next().context("a start holds a device")?,
-        _ => bail!("the start's devices are of several models ({models:?}); one model keys every module"),
+        1 => models
+            .into_iter()
+            .next()
+            .context("a start holds a device")?,
+        _ => bail!(
+            "the start's devices are of several models ({models:?}); one model keys every module"
+        ),
     };
 
-    let directory = service::deployment(
-        &service::cache_directory()?,
-        &launch.deployment,
-    )?;
+    let directory = service::deployment(&service::cache_directory()?, &launch.deployment)?;
     let cache = Cache::new(Vec::new(), directory.join("modules"))?;
-    let slots = service::RuntimeDirectory::of_user()?.path().join("compile-jobs");
+    let slots = service::RuntimeDirectory::of_user()?
+        .path()
+        .join("compile-jobs");
     let jobs = Jobs::new(
         cache,
         tree().as_deref(),
@@ -113,25 +125,24 @@ pub(crate) fn compiler() -> Option<&'static Compiler> {
     COMPILER.get().map(Arc::as_ref)
 }
 
-/// The keys of `keys` that registered kernels compute, as the keys of the modules their calls
-/// reached, and the rest, which a generation resolves otherwise.
-pub(crate) fn module_keys(keys: &Keys) -> Result<(Keys, BTreeSet<Key>)> {
-    let mut rest = Keys::new();
+/// The keys of the modules the calls of `keys` reached: each entry of a launch table is the path
+/// the call resolved to, its kernel's identity and the key of every module its launch reached
+/// (`ops::call`).
+///
+/// # Errors
+///
+/// An entry that names no registered kernel, or a module key that does not read.
+pub(crate) fn module_keys(keys: &Keys) -> Result<BTreeSet<Key>> {
     let mut modules = BTreeSet::new();
     for (operator, entry) in keys {
-        // A registered kernel's call names the path it resolved to, its identity and its modules,
-        // separated by spaces; a descriptor key holds none.
         if !entry.contains(' ') {
-            rest.insert((*operator, entry.clone()));
-            continue;
+            bail!("a launch of `{operator}` at `{entry}` names no registered kernel");
         }
-        // An entry is the path the call resolved to, its kernel's identity and the key of every
-        // module its launch reached (`ops::call`).
         for word in entry.split(' ').skip(2) {
             modules.insert(Key::parse(word)?);
         }
     }
-    Ok((rest, modules))
+    Ok(modules)
 }
 
 impl Compiler {
@@ -150,8 +161,9 @@ impl Compiler {
         let requests = keys
             .iter()
             .map(|key| {
-                ops::compute::request(key)
-                    .with_context(|| format!("module {key} was named by no profile run of this process"))
+                ops::compute::request(key).with_context(|| {
+                    format!("module {key} was named by no profile run of this process")
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         let directories = self
@@ -163,8 +175,9 @@ impl Compiler {
         keys.iter()
             .zip(directories)
             .map(|(key, directory)| {
-                let image = ops::compute::load(&device, &directory)
-                    .with_context(|| format!("loading module {key} from {}", directory.display()))?;
+                let image = ops::compute::load(&device, &directory).with_context(|| {
+                    format!("loading module {key} from {}", directory.display())
+                })?;
                 Ok((key.clone(), Arc::new(image)))
             })
             .collect()

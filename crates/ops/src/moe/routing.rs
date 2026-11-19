@@ -24,7 +24,7 @@
 //! slots. The weights are a scale of positive terms, rounded over the softmax's `experts` terms in
 //! FP32.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one routing call.
@@ -57,7 +57,7 @@ pub struct TopkArgs {
 /// The router's softmax top-k.
 pub struct TopkSoftmax;
 
-impl Operator for TopkSoftmax {
+impl Op for TopkSoftmax {
     const NAME: &'static str = proto::module::operator::TOPK_SOFTMAX;
 
     type Args<'a> = TopkArgs;

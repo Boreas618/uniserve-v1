@@ -2,7 +2,7 @@
 
 use ops::compute::{self, Arg, File, Source, Value};
 use ops::rgb::{Args, CHANNELS, RgbBytes};
-use ops::{Error, Kernel, LaunchGrid, Operand, Operator, Registry, Result};
+use ops::{Error, Kernel, LaunchGrid, Op, Operand, Registry, Result};
 use tensor::DType;
 
 use crate::triton::pointer;

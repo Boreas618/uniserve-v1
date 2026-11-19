@@ -1,29 +1,25 @@
-//! The device side of the tensor library: the interface between Rust and kernel packages, and the
-//! CUDA and meta devices the tensor library computes on through it.
-//!
-//! An operator's launch code, the kernels a program compiles into, the generation of kernels a
-//! runner serves, and the shadow buffers and tolerances that decide whether a new implementation
-//! may replace an old one live here, beside the device backend that launches them: the execution
-//! context a forward computes under, the storage of a device tensor and the allocator of its
-//! memory, the generic primitives, host-to-device copies and collectives.
+//! The device side of the tensor library: operators, the registry that resolves a call's kernel by
+//! its path, the generations of kernels a runner serves, and the CUDA and meta devices the tensor
+//! library computes on (`specs/design.md` §5.1).
 //!
 //! ## The chain this crate sits in
 //!
-//! `runner → model → layer → operator → kernel`. Each operator here is one Rust
-//! type with a name, a descriptor, and an argument struct; a kernel package — a Triton package, a
-//! CuTe DSL package, a CUDA C++ package or a native library — fills that operator, and
-//! `uniserve engine` resolves the programs the epoch record names and hands the modules to
-//! [`Image`]. `ops` depends on `platform`, which makes every driver call, on the module
-//! vocabulary of `proto` (operator names and phases) and on the tensor library, whose device
-//! backend it is and whose element type an operand carries, with the number and spelling in the
-//! package ABI [`abi`] states. It owns no model and knows no layer.
+//! `runner → model → layer → operator → kernel`. An operator is a Rust type with a name and the
+//! arguments of one call ([`Op`]); a kernel is one implementation of it on a device ([`Kernel`]),
+//! registered in a [`Registry`] at a path under the operator's name. The built-in kernels are the
+//! package `crates/kernels`; a deployment's module registers its own the same way. A kernel's
+//! `launch` compiles its source for the constants the call fixes through the compile cache
+//! ([`compute::module`]) and launches the module ([`compute::launch`]). `ops` depends on
+//! `platform`, which makes every driver call, on the compile cache, and on the tensor library,
+//! whose device backend it is and whose element type an operand carries, with the number and
+//! spelling in the native ABI [`abi`] states. It owns no model and knows no layer.
 //!
 //! ## What a model sees
 //!
 //! Tensors. A model computes with the tensor library's operations on tensors whose device is
-//! [`cuda`] or [`meta`], and each operation is one launch of a generic primitive operator with an
-//! output from the context's allocator. A tensor is freed when its last reference drops, which
-//! returns its block to the allocator it came from.
+//! [`cuda`] or [`meta`], and each operation is one call of an operator with an output from the
+//! context's allocator. A tensor is freed when its last reference drops, which returns its block
+//! to the allocator it came from.
 //!
 //! ## What execution does
 //!
@@ -31,10 +27,10 @@
 //! around a model call ([`Context::enter`]), and a model never holds, receives or names it. What
 //! a forward does follows from the context and from the capture state of its stream:
 //!
-//! - under a context that launches, operations issue kernels on its stream, and while the stream
-//!   is being captured they become the nodes of the graph;
-//! - under a **meta context** nothing is launched. Every operation checks its operands, states
-//!   the key of the kernel it would launch and takes its output from the meta context's
+//! - under a context that launches, calls issue kernels on its stream, and while the stream is
+//!   being captured they become the nodes of the graph;
+//! - under a **meta context** nothing is launched. Every call checks its operands, states the
+//!   key of every module its kernel would launch and takes its output from the meta context's
 //!   allocator, so a profile run yields a forward's launch table and memory peak, and the
 //!   forward of `prepare_inputs` writes a replay's host values into the input buffer at the
 //!   offsets the capture recorded.
@@ -45,96 +41,31 @@
 //! a profile run or of a `prepare_inputs` forward, is [`retained`] or [`external`] over the
 //! [`meta`] device: it takes no block of any allocator and its address is never read.
 //!
-//! ## What a fused operator does
+//! ## What a call does
 //!
-//! Every kernel reaches the device through [`launch()`], the one dispatch of an operator, so
-//! kernel updates, profile runs, graph rebinding and shadow comparison cover every launch alike.
-//! A fused operator of `nn` allocates its output with [`empty`], states its arguments with
-//! [`operand()`] and calls [`launch()`]. A partitioned forward meets the other ranks of its group
+//! Every kernel reaches the device through [`call()`], the one dispatch of an operator, so kernel
+//! updates, profile runs, graph rebinding and an update's comparison ([`comparison`]) cover every
+//! call alike. A fused operator of `nn` allocates its output with [`empty`], states its
+//! arguments and calls [`call()`]. A partitioned forward meets the other ranks of its group
 //! through [`collective`], a module states the range its forward runs in through
-//! [`profiler::range`], and a forward states host work between two of its launches through
+//! [`profiler::range`], and a forward states host work between two of its calls through
 //! [`graph_break()`].
 //!
-//! ## The operators
+//! ## Keys
 //!
-//! Dense and layer math:
-//!
-//! | Operator | `NAME` | Module |
-//! | --- | --- | --- |
-//! | [`gemm::Gemm`] | `gemm` | [`gemm`] |
-//! | [`norm::RmsNorm`] | `rms_norm` | [`norm`] |
-//! | [`norm::AddRmsNorm`] | `add_rms_norm` | [`norm`] |
-//! | [`norm::LayerNorm`] | `layer_norm` | [`norm`] |
-//! | [`norm::Softmax`] | `softmax` | [`norm`] |
-//! | [`embedding::Embedding`] | `embedding` | [`embedding`] |
-//!
-//! Encoded products and their factors:
-//!
-//! | Operator | `NAME` | Module |
-//! | --- | --- | --- |
-//! | [`fp8::Fp8Quantize`] | `fp8_quantize` | [`fp8`] |
-//! | [`fp8::Fp8Gemm`] | `fp8_gemm` | [`fp8`] |
-//! | [`fp4::Nvfp4Quantize`] | `nvfp4_quantize` | [`fp4`] |
-//! | [`fp4::Nvfp4Gemm`] | `nvfp4_gemm` | [`fp4`] |
-//! | [`dynamic_scale::DynamicScale`] | `dynamic_scale` | [`dynamic_scale`] |
-//!
-//! Position and cache:
-//!
-//! | Operator | `NAME` | Module |
-//! | --- | --- | --- |
-//! | [`rope::RotaryFactors`] | `rotary_factors` | [`rope`] |
-//! | [`rope::QkNormRope`] | `qk_norm_rope` | [`rope`] |
-//! | [`kv::KvWrite`] | `kv_write` | [`kv`] |
-//! | [`kv::KvWriteScaled`] | `kv_write_scaled` | [`kv`] |
-//!
-//! Logits and sampling:
-//!
-//! | Operator | `NAME` | Module |
-//! | --- | --- | --- |
-//! | [`logits::LogitsGather`] | `logits_gather` | [`logits`] |
-//! | [`logits::VocabUnpad`] | `vocab_unpad` | [`logits`] |
-//! | [`sampler::LogitsShape`] | `logits_shape` | [`sampler`] |
-//! | [`sampler::TopK`] | `top_k` | [`sampler`] |
-//! | [`sampler::SamplingFromLogits`] | `sampling_from_logits` | [`sampler`] |
-//! | [`sampler::ArgMax`] | `argmax` | [`sampler`] |
-//! | [`sampler::LogSoftmax`] | `log_softmax` | [`sampler`] |
-//! | [`sampler::LogprobGather`] | `logprob_gather` | [`sampler`] |
-//!
-//! Convolutions and collectives:
-//!
-//! | Operator | `NAME` | Module |
-//! | --- | --- | --- |
-//! | [`conv::Conv`] | `conv` | [`conv`] |
-//! | [`transpose::Transpose`] | `transpose` | [`transpose`] |
-//!
-//! The attention and mixture-of-experts operators are `attention` and `moe`, beside these.
-//!
-//! Tensor primitives, which read strided operands of any shape:
-//!
-//! | Operator | `NAME` | Module |
-//! | --- | --- | --- |
-//! | [`elementwise::ElementwiseUnary`] | `elementwise_unary` | [`elementwise`] |
-//! | [`elementwise::ElementwiseBinary`] | `elementwise_binary` | [`elementwise`] |
-//! | [`elementwise::ElementwiseWhere`] | `elementwise_where` | [`elementwise`] |
-//! | [`cast::Cast`] | `cast` | [`cast`] |
-//! | [`copy_strided::CopyStrided`] | `copy_strided` | [`copy_strided`] |
-//! | [`fill::Fill`] | `fill` | [`fill`] |
-//! | [`reduce::Reduce`] | `reduce` | [`reduce`] |
-//! | [`index::Index`] | `index` | [`index`] |
-//!
-//! ## Descriptor keys
-//!
-//! A descriptor's `Display` is its key, and the key is the last segment of the module's path
-//! (`<operator>/<backend>/<revision>/<target>/<key>`). Keys are canonical:
-//! fields in declaration order, `<name>_<value>` joined by `_`, and a floating-point value as its
-//! bit pattern ([`descriptor::Float`]). Nothing about a launch may enter a key and nothing a
-//! compilation bakes in may stay out of it.
+//! A call's key is the operator's name followed by the path its arguments specialize on
+//! ([`Op::key`]), joined by `/`; the kernel registered at the most specific path that covers it
+//! computes the call. A module's key is the compile cache's ([`compile::Key`]): the digest of its
+//! source, what it includes, its constants, the toolchain and the device. A launch table entry of
+//! a call names both: the path the call resolved to, its kernel's identity and the key of every
+//! module its launch reached.
 //!
 //! ## Tolerances
 //!
-//! [`Tolerance`] states how far two correct implementations of an operator may be; the bound is
-//! derived from the reduction length, the accumulation dtype and the output dtype, operator by
-//! operator, and never from a measurement of the pair being compared.
+//! [`Tolerance`] states how far two correct implementations of a computation may be; the bound is
+//! derived from the reduction length, the accumulation dtype and the output dtype, and never from
+//! a measurement of the pair being compared. The kernels' device checks hold a kernel to its
+//! reference with it.
 
 // The derives name `::ops`, which the operator crate's own structures reach as this crate.
 extern crate self as ops;
@@ -158,7 +89,6 @@ pub mod conv;
 pub mod copy_block;
 pub mod copy_strided;
 pub mod cross_fade;
-pub mod descriptor;
 mod device;
 pub mod dynamic_scale;
 pub mod elementwise;
@@ -172,16 +102,13 @@ pub mod gemm;
 pub mod generation;
 pub mod index;
 mod input;
-pub mod install;
 pub mod kernel;
 pub mod kv;
-mod launch;
 pub mod logits;
 pub mod modulation;
 pub mod moe;
 pub mod noise;
 pub mod norm;
-pub mod op;
 mod operand;
 pub mod patch;
 pub mod pcm;
@@ -199,7 +126,6 @@ pub mod rows;
 pub mod sampler;
 pub mod snake;
 mod storage;
-pub mod strided;
 pub mod tile_stitch;
 pub mod tolerance;
 pub mod transpose;
@@ -211,23 +137,20 @@ pub mod vsa;
 pub use allocator::Allocator;
 pub use breaks::graph_break;
 pub use collective::Group;
+pub use compute::LOAD_ENTRY;
 pub use context::{Context, ContextGuard};
-pub use descriptor::{Float, Key};
 pub use device::{cuda, meta};
 pub use error::{Error, Result};
 pub use fp4::{Nvfp4Gemm, Nvfp4Quantize, ScaleLayout};
-pub use generation::{Generation, KernelEntry, has_base, set_base};
-pub use install::{LOAD_ENTRY, Module, install};
+pub use generation::{Generation, has_base, set_base};
 pub use kernel::{
     Arguments, CubinMetadata, Entry, Image, LaunchGrid, LoadCall, NativeCall, NativeEntry,
 };
-pub use launch::launch;
-pub use op::{Call, Checked, Op, Route};
 pub use operand::Operand;
+pub use ops_derive::Args;
 pub use primitives::GENERIC_OPERATORS;
 pub use profiler::Profiler;
-pub use ops_derive::Args;
-pub use registry::{Args, Kernel, Operator, Registry, begin_call, call, end_call};
+pub use registry::{Args, Kernel, Op, Registry, begin_call, call, end_call};
 pub use storage::{empty, external, meta_tensor, operand, retained};
 pub use tolerance::Tolerance;
 pub use twins::{Twin, Twins};

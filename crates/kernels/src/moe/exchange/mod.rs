@@ -22,7 +22,7 @@ use std::ffi::c_void;
 use ops::abi::{self, MESSAGE};
 use ops::compute::{self, Arg, File, Source};
 use ops::moe::exchange::{Call, ExchangeArgs, ExpertExchange, Mode};
-use ops::{Error, Kernel, LaunchGrid, Operator, Registry, Result};
+use ops::{Error, Kernel, LaunchGrid, Op, Registry, Result};
 use tensor::DType;
 
 use super::{address, to_i64};

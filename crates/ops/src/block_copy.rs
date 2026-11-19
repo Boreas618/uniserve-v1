@@ -17,7 +17,7 @@
 //! A negative index reads block zero (the
 //! inactive pair's placeholder) and writes nothing.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of `cache_block_snapshot`.
@@ -36,7 +36,7 @@ pub struct SnapshotArgs {
 /// Read selected blocks of a state buffer into a contiguous snapshot.
 pub struct CacheBlockSnapshot;
 
-impl Operator for CacheBlockSnapshot {
+impl Op for CacheBlockSnapshot {
     const NAME: &'static str = proto::module::operator::CACHE_BLOCK_SNAPSHOT;
 
     type Args<'a> = SnapshotArgs;
@@ -57,7 +57,7 @@ pub struct ScatterArgs {
 /// Write a contiguous snapshot into selected blocks of a state buffer.
 pub struct CacheBlockScatter;
 
-impl Operator for CacheBlockScatter {
+impl Op for CacheBlockScatter {
     const NAME: &'static str = proto::module::operator::CACHE_BLOCK_SCATTER;
 
     type Args<'a> = ScatterArgs;

@@ -15,7 +15,6 @@ use crate::runner::{Forward, Runner};
 use crate::worker::Sequences;
 use crate::worker::completion::Outcome;
 use crossbeam_channel::{Receiver, Sender};
-use ops::Generation;
 use proto::request::RequestId;
 use service::lock;
 use storage::Key;
@@ -134,7 +133,7 @@ pub(crate) fn node(
     ranks: usize,
     shadowed: &Arc<Mutex<Vec<u64>>>,
 ) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>) {
-    let kernels = Arc::new(Generation::new(1, []));
+    let kernels = Arc::new(crate::modules::kernels::generation(1));
     let sequences = Sequences::new(GROUP, ranks, Vec::new());
 
     let workers: Vec<Arc<crate::worker::Worker>> = (0..ranks)
@@ -450,7 +449,7 @@ fn a_shadow_pass_shadows_each_shape_once_and_answers_once_its_shadow_batches_end
 
     // Generation 2 is prepared beside the serving one.
     let prepared = ranks[0]
-        .prepare(Arc::new(Generation::new(2, [])), None)
+        .prepare(Arc::new(crate::modules::kernels::generation(2)), None)
         .unwrap();
     assert!(matches!(
         prepared.wait_timeout(LONG),

@@ -1,10 +1,10 @@
 //! Operators, the kernels packages register for them, and the call that resolves one by its path
 //! (`specs/design.md` §5.1).
 //!
-//! An operator is a name and the arguments of one call ([`Operator`]); a kernel is one
+//! An operator is a name and the arguments of one call ([`Op`]); a kernel is one
 //! implementation of it on a device ([`Kernel`]). A package registers its kernels in a
 //! [`Registry`] at paths under the operator's name, and a model calls [`call`]: the call's key is
-//! the operator's name followed by the path its arguments specialize on ([`Operator::key`]), and
+//! the operator's name followed by the path its arguments specialize on ([`Op::key`]), and
 //! the kernel registered at the most specific path that covers the key computes it. At one path a
 //! later registration replaces an earlier one, so a package registered after the built-in kernels
 //! covers them where it registers.
@@ -19,10 +19,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::context::{self, Context};
+use crate::twins::Twins;
 use crate::{Error, Result, profiler};
 
 /// An operator: its name and the arguments of one call.
-pub trait Operator: 'static {
+pub trait Op: 'static {
     /// The operator's name, the first segment of its kernels' keys.
     const NAME: &'static str;
 
@@ -51,7 +52,7 @@ pub trait Args: Clone {
 }
 
 /// An implementation of the operator `O` on a device.
-pub trait Kernel<O: Operator>: Send + Sync + 'static {
+pub trait Kernel<O: Op>: Send + Sync + 'static {
     /// Computes the operator on `arguments`: checks them, compiles the source it launches for the
     /// constants they fix, and launches it.
     ///
@@ -87,7 +88,7 @@ impl Registry {
     /// Registers `kernel` of `package` for operator `O` at `path` under the operator's name
     /// (`""` registers at the name). A registration at a path covers every key below it, and
     /// one at a path another holds replaces that one.
-    pub fn kernel<O: Operator, K: Kernel<O>>(&mut self, package: &str, path: &str, kernel: K) {
+    pub fn kernel<O: Op, K: Kernel<O>>(&mut self, package: &str, path: &str, kernel: K) {
         let full = join(O::NAME, path);
         let identity = format!("{package}:{}", std::any::type_name::<K>());
         let kernel: Arc<dyn Kernel<O>> = Arc::new(kernel);
@@ -102,7 +103,7 @@ impl Registry {
 
     /// The kernel of operator `O` registered at the most specific path that covers `key`, with
     /// the path it is registered at and its identity.
-    fn resolve<O: Operator>(&self, key: &str) -> Option<(&str, &str, Arc<dyn Kernel<O>>)> {
+    fn resolve<O: Op>(&self, key: &str) -> Option<(&str, &str, Arc<dyn Kernel<O>>)> {
         let mut path = key;
         loop {
             if let Some((full, registered)) = self.kernels.get_key_value(path) {
@@ -149,14 +150,16 @@ fn join(name: &str, path: &str) -> String {
 ///
 /// While the context records a launch table, the call adds one entry: the operator's name and the
 /// call's kernel, as the path it resolved to, its kernel's identity and the key of every module
-/// its launch reached, under the innermost profiler range. Two generations whose tables hold the
-/// same entries for a bucket launch the same kernels for it.
+/// its launch reached, under the innermost profiler range, with the bytes the twins of the
+/// tensors it writes take when an update compares it ([`Args::written`]). Two generations whose
+/// tables hold the same entries for a bucket launch the same kernels for it. A profiler set on a
+/// context that captures places its probe around the call's launches ([`profiler::Profiler`]).
 ///
 /// # Errors
 ///
 /// [`Error::NoContext`] when no context is installed; [`Error::Launch`], naming the operator and
-/// the key, when no kernel covers the key or the kernel fails.
-pub fn call<'t, O: Operator>(arguments: O::Args<'t>) -> Result<()> {
+/// the key, when no kernel covers the key, the kernel fails or a probe cannot be launched.
+pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     let key = join(O::NAME, &O::key(&arguments));
     let refused = |source| Error::Launch {
         operator: O::NAME,
@@ -165,13 +168,13 @@ pub fn call<'t, O: Operator>(arguments: O::Args<'t>) -> Result<()> {
     };
 
     let context = context::current("a call")?;
-    let (registry, recording) = {
+    let (registry, recording, profiler) = {
         let state = context.state();
         let registry = state
             .kernels
             .as_ref()
             .map(|generation| Arc::clone(generation.registry()));
-        (registry, state.launches.is_some())
+        (registry, state.launches.is_some(), state.profiler.clone())
     };
     let registry = registry.ok_or_else(|| {
         refused(Error::Unsupported {
@@ -186,6 +189,29 @@ pub fn call<'t, O: Operator>(arguments: O::Args<'t>) -> Result<()> {
         })
     })?;
 
+    // What a compared call's twins take, the tensors it writes each from an alignment boundary,
+    // is counted only when the table will hold it.
+    let twins = recording.then(|| {
+        let mut counting = Twins::counting();
+        for written in arguments.clone().written() {
+            counting.in_place(written.clone());
+        }
+        counting.used()
+    });
+
+    // A profiler is set only on a context that captures, which records the launch table: the
+    // call's key and the innermost range's path name the probe around its launches.
+    let probe = match (&profiler, context.stream(), recording) {
+        (Some(profiler), Some(stream), true) => {
+            let range = profiler::path(&context.state().paths);
+            profiler
+                .launch(O::NAME, &key, &range, stream)
+                .map_err(|source| refused(Error::Probe(source)))?
+                .map(|site| (profiler, stream.clone(), site))
+        }
+        _ => None,
+    };
+
     if recording {
         context.state().reached = Some(Vec::new());
     }
@@ -193,12 +219,19 @@ pub fn call<'t, O: Operator>(arguments: O::Args<'t>) -> Result<()> {
     if recording {
         // A refused call computes nothing, so the table states no entry for it.
         if launched.is_ok() {
-            record(&context, O::NAME, path, identity);
+            record(&context, O::NAME, (path, identity), twins.unwrap_or(0));
         } else {
             context.state().reached = None;
         }
     }
-    launched
+    launched?;
+
+    if let Some((profiler, stream, site)) = probe {
+        profiler
+            .launched(site, &stream)
+            .map_err(|source| refused(Error::Probe(source)))?;
+    }
+    Ok(())
 }
 
 /// Begins recording a call whose kernel runs elsewhere than [`call`] (a kernel of a deployment's
@@ -224,7 +257,7 @@ pub fn end_call(path: &str, identity: &str) {
         return;
     }
     let operator = path.split('/').next().unwrap_or(path);
-    record(&context, interned(operator), path, identity);
+    record(&context, interned(operator), (path, identity), 0);
 }
 
 /// The process's one copy of an operator's name a module's kernel is called by.
@@ -242,9 +275,10 @@ fn interned(name: &str) -> &'static str {
     held
 }
 
-/// Adds the call of `operator`'s kernel at `path` to the launch table `context` is recording,
-/// with the modules its launch reached.
-fn record(context: &Context, operator: &'static str, path: &str, identity: &str) {
+/// Adds the call of `operator`'s kernel registered at `path` as `identity` to the launch table
+/// `context` is recording, with the modules its launch reached and the bytes `twins` its
+/// comparison's twins take.
+fn record(context: &Context, operator: &'static str, (path, identity): (&str, &str), twins: u64) {
     let mut state = context.state();
     let reached = state.reached.take().unwrap_or_default();
     let range = profiler::path(&state.paths);
@@ -255,12 +289,12 @@ fn record(context: &Context, operator: &'static str, path: &str, identity: &str)
         entry.push_str(key.as_str());
     }
     if let Some(launches) = state.launches.as_mut() {
-        launches.push((operator, entry, range, 0));
+        launches.push((operator, entry, range, twins));
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
 
     use super::*;
@@ -274,7 +308,7 @@ mod tests {
         seen: Arc<Mutex<Vec<&'static str>>>,
     }
 
-    impl Operator for Scale {
+    impl Op for Scale {
         const NAME: &'static str = "scale";
         type Args<'a> = ScaleArgs;
 
@@ -285,6 +319,26 @@ mod tests {
 
     struct Named(&'static str);
 
+    /// A meta context whose generation's registry holds one kernel of `scale`, for the tests that
+    /// observe a context through its launch table.
+    pub(crate) fn scale_context() -> Context {
+        let mut registry = Registry::new();
+        registry.kernel::<Scale, _>("built-in", "", Named("general"));
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(
+            Generation::new(0).with_registry(Arc::new(registry)),
+        ));
+        context
+    }
+
+    /// One call of `scale` under the installed context.
+    pub(crate) fn launch_scale() -> Result<()> {
+        call::<Scale>(ScaleArgs {
+            phase: "decode",
+            seen: Arc::default(),
+        })
+    }
+
     impl Kernel<Scale> for Named {
         fn launch(&self, arguments: ScaleArgs) -> Result<()> {
             arguments.seen.lock().unwrap().push(self.0);
@@ -294,7 +348,9 @@ mod tests {
 
     fn calls(registry: Registry, phases: &[&'static str]) -> Vec<&'static str> {
         let context = Context::meta(None);
-        context.set_kernels(Arc::new(Generation::new(0, []).with_registry(Arc::new(registry))));
+        context.set_kernels(Arc::new(
+            Generation::new(0).with_registry(Arc::new(registry)),
+        ));
         let _guard = context.enter();
 
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -337,7 +393,9 @@ mod tests {
         registry.kernel::<Scale, _>("chunked", "prefill", Named("prefill"));
 
         let context = Context::meta(None);
-        context.set_kernels(Arc::new(Generation::new(0, []).with_registry(Arc::new(registry))));
+        context.set_kernels(Arc::new(
+            Generation::new(0).with_registry(Arc::new(registry)),
+        ));
         let _guard = context.enter();
 
         let refused = call::<Scale>(ScaleArgs {
@@ -345,7 +403,55 @@ mod tests {
             seen: Arc::default(),
         })
         .unwrap_err();
-        assert!(matches!(refused, Error::Launch { operator: "scale", ref key, .. } if key == "scale/decode"));
+        assert!(
+            matches!(refused, Error::Launch { operator: "scale", ref key, .. } if key == "scale/decode")
+        );
+    }
+
+    struct Fill;
+
+    #[derive(Clone, crate::Args)]
+    struct FillArgs {
+        #[written]
+        out: crate::Operand,
+    }
+
+    impl Op for Fill {
+        const NAME: &'static str = "fill";
+        type Args<'a> = FillArgs;
+    }
+
+    struct Filling;
+
+    impl Kernel<Fill> for Filling {
+        fn launch(&self, _: FillArgs) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A recorded call states the bytes the twins of the tensors it writes take, each from an
+    /// alignment boundary: what an update's comparison of it carves.
+    #[test]
+    fn a_recorded_call_states_what_its_twins_take() {
+        let mut registry = Registry::new();
+        registry.kernel::<Fill, _>("built-in", "", Filling);
+        let context = Context::meta(None);
+        context.set_kernels(Arc::new(
+            Generation::new(0).with_registry(Arc::new(registry)),
+        ));
+        context.record_launches();
+        let _guard = context.enter();
+
+        let out = crate::Operand::new(
+            platform::DevicePtr::from_address(0x1000),
+            tensor::DType::BF16,
+            &[3, 50],
+        );
+        call::<Fill>(FillArgs { out }).unwrap();
+
+        let table = context.take_launches();
+        assert_eq!(table.len(), 1);
+        assert_eq!(table[0].3, 3 * 50 * 2);
     }
 
     #[test]
@@ -356,7 +462,9 @@ mod tests {
         assert!(!registry.covers("sca"));
 
         let context = Context::meta(None);
-        context.set_kernels(Arc::new(Generation::new(0, []).with_registry(Arc::new(registry))));
+        context.set_kernels(Arc::new(
+            Generation::new(0).with_registry(Arc::new(registry)),
+        ));
         context.record_launches();
         let _guard = context.enter();
         call::<Scale>(ScaleArgs {

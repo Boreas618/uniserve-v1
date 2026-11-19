@@ -42,7 +42,7 @@
 //! frame count, the raster's sides or the element count, and all three are launch values, exactly
 //! like `pcm_interleave`'s sample count.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// Channels of the packed output: the ImageNet constants' length, and the only value the reference's
@@ -67,7 +67,7 @@ pub struct Args {
 /// The normalized raster to packed 8-bit RGB.
 pub struct RgbBytes;
 
-impl Operator for RgbBytes {
+impl Op for RgbBytes {
     const NAME: &'static str = proto::module::operator::RGB_BYTES;
 
     type Args<'a> = Args;

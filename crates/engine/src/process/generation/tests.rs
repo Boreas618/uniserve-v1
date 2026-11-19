@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use crate::worker::completion::Outcome;
-use ops::Generation;
 use scheduling::limits::Parameters;
 
 use super::{commit, named, rollback, switch};
@@ -33,7 +32,10 @@ fn serving(node: &Node) -> Vec<u64> {
 fn prepares(node: &Node, generation: u64) -> bool {
     node.workers.iter().all(|worker| {
         let submission = worker
-            .prepare(Arc::new(Generation::new(generation, [])), None)
+            .prepare(
+                Arc::new(crate::modules::kernels::generation(generation)),
+                None,
+            )
             .unwrap();
         matches!(submission.wait_timeout(LONG), Some(Outcome::Success(_)))
     })
@@ -154,42 +156,26 @@ fn a_policy_a_scheduler_refuses_rolls_the_switch_back() {
     assert!(!keeps_a_policy(&node));
 }
 
-/// A preparation's packages read back as the daemon named them: each kernel under its operator
-/// and pinned key (none for every key), its arguments as the TOML values whose text the Protobuf
-/// carries, and the policy beside them; a kernel without a package is refused by its operator.
+/// A preparation's policy reads back as the daemon named it, its arguments as the TOML values
+/// whose text the Protobuf carries; a preparation that names no policy is refused.
 #[test]
-fn a_preparation_names_its_packages_with_their_arguments() {
-    use proto::module::{ModuleSlot, PackageRevision, kernel_to_wire};
+fn a_preparation_names_its_policy_with_its_arguments() {
+    use proto::module::PackageRevision;
     use proto::process::Prepare;
 
-    let package = |backend: &str, arguments: &str| PackageRevision {
-        backend: backend.to_owned(),
+    let fcfs = PackageRevision {
+        backend: "fcfs".to_owned(),
         revision: 2,
-        arguments: toml::from_str(arguments).unwrap(),
+        arguments: toml::from_str("chunked_prefill_size = 4096").unwrap(),
     };
-    let every_key = ModuleSlot::all("decode_attention");
-    let pinned = ModuleSlot::key("rms_norm", "dtype_bf16_width_4096");
-    let attention = package("trtllm", "block = 16");
-    let norm = package("triton", "");
-    let fcfs = package("fcfs", "chunked_prefill_size = 4096");
     let prepare = Prepare {
-        kernel_instance: None,
-        fence_modules: None,
-        graphs: None,
-        kernels: vec![
-            kernel_to_wire(&every_key, &attention),
-            kernel_to_wire(&pinned, &norm),
-        ],
         policy: Some((&fcfs).into()),
+        ..Prepare::default()
     };
-
-    let (packages, policy) = named(prepare.clone()).unwrap();
-    assert_eq!(packages[&every_key], attention);
-    assert_eq!(packages[&pinned], norm);
-    assert_eq!(policy, fcfs);
+    assert_eq!(named(prepare.clone()).unwrap(), fcfs);
 
     let mut unnamed = prepare;
-    unnamed.kernels[1].package = None;
+    unnamed.policy = None;
     let refused = format!("{:#}", named(unnamed).unwrap_err());
-    assert!(refused.contains("rms_norm"), "{refused}");
+    assert!(refused.contains("no policy"), "{refused}");
 }

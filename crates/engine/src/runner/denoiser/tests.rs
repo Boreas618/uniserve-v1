@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use crate::batch::{Batch, BatchId, Columns, Extent, MediaRow, Phase, Shape, Variant};
 use nn::{Conditioning, Denoiser, LatentShape, Step, VideoRequest};
-use ops::Generation;
 use proto::request::RequestId;
 use proto::video::Layout;
 use storage::Key;
@@ -153,7 +152,7 @@ fn config(candidates: Vec<VideoRequest>, ranks: u32) -> DenoiserConfig {
 
 /// A runner over the meta device on `memory`.
 fn runner(config: DenoiserConfig, memory: BufferMemory) -> DenoiserRunner {
-    let graphs = Graphs::meta(Arc::new(Generation::new(0, [])), 0);
+    let graphs = Graphs::meta(Arc::new(crate::modules::kernels::generation(0)), 0);
 
     DenoiserRunner::new(Arc::new(Model), config, graphs, None, Arc::new(memory)).unwrap()
 }
@@ -556,7 +555,7 @@ fn a_device_runners_capture_instances_step_over_state_on_the_device() {
     let stream = Stream::new(device).unwrap();
     let region = DeviceAllocation::linear(device, profiled.graphs().peak() as usize).unwrap();
     let range = DeviceRange::new(DevicePtr::from_address(region.address()), region.len());
-    let kernels = Arc::new(Generation::new(0, []));
+    let kernels = Arc::new(crate::modules::kernels::generation(0));
     let graphs = Graphs::new(
         stream.clone(),
         Arc::clone(&kernels),

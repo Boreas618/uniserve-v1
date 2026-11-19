@@ -13,7 +13,7 @@
 //! bit — the reason the two-stage form is used instead of an atomic add. A token's `top` routed
 //! rows are the reduction, rounded once into the output.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// Which row convention the combine's input buffer is in.
@@ -50,7 +50,7 @@ pub struct UnpermuteArgs {
 /// Combining the routes of each token.
 pub struct MoeUnpermute;
 
-impl Operator for MoeUnpermute {
+impl Op for MoeUnpermute {
     const NAME: &'static str = proto::module::operator::MOE_UNPERMUTE;
 
     type Args<'a> = UnpermuteArgs;

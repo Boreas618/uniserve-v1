@@ -1,75 +1,91 @@
-//! What the device cases share: the kernels a generation holds, taken from a running Build
-//! Server through the engine's own module load (`engine::modules::load`), and device tensors with
-//! stated values.
+//! What the device cases share: the kernels a generation holds, the built-in kernels with the
+//! modules a profile run names compiled through the tree's compile environment into a cache of
+//! the build directory, as an engine's start compiles them (`engine::modules::kernels`), and
+//! device tensors with stated values.
 //!
-//! The device is GPU 0 of the process (`CUDA_VISIBLE_DEVICES`' first) and the server the Build
-//! Server of the deployment [`DEPLOYMENT`] on this host, which `uniserve build-server serve
-//! --deployment device-cases` starts on its socket in the deployment's runtime directory
-//! (`build_server::socket`).
+//! The device is GPU 0 of the process (`CUDA_VISIBLE_DEVICES`' first). [`Kernels::open`] makes
+//! the built-in kernels the process's base keyed for that device, so it comes before the profile
+//! run whose keys a generation is made of.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
-use build_server::{Client, Target};
-use engine::modules::load;
+use compile::{Jobs, Key, Limits, Target};
 use ops::Generation;
 use platform::{DeviceAllocation, DeviceId, Stream};
-use proto::module::Packages;
 use tensor::{DType, Tensor};
 
 pub(crate) const DEVICE: DeviceId = DeviceId(0);
 
-/// The deployment whose Build Server the device cases load their kernels from.
-pub(crate) const DEPLOYMENT: &str = "device-cases";
-
-/// A failure of the bench itself: a missing server, a module that does not load.
+/// A failure of the bench itself: a missing device, a module that does not compile or load.
 pub(crate) type Outcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// The Build Server's client and the architecture of the device modules are loaded into.
+/// The compile jobs of the device's modules.
 pub(crate) struct Kernels {
-    client: Client,
-    target: Target,
+    jobs: Jobs,
+    device: platform::Device,
 }
 
 impl Kernels {
-    /// Connects to the Build Server of [`DEPLOYMENT`] on this host.
+    /// The compile jobs of [`DEVICE`], over a cache of the build directory, with the built-in
+    /// kernels made the process's base keyed for the device: every profile run after this names
+    /// the modules the device compiles.
     pub(crate) fn open() -> Outcome<Self> {
-        let socket = build_server::socket(&service::RuntimeDirectory::of_user()?, DEPLOYMENT)?;
-        let client = Client::connect(&socket).map_err(|error| {
-            format!(
-                "no Build Server serves on {}: start one with `uniserve build-server serve \
-                 --deployment {DEPLOYMENT}` ({error})",
-                socket.display()
-            )
-        })?;
+        let target = Target::arch(DEVICE.compute_capability()?)?;
+        let name = DEVICE.name()?;
+        let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("engine-device");
+        let cache = compile::Cache::new(Vec::new(), scratch.join("modules"))?;
+        let jobs = Jobs::new(
+            cache,
+            Some(&tree),
+            Limits {
+                max_jobs: 8,
+                ..Limits::new(scratch.join("slots"))
+            },
+            scratch.join("pins"),
+            target,
+            name,
+        )?;
+        kernels::install(Some(Arc::new(jobs.build().clone())));
         Ok(Self {
-            client,
-            target: Target::arch(DEVICE.compute_capability()?)?,
+            jobs,
+            device: platform::Device::new(DEVICE)?,
         })
     }
 
-    /// Generation `number` holding one newly loaded kernel for each of `keys`, each from the
-    /// package the Build Server selects for its key among those its store holds, as a
-    /// deployment that names no backend has selected: every call loads its modules again, so two
-    /// generations of the same keys hold distinct kernels of one implementation.
+    /// Generation `number` holding every module the launch entries `keys` name, compiled when
+    /// the cache lacks it and newly loaded: two generations of the same keys hold distinct images
+    /// of one implementation.
     pub(crate) fn generation(
         &mut self,
         number: u64,
         keys: &BTreeSet<(&'static str, String)>,
     ) -> Outcome<Arc<Generation>> {
-        let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (operator, key) in keys {
-            wanted
-                .entry((*operator).to_owned())
-                .or_default()
-                .insert(key.clone());
+        // A launch entry is the path the call resolved to, its kernel's identity and the key of
+        // every module its launch reached (`ops::call`).
+        let mut wanted: BTreeSet<Key> = BTreeSet::new();
+        for (_, entry) in keys {
+            for word in entry.split(' ').skip(2) {
+                wanted.insert(Key::parse(word)?);
+            }
         }
+        let requests = wanted
+            .iter()
+            .map(|key| {
+                ops::compute::request(key)
+                    .ok_or_else(|| format!("module {key} was named by no profile run of this test"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let directories = self.jobs.ensure(&requests)?;
 
-        let targets = [self.target.clone()];
-        let (packages, routes) =
-            load::select(&mut self.client, &targets, &Packages::new(), &wanted)?;
-        let entries = load::install(&mut self.client, DEVICE, &packages, &routes)?;
-        Ok(Arc::new(Generation::new(number, entries)))
+        let mut modules = Vec::with_capacity(wanted.len());
+        for (key, directory) in wanted.into_iter().zip(directories) {
+            let image = ops::compute::load(&self.device, &directory)?;
+            modules.push((key, Arc::new(image)));
+        }
+        Ok(Arc::new(Generation::new(number).with_modules(modules)))
     }
 }
 

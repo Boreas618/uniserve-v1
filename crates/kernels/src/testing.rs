@@ -18,7 +18,7 @@ pub(crate) fn meta<T>(call: impl FnOnce() -> T) -> T {
 
     let context = Context::meta(None);
     context.set_kernels(Arc::new(
-        Generation::new(0, [])
+        Generation::new(0)
             .with_registry(Arc::new(registry))
             .with_build(Arc::new(build)),
     ));

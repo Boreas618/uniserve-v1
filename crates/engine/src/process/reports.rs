@@ -292,14 +292,12 @@ impl MainProcess {
     /// again. Reported with the serving policy package; a generation on trial rolls back by
     /// itself.
     pub(super) fn policy_rolled_back(&mut self, scheduler: usize, reason: String) {
-        let policy = self.serving.get(&super::policy_slot());
+        let policy = &self.serving;
         let report = lifecycle::report(report::Kind::PolicyRolledBack(
             proto::process::PolicyRolledBack {
                 scheduler: u32::try_from(scheduler).unwrap_or(u32::MAX),
-                backend: policy
-                    .map(|package| package.backend.clone())
-                    .unwrap_or_default(),
-                revision: policy.map_or(0, |package| package.revision),
+                backend: policy.backend.clone(),
+                revision: policy.revision,
                 reason: reason.clone(),
             },
         ));

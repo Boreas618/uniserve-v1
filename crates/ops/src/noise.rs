@@ -42,7 +42,7 @@
 //! rather than one pair. The kind is part of the compilation, because the two draw different values
 //! from the same counter.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// What a `philox_noise` draw yields.
@@ -88,7 +88,7 @@ pub struct NoiseArgs {
 /// Standard normal or uniform noise addressed by (key, element).
 pub struct PhiloxNoise;
 
-impl Operator for PhiloxNoise {
+impl Op for PhiloxNoise {
     const NAME: &'static str = proto::module::operator::PHILOX_NOISE;
 
     type Args<'a> = NoiseArgs;

@@ -16,8 +16,7 @@
 //! The destination holds any element a primitive moves: an FP8 (`f8e4m3`) element is its one
 //! byte, so the bits of a zero are the zero byte.
 
-
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one `fill`.
@@ -34,7 +33,7 @@ pub struct Args {
 /// One element stored over a row-major window.
 pub struct Fill;
 
-impl Operator for Fill {
+impl Op for Fill {
     const NAME: &'static str = proto::module::operator::FILL;
 
     type Args<'a> = Args;

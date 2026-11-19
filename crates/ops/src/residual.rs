@@ -24,7 +24,7 @@
 //! autocast does to these same kernels. The residual's type is also the learned vectors', and the
 //! update and the normalized rows share the activation type, which the output states.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of `weighted_rms_norm`.
@@ -48,7 +48,7 @@ pub struct WeightedRmsNormArgs {
 /// The weighted RMS normalization of whole rows.
 pub struct WeightedRmsNorm;
 
-impl Operator for WeightedRmsNorm {
+impl Op for WeightedRmsNorm {
     const NAME: &'static str = proto::module::operator::WEIGHTED_RMS_NORM;
 
     type Args<'a> = WeightedRmsNormArgs;
@@ -85,7 +85,7 @@ pub struct ScaledResidualRmsNormArgs {
 /// Fold a channel-scaled update into the residual and store its RMS rows.
 pub struct ScaledResidualRmsNorm;
 
-impl Operator for ScaledResidualRmsNorm {
+impl Op for ScaledResidualRmsNorm {
     const NAME: &'static str = proto::module::operator::SCALED_RESIDUAL_RMS_NORM;
 
     type Args<'a> = ScaledResidualRmsNormArgs;
@@ -119,7 +119,7 @@ pub struct ScaledResidualLayerNormArgs {
 /// Store the layer-normalized rows of a scaled residual without updating it.
 pub struct ScaledResidualLayerNorm;
 
-impl Operator for ScaledResidualLayerNorm {
+impl Op for ScaledResidualLayerNorm {
     const NAME: &'static str = proto::module::operator::SCALED_RESIDUAL_LAYER_NORM;
 
     type Args<'a> = ScaledResidualLayerNormArgs;
@@ -142,7 +142,7 @@ pub struct ScaledResidualArgs {
 /// Add a channel-scaled, optionally biased update into the residual.
 pub struct ScaledResidual;
 
-impl Operator for ScaledResidual {
+impl Op for ScaledResidual {
     const NAME: &'static str = proto::module::operator::SCALED_RESIDUAL;
 
     type Args<'a> = ScaledResidualArgs;
@@ -166,7 +166,7 @@ pub struct SigmoidGatedAddArgs {
 /// The sigmoid, the product and the sum are FP32 and the target rounds once.
 pub struct SigmoidGatedAdd;
 
-impl Operator for SigmoidGatedAdd {
+impl Op for SigmoidGatedAdd {
     const NAME: &'static str = proto::module::operator::SIGMOID_GATED_ADD;
 
     type Args<'a> = SigmoidGatedAddArgs;
@@ -200,7 +200,7 @@ pub struct ScaledAddArgs {
 /// scaled. Neither is the other with a flag set.
 pub struct ScaledAdd;
 
-impl Operator for ScaledAdd {
+impl Op for ScaledAdd {
     const NAME: &'static str = proto::module::operator::SCALED_ADD;
 
     type Args<'a> = ScaledAddArgs;

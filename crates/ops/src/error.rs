@@ -19,13 +19,12 @@ pub enum Error {
     #[error("platform: {0}")]
     Platform(#[from] platform::Error),
 
-    /// The generation holds no kernel for this operator and descriptor.
-    #[error(
-        "generation {generation} has no kernel for operator `{operator}` descriptor `{descriptor}`"
-    )]
+    /// The generation holds no kernel for this launch: no registered kernel covers the operator,
+    /// or a module the launch entry names is not loaded (`Generation::contains`).
+    #[error("generation {generation} holds no kernel of `{operator}` for the launch `{key}`")]
     MissingKernel {
         operator: &'static str,
-        descriptor: String,
+        key: String,
         generation: u64,
     },
 

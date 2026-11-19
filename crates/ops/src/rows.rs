@@ -39,7 +39,7 @@
 //! never split across two blocks that could race on the same destination row. A replace moves
 //! elements and is exact; an add performs one addition in the output's dtype.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// What a call does with the rows it picks out.
@@ -70,7 +70,7 @@ pub struct Args {
 /// Row writes and accumulation.
 pub struct Rows;
 
-impl Operator for Rows {
+impl Op for Rows {
     const NAME: &'static str = proto::module::operator::ROWS;
 
     type Args<'a> = Args;

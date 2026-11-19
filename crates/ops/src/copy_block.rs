@@ -27,7 +27,7 @@
 //! There is no arithmetic: the same bits arrive on the other side, which is what makes a reorder
 //! bit-exact.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The rank of every block this operator moves.
@@ -57,7 +57,7 @@ pub struct Args<'a> {
 /// One block of one view into another.
 pub struct CopyBlock;
 
-impl Operator for CopyBlock {
+impl Op for CopyBlock {
     const NAME: &'static str = proto::module::operator::COPY_BLOCK;
 
     type Args<'a> = Args<'a>;

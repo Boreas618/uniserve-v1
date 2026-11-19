@@ -63,7 +63,7 @@
 //! The two kernels name the rows they move by I64 index vectors on the device, the element type
 //! they read them in. A batch's vectors are written from the host as the copies are issued,
 //! into one of [`RING`] sets, so a set is written again only once the copies that read it
-//! completed. The kernels launch through `ops::launch` under a context of the state's own,
+//! completed. The kernels are called through `ops::call` under a context of the state's own,
 //! over the stream of the runner that holds the state and the generation the rank serves from;
 //! it allocates nothing, the snapshot and the index vectors being the state's memory.
 //!
@@ -630,7 +630,7 @@ impl StateMemory {
                 allocator,
                 (
                     serving.stream.clone(),
-                    Arc::new(ops::Generation::new(number, [])),
+                    Arc::new(crate::modules::kernels::generation(number)),
                 ),
                 serving.snapshot,
             )?),
@@ -1431,7 +1431,7 @@ fn moves(
 
 #[cfg(test)]
 mod tests {
-    use ops::Operator;
+    use ops::Op;
     use proto::request::PrefixCacheDtype;
 
     use super::*;

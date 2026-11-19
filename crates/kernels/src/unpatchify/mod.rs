@@ -3,7 +3,7 @@
 
 use ops::compute::{self, Arg, File, Source, Value};
 use ops::unpatchify::{Args, Unpatchify};
-use ops::{Error, Kernel, LaunchGrid, Operand, Operator, Registry, Result};
+use ops::{Error, Kernel, LaunchGrid, Op, Operand, Registry, Result};
 use tensor::DType;
 
 use crate::raster::{row_strides, word};

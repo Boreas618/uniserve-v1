@@ -1,46 +1,19 @@
 //! One generation of loaded kernels.
 //!
-//! A runner holds the generation it is serving and, during a generation update, the one it is
-//! switching to. A generation is immutable: a switchover builds the
-//! next one from the current one plus the kernels of the operators whose program changed, so every
-//! operator whose program did not change keeps its `Arc<Image>` — the same loaded module, not a
-//! second copy — and the modules of a replaced generation unload when the last `Arc` to them drops.
-//!
-//! A generation is keyed by (operator name, descriptor key). The operator name is the crate-level
-//! name a kernel package fills, the descriptor key is the canonical text of the values one
-//! compilation covers, and together they are the module's path under the build server's store.
+//! A runner holds the generation it is serving and, during an update, the one it is switching to.
+//! A generation is immutable: the registry its calls resolve kernels in ([`crate::call`]) and the
+//! modules it loaded, by the key the compile cache stores each under ([`crate::compute::module`]).
+//! The next generation is built from the current one ([`Generation::next`]) with the modules it
+//! adds, so every module both hold stays the same loaded `Arc<Image>`, and the modules of a
+//! replaced generation unload when the last `Arc` to them drops.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use compile::{Build, Key};
 
-use crate::descriptor;
 use crate::kernel::Image;
 use crate::registry::Registry;
-use crate::{Error, Op, Result};
-
-/// One kernel of a generation: which operator and descriptor it was compiled for.
-#[derive(Clone)]
-pub struct KernelEntry {
-    /// The operator's name, the same text the operator's `Op::NAME` gives.
-    pub operator: &'static str,
-    /// The descriptor key the module was compiled for.
-    pub descriptor: String,
-    /// The loaded kernel.
-    pub kernel: Arc<Image>,
-}
-
-impl KernelEntry {
-    /// The kernel of `operator` for an already-formatted key.
-    pub fn keyed(operator: &'static str, key: impl Into<String>, kernel: Arc<Image>) -> Self {
-        Self {
-            operator,
-            descriptor: key.into(),
-            kernel,
-        }
-    }
-}
 
 /// The registry every generation starts from, the built-in kernels and the packages the process
 /// registered, and what its modules' keys are computed against, the toolchain and the model of
@@ -63,13 +36,12 @@ pub fn has_base() -> bool {
         .is_some()
 }
 
-/// The kernels one runner may launch, indexed by (operator, descriptor key).
+/// The kernels one runner may launch: a registry and the modules its calls reach.
 ///
-/// Built once and then read-only; a generation update builds the successor with [`Self::replace`]
-/// and hands it to the runner at a batch boundary.
+/// Built once and then read-only; an update builds the successor with [`Self::next`] and hands
+/// it to the runner at a step boundary.
 pub struct Generation {
     number: u64,
-    kernels: HashMap<(&'static str, String), Arc<Image>>,
     /// The kernels a call resolves among ([`crate::call`]).
     registry: Arc<Registry>,
     /// The modules this generation loaded, by key ([`crate::compute::module`]).
@@ -80,23 +52,16 @@ pub struct Generation {
 }
 
 impl Generation {
-    /// The generation numbered `number` holding `kernels`.
-    ///
-    /// A later entry for the same (operator, descriptor) replaces an earlier one, so a package that
-    /// resolves the same descriptor twice cannot leave a generation with two kernels for it.
-    pub fn new(number: u64, kernels: impl IntoIterator<Item = KernelEntry>) -> Self {
+    /// The generation numbered `number`, resolving its calls in the process's base registry
+    /// ([`set_base`]) and holding no module yet.
+    pub fn new(number: u64) -> Self {
         let base = BASE
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .unwrap_or_else(|| (Arc::new(Registry::new()), None));
-        let mut map: HashMap<(&'static str, String), Arc<Image>> = HashMap::new();
-        for entry in kernels {
-            map.insert((entry.operator, entry.descriptor), entry.kernel);
-        }
         Self {
             number,
-            kernels: map,
             registry: base.0,
             modules: HashMap::new(),
             build: base.1,
@@ -149,120 +114,40 @@ impl Generation {
         self.number
     }
 
-    /// The kernel of `operator` for `key`.
-    pub fn kernel(&self, operator: &'static str, key: &str) -> Result<&Arc<Image>> {
-        self.kernels
-            .get(&(operator, key.to_owned()))
-            .ok_or_else(|| Error::MissingKernel {
-                operator,
-                descriptor: key.to_owned(),
-                generation: self.number,
-            })
-    }
-
-    /// The kernel of operator `O` for `descriptor`.
-    ///
-    /// This is the call every operator's launch makes, and the only way a launch reaches a kernel:
-    /// which program fills the operator is the epoch record's decision, not the launch code's.
-    pub fn op<O: Op>(&self, descriptor: &O::Descriptor) -> Result<&Arc<Image>> {
-        let key = descriptor::key(descriptor);
-        self.kernel(O::NAME, &key)
-    }
-
-    /// Whether a kernel for `operator` and `key` is present: for an operator the generation's
-    /// registry covers, a launch entry (`ops::call`'s: the path the call resolved to, its
-    /// kernel's identity and the key of every module its launch reached) whose every module the
-    /// generation loaded; for any other, the kernel the generation holds for the key.
+    /// Whether every module the launch entry `key` of `operator` names is loaded in this
+    /// generation: the entry of a call ([`crate::call`]) is the path it resolved to, its kernel's
+    /// identity and the key of every module its launch reached. An operator the registry does not
+    /// cover has no kernel here.
     pub fn contains(&self, operator: &'static str, key: &str) -> bool {
-        if self.registry.covers(operator) {
-            return key
+        self.registry.covers(operator)
+            && key
                 .split(' ')
                 .skip(2)
-                .all(|word| Key::parse(word).is_ok_and(|key| self.modules.contains_key(&key)));
-        }
-        self.kernels.contains_key(&(operator, key.to_owned()))
+                .all(|word| Key::parse(word).is_ok_and(|key| self.modules.contains_key(&key)))
     }
 
-    /// The loaded images a launch of `operator` with the launch entry `key` runs: for an
-    /// operator the generation's registry covers, the modules the entry names that the
-    /// generation loaded; for any other, the kernel it holds for the key.
+    /// The loaded images a launch of `operator` with the launch entry `key` runs: the modules
+    /// the entry names that this generation loaded, in the entry's order.
     pub fn images(&self, operator: &'static str, key: &str) -> Vec<Arc<Image>> {
-        if self.registry.covers(operator) {
-            return key
-                .split(' ')
-                .skip(2)
-                .filter_map(|word| Key::parse(word).ok())
-                .filter_map(|key| self.modules.get(&key).cloned())
-                .collect();
+        if !self.registry.covers(operator) {
+            return Vec::new();
         }
-        self.kernels
-            .get(&(operator, key.to_owned()))
-            .cloned()
-            .into_iter()
+        key.split(' ')
+            .skip(2)
+            .filter_map(|word| Key::parse(word).ok())
+            .filter_map(|key| self.modules.get(&key).cloned())
             .collect()
     }
 
-    /// How many kernels the generation holds.
-    pub fn len(&self) -> usize {
-        self.kernels.len()
-    }
-
-    /// Whether the generation holds no kernel at all.
-    pub fn is_empty(&self) -> bool {
-        self.kernels.is_empty()
-    }
-
-    /// The generation numbered `number` with the kernels of every operator named in `replacements`
-    /// taken from `replacements` and everything else copied from this one.
-    ///
-    /// An operator whose program changed is named once and its whole set of descriptors is given:
-    /// descriptors it no longer has are gone, so a generation never holds a stale kernel for an
-    /// operator that was re-resolved. Every other operator keeps its `Arc<Image>`, so its module
-    /// stays loaded across the update.
-    pub fn replace(
-        &self,
-        number: u64,
-        replacements: impl IntoIterator<Item = KernelEntry>,
-    ) -> Generation {
-        let replacements: Vec<KernelEntry> = replacements.into_iter().collect();
-        let replaced: Vec<&'static str> = replacements.iter().map(|entry| entry.operator).collect();
-        let mut kernels: HashMap<(&'static str, String), Arc<Image>> = self
-            .kernels
-            .iter()
-            .filter(|((operator, _), _)| !replaced.contains(operator))
-            .map(|((operator, descriptor), kernel)| {
-                ((*operator, descriptor.clone()), Arc::clone(kernel))
-            })
-            .collect();
-        for entry in replacements {
-            kernels.insert((entry.operator, entry.descriptor), entry.kernel);
-        }
+    /// The generation numbered `number` with this one's registry, build and modules: what an
+    /// update adds its modules to ([`Self::with_modules`]).
+    pub fn next(&self, number: u64) -> Generation {
         Generation {
             number,
-            kernels,
             registry: Arc::clone(&self.registry),
             modules: self.modules.clone(),
             build: self.build.clone(),
         }
-    }
-
-    /// The descriptor keys the generation holds for `operator`, in no particular order.
-    ///
-    /// An update replaces an operator's whole set of descriptors, so this is what tells a paired
-    /// forward whether the program it compares against is the same compilation (the key it served
-    /// with) or another one, compiled for a descriptor the serving generation never had.
-    pub fn keys(&self, operator: &'static str) -> impl Iterator<Item = &str> {
-        self.kernels
-            .keys()
-            .filter(move |(name, _)| *name == operator)
-            .map(|(_, descriptor)| descriptor.as_str())
-    }
-
-    /// Every kernel of the generation, as (operator, descriptor key, kernel).
-    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &str, &Arc<Image>)> {
-        self.kernels
-            .iter()
-            .map(|((operator, descriptor), kernel)| (*operator, descriptor.as_str(), kernel))
     }
 }
 
@@ -271,7 +156,7 @@ impl std::fmt::Debug for Generation {
         formatter
             .debug_struct("Generation")
             .field("number", &self.number)
-            .field("kernels", &self.len())
+            .field("modules", &self.modules.len())
             .finish()
     }
 }

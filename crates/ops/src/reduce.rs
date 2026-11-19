@@ -24,12 +24,11 @@
 //! minimum, a maximum, a largest magnitude or an index over no element does not exist and is
 //! refused.
 
-
 use std::fmt;
 
 use tensor::DType;
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The function a `reduce` folds with.
@@ -97,7 +96,7 @@ pub struct Args<'a> {
 /// A strided input folded along some of its axes.
 pub struct Reduce;
 
-impl Operator for Reduce {
+impl Op for Reduce {
     const NAME: &'static str = proto::module::operator::REDUCE;
 
     type Args<'a> = Args<'a>;

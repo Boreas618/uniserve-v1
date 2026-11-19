@@ -12,7 +12,7 @@ use std::ffi::{c_char, c_void};
 use ops::abi::{self, MESSAGE};
 use ops::compute::{self, Arg, File, Source};
 use ops::conv::{Args, Conv, ProductPrecision};
-use ops::{Error, Kernel, LaunchGrid, NativeCall, Operand, Operator, Registry, Result};
+use ops::{Error, Kernel, LaunchGrid, NativeCall, Op, Operand, Registry, Result};
 use tensor::DType;
 
 /// `conv`'s cuDNN module: its host code and the build module that compiles it.

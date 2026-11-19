@@ -12,7 +12,7 @@ use ops::vsa::{
     PrepareTilesArgs, ScoresArgs, SelectTilesArgs, VsaAddGatedTiles, VsaComposeGatedRows,
     VsaCompressPooled, VsaPrepareTiles, VsaScores, VsaSelectTiles, VsaZeroPadding, ZeroPaddingArgs,
 };
-use ops::{Error, Kernel, LaunchGrid, Operand, Operator, Registry, Result};
+use ops::{Error, Kernel, LaunchGrid, Op, Operand, Registry, Result};
 use tensor::DType;
 
 use crate::triton::{extent, pointer};

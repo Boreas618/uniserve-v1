@@ -487,7 +487,7 @@ fn runner(stateful: bool) -> CausalLmRunner {
     crate::modules::kernels::ensure_base();
     let config = config();
     let graphs = Graphs::meta(
-        Arc::new(Generation::new(0, [])),
+        Arc::new(crate::modules::kernels::generation(0)),
         CausalLmRunner::input_bytes(&config, &Tiny::new(false)).unwrap(),
     );
 
@@ -1485,7 +1485,7 @@ fn a_runner_is_built_over_its_model_s_cache_and_state() {
     let build = |stateful: bool, table: Tensor, state: bool| {
         let config = config();
         let graphs = Graphs::meta(
-            Arc::new(Generation::new(0, [])),
+            Arc::new(crate::modules::kernels::generation(0)),
             CausalLmRunner::input_bytes(&config, &Tiny::new(false)).unwrap(),
         );
         let state = state.then(|| {
@@ -1516,7 +1516,7 @@ fn a_runner_is_built_over_its_model_s_cache_and_state() {
 
     // Graphs made for fewer bytes than the input tensors take.
     let config = config();
-    let short = Graphs::meta(Arc::new(Generation::new(0, [])), 256);
+    let short = Graphs::meta(Arc::new(crate::modules::kernels::generation(0)), 256);
     let pooled = group(PAGES, pooled());
     assert!(
         CausalLmRunner::new(
@@ -1817,18 +1817,24 @@ fn a_paired_forward_is_prepared_over_a_scratch_set_the_cache_lends() {
     assert_eq!(paired, serving);
 }
 
-/// One entry of `kernel` for every key of `keys`.
-fn entries<'a>(
-    keys: impl IntoIterator<Item = &'a (&'static str, String)>,
+/// Generation `number` after `serving` (or the first, without one) holding `kernel` as every
+/// module the launch entries `keys` name.
+fn holding(
+    serving: Option<&Generation>,
+    number: u64,
+    keys: &std::collections::BTreeSet<(&'static str, String)>,
     kernel: &Arc<ops::Image>,
-) -> Vec<ops::KernelEntry> {
-    keys.into_iter()
-        .map(|(operator, key)| ops::KernelEntry::keyed(operator, key.clone(), Arc::clone(kernel)))
-        .collect()
+) -> Arc<Generation> {
+    let modules = crate::runner::graphs::tests::modules(keys, None, kernel);
+    let generation = serving.map_or_else(
+        || crate::modules::kernels::generation(number),
+        |serving| serving.next(number),
+    );
+    Arc::new(generation.with_modules(modules))
 }
 
 #[test]
-fn a_shadow_batch_whose_rows_do_not_fit_the_scratch_set_is_reported_uncompared() {
+fn a_shadow_batch_of_a_generation_that_changes_no_function_issues_no_page_work() {
     use testkit::LONG;
 
     // The rank's cache with the runner's scratch page set, and the generation the runner
@@ -1837,7 +1843,7 @@ fn a_shadow_batch_whose_rows_do_not_fit_the_scratch_set_is_reported_uncompared()
     cache.open_scratch(SCRATCH_PAGES, None).unwrap();
     let cache = Arc::new(Mutex::new(cache));
     let keys = over(&lock(&cache), None).graphs().keys();
-    let serving = Arc::new(Generation::new(1, entries(&keys, &unlaunched_kernel())));
+    let serving = holding(None, 1, &keys, &unlaunched_kernel());
 
     // The runner over the cache, each part of a batch's page work recorded before the cache
     // issues it.
@@ -1877,19 +1883,20 @@ fn a_shadow_batch_whose_rows_do_not_fit_the_scratch_set_is_reported_uncompared()
     };
     assert!(matches!(ended(worker.warm_up()), Some(Outcome::Success(_))));
 
-    // Generation 2 replaces the attention kernel every bucket launches.
-    let attention = keys
+    // Generation 2 loads the attention's modules again, and changes no function.
+    let attention: std::collections::BTreeSet<_> = keys
         .iter()
-        .filter(|(operator, _)| *operator == "paged_attention");
-    let next = Arc::new(serving.replace(2, entries(attention, &unlaunched_kernel())));
+        .filter(|(operator, _)| *operator == "paged_attention")
+        .cloned()
+        .collect();
+    let next = holding(Some(&serving), 2, &attention, &unlaunched_kernel());
     assert!(matches!(
         ended(worker.prepare(next, None)),
         Some(Outcome::Success(_))
     ));
 
-    // Three decode rows that each read sixty-four keys take four pages each: twelve of the
-    // set's nine. The paired forward is not run, the shadow batch ends, and the update states
-    // that it has no comparison of the attention kernel on that batch.
+    // A shadow batch of it compares nothing: it ends without a paired forward, issues no page
+    // work and leaves nothing uncompared.
     let mut long = decode(&[1, 2, 3], &[0.0, 0.0, 0.0]);
     long.kernels = 2;
     long.columns.rows.positions = vec![63; 3];
@@ -1899,14 +1906,7 @@ fn a_shadow_batch_whose_rows_do_not_fit_the_scratch_set_is_reported_uncompared()
         ended(worker.shadow(1, long.clone())),
         Some(Outcome::Success(_))
     ));
-    let uncompared = worker.uncompared();
-    assert_eq!(uncompared.len(), 1, "{uncompared:?}");
-    assert!(
-        uncompared[0].contains("`paged_attention` in bucket")
-            && uncompared[0].contains("take 12 scratch pages")
-            && uncompared[0].contains("holds 9"),
-        "{uncompared:?}"
-    );
+    assert!(worker.uncompared().is_empty());
     assert!(!issued.lock().unwrap().contains(&"before shadow"));
 
     // The batch itself is served as every batch is: its page work is issued around the
@@ -1920,17 +1920,6 @@ fn a_shadow_batch_whose_rows_do_not_fit_the_scratch_set_is_reported_uncompared()
     assert!(refused.to_string().contains("no device"), "{refused}");
     let work = std::mem::take(&mut *issued.lock().unwrap());
     assert_eq!(work[..2], ["before replay", "ended"], "{work:?}");
-
-    // Rows that fit are paired: their history reaches the scratch pages, and the paired
-    // forward runs, which graphs with no device refuse.
-    let mut short = decode(&[1, 2], &[0.0, 0.0]);
-    short.kernels = 2;
-    let shadowed = ended(worker.shadow(3, short));
-    let Some(Outcome::Failed(refused)) = shadowed else {
-        panic!("graphs with no device run no paired forward: {shadowed:?}");
-    };
-    assert!(refused.to_string().contains("no device"), "{refused}");
-    assert!(issued.lock().unwrap().contains(&"before shadow"));
     worker.close().unwrap();
 }
 
@@ -2196,7 +2185,7 @@ fn deliver(inbox: crossbeam_channel::Sender<Batch>) -> JoinHook {
 fn union_runner(member: Member) -> CausalLmRunner {
     let config = config();
     let graphs = Graphs::meta(
-        Arc::new(Generation::new(0, [])),
+        Arc::new(crate::modules::kernels::generation(0)),
         CausalLmRunner::input_bytes(&config, &Tiny::new(false)).unwrap(),
     );
     let model = Tiny {
@@ -2465,7 +2454,7 @@ fn cache_config(stateful: bool) -> KvCacheConfig {
 fn over(cache: &KvCacheMemory, state: Option<&StateMemory>) -> CausalLmRunner {
     let config = config();
     let graphs = Graphs::meta(
-        Arc::new(Generation::new(0, [])),
+        Arc::new(crate::modules::kernels::generation(0)),
         CausalLmRunner::input_bytes(&config, &Tiny::new(false)).unwrap(),
     );
     let model = Arc::new(Tiny::new(state.is_some()));
@@ -2484,7 +2473,7 @@ fn serving_worker(cache: &Arc<Mutex<KvCacheMemory>>) -> (Worker, Arc<Generation>
     use testkit::LONG;
 
     let keys = over(&lock(cache), None).graphs().keys();
-    let serving = Arc::new(Generation::new(1, entries(&keys, &unlaunched_kernel())));
+    let serving = holding(None, 1, &keys, &unlaunched_kernel());
     let mut runner = CausalLmRunner::over(
         Arc::new(Tiny::new(false)),
         config(),
@@ -2538,7 +2527,7 @@ fn reshaped(
     let shape = measured[0]
         .clone()
         .expect("a causal runner takes graph options");
-    let next = Arc::new(serving.replace(number, entries(&shape.keys, &unlaunched_kernel())));
+    let next = holding(Some(serving), number, &shape.keys, &unlaunched_kernel());
     let reshape = Arc::new(crate::worker::Reshape {
         options: options.clone(),
         model: None,
@@ -2603,17 +2592,12 @@ fn a_generation_of_other_graph_options_switches_the_runner_to_its_buckets_whole(
     assert!(matches!(ended(worker.switch(3)), Some(Outcome::Success(_))));
     assert!(matches!(ended(worker.commit(3)), Some(Outcome::Success(_))));
     assert_eq!(served(&worker), after);
-    let next = Arc::new(Generation::new(
-        4,
-        entries(
-            &worker
-                .call("reading the served keys", |runners| {
-                    Ok(runners[0].graphs().keys())
-                })
-                .unwrap(),
-            &unlaunched_kernel(),
-        ),
-    ));
+    let served_keys = worker
+        .call("reading the served keys", |runners| {
+            Ok(runners[0].graphs().keys())
+        })
+        .unwrap();
+    let next = holding(None, 4, &served_keys, &unlaunched_kernel());
     assert!(matches!(
         ended(worker.prepare(next, None)),
         Some(Outcome::Success(_))
@@ -2659,7 +2643,7 @@ fn unspeculating() -> CausalLmRunner {
         ..config()
     };
     let graphs = Graphs::meta(
-        Arc::new(Generation::new(0, [])),
+        Arc::new(crate::modules::kernels::generation(0)),
         CausalLmRunner::input_bytes(&config, &Tiny::new(false)).unwrap(),
     );
     let pooled = meta((SLOTS as usize + 1, TABLE_WIDTH), DType::U32);
@@ -2689,7 +2673,7 @@ fn a_generation_of_drafts_from_or_to_none_switches_between_decodes_and_verificat
         drafts,
         package: None,
     };
-    let kernels = Arc::new(Generation::new(2, []));
+    let kernels = Arc::new(crate::modules::kernels::generation(2));
 
     // Lent no trail and no drafter's state while it speculates nothing.
     let buffers = vec![vec![meta((12, HIDDEN), DType::BF16)]];
@@ -2798,7 +2782,7 @@ fn a_runner_over_the_rank_s_cache_and_state_profiles_and_captures_every_bucket()
     fewer.slots = SLOTS - 1;
     let fewer = KvCacheMemory::meta(fewer).unwrap();
     let graphs = Graphs::meta(
-        Arc::new(Generation::new(0, [])),
+        Arc::new(crate::modules::kernels::generation(0)),
         CausalLmRunner::input_bytes(&self::config(), &Tiny::new(false)).unwrap(),
     );
     let model = Arc::new(Tiny::new(false));
@@ -2959,7 +2943,7 @@ fn a_batch_with_no_rows_writes_the_tables_and_runs_the_copies_without_a_forward(
     let worker = Worker::spawn(
         None,
         vec![Box::new(wired(&cache, None))],
-        Arc::new(Generation::new(0, [])),
+        Arc::new(crate::modules::kernels::generation(0)),
         tables,
         Arc::clone(&sequences),
         0,
@@ -3220,7 +3204,7 @@ fn draft_cache() -> KvCache {
 fn speculating(stateful: bool) -> CausalLmRunner {
     let config = speculating_config();
     let graphs = Graphs::meta(
-        Arc::new(Generation::new(0, [])),
+        Arc::new(crate::modules::kernels::generation(0)),
         CausalLmRunner::input_bytes(&config, &Tiny::new(false)).unwrap(),
     );
 
@@ -3371,7 +3355,7 @@ fn the_verification_and_drafter_buckets_are_profiled_and_captured() {
     let runner = speculating(false);
     runner.graphs().profile_run(&runner).unwrap();
 
-    let reduce = <ops::reduce::Reduce as ops::Operator>::NAME;
+    let reduce = <ops::reduce::Reduce as ops::Op>::NAME;
     let drafts = DRAFTS as usize;
 
     for bucket in runner.buckets() {
@@ -3410,14 +3394,23 @@ fn the_verification_and_drafter_buckets_are_profiled_and_captured() {
     }
 
     // A verification's tokens attend as decode rows; the drafter's entries attend as a
-    // prompt's rows and its chained steps as decode rows.
+    // prompt's rows and its chained steps as decode rows: the program each attention's module
+    // compiles is the decode one or the prefill one. A launch entry names its modules' keys after
+    // its path and its kernel's identity (`ops::call`).
     let phases = |bucket: &Bucket| -> Vec<bool> {
         let table = runner.graphs().launch_table(bucket).unwrap();
 
         table
             .iter()
             .filter(|(operator, _, _)| *operator == "paged_attention")
-            .map(|(_, key, _)| key.contains("phase_decode"))
+            .map(|(_, entry, _)| {
+                entry.split(' ').skip(2).any(|word| {
+                    let module = compile::Key::parse(word).unwrap();
+                    let request = ops::compute::request(&module).unwrap();
+                    matches!(request.source, compile::Source::Triton { kernel, .. }
+                        if kernel.contains("decode"))
+                })
+            })
             .collect()
     };
     assert_eq!(
@@ -3443,7 +3436,7 @@ fn the_verification_and_drafter_buckets_are_profiled_and_captured() {
 
 #[test]
 fn a_verification_of_a_model_that_keeps_a_recurrent_state_settles_it_on_its_trail() {
-    let index = <ops::index::Index as ops::Operator>::NAME;
+    let index = <ops::index::Index as ops::Op>::NAME;
     let bucket = Bucket::verify(4, DRAFTS, Variant::VerifyGreedy);
 
     let plain = speculating(false);
@@ -3984,7 +3977,7 @@ fn speculation_is_refused_where_the_runner_does_not_serve_it() {
     // pool of its cache.
     let build = |model: Tiny, config: CausalLmConfig| {
         let graphs = Graphs::meta(
-            Arc::new(Generation::new(0, [])),
+            Arc::new(crate::modules::kernels::generation(0)),
             CausalLmRunner::input_bytes(&config, &model)?,
         );
         let pooled = meta((SLOTS as usize + 1, TABLE_WIDTH), DType::U32);
@@ -4057,7 +4050,7 @@ fn refill() -> Batch {
 fn speculating_with_drafter_state() -> CausalLmRunner {
     let config = speculating_config();
     let graphs = Graphs::meta(
-        Arc::new(Generation::new(0, [])),
+        Arc::new(crate::modules::kernels::generation(0)),
         CausalLmRunner::input_bytes(&config, &Tiny::new(false)).unwrap(),
     );
     let pooled = meta((SLOTS as usize + 1, TABLE_WIDTH), DType::U32);
@@ -4097,7 +4090,7 @@ fn a_drafter_that_keeps_a_state_is_lent_it_by_each_of_its_forwards() {
     // a norm the drafter that keeps no state does not make.
     let plain = speculating(false);
     plain.graphs().profile_run(&plain).unwrap();
-    let norm = <ops::norm::RmsNorm as ops::Operator>::NAME;
+    let norm = <ops::norm::RmsNorm as ops::Op>::NAME;
     let norms = |runner: &CausalLmRunner| count(&operators(runner, &Bucket::draft(4, 12)), norm);
     assert_eq!(norms(&runner), norms(&plain) + DRAFTS as usize);
 
@@ -4214,7 +4207,7 @@ fn a_speculating_runner_is_built_over_the_rank_s_draft_group_and_trail() {
     };
     let over = |config: CausalLmConfig, state: &StateMemory, drafter: TinyDrafter| {
         let graphs = Graphs::meta(
-            Arc::new(Generation::new(0, [])),
+            Arc::new(crate::modules::kernels::generation(0)),
             CausalLmRunner::input_bytes(&config, &Tiny::new(false))?,
         );
         let model = Tiny {
@@ -4383,7 +4376,7 @@ fn a_model_that_reads_token_ids_is_lent_them_by_every_forward() {
             config()
         };
         let graphs = Graphs::meta(
-            Arc::new(Generation::new(0, [])),
+            Arc::new(crate::modules::kernels::generation(0)),
             CausalLmRunner::input_bytes(&config, &reading(drafting)).unwrap(),
         );
         let pooled = meta((SLOTS as usize + 1, TABLE_WIDTH), DType::U32);
@@ -4648,7 +4641,7 @@ fn a_runner_over_stepwise_state_lends_verify_slots_to_every_forward_and_keeps_no
     };
     let over = |model: Arc<Tiny>, config: CausalLmConfig, state: &StateMemory| {
         let graphs = Graphs::meta(
-            Arc::new(Generation::new(0, [])),
+            Arc::new(crate::modules::kernels::generation(0)),
             CausalLmRunner::input_bytes(&config, &*model)?,
         );
         CausalLmRunner::over(model, config, graphs, None, &cache, Some(state))

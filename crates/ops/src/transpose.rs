@@ -18,7 +18,7 @@
 //! not, so a program compiled for an extent would recompile the audio encoder for every clip
 //! length: a program is compiled for the element type and the tile alone.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of one transpose.
@@ -34,7 +34,7 @@ pub struct Args {
 /// Write a row-major matrix into the transposed row-major matrix.
 pub struct Transpose;
 
-impl Operator for Transpose {
+impl Op for Transpose {
     const NAME: &'static str = proto::module::operator::TRANSPOSE;
 
     type Args<'a> = Args;

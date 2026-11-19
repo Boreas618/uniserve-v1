@@ -24,7 +24,7 @@
 //! call is written by the launch before the encode ([`crate::dynamic_scale`]), which a host
 //! scalar could not follow without a synchronization.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The largest finite E4M3 magnitude, where an encoded activation saturates.
@@ -50,7 +50,7 @@ pub struct Fp8QuantizeArgs {
 /// Encoding a 16-bit activation into per-tensor E4M3; see the module documentation.
 pub struct Fp8Quantize;
 
-impl Operator for Fp8Quantize {
+impl Op for Fp8Quantize {
     const NAME: &'static str = proto::module::operator::FP8_QUANTIZE;
 
     type Args<'a> = Fp8QuantizeArgs;
@@ -75,7 +75,7 @@ pub struct Fp8GemmArgs {
 /// The per-tensor FP8 product; see the module documentation.
 pub struct Fp8Gemm;
 
-impl Operator for Fp8Gemm {
+impl Op for Fp8Gemm {
     const NAME: &'static str = proto::module::operator::FP8_GEMM;
 
     type Args<'a> = Fp8GemmArgs;

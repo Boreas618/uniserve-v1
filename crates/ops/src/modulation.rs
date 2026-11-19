@@ -23,7 +23,7 @@
 //! An E4M3 output carries one FP32 dequantization scale per row, the row's largest magnitude over
 //! 448, which keeps every value inside the format.
 
-use crate::Operator;
+use crate::Op;
 use crate::operand::Operand;
 
 /// The arguments of `modulated_rms_norm`.
@@ -66,7 +66,7 @@ pub struct Args {
 /// The indexed RMS modulation of a diffusion block.
 pub struct ModulatedRmsNorm;
 
-impl Operator for ModulatedRmsNorm {
+impl Op for ModulatedRmsNorm {
     const NAME: &'static str = proto::module::operator::MODULATED_RMS_NORM;
 
     type Args<'a> = Args;
@@ -89,7 +89,7 @@ pub struct GatedResidualArgs {
 /// The gated residual of a diffusion block: the gated product rounds, then the residual sum rounds.
 pub struct GatedResidual;
 
-impl Operator for GatedResidual {
+impl Op for GatedResidual {
     const NAME: &'static str = proto::module::operator::GATED_RESIDUAL;
 
     type Args<'a> = GatedResidualArgs;

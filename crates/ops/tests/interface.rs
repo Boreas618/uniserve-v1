@@ -1,7 +1,6 @@
-//! The behaviour of the operator interface that a caller — the engine's loader, a package's
-//! author, the worker's shadow harness — observes and relies on:
+//! The behaviour of the device interface that a caller — the engine's loader, a kernel's author,
+//! a kernel's device check — observes and relies on:
 //!
-//! - descriptor keys are canonical text, because they are the last segment of a module's path;
 //! - a cubin's launch metadata is read from Triton's JSON, field for field;
 //! - a launch grid is checked against the driver's limits before it reaches the driver;
 //! - a tolerance follows from the reduction length and the dtypes, and compares as
@@ -10,78 +9,13 @@
 //! - the element type numbering a package header carries does not move.
 //!
 //! What needs a driver — loading a module, carving a twin region, a generation holding loaded
-//! kernels — is exercised by the caller's device test, because a kernel cannot be stood in for
+//! modules — is exercised by the caller's device test, because a kernel cannot be stood in for
 //! without standing in for the CUDA boundary.
 
-use std::fmt;
-
-use ops::descriptor::Key;
 use ops::kernel::{CubinMetadata, LaunchGrid};
 use ops::tolerance::{accumulate, unit_roundoff};
-use ops::{Error, Float, Tolerance, abi};
+use ops::{Error, Tolerance, abi};
 use tensor::DType;
-
-/// A descriptor of the test's own, shaped like the real ones: fields in a fixed order.
-struct TestDescriptor {
-    dtype: DType,
-    columns: u32,
-    scale: Float,
-}
-
-impl fmt::Display for TestDescriptor {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Key::new()
-            .field("dtype", abi::name(self.dtype))
-            .field("columns", self.columns)
-            .field("scale", self.scale)
-            .finish(formatter)
-    }
-}
-
-#[test]
-fn descriptor_key_is_canonical() {
-    let descriptor = TestDescriptor {
-        dtype: DType::BF16,
-        columns: 2048,
-        scale: Float::from(0.5_f32),
-    };
-    assert_eq!(
-        descriptor.to_string(),
-        "dtype_bf16_columns_2048_scale_0x3f000000"
-    );
-
-    // The same values give the same key, whatever built them.
-    let same = TestDescriptor {
-        dtype: DType::BF16,
-        columns: 2048,
-        scale: Float::from(0.5_f32),
-    };
-    assert_eq!(descriptor.to_string(), same.to_string());
-
-    // A float enters a key by its bits: one unit in the last place is a different key, and the
-    // decimal spelling never enters.
-    let next = Float::from(f32::from_bits(0.5_f32.to_bits() + 1));
-    let changed = TestDescriptor {
-        dtype: DType::BF16,
-        columns: 2048,
-        scale: next,
-    };
-    assert_ne!(descriptor.to_string(), changed.to_string());
-    assert_eq!(Float::from(0.1_f32).to_string(), "0x3dcccccd");
-    assert_eq!(Float::from(1.0_f64).to_string(), "0x3ff0000000000000");
-}
-
-#[test]
-fn descriptor_key_reports_an_empty_descriptor_as_empty_text() {
-    assert_eq!(Key::new().text(), "");
-    assert_eq!(
-        Key::new()
-            .field("page", 64)
-            .variant("mask", "causal")
-            .text(),
-        "page_64_mask_causal"
-    );
-}
 
 /// A metadata record as Triton writes it, with the fields a launch reads and some it does not.
 const TRITON_RECORD: &str = r#"{
@@ -272,68 +206,4 @@ fn element_types_keep_their_abi_numbering_and_round_off() {
     assert_eq!(abi::name(DType::F4), "f4e2m1");
     assert!(!DType::I32.is_float());
     assert!(DType::F8E4M3.is_float());
-}
-
-#[test]
-fn a_generation_reports_a_missing_kernel_with_what_was_asked_for() {
-    let empty = ops::Generation::new(7, vec![]);
-    assert_eq!(empty.number(), 7);
-    assert!(empty.is_empty());
-    assert_eq!(empty.len(), 0);
-    let error = empty.kernel("gemm", "input_bf16_k_2048").unwrap_err();
-    match error {
-        Error::MissingKernel {
-            operator,
-            descriptor,
-            generation,
-        } => {
-            assert_eq!(operator, "gemm");
-            assert_eq!(descriptor, "input_bf16_k_2048");
-            assert_eq!(generation, 7);
-        }
-        other => panic!("expected a missing-kernel error, found {other}"),
-    }
-}
-
-#[test]
-fn an_operator_is_found_by_the_name_its_programs_are_filed_under() {
-    // A generation layer's packages name their operators as text; the worker resolves one to the
-    // static name a generation is keyed by, and gets nothing when this build has no such operator.
-    assert_eq!(
-        proto::module::operator::named("rms_norm"),
-        Some(<ops::norm::RmsNorm as ops::Operator>::NAME)
-    );
-    assert_eq!(
-        proto::module::operator::named(<ops::gemm::Gemm as ops::Operator>::NAME),
-        Some(<ops::gemm::Gemm as ops::Operator>::NAME),
-        "an operator's own name resolves to itself, not to a prefix or a neighbour"
-    );
-    assert_eq!(proto::module::operator::named("no_such_operator"), None);
-    assert_eq!(proto::module::operator::named(""), None);
-    assert_eq!(
-        proto::module::operator::named("gemm_prefill"),
-        None,
-        "a descriptor is not a name"
-    );
-
-    // Every name the build lists is a real operator name, and no name is listed twice: the list is
-    // what a package's coverage is checked against.
-    let mut names: Vec<&'static str> = proto::module::operator::ALL.to_vec();
-    let listed = names.len();
-    names.sort_unstable();
-    names.dedup();
-    assert_eq!(names.len(), listed, "an operator name is listed once");
-    for name in proto::module::operator::ALL {
-        assert!(!name.is_empty());
-        assert!(
-            name.chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
-            "{name} is not a program directory name"
-        );
-        assert_eq!(
-            proto::module::operator::named(name),
-            Some(*name),
-            "{name} resolves to itself"
-        );
-    }
 }
