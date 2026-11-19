@@ -144,14 +144,14 @@ impl<C: CausalLmConfig> TextFamily for CausalLmFamily<C> {
     ) -> Result<Box<dyn TextCheckpoint>> {
         crate::quantization::own_representation(C::ID.0, quantization)?;
 
-        Ok(Box::new(Opened(C::open(checkpoint)?)))
+        Ok(Box::new(ConfigCheckpoint(C::open(checkpoint)?)))
     }
 }
 
-/// An opened checkpoint of the configuration `C`.
-struct Opened<C>(C);
+/// A checkpoint opened as the configuration `C` reads it.
+struct ConfigCheckpoint<C>(C);
 
-impl<C: CausalLmConfig> TextCheckpoint for Opened<C> {
+impl<C: CausalLmConfig> TextCheckpoint for ConfigCheckpoint<C> {
     fn expert_layers(&self) -> BTreeMap<String, u32> {
         self.0.expert_layers()
     }
