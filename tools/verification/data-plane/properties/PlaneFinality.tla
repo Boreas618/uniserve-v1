@@ -3,8 +3,13 @@
 (* stale account makes a pull miss or a move skip, and the decode computes  *)
 (* what was missed; it never stops a handoff. Checked under weak fairness   *)
 (* of each request's own steps, a lease's expiry among them; the            *)
-(* environment, cancellation, a transport's failure, eviction, moves and  *)
-(* reports need no fairness.                                               *)
+(* environment, cancellation, a transport's failure, the start of a move   *)
+(* and reports need no fairness. Room for a request's pages across        *)
+(* replicas comes from the model's own steps (log.md entries 22 to 25):     *)
+(* the decode reserves only after the prefill computed, and the prefill's   *)
+(* hold passes with the lend's lease, so two requests routed across each    *)
+(* other never each hold the page the other needs; within one replica, the  *)
+(* scheduler's admission gives it.                                          *)
 EXTENDS PlaneSafety
 
 Steps(q) ==
@@ -16,7 +21,12 @@ Steps(q) ==
 (* Moves in flight end, so the pages they hold are given back.              *)
 Ends == \E m \in moves : FinishMove(m)
 
-FairSpec == Spec /\ (\A q \in Requests : WF_vars(Steps(q))) /\ WF_vars(Ends)
+(* A device page nobody uses, leases or holds is evicted in the end: what   *)
+(* the buffer pool does when an allocation needs room (it evicts unpinned   *)
+(* cached blocks in its installed order).                                   *)
+Evicts == \E f \in Frames : EvictFrame(f)
+
+FairSpec == Spec /\ (\A q \in Requests : WF_vars(Steps(q))) /\ WF_vars(Ends) /\ WF_vars(Evicts)
 
 Finality == \A q \in Requests : phase[q] = "routed" ~> phase[q] = "done"
 

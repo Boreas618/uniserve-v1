@@ -320,7 +320,7 @@ THEOREM StepRelease ==
     BY DEF IndInv
   <1> USE <1>0 DEF TypeInv
   <1> DEFINE r == rp[q]
-  <1>1. /\ pstate[q] = "computed" /\ phase[q] \in {"handoff", "decode", "done"}
+  <1>1. /\ pstate[q] = "computed"
         /\ ~Pushing(q)
         /\ \A f \in Frames : q \notin lease[f]
         /\ owner' = [f \in Frames |-> IF owner[f] = q /\ FrameReplica[f] = r THEN NONE ELSE owner[f]]

@@ -114,17 +114,19 @@ file = "PlaneFinality.tla"
 name = "Finality"
 kind = "liveness"
 statement = """Under weak fairness of each request's own steps, of the moves' ends and of \
-eviction, and with room for a request's pages, a routed request ends and its prefill's pages are \
-released, whatever the directory states. Room is the scheduler's admission's to give (log.md \
-entries 22 and 23)."""
+eviction, a routed request ends and its prefill's pages are released, whatever the directory \
+states. Room for a request's pages across replicas comes from the model's own steps: the decode \
+reserves only once the prefill has computed, all its pages at once or none, and the prefill holds \
+its pages under the lend's lease (log.md entries 22, 23 and 25); within one replica's region the \
+scheduler's admission gives it (KvScheduler S6)."""
 formulas = ["Finality", "Released"]
-assumptions = ["E1", "M1"]
-violated_by = []
+assumptions = ["E1", "M1", "S6"]
+violated_by = ["ReserveFirst", "UnleasedHold"]
 status = "checked"
-configurations = ["MC_Finality", "MC_FinalityReshard", "MC_FinalityHybrid", "MC_FinalityReuse", "MC_FinalityStale", "MC_FinalitySwitch"]
+configurations = ["MC_Finality", "MC_FinalityReshard", "MC_FinalityHybrid", "MC_FinalityReuse", "MC_FinalityStale", "MC_FinalitySwitch", "MC_FinalityRoom"]
 not_proved = """A proof ranks each request's progress through every other request's and the \
-environment's steps by ENABLED over the whole model and states room as an assumption; the design \
-configurations are not searched for it, since liveness checking admits no symmetry."""
+environment's steps by ENABLED over the whole model; the design configurations are not searched \
+for it, since liveness checking admits no symmetry."""
 
 [[property]]
 id = "D9"

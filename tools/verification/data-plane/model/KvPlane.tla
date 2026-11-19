@@ -358,9 +358,14 @@ Compute(q) ==
 (* (`Kv::handoff_requests`), one its cache holds into a private page whose  *)
 (* commit leaves the cached page the key's (R4) and which is freed at the   *)
 (* request's end, a copy wasted and no fault. A reserved page holds         *)
-(* whatever it held before until the handoff fills it.                      *)
+(* whatever it held before until the handoff fills it. The decode           *)
+(* reserves only once the prefill has computed: the continuation that       *)
+(* reserves is submitted with the prefill's lend, which is made once the    *)
+(* prompt is computed, and its import takes its pages all at once or none   *)
+(* (`Request::Import`). The hazard ReserveFirst reserves before.           *)
 Reserve(q) ==
     /\ phase[q] = "routed"
+    /\ pstate[q] # "none" \/ "ReserveFirst" \in Hazards
     /\ \A i \in Items : fill[q][i] = NONE
     /\ LET r == rd[q]
            s == ds[q]
@@ -394,8 +399,10 @@ Reserve(q) ==
 (* handoff in the design. A handoff names the root of the prefill's pages; *)
 (* when the decode's seed differs (an epoch switch between the two         *)
 (* replicas' convergences), the decode refuses the prefill's pages and     *)
-(* computes them itself, while a pull, by keys of its own seed, stays. A   *)
-(* page to be read is leased by the prefill.                               *)
+(* computes them itself, while a pull, by keys of its own seed, stays; so  *)
+(* it does when the prefill's lease passed before the handoff (`Release`): *)
+(* the import finds no standing lend. A page to be read is leased by the   *)
+(* prefill.                                                                 *)
 Paths == {"push", "read", "pull_host", "pull_store"}
 TailPaths == IF "KeyedTail" \in Hazards THEN Paths \cup {"compute"} ELSE {"push", "read", "compute"}
 
@@ -409,11 +416,11 @@ Found(q, path) ==
 
 Choose(q) ==
     /\ phase[q] = "routed"
-    /\ pstate[q] = "computed"
+    /\ pstate[q] # "none"
     /\ \E i \in Items : fill[q][i] # NONE
     /\ \E full \in Paths, tail \in TailPaths :
         /\ Found(q, full)
-        /\ LET refused == ps[q] # ds[q] /\ "SeedBlind" \notin Hazards
+        /\ LET refused == (ps[q] # ds[q] /\ "SeedBlind" \notin Hazards) \/ pstate[q] = "released"
                path(i) == IF i \in Full[q] THEN full ELSE tail
                way(i) == IF fill[q][i] # "wait" THEN via[q][i]
                          ELSE IF refused /\ path(i) \in {"push", "read"} THEN "compute"
@@ -603,18 +610,25 @@ Finish(q) ==
     /\ UNCHANGED <<content, lease, tiers, known, env, rp, rd, ps, ds, pstate, pf, df, via, fill,
                    flight, misread>>
 
-(* The prefill releases its pages once the handoff is chosen, every push   *)
-(* the handoff chose has ended (the request ended, or each pushed item is   *)
-(* delivered or refused) and no lease holds them: a read's acknowledgement  *)
-(* or the lease's expiry ends a lease. EarlyRelease releases with leases    *)
-(* held.                                                                    *)
+(* The prefill releases its pages once every push the handoff chose has    *)
+(* ended (the request ended, or each pushed item is delivered or refused)  *)
+(* and no lease holds them: a read's acknowledgement or the lease's expiry *)
+(* ends a lease. The prefill holds its pages under the lend's lease, on    *)
+(* every path (`Request::Lend`): the lease passes at any time, the clock   *)
+(* abstracted, so the prefill may release before the handoff is chosen,    *)
+(* and the decode then computes what a push or a read would have carried.  *)
+(* A copy already started keeps what it reads until it ends (R9). In the   *)
+(* code the handoff's choice and the start of its copies are one import,   *)
+(* so a push chosen and not yet started holds the pages here as a started  *)
+(* one does. EarlyRelease releases with leases held; UnleasedHold holds    *)
+(* the pages until the handoff is chosen, with no lease.                   *)
 Pushing(q) ==
     \/ \E t \in xfers : t.kind = "push" /\ t.q = q
     \/ phase[q] = "handoff" /\ \E i \in ItemsOf(q) : via[q][i] = "push" /\ fill[q][i] = "wait"
 
 Release(q) ==
     /\ pstate[q] = "computed"
-    /\ phase[q] \in {"handoff", "decode", "done"}
+    /\ phase[q] \in {"handoff", "decode", "done"} \/ "UnleasedHold" \notin Hazards
     /\ ~Pushing(q)
     /\ "EarlyRelease" \in Hazards \/ \A f \in Frames : q \notin lease[f]
     /\ LET r == rp[q]

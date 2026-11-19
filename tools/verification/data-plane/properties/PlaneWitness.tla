@@ -44,6 +44,12 @@ NoStatePush == ~\E q \in Requests : Decoded(q, "state", "push") /\ fill[q]["stat
 NoStateRead == ~\E q \in Requests : Decoded(q, "state", "read") /\ fill[q]["state"] = "ok"
 NoStateComputed == ~\E q \in Requests : Decoded(q, "state", "compute") /\ fill[q]["state"] = "redone"
 
+(* A handoff chosen after the prefill's lease passed decodes: the decode     *)
+(* computed the full pages a push or a read would have carried, between     *)
+(* replicas of one seed.                                                    *)
+NoLapsedHold ==
+    ~\E q \in Requests : phase[q] = "decode" /\ ps[q] = ds[q] /\ \E i \in Full[q] : via[q][i] = "compute"
+
 (* A push the transport failed is computed by the decode.                   *)
 NoFailedPush == ~\E q \in Requests : \E i \in Items : Decoded(q, i, "push") /\ fill[q][i] = "redone"
 =============================================================================

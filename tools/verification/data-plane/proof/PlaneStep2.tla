@@ -15,14 +15,15 @@ THEOREM StepChoose ==
   <1>0. TypeInv
     BY DEF IndInv
   <1> USE <1>0 DEF TypeInv
-  <1>1. /\ phase[q] = "routed" /\ pstate[q] = "computed" /\ \E i \in Items : fill[q][i] # NONE
+  <1>1. /\ phase[q] = "routed" /\ pstate[q] \in {"computed", "released"}
+        /\ \E i \in Items : fill[q][i] # NONE
         /\ phase' = [phase EXCEPT ![q] = "handoff"]
         /\ UNCHANGED <<content, fkey, owner, pins, hkey, hcontent, store, dir, seen, role, seed, switches>>
         /\ UNCHANGED <<rp, rd, ps, ds, pstate, pf, df, xfers, moves, nmoves, misread>>
     BY DEF Choose, tiers, known, env, flight
   <1>2. PICK full \in Paths, tail \in TailPaths :
           /\ Found(q, full)
-          /\ LET refused == ps[q] # ds[q] /\ "SeedBlind" \notin Hazards
+          /\ LET refused == (ps[q] # ds[q] /\ "SeedBlind" \notin Hazards) \/ pstate[q] = "released"
                  path(i) == IF i \in Full[q] THEN full ELSE tail
                  way(i) == IF fill[q][i] # "wait" THEN via[q][i]
                            ELSE IF refused /\ path(i) \in {"push", "read"} THEN "compute"
@@ -34,7 +35,7 @@ THEOREM StepChoose ==
                               THEN "miss" ELSE fill[q][i]]]
                 /\ lease' = [f \in Frames |-> IF f \in leased THEN lease[f] \cup {q} ELSE lease[f]]
     BY DEF Choose
-  <1> DEFINE refused == ps[q] # ds[q] /\ "SeedBlind" \notin Hazards
+  <1> DEFINE refused == (ps[q] # ds[q] /\ "SeedBlind" \notin Hazards) \/ pstate[q] = "released"
              path(i) == IF i \in Full[q] THEN full ELSE tail
              way(i) == IF fill[q][i] # "wait" THEN via[q][i]
                        ELSE IF refused /\ path(i) \in {"push", "read"} THEN "compute"
@@ -56,15 +57,19 @@ THEOREM StepChoose ==
           /\ fill[q][i] = "ok" <=> via[q][i] = "hit"
           /\ fill[q][i] = "wait" => via[q][i] = NONE
     BY <1>1, <1>4, <1>5 DEF DecodeOf, NONE
+  (* A push or a read is chosen only from a prefill that holds its pages:   *)
+  (* one whose lease passed is refused, as one of another seed is.          *)
   <1>7. \A i \in ItemsOf(q) :
           /\ way(i) \in Ways
           /\ way(i) = "hit" <=> fill[q][i] = "ok"
           /\ way(i) \in {"push", "read"} => ps[q] = ds[q]
+          /\ way(i) \in {"push", "read"} => pstate[q] = "computed"
           /\ way(i) \in {"pull_host", "pull_store"} => i \in Full[q]
     <2> SUFFICES ASSUME NEW i \in ItemsOf(q)
                  PROVE  /\ way(i) \in Ways
                         /\ way(i) = "hit" <=> fill[q][i] = "ok"
                         /\ way(i) \in {"push", "read"} => ps[q] = ds[q]
+                        /\ way(i) \in {"push", "read"} => pstate[q] = "computed"
                         /\ way(i) \in {"pull_host", "pull_store"} => i \in Full[q]
       OBVIOUS
     <2>1. TailPaths = {"push", "read", "compute"}
@@ -73,8 +78,12 @@ THEOREM StepChoose ==
       BY <2>1 DEF path
     <2>3. i \in Unkeyed => path(i) \in {"push", "read", "compute"}
       BY <2>1, <1>4 DEF path
+    <2>4. way(i) \in {"push", "read"} => fill[q][i] = "wait" /\ ~refused
+      BY <1>6 DEF way, NONE
+    <2>5. way(i) \in {"push", "read"} => pstate[q] = "computed"
+      BY <2>4, <1>1 DEF refused
     <2> QED
-      BY <1>6, <2>2, <2>3, <1>4 DEF way, refused, Paths, Ways, NONE
+      BY <1>6, <2>2, <2>3, <2>5, <1>4 DEF way, refused, Paths, Ways, NONE
   <1>8. /\ \A i \in Items : via'[q][i] = IF i \in ItemsOf(q) THEN way(i) ELSE NONE
         /\ \A i \in Items : fill'[q][i] = IF i \in ItemsOf(q) /\ fill[q][i] = "wait" /\ way(i) = "compute"
                                           THEN "miss" ELSE fill[q][i]
@@ -85,6 +94,8 @@ THEOREM StepChoose ==
     BY <1>3
   <1>10. \A f \in leased : \E i \in ItemsOf(q) : pf[q][i] = f
     BY DEF leased
+  <1>22. leased # {} => pstate[q] = "computed"
+    BY <1>7 DEF leased
   <1>11. \A t \in xfers : t.q # q
     BY <1>1 DEF IndInv, CopyInv, CopyOk
   <1>12. TypeInv'
@@ -233,7 +244,7 @@ THEOREM StepChoose ==
       <3>1. x = q /\ f \in leased
         BY <2>2, <1>9
       <3> QED
-        BY <3>1, <1>10, <1>1
+        BY <3>1, <1>10, <1>22
     <2> QED
       BY <2>1, <2>2
   <1>19. MoveInv' /\ KeyInv' /\ Faithful'

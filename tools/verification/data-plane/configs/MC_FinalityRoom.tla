@@ -2,8 +2,10 @@
 (* Two requests of two prefixes, full pages alone, on two replicas that    *)
 (* both take prefills and decodes, one device page each: a request's       *)
 (* prefill can hold the only page of the other's decode replica. Under the  *)
-(* fairness of PlaneFinality, with no symmetry: D8 holds only if a request  *)
-(* finds room for its pages, which the data plane does not provide.         *)
+(* fairness of PlaneFinality, with no symmetry: D8 holds since the decode   *)
+(* reserves only after the prefill computed and the prefill's hold passes   *)
+(* with the lend's lease; with ReserveFirst or UnleasedHold switched on,    *)
+(* the two requests wait on each other forever.                             *)
 EXTENDS PlaneFinality, PlaneInductive, TLC
 
 CONSTANTS r1, r2, n1, n2, d1, d2, q1, q2, f1, a, b, s1, x1, l1
