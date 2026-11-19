@@ -550,21 +550,34 @@ fn take_out(ranges: &mut Vec<(u64, u64)>, offset: u64, bytes: u64) -> bool {
 /// engine with a parked standby has (a session per engine). A session is
 /// named when it opens and keeps its name until it closes, so a standby's
 /// session keeps its name when the serving engine's session closes and the
-/// standby takes over. A session never named, as the enumeration's, is
-/// `e<epoch>`.
-#[derive(Default)]
+/// standby takes over. A session never named is `e<epoch>`. A closed
+/// session's name stays with its client until the client opens a session
+/// again, so that what outlives the session (an import's task, R9) is named
+/// by the session it was the owner's in.
+#[derive(Clone, Default)]
 pub(crate) struct SessionNames {
     names: BTreeMap<ClientId, String>,
+    /// The names of closed sessions, by client.
+    closed: BTreeMap<ClientId, String>,
     /// Per engine epoch, the sessions of it named so far.
     opened: BTreeMap<u64, u32>,
 }
 
 impl SessionNames {
     /// Names the sessions `pool` has open that have no name yet, in the
-    /// order of their clients, and forgets those of closed sessions.
+    /// order of their clients, and sets aside those of closed sessions.
     pub(crate) fn update(&mut self, pool: &BufferPool) {
-        self.names
-            .retain(|client, _| pool.sessions.contains_key(client));
+        let closing: Vec<ClientId> = self
+            .names
+            .keys()
+            .filter(|client| !pool.sessions.contains_key(client))
+            .copied()
+            .collect();
+        for client in closing {
+            if let Some(name) = self.names.remove(&client) {
+                self.closed.insert(client, name);
+            }
+        }
         let mut open: Vec<(ClientId, u64)> = pool
             .sessions
             .iter()
@@ -575,6 +588,7 @@ impl SessionNames {
             if self.names.contains_key(&client) {
                 continue;
             }
+            self.closed.remove(&client);
             let count = self.opened.entry(epoch).or_insert(0);
             *count += 1;
             let name = match *count {
@@ -585,10 +599,15 @@ impl SessionNames {
         }
     }
 
-    /// The name of a client's session; `e?` for a client with no session open.
+    /// The name of a client's session: its open session's, else its last
+    /// closed session's; `e?` for a client that never had one named.
     fn of(&self, pool: &BufferPool, client: ClientId) -> String {
         match pool.sessions.get(&client) {
-            None => "e?".to_owned(),
+            None => self
+                .closed
+                .get(&client)
+                .cloned()
+                .unwrap_or_else(|| "e?".to_owned()),
             Some(epoch) => self
                 .names
                 .get(&client)

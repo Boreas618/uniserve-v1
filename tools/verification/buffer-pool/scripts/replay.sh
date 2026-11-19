@@ -4,11 +4,12 @@
 # state `buffer_pool_trace = TRACE_DIR`) is replayed on a new Rust buffer pool
 # (`buffer-pool-verify replay`), with
 # every completion checked against the run's and the pool's check() run after
-# every input (a difference or an inconsistency fails), and every transition
-# between the states the pool passes through is checked against the design
-# model's steps from its recorded state, on the parts of the pool it touches
-# (steps.py, KvTrace.tla), $REPLAY_JOBS (default 32) scans and TLC runs at
-# once. Prints one verdict line (ok, FAIL, or INCONCLUSIVE when a TLC run
+# every input (a difference or an inconsistency fails), and the trace is
+# checked as one behaviour of the design model: the state it starts from is
+# an initial state of the model, every state is reached from the one before
+# it, and every transition is a path of the model's steps, on the parts of
+# the pool it touches (steps.py --behaviour, KvTrace.tla); a step outside the
+# model fails it. $REPLAY_JOBS (default 32) scans and TLC runs at once. Prints one verdict line (ok, FAIL, or INCONCLUSIVE when a TLC run
 # stopped before its search was complete) and exits non-zero unless ok.
 #   replay.sh TRACE_DIR
 # The replay's states and TLC's runs are kept in $REPLAY_WORK (default: a
@@ -33,7 +34,7 @@ failed=0
 model=""
 for steps in "$work"/states/*.steps; do
     name=$(basename "$steps" .steps)
-    result=$(python3 "$here/steps.py" --jobs "${REPLAY_JOBS:-32}" "$steps" "$work/$name") || status=1
+    result=$(python3 "$here/steps.py" --jobs "${REPLAY_JOBS:-32}" --behaviour "$steps" "$work/$name") || status=1
     # A TLC run that stopped before its search was complete settles nothing.
     case "$result" in INCONCLUSIVE*) ;; ok*) ;; *) failed=1 ;; esac
     model="$model $(echo "$result" | sed -E 's/^(ok|FAIL|INCONCLUSIVE) +//')"

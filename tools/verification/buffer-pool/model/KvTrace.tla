@@ -324,11 +324,19 @@ ArriveAs(q) ==
 \* The index of the first position from the `i`-th of `order` that owner
 \* o's table has empty, or 0: one pass over a request's positions, which
 \* may be hundreds.
-RECURSIVE FirstEmpty(_, _, _)
+RECURSIVE FirstEmpty(_, _, _), FirstToLoad(_, _, _)
 FirstEmpty(o, order, i) ==
     IF i > Len(order) THEN 0
     ELSE IF table[o][order[i]] = Empty THEN i
     ELSE FirstEmpty(o, order, i + 1)
+
+\* The index of the first position from the `i`-th of `order` that owner `o`
+\* has empty and no copy fills, or 0: the next position a load of several
+\* keys fills, each with the key of its index.
+FirstToLoad(o, order, i) ==
+    IF i > Len(order) THEN 0
+    ELSE IF table[o][order[i]] = Empty /\ ~CopyFor(o, order[i]) THEN i
+    ELSE FirstToLoad(o, order, i + 1)
 
 \* The index of the first key from the `i`-th of `keys` that no host block
 \* and no prefetch holds, or 0: the next key a prefetch of several brings.
@@ -362,7 +370,14 @@ Step(in) ==
             /\ Pin(o, in.order[i], in.korder[i])
             /\ UNCHANGED rare
     \/ "Clone" \in in.acts /\ \E o \in in.os, q \in in.ps, y \in in.ks : Clone(o, q, y) /\ UNCHANGED rare
-    \/ "Load" \in in.acts /\ \E o \in in.os, q \in in.ps, y \in in.ks : Load(o, q, y) /\ UNCHANGED rare
+    \* A load of several keys fills its positions in order, each from its key's
+    \* host block, as one `Load` per key: the Rust buffer pool's copies of one
+    \* load are one per key.
+    \/ "Load" \in in.acts /\ \E o \in in.os :
+         LET i == FirstToLoad(o, in.order, 1)
+         IN /\ i > 0
+            /\ Load(o, in.order[i], in.korder[i])
+            /\ UNCHANGED rare
     \/ "Save" \in in.acts /\ \E o \in in.os, y \in in.ks : Save(o, y) /\ UNCHANGED rare
     \/ "Restore" \in in.acts /\ \E o \in in.os, y \in in.ks : Restore(o, y) /\ UNCHANGED rare
     \/ "Store" \in in.acts /\ \E g \in in.gs, y \in in.ks : Store(g, y) /\ UNCHANGED rare
