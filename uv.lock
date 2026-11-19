@@ -940,7 +940,7 @@ provides-extras = ["test", "dev", "gpu"]
 [[package]]
 name = "uniserve-kernels"
 version = "2.0.0"
-source = { editable = "crates/ops/python" }
+source = { editable = "crates/kernels/python" }
 
 [[package]]
 name = "uniserve-testing"
@@ -978,6 +978,6 @@ requires-dist = [
     { name = "tomli-w" },
     { name = "torch", marker = "extra == 'kernels'" },
     { name = "transformers" },
-    { name = "uniserve-kernels", marker = "extra == 'kernels'", editable = "crates/ops/python" },
+    { name = "uniserve-kernels", marker = "extra == 'kernels'", editable = "crates/kernels/python" },
 ]
 provides-extras = ["kernels"]

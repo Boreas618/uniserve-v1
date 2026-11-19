@@ -18,10 +18,11 @@
 //! `UNISERVE_MESSAGE`). Each header ends with the size and every field offset of each of its
 //! structures as Rust lays it out, asserted, so a declaration the C compiler lays out otherwise
 //! fails the package's build. The headers are files of the kernel-source library
-//! `uniserve_kernels` (`crates/ops/python/src/uniserve_kernels/include/`), which the Build
-//! Server's environment installs, digests into every module's identity and passes as the include
-//! directory of every native compilation. `cargo test -p kernels` regenerates them and compares
-//! them with the committed files (`kernels`' `headers`); `UPDATE_EXPECT=1` writes the new output.
+//! `uniserve_kernels` (`crates/kernels/python/src/uniserve_kernels/include/`), which the compile
+//! environment (`crates/compile/python`) installs, digests into every module's key and passes as
+//! the include directory of every native compilation. `cargo test -p kernels` regenerates them
+//! and compares them with the committed files (`kernels`' `headers`); `UPDATE_EXPECT=1` writes the
+//! new output.
 //!
 //! An enumeration a package reads, in a call field or in a definition its build compiles in, is
 //! rendered with its enumerators named `<ENUMERATION>_<VARIANT>` in capitals: the element type a

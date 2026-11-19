@@ -16,7 +16,7 @@
 // `Product` (`using Runner`, `runner()`, `rows(call)`, `counts(call)`, `run(...)`) and defines its
 // C entry as `uniserve::trtllm::routed::entry<Product>(call, stream)`.
 //
-// The build states the geometry as definitions (`uniserve_build_server.trtllm.geometry`).
+// The build states the geometry as definitions (`uniserve_compile.trtllm.geometry`).
 
 #pragma once
 

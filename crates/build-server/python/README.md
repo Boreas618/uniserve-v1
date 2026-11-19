@@ -26,7 +26,7 @@ prints what this environment compiles with, which the Build Server reads once wh
 |---|---|
 | `interpreter` | the environment's own interpreter, which runs every compilation |
 | `driver` | the SHA-256 of this package's files, read through `importlib.resources`: a module is stored under the driver it was built through, so an edited driver, pin or target description is another identity |
-| `kernels` | the kernel packages' shared sources (`uniserve_kernels`, `crates/ops/python`, which this environment installs and the packages import or include): the SHA-256 of their files, read the same way, so an edit of what a package imports or includes is another identity, and the directory of the C ABI headers the library ships (`include/`, generated from the operator crate's call structures, `ops::abi`), which every native compilation passes as an include directory |
+| `kernels` | the kernel packages' shared sources (`uniserve_kernels`, `crates/kernels/python`, which this environment installs and the packages import or include): the SHA-256 of their files, read the same way, so an edit of what a package imports or includes is another identity, and the directory of the C ABI headers the library ships (`include/`, generated from the operator crate's call structures, `ops::abi`), which every native compilation passes as an include directory |
 | `distributions` | every installed distribution and its version, through `importlib.metadata`; a module's identity carries their digest, so a relock is another identity |
 | `triton`, `cute_dsl` | the versions of the locked `triton` and `nvidia-cutlass-dsl` distributions |
 | `cuda` | the CUDA toolkit of the release the lock fixes (the release of the locked `nvidia-cuda-runtime`, such as `13.0`), through the `cudart-<release>` and `cuda-<release>` pkg-config modules NVIDIA's distribution packages register: its root, `nvcc`, include and library directories and the driver stub's directory; nvcc's version is read from the macros it predefines (`__CUDACC_VER_MAJOR__` and its siblings) |
@@ -46,7 +46,7 @@ A toolchain the host lacks is `{"missing": "<reason>"}` instead of `{"available"
 | `urllib3`, `patch-ng` | 2.8.0, 1.19.1 | the pinned sources' fetcher and its patch of a staged copy |
 | `torch` | 2.13.0 | required by FlashInfer and FlashAttention-4, and the ATen headers `frame_moments` compiles against; never imported by the Build Server itself |
 
-A package names the distributions it imports in its `[toolchain] packages`, by distribution name (`flash-attn-4`, `flashinfer-python`); their versions are this lock's, and a relock is another build identity for every module. The kernel packages' shared sources, `uniserve-kernels` (`crates/ops/python`), are a distribution of this environment too, installed from the repository.
+A package names the distributions it imports in its `[toolchain] packages`, by distribution name (`flash-attn-4`, `flashinfer-python`); their versions are this lock's, and a relock is another build identity for every module. The kernel packages' shared sources, `uniserve-kernels` (`crates/kernels/python`), are a distribution of this environment too, installed from the repository.
 
 ## How a package is compiled
 

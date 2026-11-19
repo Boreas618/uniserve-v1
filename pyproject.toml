@@ -62,7 +62,7 @@ uniserve-testing = { workspace = true }
 # Build Server's environment is a project of its own with its own lock, which
 # holds the compilers apart from the development tools.
 [tool.uv.workspace]
-members = ["crates/ops/python", "tests/support"]
+members = ["crates/kernels/python", "tests/support"]
 exclude = ["crates/build-server/python"]
 
 [tool.uv]

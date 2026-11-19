@@ -228,7 +228,7 @@ pub struct Cudnn {
     pub lib: PathBuf,
 }
 
-/// The kernel packages' shared sources (`uniserve_kernels`, `crates/ops/python`)
+/// The kernel packages' shared sources (`uniserve_kernels`, `crates/kernels/python`)
 /// as the environment installs them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

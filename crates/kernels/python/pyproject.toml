@@ -1,0 +1,34 @@
+# The shared sources of the built-in kernel package (`crates/kernels`).
+#
+# What several kernel sources of the package compile is one library, installed
+# where they are compiled: the programmatic dependent launch prologue of the
+# Triton kernels, the address arithmetic of the tensor primitives' strided
+# operands, the CuTe DSL grouped GEMM the routed experts' two products share,
+# and C++ headers native sources include (`include/`: the C ABI headers
+# generated from the operators' call structures by the package's `headers`
+# check, the CuTe DSL modules' entry support and the trtllm-gen modules'
+# cubin loader). A source imports it as it imports Triton (`from
+# uniserve_kernels import dependent_launch`), or includes its headers from the
+# include path every native compilation is given, so no source reaches
+# outside its package and none carries a copy.
+#
+# The compile environment (`crates/compile/python`) installs it from this
+# directory, and its toolchain description digests its files into every
+# module's key, so an edit is another key.
+[project]
+name = "uniserve-kernels"
+version = "2.0.0"
+description = "The shared sources of UniServe's built-in kernel package"
+requires-python = ">=3.11"
+# The sources are Triton's and the CuTe DSL's, and the grouped GEMM calls
+# FlashInfer's; the environment that compiles them (the compile environment)
+# locks those distributions.
+dependencies = []
+
+[build-system]
+requires = ["uv_build>=0.12,<0.13"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "uniserve_kernels"
+module-root = "src"
