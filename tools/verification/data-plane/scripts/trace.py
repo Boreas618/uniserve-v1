@@ -314,6 +314,8 @@ class Composer:
         self.nmoves = 0
         self.lease = collections.defaultdict(set)
         self.xfers = set()
+        # The requests whose continuation left before it decoded (`abort`).
+        self.gone = set()
         self.misread = set()
         self.observed = self.observe()
         self.steps = []         # (label, action, state)
@@ -497,6 +499,13 @@ class Composer:
             request = self.by_decode.get((host, name))
             if value is None and request is not None and self.phase[request.name] == "decode":
                 self.finish(request, label)
+            elif value is None and request is not None and self.phase[request.name] in ("routed", "handoff"):
+                # The continuation left before it decoded (a drain migrated it): the request
+                # ends as the model's `Abort`, once no copy writes its pages, since an
+                # import's task keeps its blocks until it ends (R9).
+                self.gone.add(request.name)
+                if not any(t.get("q") == request.name for t in self.xfers):
+                    self.abort(request, label)
         self.host_copies(label)
         # What else the pools state now: one more transition, if anything changed.
         self.step(label, None)
@@ -658,6 +667,9 @@ class Composer:
                     self.content[self.df[q][item]] = self.want(request, item)
                     self.fill[q][item] = "redone"
                     self.step(f"{label} (recompute {item})", ("Recompute", q, item), set())
+            if q in self.gone:
+                self.abort(request, label)
+                continue
             if all(self.fill[q].get(item) in ("ok", "redone") for item in request.items):
                 for item in request.items:
                     if not self.holds(self.df[q][item], self.want(request, item)):
@@ -680,6 +692,11 @@ class Composer:
         q = request.name
         self.phase[q] = "done"
         self.step(f"{label} (finish)", ("Finish", q), None)
+
+    def abort(self, request, label):
+        q = request.name
+        self.phase[q] = "done"
+        self.step(f"{label} (abort)", ("Abort", q), None)
 
 
 # ---------------------------------------------------------------------------
