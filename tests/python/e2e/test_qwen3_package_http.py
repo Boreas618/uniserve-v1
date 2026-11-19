@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from uniserve_testing import chat
+from uniserve_testing import chat, client
 from uniserve_testing.assets import CHECKPOINTS
 from uniserve_testing.deployments import Deployments
 
@@ -188,6 +188,19 @@ def test_the_qwen3_package_answers_as_the_native_family(
     )
 
 
+def _sequence(split: dict[str, Any]) -> dict[str, Any]:
+    """The options of one worker group of two GPUs whose model block is
+    split along its sequence as `split` states (``sequence_parallel``).
+    """  # noqa: D205
+    group = {
+        "id": "model",
+        "ranks": ["cuda:0", "cuda:1"],
+        "blocks": {"model": {"ranks": [0, 1], "sequence_parallel": split}},
+        "queue_depth": 2,
+    }
+    return client.layout([group])
+
+
 # The parallel shapes of two GPUs the native family serves Qwen3-30B-A3B in,
 # as deployment options.
 SPLITS = {
@@ -199,16 +212,10 @@ SPLITS = {
     # A Ulysses sequence split of two members: each holds half of a batch's
     # rows and attends half of the heads of every row, reaching them by
     # gathering the members' rows or by exchanging their projections.
-    "sequence-gather": {
-        "sequence_parallel": {"kind": "ulysses", "ulysses_degree": 2}
-    },
-    "sequence-exchange": {
-        "sequence_parallel": {
-            "kind": "ulysses",
-            "ulysses_degree": 2,
-            "projection": "exchange",
-        }
-    },
+    "sequence-gather": _sequence({"kind": "ulysses", "ulysses_degree": 2}),
+    "sequence-exchange": _sequence(
+        {"kind": "ulysses", "ulysses_degree": 2, "projection": "exchange"}
+    ),
 }
 
 
