@@ -3,7 +3,8 @@
 //! A deployment runs this executable as its processes: a node's daemon (`serve`), the engine
 //! process of each node and epoch (`engine`, [`engine::command`]), which the daemon starts from
 //! its own image, and the deployment's servers `storage-server` and `build-server`, whose commands
-//! are their crates' own. A daemon that moves to a new image therefore starts its next engines
+//! are their crates' own. `compile` builds a deployment's read-only module root ahead of serving by
+//! running its start. A daemon that moves to a new image therefore starts its next engines
 //! from that image: what makes an engine of another build run is that the daemon's image changed.
 //!
 //! `main` parses the command line and runs its command. `serve` installs tracing and builds the
@@ -16,6 +17,7 @@
 //! command that starts threads takes them from here.
 
 mod cli;
+mod compile;
 mod serve;
 
 use anyhow::{Context, Result};
@@ -77,6 +79,7 @@ fn main() -> Result<std::process::ExitCode> {
     let cli = <Cli as clap::Parser>::parse();
     match cli.command {
         Command::Serve(args) => serve::run(*args, &cli.log),
+        Command::Compile(args) => compile::run(*args, &cli.log),
         Command::Engine(args) => {
             engine::command::run(&args, &cli.log.levels()).map(|()| std::process::ExitCode::SUCCESS)
         }

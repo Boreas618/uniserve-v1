@@ -2,6 +2,7 @@
 //!
 //! One executable runs every UniServe process, each as a command. The public
 //! commands are `serve` (a node's daemon, and on the leader the application),
+//! `compile` (a read-only module root built for a package ahead of serving),
 //! `storage-server` (a deployment's Storage Server on a node) and `build-server`
 //! (a deployment's Build Server on a node); their commands are their crates' own
 //! (`storage_server::command`, `build_server::command`). `engine` (a node's
@@ -63,6 +64,12 @@ pub(crate) enum Command {
     /// deployment's update: on trial while it runs, committed at its normal end, rolled back
     /// when it is interrupted.
     Serve(Box<ServeArgs>),
+    /// Build ROOT, a read-only module root for the package at ADDRESS: start its deployment on
+    /// this node as `serve` does, with ROOT as the compile cache's only root, and end it once it
+    /// serves. ROOT then holds every module the deployment's start loads and the toolchain
+    /// identity they were compiled with; a release ships it, and a deployment names it in
+    /// `compile_config.read_only_roots`.
+    Compile(Box<CompileArgs>),
     /// A node's main process for one epoch, which the node's daemon starts from its own image
     /// with the launch and the lifeline it passes (`proto::ENGINE_COMMAND`).
     #[command(hide = true)]
@@ -93,6 +100,17 @@ pub(crate) struct ServeArgs {
     /// one, whose deployment this image goes on with (`daemon::exec`).
     #[arg(long = daemon::exec::OPTION, hide = true, value_name = "FD")]
     pub exec: Option<i32>,
+}
+
+/// `uniserve compile`'s arguments.
+#[derive(Debug, Args)]
+pub(crate) struct CompileArgs {
+    /// The package, addressed as `serve` addresses it.
+    #[arg(value_name = "ADDRESS")]
+    pub address: String,
+    /// The module root to build: created when missing, extended when it holds modules.
+    #[arg(value_name = "ROOT")]
+    pub root: std::path::PathBuf,
 }
 
 #[cfg(test)]
@@ -160,10 +178,12 @@ mod tests {
                 vec!["uniserve", "build-server", "list", "--deployment", "qwen3"],
                 "build-server",
             ),
+            (vec!["uniserve", "compile", "qwen3", "modules"], "compile"),
         ] {
             let cli = Cli::try_parse_from(args).expect("parses");
             let name = match cli.command {
                 Command::Serve(_) => "serve",
+                Command::Compile(_) => "compile",
                 Command::Engine(_) => "engine",
                 Command::StorageServer(_) => "storage-server",
                 Command::BuildServer(_) => "build-server",
