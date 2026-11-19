@@ -7,9 +7,10 @@
 // A CuTe DSL package's entry unit (`src/entry.cpp`) includes the header the
 // export generates (`<name>.h`, which declares the module handle, its loader and
 // the launcher), its operator's call structure and then this header, which the
-// Build Server's CuTe DSL driver puts on the include path from the kernel
-// packages' shared sources (`uniserve_kernels`). Everything here has internal
-// linkage: each module is one translation unit and exports only its C entries.
+// compile environment's CuTe DSL driver puts on the include path from the
+// built-in kernel package's shared sources (`uniserve_kernels`). Everything
+// here has internal linkage: each module is one translation unit and exports
+// only its C entries.
 
 #pragma once
 

@@ -4,7 +4,7 @@
 //! A header is cbindgen's rendering of the crate source that defines one operator interface's
 //! items, restricted to those items and named as the packages' sources name them, followed by the
 //! size and every field offset of each structure as Rust lays it out ([`Layout`]), asserted. The
-//! committed files (`crates/ops/python/src/uniserve_kernels/include/`) are compared with the
+//! committed files (`python/src/uniserve_kernels/include/` of this crate) are compared with the
 //! output; `UPDATE_EXPECT=1 cargo test -p kernels headers` writes it there, which is the only way
 //! the files change.
 //!
@@ -28,7 +28,7 @@ macro_rules! committed {
     ($name:literal) => {
         expect_file![concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../ops/python/src/uniserve_kernels/include/",
+            "/python/src/uniserve_kernels/include/",
             $name
         )]
     };

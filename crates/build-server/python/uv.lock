@@ -902,7 +902,7 @@ requires-dist = [
     { name = "nvidia-cutlass-dsl", extras = ["cu13"], specifier = "==4.6.2" },
     { name = "patch-ng", specifier = "==1.19.1" },
     { name = "triton", specifier = "==3.7.1" },
-    { name = "uniserve-kernels", editable = "../../ops/python" },
+    { name = "uniserve-kernels", editable = "../../kernels/python" },
     { name = "urllib3", specifier = "==2.8.0" },
 ]
 
@@ -912,7 +912,7 @@ test = [{ name = "pytest", specifier = "==9.1.1" }]
 [[package]]
 name = "uniserve-kernels"
 version = "2.0.0"
-source = { editable = "../../ops/python" }
+source = { editable = "../../kernels/python" }
 
 [[package]]
 name = "urllib3"

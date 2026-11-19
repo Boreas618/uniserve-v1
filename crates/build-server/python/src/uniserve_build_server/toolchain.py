@@ -14,8 +14,8 @@ Every entry is resolved through a declared mechanism, never by guessing a path:
   through :mod:`importlib.resources`: a module is stored under the driver it
   was built through, so an edited driver or pin is another identity;
 - the kernel packages' shared sources (the ``uniserve_kernels`` library of
-  ``crates/ops/python``, which the packages import and compile against) as the
-  digest of their files, read the same way, so an edit of what a package
+  ``crates/kernels/python``, which the packages import and compile against) as
+  the digest of their files, read the same way, so an edit of what a package
   imports or includes is another identity too, and as the directory of the C
   ABI headers the library ships, which every native compilation includes;
 - the CUDA toolkit of the release this environment's lock fixes (the release
@@ -410,7 +410,7 @@ def kernels() -> dict[str, Any]:
         )
     except ModuleNotFoundError:
         return missing(
-            f"this environment has no {KERNELS} library (crates/ops/python)"
+            f"this environment has no {KERNELS} library (crates/kernels/python)"
         )
 
 
