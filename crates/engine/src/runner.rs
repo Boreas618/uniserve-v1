@@ -341,6 +341,19 @@ pub trait Runner: Forward {
         Err(crate::worker::Error::State("the runner prepares no shape"))
     }
 
+    /// A forward of the serving shape that computes with the model of the prepared shape, over
+    /// `graphs`: what an update's paired forward runs on a batch the serving shape computed, so
+    /// both sides' functions read the same inputs (`specs/design.md` §5.4). `None` while no shape
+    /// of another model is prepared.
+    ///
+    /// # Errors
+    ///
+    /// What allocating the instance's own tensors fails with.
+    fn compared(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
+        let _ = graphs;
+        Ok(None)
+    }
+
     /// Switches to the shape generation `number` prepared, whole: the runner serves it from its
     /// next step on, its graphs counting what the serving graphs counted
     /// ([`Graphs::take_over`]), and keeps the shape that served until the generation commits or

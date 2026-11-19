@@ -77,7 +77,7 @@
 mod capture;
 mod input_buffer;
 mod load;
-mod shadow;
+pub(crate) mod shadow;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1728,6 +1728,74 @@ impl Graphs {
         outputs?;
 
         Shadow::finish(&pairing, &mut self.state.borrow_mut().uncompared)
+    }
+
+    /// Runs the step [`Graphs::prepare_inputs`] prepared for `bucket` as a paired forward of
+    /// the functions `functions` compares: `forward`, the serving shape computing with the
+    /// prepared model, runs eagerly under the generation being prepared, and each call of a
+    /// changed function is computed by both sides over the same inputs, the reference writing the
+    /// tensors the forward goes on with ([`ops::comparison`]). Returns what the calls showed.
+    ///
+    /// # Errors
+    ///
+    /// When no generation is being prepared, no step was prepared for `bucket`, these graphs
+    /// hold no device, the forward fails, or a call differs beyond the comparison's tolerance.
+    pub(crate) fn compare(
+        &self,
+        forward: &dyn Forward,
+        bucket: &Bucket,
+        (changed, tolerance): (&[String], f32),
+    ) -> Result<Option<Vec<shadow::Compared>>> {
+        let slot = match self.take_step(bucket)? {
+            Prepared::Inputs(_, slot, _) => slot,
+            Prepared::Unpaired(_, reason) => {
+                self.state
+                    .borrow_mut()
+                    .uncompared
+                    .push(format!("the changed functions in bucket {bucket}: {reason}"));
+                return Ok(None);
+            }
+        };
+        let cuda = self.cuda()?;
+        let (serving, next, functions) = {
+            let state = self.state.borrow();
+            let Update::Preparing { next, .. } = &state.update else {
+                return Err(Error::State("no generation is being prepared"));
+            };
+            let shadow = state
+                .shadow
+                .as_ref()
+                .ok_or(Error::State("the graphs were given no shadow region"))?;
+            let functions = shadow.functions(changed.to_vec(), tolerance);
+            (Arc::clone(&state.serving), Arc::clone(next), functions)
+        };
+
+        self.with_buffer(|buffer| {
+            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), self.inputs, &[])
+        })?;
+        self.lend_values(&cuda.launching, slot)?;
+
+        // A paired forward runs a batch the runner served already, so it counts no expert's
+        // tokens again.
+        let load = cuda.launching.expert_load();
+        cuda.launching.set_expert_load(None);
+        cuda.launching.set_kernels(next);
+        cuda.launching.set_comparison(Some(
+            Arc::clone(&functions) as Arc<dyn ops::comparison::Comparison>
+        ));
+        cuda.launching.reset();
+        let outputs = {
+            let _guard = cuda.launching.enter();
+            forward.forward(bucket)
+        };
+        cuda.launching.set_comparison(None);
+        cuda.launching.set_kernels(serving);
+        cuda.launching.set_expert_load(load);
+
+        self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
+        cuda.done.record(&cuda.stream)?;
+        outputs?;
+        Ok(Some(functions.take()))
     }
 
     /// The pairs the paired forwards of the generation being prepared could not compare, each

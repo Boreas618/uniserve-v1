@@ -72,6 +72,9 @@ pub(crate) struct State {
     pub(crate) reached: Option<Vec<compile::Key>>,
     /// Where launches are offered first, when execution routes some of them itself.
     pub(crate) route: Option<Arc<dyn Route + Send + Sync>>,
+    /// The comparison of an update's two sides a paired forward computes under
+    /// ([`crate::comparison`]).
+    pub(crate) comparison: Option<Arc<dyn crate::comparison::Comparison>>,
     /// The communicator collectives are issued through: the group of the axis the forward
     /// addresses ([`crate::collective::along`]), the first axis outside any.
     pub(crate) group: Option<Arc<Group>>,
@@ -421,6 +424,12 @@ impl Context {
         self.state().route = route;
     }
 
+    /// The comparison of an update's two sides the forwards under this context compute, or
+    /// `None` outside a paired forward ([`crate::comparison`]).
+    pub fn set_comparison(&self, comparison: Option<Arc<dyn crate::comparison::Comparison>>) {
+        self.state().comparison = comparison;
+    }
+
     /// The group of a partitioned forward: this rank is member `rank` of `ranks`, and its
     /// collectives are issued through `group`. `ranks == 0` states an unpartitioned forward.
     ///
@@ -607,6 +616,7 @@ impl State {
             kernels,
             reached: None,
             route: None,
+            comparison: None,
             group: None,
             split: None,
             axes: Vec::new(),

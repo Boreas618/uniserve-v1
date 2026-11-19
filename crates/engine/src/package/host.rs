@@ -81,6 +81,15 @@ pub(crate) struct TensorHost {
     /// a new instance of its module, after a trap ended the one before, maps the same device
     /// memory and reads nothing again ([`TensorHost::reopened`]).
     opened: HashMap<String, Tensor>,
+    /// Whether the call in progress is the model's `open`, in which the model's tensors are
+    /// made: a computation there is one the load does once, never a launch.
+    opening: bool,
+    /// The checkpoint tensor each handle of the `open` in progress names, by handle: the
+    /// tensor read, and a view or a load of it. A cast of one is a conversion at load.
+    read: HashMap<u32, String>,
+    /// The host values the `open` in progress moved to the device, each published as a
+    /// constant named by its place in that order, which an `open` again repeats.
+    constants: usize,
     /// The base's kernels the call in progress launched: whether a forward that trapped left
     /// work on the stream.
     pub(crate) launched: u64,
@@ -96,6 +105,12 @@ pub(crate) struct TensorHost {
     /// each context lies in it ([`TensorHost::lend_step`]).
     state: Option<*const RecurrentState>,
     overwritten: Vec<Overwritten>,
+    /// The modules the package's kernels asked for (`Host::module`), by the handle each was
+    /// answered with: a launch names one of them.
+    modules: Vec<ops::compute::Module>,
+    /// The tensors a compared call writes, held while the candidate writes their twins through
+    /// the same handles (`Host::lend`).
+    lent: Vec<(u32, Tensor)>,
 }
 
 /// Where one overwritten context lies in the recurrent state a forward is lent: the handle of
@@ -161,6 +176,9 @@ impl TensorHost {
             root,
             loader: None,
             opened: HashMap::new(),
+            opening: false,
+            read: HashMap::new(),
+            constants: 0,
             launched: 0,
             batch: None,
             cache: None,
@@ -168,6 +186,8 @@ impl TensorHost {
             requests: Vec::new(),
             state: None,
             overwritten: Vec::new(),
+            modules: Vec::new(),
+            lent: Vec::new(),
         }
     }
 
@@ -177,6 +197,7 @@ impl TensorHost {
     pub(crate) fn reopened(root: PathBuf, opened: HashMap<String, Tensor>) -> Self {
         Self {
             opened,
+            opening: true,
             ..Self::new(root)
         }
     }
@@ -208,6 +229,40 @@ impl TensorHost {
     /// `loader` outlives every call into the instance before `end_lending`.
     pub(crate) unsafe fn lend_loader(&mut self, loader: &WeightLoader<'_>) {
         self.loader = Some(std::ptr::from_ref(loader).cast());
+        self.opening = true;
+    }
+
+    /// The checkpoint tensor `name` of the `open` in progress read as `dtype`: the loader
+    /// converts its elements as it reads them, as a module that pins its representation does,
+    /// and the result is read again by an `open` in a new instance.
+    pub(crate) fn opened_as(&mut self, name: &str, dtype: DType) -> Result<Tensor, String> {
+        self.opened(format!("{name} as {dtype:?}"), |loader| {
+            read_tensor(loader, name, Some(dtype))
+        })
+    }
+
+    /// The host tensor `values` the `open` in progress moves to the device, published through
+    /// the loader as a constant of the model: the next in the order this `open` makes them.
+    pub(crate) fn opened_values(&mut self, values: &Tensor) -> Result<Tensor, String> {
+        let name = format!("constant/{}", self.constants);
+        self.constants += 1;
+
+        self.opened(name.clone(), |loader| {
+            loader
+                .root()
+                .constant_from(&name, values)
+                .map_err(|error| format!("{name}: {error}"))
+        })
+    }
+
+    /// The checkpoint tensor handle `tensor` of the `open` in progress names, if it names one.
+    pub(crate) fn read_name(&self, tensor: u32) -> Option<&String> {
+        self.read.get(&tensor)
+    }
+
+    /// Whether the call in progress is the model's `open`.
+    pub(crate) fn opening(&self) -> bool {
+        self.opening
     }
 
     /// Makes the constant that holds each expert of a routed block of `experts` experts in its
@@ -264,6 +319,9 @@ impl TensorHost {
     /// [`TensorHost::lend_requests`] lent, and every handle lent for the call that returned.
     pub(crate) fn end_lending(&mut self) {
         self.loader = None;
+        self.opening = false;
+        self.read.clear();
+        self.constants = 0;
         self.batch = None;
         self.cache = None;
         self.select = None;
@@ -353,6 +411,17 @@ impl TensorHost {
         }
     }
 
+    /// The tensor a kernel writes at `handle`: a tensor the package declared takes its storage
+    /// when a kernel writes it first.
+    fn storage(&mut self, handle: u32) -> Result<Tensor, String> {
+        if let Some(Slot::Declared { shape, dtype }) = self.tensors.get(handle) {
+            let made = ops::empty(Shape::from(shape.clone()), *dtype)
+                .map_err(|error| error.to_string())?;
+            self.bind(handle, made)?;
+        }
+        self.tensor(handle).cloned()
+    }
+
     /// Binds what a kernel computed to the tensor `handle` the package passed for it.
     pub(crate) fn bind(&mut self, handle: u32, tensor: Tensor) -> Result<(), String> {
         self.tensors
@@ -385,7 +454,11 @@ impl TensorHost {
             ("load", [Argument::Read(stored), Argument::Output]) => {
                 // The checkpoint's tensor, as its loader read it onto the device.
                 let tensor = self.tensor(*stored)?.clone();
-                Ok(vec![self.tensors.adopt(Slot::Bound(tensor))])
+                let handle = self.tensors.adopt(Slot::Bound(tensor));
+                if let Some(name) = self.read.get(stored).cloned() {
+                    self.read.insert(handle, name);
+                }
+                Ok(vec![handle])
             }
 
             (
@@ -930,9 +1003,11 @@ impl Host for TensorHost {
         mesh: &DeviceMesh,
     ) -> Result<u32, String> {
         whole(mesh)?;
-        let tensor = self.opened(name.to_owned(), |loader| read_tensor(loader, name))?;
+        let tensor = self.opened(name.to_owned(), |loader| read_tensor(loader, name, None))?;
 
-        Ok(self.tensors.adopt(Slot::Bound(tensor)))
+        let handle = self.tensors.adopt(Slot::Bound(tensor));
+        self.read.insert(handle, name.to_owned());
+        Ok(handle)
     }
 
     fn tensor_host(&mut self, shape: &[u64], element: u32, bytes: &[u8]) -> Result<u32, String> {
@@ -1031,7 +1106,11 @@ impl Host for TensorHost {
             .reshape(Shape::from(shape))
             .map_err(|error| format!("reshaping tensor {tensor}: {error}"))?;
 
-        Ok(self.tensors.adopt(Slot::Bound(viewed)))
+        let handle = self.tensors.adopt(Slot::Bound(viewed));
+        if let Some(name) = self.read.get(&tensor).cloned() {
+            self.read.insert(handle, name);
+        }
+        Ok(handle)
     }
 
     fn tensor_narrow(
@@ -1052,6 +1131,110 @@ impl Host for TensorHost {
     fn call(&mut self, key: &str, arguments: &[Argument]) -> Result<Vec<u32>, String> {
         self.launch(key, arguments)
     }
+
+    fn entered(&mut self, _key: &str, _path: &str) {
+        ops::begin_call();
+    }
+
+    /// A launch table names a module's kernel by the path it is registered at and the identity
+    /// `package`: the modules its launch reached are the ones a generation loads for it.
+    fn exited(&mut self, _key: &str, path: &str) {
+        ops::end_call(path, "package");
+    }
+
+    fn compares(&mut self, key: &str) -> bool {
+        ops::comparison::current().is_some_and(|(comparison, _)| comparison.compares(key))
+    }
+
+    fn lend(&mut self, written: &[u32]) -> Result<(), String> {
+        let (comparison, stream) = ops::comparison::current()
+            .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
+        let tensors = written
+            .iter()
+            .map(|&handle| self.storage(handle))
+            .collect::<Result<Vec<Tensor>, String>>()?;
+        let operands = tensors
+            .iter()
+            .map(ops::operand)
+            .collect::<ops::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?;
+        let twins = comparison
+            .lend(&operands, &stream)
+            .map_err(|error| error.to_string())?;
+
+        for ((&handle, tensor), twin) in written.iter().zip(tensors).zip(twins) {
+            let lent = ops::retained(
+                twin.ptr.address(),
+                tensor.dims(),
+                tensor.dtype(),
+                tensor.device(),
+            )
+            .map_err(|error| error.to_string())?;
+            self.bind(handle, lent)?;
+            self.lent.push((handle, tensor));
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self, written: &[u32]) -> Result<(), String> {
+        for (handle, tensor) in std::mem::take(&mut self.lent) {
+            debug_assert!(written.contains(&handle));
+            self.bind(handle, tensor)?;
+        }
+        Ok(())
+    }
+
+    fn compare(&mut self, key: &str, written: &[u32]) -> Result<(), String> {
+        let (comparison, stream) = ops::comparison::current()
+            .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
+        let references = written
+            .iter()
+            .map(|&handle| {
+                self.tensor(handle)
+                    .and_then(|tensor| ops::operand(tensor).map_err(|error| error.to_string()))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        comparison
+            .compare(key, &references, &stream)
+            .map_err(|error| error.to_string())
+    }
+
+    fn module(&mut self, message: &[u8]) -> Result<u32, String> {
+        let module = super::compute::module(message)?;
+        // A kernel asks for its module at every launch; one handle per key keeps the list to the
+        // modules the package compiles.
+        if let Some(held) = self
+            .modules
+            .iter()
+            .position(|held| held.key() == module.key())
+        {
+            return Ok(held as u32);
+        }
+        self.modules.push(module);
+        Ok((self.modules.len() - 1) as u32)
+    }
+
+    fn launch(
+        &mut self,
+        module: u32,
+        grid: [u64; 3],
+        arguments: &[Argument],
+    ) -> Result<(), String> {
+        self.launched += 1;
+        let held = self
+            .modules
+            .get(module as usize)
+            .cloned()
+            .ok_or_else(|| format!("no module is named {module}"))?;
+
+        super::compute::launch(&held, grid, arguments, |handle, written| {
+            if written {
+                self.storage(handle)
+            } else {
+                self.tensor(handle).cloned()
+            }
+        })
+    }
 }
 
 /// The file `name` of the checkpoint at `root`: a file of its directory, or of a component's
@@ -1067,14 +1250,18 @@ fn checkpoint_file(root: &std::path::Path, name: &str) -> Result<Vec<u8>, String
     std::fs::read(root.join(path)).map_err(|error| format!("reading {name}: {error}"))
 }
 
-/// The checkpoint's tensor `name` as `loader` reads it. A pipeline's tensor is named by its
-/// component, `transformer.proj_in.weight`: the component's directory, then the tensor's name in
-/// its shards.
-fn read_tensor(loader: &WeightLoader<'_>, name: &str) -> Result<Tensor, String> {
+/// The checkpoint's tensor `name` as `loader` reads it, its elements converted to `pinned` when
+/// that states a type. A pipeline's tensor is named by its component, `transformer.proj_in.weight`:
+/// the component's directory, then the tensor's name in its shards.
+fn read_tensor(
+    loader: &WeightLoader<'_>,
+    name: &str,
+    pinned: Option<DType>,
+) -> Result<Tensor, String> {
+    let pin = |root| pin(root, pinned);
     let checkpoint = loader.checkpoint();
     if let Some(stored) = checkpoint.tensor(name) {
-        return loader
-            .root()
+        return pin(loader.root())
             .get(stored.shape.clone(), name)
             .map_err(|error| format!("loading `{name}`: {error}"));
     }
@@ -1084,7 +1271,7 @@ fn read_tensor(loader: &WeightLoader<'_>, name: &str) -> Result<Tensor, String> 
     let (direction, gain) = (format!("{name}_v"), format!("{name}_g"));
     if checkpoint.tensor(&direction).is_some() && checkpoint.tensor(&gain).is_some() {
         return loader
-            .weight_norm(name, &direction, &gain, Some(DType::F32))
+            .weight_norm(name, &direction, &gain, Some(pinned.unwrap_or(DType::F32)))
             .map_err(|error| format!("loading `{name}`: {error}"));
     }
 
@@ -1102,10 +1289,17 @@ fn read_tensor(loader: &WeightLoader<'_>, name: &str) -> Result<Tensor, String> 
         .reborrow(stage)
         .map_err(|error| format!("loading `{name}`: {error}"))?;
 
-    loader
-        .root()
+    pin(loader.root())
         .get(shape, tensor)
         .map_err(|error| format!("loading `{name}`: {error}"))
+}
+
+/// `root` with every tensor read as `pinned`, when that states a type.
+fn pin<'l, 'a>(root: nn::VarBuilder<'l, 'a>, pinned: Option<DType>) -> nn::VarBuilder<'l, 'a> {
+    match pinned {
+        Some(dtype) => root.to_dtype(dtype),
+        None => root,
+    }
 }
 
 /// Refuses a part of a tensor other than the whole: a package's tensor-parallel weights are
@@ -1378,6 +1572,20 @@ impl Host for ShapeHost {
         }
         *extent = len as usize;
         Ok(self.tensors.adopt((shape, element)))
+    }
+
+    /// A kernel's module over extents alone: nothing is compiled or launched.
+    fn module(&mut self, _message: &[u8]) -> Result<u32, String> {
+        Ok(0)
+    }
+
+    fn launch(
+        &mut self,
+        _module: u32,
+        _grid: [u64; 3],
+        _arguments: &[Argument],
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     fn call(&mut self, key: &str, arguments: &[Argument]) -> Result<Vec<u32>, String> {

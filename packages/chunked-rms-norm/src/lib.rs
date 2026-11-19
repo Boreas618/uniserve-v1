@@ -1,0 +1,116 @@
+//! `add_rms_norm` as a Triton program that walks a row in fixed chunks (`add_rms_norm.py`).
+//!
+//! The built-in kernel loads a whole row into one program's registers, its tile the row rounded
+//! up to a power of two; this one holds a chunk of [`CHUNK`] elements whatever the row's width,
+//! and walks the row twice: once to add the residual and sum the squares, once to normalize. A
+//! deployment that registers it replaces every `add_rms_norm` call of its model.
+
+use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use uniserve::ops::{AddRmsNorm, AddRmsNormArgs, Kernel};
+use uniserve::tensor::DType;
+use uniserve::{Error, Result, register};
+
+/// The kernel's source: the Triton function `add_rms_norm` of the module `add_rms_norm`.
+const SOURCE: Source = Source::Triton {
+    files: &[File {
+        path: "add_rms_norm.py",
+        text: include_str!("add_rms_norm.py"),
+    }],
+    module: "add_rms_norm",
+    kernel: "add_rms_norm",
+};
+
+/// The elements one program holds of a row at a time.
+pub const CHUNK: i64 = 1024;
+
+/// `add_rms_norm`, one program a row, the row walked in chunks.
+pub struct ChunkedAddRmsNorm;
+
+/// Registers [`ChunkedAddRmsNorm`] for every call of `add_rms_norm`.
+pub fn register() {
+    register::kernel::<AddRmsNorm>("", ChunkedAddRmsNorm);
+}
+
+/// Triton's name of a pointer to elements of `dtype`. Every operand is a tensor the base
+/// allocated or a weight, whose rows start on sixteen-byte bounds.
+fn pointer(dtype: DType) -> Result<Value> {
+    let name = match dtype {
+        DType::Bf16 => "*bf16",
+        DType::F16 => "*fp16",
+        DType::F32 => "*fp32",
+        other => {
+            return Err(Error::new(format!(
+                "add_rms_norm computes no {} rows",
+                other.name()
+            )));
+        }
+    };
+    Ok(Value::Type {
+        name,
+        aligned: true,
+    })
+}
+
+impl Kernel<AddRmsNorm> for ChunkedAddRmsNorm {
+    fn launch(&self, arguments: AddRmsNormArgs<'_>) -> Result<()> {
+        let AddRmsNormArgs {
+            x,
+            residual,
+            weight,
+            eps,
+            centred,
+            out,
+        } = arguments;
+
+        let columns = x.width();
+        if columns == 0 {
+            return Ok(());
+        }
+        let rows = x.shape().iter().product::<usize>() / columns;
+        if residual.shape() != x.shape() || weight.len() != columns {
+            return Err(Error::new(format!(
+                "add_rms_norm of {:?} rows takes a residual of {:?} and a weight of {columns}, \
+                 not {:?} and {}",
+                x.shape(),
+                x.shape(),
+                residual.shape(),
+                weight.len()
+            )));
+        }
+
+        // The row's width is a launch argument, an `i64` as the base passes an integer; the
+        // chunk and the weight's form are compiled in.
+        let element = pointer(x.dtype())?;
+        let constants: [Constant; 9] = [
+            ("x_ptr", element),
+            ("residual_ptr", element),
+            ("weight_ptr", pointer(weight.dtype())?),
+            ("out_ptr", element),
+            ("columns", Value::Type {
+                name: "i64",
+                aligned: columns % 16 == 0,
+            }),
+            ("eps", Value::Type {
+                name: "fp32",
+                aligned: false,
+            }),
+            ("CHUNK", Value::Integer(CHUNK)),
+            ("CENTRED", Value::Bool(centred)),
+            ("num_warps", Value::Integer(4)),
+        ];
+        let module = compute::module(SOURCE, &constants)?;
+
+        compute::launch(
+            &module,
+            Grid::linear(rows),
+            &mut [
+                Arg::Read(x),
+                Arg::Write(residual),
+                Arg::Read(weight),
+                Arg::Write(out),
+                Arg::Integer(columns),
+                Arg::Float(eps),
+            ],
+        )
+    }
+}

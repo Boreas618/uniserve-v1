@@ -27,9 +27,9 @@ members = [
     "crates/program/tests/programs/chunk",
     "crates/program/tests/programs/fastest",
     "crates/program/tests/programs/kv",
+    "crates/build-server",
     "crates/compile",
     "crates/kernels",
-    "crates/build-server",
     "crates/proto",
     "crates/proto/derive",
     "crates/scheduling",
@@ -51,6 +51,7 @@ members = [
     "crates/uniserve/testing",
     "packages/cache-aware",
     "packages/chunked-prefill",
+    "packages/chunked-rms-norm",
     "packages/disaggregation",
     "packages/minimax-h3",
     "packages/prefill-share",
@@ -155,6 +156,8 @@ program = { path = "crates/program" }
 program-testing = { path = "crates/program/testing" }
 registry = { path = "crates/registry" }
 build-server = { path = "crates/build-server" }
+compile = { path = "crates/compile" }
+kernels = { path = "crates/kernels" }
 proto = { path = "crates/proto" }
 proto-derive = { path = "crates/proto/derive" }
 scheduling = { path = "crates/scheduling" }
@@ -168,8 +171,6 @@ uniserve-testing = { path = "crates/uniserve/testing" }
 
 # ---- engine third-party deps ----
 crossbeam-channel = "0.5"
-compile = { path = "crates/compile" }
-kernels = { path = "crates/kernels" }
 crossbeam-utils = "0.8"
 sha2 = "0.10"
 signal-hook-registry = "1.4.8"

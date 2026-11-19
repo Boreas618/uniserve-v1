@@ -2544,6 +2544,7 @@ fn reshaped(
         model: None,
         regions: vec![(None, shape.values)],
         recapture: false,
+        compared: (Vec::new(), 0.0),
     });
     let prepared = worker
         .prepare(next, Some(reshape))

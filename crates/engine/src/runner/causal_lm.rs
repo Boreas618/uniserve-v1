@@ -2499,6 +2499,30 @@ impl Runner for CausalLmRunner {
         Ok(Box::new(self.instance(shape)))
     }
 
+    fn compared(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
+        let Some((_, prepared)) = &self.prepared else {
+            return Ok(None);
+        };
+        if Arc::ptr_eq(&prepared.model, &self.model) {
+            return Ok(None);
+        }
+        let speculation = instance_speculation(self.speculation.as_ref(), &graphs)?;
+        let shape = Form {
+            model: Arc::clone(&prepared.model),
+            config: self.config.clone(),
+            graphs,
+            layout: self.layout.clone(),
+            slots: self.slots.shared(),
+            sampler: self.sampler.clone(),
+            buckets: self.buckets.clone(),
+            state: self.state.clone(),
+            speculation,
+            features: self.features.clone(),
+            restates: self.restated,
+        };
+        Ok(Some(Box::new(self.instance(shape))))
+    }
+
     fn switch_shape(&mut self, number: u64) -> Result<bool> {
         let Some((prepared, mut shape)) = self.prepared.take() else {
             return Ok(false);

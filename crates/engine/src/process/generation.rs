@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::worker::completion::{Outcome, Submission};
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use build_server::{Client, Target};
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use proto::config::PolicyBudget;
@@ -61,8 +61,8 @@ use crate::worker::{Measured, Reshape, Worker};
 
 use super::operations::{ask, at_boundary, every, stopped};
 use crate::executor::{Route, Shadow};
-use crate::modules::load::{self, install, select};
-use crate::modules::select::{Routes, replaced_operators};
+use crate::modules::load::{self, select};
+use crate::modules::select::replaced_operators;
 use crate::process::binding::{UpdateRoom, WeightBinding};
 use crate::scheduler::Message;
 use crate::scheduler::policy::Policy;
@@ -101,6 +101,9 @@ pub(crate) struct Options {
     /// Whether CUPTI samples the graphs' program counters otherwise than for the serving ones,
     /// so every bucket of every runner is captured again.
     pub(crate) recapture: bool,
+    /// The functions a generation of another deployment module changes, by the paths their
+    /// kernels are registered at, and the update's tolerance ([`crate::worker::Reshape`]).
+    pub(crate) compared: (Vec<String>, f32),
 }
 
 /// Makes generation `generation` of kernels ready beside the serving one on every worker and
@@ -136,13 +139,11 @@ pub(crate) struct Options {
 /// what was prepared is given back on every device, and serving is untouched.
 pub(crate) fn kernels(
     workers: &[Arc<Worker>],
-    build: &(Arc<Mutex<Client>>, Vec<Target>),
-    (named, serving): (&Packages, &Packages),
+    serving: &Packages,
     (generation, options): (u64, Option<&Options>),
     binding: &WeightBinding,
     room: &dyn Fn(&BTreeSet<String>, &Shapes) -> Result<()>,
 ) -> Result<Packages> {
-    let (client, targets) = build;
     // A region of a generation before this one that a peer's process could not give back as its
     // rollback was told, since its ranks still addressed it, is given back now.
     binding
@@ -160,18 +161,35 @@ pub(crate) fn kernels(
     let keys = shaped_keys(&serving_keys, &shapes);
     let reshaping = shapes.iter().flatten().any(Option::is_some);
 
-    let mut client = lock(client);
-    let (selected, routes) = select(&mut client, targets, named, &keys)
-        .context("selecting the generation's packages at the Build Server")?;
-    let mut replaced = replaced_operators(&selected, serving);
-    replaced.extend(grown(&serving_keys, &keys));
+    // Every call of a registered kernel names the modules it reached: those of the shapes'
+    // launch tables a device's serving generation lacks are compiled and loaded on it.
+    let mut wanted: BTreeSet<compile::Key> = BTreeSet::new();
+    for (operator, entries) in &keys {
+        for entry in entries {
+            // A registered kernel's call names the path it resolved to, its identity and the
+            // keys of its modules, separated by spaces (`ops::call`).
+            if !entry.contains(' ') {
+                bail!(
+                    "the generation launches `{operator}` `{entry}`, which no registered kernel \
+                     computes"
+                );
+            }
+            for word in entry.split(' ').skip(2) {
+                wanted.insert(compile::Key::parse(word)?);
+            }
+        }
+    }
+    let replaced: BTreeSet<String> = BTreeSet::new();
     // A generation that places the probes elsewhere captures every bucket again, whatever
     // kernels it replaces.
     let moved = held.first().is_some_and(|serving| {
         crate::profiling::markers::Markers::installed()
             .is_some_and(|markers| markers.moved(serving.number(), generation))
     });
-    if replaced.is_empty() && !moved && !reshaping {
+    let missing = held
+        .iter()
+        .any(|kernels| wanted.iter().any(|key| kernels.module(key).is_none()));
+    if !missing && !moved && !reshaping {
         return Ok(serving.clone());
     }
     let recaptured: BTreeSet<String> = if moved || reshaping {
@@ -179,29 +197,26 @@ pub(crate) fn kernels(
     } else {
         replaced.clone()
     };
-    let packages: Packages = selected
-        .into_iter()
-        .filter(|(slot, _)| replaced.contains(&slot.op))
-        .collect();
-    let routes: Routes = routes
-        .into_iter()
-        .filter(|(slot, _)| replaced.contains(&slot.op))
-        .collect();
 
-    // Every device's kernels are installed, each in its own context, before any worker is
-    // given its generation, so a failed install leaves nothing to give back.
+    // Every device's modules are loaded, each in its own context, before any worker is given
+    // its generation, so a failed load leaves nothing to give back.
+    let compiler = crate::modules::kernels::compiler();
     let mut installed = Vec::with_capacity(workers.len());
-    for worker in workers {
-        installed.push(match worker.device() {
-            Some(device) => {
-                install(&mut client, device, &packages, &routes).with_context(|| {
-                    format!("installing the generation's kernels on device {}", device.0)
+    for (worker, kernels) in workers.iter().zip(&held) {
+        let lacking: BTreeSet<compile::Key> = wanted
+            .iter()
+            .filter(|key| kernels.module(key).is_none())
+            .cloned()
+            .collect();
+        installed.push(match (worker.device(), compiler) {
+            (Some(device), Some(compiler)) if !lacking.is_empty() => {
+                compiler.load(device, &lacking).with_context(|| {
+                    format!("loading the generation's modules on device {}", device.0)
                 })?
             }
-            None => Vec::new(),
+            _ => Vec::new(),
         });
     }
-    drop(client);
     room(&recaptured, &shapes).context("making the room the generation's graphs take")?;
     let reshapes = match options {
         Some(options) if reshaping => {
@@ -227,8 +242,9 @@ pub(crate) fn kernels(
         .iter()
         .zip(installed)
         .zip(workers.iter().zip(reshapes))
-        .map(|((kernels, entries), (worker, reshape))| {
-            worker.prepare(Arc::new(kernels.replace(generation, entries)), reshape)
+        .map(|((kernels, modules), (worker, reshape))| {
+            let next = kernels.replace(generation, []).with_modules(modules);
+            worker.prepare(Arc::new(next), reshape)
         })
         .collect();
     if let Err(failure) = ended(submitted, &format!("preparing generation {generation}")) {
@@ -238,15 +254,9 @@ pub(crate) fn kernels(
         return Err(failure);
     }
 
-    // What serves after the switch: what serves now, with every operator installed replaced
-    // whole, since its slots may divide it otherwise than the serving ones.
-    let mut prepared: Packages = serving
-        .iter()
-        .filter(|(slot, _)| !replaced.contains(&slot.op))
-        .map(|(slot, package)| (slot.clone(), package.clone()))
-        .collect();
-    prepared.extend(packages);
-    Ok(prepared)
+    // The kernels' packages are the registry's, which a generation keeps: what serves after the
+    // switch is what serves now.
+    Ok(serving.clone())
 }
 
 /// Every worker's runners' shapes under `options`, in the workers' order ([`Worker::measure`]).
@@ -300,23 +310,6 @@ fn shaped_keys(
         }
     }
     keys
-}
-
-/// The operators that launch under a key of `keys` the serving generation, which launches
-/// `serving`, holds no kernel for: a generation replaces an operator's kernels whole, so each is
-/// installed again with every key it launches.
-fn grown(
-    serving: &BTreeMap<String, BTreeSet<String>>,
-    keys: &BTreeMap<String, BTreeSet<String>>,
-) -> BTreeSet<String> {
-    keys.iter()
-        .filter(|(operator, launched)| {
-            serving
-                .get(*operator)
-                .is_none_or(|held| !launched.is_subset(held))
-        })
-        .map(|(operator, _)| operator.clone())
-        .collect()
 }
 
 /// What each worker prepares of a generation of `options` whose shapes `shapes` measured: the
@@ -384,6 +377,7 @@ fn regions(
             model,
             regions,
             recapture: options.recapture,
+            compared: options.compared.clone(),
         })));
     }
     Ok(reshapes)

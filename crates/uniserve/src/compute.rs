@@ -5,45 +5,79 @@
 //! ([`launch`]). A runner executes a call on every rank ([`execute`]), or captures it once and
 //! replays it ([`capture`], [`replay`]).
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::Result;
 use crate::base;
 use crate::model::{Batch, Call};
 use crate::tensor::{DType, Tensor};
 
-/// The source of a kernel, in the language of its toolchain.
+/// One file of a kernel's source, as its package compiles it in (`include_str!`).
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct File {
+    /// The file's path in the compile job's workspace, as the source's modules name it.
+    pub path: &'static str,
+    /// The file's text.
+    pub text: &'static str,
+}
+
+/// The source of a kernel, in the language of its toolchain: what the base's compile cache
+/// compiles (`compile::Source`), each kind a compiler of its compile environment.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub enum Source {
-    /// A Triton program.
-    Triton(&'static str),
-    /// CUDA C++.
-    Cuda(&'static str),
+    /// A Triton program: the `@triton.jit` function `kernel` of the Python module `module`.
+    Triton {
+        files: &'static [File],
+        module: &'static str,
+        kernel: &'static str,
+    },
+    /// A CuTe DSL program: the build module `module`, whose `spec(request)` states the
+    /// compilation.
+    CuteDsl {
+        files: &'static [File],
+        module: &'static str,
+    },
+    /// CUDA C++ compiled by nvcc: the build module `module`, whose `compile(request)` compiles it.
+    Cuda {
+        files: &'static [File],
+        module: &'static str,
+    },
 }
 
 /// A value compiled into a kernel.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub enum Value {
-    DType(DType),
-    Integer(usize),
-    Float(f32),
+    Integer(i64),
+    Float(f64),
+    Bool(bool),
+    /// A name: an element type as the compile environment spells it, a variant.
+    Text(&'static str),
+    /// A Triton argument's launch type (`*bf16`, `i32`), aligned when it is a multiple of
+    /// sixteen.
+    Type { name: &'static str, aligned: bool },
 }
 
 impl From<DType> for Value {
     fn from(dtype: DType) -> Self {
-        Self::DType(dtype)
+        Self::Text(dtype.name())
     }
 }
 
 impl From<usize> for Value {
     fn from(value: usize) -> Self {
-        Self::Integer(value)
+        Self::Integer(value as i64)
     }
 }
 
 impl From<f32> for Value {
     fn from(value: f32) -> Self {
-        Self::Float(value)
+        Self::Float(f64::from(value))
+    }
+}
+
+impl From<bool> for Value {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
     }
 }
 

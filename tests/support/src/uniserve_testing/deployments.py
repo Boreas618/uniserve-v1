@@ -292,12 +292,25 @@ class Deployments:
         )
         return merged(config, build, self.run_config())
 
-    def package(self, name: str, config: Config) -> Path:
+    def package(
+        self,
+        name: str,
+        config: Config,
+        *,
+        dependencies: Mapping[str, Any] | None = None,
+        main: str | None = None,
+    ) -> Path:
         """Write the package of the deployment `name` whose own options are
-        `config` (:meth:`config`) into the case's directory; its directory,
-        whose name is the deployment's.
+        `config` (:meth:`config`) into the case's directory, with
+        `dependencies` and `main` as :func:`uniserve_testing.packages.write`
+        takes them; its directory, whose name is the deployment's.
         """  # noqa: D205
-        return packages.write(self.directory / name, self.config(name, config))
+        return packages.write(
+            self.directory / name,
+            self.config(name, config),
+            dependencies=dependencies,
+            main=main,
+        )
 
     def environment(self, runtime: Path) -> dict[str, str]:
         """The environment of a daemon under the runtime directory
@@ -329,6 +342,8 @@ class Deployments:
         host_gib: int | None = HOST_CACHE_GIB,
         runtime: Path | None = None,
         calibration: Path | None = None,
+        dependencies: Mapping[str, Any] | None = None,
+        main: str | None = None,
     ) -> Iterator[Server]:
         """Serve the deployment `name` of the options `config` until the
         block ends, once its readiness record states it serves (with
@@ -358,6 +373,10 @@ class Deployments:
             calibration: The transfer calibration its Storage Server copies
                 by (:meth:`calibration`), for a deployment that transfers;
                 without one its Storage Server runs no Transfer Server.
+            dependencies: The package's ``[dependencies]``, for a deployment
+                composed of packages (its model, its kernels).
+            main: The package's ``src/main.rs``, which registers what its
+                dependencies implement.
 
         The yielded server's ``package`` is the package's directory.
         """  # noqa: D205
@@ -371,7 +390,9 @@ class Deployments:
                 sized,
                 {"storage_config": {"transfer_calibration": str(calibration)}},
             )
-        package = self.package(name, merged(config, sized))
+        package = self.package(
+            name, merged(config, sized), dependencies=dependencies, main=main
+        )
         with ExitStack() as owned:
             if runtime is None:
                 runtime = owned.enter_context(
