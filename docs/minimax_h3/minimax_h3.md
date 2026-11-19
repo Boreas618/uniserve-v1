@@ -50,20 +50,18 @@ hf download FastVideo/FastVideo-FastH3-4-step-Preview-v1-LoRA \
   vsa-datafree/adapter_model.safetensors --local-dir fasth3-adapter
 hf download FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree \
   fastvideo_inference.json --local-dir fasth3-adapter/vsa-datafree
-# The package: the ulysses4 layout serving the base release with the adapter.
-mkdir fasth3-vsa && cat > fasth3-vsa/config.toml <<'TOML'
-model = "MiniMaxAI/MiniMax-H3"
-lora_dir = "fasth3-adapter/vsa-datafree"
-served_model_name = "FastH3"
-max_running_requests = 2
-admin_config = { host = "0.0.0.0", port = 8000 }
-build_config = { source = "." }
-TOML
-sed -n '/^\[\[worker_groups\]\]/,$p' configs/minimax_h3/ulysses4/config.toml >> fasth3-vsa/config.toml
+# The deployment: the ulysses4 layout serving the base release with the adapter.
+cp -r configs/minimax_h3/ulysses4 fasth3-vsa
+sed -i -e 's/^name = .*/name = "fasth3-vsa"/' \
+  -e 's|^model = .*|model = "MiniMaxAI/MiniMax-H3"|' -e '/^served_model_name/a\
+lora_dir = "fasth3-adapter/vsa-datafree"\
+max_running_requests = 2\
+admin_config = { host = "0.0.0.0", port = 8000 }\
+build_config = { source = "." }' fasth3-vsa/Cargo.toml
 uniserve serve fasth3-vsa
 ```
 
-The adapter is fused into the partition its contract names once, as each rank loads its weights: every element of an edited parameter is `(lora_B @ lora_A + diff) + base`, evaluated in FP32 and rounded once to the base tensor's element type, the container's own reconstruction with no `alpha` (a scale of one), and a parameter the adapter does not edit is read unchanged. The deployment then serves that student for every request, as its full export would: the contract's tasks from the partition it names, on the contract's schedule at the base schedulers' shifts, with the contract's attention. A request cannot select or drop the adapter; another adapter is another deployment, and changing `lora` or `lora_dir` with `PUT /admin/policy` starts a new epoch. An adapter is refused at startup when its directory holds no `adapter_model.safetensors` or no contract, when its metadata states another container or other tensor counts or another rank than it carries, when it edits a tensor the partition does not hold, with other extents, or assigns one it does, or when the checkpoint is a FastH3 export rather than the base release.
+The adapter is fused into the partition its contract names once, as each rank loads its weights: every element of an edited parameter is `(lora_B @ lora_A + diff) + base`, evaluated in FP32 and rounded once to the base tensor's element type, the container's own reconstruction with no `alpha` (a scale of one), and a parameter the adapter does not edit is read unchanged. The deployment then serves that student for every request, as its full export would: the contract's tasks from the partition it names, on the contract's schedule at the base schedulers' shifts, with the contract's attention. A request cannot select or drop the adapter; another adapter is another deployment, and running `uniserve serve` again with another `lora` or `lora_dir` starts a new epoch ([admin](../admin.md#updates)). An adapter is refused at startup when its directory holds no `adapter_model.safetensors` or no contract, when its metadata states another container or other tensor counts or another rank than it carries, when it edits a tensor the partition does not hold, with other extents, or assigns one it does, or when the checkpoint is a FastH3 export rather than the base release.
 
 A server names its checkpoint by Hugging Face repository, `<owner>/<name>[@<revision>][/<folder>]` (a revision pins a branch, tag or commit; the default branch otherwise), and reads it from the standard Hugging Face cache, downloading the files its pipeline index declares that the cache lacks; an OmniRef export's server resolves the base revision its contract pins the same way. A host without network access fills the cache beforehand and sets `HF_HUB_OFFLINE`:
 
@@ -81,24 +79,22 @@ hf download MiniMaxAI/MiniMax-H3 --revision <base_model_revision> \
 
 ## Start the server
 
-A server serves a policy package (`docs/configuration.md`, Policy package): a directory whose `config.toml` states the checkpoint, the server's options and the layout. The packages of `configs/minimax_h3` state a checkpoint and a layout each; a deployment copies one into a directory of its own, which names the deployment, and states its options above the layout's `[[worker_groups]]` tables. FastH3 text-to-video and keyframe requests:
+A server serves a deployment package ([Configuration](../configuration.md#package)): a crate whose `Cargo.toml` names the deployment and states the checkpoint, the server's options and the layout in `[package.metadata.uniserve]`. The crates of `configs/minimax_h3` state a checkpoint and a layout each; a deployment copies one into a directory of its own, gives it the deployment's name and adds its options beside the checkpoint. FastH3 text-to-video and keyframe requests:
 
 ```bash
-mkdir fasth3 && cat > fasth3/config.toml <<'TOML'
-model = "FastVideo/FastVideo-FastH3-8-Step-V2"
-served_model_name = "FastH3"
-max_running_requests = 2
-max_model_len = 2048
-admin_config = { host = "0.0.0.0", port = 8000 }
-build_config = { source = "." }
-TOML
-sed -n '/^\[\[worker_groups\]\]/,$p' configs/minimax_h3/ulysses4/config.toml >> fasth3/config.toml
+cp -r configs/minimax_h3/ulysses4 fasth3
+sed -i -e 's/^name = .*/name = "fasth3"/' -e '/^served_model_name/a\
+max_running_requests = 2\
+max_model_len = 2048\
+admin_config = { host = "0.0.0.0", port = 8000 }\
+build_config = { source = "." }' fasth3/Cargo.toml
 uniserve serve fasth3
 ```
 
 Base text-to-video and keyframe requests, with the `ulysses4` layout:
 
 ```toml
+[package.metadata.uniserve]
 model = "MiniMaxAI/MiniMax-H3"
 served_model_name = "MiniMax-H3"
 max_model_len = 2048
@@ -110,6 +106,7 @@ video_config = { max_seconds = 8, text_capacities = [2048] }
 Reference requests, with the base reference denoiser or an OmniRef export, and the `ulysses4-reference` layout:
 
 ```toml
+[package.metadata.uniserve]
 model = "MiniMaxAI/MiniMax-H3"
 served_model_name = "MiniMax-H3"
 max_model_len = 8192
@@ -120,6 +117,7 @@ media_config = { directory = "/srv/media" }
 ```
 
 ```toml
+[package.metadata.uniserve]
 model = "FastVideo/FastVideo-FastH3-Omni-8-Step-V1"
 served_model_name = "MiniMax-H3-OmniRef"
 max_model_len = 8192
@@ -129,7 +127,7 @@ video_config = { max_seconds = 5, text_capacities = [8192], max_condition_rows =
 media_config = { directory = "/srv/media" }
 ```
 
-A package's `[[worker_groups]]` place each block on devices ([Configuration](../configuration.md#deployment-layout)). These four-GPU packages run four-way Ulysses denoising, TP4 text encoding, the latent encoder and one video and audio decoding unit per rank in a `model` worker, and the H.264 encoders, the muxer and the media reader, which decodes condition media. The media blocks run on the host inside the main process, which serves CUDA devices only, so a deployment places them on CUDA ranks; a rank on `cpu` is refused when the node is launched. The media reader runs on a GPU rank: its decoded pixels lie in that GPU's storage, which the condition encoders of the same host read there and those of another host read once the hosts' Storage Servers copied them to it ([Two hosts](#two-hosts)). Check a running server with:
+A package's `[[package.metadata.uniserve.worker_groups]]` tables place each block on devices ([Configuration](../configuration.md#deployment-layout)). These four-GPU packages run four-way Ulysses denoising, TP4 text encoding, the latent encoder and one video and audio decoding unit per rank in a `model` worker, and the H.264 encoders, the muxer and the media reader, which decodes condition media. The media blocks run on the host inside the main process, which serves CUDA devices only, so a deployment places them on CUDA ranks; a rank on `cpu` is refused when the node is launched. The media reader runs on a GPU rank: its decoded pixels lie in that GPU's storage, which the condition encoders of the same host read there and those of another host read once the hosts' Storage Servers copied them to it ([Two hosts](#two-hosts)). Check a running server with:
 
 ```bash
 curl --fail-with-body http://127.0.0.1:8000/health
@@ -140,7 +138,7 @@ curl --fail-with-body http://127.0.0.1:8000/v1/capabilities | python -m json.too
 
 ### Deployments
 
-The packages are the directories of `configs/minimax_h3/`, each a `config.toml` that states the checkpoint it serves (FastH3, or the OmniRef export for the `reference` layouts) and its layout in the TOML format [Configuration](../configuration.md#deployment-layout) describes: each `[[worker_groups]]` group lists its ranks, such as `cuda:0-3` or `rank-2/cuda:0-3`, and the blocks placed on them, and `copies` copies a group over equal blocks of its ranks. Each package places the condition encoders and the media reader that keyframe and reference requests use; the `fasth3-` packages split each GPU's storage between workers by FastH3's sizes.
+The layouts are the crates of `configs/minimax_h3/`, each a `Cargo.toml` whose `[package.metadata.uniserve]` states the checkpoint it serves (FastH3, or the OmniRef export for the `reference` layouts) and its layout in the TOML format [Configuration](../configuration.md#deployment-layout) describes: each `[[package.metadata.uniserve.worker_groups]]` group lists its ranks, such as `cuda:0-3` or `rank-2/cuda:0-3`, and the blocks placed on them, and `copies` copies a group over equal blocks of its ranks. Each package places the condition encoders and the media reader that keyframe and reference requests use; the `fasth3-` packages split each GPU's storage between workers by FastH3's sizes.
 
 | Package | GPUs | Denoiser | Text encoder |
 | --- | --- | --- | --- |
