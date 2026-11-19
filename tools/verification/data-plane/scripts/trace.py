@@ -322,8 +322,10 @@ class Composer:
         for request in self.requests.values():
             if self.phase[request.name] == "routed" and self.pstate[request.name] == "none":
                 host, name = request.prefill
+                # Its new blocks, not the cached pages it pins, which the model holds already.
                 for _, block in (self.pools[host].table(name) or {}).values():
-                    hidden.add(f"{host}/{block}")
+                    if f"{host}/{block}" not in getattr(self, "observed", {}).get("fkey", {}):
+                        hidden.add(f"{host}/{block}")
         hidden_keys = set()
         known = {f for pages in self.pf.values() for f in pages.values()}
         known |= {f for pages in self.df.values() for f in pages.values()}
@@ -355,9 +357,10 @@ class Composer:
             for host, name in sides:
                 pool = self.pools[host]
                 decoding = (host, name) == request.decode and self.phase[q] in ("handoff", "decode")
+                is_decode = (host, name) == request.decode
                 for place, (private, block) in (pool.table(name) or {}).items():
                     item = request.item(place)
-                    if item is None:
+                    if item is None or (is_decode and item == STATE):
                         continue
                     frame = f"{host}/{block}"
                     if decoding and not private:
@@ -365,15 +368,24 @@ class Composer:
                         # the model they stay its private pages until its `Finish` publishes
                         # them, which another request's pin of one contradicts.
                         mine[frame] = q
-                    if private or (item == TAIL and frame not in fkey):
+                    # An unkeyed item is its request's private page to the model, though the
+                    # pool may hold it shared: the tail once its page filled with generated
+                    # tokens and was committed, a hybrid model's state snapshot, committed
+                    # under the key of its boundary in the state class.
+                    if private or (item in (TAIL, STATE) and frame not in fkey):
                         owner[frame] = q
                     else:
                         pins[frame].add(q)
-                if (host, name) == request.decode:
+                if is_decode:
                     importing = pool.import_of(name)
                     for class_, position, write, _ in (importing or {}).get("c", []):
-                        if request.item((class_, position)) is not None:
+                        if request.item((class_, position)) not in (None, STATE):
                             owner[f"{host}/{write}"] = q
+                    # A hybrid model's state reaches the decode's slot, its live state: the
+                    # import's snapshot block is a step on the way, which the decode releases
+                    # once it computed the tail's tokens from it.
+                    if STATE in self.df[q] and pool.parts["owners"].get(name):
+                        owner[self.df[q][STATE]] = q
         for frame, q in mine.items():
             if pins.get(frame, set()) <= {q}:
                 fkey.pop(frame, None)
@@ -566,7 +578,9 @@ class Composer:
         writes = {}
         for class_, position, write, _ in importing["c"]:
             item = request.item((class_, position))
-            if item is not None:
+            if item == STATE:
+                writes[item] = f"{pool.host}/slot:{name}"
+            elif item is not None:
                 writes[item] = f"{pool.host}/{write}"
         for item in request.items:
             if item in writes:
@@ -960,6 +974,16 @@ def main():
     counted = ", ".join(f"{count} {name}" for name, count in sorted(actions.items()) if count)
     real = len(windows) - (forged is not None)
     summary = f"{len(requests)} requests, {real} transitions ({counted})"
+    # How stale the directory ran: the states in which some node's entries differ from its pages.
+    stale = 0
+    for _, _, state in composer.steps[:real + 1]:
+        for node in {f.split("/")[0] for f in state["fkey"]} | set(state["dir"]):
+            entries = {Rec(tier="device", k=k, at=f) for f, k in state["fkey"].items() if f.startswith(node + "/")}
+            entries |= {Rec(tier="host", k=k, at=h) for h, k in state["hkey"].items() if h.startswith(node + "/")}
+            if state["dir"].get(node, frozenset()) != entries:
+                stale += 1
+                break
+    summary += f"; the directory differs from its nodes' pages in {stale} of {real + 1} states"
     if forged is not None:
         if forged in reached:
             print(f"FAIL  {summary}; the forged transition is a step of the model")
