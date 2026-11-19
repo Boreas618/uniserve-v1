@@ -40,6 +40,7 @@ pub trait Kernel<O: Op>: 'static {
 
 impl<O: Op> Interface for dyn Kernel<O> {
     const NAME: &'static str = "Kernel";
+    const METHODS: &'static [&'static str] = &["launch"];
 
     /// `launch` (method 0): the input is the address of the call's typed arguments in the
     /// module's memory, which [`call`] made and the base passed on.

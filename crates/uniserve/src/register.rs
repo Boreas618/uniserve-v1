@@ -44,6 +44,7 @@ pub trait Architecture {
 
 impl Interface for dyn Architecture {
     const NAME: &'static str = "Model";
+    const METHODS: &'static [&'static str] = &["open", "state", "next", "forward"];
 
     fn dispatch(architecture: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
         match method {

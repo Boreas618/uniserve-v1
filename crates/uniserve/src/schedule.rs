@@ -46,6 +46,16 @@ impl Batch {
         }
     }
 
+    /// The batch the base computed for `group`: `work`, of which `prefill` tokens belong to
+    /// requests that had generated nothing. What the base hands a probe as a span's batch.
+    pub fn computed(group: GroupId, work: Vec<Work>, prefill: u32) -> Self {
+        Self {
+            group,
+            work,
+            prefill,
+        }
+    }
+
     /// Computes `tokens` tokens of `request` in this batch.
     pub fn push(&mut self, request: &Request, tokens: u32) {
         if request.generated() == 0 {

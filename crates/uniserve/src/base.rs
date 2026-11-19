@@ -884,6 +884,10 @@ pub(crate) enum SpanField {
     Record = 3,
     /// The reference span's message, or nothing.
     Reference = 4,
+    /// The queue's message (`crate::schedule::Queue`).
+    Queue = 5,
+    /// The batch's message (`crate::schedule::Batch`).
+    Batch = 6,
 }
 
 /// The bytes of the field `field` of the span `span`.
