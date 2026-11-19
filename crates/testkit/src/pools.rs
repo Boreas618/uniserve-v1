@@ -68,15 +68,6 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
         }
     }
 
-    // A fake runs no module: the set names the packages a launch file states.
-    let package = |backend: &str| proto::module::PackageRevision {
-        backend: backend.to_owned(),
-        revision: 1,
-        arguments: Default::default(),
-    };
-    let modules = proto::module::ModuleSet {
-        policy: package("arrival"),
-    };
     let config = proto::config::EngineConfig {
         executable: proto::BUILD.to_owned(),
         model: proto::config::ModelConfig {
@@ -132,7 +123,7 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
         kv_events: Default::default(),
         package: None,
     };
-    let mut args = EngineArgs::new(config, modules);
+    let mut args = EngineArgs::new(config);
     args.deployment = format!("deployment-{}", uuid::Uuid::new_v4().simple());
     // A fake keeps no host tier: it has no Storage Server to keep one in.
     args.engine_config.kv_cache.host_tier = false;

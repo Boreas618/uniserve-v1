@@ -12,7 +12,7 @@
 //!   with between two turns, until the engine's close ends the session;
 //! - one [`FakeExecutor`] per scheduler, shaped by the fixture's knobs, and what each worker
 //!   group serves ([`crate::capacity`]);
-//! - the tree's `arrival` policy ([`crate::packaged_policy`]) within the groups' ceilings.
+//! - the built-in schedule (`packages/arrival`), which every scheduler serves without a module.
 //!
 //! As the binary's start grants the segments its ranks created and grows the KV regions into
 //! them, the pool's thread grants each device region the session opened short of its numbering
@@ -31,7 +31,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ::engine::executor::{Executor, Shadow};
-use ::engine::scheduler::{self, Message};
+use ::engine::scheduler::Message;
 use ::engine::{Engine, Start};
 use anyhow::{Context as _, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
@@ -173,11 +173,6 @@ fn start(launch: &EngineArgs, fixture: Fixture) -> Result<Engine> {
         .iter()
         .map(|group| (group.id, capacity.clone()))
         .collect();
-    let ceilings = scheduler::policy::ceilings(
-        capacities.iter().map(|(_, capacity)| capacity),
-        &launch.engine_config.scheduler.policy_budget,
-    );
-    let policy = crate::packaged_policy(&ceilings.limits)?;
 
     let mut inboxes = Vec::with_capacity(open.schedulers.len());
     let engine = Engine::new(
@@ -186,7 +181,7 @@ fn start(launch: &EngineArgs, fixture: Fixture) -> Result<Engine> {
         &opened,
         pairs,
         capacities,
-        policy,
+        None,
         |index, _, inbox| {
             let fake = fakes
                 .get(index)

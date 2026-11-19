@@ -537,7 +537,7 @@ impl Scheduler {
     /// the step appended.
     pub(super) fn seal(&self, batch: &mut Batch) -> ValidationResult<()> {
         batch.kernels = self.generations.kernels();
-        batch.policy = self.generations.policy();
+        batch.schedule = self.generations.schedule();
         batch.revision = self.budget.revision;
         batch.copy_budget = self.budget.copy_budget;
         batch.new_slots.sort_unstable_by_key(|new| new.slot);
@@ -1077,7 +1077,6 @@ mod tests {
             event_window: 64,
             draft_limit: 0,
             last_progress: now,
-            dirty: false,
             callable: true,
             path: None,
         }
@@ -1116,7 +1115,7 @@ mod tests {
             group: A,
             phase,
             kernels: 0,
-            policy: 0,
+            schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape::decode(0, Variant::DecodeGreedy),

@@ -190,7 +190,7 @@ fn decode(id: u64, rows: u32) -> Batch {
         group: GROUP,
         phase: Phase::Decode,
         kernels: 1,
-        policy: 1,
+        schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
         shape: Shape::decode(rows, Variant::DecodeGreedy),
@@ -229,7 +229,7 @@ pub(crate) fn host_batch(id: u64, group: GroupId, phase: Phase, variant: Variant
         group,
         phase,
         kernels: 1,
-        policy: 1,
+        schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
         shape: Shape {

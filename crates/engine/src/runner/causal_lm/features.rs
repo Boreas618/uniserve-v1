@@ -399,7 +399,7 @@ mod tests {
             group: GroupId(0),
             phase: Phase::Prefill,
             kernels: 0,
-            policy: 0,
+            schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape::prefill(2, 12, Variant::PrefillWrite),

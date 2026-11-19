@@ -139,13 +139,11 @@ pub(crate) struct Request {
     pub draft_limit: u32,
     /// Its admission or its last applied call.
     pub last_progress: Instant,
-    /// Whether its view changed since the policy was told.
-    pub dirty: bool,
     /// Whether the step can form its next token call as far as the request itself goes: the
     /// blocks the call writes are held and writable, and its consumer's window holds the call's
-    /// events. Judged before each step asks the policy (`Scheduler::judge_calls`); the policy's
-    /// view states a token call only while it holds (`view::view`). True for a request with no
-    /// token call ahead.
+    /// events. Judged before each step asks the schedule (`Scheduler::judge_calls`); the request's
+    /// `pending()` states a token call only while it holds. True for a request with no token call
+    /// ahead.
     pub callable: bool,
     /// For a request that imports a lend, how its full pages arrive, as the KV program chose
     /// (`super::handoff`); `None` until it answered.
@@ -287,7 +285,6 @@ impl Request {
             event_window: window.get(),
             draft_limit,
             last_progress: arrival,
-            dirty: false,
             callable: true,
             path: None,
         }

@@ -351,7 +351,7 @@ impl Starting {
             let address = listener.endpoint().to_string();
             // While nodes may join, their processes reach this node's
             // Storage Server too: their Transfer Servers read its storage.
-            let local = local(&options, leader_address, joins.is_some(), wake.clone())?;
+            let local = local(&options, leader_address, joins.is_some())?;
             let host = options.host.clone();
             let LeaderEnds {
                 service,
@@ -374,7 +374,7 @@ impl Starting {
                 return Ok(None);
             };
             let address = leader.local_addr().map(|address| address.ip());
-            let local = local(&options, address, true, wake.clone())?;
+            let local = local(&options, address, true)?;
             let thread = std::thread::Builder::new()
                 .name("daemon".into())
                 .spawn(move || service::serve_member(local, leader, version, &mut stop))
@@ -667,7 +667,6 @@ fn local(
     options: &DaemonOptions,
     address: Option<IpAddr>,
     remote_pages: bool,
-    wake: Wake,
 ) -> anyhow::Result<Local> {
     Ok(Local::new(
         Supervisor::new(
@@ -692,7 +691,6 @@ fn local(
             options.storage.clone(),
         ),
         address,
-        wake,
     ))
 }
 
@@ -975,97 +973,6 @@ mod tests {
             }),
         );
         assert!(refused.error.contains("no reservation"), "{refused:?}");
-        next.stop().unwrap();
-    }
-
-    /// The service the daemon's next image resumes starts the node's processes at the
-    /// deployment's Build Server with the next image's settings, not with the settings its
-    /// previous served with: once the deployment's Build Server serves with the next image's
-    /// settings, the service prepares an epoch's modules there and leaves that server serving
-    /// as it is, rather than replacing it with one of the previous image's settings.
-    #[test]
-    fn a_resumed_service_keeps_the_build_server_of_its_daemons_settings() {
-        use crate::test_support::build_server::BuildServerStandIn;
-
-        let directory = tempfile::tempdir().unwrap();
-        let runtime = ::service::RuntimeDirectory::within(directory.path()).unwrap();
-        let socket = directory.path().join("process.sock");
-        let settings = |max_jobs| build_server::command::Settings {
-            max_jobs: Some(max_jobs),
-            ..build_server::command::Settings::default()
-        };
-        let mut server = BuildServerStandIn::serve(&runtime, "model", settings(5));
-        let mut daemon = Daemon::start(
-            DaemonOptions {
-                deployment: "model".to_owned(),
-                runtime,
-                gpus: directory.path().join(gpus::NODE),
-                nnodes: 1,
-                node_rank: 0,
-                host: "localhost".to_owned(),
-                dist_init_addr: None,
-                socket,
-                join_timeout: JOIN_TIMEOUT,
-                build_server: settings(3),
-                storage: storage::Settings::default(),
-                image: PathBuf::from(RUNNING_IMAGE),
-            },
-            None,
-        )
-        .unwrap();
-        let address = daemon.address().unwrap().to_owned();
-        let mut client = Connection::connect(&address.parse().unwrap()).unwrap();
-        client
-            .deliver(&Hello {
-                oldest: proto::ENGINE_INTERFACE.oldest(),
-                newest: proto::ENGINE_INTERFACE.newest(),
-                build: proto::BUILD.to_owned(),
-                peer: Some(hello::Peer::Engine(Engine {
-                    deployment: "model".to_owned(),
-                    engine: 0,
-                    interface: 0,
-                })),
-            })
-            .unwrap();
-        let welcome: Welcome = client.recv_next().unwrap();
-        assert_eq!(welcome.refusal, None);
-
-        let (handoff, descriptors) = daemon.hand_over().unwrap();
-        drop(daemon);
-        let mut next = Daemon::resume(
-            "localhost".to_owned(),
-            Some(address),
-            settings(5),
-            handoff,
-            descriptors,
-        )
-        .unwrap();
-
-        let package = |backend: &str, revision| proto::module::PackageRevision {
-            backend: backend.to_owned(),
-            revision,
-            arguments: toml::Table::new(),
-        };
-        let modules = proto::module::ModuleSet {
-            policy: package("fcfs", 2),
-        };
-        let prepared = ask(
-            &mut client,
-            1,
-            request::Kind::PrepareModules(proto::process::PrepareModules {
-                host: "localhost".to_owned(),
-                modules: Some((&modules).into()),
-            }),
-        );
-        assert!(prepared.error.is_empty(), "{}", prepared.error);
-        assert!(
-            matches!(prepared.kind, Some(reply::Kind::ModulesPrepared(_))),
-            "{prepared:?}"
-        );
-        assert!(
-            server.serves_as_started(),
-            "the resumed service replaced the Build Server of its daemon's settings"
-        );
         next.stop().unwrap();
     }
 }

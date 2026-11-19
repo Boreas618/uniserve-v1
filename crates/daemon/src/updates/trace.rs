@@ -146,9 +146,13 @@ pub(crate) fn event(event: &Event) -> Value {
 /// of (`Failure::of_report`) is a `fault`.
 fn report_of(report: &process::Report) -> Value {
     match &report.kind {
-        Some(report::Kind::Prepared(prepared)) => json!({"k": "prepared", "g": prepared.generation}),
+        Some(report::Kind::Prepared(prepared)) => {
+            json!({"k": "prepared", "g": prepared.generation})
+        }
         Some(report::Kind::PrepareFailed(_)) => json!({"k": "prepare_failed"}),
-        Some(report::Kind::Switched(switched)) => json!({"k": "switched", "g": switched.generation}),
+        Some(report::Kind::Switched(switched)) => {
+            json!({"k": "switched", "g": switched.generation})
+        }
         Some(report::Kind::RolledBack(_)) => json!({"k": "rolled_back"}),
         Some(report::Kind::Parked(parked)) => json!({
             "k": "parked",

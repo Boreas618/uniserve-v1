@@ -1385,7 +1385,7 @@ fn batch(number: u64) -> Batch {
         group: GROUP,
         phase: Phase::Decode,
         kernels: 1,
-        policy: 1,
+        schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
         shape: Shape::decode(1, Variant::DecodeGreedy),

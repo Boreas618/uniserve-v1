@@ -120,12 +120,11 @@ message Metrics {
   uint64 kernel_launches = 4;
   uint64 device_ns = 5;
   repeated QueueDepth queue = 6;
-  // Fuel the scheduling policy's calls consumed, summed over the scheduler
-  // threads since the main process started: the deterministic proxy for the
-  // per-step cost design §12 measures.
-  uint64 policy_fuel = 7;
-  // The number of those policy calls.
-  uint64 policy_calls = 8;
+  reserved 7;
+  reserved "policy_fuel";
+  // The calls into the schedulers' schedules, summed over the scheduler
+  // threads since the main process started.
+  uint64 schedule_calls = 8;
   // The devices' allocators, for the invariant design §4.1 and §8 state:
   // a device never maps more physical memory than its budget allows.
   repeated DeviceMemory memory = 9;
@@ -757,8 +756,9 @@ message SchedulerStats {
   uint64 evicted_blocks = 23;
   uint64 given_up_draft_blocks = 24;
   uint64 steps = 25;
-  uint64 policy_calls = 26;
-  uint64 policy_fuel = 27;
+  uint64 schedule_calls = 26;
+  reserved 27;
+  reserved "policy_fuel";
   // The configuration revision of the step values the scheduler last read.
   uint64 revision = 28;
   uint64 queued_tokens = 29;

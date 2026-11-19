@@ -1,8 +1,7 @@
 //! The program host: runs a policy package's programs, each a wasm32 module built from a crate
 //! that implements `scheduling::program::Program`.
 //!
-//! Every Storage Server hosts the KV program, and every scheduler the scheduling policy; this
-//! library is the one mechanism they share. The interface is the `scheduling` crate's: the exports a module offers, the host
+//! Every Storage Server hosts the KV program through this library. The interface is the `scheduling` crate's: the exports a module offers, the host
 //! functions it imports, and the messages, JSON of the SDK's types in buffers of the module's
 //! linear memory (`scheduling::program`).
 //!
@@ -191,4 +190,3 @@ impl<H: Host> Module<H> {
         Ok(Self { pre, kind, version })
     }
 }
-

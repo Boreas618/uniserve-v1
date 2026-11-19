@@ -1182,7 +1182,7 @@ fn read_frames(mut reader: Connection, shared: &Shared, stats: &StatsSink) {
                 // allocator rather than a snapshot taken at launch.
                 //
                 // The message's counters - `steps`, `batches`, `tokens`, `kernel_launches`,
-                // `device_ns`, `policy_fuel`, `policy_calls`, and each rank's `queue` depth - have no
+                // `device_ns`, `schedule_calls`, and each rank's `queue` depth - have no
                 // family: the engine's scheduler and request families are recorded from
                 // `SchedulerStats` and `RequestStats`, which arrive beside this message.
                 stats(EngineReport::Memory(metrics.memory));

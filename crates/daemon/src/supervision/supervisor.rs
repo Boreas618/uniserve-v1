@@ -25,8 +25,8 @@
 //! process ends. Each process's exit reason file goes with it.
 //!
 //! An engine starts from its launch, which the spawn carries (`Spawn::launch`): the daemon of the
-//! node it runs on states its own node's Build Server in it, which the engine resolves its kernel
-//! and policy modules at, and passes it as a sealed memfd (`crate::engine::launch`), so the leader
+//! node it runs on states its own node's Build Server in it, which the engine resolves its kernels
+//! at, and passes it as a sealed memfd (`crate::engine::launch`), so the leader
 //! starts an engine on any node of the deployment the same way.
 //!
 //! A worker group's first rank serves the group's collective store. The
@@ -262,23 +262,6 @@ impl Supervisor {
     pub(crate) fn with_build_server(mut self, settings: build_server::command::Settings) -> Self {
         self.build_server = Some(settings);
         self
-    }
-
-    /// The settings of the deployment's Build Server on this node, which the engines started
-    /// here resolve their modules from and an epoch's module set is prepared at
-    /// (`Request::PrepareModules`); `None` when the node states none.
-    pub(crate) fn build_server(&self) -> Option<&build_server::command::Settings> {
-        self.build_server.as_ref()
-    }
-
-    /// The deployment whose processes these are.
-    pub(crate) fn deployment(&self) -> &str {
-        &self.deployment
-    }
-
-    /// The node's runtime directory.
-    pub(crate) fn runtime(&self) -> &::service::RuntimeDirectory {
-        &self.runtime
     }
 
     /// The launch the engine `spawn` starts reads ([`crate::engine::launch::memfd`]), with this

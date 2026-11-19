@@ -127,8 +127,6 @@ pub(crate) struct Handoff {
     then: Option<Change>,
     /// Whether the leader's admissions were paused (new requests waited).
     admissions_paused: bool,
-    /// The modules the serving epoch runs.
-    modules: Option<proto::module::ModuleSet>,
     /// The image the process ran before, which a refusal or a rollback executes again.
     previous: Option<usize>,
     /// Each descriptor's number in the next image: they keep their numbers across the exec.
@@ -412,12 +410,6 @@ pub(crate) async fn exec(
         jobs: job_records,
         then,
         admissions_paused: leader.paused(),
-        modules: leader
-            .epochs()
-            .serving()
-            .map(|(_, record)| proto::module::ModuleSet {
-                policy: record.policy,
-            }),
         previous,
         descriptors: Vec::new(),
     };
@@ -692,7 +684,6 @@ async fn go_on(
         jobs,
         then,
         admissions_paused,
-        modules,
         previous,
         ..
     } = handoff;
@@ -841,7 +832,6 @@ async fn go_on(
             (first_handoff.engine, interface, build.as_deref()),
             adopted_pids.get(&first_handoff.engine).copied(),
             &options,
-            modules.clone(),
         )?;
         epoch_records.record(served_epoch, record);
         recorder.process(&options.leader_host(), &process);
@@ -883,7 +873,6 @@ async fn go_on(
                 (handoff.engine, interface, build.as_deref()),
                 adopted_pids.get(&handoff.engine).copied(),
                 &options,
-                modules.clone(),
             )?;
             epoch_records.record(served.epoch, record);
             recorder.process(&options.leader_host(), &process);
@@ -1010,22 +999,19 @@ fn resume_listener(
 /// attached in and the build its hello stated, with the process id `pid` the service handed over
 /// for it. The record states the engine's build, so the next update of the deployment to engines
 /// of this image's build is an epoch. The record's own generation stays `None`: that is the model
-/// generation the engine numbers its modules by, which this image never saw.
+/// generation the engine numbers its package modules by, which this image never saw.
 fn adopted_epoch(
     epoch: u64,
     (engine, interface, build): (u64, Option<u32>, Option<&str>),
     pid: Option<u32>,
     options: &crate::config::Config,
-    modules: Option<proto::module::ModuleSet>,
 ) -> anyhow::Result<(crate::epoch::EpochRecord, proto::admin::ManagedProcess)> {
     let mut deployment = crate::epoch::Epoch::of(options.clone())?;
     if let Some(build) = build {
         build.clone_into(&mut deployment.engine.executable);
     }
-    let modules = modules.unwrap_or_else(|| deployment.modules.clone());
     let record = crate::epoch::EpochRecord {
         config: deployment.engine.clone(),
-        policy: modules.policy,
         previous: None,
         status: proto::admin::EpochState::Serving,
         generation: None,
@@ -1083,7 +1069,7 @@ mod tests {
         let options = crate::config::Config::default();
         let earlier = "1.0.0+0123456789abcdef";
         let (record, process) =
-            adopted_epoch(7, (12, Some(14), Some(earlier)), Some(4321), &options, None)
+            adopted_epoch(7, (12, Some(14), Some(earlier)), Some(4321), &options)
                 .expect("the configuration resolves");
         assert_eq!(record.config.executable, earlier);
         assert_eq!(process.build, earlier);

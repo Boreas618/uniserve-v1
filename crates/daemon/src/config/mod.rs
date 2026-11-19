@@ -168,7 +168,9 @@ impl Config {
             max_queued_requests: Every,
             chunked_prefill_size: Of(Kind::Chat),
             max_batch: Every,
-            policy_budget: Every,
+            schedule_fuel: Every,
+            starvation_timeout: Every,
+            prefetch_min_tokens: Every,
             // Values the configuration resolves, which no statement names.
             max_num_batched_tokens: Every,
             max_running_requests: Every,
@@ -307,8 +309,8 @@ pub struct Config {
     #[reload(generation)]
     pub package: Option<proto::config::Package>,
     /// The deployment's Build Server on each node (`build_config`): the settings the node's
-    /// daemon starts it with, which prepares the epochs' programs (§5.1, §6.3) in the
-    /// deployment's own directories. The daemon reads it alone: a change of it is an exec,
+    /// daemon starts it with, which builds the deployment's programs and resolves its engines'
+    /// kernels in the deployment's own directories. The daemon reads it alone: a change of it is an exec,
     /// whose next image replaces the Build Server, which serves with other settings, once it
     /// went on with the deployment; an image that refuses the exec leaves the server as it was.
     #[reload(daemon)]
@@ -945,9 +947,8 @@ impl Config {
         );
         // A token bound the deployment states above its own graph catalog is
         // refused here, by the option, before any weight loads: the engine
-        // admits no batch larger than its largest captured bucket, so the
-        // policy's declared limits would be refused at the first prepare
-        // instead (`crates/scheduling/src/limits.rs`). A stated value is never
+        // admits no batch larger than its largest captured bucket, so a step
+        // could never use what the bound states. A stated value is never
         // clamped — the deployment either means it or is wrong.
         // A checkpoint is stated once; the resolver checks a repository's name when it resolves
         // the checkpoint (`Config::model_source`).
@@ -993,8 +994,7 @@ impl Config {
                     value <= ceiling,
                     "`{option}` is {value}, above the {ceiling} tokens the deployment's captured \
                      graphs bound a batch to: the engine admits no batch larger than its largest \
-                     bucket, so the scheduling policy's limits would be refused at the first \
-                     prepare. State a bound at or below {ceiling}, or capture a larger bucket in \
+                     bucket. State a bound at or below {ceiling}, or capture a larger bucket in \
                      `cuda_graph_config`"
                 );
             }
@@ -1004,29 +1004,14 @@ impl Config {
         // requests a decode step may hold.
         if let Some(ceiling) = tiers.rows {
             let batch = u32::try_from(self.scheduler_config.max_batch.get()).unwrap_or(u32::MAX);
-            // A batch the deployment leaves unstated follows the catalog
-            // (`policy_arguments` takes the smaller of the two), so only a
-            // stated batch can be outside it.
+            // A batch the deployment leaves unstated follows the catalog (a step's budget takes
+            // the smaller of the two), so only a stated batch can be outside it.
             anyhow::ensure!(
                 batch <= ceiling || !stated.contains("scheduler_config.max_batch"),
                 "`scheduler_config.max_batch` is {batch}, above the {ceiling} requests the \
                  deployment's captured decode graphs bound a batch to: the engine admits no batch \
-                 wider than its largest decode bucket, so the scheduling policy's limits would be \
-                 refused at the first prepare. State a batch at or below {ceiling}, or capture a \
+                 wider than its largest decode bucket. State a batch at or below {ceiling}, or capture a \
                  larger decode bucket in `cuda_graph_config`"
-            );
-        }
-        let speculation = &self.speculative_config;
-        if let Some(speedup) = speculation.expected_speedup {
-            anyhow::ensure!(
-                speedup.is_finite() && speedup >= 1.0,
-                "invalid `speculative_config.expected_speedup`: {speedup} must be at least 1"
-            );
-        }
-        if let Some(cost) = speculation.refill_token_cost {
-            anyhow::ensure!(
-                cost.is_finite() && cost >= 0.0,
-                "invalid `speculative_config.refill_token_cost`: {cost} must not be negative"
             );
         }
         if let Some(slowdown) = self.update_config.transfer_slowdown {

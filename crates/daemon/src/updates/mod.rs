@@ -59,10 +59,11 @@ pub(crate) fn digest_of(value: &impl serde::Serialize) -> String {
         .collect()
 }
 
-/// The digest of what `target` moves a deployment to: its build
-/// configuration and the modules it runs.
+/// The digest of what `target` moves a deployment to: its build configuration and the options
+/// its generation's graphs are captured with, the root package's module among them.
 pub(crate) fn target_digest(target: &Epoch) -> String {
-    digest_of(&(target.engine.build_part().identity(), &target.modules))
+    let engine = &target.engine;
+    digest_of(&(engine.build_part().identity(), engine.graph_options()))
 }
 
 /// The daemon's updater: the engine processes it commands and the update in
@@ -195,7 +196,7 @@ impl Updater {
                 };
                 let fields = serde_json::json!({
                     "status": status,
-                    "mods": trace::name_of(&record.policy),
+                    "mods": trace::name_of(&record.config),
                     "prev": previous,
                     "gen": record.generation.unwrap_or(0),
                 });

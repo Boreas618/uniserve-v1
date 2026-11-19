@@ -4,13 +4,11 @@
 //! what a node claims at its host's storage server runs each daemon in a
 //! process of its own, whose runtime directory is its host's ([`Hosts`]).
 
-use daemon::engine::control::{BuildServer, EngineControl, prepare_epoch};
+use daemon::engine::control::EngineControl;
 use daemon::{Daemon, DaemonOptions};
-use proto::process::{
-    Claim, Exit, NodesQuery, PrepareModules, Scope, ThrottleTransfers, reply, request,
-};
+use proto::process::{Claim, Exit, NodesQuery, Scope, ThrottleTransfers, reply, request};
 
-use crate::support::{BuildServerStandIn, Engine, launch, model, module_set, sleeper};
+use crate::support::{BuildServerStandIn, Engine, launch, model, sleeper};
 
 /// A leader on host `leader` and a member on host `member`, each host with its stand-in Build
 /// Server.
@@ -28,7 +26,7 @@ struct Deployment {
 impl Deployment {
     fn start() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let member = BuildServerStandIn::serve(&directory.path().join("member"), false, 0);
+        let member = BuildServerStandIn::serve(&directory.path().join("member"));
         let mut deployment = Self::with_member_build_server(&member);
         deployment._build_servers.push(member);
         deployment._directories.push(directory);
@@ -38,7 +36,7 @@ impl Deployment {
     /// A deployment whose member's host is served by the Build Server `member`.
     fn with_member_build_server(member: &BuildServerStandIn) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let leader = BuildServerStandIn::serve(&directory.path().join("leader"), false, 0);
+        let leader = BuildServerStandIn::serve(&directory.path().join("leader"));
         // The leader's join listener, bound on a port the kernel picks; the member joins at the
         // endpoint it bound.
         let (join, endpoint) = Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap();
@@ -162,7 +160,7 @@ fn the_members_processes_end_with_the_leader() {
 #[test]
 fn a_node_joins_a_running_deployment_and_the_next_engine_runs_processes_there() {
     let directory = tempfile::tempdir().unwrap();
-    let build_server = BuildServerStandIn::serve(directory.path(), false, 0);
+    let build_server = BuildServerStandIn::serve(directory.path());
     let (join, endpoint) = Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap();
     let options = |nnodes: u32, node_rank: u32, host: &str| DaemonOptions {
         deployment: crate::support::DEPLOYMENT.to_owned(),
@@ -228,130 +226,6 @@ fn a_node_joins_a_running_deployment_and_the_next_engine_runs_processes_there() 
     drop(leader);
 }
 
-/// The leader has a node prepare an epoch's module set at the node's own Build Server, and the
-/// node answers with the set as that Build Server prepared it. While the Build Server builds, which
-/// takes minutes for a store that misses the engine's executable, the node serves its other
-/// requests: a spawn there is answered before the preparation is.
-#[test]
-fn a_node_prepares_the_module_set_at_its_build_server_and_serves_meanwhile() {
-    let directory = tempfile::tempdir().unwrap();
-    let modules = BuildServerStandIn::serve(&directory.path().join("member-modules"), true, 0);
-    let deployment = Deployment::with_member_build_server(&modules);
-    let mut engine = Engine::connect(&deployment.address);
-
-    let set = module_set();
-    let preparing = engine.send(request::Kind::PrepareModules(PrepareModules {
-        host: "member".into(),
-        modules: Some((&set).into()),
-    }));
-    modules.asked();
-    let process = engine.start(sleeper("member", "group", 1, 0));
-    assert!(process.runs(), "the spawn answered while the node prepares");
-
-    modules.release();
-    let prepared = engine.reply(preparing);
-    assert_eq!(prepared.error, "");
-    let Some(reply::Kind::ModulesPrepared(prepared)) = prepared.kind else {
-        panic!("the preparation answered no module set: {prepared:?}");
-    };
-    let prepared = proto::module::ModuleSet::try_from(prepared.modules.unwrap()).unwrap();
-    assert_eq!(prepared, set);
-    engine.stop("group");
-}
-
-/// A node whose daemon is lost while its Build Server prepares never answers: the leader fails
-/// the preparation at once, naming the node.
-#[test]
-fn a_preparation_fails_naming_its_node_when_the_node_is_lost() {
-    let directory = tempfile::tempdir().unwrap();
-    let modules = BuildServerStandIn::serve(&directory.path().join("member-modules"), true, 0);
-    let mut deployment = Deployment::with_member_build_server(&modules);
-    let mut engine = Engine::connect(&deployment.address);
-
-    let preparing = engine.send(request::Kind::PrepareModules(PrepareModules {
-        host: "member".into(),
-        modules: Some((&module_set()).into()),
-    }));
-    modules.asked();
-    drop(deployment.member.take());
-
-    let failed = engine.reply(preparing);
-    assert!(
-        failed.error.contains("node 1 (member)") && failed.kind.is_none(),
-        "{failed:?}"
-    );
-}
-
-/// An epoch's module set is prepared at the Build Server of every host the epoch runs on, the
-/// leader's own at its socket and the member's through the member's daemon, at once: each Build
-/// Server is asked before either answers. The set is the one the leader's Build Server prepared.
-#[test]
-fn an_epoch_is_prepared_at_every_host_it_runs_on_at_once() {
-    let directory = tempfile::tempdir().unwrap();
-    let leader_modules =
-        BuildServerStandIn::serve(&directory.path().join("leader-modules"), true, 0);
-    let member_modules =
-        BuildServerStandIn::serve(&directory.path().join("member-modules"), true, 0);
-    let deployment = Deployment::with_member_build_server(&member_modules);
-    let control = EngineControl::new(
-        &directory.path().join("requests.sock"),
-        deployment.address.clone(),
-        "leader".into(),
-        "deployment".into(),
-        leader_modules.socket(),
-    )
-    .unwrap();
-    let local = BuildServer {
-        host: "leader".into(),
-        socket: leader_modules.socket(),
-    };
-    let set = module_set();
-    let hosts = ["leader".to_owned(), "member".to_owned()];
-
-    let prepared = std::thread::scope(|scope| {
-        let preparing = scope.spawn(|| prepare_epoch(&local, Some(&control), &hosts, &set));
-        leader_modules.asked();
-        member_modules.asked();
-        leader_modules.release();
-        member_modules.release();
-        preparing.join().unwrap()
-    });
-    assert_eq!(prepared.unwrap(), set);
-}
-
-/// A host whose Build Server prepares other modules than the leader's fails the epoch's
-/// preparation, naming the host: every host runs the revisions the epoch records.
-#[test]
-fn a_host_that_prepares_other_modules_fails_the_preparation() {
-    let directory = tempfile::tempdir().unwrap();
-    let leader_modules =
-        BuildServerStandIn::serve(&directory.path().join("leader-modules"), false, 0);
-    let member_modules =
-        BuildServerStandIn::serve(&directory.path().join("member-modules"), false, 1);
-    let deployment = Deployment::with_member_build_server(&member_modules);
-    let control = EngineControl::new(
-        &directory.path().join("requests.sock"),
-        deployment.address.clone(),
-        "leader".into(),
-        "deployment".into(),
-        leader_modules.socket(),
-    )
-    .unwrap();
-    let local = BuildServer {
-        host: "leader".into(),
-        socket: leader_modules.socket(),
-    };
-
-    let refused = prepare_epoch(
-        &local,
-        Some(&control),
-        &["leader".to_owned(), "member".to_owned()],
-        &module_set(),
-    )
-    .unwrap_err();
-    assert!(format!("{refused:#}").contains("member"), "{refused:#}");
-}
-
 /// A deployment of two hosts, `leader` and `member`, each node's daemon in a process of its own
 /// (the `daemon-host` binary) whose runtime directory is its host's, where the daemon serves the
 /// host's storage and a Build Server stand-in serves: a claim and a publication at a node reach
@@ -374,7 +248,7 @@ impl Hosts {
             std::fs::create_dir_all(&runtime).unwrap();
             runtime
         };
-        let build = |host: &str| BuildServerStandIn::serve(&runtime(host), false, 0);
+        let build = |host: &str| BuildServerStandIn::serve(&runtime(host));
         let build_servers = vec![build("leader"), build("member")];
 
         // Each line a node process writes, as it writes it.

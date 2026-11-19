@@ -19,17 +19,15 @@ use std::time::{Duration, Instant};
 
 use crate::batch::{Batch, BatchId, Columns, Extent, Phase, Shape};
 use proto::request::{Event, FinishReason, MigrationCause, RejectionKind, RequestId};
-use scheduling::decision::{Shortage, Storage, Victim};
-use scheduling::ids::BlockId;
-use scheduling::{Duration as Span, Event as PolicyEvent};
 use service::span::{self, Stage};
 use storage::Key;
 use storage::runtime::{self, GroupId, OwnerId, Tier};
+use uniserve::schedule::{BlockId, Victim};
 
 use super::group::variants;
 use super::kv;
+use super::package;
 use super::update::migratable;
-use super::view::{call_view, replica_views, view_of};
 use super::{Error, Request, RequestStatus, Scheduler, WorkerGroup};
 
 /// The rejection of a request that arrives while the waiting queue is at its bound (SD §7.2).
@@ -37,9 +35,6 @@ const QUEUE_FULL: &str = "scheduler waiting queue is full";
 
 /// The rejection of a waiting request whose least need exceeds the whole cache (SD §7.2).
 const OVER_CAPACITY: &str = "request exceeds total KV capacity";
-
-/// The rejection of a waiting request the policy named in `reject` (SD §7.2).
-const POLICY_REJECTED: &str = "the scheduling policy rejected the request as over capacity";
 
 /// The phases an empty batch is formed for, in the order they are preferred: the runner of the
 /// phase issues the group's queued copies, and the token and denoising runners hold the memory
@@ -139,11 +134,6 @@ impl Scheduler {
             self.waiting.len()
         };
         self.waiting.insert(at, id);
-
-        let view = view_of(&request, &self.groups);
-        self.policy
-            .events
-            .push(PolicyEvent::Arrived { request: view });
         self.requests.insert(id, request);
     }
 
@@ -235,16 +225,13 @@ impl Scheduler {
             return Vec::new();
         }
 
-        // The policy chooses the order and the work; everything below enforces the limits.
-        let room = self.room();
+        // The schedule decides who computes, on which group, and how much; everything below
+        // enforces the limits.
         let called = span::now();
-        let output = match self
-            .policy
-            .dispatch(&room, &mut self.requests, &self.groups)
-        {
-            Ok(output) => output,
+        let work = match self.pick() {
+            Ok(work) => work,
             Err(fault) => {
-                self.policy_failed(fault);
+                self.schedule_failed(fault);
                 return Vec::new();
             }
         };
@@ -252,59 +239,47 @@ impl Scheduler {
         let mut budget = (self.budget.tokens, self.budget.calls);
         let mut batches: Vec<Batch> = Vec::new();
 
-        // 1. Running requests first, in the policy's order (vLLM: "First, schedule the RUNNING
-        //    requests"). A work entry of a phase no request has is skipped.
-        for work in &output.work {
-            let id = RequestId(work.request.0);
-            if let Some(phase) = Phase::of_id(work.phase)
-                && self.is_running(id)
-            {
-                self.schedule_call(id, phase, work.tokens, &mut budget, &mut batches);
-            }
-        }
-
-        // Draft-cache refills take the prompt budget the running requests left.
-        for refill in &output.refill {
-            let id = RequestId(refill.0);
-            if self.is_running(id) {
-                self.schedule_call(id, Phase::Refill, 0, &mut budget, &mut batches);
+        // 1. Running requests first, in the schedule's order (vLLM: "First, schedule the RUNNING
+        //    requests"); the waiting requests it names are admitted after them.
+        let mut admissions = Vec::new();
+        for entry in &work {
+            if self.is_running(entry.request) {
+                self.compute(entry.request, entry.tokens, &mut budget, &mut batches);
+            } else {
+                admissions.push((entry.request, self.groups[entry.group].id()));
             }
         }
 
         // Blocks ahead of the running requests, held ahead of the step's admissions (SD §4.4).
         self.allocate_ahead();
-        // A closing scheduler offers nothing more to the host: the grace of its shutdown is for
-        // the stores already offered (`Scheduler::shutdown`).
+        // The device pages no request holds go to the host KV cache, least recently used first. A
+        // closing scheduler offers nothing more to the host: the grace of its shutdown is for the
+        // stores already offered (`Scheduler::shutdown`).
         if !self.closing {
-            self.offload(&output.offload);
-        }
-        for prefetch in &output.prefetch {
-            self.prefetch(RequestId(prefetch.0));
+            let pages = self.kv.unhosted();
+            self.offload(&pages);
         }
 
-        // 2. Then the waiting queue, in the policy's order, unless the scheduler drains with a
-        // deadline: a complete drain admits what it holds in its turn.
+        // 2. Then the waiting requests the schedule named, unless the scheduler drains with a
+        // deadline: a complete drain admits what it holds in its turn. A request's first group is
+        // the one the schedule named it in, which must serve its first call.
         if self
             .draining
             .as_ref()
             .is_none_or(|(_, _, deadline, _)| deadline.is_none())
         {
-            for reject in &output.reject {
-                let kind = RejectionKind::Overloaded;
-                self.reject_waiting(RequestId(reject.0), kind, POLICY_REJECTED);
+            for &(id, group) in &admissions {
+                if let Some(fault) = self.unserved(id, group) {
+                    self.schedule_failed(fault);
+                    return Vec::new();
+                }
             }
             // Resumed requests are tried before every request that starts (SD §3.2, §7.2 "The
-            // queue's order"). A view states no resume, so the policy's order holds among the
-            // resumed requests and among the others.
-            let mut admitted: Vec<RequestId> = output
-                .admit
-                .iter()
-                .map(|admit| RequestId(admit.0))
-                .collect();
-            admitted.sort_by_key(|id| !self.requests.get(id).is_some_and(Request::resumes));
-            for id in admitted {
+            // queue's order"); the schedule's order holds among each.
+            admissions.sort_by_key(|(id, _)| !self.requests.get(id).is_some_and(Request::resumes));
+            for (id, group) in admissions {
                 // The first that does not fit stops the queue.
-                if !self.admit(id) {
+                if !self.admit(id, Some(group)) {
                     tracing::debug!(
                         target: STEPS,
                         step = self.step,
@@ -333,15 +308,55 @@ impl Scheduler {
         let empty = self.copy_batches(&sealed);
         sealed.extend(empty);
         self.record_batches(&sealed, (called, dispatched));
-
-        // The policy is told the step ended; its next `observe` begins at the next step, which
-        // the loop numbers.
-        let duration = Span(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
-        self.policy.events.push(PolicyEvent::Stepped {
-            step: self.step.saturating_add(1),
-            duration,
-        });
         sealed
+    }
+
+    /// Request `id`, which runs, computes in this step what the schedule gave it, `asked` tokens:
+    /// a token request its next call, or the refill of its draft cache in place of it while the
+    /// cache is behind and can be written (which call runs next is the base's); a media request
+    /// every call it is ready for, each on the group that serves it.
+    fn compute(
+        &mut self,
+        id: RequestId,
+        asked: u32,
+        budget: &mut Budget,
+        batches: &mut Vec<Batch>,
+    ) {
+        let Some(request) = self.requests.get(&id) else {
+            return;
+        };
+        if request.is_video() {
+            let phases: Vec<Phase> = request.ready_phases(&self.groups).collect();
+            for phase in phases {
+                self.schedule_call(id, phase, 0, budget, batches);
+            }
+            return;
+        }
+        let Some(phase) = request.ready_phases(&self.groups).next() else {
+            return;
+        };
+        let refills = request.ready(Phase::Refill, &self.groups)
+            && refill_writable(request, &self.groups, budget.0);
+        if refills {
+            self.schedule_call(id, Phase::Refill, 0, budget, batches);
+        } else {
+            self.schedule_call(id, phase, asked, budget, batches);
+        }
+    }
+
+    /// Why the schedule may not name waiting request `id` first in `group` (by its id): the
+    /// group serves none of the request's first call. `None` when it does, or when the request no
+    /// longer waits.
+    fn unserved(&self, id: RequestId, group: GroupId) -> Option<package::Fault> {
+        let request = self.requests.get(&id)?;
+        let first = self.route(request).into_iter().next()?;
+        let serves = self.group(group).is_some_and(|entry| entry.serves(first));
+        (!serves).then(|| {
+            package::Fault::Illegal(format!(
+                "request {} first in group {}, which serves no {first} call",
+                id.0, group.0
+            ))
+        })
     }
 
     /// Records the spans of the step's batches `formed`: each batch's scheduling program call,
@@ -437,7 +452,6 @@ impl Scheduler {
                 request.num_computed_tokens += tokens;
             }
         }
-        self.mark(id);
         if let (Some(index), Some(request)) = (self.group_index(group), self.requests.get(&id)) {
             self.groups[index].occupy(phase, request);
         }
@@ -512,14 +526,16 @@ impl Scheduler {
     /// The tokens a call of `phase` takes from the step, charged to `budget`; `None` when it does
     /// not fit (SD §3.4, §7.1). A call costs one of the step's calls and:
     ///
-    /// - a prefill chunk, what the policy asked (the chunk limit when it asked nothing), cut to
-    ///   the chunk limit, the prompt left and the tokens left, then to the recurrent-state
+    /// - a prefill chunk, what the schedule asked (the chunk limit when it asked nothing), cut to
+    ///   the chunk limit and ending on a page boundary short of the prompt's end, then to the
+    ///   prompt left and the tokens left, then to the recurrent-state
     ///   checkpoints the request holds, with an image block taken whole or the chunk ending
     ///   before it, at least one token;
     /// - a refill, the chunk of the draft cache's gap the tokens left hold, ending on a kept
     ///   checkpoint when it stops short and cut to the checkpoints the request holds (none fits
     ///   when that chunk is empty);
-    /// - a decode one token, a verification one and its drafts;
+    /// - a decode one token, a verification one and the drafts the schedule asked for, at most
+    ///   those proposed;
     /// - a media call no token: it runs at a budget of 0.
     fn charge(
         &self,
@@ -544,10 +560,18 @@ impl Scheduler {
                 let left = request
                     .num_prompt_tokens
                     .saturating_sub(request.num_computed_tokens);
+                // What the schedule asked, cut to the chunk limit; a chunk that stops short of the
+                // prompt's end ends on a page boundary, so a later prefix hit reuses whole pages.
                 let chunk = match asked {
                     0 => self.budget.chunk,
                     asked => asked.min(self.budget.chunk),
                 };
+                let chunk = aligned(
+                    request.num_computed_tokens,
+                    chunk,
+                    left,
+                    self.config.block_tokens,
+                );
                 // A model with a recurrent state ends the chunk where it keeps a checkpoint it
                 // holds writable.
                 let tokens =
@@ -569,9 +593,14 @@ impl Scheduler {
                 }
             }
             Phase::Decode => 1,
+            // The token and the drafts the schedule asked to verify, at most those proposed.
             Phase::Verify => {
                 let eos = capacity.map_or(&[][..], |capacity| &capacity.eos_token_ids[..]);
-                1 + request.drafts(eos)
+                let drafts = request.drafts(eos);
+                1 + match asked {
+                    0 => drafts,
+                    asked => drafts.min(asked - 1),
+                }
             }
             _ => 0,
         };
@@ -592,7 +621,7 @@ impl Scheduler {
             group,
             phase,
             kernels: self.generations.kernels(),
-            policy: self.generations.policy(),
+            schedule: self.generations.schedule(),
             revision: self.budget.revision,
             copy_budget: self.budget.copy_budget,
             shape: Shape {
@@ -810,54 +839,18 @@ impl Scheduler {
     /// could change that has happened since (`Kv::store_refused`), or of a class without
     /// a host region is skipped.
     ///
-    /// A policy names a block once. A block whose last `Store` to the host stored nothing is
-    /// offered again by the scheduler, after the policy's blocks and least recently used first,
+    /// A block whose last `Store` to the host stored nothing is offered again, after `pages` and
+    /// least recently used first,
     /// once something that could change that answer has happened, while no request holds it and
     /// it has a device copy and no host copy (SD §4.4 "The write policy"). A step whose values
     /// switch the host tier off offloads nothing (`kv_cache_config.host_tier`).
-    pub(super) fn offload(&mut self, pages: &[BlockId]) {
+    pub(super) fn offload(&mut self, pages: &[u64]) {
         if !self.budget.host_tier {
             return;
         }
         let storing = self.host_stores();
         for store in self.kv.offload(pages, &storing, &self.groups) {
             self.submit(store);
-        }
-    }
-
-    /// The policy's `prefetch` of request `id` (SD §3.4): one `Prefetch` per source and class, by
-    /// the rule of SD §4.4, for a request that waits and has not started its admission, unless
-    /// one of those keys is still being fetched; any other id is skipped.
-    fn prefetch(&mut self, id: RequestId) {
-        let waits = self
-            .requests
-            .get(&id)
-            .is_some_and(|request| request.queued && request.status == RequestStatus::Waiting);
-        if !waits {
-            return;
-        }
-        self.key(id);
-
-        let fetching: HashSet<Key> = self
-            .held
-            .iter()
-            .chain(self.outstanding.values().map(|(_, request, _)| request))
-            .filter_map(|request| match request {
-                runtime::Request::Prefetch { keys, .. } => keys.first().copied(),
-                _ => None,
-            })
-            .collect();
-        let asks = match self.requests.get(&id) {
-            Some(request) => self.kv.prefetch_requests(request, true, &self.kv_step()),
-            None => Vec::new(),
-        };
-        for ask in asks {
-            if let runtime::Request::Prefetch { keys, .. } = &ask
-                && keys.first().is_some_and(|key| fetching.contains(key))
-            {
-                continue;
-            }
-            self.submit(ask);
         }
     }
 
@@ -881,7 +874,7 @@ impl Scheduler {
     /// or waits, which could have been served instead; otherwise nothing was formed for anything
     /// running, and the scheduler fails. A request waiting for its transfer is exempt.
     fn fail_starved(&mut self, now: Instant) {
-        let timeout = Duration::from_nanos(self.policy.limits.timeout.0);
+        let timeout = self.config.starvation_timeout;
         let starved = self
             .running
             .iter()
@@ -1045,7 +1038,7 @@ impl Scheduler {
     /// group it is placed on, then the pins, loads, clones, restores, prefetches and allocations
     /// of its expected hit (SD §4.4). It waits in `WaitingForRemoteKvs` while other requests are
     /// scheduled.
-    fn admit(&mut self, id: RequestId) -> bool {
+    fn admit(&mut self, id: RequestId, named: Option<GroupId>) -> bool {
         let Some(request) = self.requests.get(&id) else {
             return true;
         };
@@ -1068,7 +1061,7 @@ impl Scheduler {
         }
 
         // A group for each phase it runs: the regions its classes take units from follow it.
-        if !self.place(id) {
+        if !self.place(id, named) {
             return false;
         }
         let Some(request) = self.requests.get(&id) else {
@@ -1170,7 +1163,6 @@ impl Scheduler {
                 "an admission's first round is submitted"
             );
         }
-        self.mark(id);
         true
     }
 
@@ -1270,12 +1262,10 @@ impl Scheduler {
 
     /// Places request `id` on a group for every phase it runs (SD §3.5 `place`, §7.3 "Routes"),
     /// in the order of its route: a group it is placed on already; else, for a request placed
-    /// nowhere yet, the group the policy's `place` names among the candidates when there is a
-    /// choice; else the least loaded candidate. False, with the
-    /// request's placement as it was,
-    /// when a phase has no candidate or the policy faults. Each group the request is newly placed
-    /// on counts it once.
-    fn place(&mut self, id: RequestId) -> bool {
+    /// nowhere yet, `named`, the group the schedule named it in, when it is a candidate; else the
+    /// least loaded candidate. False, with the request's placement as it was, when a phase has no
+    /// candidate. Each group the request is newly placed on counts it once.
+    fn place(&mut self, id: RequestId, named: Option<GroupId>) -> bool {
         let Some(request) = self.requests.get(&id) else {
             return false;
         };
@@ -1289,20 +1279,10 @@ impl Scheduler {
             let candidates = self.candidates(request, phase);
             let nowhere = request.placement.iter().all(Option::is_none);
 
-            let named = if nowhere && candidates.len() > 1 {
-                let groups = candidates.iter().filter_map(|group| self.group(*group));
-                let replicas = replica_views(request, groups);
-                match self.policy.place(&call_view(id, phase), &replicas) {
-                    Ok(index) => Some(index),
-                    Err(fault) => {
-                        self.restore_placement(id, before);
-                        self.policy_failed(fault);
-                        return false;
-                    }
-                }
-            } else {
-                None
-            };
+            // The group the schedule named the request in takes its first call.
+            let named = named
+                .filter(|_| nowhere)
+                .and_then(|named| candidates.iter().position(|group| *group == named));
 
             let Some(request) = self.requests.get(&id) else {
                 return false;
@@ -1449,20 +1429,22 @@ impl Scheduler {
             return self.wait_for_available(id, region);
         }
 
-        // A checkpoint held by a running request is freed only by that request's end.
-        let kind = if self.state_region(region) {
-            Storage::StateUnits
-        } else {
-            Storage::KvUnits
-        };
-        let shortage = Shortage {
-            kind,
-            need: u64::from(need),
-            blocks: self.kv.blocks(region, need),
-        };
-        let victims = match self.policy.preempt(&shortage) {
+        // The schedule orders what gives way: the region's cached blocks no request holds, and
+        // the running requests of the group the short request runs on.
+        let group = self
+            .requests
+            .get(&id)
+            .and_then(|request| request.placement.iter().flatten().next().copied())
+            .and_then(|group| self.group_index(group))
+            .unwrap_or(0);
+        let units = self.kv.block_units(0, 0).unwrap_or(1).max(1);
+        let positions = need
+            .div_ceil(units)
+            .saturating_mul(self.config.block_tokens.max(1));
+        let blocks = self.kv.blocks(region, need);
+        let victims = match self.victims(group, positions, blocks) {
             Ok(victims) => victims,
-            Err(fault) => return self.policy_failed(fault),
+            Err(fault) => return self.schedule_failed(fault),
         };
         let mut evict = Vec::new();
         let mut freed = 0;
@@ -1473,16 +1455,22 @@ impl Scheduler {
         // given up and not yet answered, from evictions, or from another epoch's requests that
         // share the region; one that can never fit has ended above.
         let alone = self.running.iter().all(|running| *running == id);
+        // The base takes the victims in the schedule's order until what they free covers the
+        // shortage.
         for victim in victims {
+            if freed >= need {
+                break;
+            }
             match victim {
                 Victim::Request(victim) => {
                     let victim = RequestId(victim.0);
-                    let ends = !(alone && victim == id)
-                        && self.requests.get(&victim).is_some_and(|request| {
-                            request.status == RequestStatus::Running
-                                && !request.runs_to_end(&self.groups)
-                        });
-                    if ends {
+                    let held = self.requests.get(&victim).filter(|request| {
+                        !(alone && victim == id)
+                            && request.status == RequestStatus::Running
+                            && !request.runs_to_end(&self.groups)
+                    });
+                    if let Some(request) = held {
+                        freed += self.units_held(request, region);
                         named = true;
                         self.count_preempted();
                         self.finish(victim, migratable(MigrationCause::Drain));
@@ -1492,9 +1480,7 @@ impl Scheduler {
                 // whose eviction frees units of the short region, taken until there is room; a
                 // block a request holds, or an id that names nothing, is skipped.
                 Victim::Block(BlockId(block)) => {
-                    if freed < need
-                        && let Some((key, class)) = self.kv.victim(block, region, &self.groups)
-                    {
+                    if let Some((key, class)) = self.kv.victim(block, region, &self.groups) {
                         evict.push(key);
                         freed += self.kv.class_units(class, region).max(1);
                     }
@@ -1505,24 +1491,13 @@ impl Scheduler {
             self.submit(runtime::Request::Evict { keys: evict });
         }
 
-        // The policy named no request and every running token request is short.
+        // The schedule named no request and every running token request is short.
         if !named {
             self.preempt_last_if_all_short();
         }
         if self.is_running(id) {
             self.wait_for_available(id, region);
         }
-    }
-
-    /// Whether `region` (an index) is a state region: the region of the recurrent-state class,
-    /// whose live state is in the slot and whose every unit is one checkpoint.
-    fn state_region(&self, region: usize) -> bool {
-        self.kv.classes_in(region, &self.groups).any(|class| {
-            self.kv
-                .classes()
-                .get(usize::from(class))
-                .is_some_and(|stated| stated.state_in_slot)
-        })
     }
 
     /// Whether running request `id` can never fit in `region`: the units it holds there and the
@@ -1683,6 +1658,40 @@ impl Scheduler {
     }
 }
 
+/// Whether the scheduler can form `request`'s refill now (SD §3.4, §3.6, §7.1): the refill
+/// starts at the draft cache's end, and its draft table holds every block of its next chunk,
+/// which a step of `tokens` tokens sizes as `Scheduler::charge` and `allocate_ahead` do. A refill
+/// before its blocks arrive could not be formed, nor one under a shortage, since draft blocks
+/// take only the units the regions have free: the request computes its own call meanwhile. A
+/// drafter that keeps no cache of its own writes no draft block.
+fn refill_writable(request: &Request, groups: &[WorkerGroup], tokens: u32) -> bool {
+    let placed = request.placement[Phase::Refill.index()];
+    let Some(group) = groups.iter().find(|group| Some(group.id()) == placed) else {
+        return false;
+    };
+    let shapes = &group.capacity.cache_groups;
+    let state = shapes
+        .iter()
+        .position(|(kind, _)| kind.is_state())
+        .map(|class| (class, shapes[class].1));
+
+    // `charge` forms a chunk that continues the draft cache, of at least one token.
+    let start = request.num_draft_tokens;
+    let end = start.saturating_add(request.refill_chunk(tokens, state));
+    if request.refill_start(state) != start || end == start {
+        return false;
+    }
+    let Some(draft) = shapes.iter().position(|(kind, _)| kind.is_draft()) else {
+        return true;
+    };
+    // Positions are logical block indices: the table holds the tokens before `end` blocks.
+    let block = shapes[draft].1;
+    request
+        .blocks
+        .get(draft)
+        .is_some_and(|table| table.end.saturating_mul(block) >= end)
+}
+
 /// The groups `request` is placed on, each once, in the order of its phases.
 fn placed_groups(request: &Request) -> Vec<GroupId> {
     let mut groups = Vec::new();
@@ -1700,6 +1709,22 @@ fn is_token(phase: Phase) -> bool {
         phase,
         Phase::Prefill | Phase::Decode | Phase::Verify | Phase::Refill
     )
+}
+
+/// The tokens of a prompt chunk that starts at `start` and asks `chunk` of the `left` tokens of
+/// the prompt: all of them when it reaches the prompt's end, and otherwise ending at the last page
+/// boundary (pages of `page` tokens) at or before `start + chunk`; the whole chunk when no
+/// boundary lies within it.
+fn aligned(start: u32, chunk: u32, left: u32, page: u32) -> u32 {
+    if chunk >= left || page <= 1 {
+        return chunk;
+    }
+    let end = start.saturating_add(chunk);
+    let boundary = end / page * page;
+    match boundary > start {
+        true => boundary - start,
+        false => chunk,
+    }
 }
 
 /// Whether `group` takes another batch: fewer of its batches are in flight than its depth.
@@ -1721,15 +1746,10 @@ mod tests {
     use crate::batch::cache::CacheGroupKind;
     use proto::config::{KvCacheConfig, WorkerGroupRole};
     use proto::request::{GenerationFeatures, GenerationLimits, GenerationRequest, RequestId};
-    use scheduling::Event as PolicyEvent;
-    use scheduling::ids::BlockId;
-    use scheduling::view::Snapshot;
     use storage::runtime::{self, Completion, OwnerId, Tier};
 
-    use super::super::policy::ceilings;
-    use super::super::policy::tests::{packaged, packaged_arguments};
     use super::super::tests::{A, Bench, KV, OWNER_A, bench, key};
-    use super::super::{Blocks, Error, Output, Policy, Request, RequestStatus};
+    use super::super::{Blocks, Error, Output, Request, RequestStatus};
 
     /// The event window a test's consumer states in its welcome.
     const WINDOW: std::num::NonZeroU32 = std::num::NonZeroU32::new(64).unwrap();
@@ -1844,16 +1864,6 @@ mod tests {
         }
         let waiting: Vec<u64> = scheduler.waiting.iter().map(|id| id.0).collect();
         assert_eq!(waiting, [2, 4, 1, 3]);
-        let arrived: Vec<u64> = scheduler
-            .policy
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                PolicyEvent::Arrived { request } => Some(request.id.0),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(arrived, [1, 2, 3, 4]);
 
         scheduler.tune(|tuning| tuning.max_queued_requests = std::num::NonZeroUsize::new(4));
         scheduler.add_request(tokens(5, &[1], 8).into(), WINDOW);
@@ -1888,7 +1898,7 @@ mod tests {
         let place = |scheduler: &mut super::Scheduler, id: u64| {
             let request = Request::new(tokens(id, &[1, 2], 4).into(), 1, Instant::now(), WINDOW, 0);
             scheduler.requests.insert(RequestId(id), request);
-            let placed = scheduler.place(RequestId(id));
+            let placed = scheduler.place(RequestId(id), None);
             (placed, scheduler.requests[&RequestId(id)].placement)
         };
 
@@ -2156,14 +2166,6 @@ mod tests {
     /// Returns the number of the `Load`.
     fn copying() -> (Bench, runtime::RequestId) {
         let mut bench = bench(4096);
-        bench.scheduler.policy = Policy::new(
-            packaged("arrival"),
-            packaged_arguments(""),
-            Snapshot::default(),
-            &ceilings([], &proto::config::PolicyBudget::default()).limits,
-            &proto::config::PolicyBudget::default(),
-        )
-        .unwrap();
         for index in [0, 1] {
             let phases = [Phase::Prefill, Phase::Decode];
             serve(&mut bench, index, WorkerGroupRole::Model, &phases);
@@ -2196,7 +2198,7 @@ mod tests {
         (bench, load)
     }
 
-    /// A running request that made no progress within the policy's timeout fails the scheduler
+    /// A running request that made no progress within the starvation timeout fails the scheduler
     /// when nothing else runs or waits: nothing was formed for anything running.
     #[test]
     fn a_starved_request_alone_fails_the_scheduler() {
@@ -2219,11 +2221,11 @@ mod tests {
         );
     }
 
-    /// A block the policy's `offload` names is offered to the host once: named again while its
-    /// `Store` is held or outstanding, before `cache` shows it on the host, it is not stored
-    /// again (SD §3.4 "The policy's `offload`", §4.4 "The write policy").
+    /// A block a step offloads is offered to the host once: offered again while its `Store` is
+    /// held or outstanding, before `cache` shows it on the host, it is not stored again (SD §4.4
+    /// "The write policy").
     #[test]
-    fn a_block_the_policy_offloads_is_stored_once_until_its_store_is_answered() {
+    fn a_block_offloaded_is_stored_once_until_its_store_is_answered() {
         let mut bench = bench(4096);
         // Group A's blocks of class `KV` have a host copy region; one is on the device in A.
         bench.scheduler.kv.classes_mut()[usize::from(KV)].host = Some((2, 1));
@@ -2237,7 +2239,7 @@ mod tests {
             last_used: 1,
             refused: None,
         };
-        let page = BlockId(super::super::kv::Cached::id(&block.key));
+        let page = super::super::kv::Cached::id(&block.key);
         bench.scheduler.kv.insert(block);
 
         let store = runtime::Request::Store {
@@ -2262,9 +2264,8 @@ mod tests {
         assert!(written(&mut bench).is_empty());
     }
 
-    /// A policy names a block once; a block whose `Store` to the host stored nothing is offered
-    /// again by the scheduler, unnamed, once a `Store` into its host region has stored a block,
-    /// and not before (SD §4.4 "The write policy").
+    /// A block whose `Store` to the host stored nothing is offered again, once a `Store` into its
+    /// host region has stored a block, and not before (SD §4.4 "The write policy").
     #[test]
     fn a_block_whose_store_stored_nothing_is_offered_again_once_its_host_region_stores_one() {
         let mut bench = bench(4096);
@@ -2281,7 +2282,7 @@ mod tests {
             last_used: 1,
             refused: None,
         };
-        let page = BlockId(super::super::kv::Cached::id(&block.key));
+        let page = super::super::kv::Cached::id(&block.key);
         bench.scheduler.kv.insert(block);
         let store = runtime::Request::Store {
             group: A,

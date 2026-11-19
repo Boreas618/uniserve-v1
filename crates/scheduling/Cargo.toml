@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The program SDK: the Program trait and its exports, the inputs and outputs of the control, routing and KV programs, the scheduling policy's interface and the processing interface, compiled into every program and every host."
+description = "The program SDK: the Program trait and its exports, the inputs and outputs of the KV program, a replica's role and the processing interface, compiled into every program and every host."
 
 [dependencies]
 # The logging facade a program writes with, forwarded to the host's `uniserve.log`.

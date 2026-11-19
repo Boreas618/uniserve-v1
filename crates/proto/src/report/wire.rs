@@ -40,8 +40,7 @@ impl From<&SchedulerStats> for wire::SchedulerStats {
             evicted_blocks: stats.evicted_blocks,
             given_up_draft_blocks: stats.given_up_draft_blocks,
             steps: stats.steps,
-            policy_calls: stats.policy_calls,
-            policy_fuel: stats.policy_fuel,
+            schedule_calls: stats.schedule_calls,
             queued_tokens: stats.queued_tokens,
             device_pages: Some(stats.device_pages.into()),
             host_pages: Some(stats.host_pages.into()),
@@ -110,8 +109,7 @@ impl From<wire::SchedulerStats> for SchedulerStats {
             evicted_blocks: stats.evicted_blocks,
             given_up_draft_blocks: stats.given_up_draft_blocks,
             steps: stats.steps,
-            policy_calls: stats.policy_calls,
-            policy_fuel: stats.policy_fuel,
+            schedule_calls: stats.schedule_calls,
             queued_tokens: stats.queued_tokens,
             // An absent message states no page, as Protobuf states every absent scalar as zero.
             device_pages: stats.device_pages.unwrap_or_default().into(),
@@ -411,7 +409,7 @@ mod tests {
                     ..DomainSchedulerStats::default()
                 },
             ],
-            policy_fuel: 9,
+            schedule_calls: 9,
             ..SchedulerStats::default()
         };
 

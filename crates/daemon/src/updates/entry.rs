@@ -10,10 +10,8 @@
 //! - an epoch (engines of another build than the daemon's image, the build configuration, the
 //!   checkpoint) or a replaced Storage Server: an update in its epoch form, target engines
 //!   started beside the serving ones;
-//! - the root package's module (its model, kernels and probes), the policy or the graphs'
-//!   options: an update in its generation form, inside the serving engines, once the target's
-//!   module set is fixed at the Build Servers, so a policy revision installed since the serving
-//!   epoch's apply is a change too;
+//! - the root package's module (its model, schedule and probes) or the graphs' options: an
+//!   update in its generation form, inside the serving engines;
 //! - step options: in place, at the engines' next step.
 //!
 //! `Leader::apply` decides in that order and starts the update, which commits by itself once
@@ -50,8 +48,7 @@ const DAEMON_STEPS: [&str; 6] = [
 ];
 
 /// Whether `changes` change an option a generation takes: the root package's module, the
-/// graphs' options, the probed modules and the like, each a generation whatever modules the
-/// change fixes.
+/// graphs' options and the like.
 fn takes_generation(changes: &[proto::reload::Change]) -> bool {
     changes
         .iter()
@@ -299,9 +296,8 @@ impl Leader {
             return Err(UpdateError::InProgress);
         }
         let current = service::lock(&replicas[0].config).clone();
-        // The one selection of an apply: every interface's revision is fixed at the Build
-        // Servers before anything is compared. The daemon's own options change first, by an exec
-        // whose next image applies the change again, so nothing is selected for them.
+        // The daemon's own options change first, by an exec whose next image applies the change
+        // again.
         let named = crate::epoch::change(
             &crate::leader::deployment(&current)?,
             &crate::leader::deployment(&target)?,
@@ -309,21 +305,18 @@ impl Leader {
         if named == Change::Host {
             return self.apply_in_place(target, stated, revision).await;
         }
-        let mut next = crate::leader::deployment(&target)?;
-        next.modules = self.fix_modules(&target).await?;
+        let next = crate::leader::deployment(&target)?;
         let Some((serving, record)) = self.updates.epochs().serving() else {
             return self.apply_in_place(target, stated, revision).await;
         };
-        // A generation is decided by what the serving engines would execute: the fixed set's
-        // policy against the serving epoch's, the graphs' capture, and the other options a
-        // generation takes.
+        // A generation is decided by what the serving engines would execute: the root package's
+        // module, the graphs' capture, and the other options a generation takes.
         // Engines of another build than this daemon's image are an epoch: the daemon starts
         // the target's engines from its own image, beside the serving ones, which run the build
         // of the image that started them (the slow path).
         let form = if named == Change::Epoch || record.config.executable != next.engine.executable {
             Effect::Epoch
         } else if takes_generation(&proto::reload::changes(Some(&current), &target))
-            || record.policy != next.modules.policy
             || graphs_move(&record.config, &next.engine)
         {
             Effect::Generation
@@ -351,22 +344,15 @@ impl Leader {
         }
     }
 
-    /// Whether `target`, the current configuration again, selects other module revisions than
-    /// the serving epoch runs: an installed policy package the Build Servers resolve to a
-    /// revision installed since the serving epoch's apply. Such a target is a change though no
-    /// option changed, and so is a serving epoch whose engines run another build than this
-    /// daemon's image ([`proto::BUILD`]), as after the daemon moved to a new image: the target's
-    /// engines run this one.
-    ///
-    /// # Errors
-    ///
-    /// As [`Leader::apply`] when the module set cannot be fixed.
-    pub(crate) async fn reselects(&self, target: &Config) -> Result<bool, UpdateError> {
-        let modules = self.fix_modules(target).await?;
-        let Some((_, record)) = self.updates.epochs().serving() else {
-            return Ok(false);
-        };
-        Ok(record.config.executable != proto::BUILD || record.policy != modules.policy)
+    /// Whether the serving epoch's engines run another build than this daemon's image
+    /// ([`proto::BUILD`]), as after the daemon moved to a new image: the current configuration
+    /// applied again is then a change though no option changed, whose target engines run this
+    /// image's build.
+    pub(crate) fn runs_other_build(&self) -> bool {
+        self.updates
+            .epochs()
+            .serving()
+            .is_some_and(|(_, record)| record.config.executable != proto::BUILD)
     }
 
     /// The per-replica path of a change that starts no update: the daemon's own options (a
@@ -402,32 +388,8 @@ impl Leader {
         })
     }
 
-    /// Fixes the module set `target` runs: every interface's revision, as
-    /// the deployment's Build Server on this node holds it, prepared on every host `target`'s
-    /// processes run on before anything starts from it.
-    async fn fix_modules(&self, target: &Config) -> Result<crate::epoch::ModuleSet, UpdateError> {
-        let named = crate::epoch::modules_of(target);
-        // A daemon that starts no engine of its own has no Build Server to
-        // select at, no daemons of other hosts to reach, and no engine to move.
-        let control = Arc::clone(
-            self.replicas()[0]
-                .control
-                .get()
-                .ok_or(UpdateError::NoEngine)?,
-        );
-        let hosts = target
-            .engine_config()
-            .and_then(|engine| crate::leader::epoch_hosts(&engine))
-            .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
-        let local = crate::engine::control::BuildServer {
-            host: control.host().to_owned(),
-            socket: control.build_server().to_owned(),
-        };
-        crate::leader::fix_modules(local, Some(control), hosts, named).await
-    }
-
     /// Starts an update in its generation form: the serving engines prepare
-    /// `next`'s policy, root package's module and graphs, and switch to them.
+    /// `next`'s root package's module and graphs, and switch to them.
     async fn generation_update(
         &self,
         number: u64,
@@ -485,11 +447,10 @@ impl Leader {
         });
         for replica in self.replicas() {
             let (follower, updater) = (Arc::clone(&replica), Arc::clone(&self.updates));
-            let (config, modules, kept) =
-                (next.config.clone(), next.modules.clone(), options.clone());
+            let (config, kept) = (next.config.clone(), options.clone());
             replica.follow(options, async move {
                 follower
-                    .follow_generation(&updater, number, &kept, config, modules)
+                    .follow_generation(&updater, number, &kept, config)
                     .await;
             });
         }
@@ -615,8 +576,7 @@ impl Leader {
         // one allocator, its engine control: none collides with a standby's or with any other
         // engine of the deployment.
         let launches =
-            crate::leader::epoch_launches(&engine, &next.modules, target_epoch, revision)
-                .map_err(refused)?;
+            crate::leader::epoch_launches(&engine, target_epoch, revision).map_err(refused)?;
         // The update moves every replica of a target of another number of replicas, and
         // otherwise the replicas the change touches, the others serving on in their epochs.
         let found = serving_of(&replicas)?;
@@ -704,7 +664,6 @@ impl Leader {
             .expect("a recorded epoch's record is never removed");
         let mut record = serving_record;
         record.config = next.engine.clone();
-        record.policy = next.modules.policy.clone();
         record.previous = None;
         // The target's generation is set only by its own engines' reports.
         record.generation = None;
@@ -1191,154 +1150,24 @@ mod tests {
         }));
     }
 
-    /// One installed package revision: its interface, backend and revision.
-    type Installed = (String, String, u32);
-
-    /// The deployment's Build Server on the leader's node, which an apply fixes the target's
-    /// module revisions at (`list`) and prepares them at (`prepare`), played by the test: it holds
-    /// the package revisions a test installs, answers `list` with what it holds and `prepare`
-    /// with the revisions it was asked for. It counts the `prepare`s it answered: an apply fixes
-    /// its module set by one.
-    struct BuildServer {
-        socket: std::path::PathBuf,
-        installed: Arc<std::sync::Mutex<Vec<Installed>>>,
-        prepared: Arc<std::sync::Mutex<usize>>,
-    }
-
-    impl BuildServer {
-        /// Serves on a socket in `directory` until the test process ends.
-        fn serve(directory: &std::path::Path) -> Self {
-            let socket = directory.join("build-server.sock");
-            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-            let installed = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let prepared = Arc::new(std::sync::Mutex::new(0));
-            let (held, built) = (Arc::clone(&installed), Arc::clone(&prepared));
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(stream) = stream else {
-                        return;
-                    };
-                    let (held, built) = (Arc::clone(&held), Arc::clone(&built));
-                    std::thread::spawn(move || answer(stream, &held, &built));
-                }
-            });
-            Self {
-                socket,
-                installed,
-                prepared,
-            }
-        }
-
-        /// Installs `backend`'s revision `revision` of operator `op`.
-        fn install(&self, op: &str, backend: &str, revision: u32) {
-            service::lock(&self.installed).push((op.to_owned(), backend.to_owned(), revision));
-        }
-
-        /// The `prepare`s answered so far.
-        fn prepared(&self) -> usize {
-            *service::lock(&self.prepared)
-        }
-    }
-
-    /// Answers each request a client sends on `stream`, one after another, until it closes.
-    fn answer(
-        stream: std::os::unix::net::UnixStream,
-        installed: &std::sync::Mutex<Vec<Installed>>,
-        prepared: &std::sync::Mutex<usize>,
-    ) {
-        use build_server::protocol::wire::{self, request::Request, server_message::Message};
-
-        let Ok(mut connection) = service::Connection::new(stream) else {
-            return;
-        };
-        while let Ok(request) = connection.recv_next::<wire::Request>() {
-            let message = match request.request {
-                Some(Request::List(_)) => Message::Listing(wire::ListResponse {
-                    packages: service::lock(installed)
-                        .iter()
-                        .map(|(op, backend, revision)| wire::PackageEntry {
-                            op: op.clone(),
-                            backend: backend.clone(),
-                            revision: *revision,
-                            ..wire::PackageEntry::default()
-                        })
-                        .collect(),
-                }),
-                Some(Request::Prepare(prepare)) => {
-                    *service::lock(prepared) += 1;
-                    let mut packages = Vec::new();
-                    for requested in prepare.packages {
-                        let Some(wire::package_request::Selector::Package(package)) =
-                            requested.selector
-                        else {
-                            continue;
-                        };
-                        packages.push(wire::SlotPackage {
-                            op: requested.op,
-                            package: Some(package),
-                        });
-                    }
-                    Message::Prepared(wire::PrepareResponse { packages })
-                }
-                _ => Message::Refused(wire::Refusal {
-                    reason: "the test's Build Server answers list and prepare".to_owned(),
-                    upstream: String::new(),
-                }),
-            };
-            let reply = wire::ServerMessage {
-                message: Some(message),
-            };
-            if connection.deliver(&reply).is_err() {
-                return;
-            }
-        }
-    }
-
-    /// A leader that serves epoch 1 of the test engine's configuration, whose module set its
-    /// start fixed at its Build Server, which holds the scheduling program at revision 1; and
-    /// that Build Server.
-    async fn serving(directory: &std::path::Path) -> (Leader, BuildServer) {
-        let build_server = BuildServer::serve(directory);
-        let leader = serving_at(directory, &build_server).await;
-        (leader, build_server)
-    }
-
-    /// A leader that serves epoch 1 of the test engine's configuration, whose module set its
-    /// start fixed at `build_server`, which holds the scheduling program at revision 1 beside
-    /// what the test installed there.
-    async fn serving_at(directory: &std::path::Path, build_server: &BuildServer) -> Leader {
+    /// A leader that serves epoch 1 of the test engine's configuration through an engine control
+    /// bound in `directory`.
+    async fn serving(directory: &std::path::Path) -> Leader {
         let leader = crate::test_support::served_engine(crate::test_support::CHAT);
         let config = service::lock(&leader.replicas()[0].config).clone();
-        build_server.install(proto::module::PROGRAM, proto::config::DEFAULT_SCHEDULING, 1);
-
         let control = crate::engine::control::EngineControl::new(
             &directory.join("requests.sock"),
             service::Endpoint::unix(directory.join("processes.sock")).to_string(),
             config.leader_host(),
             "deployment".to_owned(),
-            build_server.socket.clone(),
+            directory.join("build-server.sock"),
         )
         .unwrap();
         let _ = leader.replicas()[0].control.set(Arc::new(control));
-
-        // The start's selection: every unset revision at the latest installed one.
-        let local = crate::engine::control::BuildServer {
-            host: config.leader_host(),
-            socket: build_server.socket.clone(),
-        };
-        let named = crate::epoch::modules_of(&config);
-        let started = tokio::task::spawn_blocking(move || {
-            crate::engine::control::with_store_modules(&local, &named)
-        })
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(started.policy.revision, 1);
         leader.updates.epochs().record(
             1,
             crate::epoch::EpochRecord {
                 config: config.engine_config().unwrap(),
-                policy: started.policy,
                 previous: None,
                 status: proto::admin::EpochState::Serving,
                 generation: Some(1),
@@ -1360,23 +1189,21 @@ mod tests {
         Box::pin(leader.apply(target, stated, false, 2, 2)).await
     }
 
-    /// The deployment's own package again selects nothing new and converges unchanged. A change
-    /// of another option that takes an epoch fixes its modules once more.
+    /// The deployment's own package again converges unchanged, and a change of an option that
+    /// builds the engine is an epoch.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unchanged_package_converges_unchanged() {
         let directory = tempfile::tempdir().unwrap();
-        let (leader, build_server) = serving(directory.path()).await;
+        let leader = serving(directory.path()).await;
         let current = changed(&leader, |_| {});
 
-        let reselects = leader.reselects(&current).await.unwrap();
         assert!(
-            !reselects,
-            "the package again selects the serving revisions"
+            !leader.runs_other_build(),
+            "the serving engines run this image's build"
         );
         let applied = apply(&leader, current).await.unwrap();
         assert_eq!(applied, Applied::Unchanged);
         assert!(leader.updates.in_flight().is_none(), "no update started");
-        assert_eq!(build_server.prepared(), 2);
 
         let fewer = changed(&leader, |config| {
             config.max_running_requests = std::num::NonZeroUsize::new(3).unwrap();
@@ -1386,7 +1213,6 @@ mod tests {
             !matches!(moved, Ok(Applied::Unchanged | Applied::InPlace)),
             "a change of the slot count is an epoch: {moved:?}"
         );
-        assert_eq!(build_server.prepared(), 3);
     }
 
     /// The serving epoch's engines run another build than this daemon's image, as after the
@@ -1395,7 +1221,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn engines_of_another_build_than_the_daemons_image_are_an_epoch() {
         let directory = tempfile::tempdir().unwrap();
-        let (leader, _build_server) = serving(directory.path()).await;
+        let leader = serving(directory.path()).await;
         let epochs = leader.updates.epochs();
         let (serving, mut record) = epochs.serving().unwrap();
         record.config.executable = "1.0.0+0123456789abcdef".to_owned();
@@ -1403,7 +1229,7 @@ mod tests {
 
         let current = changed(&leader, |_| {});
         assert!(
-            leader.reselects(&current).await.unwrap(),
+            leader.runs_other_build(),
             "the package again moves the engines to this daemon's build"
         );
         let applied = apply(&leader, current).await;

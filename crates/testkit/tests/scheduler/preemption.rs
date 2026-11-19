@@ -19,15 +19,13 @@
 //! retiring.
 
 use std::num::NonZeroU32;
-use std::sync::Arc;
 use std::time::Duration;
 
 use engine::batch::Phase;
 use engine::batch::cache::CacheGroupKind;
-use engine::scheduler::{Message, policy};
+use engine::scheduler::Message;
 use proto::report::SchedulerStats;
 use proto::request::{Event, FinishReason, MigrationCause, RequestId};
-use scheduling::{Nanos, Parameters};
 use storage::runtime::Request;
 
 use crate::harness::{A, BLOCK, Deployment, Harness, prompt, token};
@@ -476,19 +474,6 @@ fn a_mutual_shortage_preempts_the_last_admitted_of_the_lowest_priority() {
     );
 }
 
-/// Serves the packaged policy again with a starvation bound of `timeout`.
-fn starve_after(harness: &mut Harness, timeout: Duration) {
-    let module = Arc::new(policy::load(&testkit::packaged_module()).unwrap());
-    let parameters = Parameters {
-        timeout: Some(Nanos(u64::try_from(timeout.as_nanos()).unwrap())),
-        ..testkit::packaged_parameters()
-    };
-    let (reply, replied) = crossbeam_channel::bounded(1);
-    harness.apply(Message::SetPolicy(module, parameters, reply));
-    assert!(matches!(replied.try_recv(), Ok(Ok(()))));
-    harness.apply(Message::CommitPolicy);
-}
-
 /// Withholds the answers to every later `Allocate` of request `id`'s owner, once it ran a batch:
 /// it runs out of blocks within its low watermark and is left out from then on.
 fn withhold_allocations(harness: &mut Harness, id: RequestId) {
@@ -499,13 +484,14 @@ fn withhold_allocations(harness: &mut Harness, id: RequestId) {
     );
 }
 
-/// A running request that makes no progress within the policy's timeout ends with `Error` while
+/// A running request that makes no progress within the starvation timeout ends with `Error` while
 /// another request is served, which runs on to its end (SD §3.6 `fail_starved`, §7.2 "Starvation
 /// bound").
 #[test]
 fn a_starved_request_fails_alone_while_another_is_served() {
-    let mut harness = Deployment::tokens().build();
-    starve_after(&mut harness, Duration::from_millis(300));
+    let mut harness = Deployment::tokens()
+        .starving_after(Duration::from_millis(300))
+        .build();
     let starved = harness.submit(token(1, 5, 40));
     let served = harness.submit(token(2, 5, 50));
     withhold_allocations(&mut harness, starved);
@@ -524,13 +510,14 @@ fn a_starved_request_fails_alone_while_another_is_served() {
     assert_eq!(harness.tokens(served).len(), 50);
 }
 
-/// A running request that makes no progress within the policy's timeout, with no other request
+/// A running request that makes no progress within the starvation timeout, with no other request
 /// to serve, means the scheduler forms nothing for anything it runs: it fails, and the request
 /// leaves as `Migratable { Loss }` (SD §3.6 `fail_starved`, §7.2 "Starvation bound").
 #[test]
 fn a_starved_request_with_nothing_else_to_serve_fails_the_scheduler() {
-    let mut harness = Deployment::tokens().build();
-    starve_after(&mut harness, Duration::from_millis(300));
+    let mut harness = Deployment::tokens()
+        .starving_after(Duration::from_millis(300))
+        .build();
     let starved = harness.submit(token(1, 5, 40));
     withhold_allocations(&mut harness, starved);
 

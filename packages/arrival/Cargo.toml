@@ -1,0 +1,17 @@
+[package]
+name = "arrival"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The built-in schedule: first come first served, running requests first, prompts in chunks; in a shortage the least recently read free blocks, then the lowest-priority latest request."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base the unit tests answer the schedule's calls from.
+uniserve-testing.workspace = true
+
+[lints]
+workspace = true

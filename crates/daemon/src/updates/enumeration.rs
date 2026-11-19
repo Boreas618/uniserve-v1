@@ -22,13 +22,13 @@ use serde_json::Value;
 use testkit::process::Refusals;
 
 use crate::config::{Config, UpdateConfig};
-use crate::epoch::{Epoch, EpochRecord, Epochs, PackageRevision};
+use crate::epoch::{Epoch, EpochRecord, Epochs};
 use crate::supervision::processes::Processes;
 use crate::test_support::Engines;
+use crate::updates::Updater;
 use crate::updates::trace::Trace;
 use crate::updates::trial::Trial;
 use crate::updates::update::{EpochSwitch, Node, RoomWanted, Update};
-use crate::updates::Updater;
 
 const SERVING: u64 = 1;
 const TARGET: u64 = 2;
@@ -189,7 +189,11 @@ impl Deployment {
     fn new(configuration: &Configuration) -> Self {
         let epochs = Arc::new(Epochs::default());
         let (mut engines, link) = Engines::link(configuration.refusals.clone());
-        for engine in configuration.serving.iter().chain(&configuration.bystanders) {
+        for engine in configuration
+            .serving
+            .iter()
+            .chain(&configuration.bystanders)
+        {
             engines.serve(engine.launch);
         }
         let processes = Processes::new(
@@ -207,17 +211,16 @@ impl Deployment {
             SERVING,
             EpochRecord {
                 config: serving.engine.clone(),
-                policy: serving.modules.policy.clone(),
                 previous: None,
                 status: EpochState::Serving,
                 generation: Some(1),
             },
         );
         let mut target = serving.clone();
-        target.modules.policy = PackageRevision {
-            revision: serving.modules.policy.revision + 1,
-            ..serving.modules.policy.clone()
-        };
+        target.engine.package = Some(proto::config::Package {
+            directory: "/deployment".to_owned(),
+            digest: "next".to_owned(),
+        });
         let layout = target.engine.layout();
         let node = |engine: &Engine| {
             Node::new(
@@ -244,7 +247,6 @@ impl Deployment {
             Form::Epoch => {
                 let mut record = epochs.get(SERVING).expect("the serving record");
                 record.generation = None;
-                record.policy = target.modules.policy.clone();
                 let mut target_config = target.engine.clone();
                 if configuration.across {
                     target_config.max_running_requests = target_config
@@ -256,10 +258,7 @@ impl Deployment {
                     .targets
                     .iter()
                     .map(|engine| {
-                        let mut args = proto::config::EngineArgs::new(
-                            target_config.clone(),
-                            target.modules.clone(),
-                        );
+                        let mut args = proto::config::EngineArgs::new(target_config.clone());
                         args.epoch = engine.epoch;
                         args.host = engine.host.to_owned();
                         args.rank = engine.rank;
@@ -352,8 +351,10 @@ impl Deployment {
                 self.updater.commit();
             }
             Input::Rollback => {
-                self.updater
-                    .rollback(Failure::new(FailureKind::Decision, "the operator".to_owned()));
+                self.updater.rollback(Failure::new(
+                    FailureKind::Decision,
+                    "the operator".to_owned(),
+                ));
             }
             Input::BeginTrial => {
                 let thresholds = RollbackConfig {
@@ -585,28 +586,34 @@ fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (u
             .flat_map(|state| (0..alphabet.len()).map(move |input| (state, input)))
             .collect();
         let chunk = work.len().div_ceil(threads).max(1);
-        let reached: Vec<(usize, usize, Option<Value>, Value, bool)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = work
-                .chunks(chunk)
-                .map(|part| {
-                    let (level, alphabet) = (&level, &alphabet);
-                    scope.spawn(move || {
-                        part.iter()
-                            .map(|&(state, input)| {
-                                let (path, pre, refusing) = &level[state];
-                                let (transition, post, refusing) =
-                                    step(configuration, alphabet, path, input, (pre, *refusing));
-                                (state, input, transition, post, refusing)
-                            })
-                            .collect::<Vec<_>>()
+        let reached: Vec<(usize, usize, Option<Value>, Value, bool)> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = work
+                    .chunks(chunk)
+                    .map(|part| {
+                        let (level, alphabet) = (&level, &alphabet);
+                        scope.spawn(move || {
+                            part.iter()
+                                .map(|&(state, input)| {
+                                    let (path, pre, refusing) = &level[state];
+                                    let (transition, post, refusing) = step(
+                                        configuration,
+                                        alphabet,
+                                        path,
+                                        input,
+                                        (pre, *refusing),
+                                    );
+                                    (state, input, transition, post, refusing)
+                                })
+                                .collect::<Vec<_>>()
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|handle| handle.join().expect("an enumeration thread"))
-                .collect()
-        });
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|handle| handle.join().expect("an enumeration thread"))
+                    .collect()
+            });
         let mut next = Vec::new();
         for (state, input, transition, post, refusing) in reached {
             if let Some(transition) = transition {
@@ -663,7 +670,11 @@ fn enumerate_named(name: &str) {
             "{name}: a transition without an input"
         );
         if let Some(ended) = transition["post"]["ended"].as_array() {
-            ends.extend(ended.iter().filter_map(|end| end[1].as_str().map(str::to_owned)));
+            ends.extend(
+                ended
+                    .iter()
+                    .filter_map(|end| end[1].as_str().map(str::to_owned)),
+            );
         }
         if let Some(file) = file.as_mut() {
             writeln!(file, "{transition}").expect("a transition is written");

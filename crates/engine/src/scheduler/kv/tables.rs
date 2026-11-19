@@ -50,7 +50,6 @@ use crate::batch::cache::CacheGroupKind;
 use crate::batch::{Batch, Phase};
 use proto::config::{KvCacheConfig, SchedulerConfig};
 use proto::request::{ImageEncoder, RequestId};
-use scheduling::Event;
 use storage::Key;
 use storage::key::{Digest, encoder_output, page_key, page_root};
 use storage::runtime::{self, Completion, GroupId, OwnerId, Tier};
@@ -1388,26 +1387,6 @@ impl Kv {
             .collect()
     }
 
-    /// The `Prefetch`es that deepen a token request's expected `hit` (SD §4.4): from the remote
-    /// store (Mooncake Store) when the blocks `cache` says it holds deepen the hit by at least
-    /// the policy's `prefetch_min_tokens`; with `forced`, the policy named the request and any
-    /// deepening is asked for. It deepens it only to a boundary with which the admission holds
-    /// no more than the regions' capacity alone ([`Kv::holds_alone`]). One per cache class
-    /// but the draft cache, with the class's keys beyond what the device and the host hold, and a
-    /// deadline of the copy timeout of the deepening from now (`SchedulerConfig::copy_timeout`).
-    pub(crate) fn prefetch_requests(
-        &self,
-        request: &Request,
-        forced: bool,
-        step: &Step,
-    ) -> Vec<runtime::Request> {
-        let Some(group) = kv_group(request, step.groups) else {
-            return Vec::new();
-        };
-        let (hit, outlooks) = self.lookup(request, (group, true), step.groups, step.budget);
-        self.prefetches(request, (group, hit, &outlooks), forced, step)
-    }
-
     fn prefetches(
         &self,
         request: &Request,
@@ -1739,14 +1718,12 @@ impl Kv {
     /// its `Load` comes narrowed to no key ([`super::covered`]), and the positions it named are
     /// missing like those a short pin leaves, for the admission's last round to allocate. A pin
     /// that falls short of what `cache` expected, and the prefetch it calls for, read the
-    /// positions it lost from the lower tiers ([`Kv::reread`]). What the request gives up is
-    /// told to the policy through `told`.
+    /// positions it lost from the lower tiers ([`Kv::reread`]).
     pub(crate) fn filled(
         &mut self,
         request: &mut Request,
         (asked, completion): (&runtime::Request, &Completion),
         step: &Step,
-        told: &mut Vec<Event>,
     ) -> Vec<runtime::Request> {
         // A handoff's import holds what its lend held (`handoff.rs`).
         if let runtime::Request::Import { owner, tables, .. } = asked {
@@ -1891,7 +1868,7 @@ impl Kv {
         } else if held > 0 {
             follow.push(release(owner, class, at, held));
             let released = keys.get(..held as usize).unwrap_or_default().to_vec();
-            self.unpin(Some(request), &released, groups, told);
+            self.unpin(Some(request), &released, groups);
         }
 
         if let Completion::Pinned { host, .. } = completion
@@ -1971,12 +1948,11 @@ impl Kv {
     /// most the expected hit, whose blocks the read-only entries hold (the cloned partial last
     /// block included where every class holds it); the read-only entries beyond it are given up,
     /// and every position of the first chunk and the low watermark that no entry holds is
-    /// allocated. What the request gives up is told to the policy through `told`.
+    /// allocated.
     pub(crate) fn missing_requests(
         &mut self,
         request: &mut Request,
         step: &Step,
-        told: &mut Vec<Event>,
     ) -> Vec<runtime::Request> {
         let groups = step.groups;
         let mut asks = Vec::new();
@@ -2037,7 +2013,7 @@ impl Kv {
             hit
         };
 
-        self.unpin(Some(request), &unpinned, groups, told);
+        self.unpin(Some(request), &unpinned, groups);
         request.blocks = blocks;
         request.num_cached_tokens = hit;
         request.num_host_tokens = request.num_host_tokens.min(hit);
@@ -2512,13 +2488,12 @@ impl Kv {
     /// window the blocks entirely before `visible - window`; a recurrent-state table, once the
     /// call wrote the checkpoint ahead of its base, its base, unless a refill continues from the
     /// base, which then stays while a checkpoint the target wrote is given up. A full-attention
-    /// table keeps everything. What the request gives up is told to the policy through `told`.
+    /// table keeps everything.
     pub(crate) fn give_up_behind(
         &mut self,
         request: &mut Request,
         (batch, row): (&Batch, usize),
         (groups, config): (&[WorkerGroup], &SchedulerConfig),
-        told: &mut Vec<Event>,
     ) -> Vec<runtime::Request> {
         let Some(owner) = kv_owner(request) else {
             return Vec::new();
@@ -2576,7 +2551,7 @@ impl Kv {
         }
 
         request.blocks = tables;
-        self.unpin(Some(request), &unpinned, groups, told);
+        self.unpin(Some(request), &unpinned, groups);
         asks
     }
 
@@ -2657,13 +2632,11 @@ impl Kv {
     /// The `Release` of `request`'s whole draft table: its draft cache is empty from now on, and
     /// its table starts again at the first block its next call needs (SD §4.2). Returns the
     /// release, per region the units it frees once the buffer pool reclaims them, and the blocks
-    /// given up; `None` for a request with no draft table. What the request gives up is told to
-    /// the policy through `told`.
+    /// given up; `None` for a request with no draft table.
     pub(crate) fn give_up_draft(
         &mut self,
         request: &mut Request,
         groups: &[WorkerGroup],
-        told: &mut Vec<Event>,
     ) -> Option<(Vec<runtime::Request>, Vec<u32>, u32)> {
         let (owner, group) = (kv_owner(request)?, kv_group(request, groups)?);
         let (index, _) = draft_class(request, groups)?;
@@ -2684,7 +2657,7 @@ impl Kv {
 
         request.blocks[index] = Blocks::default();
         request.num_draft_tokens = 0;
-        self.unpin(Some(request), &unpinned, groups, told);
+        self.unpin(Some(request), &unpinned, groups);
         Some((asks, freed, table.end.saturating_sub(table.first)))
     }
 }
@@ -2752,7 +2725,7 @@ mod tests {
     /// The event window a test's consumer states in its welcome.
     const WINDOW: std::num::NonZeroU32 = std::num::NonZeroU32::new(64).unwrap();
 
-    use super::super::super::tests::{capacity, idle_policy};
+    use super::super::super::tests::capacity;
     use super::super::super::{Blocks, Executor, Output, Request, RequestStatus, Scheduler};
     use super::super::{DEVICE, HOST, REMOTE};
     use super::{
@@ -2889,8 +2862,7 @@ mod tests {
             0,
             engine,
             vec![(groups[0].clone(), stated)],
-            idle_policy(),
-            scheduling::Parameters::default(),
+            None,
             Box::new(Stamps(Arc::clone(&stamped))),
             output,
             Arc::new(crate::batch::Generations::default()),
@@ -3074,7 +3046,7 @@ mod tests {
             group: A,
             phase,
             kernels: 0,
-            policy: 0,
+            schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape::decode(1, Variant::DecodeGreedy),
@@ -4463,36 +4435,13 @@ mod tests {
         assert_eq!(session.scheduler.admission_reserve()[0], 1 + 2);
     }
 
-    #[test]
-    fn a_waiting_request_the_policy_names_is_prefetched_for_any_deepening() {
-        let mut session = serving(&[full(64)], KvCacheConfig::default());
-        let id = session.request(1, (1..=1000).collect());
-        let keys = session.row(id).keys[0].clone();
-        session.list(&[(keys[0], 0, DEVICE), (keys[1], 0, REMOTE)]);
-
-        // 64 tokens more is short of the admission's threshold, not of the policy's naming.
-        let fetched = |forced| {
-            let step = session.scheduler.kv_step();
-            session
-                .scheduler
-                .kv
-                .prefetch_requests(session.row(id), forced, &step)
-        };
-        assert!(fetched(false).is_empty());
-        let asks = fetched(true);
-        let [runtime::Request::Prefetch { keys: wanted, .. }] = &asks[..] else {
-            panic!("one prefetch, not {asks:?}");
-        };
-        assert_eq!(&wanted[..], &keys[1..2]);
-    }
-
     /// The KV decisions built alone answer an admission from the keys its request needs and the
     /// group it runs on: the leading blocks `cache` holds on the device in that group are pinned
     /// as the hit, and the blocks of the first chunk after it and the low watermark are
     /// allocated, for the request's owner there.
     #[test]
     fn the_kv_decisions_alone_pin_the_hit_and_allocate_the_first_chunk() {
-        use proto::config::DEFAULT_POLICY_MIN_PREFETCH_TOKENS;
+        use proto::config::DEFAULT_PREFETCH_MIN_TOKENS;
 
         use super::super::super::Budget;
         use super::super::super::tests::{KV, OWNER_A, attached};
@@ -4520,10 +4469,9 @@ mod tests {
             .map(|&key| (key, KV, 2, DEVICE, 1, 0))
             .collect();
         kv.submitted(&runtime::Request::List);
-        let mut told = Vec::new();
         let listed = (&runtime::Request::List, None);
         let completion = Completion::Listing { keys: listing };
-        kv.learn(listed, None, &completion, &groups, &mut told);
+        kv.learn(listed, None, &completion, &groups);
 
         let config = SchedulerConfig::default();
         let budget = Budget {
@@ -4540,7 +4488,7 @@ mod tests {
             groups: &groups,
             config: &config,
             budget: &budget,
-            prefetch_min_tokens: DEFAULT_POLICY_MIN_PREFETCH_TOKENS,
+            prefetch_min_tokens: DEFAULT_PREFETCH_MIN_TOKENS,
         };
         assert_eq!(kv.expected(&request, &groups, &budget), 6);
         let asks = kv.admission_requests(&mut request, &step);

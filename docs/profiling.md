@@ -185,7 +185,7 @@ Every request has a timeline of its own: the stages it passes through in the dae
 | | `send` | request | One event's chunks handed to the connection |
 | scheduler | `enqueue` | request | From the main process's receipt until its scheduler took it |
 | | `admit` | request | The admission: from its first round at the buffer pool until its last answer settled it |
-| | `schedule` | batch | The call of the scheduling program in the step that formed the batch |
+| | `schedule` | batch | The call of the schedule's `pick` in the step that formed the batch |
 | | `batch` | batch | The batch's formation; each request in it writes a membership record |
 | worker | `copy_in` | batch | The batch's columns, slots and inputs, up to the replay |
 | | `launch` | batch | The replay of its graph |

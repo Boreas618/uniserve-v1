@@ -61,11 +61,9 @@ use crate::worker::watchdog::Watchdog;
 use anyhow::{Context as _, Result, bail};
 use crossbeam_channel::{Receiver, Select, Sender};
 use proto::config::EngineArgs;
-use proto::module::PackageRevision;
 use proto::process::command;
 use proto::request::wire::{self, engine_command, from_engine};
 use proto::request::{ArtifactMedia, RequestId};
-use scheduling::Parameters;
 
 use service::Connection;
 
@@ -75,7 +73,6 @@ use requests::RequestStream;
 pub use start::Engine;
 
 use crate::memory::client::StorageClient;
-use crate::modules::load;
 use crate::scheduler::{Message, Output};
 use proto::config::Tuning;
 
@@ -124,12 +121,11 @@ struct Shaped {
     bounds: shapes::Bounds,
 }
 
-/// What a preparation made ready: the generation's policy package, its module and arguments,
-/// and its graph options where they differ from the serving ones.
+/// What a preparation made ready: the deployment's module the generation's schedulers serve
+/// (none for the built-in schedule alone), and its graph options where they differ from the
+/// serving ones.
 struct Prepared {
-    policy: PackageRevision,
-    module: Arc<wasmtime::Module>,
-    parameters: Parameters,
+    schedule: Option<registry::Module>,
     shaped: Option<Shaped>,
 }
 
@@ -230,18 +226,18 @@ pub fn run(launch: EngineArgs, registry: &nn::family::Registry) -> Result<()> {
     let room = main.room();
     let registry = registry.clone();
     let start: Start = Box::new(move |launch| {
-        // The module set's policy is resolved at the node's Build Server, which the ranks'
-        // kernels and every later generation are resolved through too. The client connects to
-        // the launch's socket again once the server it reached closed the connection, so a
+        // The ranks' kernels are resolved at the node's Build Server. The client connects to the
+        // launch's socket again once the server it reached closed the connection, so a
         // generation after the deployment replaced its Build Server reaches the new one.
         let socket = Path::new(&launch.build_server);
-        let mut build = build_server::Client::connect(socket)
+        let build = build_server::Client::connect(socket)
             .with_context(|| format!("connecting to the Build Server at {}", socket.display()))?;
-        let policy = load::policy(&mut build, &launch.modules.policy)?;
+        // Every scheduler serves the deployment's schedule, when its module registers one.
+        let schedule = generation::schedule(launch.engine_config.package.as_ref())?;
         let liveness = Liveness::new(lost);
 
         let build = Some(Arc::new(Mutex::new(build)));
-        start::start(launch, &registry, &storage, build, policy, liveness, room)
+        start::start(launch, &registry, &storage, build, schedule, liveness, room)
     });
     if let Err(failed) = main.serve(start, filed) {
         let error = format!("{:#}", failed.error);
@@ -344,11 +340,10 @@ pub(crate) struct MainProcess {
     launch: EngineArgs,
     lifecycle: Lifecycle,
     update: Update,
-    /// The generation that executes, and its policy package; the one a trial keeps; and what a
+    /// The generation that executes; the one a trial keeps, once a switch took effect; and what a
     /// preparation made ready.
     generation: u64,
-    serving: PackageRevision,
-    kept: Option<PackageRevision>,
+    kept: Option<u64>,
     prepared: Option<Prepared>,
     /// The graph options the executing generation's graphs are captured for, and those a trial
     /// of a generation of other options keeps, with the bounds they held the engine to.
@@ -382,9 +377,9 @@ pub(crate) struct MainProcess {
     operations: Sender<Job>,
     watchdog: Watchdog,
     /// The metrics' running sums since the start, and each scheduler's lifetime counts as its
-    /// last statistics stated them (steps, batches, policy calls, policy fuel).
+    /// last statistics stated them (steps, batches, schedule calls).
     metrics: wire::Metrics,
-    lifetime: Vec<[u64; 4]>,
+    lifetime: Vec<[u64; 3]>,
     next_metrics: Instant,
     /// The step values this control thread last took from the engine's snapshot
     /// ([`MainProcess::retune`]).
@@ -432,7 +427,6 @@ impl MainProcess {
             })
             .context("starting the operations thread")?;
 
-        let serving = launch.modules.policy.clone();
         let report_period = launch.engine_config.worker.report_period;
         let options = launch.engine_config.graph_options();
         Ok(Self {
@@ -447,7 +441,6 @@ impl MainProcess {
             update: Update::Steady,
             // A start installs the epoch's module set as its first generation, with nothing kept.
             generation: ranks::FIRST_GENERATION,
-            serving,
             kept: None,
             prepared: None,
             options,
@@ -667,8 +660,8 @@ impl MainProcess {
         match output {
             Output::Events(events) => self.events(events),
             Output::Stats(stats) => self.stats(scheduler, stats),
-            Output::PolicyRolledBack(reason) => {
-                self.policy_rolled_back(scheduler, reason);
+            Output::ScheduleRolledBack(reason) => {
+                self.schedule_rolled_back(scheduler, reason);
             }
             Output::NumericalFault(batch, requests) => self.numerical_fault(batch, requests),
             Output::Shrunk(region, units) => self.shrunk(region, units),
@@ -972,8 +965,8 @@ impl MainProcess {
     }
 
     /// `Prepare`: the next generation is made ready beside the one that executes, on a thread
-    /// of its own: its kernels selected, installed and prepared on every worker, its policy
-    /// instantiated once against the ceilings, and, when a kernel package changed, a shadow pass
+    /// of its own: its kernels selected, installed and prepared on every worker, the deployment's
+    /// module its schedulers serve built and registered once, and, when a kernel package changed, a shadow pass
     /// of every scheduler. A generation of other graph options prepares every runner's shape
     /// under them, and the bounds they hold the engine to.
     fn prepare(&mut self, prepare: proto::process::Prepare) {
@@ -1000,30 +993,22 @@ impl MainProcess {
                 return self.report(lifecycle::prepare_failed(reason));
             }
         };
-        let parts = match generation::named(prepare) {
-            Ok(policy) => self
-                .engine
-                .as_ref()
-                .and_then(|engine| Some((engine, engine.build.clone()?)))
-                .map(|(engine, build)| (engine, build, policy))
-                .ok_or_else(|| {
-                    "this engine holds no Build Server to resolve modules at".to_owned()
-                }),
-            Err(error) => Err(format!("{error:#}")),
+        let Some(engine) = self.engine.as_ref() else {
+            lifecycle::prepare_ended(&mut self.update, generation);
+            let reason = "the engine has not started".to_owned();
+            return self.report(lifecycle::prepare_failed(reason));
         };
-        let (engine, build, policy) = match parts {
-            Ok(parts) => parts,
-            Err(reason) => {
-                lifecycle::prepare_ended(&mut self.update, generation);
-                return self.report(lifecycle::prepare_failed(reason));
-            }
-        };
+        // The schedulers serve the module of the generation's package: the one its graph options
+        // state, or the serving one.
+        let package = shaped
+            .as_ref()
+            .map_or(&self.options, |(options, _)| &options.stated)
+            .package
+            .clone();
 
         let shadows = engine.shadows();
         let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
-        let ceilings = engine.ceilings.limits;
-        let budget = self.launch.engine_config.scheduler.policy_budget;
         // A preparation whose shadow pass no running request reaches within the epoch's
         // comparison bound is abandoned, naming the operators it could not compare.
         let bound = self.launch.engine_config.worker.compare_timeout;
@@ -1065,8 +1050,7 @@ impl MainProcess {
             let prepared =
                 generation::kernels(&workers, (generation, options.as_ref()), &binding, &room)
                     .and_then(|()| {
-                        let (module, parameters) =
-                            generation::policy(&build, &policy, (&ceilings, &budget))?;
+                        let schedule = generation::schedule(package.as_ref())?;
                         // The functions a generation of another deployment module changes are compared
                         // with what serves them now; every peer prepares the generation from its own
                         // daemon's command.
@@ -1077,12 +1061,7 @@ impl MainProcess {
                         let uncompared = generation::compare(
                             &shadows, &workers, &binding, generation, &changed, bound,
                         )?;
-                        let prepared = Prepared {
-                            policy,
-                            module,
-                            parameters,
-                            shaped,
-                        };
+                        let prepared = Prepared { schedule, shaped };
                         Ok((prepared, uncompared))
                     });
             done(move |main| main.prepared(generation, prepared))
@@ -1188,7 +1167,7 @@ impl MainProcess {
         }));
     }
 
-    /// `Switch`: the prepared generation's policy executes from one batch boundary of every
+    /// `Switch`: the prepared generation's schedule serves from one batch boundary of every
     /// scheduler and its kernels bucket by bucket as every rank captured them, the previous
     /// generation kept; `Switched` is reported once the last bucket switched, which begins the
     /// trial.
@@ -1204,15 +1183,9 @@ impl MainProcess {
 
         // A peer's ranks switch between the scheduler node's batches, on its frame: its own
         // daemon's command is acknowledged at once.
-        let Prepared {
-            policy: package,
-            module,
-            parameters,
-            shaped,
-        } = prepared;
-        let policy = (module, parameters);
+        let Prepared { schedule, shaped } = prepared;
         if engine.upstream.is_some() {
-            return self.switched(generation, (package, shaped), Ok(()));
+            return self.switched(generation, shaped, Ok(()));
         }
         let schedulers = engine.inboxes();
         let route = engine.groups.clone();
@@ -1233,19 +1206,14 @@ impl MainProcess {
                 &binding,
                 &served,
                 generation,
-                &policy,
+                &schedule,
                 limits.as_ref().map(|(next, kept)| (next, kept)),
             );
-            done(move |main| main.switched(generation, (package, shaped), switched))
+            done(move |main| main.switched(generation, shaped, switched))
         }));
     }
 
-    fn switched(
-        &mut self,
-        generation: u64,
-        (package, shaped): (PackageRevision, Option<Shaped>),
-        switched: Result<()>,
-    ) {
+    fn switched(&mut self, generation: u64, shaped: Option<Shaped>, switched: Result<()>) {
         if let Err(error) = switched {
             if lifecycle::switch_failed(&mut self.update, generation) {
                 let reason = format!("the switch to generation {generation} failed: {error:#}");
@@ -1254,7 +1222,7 @@ impl MainProcess {
             return self.discard(generation);
         }
 
-        self.kept = Some(std::mem::replace(&mut self.serving, package));
+        self.kept = Some(self.generation);
         self.generation = generation;
         // The engine holds its requests to the generation's graphs from its switch on, and
         // states them to its daemons.
@@ -1400,8 +1368,7 @@ impl MainProcess {
             );
         }
         // A switch that never took effect kept nothing, and nothing returns.
-        if let Some(package) = self.kept.take() {
-            self.serving = package;
+        if self.kept.take().is_some() {
             self.generation = kept;
         }
         if let (Some((options, bounds)), Some(engine)) =
@@ -1748,9 +1715,9 @@ impl MainProcess {
             Some(stated) if stated != self.options => {
                 let runners = shapes::runner_options(&self.launch.engine_config, &stated)?;
                 // A generation whose package's probes attach to other device functions captures every
-        // graph again, with the stamps moved.
-        let recapture = crate::probes::device(stated.package.as_ref())
-            != crate::probes::device(self.options.package.as_ref());
+                // graph again, with the stamps moved.
+                let recapture = crate::probes::device(stated.package.as_ref())
+                    != crate::probes::device(self.options.package.as_ref());
                 let compared = compared(&self.options, &stated, &self.launch.engine_config)
                     .map_err(anyhow::Error::msg)?;
                 Ok(Some(generation::Options {

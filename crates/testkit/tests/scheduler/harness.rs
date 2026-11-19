@@ -4,7 +4,7 @@
 //!
 //! - [`Deployment`] states the worker groups (their roles and phases), the cache groups of the
 //!   model, speculation, chat images or video, and the sizes of the session; [`Deployment::build`]
-//!   opens the session at the buffer pool, builds the scheduler with the `arrival` policy this tree
+//!   opens the session at the buffer pool, builds the scheduler with the built-in schedule this tree
 //!   builds (which the scheduler instantiates on its own snapshot, which states the phases its
 //!   groups serve), and answers its startup `List`.
 //! - [`Harness::step`] is one pass: the buffer pool's turn (it takes the requests the last pass
@@ -40,7 +40,7 @@ use engine::batch::cache::CacheGroupKind;
 use engine::batch::{
     Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Extent, MediaRow, Phase, Shape, Variant,
 };
-use engine::scheduler::{Message, Output, Scheduler, policy};
+use engine::scheduler::{Message, Output, Scheduler};
 use proto::config::{
     BlockConfig, KvCacheConfig, SchedulerConfig, Tuning, WorkerGroupConfig, WorkerGroupId,
     WorkerGroupRole, WorkerRank,
@@ -142,6 +142,11 @@ pub(crate) struct Deployment {
     /// The bound of the waiting queue the step values state.
     queued: Option<usize>,
     queue_depth: usize,
+    /// How long a running request may go without progress before it starves; the default
+    /// bound when `None`.
+    starvation: Option<std::time::Duration>,
+    /// The deployment's module, whose schedule covers the built-in one; `None` for the built-in.
+    schedule: Option<registry::Module>,
     /// The bytes of each ring of the queue pair.
     ring_bytes: usize,
     /// Whether the deployment keeps its host copies in the remote store.
@@ -178,6 +183,8 @@ impl Deployment {
             states_budget: true,
             queued: None,
             queue_depth: 2,
+            starvation: None,
+            schedule: None,
             ring_bytes: 1 << 16,
             remote: false,
             encoder_identity: String::new(),
@@ -335,20 +342,20 @@ impl Deployment {
         self
     }
 
-    /// The prefill chunk the policy declares.
+    /// The prefill chunk the step values state.
     pub(crate) fn chunk(mut self, tokens: u32) -> Self {
         self.chunk = tokens;
         self
     }
 
-    /// A policy package that states no step token budget: the scheduler budgets each step by its
+    /// Step values that state no step token budget: the scheduler budgets each step by its
     /// configuration's, the widest prefill bucket's tokens (SD §7.1).
     pub(crate) fn unstated_budget(mut self) -> Self {
         self.states_budget = false;
         self
     }
 
-    /// The bound of the waiting queue the policy declares.
+    /// The bound of the waiting queue the step values state.
     pub(crate) fn max_queued(mut self, requests: usize) -> Self {
         self.queued = Some(requests);
         self
@@ -360,6 +367,18 @@ impl Deployment {
         self
     }
 
+    /// A running request starves after `timeout` without progress.
+    pub(crate) fn starving_after(mut self, timeout: std::time::Duration) -> Self {
+        self.starvation = Some(timeout);
+        self
+    }
+
+    /// The deployment's module `module` registers the schedule every step calls.
+    pub(crate) fn schedule(mut self, module: registry::Module) -> Self {
+        self.schedule = Some(module);
+        self
+    }
+
     /// The bytes of each ring of the queue pair (a power of two of at least 64).
     pub(crate) fn ring_bytes(mut self, bytes: usize) -> Self {
         self.ring_bytes = bytes;
@@ -367,7 +386,7 @@ impl Deployment {
     }
 
     /// Opens the session at a new in-process buffer pool, builds the scheduler over the fake
-    /// executors of its groups with the `arrival` policy, and answers the scheduler's startup `List`
+    /// executors of its groups with the built-in schedule, and answers the scheduler's startup `List`
     /// (an empty buffer pool lists nothing).
     ///
     /// # Panics
@@ -411,9 +430,6 @@ impl Deployment {
         let groups: Vec<(WorkerGroupConfig, Capacity)> = (0..self.groups.len())
             .map(|index| (self.config(index), self.capacity(index)))
             .collect();
-        // The scheduler instantiates the policy on its own snapshot, which states the phases its
-        // groups serve.
-        let module = Arc::new(policy::load(&testkit::packaged_module()).unwrap());
         let (output, outputs) = unbounded();
         let config = self.scheduler_config();
         let tuning = Arc::new(ArcSwap::from_pointee(self.tuning()));
@@ -425,8 +441,7 @@ impl Deployment {
             0,
             ends.remove(0),
             groups,
-            module,
-            testkit::packaged_parameters(),
+            self.schedule.clone(),
             Box::new(fake.clone()),
             output,
             Arc::new(Generations::default()),
@@ -799,6 +814,9 @@ impl Deployment {
             block_tokens: self
                 .block_size()
                 .map_or(proto::config::DEFAULT_BLOCK_SIZE, NonZeroU32::get),
+            starvation_timeout: self
+                .starvation
+                .unwrap_or(proto::config::DEFAULT_STARVATION_TIMEOUT),
             ..SchedulerConfig::default()
         }
     }

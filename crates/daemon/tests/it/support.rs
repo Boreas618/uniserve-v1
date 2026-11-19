@@ -1,13 +1,11 @@
 //! An engine's side of the process interface, which the tests drive a daemon with; the stand-in
-//! Build Server a daemon's node prepares its epochs' modules at; and the stand-in engines it
+//! Build Server a daemon's node ensures before its engines start; and the stand-in engines it
 //! starts, which are the test crate's `stand-in-engine` binary, the image the tests' nodes run
 //! their engines from.
 
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
 
 use daemon::DaemonOptions;
 use proto::process::{
@@ -270,7 +268,7 @@ pub(crate) fn engine_args(model: &str) -> proto::config::EngineArgs {
         .engine_config()
         .expect("the default configuration resolves");
     model.clone_into(&mut config.model.model);
-    proto::config::EngineArgs::new(config, module_set())
+    proto::config::EngineArgs::new(config)
 }
 
 /// A process a daemon started, observed through its pidfd, which names it whatever process
@@ -326,37 +324,26 @@ impl Process {
     }
 }
 
-/// A stand-in for the deployment's Build Server on a node, which a daemon prepares an epoch's
-/// module set at: it serves `prepare` at its socket and answers every slot with the package
-/// revision the request fixed for it, raised by `raise`, as a Build Server that holds every module
-/// answers. Each connection is served on a thread of its own, as the Build Server serves them.
+/// A stand-in for the deployment's Build Server on a node: it owns the server's socket and states
+/// its readiness, which is what a daemon's node checks before it starts its engines. The
+/// stand-in engines resolve no kernels, so it answers no request: a connection it accepts is
+/// closed.
 pub(crate) struct BuildServerStandIn {
     /// The node's runtime directory, which holds the deployment's directory and the socket.
     runtime: service::RuntimeDirectory,
     socket: PathBuf,
-    /// One token per `prepare` that arrived.
-    asked: Receiver<()>,
-    /// One token lets one held `prepare` answer.
-    release: Sender<()>,
 }
 
 impl BuildServerStandIn {
     /// Serves as the Build Server of [`DEPLOYMENT`] in the runtime directory within `node`, a
-    /// node's own directory, owning its socket as a Build Server does; with `held`, each
-    /// `prepare` answers only once [`Self::release`] lets it, as one building the engine's
-    /// executable does.
-    pub(crate) fn serve(node: &std::path::Path, held: bool, raise: u32) -> Self {
-        Self::serve_for(node, DEPLOYMENT, held, raise)
+    /// node's own directory, owning its socket as a Build Server does.
+    pub(crate) fn serve(node: &std::path::Path) -> Self {
+        Self::serve_for(node, DEPLOYMENT)
     }
 
     /// Serves as the Build Server of `deployment` in the runtime directory within `node`, as
     /// [`Self::serve`] serves [`DEPLOYMENT`]'s.
-    pub(crate) fn serve_for(
-        node: &std::path::Path,
-        deployment: &str,
-        held: bool,
-        raise: u32,
-    ) -> Self {
+    pub(crate) fn serve_for(node: &std::path::Path, deployment: &str) -> Self {
         std::fs::create_dir_all(node).unwrap();
         let runtime = service::RuntimeDirectory::within(node).unwrap();
         let socket = build_server::socket(&runtime, deployment).unwrap();
@@ -370,34 +357,15 @@ impl BuildServerStandIn {
                 &build_server::command::Settings::default(),
             ))
             .unwrap();
-        let (asked_sender, asked) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let released = Arc::new(Mutex::new(released));
         std::thread::spawn(move || {
             let _lock = lock;
             for stream in listener.incoming() {
-                let Ok(stream) = stream else {
+                if stream.is_err() {
                     return;
-                };
-                let asked = asked_sender.clone();
-                let released = Arc::clone(&released);
-                std::thread::spawn(move || {
-                    answer(
-                        Connection::new(stream).unwrap(),
-                        held,
-                        raise,
-                        &asked,
-                        &released,
-                    );
-                });
+                }
             }
         });
-        Self {
-            runtime,
-            socket,
-            asked,
-            release,
-        }
+        Self { runtime, socket }
     }
 
     /// The settings of the Build Server a daemon of this node states, which this one serves with.
@@ -413,72 +381,5 @@ impl BuildServerStandIn {
     /// Its socket.
     pub(crate) fn socket(&self) -> PathBuf {
         self.socket.clone()
-    }
-
-    /// Waits until a `prepare` arrived.
-    pub(crate) fn asked(&self) {
-        self.asked
-            .recv()
-            .expect("the Build Server was asked to prepare");
-    }
-
-    /// Lets one held `prepare` answer.
-    pub(crate) fn release(&self) {
-        self.release.send(()).unwrap();
-    }
-}
-
-/// Answers the one request a client of the stand-in Build Server sends on `connection`, with a
-/// token on `asked` for a `prepare`.
-fn answer(
-    mut connection: Connection,
-    held: bool,
-    raise: u32,
-    asked: &Sender<()>,
-    released: &Mutex<Receiver<()>>,
-) {
-    use build_server::protocol::wire;
-
-    // A connection that closes before its request asked nothing.
-    let Ok(request) = connection.recv_next::<wire::Request>() else {
-        return;
-    };
-    let Some(wire::request::Request::Prepare(prepare)) = request.request else {
-        return;
-    };
-    let _ = asked.send(());
-    if held && released.lock().unwrap().recv().is_err() {
-        return;
-    }
-    let packages = prepare
-        .packages
-        .into_iter()
-        .map(|requested| wire::SlotPackage {
-            op: requested.op,
-            package: match requested.selector {
-                Some(wire::package_request::Selector::Package(mut revision)) => {
-                    revision.revision += raise;
-                    Some(revision)
-                }
-                _ => None,
-            },
-        })
-        .collect();
-    let _ = connection.deliver(&wire::ServerMessage {
-        message: Some(wire::server_message::Message::Prepared(
-            wire::PrepareResponse { packages },
-        )),
-    });
-}
-
-/// The module set of an epoch: a scheduling policy at a fixed revision.
-pub(crate) fn module_set() -> proto::module::ModuleSet {
-    let package = |backend: &str, revision| proto::module::PackageRevision {
-        backend: backend.to_owned(),
-        revision,
-        arguments: toml::Table::new(),
-    };
-    proto::module::ModuleSet {
-        policy: package("fcfs", 2),
     }
 }

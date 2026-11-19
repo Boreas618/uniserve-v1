@@ -1,0 +1,599 @@
+"""A deployment's schedule package (``specs/design.md`` §4.4).
+
+Each case serves a deployment crate whose ``main`` is the one of
+``tests/deployments/<package>``, registering the schedule package of
+``packages/`` at ``schedule``, with the engine's own family computing the
+model, and shows the package's decision from outside, through what the HTTP
+answers and the observation store (``/admin/query``) state:
+
+- **shortest-first.** One request runs alone (``max_running_requests = 1``)
+  while prompts of several lengths arrive longest first; they complete
+  shortest first.
+- **priority.** The same, with prompts of one length and the priorities
+  ``3, 1, 2, 0`` arriving in that order; they complete in priority order.
+- **chunked-prefill.** A request decodes while a prompt of several thousand
+  tokens arrives, with a chunk of 256 tokens: the decode keeps generating
+  through the prompt's prefill, a token for each of its chunks.
+- **prefill-share.** The same with the chunk unbounded and a step budget of
+  1024 tokens, of which the package gives prompts a quarter: a token of the
+  decode for each quarter of a budget the prompt took.
+- **cache-aware.** Two data-parallel replicas; a prompt answered once is
+  asked again several times, one at a time, and every repetition is routed
+  to the replica whose prefix cache holds it, reading it from there.
+- **disaggregation.** Two data-parallel replicas: replica 0 computes every
+  prompt and replica 1 imports and decodes every request.
+- **speculation.** Qwen3.6-35B-A3B with its multi-token-prediction drafter:
+  a request whose drafts the target keeps accepting is granted more drafts
+  per verification than the one draft every request starts with.
+- **reclaim.** A KV cache too small for the requests that arrive together:
+  the cached blocks of an answered prompt are given up before any request,
+  and the requests given up are the lowest priority; every answer is the
+  greedy answer the request gets alone.
+
+Each case records what it observed as the junit property ``observed``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from uniserve_testing import admin, chat
+from uniserve_testing.assets import CHECKPOINTS
+from uniserve_testing.deployments import Deployments
+from uniserve_testing.packages import merged
+from uniserve_testing.servers import Server
+
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.gpu,
+    pytest.mark.model("qwen3"),
+]
+
+#: The deployments' served model name.
+NAME = "schedule-package"
+
+#: How long the observation store may take to report what a phase did, in
+#: seconds: sixty report periods (``worker_config.report_period``).
+REPORTED_S = 60
+
+Record = Callable[[str, object], None]
+
+
+def crate(repository: Path, name: str) -> dict[str, Any]:
+    """The ``dependencies`` and ``main`` of a deployment crate whose schedule
+    is the package `name`: the interface crate and ``packages/<name>``, and
+    the ``main`` of ``tests/deployments/<name>``, which registers it.
+    """  # noqa: D205
+    main = repository / "tests" / "deployments" / name / "src" / "main.rs"
+    return {
+        "dependencies": {
+            "uniserve": {"path": str(repository / "crates" / "uniserve")},
+            name: {"path": str(repository / "packages" / name)},
+        },
+        "main": main.read_text(),
+    }
+
+
+def deployment(
+    checkpoint: str = "qwen3-dense", **options: Any
+) -> dict[str, Any]:
+    """The options of a deployment of `checkpoint`, with `options` over
+    them.
+    """  # noqa: D205
+    return merged(
+        {
+            "model": CHECKPOINTS[checkpoint].model,
+            "served_model_name": NAME,
+            "max_model_len": 16384,
+        },
+        options,
+    )
+
+
+def ask(
+    base_url: str, prompt: str, max_tokens: int, **fields: Any
+) -> dict[str, Any]:
+    """The greedy answer to `prompt`, exactly `max_tokens` tokens long."""
+    return chat.complete(
+        base_url,
+        chat.body(
+            NAME,
+            prompt,
+            max_tokens,
+            **chat.GREEDY,
+            **chat.NO_THINKING,
+            ignore_eos=True,
+            **fields,
+        ),
+    )
+
+
+class Stream:
+    """A streamed greedy answer read on a thread: the monotonic time each
+    of its tokens arrived.
+    """  # noqa: D205
+
+    def __init__(self, base_url: str, prompt: str, max_tokens: int) -> None:
+        self.arrivals: list[float] = []
+        self.usage: dict[str, Any] | None = None
+        self.failure: str | None = None
+        self.sent = time.monotonic()
+        self._first = threading.Event()
+        request = chat.stream_options(
+            chat.body(
+                NAME,
+                prompt,
+                max_tokens,
+                **chat.GREEDY,
+                **chat.NO_THINKING,
+                ignore_eos=True,
+                logprobs=True,
+            )
+        )
+        self._thread = threading.Thread(
+            target=self._read, args=(base_url, request), daemon=True
+        )
+        self._thread.start()
+
+    def _read(self, base_url: str, request: dict[str, Any]) -> None:
+        try:
+            with httpx.stream(
+                "POST",
+                f"{base_url}/v1/chat/completions",
+                json=request,
+                timeout=chat.COMPLETION_S,
+            ) as response:
+                response.raise_for_status()
+                for line in response.iter_lines():
+                    tokens, usage, done = chat.stream_tokens(line)
+                    now = time.monotonic()
+                    self.arrivals.extend(now for _ in tokens)
+                    if tokens:
+                        self._first.set()
+                    if usage is not None:
+                        self.usage = usage
+                    if done:
+                        break
+        except httpx.HTTPError as error:
+            self.failure = repr(error)
+        finally:
+            self._first.set()
+
+    def first_token(self) -> float:
+        """When the first token arrived, once it did."""
+        self._first.wait(chat.COMPLETION_S)
+        assert self.failure is None, self.failure
+        assert self.arrivals, "the stream ended with no token"
+        return self.arrivals[0]
+
+    def join(self) -> None:
+        """Wait for the answer's end."""
+        self._thread.join(chat.COMPLETION_S)
+        assert self.failure is None, self.failure
+
+
+def answered_in_order(
+    base_url: str, requests: list[tuple[str, dict[str, Any]]]
+) -> list[str]:
+    """Send `requests`, each a label and the fields of a short greedy answer
+    (its ``prompt`` among them), one after another, and return the labels in
+    the order their answers completed.
+    """  # noqa: D205
+    order: list[str] = []
+    failures: list[str] = []
+    lock = threading.Lock()
+
+    def send(label: str, fields: dict[str, Any]) -> None:
+        fields = dict(fields)
+        try:
+            ask(base_url, fields.pop("prompt"), 8, **fields)
+        except httpx.HTTPError as error:
+            with lock:
+                failures.append(f"{label}: {error!r}")
+            return
+        with lock:
+            order.append(label)
+
+    threads = []
+    for label, fields in requests:
+        thread = threading.Thread(
+            target=send, args=(label, fields), daemon=True
+        )
+        thread.start()
+        threads.append(thread)
+        # Each arrives after the one before it.
+        time.sleep(0.2)
+    for thread in threads:
+        thread.join(chat.COMPLETION_S)
+    assert not failures, failures
+    return order
+
+
+def holding(base_url: str) -> Stream:
+    """A request that generates for several seconds, once it generates: the
+    request that runs while others arrive and wait.
+    """  # noqa: D205
+    stream = Stream(
+        base_url, "Count from one upwards, one number per line.", 256
+    )
+    stream.first_token()
+    return stream
+
+
+def test_shortest_first_admits_the_shortest_waiting_prompt_first(
+    deployments: Deployments, repository: Path, record_property: Record
+) -> None:
+    """Prompts that wait together are admitted shortest first, whatever
+    their arrival order: with one request running at a time, they complete
+    in the order of their lengths.
+    """  # noqa: D205
+    lengths = [120, 60, 30, 5]
+    config = deployment(max_running_requests=1)
+    with deployments.serve(
+        config, name="shortest-first", **crate(repository, "shortest-first")
+    ) as server:
+        holder = holding(server.base_url)
+        order = answered_in_order(
+            server.base_url,
+            [
+                (str(records), {"prompt": chat.long_prompt(records)})
+                for records in lengths
+            ],
+        )
+        holder.join()
+
+    record_property(
+        "observed", json.dumps({"arrived": lengths, "completed": order})
+    )
+    assert [int(label) for label in order] == sorted(lengths)
+
+
+def test_priority_serves_waiting_requests_in_priority_order(
+    deployments: Deployments, repository: Path, record_property: Record
+) -> None:
+    """Requests that wait together are served by their stated priority,
+    lower first, whatever their arrival order.
+    """  # noqa: D205
+    priorities = [3, 1, 2, 0]
+    config = deployment(max_running_requests=1)
+    with deployments.serve(
+        config, name="priority", **crate(repository, "priority")
+    ) as server:
+        holder = holding(server.base_url)
+        order = answered_in_order(
+            server.base_url,
+            [
+                (
+                    str(priority),
+                    {
+                        "prompt": f"Name a colour. ({priority})",
+                        "priority": priority,
+                    },
+                )
+                for priority in priorities
+            ],
+        )
+        holder.join()
+
+    record_property(
+        "observed", json.dumps({"arrived": priorities, "completed": order})
+    )
+    assert [int(label) for label in order] == sorted(priorities)
+
+
+def decoded_during_prefill(server: Server, records: int) -> dict[str, Any]:
+    """How many tokens a decoding request generated while a prompt of
+    `records` records (:func:`uniserve_testing.chat.long_prompt`) waited for
+    its first token, and the prompt's length in tokens.
+    """  # noqa: D205
+    decoding = Stream(
+        server.base_url, "Count from one upwards, one number per line.", 2048
+    )
+    decoding.first_token()
+    # The decode is under way, a token a step.
+    while len(decoding.arrivals) < 8:
+        time.sleep(0.05)
+
+    prompt = Stream(server.base_url, chat.long_prompt(records), 4)
+    sent = prompt.sent
+    first = prompt.first_token()
+    prompt.join()
+    during = sum(1 for arrival in decoding.arrivals if sent < arrival < first)
+    decoding.join()
+
+    assert prompt.usage is not None
+    return {
+        "prompt_tokens": prompt.usage["prompt_tokens"],
+        "decoded_during_prefill": during,
+    }
+
+
+def test_chunked_prefill_computes_a_long_prompt_a_chunk_a_step(
+    deployments: Deployments, repository: Path, record_property: Record
+) -> None:
+    """A prompt of several thousand tokens prefills 256 tokens a step beside
+    a decode, which generates a token at each of those steps.
+    """  # noqa: D205
+    chunk = 256
+    config = deployment(
+        scheduler_config={"chunked_prefill_size": chunk},
+    )
+    with deployments.serve(
+        config, name="chunked-prefill", **crate(repository, "chunked-prefill")
+    ) as server:
+        observed = decoded_during_prefill(server, 250)
+
+    record_property("observed", json.dumps({"chunk": chunk, **observed}))
+    steps = math.ceil(observed["prompt_tokens"] / chunk)
+    # The steps of the prompt's chunks, less the one that samples its first
+    # token and one of slack for the decode's step in flight at its arrival.
+    assert observed["decoded_during_prefill"] >= steps - 2, observed
+
+
+def test_prefill_share_bounds_prompts_to_a_quarter_of_a_step(
+    deployments: Deployments, repository: Path, record_property: Record
+) -> None:
+    """With a step budget of 1024 tokens and no chunk bound, a long prompt
+    prefills a quarter of the budget a step beside a decode.
+    """  # noqa: D205
+    budget = 1024
+    config = deployment(
+        max_num_batched_tokens=budget,
+        scheduler_config={"chunked_prefill_size": 16384},
+    )
+    with deployments.serve(
+        config, name="prefill-share", **crate(repository, "prefill-share")
+    ) as server:
+        observed = decoded_during_prefill(server, 250)
+
+    record_property("observed", json.dumps({"budget": budget, **observed}))
+    share = math.ceil(observed["prompt_tokens"] / (budget // 4))
+    whole = math.ceil(observed["prompt_tokens"] / budget)
+    assert observed["decoded_during_prefill"] >= share - 2, observed
+    assert observed["decoded_during_prefill"] > whole + 1, observed
+
+
+#: Each replica's scheduler, by its label.
+SCHEDULERS = ("0", "1")
+
+
+def per_scheduler(server: Server, name: str) -> dict[str, float]:
+    """The counter `name` of each replica's scheduler."""
+    return {
+        scheduler: admin.counter(server, name, scheduler=scheduler)
+        for scheduler in SCHEDULERS
+    }
+
+
+def reported(
+    server: Server, name: str, before: dict[str, float], total: int
+) -> dict[str, float]:
+    """What each replica's counter `name` added since `before`, once the
+    reports count `total` of them.
+    """  # noqa: D205
+    grown: dict[str, float] = {}
+
+    def counted() -> bool:
+        now = per_scheduler(server, name)
+        grown.update({key: now[key] - before[key] for key in now})
+        return sum(grown.values()) >= total
+
+    server.wait_until(counted, REPORTED_S, f"{name} did not count {total}")
+    return grown
+
+
+def two_replicas() -> dict[str, Any]:
+    """Two data-parallel replicas of one GPU each."""
+    return {
+        "data_parallel_size": 2,
+        "worker_groups": [
+            {
+                "id": f"model-{replica}",
+                "ranks": [f"cuda:{replica}"],
+                "queue_depth": 2,
+                "blocks": {"model": {}},
+            }
+            for replica in (0, 1)
+        ],
+    }
+
+
+ADMITTED = "uniserve_scheduler_admitted_requests_total"
+
+
+@pytest.mark.gpus(2)
+def test_cache_aware_routes_a_repeated_prompt_to_the_replica_that_holds_it(
+    deployments: Deployments, repository: Path, record_property: Record
+) -> None:
+    """A prompt asked again goes to the replica whose prefix cache holds it,
+    every time, and reads its prefix from there.
+    """  # noqa: D205
+    prompt = chat.long_prompt(60)
+    repeats = 6
+    config = merged(deployment(), two_replicas())
+    with deployments.serve(
+        config, name="cache-aware", **crate(repository, "cache-aware")
+    ) as server:
+        before = per_scheduler(server, ADMITTED)
+        ask(server.base_url, prompt, 4)
+        first = reported(server, ADMITTED, before, 1)
+        holder = max(first, key=first.__getitem__)
+
+        before = per_scheduler(server, ADMITTED)
+        cached = [
+            ask(server.base_url, prompt, 4)["usage"]["prompt_tokens_details"][
+                "cached_tokens"
+            ]
+            for _ in range(repeats)
+        ]
+        routed = reported(server, ADMITTED, before, repeats)
+
+    record_property(
+        "observed",
+        json.dumps(
+            {"holder": holder, "routed": routed, "cached_tokens": cached}
+        ),
+    )
+    assert routed[holder] == repeats, routed
+    assert all(tokens > 0 for tokens in cached), cached
+
+
+IMPORTS = "uniserve_request_imports_total"
+
+
+@pytest.mark.gpus(2)
+def test_disaggregation_prefills_on_one_replica_and_decodes_on_the_other(
+    deployments: Deployments, repository: Path, record_property: Record
+) -> None:
+    """Of two replicas, the first computes every prompt and the second
+    imports every request from it and decodes it.
+    """  # noqa: D205
+    prompts = [
+        "Name the planets of the solar system in order from the sun.",
+        "Write a haiku about a lighthouse in winter.",
+        chat.long_prompt(40),
+    ]
+    config = merged(deployment(), two_replicas())
+    with deployments.serve(
+        config,
+        name="disaggregation",
+        **crate(repository, "disaggregation"),
+        calibration=deployments.calibration(),
+    ) as server:
+        before = per_scheduler(server, IMPORTS)
+        answers = [
+            chat.content(ask(server.base_url, prompt, 32)) for prompt in prompts
+        ]
+        imported = reported(server, IMPORTS, before, len(prompts))
+
+    record_property(
+        "observed", json.dumps({"imported": imported, "answers": answers})
+    )
+    assert imported == {"0": 0, "1": len(prompts)}, imported
+    assert all(answers), answers
+
+
+@pytest.mark.model("qwen3.6")
+def test_speculation_grants_drafts_by_their_measured_acceptance(
+    deployments: Deployments, repository: Path, record_property: Record
+) -> None:
+    """A request whose drafts the target accepts is granted more drafts per
+    verification than the one draft its first verification carries.
+    """  # noqa: D205
+    drafts = 4
+    config = deployment(
+        checkpoint="qwen3.6",
+        speculative_config={"num_draft_tokens": drafts},
+    )
+    rows = "uniserve_spec_verify_rows_total"
+    carried = "uniserve_spec_verify_draft_tokens_total"
+    with deployments.serve(
+        config, name="speculation", **crate(repository, "speculation")
+    ) as server:
+        before = (admin.counter(server, rows), admin.counter(server, carried))
+        # A continuation the drafter predicts well: the same line repeated.
+        ask(
+            server.base_url,
+            "Write the line 'the quick brown fox jumps over the lazy dog' "
+            "forty times, one per line.",
+            512,
+        )
+
+        def counted() -> bool:
+            return admin.counter(server, rows) > before[0] + 32
+
+        server.wait_until(counted, REPORTED_S, "no verification was reported")
+        verified = admin.counter(server, rows) - before[0]
+        granted = admin.counter(server, carried) - before[1]
+
+    per_row = granted / verified
+    record_property(
+        "observed",
+        json.dumps(
+            {"rows": verified, "draft_tokens": granted, "per_row": per_row}
+        ),
+    )
+    assert 1.0 < per_row <= drafts, per_row
+
+
+PREEMPTED = "uniserve_scheduler_preempted_requests_total"
+
+
+def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
+    deployments: Deployments, repository: Path, record_property: Record
+) -> None:
+    """In a KV cache too small for the requests that arrive together, the
+    cached blocks of an answered prompt are given up first and then the
+    lowest-priority request; every answer is the one it gets alone.
+    """  # noqa: D205
+    cached = chat.long_prompt(60)
+    prompts = [
+        chat.long_prompt(records) + f" ({index})"
+        for index, records in enumerate((80, 80, 80, 80))
+    ]
+    priorities = [0, 0, 9, 0]
+    config = deployment(
+        # Room for two of the four requests at once, and no host tier to
+        # keep the blocks a shortage gives up.
+        kv_cache_config={"max_tokens": 4096, "host_tier": False},
+    )
+    with deployments.serve(
+        config, name="reclaim", **crate(repository, "reclaim"), host_gib=None
+    ) as server:
+        alone = [
+            chat.content(ask(server.base_url, prompt, 256))
+            for prompt in prompts
+        ]
+        ask(server.base_url, cached, 4)
+        reread = ask(server.base_url, cached, 4)["usage"][
+            "prompt_tokens_details"
+        ]
+        assert reread["cached_tokens"] > 0, reread
+
+        before = admin.counter(server, PREEMPTED)
+        together: dict[int, str] = {}
+        finished: list[int] = []
+
+        def send(index: int) -> None:
+            answer = ask(
+                server.base_url, prompts[index], 256, priority=priorities[index]
+            )
+            together[index] = chat.content(answer)
+            finished.append(index)
+
+        threads = [
+            threading.Thread(target=send, args=(index,), daemon=True)
+            for index in range(len(prompts))
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(chat.COMPLETION_S)
+        preempted = admin.counter(server, PREEMPTED) - before
+        after = ask(server.base_url, cached, 4)["usage"][
+            "prompt_tokens_details"
+        ]
+
+    record_property(
+        "observed",
+        json.dumps(
+            {
+                "preempted": preempted,
+                "finished": finished,
+                "cached_before": reread["cached_tokens"],
+                "cached_after": after["cached_tokens"],
+            }
+        ),
+    )
+    assert after["cached_tokens"] == 0, after
+    assert preempted >= 1, preempted
+    assert finished[-1] == priorities.index(9), finished
+    assert [together[index] for index in range(len(prompts))] == alone

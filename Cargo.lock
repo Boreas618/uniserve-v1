@@ -159,6 +159,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 
 [[package]]
+name = "arrival"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
+]
+
+[[package]]
 name = "arrow"
 version = "59.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2486,6 +2494,7 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "arrival",
  "build-server",
  "bytemuck",
  "clap",
@@ -5841,13 +5850,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scheduling-policy-arrival"
-version = "2.0.0"
-dependencies = [
- "scheduling",
-]
-
-[[package]]
 name = "schemars"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6521,6 +6523,7 @@ dependencies = [
  "ops",
  "platform",
  "proto",
+ "registry",
  "rustix",
  "scheduling",
  "serde_json",
@@ -6532,6 +6535,13 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wasmtime",
+]
+
+[[package]]
+name = "testkit-deployment"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
 ]
 
 [[package]]
@@ -7539,7 +7549,6 @@ dependencies = [
  "wasmtime-internal-jit-icache-coherence",
  "wasmtime-internal-unwinder",
  "wasmtime-internal-versioned-export-macros",
- "wat",
  "windows-sys 0.61.2",
 ]
 

@@ -1039,7 +1039,7 @@ impl Scheduler {
         }
 
         match completion {
-            Completion::Replicated { .. } => self.mark(id),
+            Completion::Replicated { .. } => {}
             Completion::Full { region } => {
                 let index = self
                     .kv
@@ -1420,7 +1420,6 @@ mod tests {
             event_window: 64,
             draft_limit: 0,
             last_progress: now,
-            dirty: false,
             callable: true,
             path: None,
         }
@@ -1551,8 +1550,7 @@ mod tests {
             0,
             QueuePair::create(1 << 12, 16).unwrap(),
             configs,
-            crate::scheduler::tests::idle_policy(),
-            scheduling::Parameters::default(),
+            None,
             Box::new(Stamps(Arc::clone(&stamped))),
             output,
             Arc::new(crate::batch::Generations::default()),
@@ -1744,7 +1742,7 @@ mod tests {
             group: A,
             phase: Phase::TextEncode,
             kernels: 0,
-            policy: 0,
+            schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape::decode(1, Variant::Encode),
@@ -2306,8 +2304,7 @@ mod tests {
             0,
             QueuePair::create(1 << 12, 16).unwrap(),
             configs,
-            crate::scheduler::tests::idle_policy(),
-            scheduling::Parameters::default(),
+            None,
             Box::new(Stamps(Arc::clone(&stamped))),
             output,
             Arc::new(crate::batch::Generations::default()),
@@ -2391,7 +2388,7 @@ mod tests {
             group: A,
             phase: Phase::TextEncode,
             kernels: 0,
-            policy: 0,
+            schedule: 0,
             revision: 0,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             shape: Shape::decode(1, Variant::Encode),

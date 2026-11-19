@@ -21,14 +21,19 @@ use crate::Result;
 const PROGRAM_TREE: &str = "crates/scheduling/policies";
 
 /// The serving packages of the tree at `source`, in a stable order: the
-/// programs by name.
+/// programs by name; none for a tree without a program tree.
 ///
 /// # Errors
 ///
 /// Fails when the program tree cannot be read.
 pub fn packages(source: &Path) -> Result<Vec<PathBuf>> {
     let mut packages = Vec::new();
-    for program in std::fs::read_dir(source.join(PROGRAM_TREE))? {
+    let programs = match std::fs::read_dir(source.join(PROGRAM_TREE)) {
+        Ok(programs) => programs,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(packages),
+        Err(error) => return Err(error.into()),
+    };
+    for program in programs {
         let program = program?.path();
         if program.join(Manifest::FILE).is_file() {
             packages.push(program);

@@ -1,0 +1,160 @@
+//! The schedule a scheduler calls (`specs/design.md` §4.4, `engine::scheduler::package`): the
+//! deployment's module covers the built-in one at `"schedule"`, a switch serves a generation's
+//! module from the next step and a rollback the one it replaced, and a schedule that traps or
+//! returns a value the interface refuses is the package's fault: the scheduler serves the kept or
+//! a fresh instance, and a fresh instance that faults again before it decides a step fails it.
+//!
+//! The deployment's module is `tests/deployment` (`Ranked`): requests by priority, faulting on
+//! the priorities its cases name.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::OnceLock;
+
+use engine::scheduler::{Message, Output};
+use proto::request::RequestId;
+
+use crate::harness::{Deployment, Harness, token};
+
+/// The priority of a request `Ranked` panics on, and of one it asks a token too many of.
+const TRAP: i32 = -1;
+const EXCESS: i32 = -2;
+
+/// The suite's deployment module, built once for wasm32 with the cargo that runs the suite.
+fn ranked() -> registry::Module {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+
+    let bytes = BYTES.get_or_init(|| {
+        let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("packages");
+        let build = Command::new(env!("CARGO"))
+            .args(["build", "--release", "--offline", "--quiet"])
+            .args(["--target", "wasm32-unknown-unknown"])
+            .args(["--package", "testkit-deployment"])
+            .arg("--target-dir")
+            .arg(&target)
+            .output()
+            .expect("cargo runs");
+        assert!(
+            build.status.success(),
+            "building the deployment: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        std::fs::read(target.join("wasm32-unknown-unknown/release/testkit-deployment.wasm"))
+            .expect("the build wrote the module")
+    });
+    registry::Module::new(bytes).expect("the module compiles")
+}
+
+/// Which of `low` (priority 5) and `high` (priority 1), submitted in that order behind a request
+/// that holds the deployment's one slot, the serving schedule serves first: `low` by arrival,
+/// `high` by priority.
+fn served_first(harness: &mut Harness, ids: (u64, u64, u64)) -> RequestId {
+    let (holding, low, high) = ids;
+    let running = harness.submit(token(holding, 6, 4));
+    harness.run_until(10, |harness| !harness.tokens(running).is_empty());
+    let mut low = token(low, 6, 2);
+    low.priority = 5;
+    let mut high = token(high, 6, 2);
+    high.priority = 1;
+    let (low, high) = (harness.submit(low), harness.submit(high));
+    harness.settle(300);
+    let first = harness
+        .sent()
+        .map(|(id, _)| *id)
+        .find(|id| *id == low || *id == high);
+    first.expect("both waiting requests are served")
+}
+
+/// Sends `SetSchedule` with `module`, as a generation's switch does, and returns its reply.
+fn switch(harness: &mut Harness, module: Option<registry::Module>) -> Result<(), String> {
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    harness.apply(Message::SetSchedule(module, reply));
+    replied
+        .try_recv()
+        .unwrap()
+        .map_err(|error| error.to_string())
+}
+
+/// Sends `RollbackSchedule` and returns its reply.
+fn rollback(harness: &mut Harness) -> Result<(), String> {
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    harness.apply(Message::RollbackSchedule(reply));
+    replied
+        .try_recv()
+        .unwrap()
+        .map_err(|error| error.to_string())
+}
+
+/// The faults the scheduler reported serving another instance for, in order.
+fn rolled_back(harness: &Harness) -> Vec<String> {
+    harness
+        .outputs()
+        .iter()
+        .filter_map(|output| match output {
+            Output::ScheduleRolledBack(fault) => Some(fault.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The built-in schedule serves the waiting queue by arrival; a deployment's module that
+/// registers a schedule covers it, here one that serves by priority.
+#[test]
+fn a_deployments_schedule_covers_the_built_in_one() {
+    let mut built_in = Deployment::tokens().slots(1).build();
+    assert_eq!(served_first(&mut built_in, (1, 2, 3)), RequestId(2));
+
+    let mut deployed = Deployment::tokens().slots(1).schedule(ranked()).build();
+    assert_eq!(served_first(&mut deployed, (1, 2, 3)), RequestId(3));
+    assert_eq!(deployed.failure(), None);
+}
+
+/// A switch serves the generation's module from the next step on, keeping the schedule it
+/// replaced; a rollback serves that one again, and keeps nothing to roll back to after it.
+#[test]
+fn a_switch_serves_the_new_schedule_and_a_rollback_the_one_it_replaced() {
+    let mut harness = Deployment::tokens().slots(1).build();
+    switch(&mut harness, Some(ranked())).unwrap();
+    assert_eq!(served_first(&mut harness, (1, 2, 3)), RequestId(3));
+
+    rollback(&mut harness).unwrap();
+    assert_eq!(served_first(&mut harness, (4, 5, 6)), RequestId(5));
+    assert!(rollback(&mut harness).is_err(), "nothing is kept");
+}
+
+/// A schedule that traps while a trial keeps the one it replaced is replaced by that one, which
+/// serves on: the request it trapped on is computed by the kept schedule.
+#[test]
+fn a_trap_of_a_switched_schedule_serves_the_kept_one() {
+    let mut harness = Deployment::tokens().build();
+    switch(&mut harness, Some(ranked())).unwrap();
+    let mut trapping = token(1, 6, 3);
+    trapping.priority = TRAP;
+    let id = harness.submit(trapping);
+    harness.settle(200);
+
+    let faults = rolled_back(&harness);
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].contains("instance ended"), "{faults:?}");
+    assert_eq!(harness.tokens(id).len(), 3);
+    assert_eq!(harness.failure(), None);
+}
+
+/// A value the interface refuses is the package's fault: with nothing kept a fresh instance of
+/// the serving module serves, and when that instance faults again before it decided a step the
+/// scheduler fails, naming the fault.
+#[test]
+fn an_illegal_value_from_a_fresh_instance_again_fails_the_scheduler() {
+    let mut harness = Deployment::tokens().schedule(ranked()).build();
+    let mut excess = token(1, 6, 3);
+    excess.priority = EXCESS;
+    harness.submit(excess);
+    harness.run_until(20, |harness| harness.failure().is_some());
+
+    let faults = rolled_back(&harness);
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].contains("7 tokens of request 1"), "{faults:?}");
+    let failure = harness.failure().expect("the scheduler fails");
+    assert!(failure.contains("the schedule faulted"), "{failure}");
+}

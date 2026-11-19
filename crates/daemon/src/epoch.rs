@@ -1,15 +1,14 @@
-//! Epochs: what a deployment executes and which modules it runs.
+//! Epochs: what a deployment executes.
 //!
 //! An epoch is one engine build with its build configuration, executed: its
 //! engines on every node, their graphs and the storage they create. The
 //! leader's daemon keeps one [`EpochRecord`] per epoch: the
-//! [`proto::config::EngineConfig`] it was built from, the module set it runs,
-//! the policy a trial keeps as the previous generation, and its [`EpochState`].
+//! [`proto::config::EngineConfig`] it executes and its [`EpochState`].
 //!
 //! A configuration change is routed by comparing what it moves ([`change`]):
-//! with the build configuration unchanged and only the root package's module,
-//! the policy or the graphs' options different, the serving engines take them
-//! as a generation; with a
+//! with the build configuration unchanged and only the root package's module or
+//! the graphs' options different, the serving engines take them as a generation;
+//! with a
 //! different build configuration or engines of another build, a new epoch is started
 //! beside the serving one; a change of the daemon's own options is an exec
 //! of the daemon. Nothing about a change is declared by the change itself. The
@@ -20,25 +19,22 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use proto::admin::{EpochState, EpochStatus, ManagedProcess};
-pub use proto::module::{ModuleSet, PackageRevision};
-use serde::Serialize;
 
 use crate::config::Config;
 
 /// What the leader's daemon records of one epoch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EpochRecord {
-    /// What built the epoch, with the build its engines run (`executable`).
+    /// What built the epoch, with the build its engines run (`executable`): the generation it
+    /// executes now.
     pub config: proto::config::EngineConfig,
-    /// The scheduling policy package.
-    pub policy: PackageRevision,
-    /// The scheduling policy package a generation's trial keeps as the
-    /// previous generation's: a rollback returns to it, and a commit drops it.
-    pub previous: Option<PackageRevision>,
+    /// The build configuration a generation's trial keeps as the previous generation's: a
+    /// rollback returns to it, and a commit drops it.
+    pub previous: Option<proto::config::EngineConfig>,
     /// Where the epoch is in its life.
     pub status: EpochState,
-    /// The generation: the number the epoch's own engines gave the modules
-    /// they execute, read from their `Parked` or `Serving` report and never
+    /// The generation: the number the epoch's own engines gave the package
+    /// module they execute, read from their `Parked` or `Serving` report and never
     /// invented here. It is not a process's identity: that is
     /// [`ManagedProcess::generation`], the launch generation, allocated by
     /// the deployment's engine control (`EngineControl::launch_number`).
@@ -122,18 +118,18 @@ impl Epochs {
         change(record);
     }
 
-    /// Records that epoch `epoch` switched to `modules` on trial, keeping
-    /// the policy it executed before as the previous generation's.
-    pub fn switched(&self, epoch: Recorded, modules: ModuleSet) {
+    /// Records that epoch `epoch` switched to its next generation, built from `config`, on trial,
+    /// keeping the configuration it executed before as the previous generation's.
+    pub fn switched(&self, epoch: Recorded, config: proto::config::EngineConfig) {
         self.change_record(epoch, |record| {
-            record.previous = Some(std::mem::replace(&mut record.policy, modules.policy));
+            record.previous = Some(std::mem::replace(&mut record.config, config));
             if record.status == EpochState::Serving {
                 record.status = EpochState::Trial;
             }
         });
     }
 
-    /// Records that epoch `epoch`'s new modules are what serves and the
+    /// Records that epoch `epoch`'s new generation is what serves and the
     /// previous generation is no longer kept.
     pub fn committed(&self, epoch: Recorded) {
         self.change_record(epoch, |record| {
@@ -148,15 +144,14 @@ impl Epochs {
     pub fn rolled_back(&self, epoch: Recorded) {
         self.change_record(epoch, |record| {
             if let Some(previous) = record.previous.take() {
-                record.policy = previous;
+                record.config = previous;
             }
             record.status = EpochState::Serving;
         });
     }
 
     /// Records epoch `epoch` as serving the `deployment` this node started:
-    /// its build configuration, the module set its launch files stated and
-    /// the generation its engines numbered for it. The epoch is recorded
+    /// its build configuration and the generation its engines numbered for it. The epoch is recorded
     /// under the number its launch gave it, as an update's target and an
     /// adopted epoch are.
     pub fn install(&self, epoch: u64, deployment: &Epoch, generations: &[u64]) -> Recorded {
@@ -164,7 +159,6 @@ impl Epochs {
             epoch,
             EpochRecord {
                 config: deployment.engine.clone(),
-                policy: deployment.modules.policy.clone(),
                 previous: None,
                 status: EpochState::Serving,
                 generation: generations.first().copied(),
@@ -232,55 +226,10 @@ impl Epochs {
             .map(|(epoch, record)| EpochStatus {
                 epoch: *epoch,
                 engine_config: record.config.clone(),
-                policy: record.policy.clone(),
-                previous_policy: record.previous.clone(),
                 generation: record.generation,
                 status: record.status,
             })
             .collect()
-    }
-}
-
-/// The module set `config` names: the scheduling policy's package.
-///
-/// The revision is fixed when the configuration is applied, at the Build Server: a package's
-/// `revision` is zero until then.
-pub fn modules_of(config: &Config) -> ModuleSet {
-    ModuleSet {
-        policy: PackageRevision {
-            backend: proto::config::DEFAULT_SCHEDULING.to_owned(),
-            revision: 0,
-            arguments: policy_arguments(config),
-        },
-    }
-}
-
-/// The scheduling policy's arguments the configuration states beside its program's `args`: the
-/// speculation's decision values. The step's budget, its prefill chunk and the waiting queue's
-/// bound are no argument of the policy: the schedulers read them at every step
-/// (`proto::config::Tuning`).
-fn policy_arguments(config: &Config) -> toml::Table {
-    #[derive(Serialize)]
-    struct Arguments {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        expected_speedup: Option<f64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        refill_token_cost: Option<f64>,
-    }
-    let arguments = Arguments {
-        expected_speedup: config.speculative_config.expected_speedup,
-        refill_token_cost: config.speculative_config.refill_token_cost,
-    };
-    toml_arguments(&arguments)
-}
-
-/// `value`'s fields as the TOML table a package's arguments carry.
-/// Values the field's serialization leaves out, such as an unset option, are
-/// absent.
-fn toml_arguments<T: Serialize>(value: &T) -> toml::Table {
-    match toml::Value::try_from(value) {
-        Ok(toml::Value::Table(table)) => table,
-        _ => toml::Table::new(),
     }
 }
 
@@ -289,8 +238,8 @@ fn toml_arguments<T: Serialize>(value: &T) -> toml::Table {
 pub enum Change {
     /// Nothing an engine executes changed.
     None,
-    /// Only the root package's module, the policy or the graphs' options
-    /// changed: the serving engines take them as a generation.
+    /// Only the root package's module or the graphs' options changed: the serving engines take
+    /// them as a generation.
     Generation,
     /// The build configuration or the engines' build changed: a new epoch
     /// starts beside the serving one.
@@ -300,53 +249,35 @@ pub enum Change {
     Host,
 }
 
-/// A deployment as the daemon routes a change between: its configuration,
-/// the build config it builds an engine from, and the modules it
-/// fills.
+/// A deployment as the daemon routes a change between: its configuration and the build config
+/// it builds an engine from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Epoch {
     /// The configuration.
     pub config: Config,
     /// What it builds the epoch's engines from, resolved once from `config`.
     pub engine: proto::config::EngineConfig,
-    /// The filled modules; the deployment a change is compared against
-    /// carries the revisions `prepare` selected, and the target's are
-    /// prepared before the comparison.
-    pub modules: ModuleSet,
 }
 
 impl Epoch {
-    /// The deployment `config` describes, with the modules it fills and
-    /// without the revisions `prepare` selects.
+    /// The deployment `config` describes.
     ///
     /// # Errors
     ///
     /// Fails when the configuration does not resolve into an engine configuration
     /// ([`Config::engine_config`]): its deployment file does not read or place.
     pub fn of(config: Config) -> anyhow::Result<Self> {
-        let modules = crate::epoch::modules_of(&config);
-        Self::with_modules(config, modules)
-    }
-
-    /// The deployment `config` describes, with the modules `prepare` selected for it.
-    ///
-    /// # Errors
-    ///
-    /// Fails as [`Self::of`] does.
-    pub fn with_modules(config: Config, modules: ModuleSet) -> anyhow::Result<Self> {
         Ok(Self {
             engine: config.engine_config()?,
             config,
-            modules,
         })
     }
 }
 
 /// What `next` changes of `previous`, by the effects its options declare
-/// ([`proto::reload`]) and the module sets both fix: the daemon's own options
-/// first, then an epoch (an option that builds the engine, a replaced Storage
-/// Server or another build of the engines), then the policy, the options a
-/// generation takes, its package's among them. A change of options that take effect at the
+/// ([`proto::reload`]): the daemon's own options first, then an epoch (an option that builds the
+/// engine, a replaced Storage Server or another build of the engines), then the options a
+/// generation takes, the root package's module among them. A change of options that take effect at the
 /// next step alone is `None`: no update moves it.
 pub fn change(previous: &Epoch, next: &Epoch) -> Change {
     let effects = proto::reload::Effects::of(&proto::reload::changes(
@@ -361,10 +292,9 @@ pub fn change(previous: &Epoch, next: &Epoch) -> Change {
         // Engines of another build run another image: they are started beside the serving
         // ones.
         Change::Epoch
-    } else if effects.has(proto::reload::Effect::Generation) || previous.modules != next.modules
-    {
-        // Another policy or another root package's module, whose model and probes the graphs
-        // launch: the graphs are captured again.
+    } else if effects.has(proto::reload::Effect::Generation) {
+        // Another root package's module, whose model, schedule and probes the engines serve, or
+        // other graph options: the graphs are captured again.
         Change::Generation
     } else {
         Change::None
@@ -376,23 +306,12 @@ mod tests {
     use std::num::{NonZeroU32, NonZeroUsize};
 
     use super::*;
-    use crate::config::SchedulerConfig;
-
-    /// A package of backend `backend` at revision 1 with no parameters.
-    fn package(backend: &str) -> PackageRevision {
-        PackageRevision {
-            backend: backend.to_owned(),
-            revision: 1,
-            arguments: toml::Table::new(),
-        }
-    }
 
     /// A serving epoch's record at the default configuration.
     fn record() -> EpochRecord {
         let config = Config::default();
         EpochRecord {
             config: config.engine_config().expect("the configuration resolves"),
-            policy: package("fcfs"),
             previous: None,
             status: EpochState::Serving,
             generation: None,
@@ -486,11 +405,10 @@ mod tests {
         assert_eq!((processes[0].pid, processes[0].epoch), (Some(42), Some(3)));
     }
 
-    /// The step's budget, its prefill chunk and the waiting queue's bound are step values, no
-    /// argument of the scheduling policy: the policy's package is the same whatever they are,
-    /// and the launch's step values state them as the deployment does.
+    /// The step's budget, its prefill chunk and the waiting queue's bound are step values: the
+    /// launch's step values state them as the deployment does.
     #[test]
-    fn the_steps_budget_is_a_step_value_not_a_policy_argument() {
+    fn the_steps_budget_is_a_step_value() {
         let mut config = Config {
             max_num_batched_tokens: NonZeroUsize::new(4096),
             ..Default::default()
@@ -498,12 +416,6 @@ mod tests {
         config.scheduler_config.chunked_prefill_size = NonZeroUsize::new(1024);
         config.scheduler_config.max_batch = NonZeroUsize::new(16).unwrap();
         config.scheduler_config.max_queued_requests = NonZeroUsize::new(8);
-        let modules = crate::epoch::modules_of(&config);
-        assert_eq!(
-            modules.policy,
-            crate::epoch::modules_of(&Config::default()).policy
-        );
-
         let tuning = proto::config::Tuning::of(
             &config.engine_config().expect("the configuration resolves"),
             5,
@@ -518,8 +430,8 @@ mod tests {
     /// Which [`Change`] a change takes is decided by what it moves, never by
     /// the change itself: `Host` for the options the
     /// daemon or the frontend read alone, `Epoch` for the values
-    /// that build an engine, `Generation` for the backends and
-    /// parameters of the modules, `None` for no change.
+    /// that build an engine, `Generation` for the root package's module and the
+    /// graphs' options, `None` for no change.
     ///
     /// This test is also the rule's enforcement: a value that leaks from a
     /// generation update's lists into [`proto::config::EngineConfig::of`], or out of it, fails
@@ -579,14 +491,6 @@ mod tests {
         ];
         // The package backends and the package parameters: a `Generation` change.
         let package: Vec<Case> = vec![
-            (
-                "speculative_config.expected_speedup",
-                |config: &mut Config| config.speculative_config.expected_speedup = Some(2.5),
-            ),
-            (
-                "speculative_config.refill_token_cost",
-                |config: &mut Config| config.speculative_config.refill_token_cost = Some(0.5),
-            ),
             // The options the graphs are captured with.
             ("max_logprobs", |config: &mut Config| {
                 config.max_logprobs = 5
@@ -724,7 +628,7 @@ mod tests {
             assert_eq!(
                 change(&base, &next),
                 Change::Generation,
-                "{what} moves the modules"
+                "{what} is a generation"
             );
         }
 
@@ -756,57 +660,18 @@ mod tests {
                 "{what} builds the engine"
             );
         }
-
-        // A package's revision is a generation change: the same backend
-        // and parameters at a newly installed revision move the modules.
-        let named_base = Epoch::of(Config::default()).expect("the configuration resolves");
-        let mut installed = named_base.clone();
-        installed.modules.policy.revision = 3;
-        assert_eq!(
-            change(&named_base, &installed),
-            Change::Generation,
-            "a new revision"
-        );
     }
 
-    /// The modules a configuration fills are the scheduling policy's package, which carries the
-    /// values that only inform its decisions.
+    /// Each epoch is reported with its status; the epoch that serves is the one of the highest
+    /// number that is serving or on trial.
     #[test]
-    fn the_filled_modules_are_the_policy() {
-        let modules = crate::epoch::modules_of(&Config::default());
-
-        // The scheduling policy package's backend is the policy's name, and its
-        // parameters are the configuration's values it reads, as TOML values.
-        assert_eq!(modules.policy.backend, "arrival");
-        let scheduler = SchedulerConfig {
-            max_queued_requests: NonZeroUsize::new(16),
-            chunked_prefill_size: NonZeroUsize::new(2048),
-            ..SchedulerConfig::default()
-        };
-        let mut stated = Config {
-            scheduler_config: scheduler,
-            max_num_batched_tokens: NonZeroUsize::new(4096),
-            ..Default::default()
-        };
-        stated.speculative_config.expected_speedup = Some(2.5);
-        let modules = crate::epoch::modules_of(&stated);
-        assert_eq!(
-            modules.policy.arguments["expected_speedup"],
-            toml::Value::Float(2.5)
-        );
-    }
-
-    /// Each epoch is reported with its policy and status; the epoch that
-    /// serves is the one of the highest number that is serving or on trial.
-    #[test]
-    fn epochs_are_reported_by_policy_and_status() {
+    fn epochs_are_reported_by_status() {
         let epochs = Epochs::default();
         let mut first = record();
         first.status = EpochState::Trial;
         epochs.record(1, first);
         let mut second = record();
         second.status = EpochState::Preparing;
-        second.policy = package("ttft");
         epochs.record(2, second);
         assert_eq!(
             epochs
@@ -824,7 +689,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(1, EpochState::Trial), (2, EpochState::Preparing)]
         );
-        assert_eq!(statuses[1].policy.backend, "ttft");
     }
 
     /// The epoch's engine configuration is written by the daemon into each

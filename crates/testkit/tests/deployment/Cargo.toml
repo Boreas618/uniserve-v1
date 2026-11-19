@@ -1,0 +1,13 @@
+[package]
+name = "testkit-deployment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A deployment the scheduler's suite builds into a module: a schedule that serves by priority, and faults on the requests of the priorities its cases name."
+
+[dependencies]
+uniserve.workspace = true
+
+[lints]
+workspace = true

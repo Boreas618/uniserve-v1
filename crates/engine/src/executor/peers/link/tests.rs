@@ -61,7 +61,7 @@ fn group_batch() -> batch::Batch {
         group: storage::runtime::GroupId(2),
         phase: batch::Phase::Decode,
         kernels: 3,
-        policy: 3,
+        schedule: 3,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
         shape: batch::Shape::decode(2, batch::Variant::DecodeSampled),

@@ -298,6 +298,11 @@ impl Block {
         }
     }
 
+    /// The block's identifier, which a [`Victim::Block`] names.
+    pub fn id(&self) -> BlockId {
+        self.id
+    }
+
     /// The records that still refer to the block: requests that run, and requests a handler
     /// keeps open after their last step because the client will continue them.
     pub fn holders(&self) -> u32 {

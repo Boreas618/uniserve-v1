@@ -21,7 +21,7 @@ struct Node {
 
 impl Node {
     fn start(directory: &tempfile::TempDir, host: &str) -> Self {
-        let build_server = BuildServerStandIn::serve(directory.path(), false, 0);
+        let build_server = BuildServerStandIn::serve(directory.path());
         let daemon = Daemon::start(
             single_node(host, directory.path().join("process.sock"), &build_server),
             None,
@@ -336,7 +336,7 @@ fn a_daemon_serves_engines_in_the_newest_version_both_speak() {
 fn a_killed_daemon_takes_its_processes_with_it() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("process.sock");
-    let _build_server = BuildServerStandIn::serve(directory.path(), false, 0);
+    let _build_server = BuildServerStandIn::serve(directory.path());
     let mut host = std::process::Command::new(env!("CARGO_BIN_EXE_daemon-host"))
         .arg("--socket")
         .arg(&socket)
@@ -371,7 +371,7 @@ fn a_gpu_of_another_deployment_refuses_the_engine_naming_it() {
     let registration = directory.path().join("gpus");
     let start = |deployment: &str| {
         let build_server =
-            BuildServerStandIn::serve_for(&directory.path().join(deployment), deployment, false, 0);
+            BuildServerStandIn::serve_for(&directory.path().join(deployment), deployment);
         let mut options = single_node(
             "node",
             directory.path().join(format!("{deployment}.sock")),

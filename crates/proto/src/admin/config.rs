@@ -3,8 +3,6 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::module::PackageRevision;
-
 /// How the requests in flight at an epoch's switch continue when the new
 /// epoch computes other numerics than the one they ran on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -93,15 +91,11 @@ pub struct NodeUsage {
 }
 
 /// One epoch's record (`uniserve_epoch_state` names its state): its number, the build
-/// configuration, its scheduling policy, the policy a generation's trial keeps, the generation
-/// its engines numbered, and where the epoch is in its life.
+/// configuration, the generation its engines numbered, and where the epoch is in its life.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EpochStatus {
     pub epoch: u64,
     pub engine_config: crate::config::EngineConfig,
-    pub policy: PackageRevision,
-    /// The scheduling policy package a generation's trial keeps for a rollback.
-    pub previous_policy: Option<PackageRevision>,
     /// The generation the epoch's own engines numbered the modules they execute with.
     pub generation: Option<u64>,
     pub status: EpochState,

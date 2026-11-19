@@ -201,7 +201,7 @@ fn step_batch(rows: u32) -> Batch {
         group: GroupId(0),
         phase: Phase::Decode,
         kernels: 1,
-        policy: 1,
+        schedule: 1,
         revision: 0,
         copy_budget: proto::config::DEFAULT_COPY_BUDGET,
         shape: BatchShape::decode(rows, Variant::DecodeGreedy),
