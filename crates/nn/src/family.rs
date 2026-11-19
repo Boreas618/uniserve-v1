@@ -228,8 +228,10 @@ impl TextPlacement {
     };
 }
 
-/// A loaded causal language model, as execution sizes and serves it.
-pub trait TextModel: CausalLm + Send + Sync {
+/// A loaded causal language model, as execution sizes and serves it. It is `Any`, so the part of
+/// execution that made a model of its own kind (a deployment module's model) finds it again in a
+/// `dyn TextModel`.
+pub trait TextModel: CausalLm + Send + Sync + std::any::Any {
     /// The width of a hidden row.
     fn hidden(&self) -> u32;
 

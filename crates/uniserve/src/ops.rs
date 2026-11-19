@@ -6,6 +6,7 @@
 //! base holds a kernel of its own for each operator this module declares.
 
 use crate::compute::Arg;
+use crate::host::Argument;
 use crate::interface::{Interface, output, unknown};
 use crate::tensor::Tensor;
 use crate::{Result, abi, base};
@@ -30,6 +31,39 @@ pub trait Op: 'static {
     /// The arguments in the order a kernel of the base reads them: what crosses the module
     /// boundary when the kernel that covers the call is the base's.
     fn arguments<'a>(arguments: &'a mut Self::Args<'_>) -> Vec<Arg<'a>>;
+
+    /// The arguments [`Self::arguments`] listed, read back from the list: how the base hands a
+    /// call another module computed to a kernel of this module, as an update's comparison does
+    /// when the module it replaces registers a kernel at the call's key (`specs/design.md`
+    /// §5.4). The key is resolved before, so a field only [`Self::key`] reads and the list does
+    /// not hold takes its default.
+    ///
+    /// # Errors
+    ///
+    /// A list of other arguments. An operator whose arguments are not all in the list, a list
+    /// of tensors held by reference among them, keeps the default, which refuses every list:
+    /// no call of it is computed from a list.
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<Self::Args<'a>> {
+        let _ = arguments;
+        Err(crate::Error::new(format!(
+            "`{}` is not computed from an argument list",
+            Self::NAME
+        )))
+    }
+}
+
+/// The `N` arguments of a list [`Op::from_arguments`] reads, in order.
+///
+/// # Errors
+///
+/// A list of another length.
+pub fn listed<'a, const N: usize>(operator: &str, arguments: Vec<Arg<'a>>) -> Result<[Arg<'a>; N]> {
+    let count = arguments.len();
+    arguments.try_into().map_err(|_| {
+        crate::Error::new(format!(
+            "`{operator}` takes {N} arguments, and the list holds {count}"
+        ))
+    })
 }
 
 /// An implementation of the operator `O` on a device.
@@ -40,26 +74,96 @@ pub trait Kernel<O: Op>: 'static {
 
 impl<O: Op> Interface for dyn Kernel<O> {
     const NAME: &'static str = "Kernel";
-    const METHODS: &'static [&'static str] = &["launch"];
+    const METHODS: &'static [&'static str] = &["launch", "launch_arguments"];
 
     /// `launch` (method 0): the input is the address of the call's typed arguments in the
     /// module's memory, which [`call`] made and the base passed on.
+    ///
+    /// `launch_arguments` (method 1): the input is the call's argument list ([`Op::arguments`])
+    /// with the handles of the tensors the base lent this module for it, which the kernel's
+    /// arguments are read back from ([`Op::from_arguments`]); the output is the handles of the
+    /// tensors the kernel made, one per [`Argument::Output`] in order, which the base holds from
+    /// then on. A lent handle stays the base's: releasing it is ignored.
     fn dispatch(kernel: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
-        if method != 0 {
-            return Err(unknown(Self::NAME, method));
+        match method {
+            0 => {
+                let typed: u64 = abi::decode(input)?;
+
+                // SAFETY: `typed` is the address of the `Option<O::Args>` that `call::<O>` holds
+                // on its stack for the duration of the call, which resolved to this kernel of `O`;
+                // it is taken once.
+                let arguments = unsafe { (*(typed as usize as *mut Option<O::Args<'_>>)).take() };
+                let arguments = arguments
+                    .ok_or_else(|| crate::Error::new("a call's arguments were taken twice"))?;
+
+                kernel.launch(arguments)?;
+                output(&())
+            }
+            1 => {
+                let listed: Vec<Argument> = abi::decode(input)?;
+                let made = launch_listed(&*kernel, &listed)?;
+                output(&made)
+            }
+            _ => Err(unknown(Self::NAME, method)),
         }
-        let typed: u64 = abi::decode(input)?;
-
-        // SAFETY: `typed` is the address of the `Option<O::Args>` that `call::<O>` holds on its
-        // stack for the duration of the call, which resolved to this kernel of `O`; it is taken
-        // once.
-        let arguments = unsafe { (*(typed as usize as *mut Option<O::Args<'_>>)).take() };
-        let arguments =
-            arguments.ok_or_else(|| crate::Error::new("a call's arguments were taken twice"))?;
-
-        kernel.launch(arguments)?;
-        output(&())
     }
+}
+
+/// Launches `kernel` on the arguments read back from `listed`, and returns the handles of the
+/// tensors it made, in the order of the list's outputs.
+fn launch_listed<O: Op>(kernel: &dyn Kernel<O>, listed: &[Argument]) -> Result<Vec<u32>> {
+    // One tensor per tensor of the list, in its order: a lent handle, or an unbound output the
+    // kernel binds.
+    let mut tensors: Vec<Tensor> = listed
+        .iter()
+        .filter_map(|argument| match argument {
+            Argument::Read(handle) | Argument::Write(handle) => Some(Tensor::from_handle(*handle)),
+            Argument::Output => Some(Tensor::unbound()),
+            Argument::Float(_) | Argument::Integer(_) | Argument::Text(_) => None,
+        })
+        .collect();
+
+    let launched = {
+        let mut held = tensors.iter_mut();
+        let mut arguments = Vec::with_capacity(listed.len());
+        for argument in listed {
+            arguments.push(match argument {
+                Argument::Float(value) => Arg::Float(*value),
+                Argument::Integer(value) => Arg::Integer(*value as usize),
+                Argument::Text(text) => Arg::Text(text),
+                tensor => {
+                    let held = held
+                        .next()
+                        .ok_or_else(|| crate::Error::new("an argument list lost a tensor"))?;
+                    match tensor {
+                        Argument::Read(_) => Arg::Read(held),
+                        Argument::Write(_) => Arg::Write(held),
+                        _ => Arg::Output(held),
+                    }
+                }
+            });
+        }
+        O::from_arguments(arguments).and_then(|typed| kernel.launch(typed))
+    };
+
+    // The outputs are the base's from here on, and are not released with this module's
+    // tensors; releasing a lent handle is ignored.
+    let mut made = Vec::new();
+    for (argument, tensor) in listed
+        .iter()
+        .filter(|argument| {
+            matches!(
+                argument,
+                Argument::Read(_) | Argument::Write(_) | Argument::Output
+            )
+        })
+        .zip(tensors)
+    {
+        if *argument == Argument::Output {
+            made.push(std::mem::ManuallyDrop::new(tensor).handle());
+        }
+    }
+    launched.map(|()| made)
 }
 
 /// Calls the operator `O`: the base resolves the call's key to the kernel registered at its
@@ -117,6 +221,15 @@ macro_rules! operator {
             fn arguments<'a>(arguments: &'a mut $args<'_>) -> Vec<$crate::compute::Arg<'a>> {
                 vec![$(operator!(@arg $kind, arguments.$field)),*]
             }
+
+            fn from_arguments<'a>(
+                arguments: Vec<$crate::compute::Arg<'a>>,
+            ) -> $crate::Result<$args<'a>> {
+                let [$($field),*] = $crate::ops::listed(Self::NAME, arguments)?;
+                Ok($args {
+                    $($field: operator!(@from $kind, $field),)*
+                })
+            }
         }
     };
 
@@ -131,6 +244,12 @@ macro_rules! operator {
     (@arg output, $value:expr) => { $crate::compute::Arg::Output(&mut *$value) };
     (@arg float, $value:expr) => { $crate::compute::Arg::Float($value) };
     (@arg integer, $value:expr) => { $crate::compute::Arg::Integer($value) };
+
+    (@from read, $value:ident) => { $value.read()? };
+    (@from write, $value:ident) => { $value.write()? };
+    (@from output, $value:ident) => { $value.output()? };
+    (@from float, $value:ident) => { $value.float()? };
+    (@from integer, $value:ident) => { $value.integer()? };
 }
 
 mod functional;
@@ -154,6 +273,14 @@ impl Op for Add {
     fn arguments<'a>(arguments: &'a mut AddArgs<'_>) -> Vec<Arg<'a>> {
         vec![Arg::Read(arguments.x), Arg::Write(arguments.into)]
     }
+
+    fn from_arguments<'a>(arguments: Vec<crate::compute::Arg<'a>>) -> crate::Result<AddArgs<'a>> {
+        let [x, into] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(AddArgs {
+            x: x.read()?,
+            into: into.write()?,
+        })
+    }
 }
 
 /// `out = [left, right]` along the last axis.
@@ -175,6 +302,15 @@ impl Op for Cat {
             Arg::Read(arguments.right),
             Arg::Write(arguments.out),
         ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<crate::compute::Arg<'a>>) -> crate::Result<CatArgs<'a>> {
+        let [left, right, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(CatArgs {
+            left: left.read()?,
+            right: right.read()?,
+            out: out.write()?,
+        })
     }
 }
 
@@ -201,6 +337,18 @@ impl Op for Embedding {
             Arg::Integer(arguments.first),
             Arg::Write(arguments.out),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<EmbeddingArgs<'a>> {
+        let [ids, table, first, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(EmbeddingArgs {
+            ids: ids.read()?,
+            table: table.read()?,
+            first: first.integer()?,
+            out: out.write()?,
+        })
     }
 }
 
@@ -229,6 +377,15 @@ impl Op for Gemm {
             Arg::Write(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(arguments: Vec<crate::compute::Arg<'a>>) -> crate::Result<GemmArgs<'a>> {
+        let [x, weight, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(GemmArgs {
+            x: x.read()?,
+            weight: weight.read()?,
+            out: out.write()?,
+        })
+    }
 }
 
 /// `out[i] = x[indices[i]]` along the first axis.
@@ -250,6 +407,17 @@ impl Op for IndexSelect {
             Arg::Read(arguments.indices),
             Arg::Write(arguments.out),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<IndexSelectArgs<'a>> {
+        let [x, indices, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(IndexSelectArgs {
+            x: x.read()?,
+            indices: indices.read()?,
+            out: out.write()?,
+        })
     }
 }
 
@@ -276,6 +444,14 @@ impl Op for Load {
     fn arguments<'a>(arguments: &'a mut LoadArgs<'_>) -> Vec<Arg<'a>> {
         vec![Arg::Read(arguments.stored), Arg::Output(arguments.loaded)]
     }
+
+    fn from_arguments<'a>(arguments: Vec<crate::compute::Arg<'a>>) -> crate::Result<LoadArgs<'a>> {
+        let [stored, loaded] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(LoadArgs {
+            stored: stored.read()?,
+            loaded: loaded.output()?,
+        })
+    }
 }
 
 /// Chooses each request's next token from its logits, under its sampling parameters and seed.
@@ -298,6 +474,17 @@ impl Op for Sample {
             Arg::Read(arguments.sampling),
             Arg::Write(arguments.tokens),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<SampleArgs<'a>> {
+        let [logits, sampling, tokens] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(SampleArgs {
+            logits: logits.read()?,
+            sampling: sampling.read()?,
+            tokens: tokens.write()?,
+        })
     }
 }
 
@@ -362,6 +549,20 @@ impl Op for AddRmsNorm {
             Arg::Write(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<AddRmsNormArgs<'a>> {
+        let [x, residual, weight, eps, centred, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(AddRmsNormArgs {
+            x: x.read()?,
+            residual: residual.write()?,
+            weight: weight.read()?,
+            eps: eps.float()?,
+            centred: centred.integer()? != 0,
+            out: out.write()?,
+        })
+    }
 }
 
 /// `out = rms_norm(x) · weight`, or `· (1 + weight)` for a weight stored zero-centred.
@@ -389,6 +590,19 @@ impl Op for RmsNorm {
             Arg::Write(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<RmsNormArgs<'a>> {
+        let [x, weight, eps, centred, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(RmsNormArgs {
+            x: x.read()?,
+            weight: weight.read()?,
+            eps: eps.float()?,
+            centred: centred.integer()? != 0,
+            out: out.write()?,
+        })
+    }
 }
 
 /// `out = silu(gate) · up`: vLLM's `SiluAndMul` over two projections.
@@ -410,6 +624,17 @@ impl Op for SiluAndMul {
             Arg::Read(arguments.up),
             Arg::Write(arguments.out),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<SiluAndMulArgs<'a>> {
+        let [gate, up, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(SiluAndMulArgs {
+            gate: gate.read()?,
+            up: up.read()?,
+            out: out.write()?,
+        })
     }
 }
 
@@ -436,6 +661,17 @@ impl Op for InvFreq {
             Arg::Output(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<InvFreqArgs<'a>> {
+        let [theta, dim, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(InvFreqArgs {
+            theta: theta.float()?,
+            dim: dim.integer()?,
+            out: out.output()?,
+        })
+    }
 }
 
 /// The rotation factor tables of a batch's positions: `cos` and `sin`, FP32 `[tokens, dim / 2]`.
@@ -459,6 +695,18 @@ impl Op for Rotary {
             Arg::Write(arguments.cos),
             Arg::Write(arguments.sin),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<RotaryArgs<'a>> {
+        let [positions, inv_freq, cos, sin] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(RotaryArgs {
+            positions: positions.read()?,
+            inv_freq: inv_freq.read()?,
+            cos: cos.write()?,
+            sin: sin.write()?,
+        })
     }
 }
 
@@ -494,6 +742,23 @@ impl Op for QkNormRope {
             Arg::Float(arguments.eps),
             Arg::Integer(usize::from(arguments.centred)),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<QkNormRopeArgs<'a>> {
+        let [query, key, query_weight, key_weight, cos, sin, eps, centred] =
+            crate::ops::listed(Self::NAME, arguments)?;
+        Ok(QkNormRopeArgs {
+            query: query.write()?,
+            key: key.write()?,
+            query_weight: query_weight.read()?,
+            key_weight: key_weight.read()?,
+            cos: cos.read()?,
+            sin: sin.read()?,
+            eps: eps.float()?,
+            centred: centred.integer()? != 0,
+        })
     }
 }
 
@@ -538,6 +803,33 @@ impl Op for PagedAttention {
             Arg::Write(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<PagedAttentionArgs<'a>> {
+        let [
+            query,
+            key,
+            value,
+            past,
+            present,
+            layer,
+            scale,
+            max_kv_len,
+            out,
+        ] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(PagedAttentionArgs {
+            query: query.read()?,
+            key: key.read()?,
+            value: value.read()?,
+            past: past.read()?,
+            present: present.write()?,
+            layer: layer.integer()?,
+            scale: scale.float()?,
+            max_kv_len: max_kv_len.integer()?,
+            out: out.write()?,
+        })
+    }
 }
 
 /// The logits of a head's projection over the vocabulary, FP32 `[rows, vocabulary]`:
@@ -566,6 +858,18 @@ impl Op for VocabUnpad {
             Arg::Write(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<VocabUnpadArgs<'a>> {
+        let [projected, vocabulary, ranks, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(VocabUnpadArgs {
+            projected: projected.read()?,
+            vocabulary: vocabulary.integer()?,
+            ranks: ranks.integer()?,
+            out: out.write()?,
+        })
+    }
 }
 
 /// `out = x` with its elements in row-major order.
@@ -583,6 +887,16 @@ impl Op for Contiguous {
 
     fn arguments<'a>(arguments: &'a mut ContiguousArgs<'_>) -> Vec<Arg<'a>> {
         vec![Arg::Read(arguments.x), Arg::Output(arguments.out)]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<ContiguousArgs<'a>> {
+        let [x, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(ContiguousArgs {
+            x: x.read()?,
+            out: out.output()?,
+        })
     }
 }
 
@@ -626,6 +940,19 @@ impl Op for ActAndMul {
             Arg::Output(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<ActAndMulArgs<'a>> {
+        let [gate, value, activation, stepwise, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(ActAndMulArgs {
+            gate: gate.read()?,
+            value: value.read()?,
+            activation: activation.integer()?,
+            stepwise: stepwise.integer()?,
+            out: out.output()?,
+        })
+    }
 }
 
 /// `out = rms_norm(x) · weight · act(gate)` over each row of `x`, `act` SiLU or, with
@@ -659,6 +986,20 @@ impl Op for GatedRmsNorm {
             Arg::Integer(usize::from(arguments.sigmoid)),
             Arg::Write(arguments.out),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<GatedRmsNormArgs<'a>> {
+        let [x, gate, weight, eps, sigmoid, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(GatedRmsNormArgs {
+            x: x.read()?,
+            gate: gate.read()?,
+            weight: weight.read()?,
+            eps: eps.float()?,
+            sigmoid: sigmoid.integer()? != 0,
+            out: out.write()?,
+        })
     }
 }
 

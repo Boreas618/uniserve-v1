@@ -55,6 +55,21 @@ impl Op for TopkSoftmax {
             Arg::Write(arguments.weights),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<TopkSoftmaxArgs<'a>> {
+        let [scores, top, renormalize, block, ids, weights] =
+            crate::ops::listed(Self::NAME, arguments)?;
+        Ok(TopkSoftmaxArgs {
+            scores: scores.read()?,
+            top: top.integer()?,
+            renormalize: renormalize.integer()? != 0,
+            block: block.text()?,
+            ids: ids.write()?,
+            weights: weights.write()?,
+        })
+    }
 }
 
 /// The routes `ids` grouped by expert slot, in the tiles the grouped products read: the maps
@@ -90,6 +105,20 @@ impl Op for MoeSort {
             Arg::Integer(arguments.held),
             Arg::Output(arguments.maps),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<MoeSortArgs<'a>> {
+        let [ids, weights, experts, first, held, maps] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(MoeSortArgs {
+            ids: ids.read()?,
+            weights: weights.read()?,
+            experts: experts.integer()?,
+            first: first.integer()?,
+            held: held.integer()?,
+            maps: maps.output()?,
+        })
     }
 }
 
@@ -130,6 +159,21 @@ impl Op for GatherGemm {
             Arg::Output(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<GatherGemmArgs<'a>> {
+        let [hidden, up_gate, ids, maps, activation, out] =
+            crate::ops::listed(Self::NAME, arguments)?;
+        Ok(GatherGemmArgs {
+            hidden: hidden.read()?,
+            up_gate: up_gate.read()?,
+            ids: ids.read()?,
+            maps: maps.read()?,
+            activation: activation.integer()?,
+            out: out.output()?,
+        })
+    }
 }
 
 /// The second product of the routed experts: `down_e · gated[p]` for each permuted row `p`.
@@ -164,6 +208,19 @@ impl Op for RouteGemm {
             Arg::Output(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<RouteGemmArgs<'a>> {
+        let [gated, down, ids, maps, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(RouteGemmArgs {
+            gated: gated.read()?,
+            down: down.read()?,
+            ids: ids.read()?,
+            maps: maps.read()?,
+            out: out.output()?,
+        })
+    }
 }
 
 /// Each token's routes summed back: `out[t] = Σ_k weights[t, k] · products[row(t, k)]`, in FP32
@@ -191,6 +248,18 @@ impl Op for MoeUnpermute {
             Arg::Read(arguments.weights),
             Arg::Write(arguments.out),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<MoeUnpermuteArgs<'a>> {
+        let [products, maps, weights, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(MoeUnpermuteArgs {
+            products: products.read()?,
+            maps: maps.read()?,
+            weights: weights.read()?,
+            out: out.write()?,
+        })
     }
 }
 
@@ -236,6 +305,31 @@ impl Op for ExpertExchange {
             Arg::Write(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<ExpertExchangeArgs<'a>> {
+        let [
+            hidden,
+            ids,
+            weights,
+            up_gate,
+            down,
+            experts,
+            activation,
+            out,
+        ] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(ExpertExchangeArgs {
+            hidden: hidden.read()?,
+            ids: ids.read()?,
+            weights: weights.read()?,
+            up_gate: up_gate.read()?,
+            down: down.read()?,
+            experts: experts.integer()?,
+            activation: activation.integer()?,
+            out: out.write()?,
+        })
+    }
 }
 
 /// `target += sigmoid(gate) · update`, one gate logit a row: a shared expert's output added
@@ -261,5 +355,16 @@ impl Op for SigmoidGatedAdd {
             Arg::Read(arguments.gate),
             Arg::Write(arguments.target),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<SigmoidGatedAddArgs<'a>> {
+        let [update, gate, target] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(SigmoidGatedAddArgs {
+            update: update.read()?,
+            gate: gate.read()?,
+            target: target.write()?,
+        })
     }
 }

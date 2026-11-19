@@ -9,10 +9,17 @@
 //! ([`compile::Jobs`]), loads every module into the device's context ([`Compiler::load`]), and
 //! serves a generation that holds them. Nothing compiles while it serves: a module a launching
 //! context lacks is an error.
+//!
+//! The deployment's revision records the key of every module its engines loaded
+//! (`EngineArgs::module_keys`, `specs/design.md` §7), so a restart of the revision finds its
+//! modules by that record: a key the record holds is looked up in the cache's roots alone, with no
+//! compile request and no compile job. A key outside the record goes through the compile jobs,
+//! and every key the process loads is reported to the daemon ([`loaded_keys`]), which adds it to
+//! the record.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, bail};
 use compile::{Build, Cache, Jobs, Key, Target};
@@ -25,6 +32,11 @@ use crate::process::ranks::rank::text::Keys;
 /// What compiles and loads the modules of the process's devices.
 pub(crate) struct Compiler {
     jobs: Jobs,
+    /// The keys the revision the process starts for records: each is looked up in the cache's
+    /// roots by the key alone.
+    recorded: BTreeSet<Key>,
+    /// The key of every module the process loaded on any of its devices, which its reports state.
+    loaded: Mutex<BTreeSet<Key>>,
 }
 
 /// The source tree this executable was built from, when it holds a compile environment: what
@@ -70,10 +82,13 @@ pub(crate) fn generation(number: u64) -> ops::Generation {
 /// cache directory (`deployments/<name>/modules`) unless the options state one. The pinned
 /// third-party sources lie in the deployment's cache directory (`pins`).
 ///
+/// The launch's `module_keys` are the revision's record, which the compiler finds modules by.
+///
 /// # Errors
 ///
 /// Devices of several models, a device the driver does not describe, a cache root that cannot
-/// be created, or a host with neither a compile environment nor a root that records one.
+/// be created, a host with neither a compile environment nor a root that records one, or a
+/// recorded key that does not read.
 pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compiler>>> {
     if meta || launch.devices.is_empty() {
         kernels::install(Some(meta_build()));
@@ -119,8 +134,23 @@ pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compil
     )
     .context("the compile cache of the start's devices")?;
 
+    let recorded = launch
+        .module_keys
+        .iter()
+        .map(|key| Key::parse(key))
+        .collect::<compile::Result<BTreeSet<Key>>>()
+        .context("the module keys the revision records")?;
+    tracing::info!(
+        recorded = recorded.len(),
+        "the revision's record names the modules its engines loaded"
+    );
+
     kernels::install(Some(Arc::new(jobs.build().clone())));
-    let compiler = Arc::new(Compiler { jobs });
+    let compiler = Arc::new(Compiler {
+        jobs,
+        recorded,
+        loaded: Mutex::new(BTreeSet::new()),
+    });
     // A process starts one epoch: its compiler is the one every later step of the start reads.
     let _ = COMPILER.set(Arc::clone(&compiler));
     Ok(Some(compiler))
@@ -132,6 +162,18 @@ static COMPILER: std::sync::OnceLock<Arc<Compiler>> = std::sync::OnceLock::new()
 /// The compiler of the process's devices: `None` before a start of devices made one.
 pub(crate) fn compiler() -> Option<&'static Compiler> {
     COMPILER.get().map(Arc::as_ref)
+}
+
+/// The key of every module the process loaded, ascending: what its `Serving`, `Parked` and
+/// `Prepared` reports state, and the daemon adds to the revision's record. Empty for a process
+/// whose start made no compiler.
+pub(crate) fn loaded_keys() -> Vec<String> {
+    compiler().map_or_else(Vec::new, |compiler| {
+        service::lock(&compiler.loaded)
+            .iter()
+            .map(|key| key.as_str().to_owned())
+            .collect()
+    })
 }
 
 /// The keys of the modules the calls of `keys` reached: each entry of a launch table is the path
@@ -155,39 +197,36 @@ pub(crate) fn module_keys(keys: &Keys) -> Result<BTreeSet<Key>> {
 }
 
 impl Compiler {
-    /// Each module of `keys` loaded on `device`: found in the cache's roots or compiled by a
-    /// compile job first.
+    /// Each module of `keys` loaded on `device`: a key the revision's record holds found in the
+    /// cache's roots by the key alone, any other found there or compiled by a compile job first
+    /// from the request a profile run of this process named for it.
     ///
     /// # Errors
     ///
-    /// A key no profile run of this process computed, a compile job's failure, or a module the
-    /// device does not load.
+    /// A key outside the record that no profile run of this process computed, a compile job's
+    /// failure, or a module the device does not load.
     pub(crate) fn load(
         &self,
         device: DeviceId,
         keys: &BTreeSet<Key>,
     ) -> Result<Vec<(Key, Arc<Image>)>> {
-        let requests = keys
-            .iter()
-            .map(|key| {
+        let keys: Vec<Key> = keys.iter().cloned().collect();
+        let directories = self
+            .directories(device, &keys, |key| {
                 ops::compute::request(key).with_context(|| {
                     format!("module {key} was named by no profile run of this process")
                 })
             })
-            .collect::<Result<Vec<_>>>()?;
-        let directories = self
-            .jobs
-            .ensure(&requests)
             .context("compiling the modules the profile runs name")?;
 
         let device = platform::Device::new(device)?;
-        keys.iter()
+        keys.into_iter()
             .zip(directories)
             .map(|(key, directory)| {
                 let image = ops::compute::load(&device, &directory).with_context(|| {
                     format!("loading module {key} from {}", directory.display())
                 })?;
-                Ok((key.clone(), Arc::new(image)))
+                Ok((key, Arc::new(image)))
             })
             .collect()
     }
@@ -214,7 +253,14 @@ impl Compiler {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let directories = self.jobs.ensure(&requests)?;
+        let keys: Vec<Key> = requests.iter().map(|request| request.key.clone()).collect();
+        let directories = self.directories(device, &keys, |key| {
+            requests
+                .iter()
+                .find(|request| request.key == *key)
+                .cloned()
+                .with_context(|| format!("module {key} has no source"))
+        })?;
 
         let device = platform::Device::new(device)?;
         directories
@@ -223,6 +269,78 @@ impl Compiler {
                 let image = ops::compute::load(&device, directory)
                     .with_context(|| format!("loading the module in {}", directory.display()))?;
                 Ok(Arc::new(image))
+            })
+            .collect()
+    }
+
+    /// The directory of each module of `keys`, in their order, for `device`, and every key
+    /// recorded as loaded by the process.
+    ///
+    /// A key the revision's record holds is found in the cache's roots by the key alone: no
+    /// compile request is made for it and no compile job runs. Any other key, and a recorded one
+    /// no root holds any more (a root that was cleared), is found or compiled by the compile jobs
+    /// from the request `request` gives for it; each one no root holds is logged as it is
+    /// compiled.
+    fn directories(
+        &self,
+        device: DeviceId,
+        keys: &[Key],
+        request: impl Fn(&Key) -> Result<compile::Request>,
+    ) -> Result<Vec<PathBuf>> {
+        let cache = self.jobs.cache();
+        let mut directories: Vec<Option<PathBuf>> = vec![None; keys.len()];
+        let mut by_record = 0_usize;
+        let mut requests = Vec::new();
+        let mut asked = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            if self.recorded.contains(key) {
+                if let Some(directory) = cache.find(key) {
+                    directories[index] = Some(directory);
+                    by_record += 1;
+                    continue;
+                }
+                tracing::warn!(
+                    device = device.0,
+                    %key,
+                    "a module the revision records is in no root of the compile cache"
+                );
+            }
+            requests.push(request(key)?);
+            asked.push(index);
+        }
+
+        // What the jobs find in a root needs no job; the rest is compiled, each logged.
+        let mut compiled = 0_usize;
+        for request in &requests {
+            if cache.find(&request.key).is_none() {
+                compiled += 1;
+                tracing::info!(
+                    device = device.0,
+                    key = %request.key,
+                    source = %request.source.name(),
+                    "compiling a module no root of the compile cache holds"
+                );
+            }
+        }
+        let found = self.jobs.ensure(&requests)?;
+        for (index, directory) in asked.into_iter().zip(found) {
+            directories[index] = Some(directory);
+        }
+        tracing::info!(
+            device = device.0,
+            modules = keys.len(),
+            by_record,
+            found_outside_record = requests.len() - compiled,
+            compiled,
+            "found the modules in the compile cache"
+        );
+
+        service::lock(&self.loaded).extend(keys.iter().cloned());
+        directories
+            .into_iter()
+            .zip(keys)
+            .map(|(directory, key)| {
+                directory.with_context(|| format!("module {key} was not found"))
             })
             .collect()
     }

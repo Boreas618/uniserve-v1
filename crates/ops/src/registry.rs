@@ -19,7 +19,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::context::{self, Context};
-use crate::twins::Twins;
 use crate::{Error, Result, profiler};
 
 /// The identity a launch table names a kernel of the deployment's module by
@@ -155,8 +154,8 @@ fn join(name: &str, path: &str) -> String {
 ///
 /// While the context records a launch table, the call adds one entry: the operator's name and the
 /// call's kernel, as the path it resolved to, its kernel's identity and the key of every module
-/// its launch reached, under the innermost profiler range, with the bytes the twins of the
-/// tensors it writes take when an update compares it ([`Args::written`]). Two generations whose
+/// its launch reached, under the innermost profiler range, with the bytes the shadow outputs of
+/// the tensors it writes take when an update compares it ([`Args::written`]). Two generations whose
 /// tables hold the same entries for a bucket launch the same kernels for it. A profiler set on a
 /// context that captures places its probe around the call's launches ([`profiler::Profiler`]).
 ///
@@ -194,14 +193,11 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
         })
     })?;
 
-    // What a compared call's twins take, the tensors it writes each from an alignment boundary,
-    // is counted only when the table will hold it.
-    let twins = recording.then(|| {
-        let mut counting = Twins::counting();
-        for written in arguments.clone().written() {
-            counting.in_place(written.clone());
-        }
-        counting.used()
+    // What a compared call's shadow outputs take, the tensors it writes each from an alignment
+    // boundary, is counted only when the table will hold it.
+    let shadow = recording.then(|| {
+        let mut arguments = arguments.clone();
+        crate::comparison::bytes(arguments.written().into_iter().map(|written| &*written))
     });
 
     // A profiler is set only on a context that captures, which records the launch table: the
@@ -224,7 +220,7 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     if recording {
         // A refused call computes nothing, so the table states no entry for it.
         if launched.is_ok() {
-            record(&context, O::NAME, (path, identity), twins.unwrap_or(0));
+            record(&context, O::NAME, (path, identity), shadow.unwrap_or(0));
         } else {
             context.state().reached = None;
         }
@@ -281,9 +277,9 @@ fn interned(name: &str) -> &'static str {
 }
 
 /// Adds the call of `operator`'s kernel registered at `path` as `identity` to the launch table
-/// `context` is recording, with the modules its launch reached and the bytes `twins` its
-/// comparison's twins take.
-fn record(context: &Context, operator: &'static str, (path, identity): (&str, &str), twins: u64) {
+/// `context` is recording, with the modules its launch reached and the bytes `shadow` its
+/// comparison's shadow outputs take.
+fn record(context: &Context, operator: &'static str, (path, identity): (&str, &str), shadow: u64) {
     let mut state = context.state();
     let reached = state.reached.take().unwrap_or_default();
     let range = profiler::path(&state.paths);
@@ -294,7 +290,7 @@ fn record(context: &Context, operator: &'static str, (path, identity): (&str, &s
         entry.push_str(key.as_str());
     }
     if let Some(launches) = state.launches.as_mut() {
-        launches.push((operator, entry, range, twins));
+        launches.push((operator, entry, range, shadow));
     }
 }
 
@@ -434,10 +430,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// A recorded call states the bytes the twins of the tensors it writes take, each from an
-    /// alignment boundary: what an update's comparison of it carves.
+    /// A recorded call states the bytes the shadow outputs of the tensors it writes take, each
+    /// from an alignment boundary: what an update's comparison of it carves.
     #[test]
-    fn a_recorded_call_states_what_its_twins_take() {
+    fn a_recorded_call_states_what_its_shadow_outputs_take() {
         let mut registry = Registry::new();
         registry.kernel::<Fill, _>("built-in", "", Filling);
         let context = Context::meta(None);

@@ -75,6 +75,30 @@ const GRID: &str = "grid";
 /// A rank that holds every part of every tensor.
 const WHOLE: DeviceMesh = DeviceMesh::WHOLE;
 
+/// A model's instance and the opened model's handle in it, whose calls run one at a time.
+pub(crate) type Loaded = Mutex<(Instance<TensorHost>, u64)>;
+
+/// States that `prepared`, the model an update prepares, replaces `serving`: each call of a
+/// function the update changed, which a paired forward of `prepared` computes by both sides,
+/// takes as its reference the kernel `serving`'s module registers covering the call, computed in
+/// `serving`'s instance over the same tensors, and the base's kernel where that module registers
+/// none (`specs/design.md` §5.4). Either model being of no package, the references are the base's.
+pub(crate) fn replaces(prepared: &Arc<dyn TextModel>, serving: &Arc<dyn TextModel>) {
+    let Some(prepared) = package(&**prepared) else {
+        return;
+    };
+    let replaced =
+        package(&**serving).map_or_else(Weak::new, |serving| Arc::downgrade(&serving.instance));
+
+    lock(&prepared.instance).0.host_mut().replaced = replaced;
+}
+
+/// `model` as the model of a deployment module it is; `None` for a model of the engine's own.
+fn package(model: &dyn TextModel) -> Option<&PackageModel> {
+    let model: &dyn std::any::Any = model;
+    model.downcast_ref::<PackageModel>()
+}
+
 /// The error of a call into the module, as the model library states a refusal.
 fn refused(error: impl std::fmt::Display) -> nn::Error {
     nn::Error::Unsupported(format!("the deployment's model package: {error}"))
@@ -169,8 +193,8 @@ pub(crate) fn serves(
 }
 
 /// The paths `package`'s module registers kernels at (the interface `Kernel`), its `main`
-/// having run in an instance over no checkpoint; none for no package. What an update from one
-/// package to another changes of the kernels its calls resolve to is the difference of the two.
+/// having run in an instance over no checkpoint; none for no package. An update to another
+/// package changes the functions at every path its module registers.
 ///
 /// # Errors
 ///
@@ -298,7 +322,7 @@ pub(crate) fn load(
 
     // The rules encode through the model that holds them.
     Ok(Arc::new_cyclic(|this| PackageModel {
-        instance: Mutex::new((instance, model)),
+        instance: Arc::new(Mutex::new((instance, model))),
         retired: Mutex::new(Vec::new()),
         module: served,
         bracketed: bracketed.to_vec(),
@@ -727,7 +751,9 @@ fn field_names(runs: &[StateShape]) -> Vec<&'static str> {
 /// contexts, which the base holds, stay as they are (§8.4).
 struct PackageModel {
     /// The model's instance, whose calls run one at a time, and the opened model's handle in it.
-    instance: Mutex<(Instance<TensorHost>, u64)>,
+    /// The model that replaces it in an update computes its compared calls' references in it
+    /// ([`replaces`]).
+    instance: Arc<Loaded>,
     /// The instances traps ended, kept for the device tensors their `open` made: the graphs
     /// captured before a trap address them.
     retired: Mutex<Vec<Instance<TensorHost>>>,
@@ -871,14 +897,12 @@ impl PackageModel {
     /// and opens the model there over what the earlier host read.
     fn reload(&self, loaded: &mut (Instance<TensorHost>, u64)) -> nn::Result<()> {
         let opened = loaded.0.host_mut().take_opened();
-        let mut instance = Instance::new(
-            &self.module,
-            TensorHost::reopened(self.root.clone(), opened)
-                .bracketing(self.bracketed.clone())
-                .placed(self.mesh, self.order.clone()),
-            Budget::MODEL,
-        )
-        .map_err(refused)?;
+        let mut host = TensorHost::reopened(self.root.clone(), opened)
+            .bracketing(self.bracketed.clone())
+            .placed(self.mesh, self.order.clone());
+        // The reloaded instance replaces what the trapped one replaced.
+        host.replaced = Weak::clone(&loaded.0.host().replaced);
+        let mut instance = Instance::new(&self.module, host, Budget::MODEL).map_err(refused)?;
         let model = instance
             .call::<_, u64>(MODEL, &self.architecture, OPEN, &(1u32, self.mesh))
             .map_err(refused);

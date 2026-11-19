@@ -208,6 +208,7 @@ impl Engine {
                     vec![report(report::Kind::Prepared(process::Prepared {
                         generation,
                         uncompared: Vec::new(),
+                        module_keys: Vec::new(),
                     }))]
                 }
             },
@@ -276,6 +277,7 @@ impl Engine {
             launch_generation: self.launch_generation,
             generation: self.generation,
             shares_regions: self.shares_regions,
+            module_keys: Vec::new(),
         }))
     }
 
@@ -283,6 +285,7 @@ impl Engine {
         report(report::Kind::Serving(process::Serving {
             launch_generation: self.launch_generation,
             generation: self.generation,
+            module_keys: Vec::new(),
         }))
     }
 }
@@ -390,6 +393,7 @@ mod tests {
             Some(report::Kind::Prepared(process::Prepared {
                 generation: 2,
                 uncompared: Vec::new(),
+                module_keys: Vec::new(),
             }))
         );
         assert_eq!(engine.generation(), 1, "serving is untouched");
@@ -451,6 +455,7 @@ mod tests {
             Some(report::Kind::Serving(process::Serving {
                 launch_generation: 7,
                 generation: 1,
+                module_keys: Vec::new(),
             }))
         );
         assert_eq!(engine.lifecycle(), EngineState::Serving);

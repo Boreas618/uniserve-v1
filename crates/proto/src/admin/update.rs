@@ -555,7 +555,7 @@ mod tests {
             crate::process::Report {
                 kind: Some(Kind::Prepared(crate::process::Prepared {
                     generation: 4,
-                    uncompared: Vec::new(),
+                    ..Default::default()
                 })),
             },
             crate::process::Report {

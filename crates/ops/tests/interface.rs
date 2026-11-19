@@ -8,7 +8,7 @@
 //! - the native call structures have the layouts the packages' headers mirror;
 //! - the element type numbering a package header carries does not move.
 //!
-//! What needs a driver — loading a module, carving a twin region, a generation holding loaded
+//! What needs a driver — loading a module, carving a shadow region, a generation holding loaded
 //! modules — is exercised by the caller's device test, because a kernel cannot be stood in for
 //! without standing in for the CUDA boundary.
 

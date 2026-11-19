@@ -2,27 +2,46 @@
 
 The cases of ``specs/design.md`` §14.2 stage 2 (§5.4, §7).
 
-Qwen3-32B, a dense Qwen3, serves on one GPU as a deployment crate whose one
-dependency is the model package ``packages/qwen3``: every `add_rms_norm` call
-of its model the base's built-in kernel computes. While a closed loop of
-requests runs, the crate gains a second dependency, the kernel package
-``packages/chunked-rms-norm``, whose `add_rms_norm` its `main` registers: a
-Triton source in the package, which the base compiles through the compile
-cache while the update prepares, and the command runs again.
+Qwen3-32B, a dense Qwen3, serves on one GPU as a deployment crate of the model
+package ``packages/qwen3``. While a closed loop of requests runs, the crate's
+`main` changes and the command runs again: every path the new module
+registers a kernel at is a changed function, and the update's paired forward
+computes a running batch with the new module, every call of a changed
+function by both sides over the same inputs. The new module's kernel writes
+shadow outputs in place of the tensors the call writes; the reference writes
+the tensors the forward goes on with, computed as the serving side computes
+the call: by the serving module's kernel at the call's key, in the serving
+model's instance over the same tensors, or by the base's kernel where the
+serving module registers none. Each call's largest difference relative to the
+reference's magnitude is logged with the side that computed the reference,
+and the case prints every pair.
 
-- **A kernel package is compared function by function.** The update's paired
-  forward computes a running batch with the new module, and every call of the
-  function the update changed is computed by both sides over the same inputs:
-  the package's kernel writes twins of the tensors the call writes, the
-  built-in kernel the tensors the forward goes on with. Each call's largest
-  difference relative to the reference's magnitude is logged, and the case
-  prints every pair. The pairs lie within the update's tolerance, the update
-  switches at a step boundary and commits, and no request fails.
-- **A kernel beyond tolerance is refused.** A crate whose `main` registers an
-  `add_rms_norm` that launches the package's kernel with its weight's form
-  inverted is compared the same way; the first pair differs far beyond
-  tolerance, the update is abandoned while it prepares and the deployment
-  keeps serving its generation.
+- **A kernel package is compared with the base's kernel.** The deployment of
+  the model alone gains the kernel package ``packages/chunked-rms-norm``,
+  whose `add_rms_norm` (a Triton source in the package, compiled through the
+  compile cache while the update prepares) traverses a row in chunks of 1024
+  elements: every pair's reference is the built-in kernel, the pairs lie
+  within the update's tolerance, the update commits and no request fails.
+- **A kernel beyond tolerance is refused.** An `add_rms_norm` that launches
+  the package's kernel with its weight's form inverted is compared the same
+  way; the first pair differs far beyond tolerance, the update is abandoned
+  while it prepares and the deployment keeps serving its generation.
+- **A kernel is compared with the module's kernel it replaces.** A deployment
+  that serves the chunked kernel at 1024 elements changes its chunk to 256:
+  every pair's reference is the serving module's chunked kernel, the pairs lie
+  within tolerance, the update commits and no request fails.
+- **A kernel beyond tolerance of the module's kernel is refused.** The
+  inverted kernel replacing the serving chunked kernel is compared with it and
+  refused.
+- **A kernel the new module no longer registers is compared too.** A
+  deployment serving the chunked kernel goes back to the model alone: every
+  call the base's kernel now computes is compared with the serving module's
+  chunked kernel, and the update commits.
+- **A restart finds the modules its revision records.** The revision records
+  the key of every compiled module its engines loaded (``module_keys`` beside
+  its ``revision.toml``), the update's modules among them; the deployment
+  started again finds each by its key in the compile cache and compiles
+  nothing.
 """
 
 from __future__ import annotations
@@ -70,12 +89,22 @@ MAX_TOKENS = 256
 UPDATES = {"update_config": {"trial": "15s"}}
 
 #: The engine's line for one compared call of a changed function, as its log
-#: writes it.
+#: writes it: the side that computed the reference is the serving module's
+#: kernel (`module`) or the base's (`base`).
 COMPARED = re.compile(
     r"a changed function was computed by both sides on the same inputs"
-    r'.*function="?(?P<function>[^"\s]+)"?.*tensors=(?P<tensors>\d+)'
+    r'.*function="?(?P<function>[^"\s]+)"?'
+    r'.*reference="?(?P<reference>[^"\s]+)"?.*tensors=(?P<tensors>\d+)'
     r".*elements=(?P<elements>\d+).*difference=(?P<difference>\S+)"
     r".*tolerance=(?P<tolerance>\S+)"
+)
+
+#: The engine's line for the modules one device's start or update loaded,
+#: as its log writes it: how many it found by the revision's record and how
+#: many it compiled.
+FOUND = re.compile(
+    r"found the modules in the compile cache.*modules=(?P<modules>\d+)"
+    r".*by_record=(?P<by_record>\d+).*compiled=(?P<compiled>\d+)"
 )
 
 #: The sentence an update's refusal carries when a pair left tolerance.
@@ -88,19 +117,23 @@ ESCAPES = re.compile(r"\x1b\[[0-9;]*m")
 #: The model's registration, the `main` of a deployment of the model alone.
 MODEL = "fn main() {\n    qwen3::register();\n}\n"
 
-#: The `main` of a deployment whose `add_rms_norm` the kernel package
-#: computes.
-CHUNKED = """fn main() {
+
+def chunked(chunk: int) -> str:
+    """The `main` of a deployment whose `add_rms_norm` the kernel package
+    computes, traversing a row in chunks of `chunk` elements.
+    """  # noqa: D205
+    return f"""fn main() {{
     qwen3::register();
-    chunked_rms_norm::register();
-}
+    chunked_rms_norm::register({chunk});
+}}
 """
+
 
 #: The `main` of a deployment whose `add_rms_norm` launches the kernel
 #: package's kernel with the weight's form inverted: a row scaled by
 #: `1 + weight` where the checkpoint stores the weight itself, off by a factor
 #: near two.
-DEFECTIVE = """use chunked_rms_norm::ChunkedAddRmsNorm;
+DEFECTIVE = """use chunked_rms_norm::Chunked;
 use uniserve::Result;
 use uniserve::ops::{AddRmsNorm, AddRmsNormArgs, Kernel};
 
@@ -108,7 +141,7 @@ struct InvertedWeight;
 
 impl Kernel<AddRmsNorm> for InvertedWeight {
     fn launch(&self, arguments: AddRmsNormArgs<'_>) -> Result<()> {
-        ChunkedAddRmsNorm.launch(AddRmsNormArgs {
+        Chunked { chunk: 1024 }.launch(AddRmsNormArgs {
             centred: !arguments.centred,
             ..arguments
         })
@@ -161,12 +194,17 @@ def add_kernels(server: Server, repository: Path, main: str) -> admin.Result:
 
 
 @contextmanager
-def served(deployments: Deployments, repository: Path) -> Iterator[Server]:
-    """The deployment of the model package alone, serving."""
+def served(
+    deployments: Deployments, repository: Path, main: str = MODEL
+) -> Iterator[Server]:
+    """The deployment of the model package, and of the kernel package when
+    `main` registers one, serving with `main` as its registration.
+    """  # noqa: D205
+    names = ("qwen3",) if main == MODEL else ("qwen3", "chunked-rms-norm")
     with deployments.serve(
         deployment(),
-        dependencies=dependencies(repository, "qwen3"),
-        main=MODEL,
+        dependencies=dependencies(repository, *names),
+        main=main,
     ) as server:
         yield server
 
@@ -219,39 +257,62 @@ class Traffic:
             thread.join()
 
 
-def compared(server: Server) -> list[dict[str, str]]:
-    """Every compared call the deployment's log holds, in log order."""
+def logged(server: Server, line: re.Pattern[str]) -> list[dict[str, str]]:
+    """Every match of `line` in the deployment's log, in log order."""
     assert server.log_path is not None
     text = ESCAPES.sub("", server.log_path.read_text(errors="replace"))
-    return [match.groupdict() for match in COMPARED.finditer(text)]
+    return [match.groupdict() for match in line.finditer(text)]
 
 
-def test_a_kernel_package_is_compared_function_by_function_under_load(
-    deployments: Deployments, repository: Path
-) -> None:
-    """Adding a kernel package while requests run compares each call of the
-    function it replaces with the built-in kernel on the same inputs, every
-    pair within tolerance, and the update commits with no failed request.
+def compared(server: Server) -> list[dict[str, str]]:
+    """Every compared call the deployment's log holds, in log order."""
+    return logged(server, COMPARED)
+
+
+def module_keys(server: Server) -> set[str]:
+    """The keys the current revision of `server`'s deployment records of the
+    compiled modules its engines loaded.
     """  # noqa: D205
-    with served(deployments, repository) as server:
+    revision = admin.current(server).revision
+    revisions = admin.state_directory(server) / "revisions"
+    return set((revisions / str(revision) / "module_keys").read_text().split())
+
+
+def committed(
+    deployments: Deployments, repository: Path, mains: tuple[str, str]
+) -> tuple[list[dict[str, str]], set[str]]:
+    """Serve the deployment registered by the first of `mains`, change its
+    registration to the second while requests run, and return every compared
+    pair once the update committed with no failed request and the loop kept
+    completing requests on the new kernel, with the module keys the revision
+    it converged to records.
+    """  # noqa: D205
+    serving, next_main = mains
+    with served(deployments, repository, serving) as server:
         traffic = Traffic(server.base_url)
         try:
             traffic.served(len(PROMPTS))
             before = traffic.completed
+            started = module_keys(server)
 
-            record = admin.revision(add_kernels(server, repository, CHUNKED))
+            record = admin.revision(add_kernels(server, repository, next_main))
 
             # Requests keep completing on the new kernel after the commit.
             traffic.served(traffic.completed + len(PROMPTS))
         finally:
             traffic.stop()
         pairs = compared(server)
+        recorded = module_keys(server)
+
+    print(f"the revision records {len(recorded)} module keys")
+    assert started, "the started revision records no module"
+    assert started <= recorded, started - recorded
 
     for pair in pairs:
         print(
-            f"{pair['function']}: {pair['tensors']} tensors, "
-            f"{pair['elements']} elements, relative difference "
-            f"{pair['difference']} (tolerance {pair['tolerance']})"
+            f"{pair['function']} against the {pair['reference']}'s kernel: "
+            f"{pair['tensors']} tensors, {pair['elements']} elements, relative "
+            f"difference {pair['difference']} (tolerance {pair['tolerance']})"
         )
     assert not traffic.failures, traffic.failures
     assert record["effect"] == "generation", record
@@ -268,16 +329,18 @@ def test_a_kernel_package_is_compared_function_by_function_under_load(
         assert int(pair["tensors"]) == 2, pair
         assert int(pair["elements"]) > 0, pair
         assert float(pair["difference"]) <= float(pair["tolerance"]), pair
+    return pairs, recorded
 
 
-def test_a_kernel_beyond_tolerance_is_refused(
-    deployments: Deployments, repository: Path
-) -> None:
-    """A kernel package whose function differs from the one it replaces
-    beyond tolerance is refused while the update prepares, and the
-    deployment keeps serving its generation with no failed request.
+def refused(
+    deployments: Deployments, repository: Path, serving: str
+) -> list[dict[str, str]]:
+    """Serve the deployment registered by `serving`, change its registration
+    to the defective kernel while requests run, and return every compared
+    pair once the update was abandoned while it prepared and the serving
+    generation kept answering with no failed request.
     """  # noqa: D205
-    with served(deployments, repository) as server:
+    with served(deployments, repository, serving) as server:
         traffic = Traffic(server.base_url)
         try:
             traffic.served(len(PROMPTS))
@@ -301,7 +364,8 @@ def test_a_kernel_beyond_tolerance_is_refused(
     print("refused:", update["failure"]["reason"])
     for pair in pairs:
         print(
-            f"{pair['function']}: relative difference {pair['difference']} "
+            f"{pair['function']} against the {pair['reference']}'s kernel: "
+            f"relative difference {pair['difference']} "
             f"(tolerance {pair['tolerance']})"
         )
     assert response.code != 0, response.output
@@ -310,3 +374,85 @@ def test_a_kernel_beyond_tolerance_is_refused(
     assert pairs, "the defective kernel was refused without a comparison"
     assert float(pairs[-1]["difference"]) > float(pairs[-1]["tolerance"])
     assert not traffic.failures, traffic.failures
+    return pairs
+
+
+def test_a_kernel_package_is_compared_function_by_function_under_load(
+    deployments: Deployments, repository: Path
+) -> None:
+    """Adding a kernel package while requests run compares each call of the
+    function it replaces with the built-in kernel on the same inputs, every
+    pair within tolerance, and the update commits with no failed request.
+    """  # noqa: D205
+    pairs, _ = committed(deployments, repository, (MODEL, chunked(1024)))
+
+    assert {pair["reference"] for pair in pairs} == {"base"}
+
+
+def test_a_kernel_beyond_tolerance_is_refused(
+    deployments: Deployments, repository: Path
+) -> None:
+    """A kernel package whose function differs from the built-in one beyond
+    tolerance is refused while the update prepares, and the deployment keeps
+    serving its generation with no failed request.
+    """  # noqa: D205
+    pairs = refused(deployments, repository, MODEL)
+
+    assert {pair["reference"] for pair in pairs} == {"base"}
+
+
+def test_a_kernel_is_compared_with_the_module_kernel_it_replaces(
+    deployments: Deployments, repository: Path
+) -> None:
+    """A deployment serving the chunked kernel that changes its chunk while
+    requests run compares each call with the serving module's kernel, in the
+    serving model's instance, on the same inputs: every pair within
+    tolerance, and the update commits with no failed request.
+    """  # noqa: D205
+    pairs, recorded = committed(
+        deployments, repository, (chunked(1024), chunked(256))
+    )
+
+    assert {pair["reference"] for pair in pairs} == {"module"}
+
+    # Started again, the deployment finds every module of its start by the
+    # key its revision records, the update's chunked kernel among them, and
+    # compiles none.
+    with served(deployments, repository, chunked(256)) as server:
+        found = logged(server, FOUND)
+        restarted = module_keys(server)
+    for start in found:
+        print(
+            f"restart: {start['modules']} modules, {start['by_record']} by "
+            f"the revision's record, {start['compiled']} compiled"
+        )
+    assert found, "the restart loaded no module"
+    for start in found:
+        assert int(start["compiled"]) == 0, start
+        assert int(start["by_record"]) == int(start["modules"]), start
+    assert recorded <= restarted, recorded - restarted
+
+
+def test_a_kernel_beyond_tolerance_of_the_module_kernel_is_refused(
+    deployments: Deployments, repository: Path
+) -> None:
+    """A kernel that differs beyond tolerance from the serving module's kernel
+    it replaces is refused while the update prepares, compared with that
+    kernel, and the deployment keeps serving with no failed request.
+    """  # noqa: D205
+    pairs = refused(deployments, repository, chunked(1024))
+
+    assert {pair["reference"] for pair in pairs} == {"module"}
+
+
+def test_a_kernel_the_new_module_no_longer_registers_is_compared(
+    deployments: Deployments, repository: Path
+) -> None:
+    """A deployment serving the chunked kernel that goes back to the model
+    alone while requests run computes each call with the base's kernel and
+    compares it with the serving module's kernel on the same inputs: every
+    pair within tolerance, and the update commits with no failed request.
+    """  # noqa: D205
+    pairs, _ = committed(deployments, repository, (chunked(1024), MODEL))
+
+    assert {pair["reference"] for pair in pairs} == {"module"}

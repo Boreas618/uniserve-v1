@@ -2333,6 +2333,14 @@ pub struct EngineArgs {
     pub engine: u64,
     /// The Build Server's socket.
     pub build_server: String,
+    /// The keys of the compiled modules the deployment's revision records
+    /// (`specs/design.md` §7): every module the revision's engines loaded, which the daemon's
+    /// engine control states when it launches the process. The engine finds each module of its
+    /// start that the record holds in the compile cache's roots by its key alone, and compiles
+    /// none of them; a module outside the record is found or compiled by a compile job and
+    /// reported, and the daemon adds it to the record.
+    #[serde(default)]
+    pub module_keys: Vec<String>,
     /// The devices this rank serves, as CUDA ordinals.
     pub devices: Vec<u32>,
     /// This rank's worker group, which keys its storage claims.
@@ -2409,6 +2417,7 @@ impl EngineArgs {
             processes: String::new(),
             engine: 0,
             build_server: String::new(),
+            module_keys: Vec::new(),
             devices: Vec::new(),
             group: String::new(),
             rank: 0,

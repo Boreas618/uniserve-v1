@@ -142,6 +142,65 @@ impl From<f32> for Arg<'_> {
     }
 }
 
+/// An argument read back as the field of an operator's arguments it was listed from
+/// ([`crate::ops::Op::from_arguments`]): each fails for an argument of another kind.
+impl<'a> Arg<'a> {
+    /// The tensor a [`Arg::Read`] names.
+    pub fn read(self) -> Result<&'a Tensor> {
+        match self {
+            Self::Read(tensor) => Ok(tensor),
+            other => Err(listed("a tensor read", &other)),
+        }
+    }
+
+    /// The tensor a [`Arg::Write`] names.
+    pub fn write(self) -> Result<&'a mut Tensor> {
+        match self {
+            Self::Write(tensor) => Ok(tensor),
+            other => Err(listed("a tensor written", &other)),
+        }
+    }
+
+    /// The unbound tensor an [`Arg::Output`] names.
+    pub fn output(self) -> Result<&'a mut Tensor> {
+        match self {
+            Self::Output(tensor) => Ok(tensor),
+            other => Err(listed("a tensor made", &other)),
+        }
+    }
+
+    /// The value of an [`Arg::Float`].
+    pub fn float(self) -> Result<f32> {
+        match self {
+            Self::Float(value) => Ok(value),
+            other => Err(listed("a float", &other)),
+        }
+    }
+
+    /// The value of an [`Arg::Integer`].
+    pub fn integer(self) -> Result<usize> {
+        match self {
+            Self::Integer(value) => Ok(value),
+            other => Err(listed("an integer", &other)),
+        }
+    }
+
+    /// The text of an [`Arg::Text`].
+    pub fn text(self) -> Result<&'a str> {
+        match self {
+            Self::Text(text) => Ok(text),
+            other => Err(listed("a text", &other)),
+        }
+    }
+}
+
+/// The failure of reading `argument` as `expected`.
+fn listed(expected: &str, argument: &Arg<'_>) -> crate::Error {
+    crate::Error::new(format!(
+        "an operator's argument list holds {argument:?} where its arguments take {expected}"
+    ))
+}
+
 impl From<usize> for Arg<'_> {
     fn from(value: usize) -> Self {
         Self::Integer(value)

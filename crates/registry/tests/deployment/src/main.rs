@@ -38,6 +38,16 @@ impl Op for Double {
     fn arguments<'a>(arguments: &'a mut DoubleArgs<'_>) -> Vec<Arg<'a>> {
         vec![Arg::Read(arguments.x), Arg::Write(arguments.out)]
     }
+
+    /// `fast` is read by the key alone, which the base resolved before.
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<DoubleArgs<'a>> {
+        let [x, out] = uniserve::ops::listed(Self::NAME, arguments)?;
+        Ok(DoubleArgs {
+            x: x.read()?,
+            out: out.write()?,
+            fast: false,
+        })
+    }
 }
 
 /// `double` as two additions of the base's `scaled_add`.

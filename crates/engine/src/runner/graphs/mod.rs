@@ -7,7 +7,7 @@
 //! - **Profile run.** At load the forward runs under a meta context: it launches nothing and
 //!   yields the bucket's launch table (operator, key and module path of every launch, in launch
 //!   order), the peak of the allocator region, the bytes of its host-to-device copies and the
-//!   most the twins of one compared call of it take from a shadow region. The keys name the
+//!   most the shadow outputs of one compared call of it take from a shadow region. The keys name the
 //!   modules the engine compiles and loads, and the peaks and the shadow bytes are what a
 //!   device's memory is divided by.
 //! - **Rehearsal.** A kernel whose first use is host work a capture cannot record (a native
@@ -77,13 +77,12 @@
 mod capture;
 mod input_buffer;
 mod load;
-pub(crate) mod shadow;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use proto::report::KernelLaunch;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ops::Generation;
@@ -98,7 +97,6 @@ use tensor::{DType, Device, Shape, Tensor};
 use self::capture::{Executable, Recording, kernels_of, take_break};
 use self::input_buffer::InputBuffer;
 use self::load::Counters;
-use self::shadow::Shadow;
 use crate::runner::Forward;
 use crate::runner::buckets::Bucket;
 use crate::worker::{Error, Result};
@@ -107,7 +105,7 @@ use crate::worker::{Error, Result};
 type Table = Vec<(&'static str, String, String)>;
 
 /// A launch table as a context records it (`ops::Context::record_launches`): each launch with
-/// the bytes the twins of a compared call of it take from a shadow region (`ops::call`).
+/// the bytes the shadow outputs of a compared call of it take from a shadow region (`ops::call`).
 type Recorded = Vec<(&'static str, String, String, u64)>;
 
 /// Input copies: `(offset in a slot's values, device address, bytes)` per copy, in the order the
@@ -224,8 +222,9 @@ struct State {
     /// The step the next replay or eager forward is, when the worker stated one
     /// ([`Graphs::mark_step`]): its batch's number.
     step: Option<u64>,
-    /// What paired forwards are compared with, once the device's scratch pool gave its region.
-    shadow: Option<Shadow>,
+    /// What paired forwards are compared with, once the device's scratch pool gave its region
+    /// ([`Graphs::set_shadow`]).
+    shadow: Option<Arc<Mutex<ops::Comparison>>>,
     /// The pairs the paired forwards of the generation being prepared could not compare, each
     /// with the reason.
     uncompared: Vec<String>,
@@ -834,7 +833,7 @@ impl Graphs {
     /// in place (`ops::call`), and `cache_writes` beside that.
     ///
     /// A paired forward compares each paired call as soon as both kernels ran it, so the region
-    /// holds one call's twins at a time ([`Graphs::compare`]). A paired call is a call of the
+    /// holds one call's shadow outputs at a time ([`Graphs::compare`]). A paired call is a call of the
     /// profiled forward over other cache pages: `cache_writes` is what a cache write of a
     /// paired forward writes in place beyond what the profiled forward's did, the scratch pages'
     /// planes of one layer (the runner states it), zero for a runner whose paired forwards write
@@ -1596,35 +1595,37 @@ impl Graphs {
         Ok(())
     }
 
-    /// Gives these graphs the region the twins of compared calls are written in: device memory
-    /// of the scratch pool, which no serving forward reads.
+    /// Gives these graphs the region the shadow outputs of compared calls are written in:
+    /// device memory of the scratch pool, which no serving forward reads.
     ///
     /// # Errors
     ///
     /// For graphs that hold no device.
-    pub fn set_shadow(&self, twins: ops::Twins) -> Result<()> {
-        let device = self.cuda()?.stream.device();
+    pub fn set_shadow(&self, region: platform::Buffer) -> Result<()> {
+        self.cuda()?;
 
-        self.state.borrow_mut().shadow = Some(Shadow::new(device, twins));
+        self.state.borrow_mut().shadow = Some(Arc::new(Mutex::new(ops::Comparison::new(region))));
         Ok(())
     }
 
     /// Runs the step [`Graphs::prepare_inputs`] prepared for `bucket` as a paired forward of
-    /// the functions `functions` compares: `forward`, the serving shape computing with the
+    /// the functions at the paths `changed`: `forward`, the serving shape computing with the
     /// prepared model, runs eagerly under the generation being prepared, and each call of a
     /// changed function is computed by both sides over the same inputs, the reference writing the
-    /// tensors the forward goes on with ([`ops::comparison`]). Returns what the calls showed.
+    /// tensors the forward goes on with, and compared within `tolerance` ([`ops::comparison`]).
+    /// Returns the calls compared and the largest difference among them; `None` for a step
+    /// prepared without paired inputs, which is reported uncompared.
     ///
     /// # Errors
     ///
     /// When no generation is being prepared, no step was prepared for `bucket`, these graphs
-    /// hold no device, the forward fails, or a call differs beyond the comparison's tolerance.
+    /// hold no device or shadow region, the forward fails, or a call differs beyond `tolerance`.
     pub(crate) fn compare(
         &self,
         forward: &dyn Forward,
         bucket: &Bucket,
         (changed, tolerance): (&[String], f32),
-    ) -> Result<Option<Vec<shadow::Compared>>> {
+    ) -> Result<Option<(usize, f32)>> {
         let slot = match self.take_step(bucket)? {
             Prepared::Inputs(_, slot, _) => slot,
             Prepared::Unpaired(_, reason) => {
@@ -1635,18 +1636,18 @@ impl Graphs {
             }
         };
         let cuda = self.cuda()?;
-        let (serving, next, functions) = {
+        let (serving, next, comparison) = {
             let state = self.state.borrow();
             let Update::Preparing { next, .. } = &state.update else {
                 return Err(Error::State("no generation is being prepared"));
             };
-            let shadow = state
+            let comparison = state
                 .shadow
-                .as_ref()
+                .clone()
                 .ok_or(Error::State("the graphs were given no shadow region"))?;
-            let functions = shadow.functions(changed.to_vec(), tolerance);
-            (Arc::clone(&state.serving), Arc::clone(next), functions)
+            (Arc::clone(&state.serving), Arc::clone(next), comparison)
         };
+        ops::comparison::lock(&comparison).begin(changed.to_vec(), tolerance);
 
         self.with_buffer(|buffer| {
             buffer.issue(slot, &cuda.stream, self.inputs_at.get(), self.inputs, &[])
@@ -1658,9 +1659,7 @@ impl Graphs {
         let load = cuda.launching.expert_load();
         cuda.launching.set_expert_load(None);
         cuda.launching.set_kernels(next);
-        cuda.launching.set_comparison(Some(
-            Arc::clone(&functions) as Arc<dyn ops::comparison::Comparison>
-        ));
+        cuda.launching.set_comparison(Some(Arc::clone(&comparison)));
         cuda.launching.reset();
         let outputs = {
             let _guard = cuda.launching.enter();
@@ -1673,7 +1672,8 @@ impl Graphs {
         self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
         cuda.done.record(&cuda.stream)?;
         outputs?;
-        Ok(Some(functions.take()))
+        let compared = ops::comparison::lock(&comparison).compared();
+        Ok(Some(compared))
     }
 
     /// The tokens the step of `bucket` chooses over the prepared inputs when each side of the

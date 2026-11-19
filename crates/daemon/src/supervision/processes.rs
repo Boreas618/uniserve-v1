@@ -283,6 +283,24 @@ impl Processes {
             Some(Kind::Serving(_)) => self.row(generation, ProcessState::Serving),
             _ => {}
         }
+
+        // The modules an engine loaded belong to the revision it serves or converges to: its
+        // record gains each key, which every later engine of the revision is launched with.
+        let module_keys = match &report.kind {
+            Some(Kind::Parked(parked)) => parked.module_keys.as_slice(),
+            Some(Kind::Serving(serving)) => serving.module_keys.as_slice(),
+            Some(Kind::Prepared(prepared)) => prepared.module_keys.as_slice(),
+            _ => &[],
+        };
+        if !module_keys.is_empty()
+            && let Err(error) =
+                crate::package::revision::record_module_keys(&self.deployment, module_keys)
+        {
+            tracing::warn!(
+                generation,
+                "the revision does not record the modules its engine loaded: {error:#}"
+            );
+        }
         self.queued.push_back(Event::Report {
             host,
             generation,
@@ -409,6 +427,9 @@ impl Processes {
         }
         let mut launch = launch.clone();
         launch.engine = generation;
+        // The engine finds the modules the revision records by their keys.
+        launch.module_keys = crate::package::revision::recorded_module_keys(&self.deployment)
+            .map_err(|error| format!("reading the revision's module keys: {error:#}"))?;
         // The node that starts the process writes its launch file (`Spawn::launch`) and runs the
         // `engine` command of its daemon's image with `--launch` naming it, which is the whole
         // command line of a main process: the spawn's own arguments are left as the caller stated

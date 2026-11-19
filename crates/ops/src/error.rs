@@ -2,7 +2,7 @@
 //! tensors, can fail with.
 //!
 //! An operator never falls back and never ignores a mismatch: a kernel whose module does not match
-//! the descriptor, an argument whose shape contradicts it, a twin region that is too small and a
+//! the descriptor, an argument whose shape contradicts it, a shadow region that is too small and a
 //! native entry that reports an error are all failures of the launch, and the caller (the runner)
 //! turns that into a failed prepare or a failed batch.
 //!
@@ -98,13 +98,10 @@ pub enum Error {
     #[error("shape: {0}")]
     Shape(String),
 
-    /// The twin region cannot hold the shadow buffers this operator needs.
-    #[error("twin region has {available} bytes left, {needed} needed for operator `{operator}`")]
-    Twins {
-        operator: &'static str,
-        needed: u64,
-        available: u64,
-    },
+    /// A comparison's region cannot hold the shadow outputs of a compared call
+    /// ([`crate::comparison`]).
+    #[error("the shadow region has {available} bytes left, {needed} needed for a compared call")]
+    Shadow { needed: u64, available: u64 },
 
     /// The context's region cannot hold an allocation.
     #[error(

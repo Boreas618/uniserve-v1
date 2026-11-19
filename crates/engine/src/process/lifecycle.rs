@@ -397,17 +397,20 @@ pub(crate) fn report(kind: report::Kind) -> Report {
     Report { kind: Some(kind) }
 }
 
-/// `Serving` at `generation`, for an engine launched at `launch_generation`.
+/// `Serving` at `generation`, for an engine launched at `launch_generation`, with the key of every
+/// module the process loaded, which the daemon adds to the revision's record.
 pub(crate) fn serving(launch_generation: u64, generation: u64) -> Report {
     report(report::Kind::Serving(proto::process::Serving {
         launch_generation,
         generation,
+        module_keys: crate::modules::kernels::loaded_keys(),
     }))
 }
 
 /// `Parked` at `generation`, for an engine launched at `launch_generation` whose start opened
 /// regions another epoch created segments of (`shares_regions`; `None` for a peer, which opens
-/// none).
+/// none), with the key of every module the process loaded, which the daemon adds to the
+/// revision's record.
 pub(crate) fn parked(
     launch_generation: u64,
     generation: u64,
@@ -417,6 +420,7 @@ pub(crate) fn parked(
         launch_generation,
         generation,
         shares_regions,
+        module_keys: crate::modules::kernels::loaded_keys(),
     }))
 }
 
@@ -577,6 +581,7 @@ mod tests {
             &report::Kind::Serving(proto::process::Serving {
                 launch_generation: LAUNCH,
                 generation: 3,
+                module_keys: Vec::new(),
             })
         );
         assert_eq!(lifecycle, Lifecycle::Serving);

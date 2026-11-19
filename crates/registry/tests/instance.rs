@@ -219,6 +219,38 @@ fn an_operator_call_resolves_its_kernel_by_the_longest_prefix() {
     );
 }
 
+/// The base hands a call to the module's kernel at the longest path covering its key as the
+/// call's argument list, over tensors it lent: what an update's comparison computes its reference
+/// with when the module it replaces registers a kernel at the key.
+#[test]
+fn a_kernel_computes_a_call_from_its_argument_list() {
+    let mut instance = Instance::new(&module(), Base::default(), BUDGET).expect("instantiates");
+    let launched = Arc::clone(&instance.host().launched);
+    let f32 = dtype_code(DType::F32);
+
+    for (key, expected) in [
+        ("double", &["scaled_add", "scaled_add"][..]),
+        ("double/fast", &["cat"][..]),
+    ] {
+        launched.lock().expect("the log").clear();
+        let x = instance.host_mut().tensors.lend((vec![4, 8], f32));
+        let out = instance.host_mut().tensors.lend((vec![4, 8], f32));
+
+        let made: Vec<u32> = instance
+            .call(
+                "Kernel",
+                key,
+                1,
+                &vec![Argument::Read(x), Argument::Write(out)],
+            )
+            .expect("the kernel computes the call");
+        instance.host_mut().tensors.end_call();
+
+        assert!(made.is_empty(), "{key} makes no tensor");
+        assert_eq!(*launched.lock().expect("the log"), expected, "{key}");
+    }
+}
+
 #[test]
 fn every_lent_handle_ends_with_its_call() {
     let mut instance = Instance::new(&module(), Base::default(), BUDGET).expect("instantiates");
