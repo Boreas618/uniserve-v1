@@ -12,6 +12,11 @@ serde.workspace = true
 # The interface crate: the byte layout at the module boundary (`uniserve::abi`) and the types
 # whose messages cross it.
 uniserve.workspace = true
+# A probed copy of the module (`rewrite`): its functions read by wasmparser, re-encoded with
+# a probe at the entry and exit of the chosen ones, their names demangled.
+rustc-demangle.workspace = true
+wasm-encoder.workspace = true
+wasmparser.workspace = true
 # The runtime of the deployment's module: compiles it, meters each call's fuel, bounds its
 # memory, links the base's functions. No WASI: a package reaches nothing but the base.
 wasmtime.workspace = true

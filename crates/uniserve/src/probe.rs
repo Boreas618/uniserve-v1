@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::base::{self, SpanField};
 use crate::interface;
 use crate::request::{Request, RequestId};
+use crate::schedule::{Batch, Queue};
 use crate::time::{Duration, Instant};
 
 /// A probe. Every function is a probe point; a probe chooses the ones it attaches to and gets
@@ -108,6 +109,27 @@ impl Span {
             id: RequestId(u64::from_le_bytes(id)),
             group: None,
         }
+    }
+
+    /// The queue the function was called with: `Schedule::pick`'s and `Schedule::preempt`'s.
+    ///
+    /// # Panics
+    ///
+    /// For a function called with no queue: the base states none.
+    pub fn queue(&self) -> Queue {
+        crate::abi::decode(&base::span_field(self, SpanField::Queue))
+            .unwrap_or_else(|error| panic!("{} takes no queue: {error}", self.function().name()))
+    }
+
+    /// The batch the function computed: `Runner::run`'s, `Model::forward`'s and every kernel's
+    /// and function's inside `forward`, one group's work in the step.
+    ///
+    /// # Panics
+    ///
+    /// For a function called with no batch: the base states none.
+    pub fn batch(&self) -> Batch {
+        crate::abi::decode(&base::span_field(self, SpanField::Batch))
+            .unwrap_or_else(|error| panic!("{} takes no batch: {error}", self.function().name()))
     }
 
     /// The tokens the call chose, for a model's function.

@@ -336,6 +336,11 @@ wasmtime = { version = "50.0.1", default-features = false, features = [
 ] }
 # The WebAssembly text assembler the policy host's tests build their fault modules with.
 wat = "1.263.0"
+# The WebAssembly writer a probed copy of a deployment's module is re-encoded with
+# (`registry::rewrite`), at the version of the reader it re-encodes from.
+wasm-encoder = { version = "0.261.0", default-features = false, features = ["std", "wasmparser"] }
+# Rust's symbol demangling: the names a probe attaches to a package's functions by.
+rustc-demangle = "0.1.28"
 # The WebAssembly reader the program host and the Build Server read a program module's custom
 # section with (`scheduling::program::SECTION`): the version wasmtime itself parses with.
 wasmparser = { version = "0.261.0", default-features = false, features = ["std"] }

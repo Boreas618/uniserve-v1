@@ -419,3 +419,150 @@ fn the_deployment_covers_a_built_in_package_at_its_key() {
     assert_eq!(work, [(1, 1), (2, 1)]);
     assert_eq!(registry.keys("Schedule"), ["schedule"]);
 }
+
+/// The base's side of the probe tests: the span it closes, the probe points a probed copy
+/// reported, and the metrics the probes wrote.
+#[derive(Default)]
+struct Observer {
+    /// The function and the queue of the span being closed.
+    function: Option<uniserve::probe::Function>,
+    queue: Option<Queue>,
+    points: Arc<Mutex<Vec<(u32, bool)>>>,
+    metrics: Arc<Mutex<Vec<(u32, String, f64)>>>,
+}
+
+impl Host for Observer {
+    fn span_field(&mut self, _span: u64, field: u32) -> Vec<u8> {
+        match field {
+            0 => self
+                .function
+                .as_ref()
+                .and_then(|function| uniserve::abi::encode(function).ok())
+                .unwrap_or_default(),
+            5 => self
+                .queue
+                .as_ref()
+                .and_then(|queue| uniserve::abi::encode(queue).ok())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn probe(&mut self, function: u32, exit: bool) {
+        self.points.lock().expect("points").push((function, exit));
+    }
+
+    fn metric(&mut self, kind: u32, message: &[u8], value: f64) {
+        let (name, labels): (String, Vec<(String, String)>) =
+            uniserve::abi::decode(message).expect("a metric's message");
+        let labelled = labels.iter().fold(name, |name, (key, value)| {
+            format!("{name}{{{key}={value}}}")
+        });
+        self.metrics
+            .lock()
+            .expect("metrics")
+            .push((kind, labelled, value));
+    }
+}
+
+/// The function `registry_deployment::waiting_first`, which `Fifo::pick` calls.
+const WAITING_FIRST: &str = "registry_deployment::waiting_first";
+
+#[test]
+fn a_probe_attaches_to_the_functions_it_enables() {
+    let module = module();
+    let functions = module.functions().expect("the module's functions");
+    assert!(
+        functions.iter().any(|name| name == WAITING_FIRST),
+        "the module names its functions: {functions:?}"
+    );
+
+    let mut registry =
+        registry::Registry::new(&[], Some(&module), Observer::default, BUDGET).expect("registers");
+    let mut known: Vec<uniserve::probe::Function> =
+        registry::interface_functions::<dyn uniserve::schedule::Schedule>().collect();
+    known.push(uniserve::probe::Function::new(WAITING_FIRST, false));
+    known.push(registry::kernel_function("double"));
+    let probes = registry::Probes::attach(&mut registry, &known).expect("probes attach");
+
+    // The probe attached to the schedule's pick and to the package's function, not to the
+    // schedule's preempt or the kernel.
+    assert_eq!(
+        probes.functions().collect::<Vec<_>>(),
+        ["Schedule::pick", WAITING_FIRST]
+    );
+    assert_eq!(probes.probes(), ["picks"]);
+}
+
+#[test]
+fn a_probed_copy_reports_the_entry_and_exit_of_each_chosen_function() {
+    let probed = module()
+        .probed(&[WAITING_FIRST.to_owned()])
+        .expect("the copy compiles");
+    let observer = Observer::default();
+    let points = Arc::clone(&observer.points);
+    let mut instance = Instance::new(&probed, observer, BUDGET).expect("instantiates");
+
+    let batches: Vec<Batch> = instance
+        .call("Schedule", "schedule", 0, &two_waiting())
+        .expect("the copy's schedule picks");
+
+    // The copy computes what the module computes, and its function passed both points once.
+    assert_eq!(batches[0].work.len(), 2);
+    assert_eq!(*points.lock().expect("points"), [(0, false), (0, true)]);
+}
+
+#[test]
+fn a_closed_span_reaches_every_probe_attached_to_its_function() {
+    let module = module();
+    let observer = Observer::default();
+    let metrics = Arc::clone(&observer.metrics);
+    let mut registry = registry::Registry::new(
+        &[],
+        Some(&module),
+        move || Observer {
+            metrics: Arc::clone(&metrics),
+            ..Observer::default()
+        },
+        BUDGET,
+    )
+    .expect("registers");
+    let metrics = Arc::clone(&observer.metrics);
+    let known: Vec<uniserve::probe::Function> =
+        registry::interface_functions::<dyn uniserve::schedule::Schedule>().collect();
+    let probes = registry::Probes::attach(&mut registry, &known).expect("probes attach");
+
+    // The base closes a pick of two waiting requests that took 1.5 ms.
+    let (queue, _) = two_waiting();
+    if let Some(module) = registry.module() {
+        let host = module.host_mut();
+        host.function = Some(uniserve::probe::Function::new("Schedule::pick", false));
+        host.queue = Some(queue);
+    }
+    let span = uniserve::probe::Span::new(
+        1,
+        Instant::from_nanos(1_000_000),
+        Instant::from_nanos(2_500_000),
+        7,
+    );
+    probes
+        .close(&mut registry, "Schedule::pick", &span)
+        .expect("the probe closes the span");
+    probes
+        .close(&mut registry, "Schedule::preempt", &span)
+        .expect("no probe is attached");
+
+    // A gauge (kind 1) of the queue's two waiting requests, and a histogram (kind 2) of the
+    // call's 1.5 ms.
+    assert_eq!(
+        *metrics.lock().expect("metrics"),
+        [
+            (1, "waiting".to_owned(), 2.0),
+            (
+                2,
+                "call_seconds{function=Schedule::pick}".to_owned(),
+                0.0015
+            ),
+        ]
+    );
+}

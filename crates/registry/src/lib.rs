@@ -25,7 +25,9 @@
 mod binding;
 mod handles;
 mod instance;
+mod probes;
 mod registry;
+mod rewrite;
 mod table;
 
 use std::sync::OnceLock;
@@ -33,6 +35,8 @@ use std::sync::OnceLock;
 pub use binding::Binding;
 pub use handles::Handles;
 pub use instance::{Budget, Instance, Module, Span};
+pub use probes::{Probes, interface_functions, kernel_function};
+pub use rewrite::PROBE;
 pub use registry::{Builtin, Registry};
 pub use table::{Entry, Native, Table};
 pub use uniserve::host::{Argument, Host};

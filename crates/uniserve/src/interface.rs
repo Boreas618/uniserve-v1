@@ -33,6 +33,10 @@ pub trait Interface {
     /// The interface's name, which with a key names one entry of the core's table.
     const NAME: &'static str;
 
+    /// The interface's methods in their declaration order: method `i` is the function
+    /// `NAME::METHODS[i]` (`Schedule::pick`), the name a probe attaches to it by.
+    const METHODS: &'static [&'static str];
+
     /// Calls the method `method` of `implementation` on the arguments `input` and returns the
     /// message of its result.
     ///

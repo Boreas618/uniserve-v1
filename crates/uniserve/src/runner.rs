@@ -23,6 +23,7 @@ pub trait Runner {
 
 impl Interface for dyn Runner {
     const NAME: &'static str = "Runner";
+    const METHODS: &'static [&'static str] = &["warm_up", "run"];
 
     fn dispatch(runner: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
         match method {

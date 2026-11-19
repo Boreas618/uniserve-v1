@@ -17,6 +17,9 @@ use uniserve::host::{Argument, Host};
 #[derive(Clone)]
 pub struct Module {
     module: wasmtime::Module,
+    /// The bytes it compiled from, which a probed copy is rewritten from
+    /// ([`Module::probed`]).
+    pub(crate) bytes: std::sync::Arc<[u8]>,
 }
 
 impl Module {
@@ -29,7 +32,10 @@ impl Module {
         let module = wasmtime::Module::new(crate::engine()?, bytes)
             .map_err(|error| Error::Load(format!("the bytes do not compile: {error}")))?;
 
-        Ok(Self { module })
+        Ok(Self {
+            module,
+            bytes: bytes.into(),
+        })
     }
 }
 
@@ -924,6 +930,14 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
             let message = read(&mut caller, message, len)?;
             caller.data_mut().host.metric(kind, &message, value);
             Ok(())
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        crate::rewrite::PROBE,
+        |mut caller: Caller<'_, State<H>>, function: u32, exit: u32| {
+            caller.data_mut().host.probe(function, exit != 0);
         },
     )?;
 

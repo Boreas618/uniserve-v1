@@ -10,8 +10,8 @@ use syn::{
 /// Marks a trait as an interface: packages register implementations of it under keys, and every
 /// call to a registered implementation goes through the base.
 ///
-/// The trait keeps its definition. The macro names the interface after it and writes its
-/// dispatch: the base calls a method by its index in the trait's declaration order, with the
+/// The trait keeps its definition. The macro names the interface and its methods after it
+/// and writes its dispatch: the base calls a method by its index in the trait's declaration order, with the
 /// method's arguments as one message (`uniserve::abi`). Every argument is a message type, taken
 /// by value or by reference, and so is the result.
 #[proc_macro_attribute]
@@ -21,6 +21,7 @@ pub fn interface(_arguments: TokenStream, item: TokenStream) -> TokenStream {
     let text = name.to_string();
 
     let mut arms = Vec::new();
+    let mut methods = Vec::new();
     for (index, method) in item
         .items
         .iter()
@@ -32,6 +33,7 @@ pub fn interface(_arguments: TokenStream, item: TokenStream) -> TokenStream {
     {
         let index = index as u32;
         let ident = &method.sig.ident;
+        methods.push(ident.to_string());
 
         let mut owned = Vec::new();
         let mut names = Vec::new();
@@ -81,6 +83,7 @@ pub fn interface(_arguments: TokenStream, item: TokenStream) -> TokenStream {
 
         impl ::uniserve::interface::Interface for dyn #name {
             const NAME: &'static str = #text;
+            const METHODS: &'static [&'static str] = &[#(#methods),*];
 
             fn dispatch(
                 implementation: &mut Self,

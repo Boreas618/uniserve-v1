@@ -5,7 +5,10 @@
 //!   never returns.
 //! - Two kernels of `double`, at `double` and at the narrower `double/fast`: each calls a
 //!   different kernel of the base, so a test sees which one a call resolved to.
-//! - `Fifo`: a schedule that takes every waiting request whole into group 0.
+//! - `Fifo`: a schedule that takes every waiting request whole into group 0, through the
+//!   function `waiting_first`, which a probed copy of the module brackets.
+//! - `Picks`: a probe of `Schedule::pick` and of `waiting_first`: the queue's waiting requests as
+//!   a gauge, and each call's duration as a histogram labelled by the function.
 
 use uniserve::compute::Arg;
 use uniserve::ops::{Add, AddArgs, Cat, CatArgs};
@@ -130,24 +133,49 @@ impl Model for Toy {
 /// Every waiting request whole into group 0.
 struct Fifo;
 
+/// The batch of every waiting request of `queue`, one token each, into `group`: a function of
+/// its own, which a probe attaches to by its name.
+#[inline(never)]
+fn waiting_first(queue: &Queue, group: &uniserve::schedule::Group) -> Work {
+    let mut batch = Work::new(group);
+    for request in queue.waiting() {
+        batch.work.push(uniserve::schedule::Work {
+            request: request.id(),
+            tokens: 1,
+        });
+    }
+    batch
+}
+
 impl Schedule for Fifo {
     fn pick(&mut self, queue: &Queue, _budget: &Budget) -> Vec<Work> {
         let Some(group) = queue.groups().first() else {
             return Vec::new();
         };
-        let mut batch = Work::new(group);
-        for request in queue.waiting() {
-            batch.work.push(uniserve::schedule::Work {
-                request: request.id(),
-                tokens: 1,
-            });
-        }
 
-        vec![batch]
+        vec![waiting_first(queue, group)]
     }
 
     fn preempt(&mut self, queue: &Queue, _shortage: &Shortage) -> Vec<Victim> {
         queue.running().map(Victim::from).collect()
+    }
+}
+
+/// The waiting requests of every pick, and the duration of every call it attached to.
+struct Picks;
+
+impl Probe for Picks {
+    fn enabled(&self, function: &Function) -> bool {
+        function.is("Schedule::pick") || function.is("registry_deployment::waiting_first")
+    }
+
+    fn on_close(&mut self, span: &Span) {
+        let function = span.function();
+        if function.is("Schedule::pick") {
+            gauge!("waiting").set(span.queue().waiting().count());
+        }
+
+        histogram!("call_seconds", "function" => function.name()).record(span.duration());
     }
 }
 
@@ -156,4 +184,5 @@ fn main() {
     register::kernel::<Double>("", Adding);
     register::kernel::<Double>("fast", Concatenating);
     register::schedule(Fifo);
+    register::probe("picks", Picks);
 }

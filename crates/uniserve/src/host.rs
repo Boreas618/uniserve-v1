@@ -280,6 +280,15 @@ pub trait Host: Send + 'static {
         let _ = (span, field);
         Vec::new()
     }
+
+    /// A function of the package that a probed copy of its module brackets entered (`exit`
+    /// false) or returned: `function` is its position in the list of functions the copy was
+    /// made for (`registry::Module::probed`). On the control thread the base reads its clock;
+    /// on a rank, inside `forward`, it launches the `range_marker` operator, which a capture
+    /// records with the graph.
+    fn probe(&mut self, function: u32, exit: bool) {
+        let _ = (function, exit);
+    }
 }
 
 /// The native transport: a built-in package's calls to the base, on the thread the base called
