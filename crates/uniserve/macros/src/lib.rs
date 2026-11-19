@@ -45,8 +45,15 @@ pub fn interface(_arguments: TokenStream, item: TokenStream) -> TokenStream {
             let local = format_ident!("argument_{position}");
             match &*argument.ty {
                 Type::Reference(reference) => {
+                    // A borrowed slice arrives as the vector it is a view of.
                     let inner = &reference.elem;
-                    owned.push(quote!(#inner));
+                    match &**inner {
+                        Type::Slice(slice) => {
+                            let element = &slice.elem;
+                            owned.push(quote!(::std::vec::Vec<#element>));
+                        }
+                        _ => owned.push(quote!(#inner)),
+                    }
                     passed.push(match reference.mutability {
                         Some(_) => quote!(&mut #local),
                         None => quote!(&#local),

@@ -33,8 +33,8 @@ use crate::api::tokenizer::DynTokenizer;
 
 /// The output processing of one token request.
 pub struct OutputProcessor {
-    /// The response's OpenAI fields, which also name the request in errors.
-    response: handoff::ChatResponseOptions,
+    /// The request's identity, which names it in errors.
+    request_id: String,
     prompt_logprobs: bool,
     logprobs: bool,
     decode: DecodeStream,
@@ -49,31 +49,15 @@ pub struct OutputProcessor {
     trace: u64,
 }
 
-/// The parts of a lowering every token response is built from, each checked present once.
-struct Parts {
-    response: handoff::ChatResponseOptions,
-    decode: handoff::TextDecode,
-}
-
-impl Parts {
-    /// The parts `lowering` states.
-    ///
-    /// # Errors
-    ///
-    /// Fails with [`Error::Lowering`] when it leaves one out.
-    fn of(lowering: &handoff::Lowering) -> Result<Self, Error> {
-        let missing = |part| Error::Lowering { part };
-        Ok(Self {
-            response: lowering
-                .response
-                .clone()
-                .ok_or_else(|| missing("response fields"))?,
-            decode: lowering
-                .decode_options
-                .clone()
-                .ok_or_else(|| missing("decode options"))?,
-        })
-    }
+/// The decode options `lowering` states.
+///
+/// # Errors
+///
+/// Fails with [`Error::Lowering`] when it leaves them out.
+fn decode_options(lowering: &handoff::Lowering) -> Result<handoff::TextDecode, Error> {
+    lowering.decode_options.clone().ok_or(Error::Lowering {
+        part: "decode options",
+    })
 }
 
 impl OutputProcessor {
@@ -94,20 +78,16 @@ impl OutputProcessor {
         compile_us: u64,
         stats: Box<dyn Stats>,
     ) -> Result<Self, OutputError> {
-        let request_id = lowering
-            .response
-            .as_ref()
-            .map(|response| response.request_id.clone())
-            .unwrap_or_default();
+        let request_id = lowering.request_id.clone();
         let failed = |source| OutputError {
             request_id: request_id.clone(),
             source,
         };
-        let Parts { response, decode } = Parts::of(&lowering).map_err(failed)?;
+        let decode = decode_options(&lowering).map_err(failed)?;
 
         let parsers = ChatParser::new(session);
         let decode = DecodeStream::new(
-            response.request_id.clone(),
+            request_id.clone(),
             tokenizer,
             lowering.prompt_token_ids,
             lowering.prompt_logprobs,
@@ -118,7 +98,7 @@ impl OutputProcessor {
         let clock = StreamClock::new(stats.started(), compile_us);
 
         Ok(Self {
-            response,
+            request_id,
             prompt_logprobs: lowering.prompt_logprobs,
             logprobs: lowering.logprobs,
             decode,
@@ -150,23 +130,16 @@ impl OutputProcessor {
         assembly: &handoff::Assembly,
         stats: Box<dyn Stats>,
     ) -> Result<Self, OutputError> {
-        let request_id = lowering
-            .response
-            .as_ref()
-            .map(|response| response.request_id.clone())
-            .unwrap_or_default();
+        let request_id = lowering.request_id.clone();
         let failed = |source| OutputError {
             request_id: request_id.clone(),
             source,
         };
-        let Parts {
-            response,
-            decode: options,
-        } = Parts::of(lowering).map_err(failed)?;
+        let options = decode_options(lowering).map_err(failed)?;
 
         let chat = ChatParser::resume(binding, parsers).map_err(failed)?;
         let decode = DecodeStream::resume(
-            response.request_id.clone(),
+            request_id.clone(),
             tokenizer,
             lowering.prompt_token_ids.clone(),
             lowering.prompt_logprobs,
@@ -179,7 +152,7 @@ impl OutputProcessor {
         blocks.resume(assembly);
 
         Ok(Self {
-            response,
+            request_id,
             prompt_logprobs: lowering.prompt_logprobs,
             logprobs: lowering.logprobs,
             decode,
@@ -194,9 +167,9 @@ impl OutputProcessor {
         })
     }
 
-    /// The response's OpenAI fields.
-    pub fn response(&self) -> &handoff::ChatResponseOptions {
-        &self.response
+    /// The request's identity.
+    pub fn request_id(&self) -> &str {
+        &self.request_id
     }
 
     /// Which engine replica serves the request.
@@ -236,7 +209,7 @@ impl OutputProcessor {
         event: Event,
         events: &mut dyn Events,
     ) -> Result<Vec<RequestOutput>, OutputError> {
-        let request_id = self.response.request_id.clone();
+        let request_id = self.request_id.clone();
         let failed = |source| OutputError {
             request_id: request_id.clone(),
             source,
@@ -348,7 +321,7 @@ impl OutputProcessor {
             decode_options: Some(self.decode.options().clone()),
             prompt_logprobs: self.prompt_logprobs,
             logprobs: self.logprobs,
-            response: Some(self.response.clone()),
+            request_id: self.request_id.clone(),
         }
     }
 

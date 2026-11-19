@@ -73,6 +73,9 @@ registry.workspace = true
 arrival.workspace = true
 # The built-in request probes the daemon's probe runtime attaches (`probes`).
 request-probes.workspace = true
+# The built-in endpoints of the API, the handlers every path is served by unless the deployment
+# covers it (`api::handlers`).
+openai.workspace = true
 reqwest = { workspace = true, features = ["http2", "rustls-tls"] }
 # The header of a checkpoint's safetensors file, read without its tensors.
 safetensors.workspace = true

@@ -161,14 +161,28 @@ A chat request is rendered into a prompt and its response parsed into reasoning,
 
 ### Handlers
 
-An endpoint of the API beyond the built-in ones (`/v1/chat/completions`, `/v1/models` and the video endpoints) is a handler: an implementation of `uniserve::handler::Handler` (`accept`, `respond`) that the deployment's `main` registers at its path with `uniserve::register::handler`. The leader's daemon keeps the connection and HTTP: a `POST` to a path no built-in endpoint serves goes to the handler registered at the most specific path covering it, and any other path is not found. `accept` is handed the request's path and body and returns the new request, `uniserve::request::Request::chat(body)` with `body` a chat completion request in OpenAI's schema; the daemon parses it, renders it with the architecture's processor and computes it as any chat request. A refusal of `accept` answers 400 with its message. While the request generates, `respond` is called with the text generated so far and whether generation ended (`uniserve::handler::Completion`) and returns the response body so far, each call extending the previous one's; the daemon streams what each call added (`application/octet-stream`), and a body that takes back what it wrote ends the response. A change of the deployment's module serves the requests that arrive after it converged with its handlers.
+Every endpoint of the API is a handler: an implementation of `uniserve::handler::Handler` (`accept`, `respond`) registered at its path with `uniserve::register::handler`. The built-in package `openai` (`packages/openai`) registers the OpenAI endpoints the base serves: `POST /v1/chat/completions` (`openai::ChatCompletions`) and `GET /v1/models` (`openai::Models`). A deployment's `main` registers its own beside them, or covers one: a request goes to the handler registered at the most specific path covering its path, and at one path the deployment's registration covers the built-in one. A path no handler covers is not found (`404`, `route_not_found`); a handler serves every method of its path and refuses the ones it does not take. Every handled path takes the API key and is admitted under `server_config.max_concurrent_requests` and `server_config.request_timeout`, and its requests are counted under the path of the handler that serves them.
+
+The leader's daemon keeps the connection, HTTP, the request's record and the streaming. `accept` is handed the request's method, path, headers (lowercase names; `x-request-id` is the request's identifier) and body, and returns either the whole response (a status, headers and a body: a listing, a refusal) or a new request: `uniserve::request::Request::chat(body)` with `body` a chat completion request in OpenAI's schema, `streamed()` when the handler responds to each step, and the extra fields the handler reads back when it responds (`with_extra`, `extra`). The daemon parses and validates the chat completion request (a request that does not parse, names no served model or that the processor refuses is answered with the daemon's error document, `{"error": {"message", "type", "param", "code"}}`), renders it with the architecture's processor and computes it. It processes the engine's events into the request's outputs (`uniserve::handler::Output`: the prompt's tokens, the text, reasoning and tool-call deltas the processor parsed, each step's tokens with their log probabilities, the finish with the usage, or the failure with its status), and calls `respond` with them: a streamed request's handler is called once at once with no outputs, whose status and headers are the response's head (`text/event-stream` keeps the connection alive with comments while the request waits), then once a step with that step's outputs, each call's body appended to the response; any other request's handler is called once when the request ends, with every output, and that call's response is the whole response. A handler keeps nothing between calls, so a response an exec hands to the daemon's next image goes on there with the handler at its path. `uniserve::handler::models()` lists the names a request may name the served model by (the served model name, then each LoRA adapter's). A change of the deployment's module serves the requests that arrive after it converged with its handlers.
 
 ```rust
-// The deployment's main: a plain-text prompt in at `/v1/echo`, its completion out
-// (`tests/deployments/qwen3-echo`).
+// The deployment's main: a plain-text prompt in at `/v1/echo`, its completion out, and the
+// built-in chat endpoint wrapped to decode greedily (`tests/deployments/qwen3-echo`).
 fn main() {
     qwen3::register();
     uniserve::register::handler("/v1/echo", Echo);
+    uniserve::register::handler("/v1/chat/completions", Greedy);
+}
+
+impl Handler for Greedy {
+    fn accept(&self, http: &http::Request) -> Result<Request, http::Response> {
+        // ... the body with `temperature` set to 0 ...
+        ChatCompletions.accept(&greedy)
+    }
+
+    fn respond(&self, request: &Request, outputs: &[Output]) -> http::Response {
+        ChatCompletions.respond(request, outputs)
+    }
 }
 ```
 

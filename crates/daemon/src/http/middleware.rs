@@ -197,19 +197,31 @@ impl ConcurrencyLimit {
         request: Request,
         next: Next,
     ) -> Response {
-        let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
-            let message = format!(
-                "Server overloaded: {} concurrent requests already in flight. \
-                 Retry after a short delay.",
-                self.limit
-            );
-            let mut response = overloaded(message);
-            response
-                .headers_mut()
-                .insert(RETRY_AFTER, self.retry_after.clone());
-            return response;
-        };
-        guard_body(next.run(request).await, permit)
+        match self.permit() {
+            Some(permit) => guard_body(next.run(request).await, permit),
+            None => self.shed(overloaded),
+        }
+    }
+
+    /// A permit, which a response holds until its body is dropped ([`guard_body`]); `None`
+    /// when every permit is taken.
+    pub(crate) fn permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.permits).try_acquire_owned().ok()
+    }
+
+    /// The response of a request shed because every permit is taken: the one `overloaded`
+    /// renders from the shedding message, with its `Retry-After`.
+    pub(crate) fn shed(&self, overloaded: fn(String) -> Response) -> Response {
+        let message = format!(
+            "Server overloaded: {} concurrent requests already in flight. \
+             Retry after a short delay.",
+            self.limit
+        );
+        let mut response = overloaded(message);
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, self.retry_after.clone());
+        response
     }
 }
 
@@ -241,6 +253,16 @@ pub(crate) async fn track_http_metrics(
         .expect("a matched route")
         .as_str()
         .to_owned();
+    record_http_metrics(recorder, handler, request, next).await
+}
+
+/// [`track_http_metrics`] for a request served at the handler path `handler`.
+pub(crate) async fn record_http_metrics(
+    recorder: Recorder,
+    handler: String,
+    request: Request,
+    next: Next,
+) -> Response {
     let method = method_label(request.method());
     let started_at = Instant::now();
 
@@ -309,7 +331,7 @@ fn status_group(status: u16) -> &'static str {
 }
 
 /// Moves `guard` into `response`'s body, so it drops with the body.
-fn guard_body<G: Send + Unpin + 'static>(response: Response, guard: G) -> Response {
+pub(crate) fn guard_body<G: Send + Unpin + 'static>(response: Response, guard: G) -> Response {
     let (parts, body) = response.into_parts();
     Response::from_parts(
         parts,

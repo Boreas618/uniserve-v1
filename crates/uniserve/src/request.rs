@@ -20,6 +20,13 @@ pub struct Request {
     /// OpenAI's schema; `None` for the view of a request the base already records.
     #[serde(default)]
     pub(crate) chat: Option<Vec<u8>>,
+    /// Whether the handler that accepted the request responds to each step's outputs as they
+    /// come rather than once at its end.
+    #[serde(default)]
+    pub(crate) streamed: bool,
+    /// The extra fields the handler that accepted the request stored with it.
+    #[serde(default)]
+    pub(crate) extras: Vec<(String, String)>,
 }
 
 impl Request {
@@ -29,6 +36,8 @@ impl Request {
             id,
             group,
             chat: None,
+            streamed: false,
+            extras: Vec::new(),
         }
     }
 
@@ -40,13 +49,44 @@ impl Request {
             id: RequestId(0),
             group: None,
             chat: Some(body),
+            streamed: false,
+            extras: Vec::new(),
         }
+    }
+
+    /// The request, responded to as each step produces outputs rather than once at its end
+    /// ([`Handler`](crate::handler::Handler)).
+    #[must_use]
+    pub fn streamed(mut self) -> Self {
+        self.streamed = true;
+        self
+    }
+
+    /// The request with the extra field `name` set to `value`, which the handler reads back
+    /// with [`Self::extra`] when it responds.
+    #[must_use]
+    pub fn with_extra(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extras.push((name.into(), value.into()));
+        self
     }
 
     /// The chat completion request a handler stated for a new request; `None` for a request
     /// the base already records.
     pub fn body(&self) -> Option<&[u8]> {
         self.chat.as_deref()
+    }
+
+    /// Whether the handler responds to the request's outputs as each step produces them.
+    pub fn is_streamed(&self) -> bool {
+        self.streamed
+    }
+
+    /// The request without its stated chat completion request: what the base hands the
+    /// handler back at each response, its extra fields kept.
+    #[must_use]
+    pub fn accepted(mut self) -> Self {
+        self.chat = None;
+        self
     }
 
     /// The request's identifier.
@@ -95,9 +135,14 @@ impl Request {
     }
 
     /// An extra field the handler stored with the request from what the client sent (a session, a
-    /// branch of an agent's context); `None` when the handler stored none under `name`.
+    /// branch of an agent's context, a field of the response it writes); `None` when the handler
+    /// stored none under `name`.
     pub fn extra(&self, name: &str) -> Option<String> {
-        base::request_extra(self, name)
+        match self.extras.iter().find(|(field, _)| field == name) {
+            Some((_, value)) => Some(value.clone()),
+            None if self.extras.is_empty() => base::request_extra(self, name),
+            None => None,
+        }
     }
 
     /// The output named `name` of the request's last step, as the model's function stated it

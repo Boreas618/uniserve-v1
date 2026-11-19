@@ -99,11 +99,28 @@ pub struct Processors {
     families: &'static [processing::Family],
     /// Their declarations, which a checkpoint resolves by.
     declared: Vec<Family>,
-    /// The deployment's module, when it registers a processor or a handler: its instance,
-    /// called one call at a time, whose calls read nothing of the base (the host `()`), and the
-    /// digest of what it is built from.
-    module: Option<(Mutex<Registry<()>>, String)>,
+    /// The built-in handlers (the package `openai`, natively) and the deployment's module when
+    /// it registers a processor or a handler, as one registry called one call at a time.
+    registry: Mutex<Registry<Host>>,
+    /// The digest of what the module is built from, when the registry holds it.
+    digest: Option<String>,
 }
+
+/// What the base answers the calls a handler or a processor makes to it: the names the served
+/// model goes by, which the daemon states before each call.
+#[derive(Default)]
+struct Host {
+    models: Vec<String>,
+}
+
+impl uniserve::host::Host for Host {
+    fn models(&mut self) -> Vec<String> {
+        self.models.clone()
+    }
+}
+
+/// The built-in packages of the request side: the API's endpoints.
+const BUILTINS: &[registry::Builtin] = &[openai::register];
 
 impl std::fmt::Debug for Processors {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -126,26 +143,22 @@ impl Processors {
         families: &'static [processing::Family],
         package: Option<&proto::config::Package>,
     ) -> Result<Arc<Self>, Error> {
-        let module = match package {
-            Some(package) => load(package)?,
-            None => None,
-        };
+        let (registry, digest) = load(package)?;
         Ok(Arc::new(Self {
             families,
             declared: families
                 .iter()
                 .map(processing::processor::declare)
                 .collect(),
-            module,
+            registry: Mutex::new(registry),
+            digest,
         }))
     }
 
     /// What tells two deployments' processors apart: the built-in processor's, or the digest
     /// of the module whose processors serve.
     pub fn identity(&self) -> &str {
-        self.module
-            .as_ref()
-            .map_or(BUILTIN, |(_, digest)| digest.as_str())
+        self.digest.as_deref().unwrap_or(BUILTIN)
     }
 
     /// The families the built-in processor serves.
@@ -174,9 +187,7 @@ impl Processors {
 
     /// Whether the module registers a processor covering `architecture`.
     fn covers(&self, architecture: &str) -> bool {
-        self.module
-            .as_ref()
-            .is_some_and(|(registry, _)| service::lock(registry).resolves(PROCESSOR, architecture))
+        service::lock(&self.registry).resolves(PROCESSOR, architecture)
     }
 
     /// Binds `bind.family` to the checkpoint `bind` states, whose tokenizer is `tokenizer` and
@@ -234,8 +245,7 @@ impl Processors {
         self.invoke(PROCESSOR, architecture, method, arguments)
     }
 
-    /// Calls method `method` of the module's implementation of `interface` at `key` on
-    /// `arguments`.
+    /// Calls method `method` of the implementation of `interface` at `key` on `arguments`.
     fn invoke<A: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         interface: &str,
@@ -243,40 +253,46 @@ impl Processors {
         method: u32,
         arguments: &A,
     ) -> Result<R, Error> {
-        let (registry, _) = self
-            .module
-            .as_ref()
-            .ok_or_else(|| Error::Module(format!("the deployment registers no {interface}")))?;
-
-        service::lock(registry)
+        service::lock(&self.registry)
             .call(interface, key, method, arguments)
             .map_err(|error| Error::Module(error.to_string()))
     }
 
-    /// Whether the module registers a handler at the API path `path` (or a path above it).
+    /// Whether a handler, built in or the module's, covers the API path `path`.
     pub fn handles(&self, path: &str) -> bool {
-        self.module
-            .as_ref()
-            .is_some_and(|(registry, _)| service::lock(registry).resolves(HANDLER, path))
+        service::lock(&self.registry).resolves(HANDLER, path)
     }
 
-    /// The new request the handler at `path` makes of `http`.
+    /// The path of the handler that serves the API path `path`: the most specific one a
+    /// handler is registered at.
+    pub fn covering(&self, path: &str) -> Option<String> {
+        service::lock(&self.registry).covering(HANDLER, path)
+    }
+
+    /// What the handler covering `path` makes of `http`: a new request, or the whole response.
+    /// `models` are the names the served model goes by, which the handler may read.
     ///
     /// # Errors
     ///
-    /// [`Error::Module`] for a handler that refuses the request, fails or traps.
+    /// [`Error::Module`] for a handler that fails or traps.
     pub fn accept(
         &self,
         path: &str,
         http: &uniserve::handler::http::Request,
-    ) -> Result<uniserve::request::Request, Error> {
-        let accepted: Result<uniserve::request::Request, uniserve::Error> =
-            self.invoke(HANDLER, path, ACCEPT, &(http,))?;
-        accepted.map_err(|error| Error::Module(error.to_string()))
+        models: Vec<String>,
+    ) -> Result<Result<uniserve::request::Request, uniserve::handler::http::Response>, Error> {
+        let mut registry = service::lock(&self.registry);
+        if let Some(module) = registry.module() {
+            module.host_mut().models.clone_from(&models);
+        }
+        registry.host_mut().models = models;
+
+        registry
+            .call(HANDLER, path, ACCEPT, &(http,))
+            .map_err(|error| Error::Module(error.to_string()))
     }
 
-    /// The response body the handler at `path` writes for `request` once it generated
-    /// `completion`: the previous call's body extended.
+    /// What the handler covering `path` responds for `request` with `outputs`.
     ///
     /// # Errors
     ///
@@ -285,30 +301,40 @@ impl Processors {
         &self,
         path: &str,
         request: &uniserve::request::Request,
-        completion: &Completion,
-    ) -> Result<Vec<u8>, Error> {
-        self.invoke(HANDLER, path, RESPOND, &(request, completion))
+        outputs: &[uniserve::handler::Output],
+    ) -> Result<uniserve::handler::http::Response, Error> {
+        self.invoke(HANDLER, path, RESPOND, &(request, outputs))
     }
 }
 
-/// The instance of the module `package` builds and the digest it is built from, when its `main`
-/// registers a processor.
-#[expect(
-    clippy::type_complexity,
-    reason = "the instance beside the digest it is built from, as `Processors::module` keeps them"
-)]
-fn load(package: &proto::config::Package) -> Result<Option<(Mutex<Registry<()>>, String)>, Error> {
+/// The registry of the built-in handlers and of the module `package` builds, and the digest the
+/// module is built from when it registers a processor or a handler (a module that registers
+/// neither is not kept).
+fn load(
+    package: Option<&proto::config::Package>,
+) -> Result<(Registry<Host>, Option<String>), Error> {
+    let registry = |module| {
+        Registry::new(BUILTINS, module, Host::default, Budget::DAEMON)
+            .map_err(|error| Error::Module(error.to_string()))
+    };
+    let Some(package) = package else {
+        return Ok((registry(None)?, None));
+    };
+
     let cache = service::cache_directory()
         .map_err(|error| Error::Module(format!("finding the user's cache directory: {error}")))?
         .join("packages");
     let module = Module::build(Path::new(&package.directory), &cache)
         .map_err(|error| Error::Module(error.to_string()))?;
-    let registry = Registry::new(&[], Some(&module), || (), Budget::DAEMON)
-        .map_err(|error| Error::Module(error.to_string()))?;
-    if registry.keys(PROCESSOR).is_empty() && registry.keys(HANDLER).is_empty() {
-        return Ok(None);
+    let mut loaded = registry(Some(&module))?;
+    let registers = loaded.module().is_some_and(|instance| {
+        let table = instance.table();
+        table.all(PROCESSOR).next().is_some() || table.all(HANDLER).next().is_some()
+    });
+    if !registers {
+        return Ok((registry(None)?, None));
     }
-    Ok(Some((Mutex::new(registry), package.digest.clone())))
+    Ok((loaded, Some(package.digest.clone())))
 }
 
 /// One family bound to one checkpoint, and the pool of its built-in processors.

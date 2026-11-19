@@ -101,6 +101,26 @@ pub fn processors() -> Arc<Processors> {
     Arc::clone(processors)
 }
 
+/// The request the built-in chat endpoint accepts for the chat completion request `body`, named
+/// `r`, as the base hands it back to the endpoint when it responds.
+pub fn chat_request(
+    processors: &Processors,
+    body: serde_json::Value,
+) -> uniserve::request::Request {
+    let path = "/v1/chat/completions";
+    let http = uniserve::handler::http::Request::new(
+        "POST",
+        path,
+        vec![("x-request-id".to_owned(), "r".to_owned())],
+        body.to_string().into_bytes(),
+    );
+    processors
+        .accept(path, &http, vec!["model".to_owned()])
+        .expect("the endpoint is called")
+        .expect("the endpoint accepts the request")
+        .accepted()
+}
+
 /// The files of a checkpoint of the chat family `family` (by its class): a 4096-token context
 /// and `template`, with `<|im_end|>` its end of sequence.
 pub fn chat_files(class: &str, template: &str) -> BTreeMap<String, String> {

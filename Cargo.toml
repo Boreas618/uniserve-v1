@@ -50,6 +50,7 @@ members = [
     "packages/latency",
     "packages/layout",
     "packages/minimax-h3",
+    "packages/openai",
     "packages/pd-schedule",
     "packages/prefill-share",
     "packages/priority",
@@ -167,6 +168,8 @@ request-probes = { path = "packages/request-probes" }
 step-probes = { path = "packages/step-probes" }
 arrival = { path = "packages/arrival" }
 graph-runner = { path = "packages/graph-runner" }
+# The built-in endpoints of the OpenAI API, which the daemon serves natively.
+openai = { path = "packages/openai" }
 qwen3 = { path = "packages/qwen3" }
 qwen36-mtp = { path = "packages/qwen36-mtp" }
 qwen4-exp = { path = "packages/qwen4-exp" }
