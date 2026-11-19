@@ -264,6 +264,13 @@ FreeSlots(n) == {h \in SlotsOf(n) : hkey[h] = NoKey /\ h \notin Held}
 (* run took (`scripts/trace.py`), which this set holds.                     *)
 Assignments == [Items -> Frames]
 
+(* The held items a reservation may pin, `held` those of its request the   *)
+(* decode's cache holds: any of them, the rest reserved and copied (a copy  *)
+(* wasted, no fault). A trace's check names the set its run pinned         *)
+(* (`scripts/trace.py`), which this set holds.                             *)
+\* @type: (Str, Set(Str)) => Set(Set(Str));
+Pinned(q, held) == SUBSET held
+
 \* @type: (Str -> Str, Set(Str), Set(Str)) => Bool;
 Distinct(a, need, free) ==
     /\ \A i \in need : a[i] \in free
@@ -371,7 +378,7 @@ Reserve(q) ==
            s == ds[q]
            held == {i \in Full[q] : Cached(r, Key(s, Prefix[q][i])) # {}}
            at(i) == CHOOSE f \in Cached(r, Key(s, Prefix[q][i])) : TRUE
-       IN \E hit \in SUBSET held, a \in Assignments :
+       IN \E hit \in Pinned(q, held), a \in Assignments :
             /\ Distinct(a, ItemsOf(q) \ hit, FreeFrames(r))
             /\ LET need == ItemsOf(q) \ hit
                    new == {a[i] : i \in need}
