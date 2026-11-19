@@ -286,9 +286,7 @@ pub(crate) async fn run(
         listener
             .hand_over()
             .context("duplicating the client listener")?,
-        admin
-            .hand_over()
-            .context("duplicating the admin socket")?,
+        admin.hand_over().context("duplicating the admin socket")?,
         command
             .hand_over()
             .context("duplicating the command's socket")?,
@@ -521,7 +519,9 @@ impl Node {
         let previous = stored.as_ref().map(|stored| &stored.package);
         let changes =
             proto::reload::changes(previous.map(|previous| &previous.config), &package.config);
-        let number = self.revisions.begin(&package, START, previous, &changes)?;
+        let number = self
+            .revisions
+            .begin(&package, START, previous, &changes, false)?;
         info!(
             revision = number,
             "the deployment starts with a new revision"
@@ -986,7 +986,7 @@ impl Node {
             .changes(previous.map(|previous| &previous.config), &package.config);
         let number = self
             .revisions
-            .begin(&package, writer, previous, &changes)
+            .begin(&package, writer, previous, &changes, image.is_some())
             .map_err(Refused::state)?;
         Box::pin(self.converge(&routes, number, package, force, submission, image)).await
     }
@@ -1135,23 +1135,24 @@ impl Node {
                     .and_then(|submission| submission.connection.as_ref())
                     .map(OwnedFd::try_clone)
                     .transpose();
-                let executed = match connection {
-                    Ok(connection) => {
-                        Box::pin(self.exec(
-                            routes,
-                            Some(*config),
-                            Some(crate::exec::Then {
-                                revision: number,
-                                force,
-                            }),
-                            image,
-                            connection,
-                        ))
-                        .await
-                    }
-                    Err(error) => Err(anyhow::Error::new(error)
-                        .context("duplicating the command's connection")),
-                };
+                let executed =
+                    match connection {
+                        Ok(connection) => {
+                            Box::pin(self.exec(
+                                routes,
+                                Some(*config),
+                                Some(crate::exec::Then {
+                                    revision: number,
+                                    force,
+                                }),
+                                image,
+                                connection,
+                            ))
+                            .await
+                        }
+                        Err(error) => Err(anyhow::Error::new(error)
+                            .context("duplicating the command's connection")),
+                    };
                 match executed {
                     Ok(never) => match never {},
                     Err(error) => Err(Refused::new(
@@ -1992,7 +1993,9 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let revisions = Arc::new(Revisions::open(state.path().join("sim")).unwrap());
         let changes = proto::reload::changes(None, &package.config);
-        let first = revisions.begin(&package, START, None, &changes).unwrap();
+        let first = revisions
+            .begin(&package, START, None, &changes, false)
+            .unwrap();
         revisions.converged(first, 0.0, KEPT).unwrap();
 
         let runtime = tempfile::tempdir().unwrap();
@@ -2084,10 +2087,11 @@ mod tests {
             manifest.push_str("\n[workspace]\n");
             std::fs::write(directory.join("Cargo.toml"), manifest).unwrap();
 
-            let stream =
-                tokio::net::UnixStream::connect(super::super::command::socket(&deployment).unwrap())
-                    .await
-                    .unwrap();
+            let stream = tokio::net::UnixStream::connect(
+                super::super::command::socket(&deployment).unwrap(),
+            )
+            .await
+            .unwrap();
             let (reader, mut writer) = stream.into_split();
             let submit = super::super::command::Submit::Package {
                 address: directory.to_string_lossy().into_owned(),

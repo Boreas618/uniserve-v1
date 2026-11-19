@@ -341,7 +341,9 @@ async fn node(
     let state = tempfile::tempdir().unwrap();
     let revisions = Arc::new(Revisions::open(state.path().join("sim")).unwrap());
     let changes = proto::reload::changes(None, &package.config);
-    let first = revisions.begin(&package, "start", None, &changes).unwrap();
+    let first = revisions
+        .begin(&package, "start", None, &changes, false)
+        .unwrap();
     revisions.converged(first, 0.0, KEPT).unwrap();
 
     let runtime = service::RuntimeDirectory::within(state.path()).unwrap();

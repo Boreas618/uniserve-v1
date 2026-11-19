@@ -347,8 +347,9 @@ impl Revisions {
 
     /// Writes the next revision, `package` as `writer` wrote it, with the `changes` it makes of
     /// `previous` (the current revision's package, `None` for a deployment that starts from
-    /// nothing), synced, and returns its number. Its change is converging until
-    /// [`Self::converged`] or [`Self::ended`] decides it.
+    /// nothing), synced, and returns its number. `image` states that the change runs another
+    /// `uniserve` executable, which the daemon's exec takes whatever options change. Its change
+    /// is converging until [`Self::converged`] or [`Self::ended`] decides it.
     ///
     /// # Errors
     ///
@@ -359,6 +360,7 @@ impl Revisions {
         writer: &str,
         previous: Option<&Package>,
         changes: &[Change],
+        image: bool,
     ) -> anyhow::Result<u64> {
         let number = self.numbers()?.last().map_or(1, |last| last + 1);
         let previous_table = previous
@@ -382,7 +384,11 @@ impl Revisions {
                 .as_deref()
                 .and_then(super::checkpoint_revision),
             uniserve: super::uniserve_version(),
-            effect: Effects::of(changes).heaviest(),
+            effect: if image {
+                Some(Effect::Daemon)
+            } else {
+                Effects::of(changes).heaviest()
+            },
             result: Outcome::Converging,
             reason: None,
             seconds: None,
@@ -443,6 +449,8 @@ impl Revisions {
     /// Fails when the record or the link cannot be written.
     pub fn converged(&self, number: u64, seconds: f64, kept: usize) -> anyhow::Result<()> {
         let mut record = self.record(number)?;
+        // The image that converged it, which an exec the change took replaced since its begin.
+        record.uniserve = super::uniserve_version();
         record.result = Outcome::Converged;
         record.seconds = Some(seconds);
         self.write_record(&record)?;
@@ -577,7 +585,9 @@ mod tests {
 
         let first = package("model = \"m\"\n");
         let start = proto::reload::changes(None, &first.config);
-        let one = revisions.begin(&first, "start", None, &start).unwrap();
+        let one = revisions
+            .begin(&first, "start", None, &start, false)
+            .unwrap();
         assert_eq!(one, 1);
         assert_eq!(revisions.current().unwrap(), None);
         revisions.converged(one, 0.5, KEPT).unwrap();
@@ -586,7 +596,7 @@ mod tests {
         let second = package("model = \"m\"\n[scheduler_config]\nchunked_prefill_size = 4096\n");
         let changes = proto::reload::changes(Some(&first.config), &second.config);
         let two = revisions
-            .begin(&second, "chunk", Some(&first), &changes)
+            .begin(&second, "chunk", Some(&first), &changes, false)
             .unwrap();
         let record = revisions.record(two).unwrap();
         assert_eq!(record.writer, "chunk");
@@ -609,6 +619,26 @@ mod tests {
         assert_eq!(stored.record.result, Outcome::Converged);
     }
 
+    /// A change that runs another `uniserve` executable records the daemon's exec as its effect
+    /// though no option changes, and a converged revision names the image that converged it.
+    #[test]
+    fn a_change_of_the_executable_records_the_daemon_s_exec() {
+        let state = tempfile::tempdir().unwrap();
+        let revisions = Revisions::open(state.path().join("qwen3")).unwrap();
+        let first = package("model = \"m\"\n");
+        let one = revisions.begin(&first, "start", None, &[], false).unwrap();
+        revisions.converged(one, 0.5, KEPT).unwrap();
+
+        let two = revisions
+            .begin(&first, "operator", Some(&first), &[], true)
+            .unwrap();
+        revisions.converged(two, 0.5, KEPT).unwrap();
+        let record = revisions.record(two).unwrap();
+        assert_eq!(record.effect, Some(Effect::Daemon));
+        assert!(record.changes.is_empty());
+        assert_eq!(record.uniserve, super::super::uniserve_version());
+    }
+
     /// A revision that was converging when its leader ended is recorded abandoned when a leader
     /// starts again, and `current` still names the one before it.
     #[test]
@@ -618,10 +648,16 @@ mod tests {
         let first = package("model = \"m\"\n");
         {
             let revisions = Revisions::open(root.clone()).unwrap();
-            let one = revisions.begin(&first, "start", None, &[]).unwrap();
+            let one = revisions.begin(&first, "start", None, &[], false).unwrap();
             revisions.converged(one, 0.1, KEPT).unwrap();
             revisions
-                .begin(&package("model = \"n\"\n"), "operator", Some(&first), &[])
+                .begin(
+                    &package("model = \"n\"\n"),
+                    "operator",
+                    Some(&first),
+                    &[],
+                    false,
+                )
                 .unwrap();
         }
         let revisions = Revisions::open(root).unwrap();
@@ -637,7 +673,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let revisions = Revisions::open(state.path().to_owned()).unwrap();
         let one = revisions
-            .begin(&package("model = \"m\"\n"), "start", None, &[])
+            .begin(&package("model = \"m\"\n"), "start", None, &[], false)
             .unwrap();
         let modules = ModuleSet {
             policy: proto::module::PackageRevision {
@@ -663,15 +699,19 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let revisions = Revisions::open(state.path().to_owned()).unwrap();
         let first = package("model = \"m\"\n");
-        let one = revisions.begin(&first, "start", None, &[]).unwrap();
+        let one = revisions.begin(&first, "start", None, &[], false).unwrap();
         revisions.converged(one, 0.1, KEPT).unwrap();
         for _ in 0..4 {
-            let number = revisions.begin(&first, "operator", None, &[]).unwrap();
+            let number = revisions
+                .begin(&first, "operator", None, &[], false)
+                .unwrap();
             revisions
                 .ended(number, Outcome::RolledBack, "no".to_owned(), 0.0)
                 .unwrap();
         }
-        let last = revisions.begin(&first, "operator", None, &[]).unwrap();
+        let last = revisions
+            .begin(&first, "operator", None, &[], false)
+            .unwrap();
         revisions.converged(last, 0.1, 2).unwrap();
         assert_eq!(revisions.numbers().unwrap(), [5, 6]);
         assert_eq!(revisions.current().unwrap(), Some(6));
