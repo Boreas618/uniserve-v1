@@ -287,7 +287,7 @@ pub(crate) fn stats_sink(
 
 /// How many requests ended since the daemon started, and how many failed.
 pub(crate) fn request_counts() -> (u64, u64) {
-    let counts = &record::OUTCOMES;
+    let counts = &record::REQUESTS;
     (
         counts.ended.load(Ordering::Relaxed),
         counts.failed.load(Ordering::Relaxed),
@@ -527,7 +527,7 @@ impl Leader {
     }
 
     /// Closes the deployment's request socket to engines' dials ([`EngineControl::close`]): the
-    /// deployment ends on this daemon, stopped or handed over, so no wait for a dial on its
+    /// deployment ends on this daemon, stopped or passed on, so no wait for a dial on its
     /// behalf may outlive it, whatever started it (a start, a relaunch, a standby, an update's
     /// join or a continuation's borrowed front).
     fn close_requests(&self) {
@@ -1278,7 +1278,7 @@ impl Leader {
         replica: u32,
         started: std::time::Instant,
     ) -> record::Request {
-        // The process that handed the request over named its replica alone.
+        // The process that passed the request on named its replica alone.
         let log = self.log_requests.then(|| request_id.to_owned());
         record::Request::new(self.recorder.clone(), (replica, None), started, log)
     }
@@ -1290,7 +1290,7 @@ impl Leader {
     /// in a handoff call it, with the replica and identity their state carries,
     /// where its stop-string acknowledgements stand
     /// (`EngineClient::take_over`) and the request's `record`
-    /// (`uniserve.request.Request`; empty when the previous image handed none
+    /// (`uniserve.request.Request`; empty when the previous image passed none
     /// over), from which the request migrates when its engine ends it.
     ///
     /// # Errors
@@ -3169,7 +3169,7 @@ impl Replica {
         self.hold.hold();
         drop(starting);
         // The promotion travels on each engine's process link, as an epoch
-        // update's does; no state is handed over, because the engine that
+        // update's does; no state is passed on, because the engine that
         // held it is gone. Every promotion is issued before any is awaited:
         // the ranks' collectives resume together.
         let updater = self
@@ -3760,9 +3760,9 @@ mod tests {
         rows(engine, &sql).await[0]["total"].as_f64().unwrap()
     }
 
-    /// How many requests of scheduler `scheduler` of replica 0 ended as `outcome`.
-    async fn outcomes(engine: &Leader, scheduler: u32, outcome: &str) -> f64 {
-        let and = format!("AND labels['outcome'] = '{outcome}'");
+    /// How many requests of scheduler `scheduler` of replica 0 ended for `reason`.
+    async fn finished(engine: &Leader, scheduler: u32, reason: &str) -> f64 {
+        let and = format!("AND labels['finish_reason'] = '{reason}'");
         total(engine, "uniserve_requests_total", scheduler, &and).await
     }
 
@@ -3782,7 +3782,7 @@ mod tests {
             cache: Default::default(),
             generated_token_ids: Vec::new(),
             adapter: 0,
-            hand_off: false,
+            transfer: false,
             lend: None,
         }
         .into()
@@ -3989,7 +3989,7 @@ mod tests {
         assert_eq!(document["usage"]["completion_tokens"], 3);
         let prompt_tokens = &document["usage"]["prompt_tokens"];
 
-        assert_eq!(outcomes(&engine, 0, "length").await, 1.0);
+        assert_eq!(finished(&engine, 0, "length").await, 1.0);
         for histogram in [
             "request_prompt_tokens",
             "request_generation_tokens",
@@ -4014,7 +4014,7 @@ mod tests {
         .await;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["fields"]["output_tokens"], "3");
-        assert_eq!(events[0]["fields"]["outcome"], "length");
+        assert_eq!(events[0]["fields"]["finish_reason"], "length");
         engine.shutdown().await.unwrap();
     }
 
@@ -4096,7 +4096,7 @@ mod tests {
 
         for scheduler in 0..2 {
             assert_eq!(
-                outcomes(&engine, scheduler, "length").await,
+                finished(&engine, scheduler, "length").await,
                 1.0,
                 "scheduler {scheduler}"
             );
@@ -4126,7 +4126,7 @@ mod tests {
         // The connection is gone: the body's frames have no reader.
         drop(stream);
 
-        while outcomes(&engine, 0, "abort").await < 1.0 {
+        while finished(&engine, 0, "abort").await < 1.0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // The request's first token was written; an abandoned request never ends with nothing

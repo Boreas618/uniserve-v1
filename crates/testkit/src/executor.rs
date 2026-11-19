@@ -11,7 +11,7 @@
 //!   sequence passes it once every earlier batch has ended, and the `Finish` of each copy it ran
 //!   returns, stamped, in a [`Message::Submit`] ahead of the output.
 //! - `map` writes the entries a completion gives into the group's tables at the positions its
-//!   request named, under the slot it is handed, or queues the copies of a `Copy`. The entries
+//!   request named, under the slot it is passed, or queues the copies of a `Copy`. The entries
 //!   of a `Load` or a `Clone` appear with the answer to its `Finish`; a crossing's `Replicated`
 //!   gives the group its block read-only, or leaves the entry its owner holds there already.
 //! - `stamp` applies a `Release`, `Detach`, `Commit`, `Transfer`, `Replicate` or give-up `Finish`
@@ -25,7 +25,7 @@
 //! What the fake records answers the scheduler's side of A1 to A4 (`specs/buffer-pool.md` §9,
 //! §17; SD §10, L5). Every breach found is a [`FakeExecutor::violations`] entry:
 //!
-//! - a completion handed to `map` is the buffer pool's answer to the request handed with it
+//! - a completion passed to `map` is the buffer pool's answer to the request passed with it
 //!   ([`crate::InProcessPool`] tells the fake each request it takes and each completion it
 //!   writes); an entry is written only at a free position, and never from the completion of a
 //!   request the buffer pool took before a `Release`, `Detach`, `Commit` or `Transfer` that names
@@ -263,8 +263,8 @@ impl FakeExecutor {
         let count = count.min(state.held.len());
         for _ in 0..count {
             if let Some((sequence, batch)) = state.held.pop_front() {
-                let outcome = state.outcome(&batch);
-                state.end(sequence, batch, outcome);
+                let result = state.execute(&batch);
+                state.end(sequence, batch, result);
             }
         }
         count
@@ -287,7 +287,7 @@ impl FakeExecutor {
         self.lock().submitted.clone()
     }
 
-    /// Every completion handed to `map`, in order: the group, the slot, the request's number,
+    /// Every completion passed to `map`, in order: the group, the slot, the request's number,
     /// the request and the completion.
     pub fn mapped(&self) -> Vec<(GroupId, u32, runtime::RequestId, Request, Completion)> {
         self.lock().mapped.clone()
@@ -390,7 +390,7 @@ impl State {
     }
 
     /// The output of `batch`: the case's own, or the fake's rule with its knobs.
-    fn outcome(&mut self, batch: &Batch) -> Result<BatchOutput, Error> {
+    fn execute(&mut self, batch: &Batch) -> Result<BatchOutput, Error> {
         if let Some(output) = &self.output {
             return output(batch);
         }
@@ -430,12 +430,12 @@ impl State {
         Ok(output)
     }
 
-    /// Ends the batch numbered `sequence` with `outcome`: `completed` passes it once every
+    /// Ends the batch numbered `sequence` with `result`: `completed` passes it once every
     /// earlier batch has ended, the copies it ran return their stamped `Finish` (failed with a
     /// failed batch), then its output.
-    fn end(&mut self, sequence: u64, batch: Batch, outcome: Result<BatchOutput, Error>) {
+    fn end(&mut self, sequence: u64, batch: Batch, result: Result<BatchOutput, Error>) {
         let group = batch.group;
-        let ok = !self.fail_copies && outcome.is_ok();
+        let ok = !self.fail_copies && result.is_ok();
         let mut finished = Vec::new();
         if let Some(tables) = self.groups.get_mut(&group) {
             tables.ended.insert(sequence);
@@ -470,7 +470,7 @@ impl State {
         if !finished.is_empty() {
             self.send(Message::Submit(finished));
         }
-        self.send(Message::Output(batch, outcome));
+        self.send(Message::Output(batch, result));
     }
 
     /// The breaches of A4 in `batch`: a token row writing a cache position, or keeping a
@@ -674,8 +674,8 @@ impl Executor for FakeExecutor {
             state.held.push_back((sequence, batch));
             return;
         }
-        let outcome = state.outcome(&batch);
-        state.end(sequence, batch, outcome);
+        let result = state.execute(&batch);
+        state.end(sequence, batch, result);
     }
 
     fn map(
@@ -694,7 +694,7 @@ impl Executor for FakeExecutor {
             && state.answers.get(&id.0) == Some(&completion);
         if !answers {
             state.violate(format!(
-                "group {} is handed {completion:?} for {request:?} as the answer to request {}, \
+                "group {} is passed {completion:?} for {request:?} as the answer to request {}, \
                  which the buffer pool did not answer so",
                 group.0, id.0
             ));
@@ -706,7 +706,7 @@ impl Executor for FakeExecutor {
         let Some((owner, from, entries)) = state.given(group, id, &request, &completion) else {
             if !matches!(completion, Completion::Copy { .. }) {
                 state.violate(format!(
-                    "group {} is handed {completion:?} for {request:?}, which gives it no entry",
+                    "group {} is passed {completion:?} for {request:?}, which gives it no entry",
                     group.0
                 ));
             }
@@ -723,7 +723,7 @@ impl Executor for FakeExecutor {
                 });
                 if stale {
                     breaches.push(format!(
-                        "group {} is handed the completion of request {} after a request that \
+                        "group {} is passed the completion of request {} after a request that \
                          names position {position} of class {class} of owner {}",
                         group.0, from.0, owner.0
                     ));
@@ -797,7 +797,7 @@ impl Executor for FakeExecutor {
                 }
                 _ => {
                     state.violate(format!(
-                        "group {} is handed {request:?}, which a worker does not stamp",
+                        "group {} is passed {request:?}, which a worker does not stamp",
                         group.0
                     ));
                     continue;
@@ -990,7 +990,7 @@ fn stamps(request: &mut Request) -> Option<&mut Stamps> {
     }
 }
 
-/// `request` without its stamps: what every group is handed and returns, stamps apart.
+/// `request` without its stamps: what every group is passed and returns, stamps apart.
 fn unstamped(request: &Request) -> Request {
     let mut request = request.clone();
     if let Some(after) = stamps(&mut request) {
@@ -1180,15 +1180,15 @@ mod tests {
         assert_eq!((fake.held(), fake.completed(A)), (2, 0));
 
         assert_eq!(fake.release(1), 1);
-        let (answered, outcome) = output(&messages);
-        assert_eq!((answered.id, outcome.is_ok()), (BatchId(1), true));
+        let (answered, result) = output(&messages);
+        assert_eq!((answered.id, result.is_ok()), (BatchId(1), true));
         assert_eq!(fake.completed(A), 1);
 
         assert_eq!(fake.fail_held("the device was lost"), 1);
-        let (answered, outcome) = output(&messages);
+        let (answered, result) = output(&messages);
         assert_eq!(answered.id, BatchId(2));
         assert!(
-            matches!(outcome, Err(Error::Executor(message)) if message == "the device was lost")
+            matches!(result, Err(Error::Executor(message)) if message == "the device was lost")
         );
         assert_eq!(fake.completed(A), 2);
     }
@@ -1398,7 +1398,7 @@ mod tests {
         fake.map(A, SLOT, runtime::RequestId(30), allocate(9), allocated(12));
         assert_eq!(fake.violations().len(), 1);
 
-        // An answer mapped after a release of its position was handed to the group.
+        // An answer mapped after a release of its position was passed to the group.
         answer(&fake, 31, &allocate(7), &allocated(10));
         fake.stamp(A, vec![release(7)]);
         submitted(&messages);

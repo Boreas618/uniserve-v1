@@ -261,7 +261,7 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
     assert failed == 0
 
 
-def test_requests_hand_off_through_schedule_changes_and_an_epoch_change(
+def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
     repository: Path,
     deployments: Deployments,
     reference: Decoded,
@@ -270,7 +270,7 @@ def test_requests_hand_off_through_schedule_changes_and_an_epoch_change(
     schedule changes from ``disaggregation`` to the built-in one and back,
     each a generation of the serving engines, and the deployment changes
     epoch by its media pool's depth, which keeps the layout: every request
-    answers the undivided deployment's tokens, whether it was handed off or
+    answers the undivided deployment's tokens, whether it was transferred or
     computed where it arrived, and no import fails.
     """  # noqa: D205
     # The epoch change's target engines start beside the serving ones on the
@@ -352,7 +352,7 @@ def _ranked(base_url: str) -> list[list[tuple[str, set[str]]]]:
 
 
 @pytest.mark.model("qwen3.6")
-def test_a_hybrid_model_is_handed_off_without_computing_its_prompt(
+def test_a_hybrid_model_is_transferred_without_computing_its_prompt(
     repository: Path,
     deployments: Deployments,
 ):

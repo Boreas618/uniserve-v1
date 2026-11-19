@@ -168,7 +168,7 @@ impl Gpus {
         ))
     }
 
-    /// Goes on with the claims the previous image handed over, held by the open file description of
+    /// Goes on with the claims the previous image passed on, held by the open file description of
     /// `descriptor`, which this daemon's drop releases.
     pub(crate) fn adopt(handoff: Handoff, descriptor: OwnedFd) -> Self {
         Self {
@@ -389,7 +389,7 @@ mod tests {
         claimed.expect("the dropped claim of GPU 0 ended");
     }
 
-    /// The next image of an exec holds the claims of the descriptor it was handed: the claims
+    /// The next image of an exec holds the claims of the descriptor it was passed: the claims
     /// outlive the previous image, and end with the next image.
     #[test]
     fn a_successor_goes_on_with_the_claims() {

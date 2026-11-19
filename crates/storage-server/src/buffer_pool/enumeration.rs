@@ -280,7 +280,7 @@ const SHAPES: [Shape; 13] = [
         loss: false,
     },
     // `MC_Loss`: two sessions of one layout over one memory, each with an
-    // owner and a slot row, handing off between them, either of whose
+    // owner and a slot row, transferring between them, either of whose
     // engines may be lost.
     Shape {
         name: "loss",

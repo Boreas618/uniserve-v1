@@ -243,7 +243,7 @@ pub struct KvCacheConfig {
     #[serde(with = "values::duration")]
     #[reload(epoch)]
     pub prefetch_timeout_per_ki_token: Duration,
-    /// How long a prefill replica keeps the KV of a request it handed off for the decode
+    /// How long a prefill replica keeps the KV of a request it transferred for the decode
     /// replica to import, at most: the decode replica's import returns it earlier
     /// ([`DEFAULT_LEASE`] unless stated).
     #[serde(with = "values::duration")]

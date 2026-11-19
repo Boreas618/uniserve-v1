@@ -135,7 +135,7 @@ def _cross_fade_kernel(
     if AXIS == 3:
         # The band is the leading columns of every row; the previous tile's band is its last ones.
         # A view whose band axis is exactly `extent` wide (the seam the decoder passes) makes the
-        # first term zero and reads the band it was handed.
+        # first term zero and reads the band it was passed.
         previous_offset = (
             plane_offset
             + row * previous_stride2.to(tl.int64)

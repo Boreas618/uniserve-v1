@@ -14,7 +14,7 @@
 //!
 //! # The buffer pool's completions
 //!
-//! `next_completion` (`mod.rs`) has matched each completion to its request, handed what gives
+//! `next_completion` (`mod.rs`) has matched each completion to its request, passed what gives
 //! entries to the executor, and applied what it states of the cache (`learn`); `answered` applies
 //! the rest to the request the owner is for. What an answer holds of the request's tables, and
 //! the requests it calls for, are the KV decisions' (`Kv::filled`, `kv/tables.rs`); `answered` keeps the
@@ -232,7 +232,7 @@ impl Scheduler {
     /// A prefill or refill chunk's output. A refill wrote the draft cache alone. A prefill chunk's
     /// complete blocks are committed and the blocks no later call reads are given up (SD §4.4);
     /// its prompt scores go to a request that asked for them; the chunk that ends the prompt
-    /// samples the first token, and a request that hands off then lends its KV once nothing of it
+    /// samples the first token, and a request that transfers then lends its KV once nothing of it
     /// is in flight (`super::handoff`).
     fn update_prefill(&mut self, id: RequestId, batch: &Batch, row: usize, call: CallOutput) {
         if batch.phase == Phase::Refill {
@@ -276,8 +276,8 @@ impl Scheduler {
             let eos = self.eos_on(batch.group);
             self.append_tokens(id, &call.tokens, &call, &eos);
         }
-        if self.hands_off(id) {
-            self.hand_off(id);
+        if self.transfers(id) {
+            self.transfer(id);
         }
     }
 
@@ -2203,13 +2203,13 @@ mod tests {
         assert_eq!(cached_tokens, 2);
     }
 
-    /// A request that hands off lends its owner's blocks once its prompt is computed and its first
+    /// A request that transfers lends its owner's blocks once its prompt is computed and its first
     /// token sampled: the `Lend` is stamped by the group whose device block table holds them, and
     /// once the lend took effect the request ends as migratable with the lend, which names the
     /// owner and the tokens it holds; the owner is the lend's from then on, so no `Detach` of it
     /// follows.
     #[test]
-    fn a_request_that_hands_off_lends_its_blocks_and_ends_with_the_lend() {
+    fn a_request_that_transfers_lends_its_blocks_and_ends_with_the_lend() {
         let (mut bench, outputs) = scheduler();
         prefilled(&mut bench);
 
@@ -2286,11 +2286,11 @@ mod tests {
         assert_eq!(order, ["failed", "migratable"]);
     }
 
-    /// Request 1, which hands off, prefilled on group A: its prompt's one chunk returned its first
+    /// Request 1, which transfers, prefilled on group A: its prompt's one chunk returned its first
     /// token.
     fn prefilled(bench: &mut Bench) {
         running(bench, &[Phase::Prefill, Phase::Decode]);
-        input(bench).hand_off = true;
+        input(bench).transfer = true;
         bench
             .scheduler
             .requests

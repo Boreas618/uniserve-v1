@@ -636,7 +636,7 @@ impl Core {
             };
             let Some(event) = event else {
                 let _ = outputs
-                    .send(wire::error("the request ended with no outcome"))
+                    .send(wire::error("the request ended with no result"))
                     .await;
                 return;
             };
@@ -829,7 +829,7 @@ fn generation_of(request: &wire::Request) -> GenerationRequest {
         include_stop_token: false,
         generated_token_ids: Vec::new(),
         adapter: 0,
-        hand_off: false,
+        transfer: false,
         lend: None,
     }
 }

@@ -42,7 +42,7 @@ impl Listener {
     }
 
     /// Goes on with the admin socket of the instance directory `instance` the process's previous
-    /// image handed over.
+    /// image passed on.
     pub(crate) fn resume(listener: super::listener::Listener, instance: &std::path::Path) -> Self {
         Self {
             listener,

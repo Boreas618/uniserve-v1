@@ -55,7 +55,7 @@
 //! A new generation of kernels is prepared beside the serving graphs, one bucket at a time, by
 //! the capture thread: a bucket none of whose launches changed keeps its graph, and any other is
 //! captured again under the new kernels ([`Graphs::examine`], [`Graphs::capture`]); no graph is
-//! ever modified. Each bucket's outcome is installed here on the worker thread
+//! ever modified. Each bucket's result is installed here on the worker thread
 //! ([`Graphs::install`]). A bucket switches to the new generation once every rank of the groups
 //! that hold it installed it ([`Graphs::switch_buckets`]), and the generation serves whole once
 //! every bucket switched ([`Graphs::switch`]). A replay takes the newest graph of its bucket at or
@@ -269,7 +269,7 @@ enum Update {
     /// One generation serves and no other is held.
     Steady,
     /// `next` is prepared beside the serving generation. `pending` are the captured buckets
-    /// whose outcome the capture thread has not installed; `switched` the installed ones that
+    /// whose result the capture thread has not installed; `switched` the installed ones that
     /// serve from `next` ahead of the others ([`Graphs::switch_buckets`]).
     Preparing {
         next: Arc<Generation>,
@@ -1438,7 +1438,7 @@ impl Graphs {
     /// Begins preparing `next` beside the serving generation and returns the captured buckets
     /// it examines, the most replayed first and otherwise in `runner`'s capture order. The
     /// capture thread examines and, where it needs, captures each, and the worker installs the
-    /// outcomes ([`Graphs::install`]). Beginning runs no forward.
+    /// results ([`Graphs::install`]). Beginning runs no forward.
     ///
     /// # Errors
     ///
@@ -1508,7 +1508,7 @@ impl Graphs {
         Ok(())
     }
 
-    /// The buckets of the generation being prepared whose outcome is not installed yet, in
+    /// The buckets of the generation being prepared whose result is not installed yet, in
     /// ascending order; empty when every one is, or no generation is being prepared.
     pub(crate) fn pending(&self) -> Vec<Bucket> {
         match &self.state.borrow().update {
@@ -1524,7 +1524,7 @@ impl Graphs {
     ///
     /// # Errors
     ///
-    /// When `number` is not the generation being prepared, or a bucket's outcome is not
+    /// When `number` is not the generation being prepared, or a bucket's result is not
     /// installed yet.
     pub fn switch_buckets(&self, number: u64, buckets: &[Bucket]) -> Result<()> {
         let mut state = self.state.borrow_mut();
@@ -1565,7 +1565,7 @@ impl Graphs {
     ///
     /// # Errors
     ///
-    /// When `number` is not the prepared generation, or a bucket's outcome is not installed.
+    /// When `number` is not the prepared generation, or a bucket's result is not installed.
     pub fn switch(&self, number: u64) -> Result<()> {
         let mut state = self.state.borrow_mut();
 

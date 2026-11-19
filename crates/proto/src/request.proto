@@ -901,11 +901,11 @@ message GenerationRequest {
   // The LoRA adapter the request computes with: the slot of the workers'
   // adapter pool the daemon loaded it into, or 0 for the base model alone.
   uint32 adapter = 16;
-  // The request hands off once its first token is sampled: the engine lends
+  // The request transfers once its first token is sampled: the engine lends
   // the KV of its prompt and ends it as migratable with the lend
   // (`MIGRATION_CAUSE_HANDOFF`), and the replica the route names for its
   // tokens continues it.
-  bool hand_off = 19;
+  bool transfer = 19;
   // The KV of the request's prompt, which a prefill replica lent: the
   // engine imports it into the request's pages, and computes what the
   // import does not bring.

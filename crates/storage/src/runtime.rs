@@ -539,7 +539,7 @@ pub enum Request {
     /// owner: a task of the Transfer Server of this host when `push` is false (a read), of the
     /// lender's host when it is true (a push), which reshards each page's heads between the two
     /// layouts and crosses between two hosts over `transport`. The blocks enter the owner's table once the task copied every page; otherwise
-    /// they are released. The lend ends once the task has, whatever its outcome; an import of
+    /// they are released. The lend ends once the task has, whatever its result; an import of
     /// no position only ends the lend. The import is the handoff of the request of trace id
     /// `trace` (zero for one nothing traces), whose span the server records from its task's start
     /// to its end.

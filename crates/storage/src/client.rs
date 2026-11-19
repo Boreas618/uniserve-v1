@@ -149,14 +149,14 @@ impl Client {
                 "a connection with responses or events not taken cannot be passed on".into(),
             ));
         }
-        let handed = self.connection.hand_over()?;
+        let handoff = self.connection.hand_over()?;
         // Only the socket crosses: bytes received and not yet taken would be lost.
-        if !handed.received.is_empty() {
+        if !handoff.received.is_empty() {
             return Err(Error::Protocol(
                 "a connection with part of a message received cannot be passed on".into(),
             ));
         }
-        Ok((handed.descriptor, self.next))
+        Ok((handoff.descriptor, self.next))
     }
 
     /// Goes on with a Unix connection on this host another process passed

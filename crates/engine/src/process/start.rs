@@ -63,7 +63,7 @@ use crate::executor::peers::messages::{FromPeer, MainProcessResponse};
 use crate::executor::peers::{Answer, Liveness, Remote, Upstream};
 use crate::profiling::counters::Counters;
 use crate::worker::Worker;
-use crate::worker::completion::Outcome;
+use crate::worker::completion::Status;
 use anyhow::{Context as _, Result, bail};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender};
@@ -431,7 +431,7 @@ impl Engine {
             video: _,
             shares_regions: _,
         } = self;
-        let mut outcome: Result<()> = Ok(());
+        let mut result: Result<()> = Ok(());
 
         // A scheduler holds a sender to its own channel through its executor's waiters, so its
         // loop ends at `Shutdown`, not when this side's sender goes.
@@ -443,7 +443,7 @@ impl Engine {
                 forward(index, output);
             }
             if scheduler.thread.join().is_err() {
-                outcome = outcome.and(Err(anyhow::anyhow!("scheduler {index} panicked")));
+                result = result.and(Err(anyhow::anyhow!("scheduler {index} panicked")));
             }
         }
         // The counters record the streams the workers issue on, and stop before they close. The
@@ -464,7 +464,7 @@ impl Engine {
             match Arc::into_inner(worker) {
                 Some(worker) => {
                     if let Err(error) = worker.close() {
-                        outcome = outcome.and(Err(error.into()));
+                        result = result.and(Err(error.into()));
                     }
                 }
                 None => tracing::warn!(
@@ -490,7 +490,7 @@ impl Engine {
         // operations thread held it until its link closed.
         let released = Arc::into_inner(binding).is_some() && streams_released;
 
-        outcome = outcome.and(session().context("ending the session with the buffer pool"));
+        result = result.and(session().context("ending the session with the buffer pool"));
         drop(head);
 
         if devices && released {
@@ -498,7 +498,7 @@ impl Engine {
             // released above; the main process makes no use of a device after its engine's close,
             // which is its last step, and no other thread of it issues on one.
             let reset = unsafe { platform::PrimaryContext::reset_all() };
-            outcome = outcome.and(reset.map(drop).context("resetting the devices' contexts"));
+            result = result.and(reset.map(drop).context("resetting the devices' contexts"));
         } else if devices {
             tracing::warn!(
                 "the weight binding or a stream is still held after the engine closed: the \
@@ -508,7 +508,7 @@ impl Engine {
 
         // A peer's last step: the connection's close tells the scheduler node its close ended.
         drop(upstream);
-        outcome
+        result
     }
 }
 
@@ -1109,8 +1109,8 @@ fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
 
     for (index, submission) in submissions.into_iter().enumerate() {
         match submission?.wait() {
-            Outcome::Success(_) => {}
-            Outcome::Failed(fault) => match free.get(index).copied().flatten() {
+            Status::Success(_) => {}
+            Status::Failed(fault) => match free.get(index).copied().flatten() {
                 Some((device, free)) => bail!(
                     "rank {index}'s warm-up failed: {fault}; the warm-up grows the process beside \
                      the storage the deployment's quota holds, into device {device}'s memory \
@@ -1118,7 +1118,7 @@ fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
                 ),
                 None => bail!("rank {index}'s warm-up failed: {fault}"),
             },
-            Outcome::Cancelled => bail!("rank {index}'s warm-up was cancelled"),
+            Status::Cancelled => bail!("rank {index}'s warm-up was cancelled"),
         }
     }
     Ok(())

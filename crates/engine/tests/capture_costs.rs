@@ -32,7 +32,7 @@ use platform::{DeviceAllocation, DeviceRange, Stream};
 use storage::runtime::GroupId;
 use tensor::{DType, Tensor};
 
-use device::{DEVICE, Kernels, Outcome};
+use device::{DEVICE, Kernels, TestResult};
 
 /// The model's width, layers and vocabulary: a 48-layer decoder of hidden width 2048.
 const HIDDEN: usize = 2048;
@@ -88,9 +88,9 @@ impl Layered {
     }
 
     /// The model over small deterministic weights on the device.
-    fn on_device(stream: &Stream) -> Outcome<Self> {
+    fn on_device(stream: &Stream) -> TestResult<Self> {
         let mut memory = Vec::new();
-        let mut weight = |dims: &[usize], scale: f32| -> Outcome<Tensor> {
+        let mut weight = |dims: &[usize], scale: f32| -> TestResult<Tensor> {
             let elements: usize = dims.iter().product();
             let values: Vec<f32> = (0..elements)
                 .map(|index| scale * ((index % 7) as f32 - 3.0))
@@ -219,7 +219,7 @@ fn step_batch(rows: u32) -> Batch {
 
 /// One served step of `rows` rows: its time, from its preparation to the device's completion,
 /// and its logits.
-fn step(runner: &mut LayeredRunner, rows: u32) -> Outcome<(Duration, Vec<Vec<f32>>)> {
+fn step(runner: &mut LayeredRunner, rows: u32) -> TestResult<(Duration, Vec<Vec<f32>>)> {
     let tables = BlockTables::new(GroupId(0), &[], &[]);
     let began = Instant::now();
     let bucket = runner.prepare_inputs(&step_batch(rows), &tables)?;
@@ -292,7 +292,7 @@ fn print_capture(phase: &str, bucket: &Bucket, timed: (Plan, Duration, Duration)
 
 #[test]
 #[ignore = "requires a GPU; a measurement"]
-fn capture_costs_beside_serving_steps() -> Outcome {
+fn capture_costs_beside_serving_steps() -> TestResult {
     // The profile run states the keys and the region before anything touches the device, under
     // the base keyed for it.
     let mut kernels = Kernels::open()?;
@@ -383,7 +383,7 @@ fn update_beside(
     instances: Instances,
     next: &Arc<Generation>,
     served: &[Vec<f32>],
-) -> Outcome<(Vec<Duration>, Instances)> {
+) -> TestResult<(Vec<Duration>, Instances)> {
     let serving = runner.graphs.kernels();
     let number = next.number();
     let buckets = runner.graphs.prepare(&*runner, Arc::clone(next))?;
@@ -395,46 +395,52 @@ fn update_beside(
     let (buckets_ref, held_ref, serving_ref) = (&buckets, &held, &serving);
     let mut beside = Vec::new();
     let began = Instant::now();
-    let (captured, instances) = std::thread::scope(|scope| -> Outcome<(Vec<Graph>, Instances)> {
-        let thread = scope.spawn(move || -> Result<(Vec<Graph>, Instances)> {
-            let (capture, rehearsal) = &instances;
-            let (capture, rehearsal) = (&**capture, &**rehearsal);
-            let context = platform::PrimaryContext::retain(DEVICE)?;
-            let _current = context.enter()?;
+    let (captured, instances) =
+        std::thread::scope(|scope| -> TestResult<(Vec<Graph>, Instances)> {
+            let thread = scope.spawn(move || -> Result<(Vec<Graph>, Instances)> {
+                let (capture, rehearsal) = &instances;
+                let (capture, rehearsal) = (&**capture, &**rehearsal);
+                let context = platform::PrimaryContext::retain(DEVICE)?;
+                let _current = context.enter()?;
 
-            let mut graphs = Vec::new();
-            for round in 0..ROUNDS {
-                graphs.clear();
-                for (bucket, held) in buckets_ref.iter().zip(held_ref) {
-                    let (plan, examined, rehearsed, graph) = capture_bucket(
-                        (capture, rehearsal),
-                        bucket,
-                        held.as_deref(),
-                        Some(serving_ref),
-                        next,
-                    )?;
-                    let graph = graph.expect("other kernels capture every bucket again");
-                    if round == 0 {
-                        let phase = format!("generation-{number}");
-                        print_capture(&phase, bucket, (plan, examined, rehearsed), graph.costs());
+                let mut graphs = Vec::new();
+                for round in 0..ROUNDS {
+                    graphs.clear();
+                    for (bucket, held) in buckets_ref.iter().zip(held_ref) {
+                        let (plan, examined, rehearsed, graph) = capture_bucket(
+                            (capture, rehearsal),
+                            bucket,
+                            held.as_deref(),
+                            Some(serving_ref),
+                            next,
+                        )?;
+                        let graph = graph.expect("other kernels capture every bucket again");
+                        if round == 0 {
+                            let phase = format!("generation-{number}");
+                            print_capture(
+                                &phase,
+                                bucket,
+                                (plan, examined, rehearsed),
+                                graph.costs(),
+                            );
+                        }
+                        graphs.push(graph);
                     }
-                    graphs.push(graph);
                 }
-            }
-            rehearsal.graphs().release_rehearsal();
-            Ok((graphs, instances))
-        });
+                rehearsal.graphs().release_rehearsal();
+                Ok((graphs, instances))
+            });
 
-        while !thread.is_finished() {
-            let (took, logits) = step(runner, SERVED_ROWS)?;
-            assert_eq!(
-                logits, served,
-                "a step beside the capture computes what it computed"
-            );
-            beside.push(took);
-        }
-        Ok(thread.join().expect("the capture thread")?)
-    })?;
+            while !thread.is_finished() {
+                let (took, logits) = step(runner, SERVED_ROWS)?;
+                assert_eq!(
+                    logits, served,
+                    "a step beside the capture computes what it computed"
+                );
+                beside.push(took);
+            }
+            Ok(thread.join().expect("the capture thread")?)
+        })?;
     println!(
         "{{\"phase\":\"generation-{number}\",\"round_ms\":{:.3}}}",
         (began.elapsed() / ROUNDS as u32).as_secs_f64() * 1e3

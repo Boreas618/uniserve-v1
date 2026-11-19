@@ -171,7 +171,7 @@ pub enum Message {
     /// remains.
     Drain(MigrationCause, Option<Instant>, bool, Sender<()>),
     /// The schedule of a generation's module (the deployment's, or none for the built-in
-    /// package alone) serves from the next step; the reply is the outcome of its registration,
+    /// package alone) serves from the next step; the reply is the result of its registration,
     /// and the serving schedule is untouched on failure.
     SetSchedule(Option<registry::Module>, Sender<Result<(), Error>>),
     /// Serve the schedule the last `SetSchedule` replaced.
@@ -315,7 +315,7 @@ impl Budget {
 /// The scheduler of one data-parallel rank and its state (SD §2.1, §2.5).
 ///
 /// Invariants: every id in `waiting` or `running` is in `requests` with the matching status; an
-/// owner is in `owners` from its `Attach` until its `Detach` is handed to the executor, and no
+/// owner is in `owners` from its `Attach` until its `Detach` is passed to the executor, and no
 /// owner is drawn twice; the completions of `outstanding` always fit the completion queue; a request is in at most one of `stamping`, `held` and
 /// `outstanding`; the numbers written into the submission queue rise; all state is touched on the
 /// scheduler's thread only.
@@ -359,7 +359,7 @@ pub struct Scheduler {
     seen: Signals,
     /// Requests the submission queue had no room for, in the order they are to be written.
     held: Vec<runtime::Request>,
-    /// Requests handed to the executor for the groups' stamps, by the number they were handed
+    /// Requests passed to the executor for the groups' stamps, by the number they were passed
     /// under: each with the stamps it has gathered (in its `after`), the count of groups still to
     /// stamp it, and the requests that must follow it into the submission queue.
     stamping: HashMap<u64, (runtime::Request, u8, Vec<runtime::Request>)>,
@@ -391,16 +391,16 @@ pub struct Scheduler {
     /// The copies the groups' workers hold, by the number of the request answered `Copy` (a
     /// `Load`, a `Clone`, a `Store` to the host, a `Save` or a `Restore`): the group whose
     /// workers run it, and the moment the scheduler gives it up (SD §4.4 "The bound of a
-    /// copy"). A copy enters when its `Copy` is handed to the executor and leaves when the
+    /// copy"). A copy enters when its `Copy` is passed to the executor and leaves when the
     /// executor returns its `Finish` or the scheduler gives it up: a group with an entry is sent
     /// an empty batch when the step forms none for it (SD §2.1).
     copies: HashMap<u64, (GroupId, Instant)>,
     /// Completions that give entries, read before the `Attached` that states the slot row they
     /// are written under: by the owner of the attachment whose slot they wait for, each with the
-    /// group it is handed to and the number, request and completion `Executor::map` takes. The
+    /// group it is passed to and the number, request and completion `Executor::map` takes. The
     /// buffer pool may answer an admission's requests in any order, and a worker writes a
-    /// completion's entries under the slot it is handed (SD §2.1 `Executor`, §3.1). They are
-    /// handed over when that `Attached` is read, and dropped with the owners they concern.
+    /// completion's entries under the slot it is passed (SD §2.1 `Executor`, §3.1). They are
+    /// passed on when that `Attached` is read, and dropped with the owners they concern.
     unmapped: HashMap<OwnerId, Vec<(GroupId, runtime::RequestId, runtime::Request, Completion)>>,
     /// Per region, whether a request whose end gives units back was answered since the region's
     /// last `Resize` was submitted ([`Scheduler::gives_back`]). The buffer pool writes a
@@ -1037,7 +1037,7 @@ impl Scheduler {
     /// 1. every completion the buffer pool wrote is applied as it is read, the capacity words of
     ///    every region are read (SD §4.1), and every copy past its bound is given up (§4.4);
     /// 2. unless the scheduler is paused, `schedule` assembles the batches that fit now, and each
-    ///    is handed to the executor; the eviction order of each region whose installed head no
+    ///    is passed to the executor; the eviction order of each region whose installed head no
     ///    longer covers what the step's requests take is installed, ahead of them;
     /// 3. the step's requests are written into the submission queue as far as it and the
     ///    completion queue have room;
@@ -1260,7 +1260,7 @@ impl Scheduler {
             deadline = deadline.min(*due);
         }
 
-        // A copy handed to the executor is given up at its bound if it has not finished by then
+        // A copy passed to the executor is given up at its bound if it has not finished by then
         // (`give_up_late_copies`).
         if let Some(bound) = self.copies.values().map(|&(_, bound)| bound).min() {
             deadline = deadline.min(bound);
@@ -1506,14 +1506,14 @@ impl Scheduler {
     ///   owner and class at the position after it raises that one's count instead. A sized block
     ///   (a declared result, an encoder output) is asked by an `Allocate` of its own, whose answer
     ///   goes to the groups that read it where its writer writes it (`Scheduler::mapped`).
-    /// - A `Release`, a `Commit`, a `Detach`, a `Lend` or a `Replicate` is handed to
+    /// - A `Release`, a `Commit`, a `Detach`, a `Lend` or a `Replicate` is passed to
     ///   `Executor::stamp` of every group whose device block tables may hold the entries it
     ///   names: the group of the owner's attachment, and every other group the request is
     ///   attached to that reads the class (one that states a region of the class that the
     ///   owner's group states too), and for a `Replicate` the group it copies into. The
     ///   groups are found from the request's `attachments`, so an owner's `Detach` is submitted
     ///   before its attachment is cleared. A `Finish { ok: false }` that gives a copy
-    ///   up is handed to the copy's group. A request with no group to stamp it is held at once
+    ///   up is passed to the copy's group. A request with no group to stamp it is held at once
     ///   with no stamp. A `Detach` takes its owner out of `owners`, and the completions waiting
     ///   for that owner's slot, or acting for it, are dropped with it.
     /// - An `Allocate`, a `Pin`, a `Load` or a `Clone` at positions a `Release` being stamped
@@ -1681,9 +1681,9 @@ impl Scheduler {
             .max()
     }
 
-    /// Takes the requests the executor returns ([`Message::Submit`]). A request handed for stamps
+    /// Takes the requests the executor returns ([`Message::Submit`]). A request passed for stamps
     /// gathers the stamp each returned copy carries, and once every group has returned it, it is
-    /// held, followed by the requests that waited behind it. A request no executor was handed
+    /// held, followed by the requests that waited behind it. A request no executor was passed
     /// for stamps (the `Finish` of a copy a worker ran) is held as it is, and its copy leaves
     /// `copies`.
     fn stamped(&mut self, requests: Vec<runtime::Request>) {
@@ -1692,7 +1692,7 @@ impl Scheduler {
                 .map(std::mem::take)
                 .unwrap_or_default();
 
-            // The earliest handed request it is, which no group of these stamps has returned yet.
+            // The earliest adopted request it is, which no group of these stamps has returned yet.
             let key = self
                 .stamping
                 .iter()
@@ -1813,17 +1813,17 @@ impl Scheduler {
     /// left `owners` (what it gave goes with that owner's `Detach`), but a `Committed`, whose
     /// block a `Detach` does not take back (BP §9, R6) and which the write policy may store; and
     /// a completion that gives entries when a `Release` or a `Commit` naming them
-    /// was handed to the executor after its request was submitted (BP §9, obligation 1). A
+    /// was passed to the executor after its request was submitted (BP §9, obligation 1). A
     /// dropped `Copy` is given up at once with `Finish { ok: false }` through its group's
     /// executor; any other enters `copies` until it ends. A `Refused` with the cause `copy`
     /// answers a `Finish` for a copy another `Finish` ended, and is dropped.
     ///
-    /// Before it is returned, a completion that gives entries is handed to `Executor::map`, with
+    /// Before it is returned, a completion that gives entries is passed to `Executor::map`, with
     /// the request as it was written: to the group an `Attach` names, to a copy's
     /// group, and otherwise to the owner's group and every other group that reads the class, each
     /// with the slot of the request's own owner there. Where that owner's `Attached` has not been
     /// read yet, the slot is not known and the completion waits in `unmapped` for it
-    /// ([`Scheduler::give`]): it is handed over as that `Attached` is, whatever order the buffer
+    /// ([`Scheduler::give`]): it is passed on as that `Attached` is, whatever order the buffer
     /// pool answers in.
     ///
     /// # Errors
@@ -1876,7 +1876,7 @@ impl Scheduler {
                 continue;
             }
             // A copy's request is applied, and kept for the answer to its `Finish`, as the keys
-            // its copy covers, for which that answer speaks; the executor is handed it as it
+            // its copy covers, for which that answer speaks; the executor is passed it as it
             // was written, which the completion answers.
             let applied = kv::covered(&request, &completion);
             if self.matched(id, owner, &request, &applied, &completion, bytes) {
@@ -1887,9 +1887,9 @@ impl Scheduler {
     }
 
     /// Matches the completion of a request other than a `Finish`, as
-    /// [`Scheduler::next_completion`] states: false when it is dropped, true when it was handed
-    /// to the executor that takes it, or waits for the slot it is handed under, and is to be
-    /// applied. `request` is the request as it was written, which the executor is handed,
+    /// [`Scheduler::next_completion`] states: false when it is dropped, true when it was passed
+    /// to the executor that takes it, or waits for the slot it is passed under, and is to be
+    /// applied. `request` is the request as it was written, which the executor is passed,
     /// and `applied` the request as it is applied ([`kv::covered`]); `bytes` is what it owed
     /// the completion queue.
     fn matched(
@@ -1931,7 +1931,7 @@ impl Scheduler {
         }
 
         // The slot of the owner's attachment, on the one group it is attached to, is known now:
-        // the completions read before it are handed over under it, in the order they were read.
+        // the completions read before it are passed on under it, in the order they were read.
         if let (runtime::Request::Attach { owner, .. }, Completion::Attached { slot }) =
             (request, completion)
         {
@@ -2332,7 +2332,7 @@ impl Scheduler {
     }
 
     /// The groups, each with its slot as [`Scheduler::slot_of`] states it, that a completion of
-    /// `request` is handed to by `map`: none for a completion that gives no entries. A block's
+    /// `request` is passed to by `map`: none for a completion that gives no entries. A block's
     /// allocation or pin goes to the groups that may hold its entry and read it in a memory its
     /// writer writes it in, and a crossing's `Replicated` to the group it copied into, which
     /// reads it in the memories the crossing made it valid in (BP §9, obligation 1).
@@ -2374,7 +2374,7 @@ impl Scheduler {
     }
 
     /// Whether a `Release`, a `Commit` or a `Replicate` naming entries `request`
-    /// gives was handed to the executor after `request`, numbered `number`, was submitted: it is
+    /// gives was passed to the executor after `request`, numbered `number`, was submitted: it is
     /// being stamped, held, or outstanding under a later number. A request submitted after such
     /// a `Release` waited behind it, so it was written after it.
     fn superseded(&self, number: u64, owner: Option<OwnerId>, request: &runtime::Request) -> bool {

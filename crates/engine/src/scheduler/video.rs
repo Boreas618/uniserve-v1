@@ -81,7 +81,7 @@ impl Request {
     ///
     /// The prompt is encoded once, unless the admission's `Pin` found its conditioning. The
     /// denoising steps are those the group that denoises states. A video decode round covers the
-    /// decoder group's width in media units. Each decoded round is encoded once and handed to the
+    /// decoder group's width in media units. Each decoded round is encoded once and passed to the
     /// muxer once, before a final muxing call that assembles the artifact.
     pub(super) fn video_needed(&self, phase: Phase, groups: &[WorkerGroup]) -> u32 {
         let Some(video) = self.video() else {
@@ -112,22 +112,22 @@ impl Request {
     /// - every call but the media read waits until the read completed: the text encoding reads
     ///   the vision pixels it wrote and the latent preparation the condition pixels and samples,
     ///   and nothing later is offered before them;
-    /// - the latent preparation waits until the text encoding is handed over (at once when the
+    /// - the latent preparation waits until the text encoding is passed on (at once when the
     ///   admission found the conditioning), and a denoising step until the preparation is, with
     ///   at most the denoising group's call window of steps in flight (`Capacity::call_window`:
     ///   the step its denoiser runs and those its queue depth holds behind it, so that the
     ///   denoiser never waits for the host between steps and a preemption meets the request at a
     ///   step boundary within that many steps);
-    /// - the decoders wait until every denoising step is handed over, and a video decode round
+    /// - the decoders wait until every denoising step is passed on, and a video decode round
     ///   until the round before it completed: its first unit splices onto the tail of that
     ///   round's last unit;
     /// - a video encode round waits until its decode round completed, the audio encode until the
     ///   audio decode did, and a muxing call until the encode round it hands over did, one muxing
     ///   call at a time; the final one waits for every encode round and the audio encode.
     ///
-    /// A predecessor is handed over once its calls are scheduled when it runs on the same group
+    /// A predecessor is passed on once its calls are scheduled when it runs on the same group
     /// as `phase` and every rank of that group that runs `phase` runs it too ([`ordered`]): each
-    /// such rank's worker runs the two in submission order. It is handed over once its calls
+    /// such rank's worker runs the two in submission order. It is passed on once its calls
     /// completed otherwise: nothing orders another group's write before the read, nor the write
     /// of a rank whose own worker passes the read (a decoder rank that does not denoise receives
     /// its latents from its process's first denoising rank, `BufferMemory::share`).
@@ -140,7 +140,7 @@ impl Request {
         let completed = |phase: Phase| self.completed[phase.index()];
         let in_flight = |phase: Phase| scheduled(phase).saturating_sub(completed(phase));
         let done = |phase: Phase| completed(phase) >= needed(phase);
-        let handed = |before: Phase| {
+        let passed = |before: Phase| {
             let group = self.placement[before.index()];
             let along = group.is_some()
                 && group == self.placement[phase.index()]
@@ -166,26 +166,26 @@ impl Request {
         }
         match phase {
             Phase::MediaRead | Phase::TextEncode => true,
-            Phase::LatentPrepare => handed(Phase::TextEncode),
+            Phase::LatentPrepare => passed(Phase::TextEncode),
             Phase::Denoise => {
                 let window = |group: &WorkerGroup| group.capacity.call_window.max(1);
-                handed(Phase::LatentPrepare)
+                passed(Phase::LatentPrepare)
                     && self
                         .serving(phase, groups)
                         .is_some_and(|group| in_flight(Phase::Denoise) < window(group))
             }
-            Phase::VideoDecode => handed(Phase::Denoise) && in_flight(Phase::VideoDecode) == 0,
-            Phase::AudioDecode => handed(Phase::Denoise),
+            Phase::VideoDecode => passed(Phase::Denoise) && in_flight(Phase::VideoDecode) == 0,
+            Phase::AudioDecode => passed(Phase::Denoise),
             Phase::VideoEncode => completed(Phase::VideoDecode) > scheduled(Phase::VideoEncode),
             Phase::AudioEncode => done(Phase::AudioDecode),
             Phase::Mux => {
                 let next = scheduled(Phase::Mux);
-                let handed_over = if next < needed(Phase::VideoEncode) {
+                let passed_on = if next < needed(Phase::VideoEncode) {
                     completed(Phase::VideoEncode) > next
                 } else {
                     done(Phase::VideoEncode) && done(Phase::AudioEncode)
                 };
-                in_flight(Phase::Mux) == 0 && handed_over
+                in_flight(Phase::Mux) == 0 && passed_on
             }
             _ => false,
         }
@@ -910,7 +910,7 @@ impl Scheduler {
     }
 
     /// Whether `group` reads the block that `owner` holds at position `at` of `class` in a
-    /// memory its writer writes it in, so that its allocation or its pin is handed to the group's
+    /// memory its writer writes it in, so that its allocation or its pin is passed to the group's
     /// executor (BP §9, obligation 1): a group a crossing brings the block to reads it only by
     /// the crossing's `Replicated` where it reads it in no such memory. True for the owner's own
     /// group, which writes the block, and for a block no crossing brings to the group.
@@ -1446,7 +1446,7 @@ mod tests {
         request.completed[phase.index()] += calls;
     }
 
-    /// An executor that runs nothing and records what it is handed to stamp, by the group whose
+    /// An executor that runs nothing and records what it is passed to stamp, by the group whose
     /// workers stamp it.
     struct Stamps(Arc<Mutex<Vec<(GroupId, runtime::Request)>>>);
 
@@ -1478,7 +1478,7 @@ mod tests {
         stamping(served).0
     }
 
-    /// A [`scheduler`] over `served`, with what its executor was handed to stamp.
+    /// A [`scheduler`] over `served`, with what its executor was passed to stamp.
     fn stamping(served: &[(GroupId, &[Phase])]) -> (Scheduler, Stamped) {
         let region = |name: &str, tier, unit_bytes| Region {
             name: name.to_owned(),
@@ -1606,7 +1606,7 @@ mod tests {
     /// keeps two steps in flight, and a decode round after the first waits until the round
     /// before it completed (SD §3.3, gap G11).
     #[test]
-    fn a_text_request_offers_each_phase_once_its_predecessor_is_handed_over() {
+    fn a_text_request_offers_each_phase_once_its_predecessor_is_passed_on() {
         let groups = groups(&[(A, &phases()[..])]);
         let mut request = request(video(3, 40, Vec::new()), &on(A));
         assert_eq!(ready(&request, &groups), [Phase::TextEncode]);
@@ -1640,7 +1640,7 @@ mod tests {
 
     /// A conditioned request's calls run in order with no encoder call of their own: its media
     /// read first, then its text encoding once the read completed, its latent preparation once
-    /// the text encoding is handed over, and its denoising after that (SD §3.3).
+    /// the text encoding is passed on, and its denoising after that (SD §3.3).
     #[test]
     fn a_conditioned_request_encodes_its_prompt_once_its_media_read_completed() {
         let groups = groups(&[(A, &phases()[..])]);
@@ -2166,7 +2166,7 @@ mod tests {
     /// muxer group [`B`] of one rank in the first process. The layout is the engine's for it
     /// (`crate::process::ranks::layout`): the model group's blocks lie in both ranks' product
     /// buffers, its conditioning in rank 0's alone, which it receives in rank 1's; the muxer reads
-    /// the encoded units and the track in the first process. With what its executor was handed to
+    /// the encoded units and the track in the first process. With what its executor was passed to
     /// stamp, and what the scheduler reports.
     fn two_processes() -> (Scheduler, Stamped, Receiver<Output>) {
         let region = |name: &str, tier, unit_bytes, memory: &str| Region {
@@ -2357,7 +2357,7 @@ mod tests {
     /// the model group's memory in the second process, where its latent preparation reads it
     /// too, after its `Commit`, which the buffer pool takes while the block has its one run; of
     /// the encoded units, one block each, the one the second process's rank decoded crosses
-    /// into the muxer's process, and the muxer is handed only the allocation of the one decoded
+    /// into the muxer's process, and the muxer is passed only the allocation of the one decoded
     /// where it reads (BP §9, obligation 1).
     #[test]
     fn a_product_read_in_another_process_crosses_once_written_and_its_reader_waits_for_it() {
@@ -2473,10 +2473,10 @@ mod tests {
         scheduler.crossing_answered(id, &replicate, &replicated);
         assert!(ready(&scheduler, Phase::Mux));
 
-        // The muxer is handed the allocation of the unit decoded where it reads it, and the other
+        // The muxer is passed the allocation of the unit decoded where it reads it, and the other
         // one only by its crossing.
-        let handed = |at| scheduler.reads_where_written(OwnerId(10), (class, at), B);
-        assert_eq!((handed(units[0]), handed(units[1])), (true, false));
+        let reads = |at| scheduler.reads_where_written(OwnerId(10), (class, at), B);
+        assert_eq!((reads(units[0]), reads(units[1])), (true, false));
         assert!(scheduler.reads_where_written(OwnerId(10), (class, units[1]), A));
     }
 

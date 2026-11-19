@@ -335,7 +335,7 @@ impl ModelRunner {
         // group's ranks split one model over the group's devices along one axis: every layer's
         // heads (tensor), the decoder stack's layers (pipeline) or every layer's rows (Ulysses
         // sequence); each loads its part of the model on its own device and joins the group's
-        // collectives, and every batch of the group is handed to all of them
+        // collectives, and every batch of the group is passed to all of them
         // (`crate::executor::Route`), those of another host's process through its peer link.
         if text && union_ranks == 1 {
             return placed

@@ -247,7 +247,7 @@ pub fn run(launch: EngineArgs, registry: &nn::family::Registry) -> Result<()> {
 /// How the control thread ended when its epoch failed: why, and the started epoch as the failure
 /// left it.
 ///
-/// The epoch is handed to the caller, the owner of the process's lifetime, instead of being
+/// The epoch is passed to the caller, the owner of the process's lifetime, instead of being
 /// dropped: dropping a worker joins its thread, which a device that stopped making progress never
 /// lets end, and its storage, given back, could still be addressed by device work or a peer rank.
 /// The engine's executable ends the process while it holds the epoch ([`run`]).
@@ -302,7 +302,7 @@ fn check(launch: &EngineArgs) -> Result<()> {
 /// # Errors
 ///
 /// When the control thread cannot start, or the epoch fails: the start, a scheduler, a device, a
-/// stall or a lost peer. The started epoch is then handed back as the failure left it, without
+/// stall or a lost peer. The started epoch is then given back as the failure left it, without
 /// its orderly close ([`Failed`]).
 pub fn serve(
     requests: Connection,
@@ -1112,11 +1112,11 @@ impl MainProcess {
             .as_ref()
             .and_then(|engine| engine.prepared.as_ref())
         {
-            let outcome = match &prepared {
+            let result = match &prepared {
                 Ok(_) => Ok(()),
                 Err(error) => Err(format!("{error:#}")),
             };
-            let _ = told.send((generation, outcome));
+            let _ = told.send((generation, result));
         }
 
         match prepared {

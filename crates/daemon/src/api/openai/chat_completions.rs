@@ -660,7 +660,7 @@ impl ChatStreamEmitter {
     /// only ever holds the deltas of one decoded update, whose metadata
     /// arrives in the same engine event: a step boundary is always a point
     /// with nothing buffered. A buffered chunk here is a defect, and the
-    /// stage reports that it cannot be handed over rather than losing it.
+    /// stage reports that it cannot be passed on rather than losing it.
     pub fn state(&self) -> Option<handoff::ChatChunks> {
         if self.has_pending_chunk() {
             return None;
@@ -1239,7 +1239,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_handed_over_chunk_stage_writes_the_same_chunks() {
+    async fn an_adopted_chunk_stage_writes_the_same_chunks() {
         let context = ChatResponseOptions {
             request_id: "r".to_string(),
             response_model: "m".to_string(),
@@ -1263,7 +1263,7 @@ mod tests {
         }
         let expected = chunks_of(&expected);
 
-        // The same response handed over at every position: where the stage can
+        // The same response passed on at every position: where the stage can
         // state itself, the next image writes exactly the rest of the same
         // chunks; where it cannot, it says so instead of losing one.
         let mut handable = 0;
@@ -1290,17 +1290,14 @@ mod tests {
                 "a handoff after {split} outputs writes different chunks"
             );
         }
-        assert!(
-            handable > 0,
-            "no position in the response can be handed over"
-        );
+        assert!(handable > 0, "no position in the response can be passed on");
     }
 
     /// The collected one-body response continues where a handoff left it: a
-    /// collector handed over mid-response collects exactly the response the
+    /// collector passed on mid-response collects exactly the response the
     /// uninterrupted one does.
     #[tokio::test]
-    async fn a_handed_over_collector_writes_the_same_response() {
+    async fn an_adopted_collector_writes_the_same_response() {
         let context = ChatResponseOptions {
             request_id: "r".to_string(),
             response_model: "m".to_string(),
@@ -1346,10 +1343,10 @@ mod tests {
         }
     }
 
-    /// A stage holding a buffered chunk reports that it cannot be handed over,
+    /// A stage holding a buffered chunk reports that it cannot be passed on,
     /// rather than handing over a state that would drop it.
     #[tokio::test]
-    async fn a_buffered_chunk_cannot_be_handed_over() {
+    async fn a_buffered_chunk_cannot_be_adopted() {
         let context = ChatResponseOptions {
             request_id: "r".to_string(),
             response_model: "m".to_string(),
@@ -1369,7 +1366,7 @@ mod tests {
             .expect("a buffered delta");
         assert!(
             emitter.state().is_none(),
-            "a buffered chunk is never stated as handed over"
+            "a buffered chunk is never stated as passed on"
         );
         emitter
             .push(&RequestOutput::TokenDelta {
@@ -1379,7 +1376,7 @@ mod tests {
             .expect("the update's metadata");
         assert!(
             emitter.state().is_some(),
-            "after the update's metadata the stage can be handed over again"
+            "after the update's metadata the stage can be passed on again"
         );
     }
 }

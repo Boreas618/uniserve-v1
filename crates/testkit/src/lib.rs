@@ -6,7 +6,7 @@
 //! control thread and request interface over them, which the daemon's tests serve their requests
 //! with.
 //!
-//! - [`executor`]: the fake executor, its output rule and its records of what it was handed.
+//! - [`executor`]: the fake executor, its output rule and its records of what it was passed.
 //! - [`assets`]: released checkpoints by Hugging Face repository and commit, read from the cache.
 //! - [`buffer_pool`]: the in-process buffer pool and the knobs a case paces it with.
 //! - [`engine`]: the fake engine's start over both, and the thread that runs its control thread.

@@ -4,12 +4,12 @@
 //! is the trace of everything it did. The buffer pool's thread appends every
 //! input it acts on, in the order it acts, to a buffered file of its own per
 //! deployment ([`Trace`]): the pool it starts from, as the pool's image (an
-//! empty pool, or the pool a restart in place handed over); each session
+//! empty pool, or the pool a restart in place passed on); each session
 //! opened with its `Open`, and each session closed; each request taken, with
 //! its queue pair and its record as it arrived; each value of a `completed`
 //! word it read and acted on; the clock, when a tick passed a deadline and
 //! before any input that follows a change of the clock, since the clock sets
-//! the deadlines of the tasks that start; each task handed to whoever runs
+//! the deadlines of the tasks that start; each task passed to whoever runs
 //! it, each key a task reports done and each task's end; and what else the
 //! server tells the pool: an update committed or rolled
 //! back, a KV program move's holds, a segment granted or withdrawn. An `Open`,
@@ -81,7 +81,7 @@ pub(crate) enum Input {
     Completed(ClientId, GroupId, u64),
     /// The host's monotonic clock, in nanoseconds.
     Tick(u64),
-    /// The pool handed a task to whoever runs it. The pool does not act on
+    /// The pool passed a task to whoever runs it. The pool does not act on
     /// it; a replay checks that its pool started the same task.
     Start(Task),
     /// A task's next key is done, with the tokens its block holds.

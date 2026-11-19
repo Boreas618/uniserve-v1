@@ -103,7 +103,7 @@ impl SocketLock {
         self.file.as_fd().try_clone_to_owned()
     }
 
-    /// Holds the lock a predecessor handed over for the socket at `socket`, which this process
+    /// Holds the lock a predecessor passed on for the socket at `socket`, which this process
     /// removes when it stops.
     pub fn resume(file: OwnedFd, socket: PathBuf) -> Self {
         Self {

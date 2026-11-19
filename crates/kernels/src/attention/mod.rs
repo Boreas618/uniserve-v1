@@ -11,7 +11,7 @@
 //!   on SM120);
 //! - `index_scores` and `indexed_attention` ([`indexed`]): Triton programs.
 //!
-//! A native module is handed its call structure (`Call`, `DenseCall`, `SparseCall`), whose C
+//! A native module is passed its call structure (`Call`, `DenseCall`, `SparseCall`), whose C
 //! declaration is generated from it (`crate::headers`) with its layout asserted.
 
 mod dense;

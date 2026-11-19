@@ -2,7 +2,7 @@
 //! prompt and another for its tokens continues on the second from the KV the first lent.
 //!
 //! The cases run one scheduler for both sides of a handoff, its buffer pool
-//! lending and importing within one session: a request that hands off ends as migratable with
+//! lending and importing within one session: a request that transfers ends as migratable with
 //! its lend once its first token is sampled, and its continuation, submitted under its id with
 //! the tokens it generated and the lend as the daemon submits it, asks the KV program how the
 //! lent pages arrive ([`Harness::route`] answers for it) and runs from what arrived.
@@ -17,15 +17,15 @@ use crate::harness::{BLOCK, Deployment, Harness, token};
 /// The prompt of the cases' requests: two full pages and two tokens of a third.
 const PROMPT: u32 = 2 * BLOCK + 2;
 
-/// Request `id` of [`PROMPT`] tokens that may generate `max_tokens` tokens and hands off.
-fn handing_off(id: u64, max_tokens: usize) -> GenerationRequest {
+/// Request `id` of [`PROMPT`] tokens that may generate `max_tokens` tokens and transfers.
+fn transferring(id: u64, max_tokens: usize) -> GenerationRequest {
     GenerationRequest {
-        hand_off: true,
+        transfer: true,
         ..token(id, PROMPT, max_tokens)
     }
 }
 
-/// Runs `request`, which hands off, to its end on the prefill side; returns the lend it ended
+/// Runs `request`, which transfers, to its end on the prefill side; returns the lend it ended
 /// with and the tokens it generated.
 fn prefill(harness: &mut Harness, request: GenerationRequest) -> (Lend, Vec<u32>) {
     let id = harness.submit(request);
@@ -45,7 +45,7 @@ fn prefill(harness: &mut Harness, request: GenerationRequest) -> (Lend, Vec<u32>
 /// submits it to the decode replica.
 fn continuation(request: GenerationRequest, generated: Vec<u32>, lend: Lend) -> GenerationRequest {
     GenerationRequest {
-        hand_off: false,
+        transfer: false,
         lend: Some(lend),
         generated_token_ids: generated,
         ..request
@@ -79,12 +79,12 @@ fn imports(harness: &Harness) -> Vec<(Request, Completion)> {
         .collect()
 }
 
-/// A request that hands off ends as migratable once its prompt is computed and one token
+/// A request that transfers ends as migratable once its prompt is computed and one token
 /// sampled, with a lend of the prompt's tokens; its blocks stay held for the lend.
 #[test]
-fn a_request_that_hands_off_ends_with_a_lend_of_its_prompt() {
+fn a_request_that_transfers_ends_with_a_lend_of_its_prompt() {
     let mut harness = Deployment::tokens().build();
-    let (lend, generated) = prefill(&mut harness, handing_off(1, 4));
+    let (lend, generated) = prefill(&mut harness, transferring(1, 4));
     assert_eq!(lend.tokens, PROMPT);
     assert_eq!(generated.len(), 1);
     assert!(
@@ -105,7 +105,7 @@ fn a_read_or_a_push_imports_every_lent_page_and_runs_from_the_lend() {
         (Path::Push(Transport::Nixl), true),
     ] {
         let mut harness = Deployment::tokens().build();
-        let request = handing_off(1, 4);
+        let request = transferring(1, 4);
         let lent = prefill(&mut harness, request.clone());
         let skip = decode(&mut harness, request, lent, path);
 
@@ -138,7 +138,7 @@ fn a_read_or_a_push_imports_every_lent_page_and_runs_from_the_lend() {
 #[test]
 fn a_pull_reads_the_full_pages_and_computes_the_tail() {
     let mut harness = Deployment::tokens().build();
-    let request = handing_off(1, 4);
+    let request = transferring(1, 4);
     let lent = prefill(&mut harness, request.clone());
     let skip = decode(&mut harness, request, lent, Path::Pull(Tier::Host));
 
@@ -159,7 +159,7 @@ fn a_pull_reads_the_full_pages_and_computes_the_tail() {
 #[test]
 fn a_handoff_states_the_lent_pages_and_what_the_tiers_hold() {
     let mut harness = Deployment::tokens().build();
-    let request = handing_off(1, 4);
+    let request = transferring(1, 4);
     let (lend, generated) = prefill(&mut harness, request.clone());
     harness.submit(continuation(request, generated, lend));
     harness.run_until(20, |harness| !harness.handoffs().is_empty());
@@ -182,7 +182,7 @@ fn a_handoff_states_the_lent_pages_and_what_the_tiers_hold() {
 #[test]
 fn a_failed_import_falls_back_to_computing_the_prompt() {
     let mut harness = Deployment::tokens().build();
-    let request = handing_off(1, 4);
+    let request = transferring(1, 4);
     let lent = prefill(&mut harness, request.clone());
     harness.pool.fail_tasks(true);
     decode(&mut harness, request, lent, Path::Read(Transport::Nixl));
@@ -211,7 +211,7 @@ fn a_recurrent_state_is_imported_with_the_pages_and_the_prompt_is_not_computed_a
             ])
             .state_units(8)
             .build();
-        let request = handing_off(1, 4);
+        let request = transferring(1, 4);
         let (lend, generated) = prefill(&mut harness, request.clone());
         let id = request.request_id;
         let before = harness.batches_of(id).len();

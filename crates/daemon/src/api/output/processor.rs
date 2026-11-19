@@ -12,7 +12,7 @@
 //! Everything it is built from is the lowering input processing stated for the request
 //! (`proto::handoff::Lowering`) and the parser the program opened for it, whose state is the
 //! program's opaque bytes, so a daemon's next image rebuilds the same processor from a
-//! handed-over response's state and resumes every stage where the previous image stopped
+//! adopted response's state and resumes every stage where the previous image stopped
 //! ([`OutputProcessor::resume`]).
 
 use std::sync::Arc;
@@ -131,7 +131,7 @@ impl OutputProcessor {
         })
     }
 
-    /// Continues the output processing a handed-over response states: the processor is
+    /// Continues the output processing an adopted response states: the processor is
     /// rebuilt from `lowering` on this process's `tokenizer`, its parser is restored in an
     /// instance of `binding` (the family this process binds the request's checkpoint to in the
     /// same processing program), and its decoder, parser and block assembly resume from
@@ -216,8 +216,8 @@ impl OutputProcessor {
 
     /// Leaves the request's count to the next image that took the response over, which records
     /// it when the request ends there.
-    pub fn handed_over(&mut self) {
-        self.stats.handed_over();
+    pub fn adopted(&mut self) {
+        self.stats.adopted();
     }
 
     /// The response deltas one engine event produces, in order: the prompt and scheduling
@@ -370,7 +370,7 @@ impl OutputProcessor {
     }
 
     /// The parser's state, as the processing program saves it; `None` when the program's
-    /// instance ended, so the response cannot be handed over.
+    /// instance ended, so the response cannot be passed on.
     pub fn parser_state(&mut self) -> Option<handoff::Processor> {
         self.parsers.state().ok()
     }

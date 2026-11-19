@@ -49,7 +49,7 @@ indexmap = { workspace = true, features = ["serde"] }
 iprfc.workspace = true
 itertools.workspace = true
 libc.workspace = true
-# This host's name (`uname(2)`), the default host identity; a handed
+# This host's name (`uname(2)`), the default host identity; an adopted
 # connection's socket family; the monotonic clock a handoff's pause is
 # measured on.
 rustix = { workspace = true, features = ["net", "time"] }

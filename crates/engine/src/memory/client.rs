@@ -10,7 +10,7 @@
 //! region's units ([`StorageClient::place_remote`], BP §15).
 //!
 //! The answer to `Open` carries one queue pair per scheduler: the engine's end of each is mapped
-//! here and handed to its scheduler, whose submissions and completions travel in it with no system
+//! here and passed to its scheduler, whose submissions and completions travel in it with no system
 //! call. The same queue pair holds the registers of its scheduler's groups: each group's
 //! `completed` word, which the group's workers write through a mapping of their own
 //! ([`StorageClient::completed_registers`]), and the capacity words the buffer pool writes.
@@ -35,7 +35,7 @@
 //! segment ([`ExclusiveConfig::epoch`]). Every epoch that names the region, a standby and a
 //! restarted engine of the same scope map the same storages, writable, with an access that
 //! records no writer (`Mode::Region`): the buffer pool, not a writer, keeps the blocks they
-//! write apart, so nothing of the cache is copied or handed over between them.
+//! write apart, so nothing of the cache is copied or passed on between them.
 //!
 //! A rank makes no Storage Server call while it serves: only at startup, when the segments of
 //! its planes are given back or created again, and at its orderly close.

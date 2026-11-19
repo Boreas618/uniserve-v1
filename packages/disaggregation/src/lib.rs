@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_request_is_routed_to_a_prefill_replica_then_handed_to_a_decode_replica() {
+    fn a_new_request_is_routed_to_a_prefill_replica_then_transferred_to_a_decode_replica() {
         let mut base = Base::default();
         let mut schedule = Disaggregation::default();
         base.record(1, waiting(1, 64));

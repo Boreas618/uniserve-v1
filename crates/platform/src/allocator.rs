@@ -110,7 +110,7 @@ pub(crate) struct Block {
     /// The driver's handle of the storage mapped here, or 0 while the pool has
     /// released it (a suspended pool). A buffer held across a suspension and a
     /// restore keeps this block, so the handle is the block's own state rather
-    /// than a value copied when the buffer was handed out: exporting a buffer
+    /// than a value copied when the buffer was given out: exporting a buffer
     /// after a restore exports the storage the restore created, and exporting
     /// one while suspended is refused instead of naming a released handle.
     handle: AtomicU64,
@@ -201,7 +201,7 @@ pub struct Buffer {
     pool: PoolKind,
 }
 
-/// A device address handed to a kernel, a collective or a library call.
+/// A device address passed to a kernel, a collective or a library call.
 ///
 /// It is a plain address, not an owner: nothing here keeps the storage it
 /// points into alive. It exists so that code outside this crate names a place
@@ -318,7 +318,7 @@ impl Buffer {
     /// import of the exported descriptor and drops the creating handle. Storage
     /// retained by the Storage Server is created that way (the retired worker's
     /// `retainable` allocation); a pool block
-    /// handed over with this descriptor is memory mapped in two processes and
+    /// passed on with this descriptor is memory mapped in two processes and
     /// NVML counts it in both.
     pub fn export(&self) -> Result<OwnedFd> {
         self.block.export()
@@ -537,11 +537,11 @@ impl Allocator {
     /// Fails when a copy or an unmap fails; the blocks suspended before the
     /// failure stay suspended and are restored by [`Self::restore`].
     pub fn suspend(&mut self) -> Result<()> {
-        let mut outcome = Ok(());
+        let mut result = Ok(());
         for pool in self.pools.iter_mut().flatten() {
-            outcome = outcome.and(pool.suspend());
+            result = result.and(pool.suspend());
         }
-        outcome
+        result
     }
 
     /// Maps new physical storage at every suspended block's address and copies
@@ -570,14 +570,13 @@ impl Allocator {
             // Only a pool that was parked can be a rollback candidate: a pool
             // that was live all along must not be parked by another pool's
             // failure.
-            let outcome = match self.pools[index].as_mut() {
+            let (was_parked, result) = match self.pools[index].as_mut() {
                 Some(pool) => {
                     let parked = pool.is_suspended();
                     (parked, pool.restore())
                 }
                 None => continue,
             };
-            let (was_parked, result) = outcome;
             if let Err(error) = result {
                 let mut rollback = Ok(());
                 for (other, was_restored) in restored.iter().enumerate() {

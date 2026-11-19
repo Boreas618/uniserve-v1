@@ -78,46 +78,17 @@ impl Scheduler {
     }
 }
 
-/// How a request ended, as its `outcome` label and field state it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Outcome {
-    /// It reached a stop condition: its end of sequence or a stop string.
-    Stop,
-    /// It reached its token limit.
-    Length,
-    /// Its output repeated past the repetition limit.
-    Repetition,
-    /// It found no room in the KV cache.
-    CacheCapacity,
-    /// Its client abandoned it, or it was cancelled.
-    Abort,
-    /// It failed.
-    Error,
-}
-
-impl Outcome {
-    /// The outcome a request that finished for `reason` ended with.
-    pub(crate) fn of(reason: &FinishReason) -> Self {
-        match reason {
-            FinishReason::Completed | FinishReason::Eos | FinishReason::Stop => Self::Stop,
-            FinishReason::MaxTokens => Self::Length,
-            FinishReason::Cancelled | FinishReason::Aborted => Self::Abort,
-            FinishReason::Repetition => Self::Repetition,
-            FinishReason::CacheCapacity => Self::CacheCapacity,
-            FinishReason::Error => Self::Error,
-        }
-    }
-
-    /// The outcome's name in labels, fields and logs.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Stop => "stop",
-            Self::Length => "length",
-            Self::Repetition => "repetition",
-            Self::CacheCapacity => "cache_capacity",
-            Self::Abort => "abort",
-            Self::Error => "error",
-        }
+/// The name a request that ended for `reason` is counted under in the `finish_reason` label and
+/// field: OpenAI's `finish_reason` of a request that finished, `abort` of one its client abandoned
+/// or that was cancelled, and `error` of one that failed.
+pub(crate) fn finish_reason(reason: &FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Completed | FinishReason::Eos | FinishReason::Stop => "stop",
+        FinishReason::MaxTokens => "length",
+        FinishReason::Cancelled | FinishReason::Aborted => "abort",
+        FinishReason::Repetition => "repetition",
+        FinishReason::CacheCapacity => "cache_capacity",
+        FinishReason::Error => "error",
     }
 }
 
@@ -387,13 +358,13 @@ impl Recorder {
         ] {
             self.add(name, &at, revision, delta as f64);
         }
-        for (outcome, calls) in [
+        for (status, calls) in [
             ("launched", domain.launched_calls),
             ("completed", domain.completed_calls),
             ("predicated", domain.predicated_calls),
             ("error", domain.error_calls),
         ] {
-            let labels = with(&at, "outcome", outcome);
+            let labels = with(&at, "status", status);
             self.add(
                 "uniserve_scheduler_domain_calls_total",
                 &labels,
@@ -674,13 +645,13 @@ fn written(name: &str, result: Result<(), Error>) {
 
 /// How many requests ended since the daemon started, and how many of them failed, which an
 /// epoch's trial reads its failure rate from.
-pub(crate) struct Outcomes {
+pub(crate) struct Counters {
     pub(crate) ended: AtomicU64,
     pub(crate) failed: AtomicU64,
 }
 
-/// Every request's outcome, as [`Request`] records it.
-pub(crate) static OUTCOMES: Outcomes = Outcomes {
+/// The requests' counters, as [`Request`] records them.
+pub(crate) static REQUESTS: Counters = Counters {
     ended: AtomicU64::new(0),
     failed: AtomicU64::new(0),
 };
@@ -688,7 +659,7 @@ pub(crate) static OUTCOMES: Outcomes = Outcomes {
 /// One request a scheduler accepted, recorded once when it ends: a `request` event and the
 /// request metrics. A recorder dropped before the request ended records an abort.
 ///
-/// The request is recorded under its outcome when it finished, as an abort when its output was
+/// The request is recorded under its finish reason when it finished, as an abort when its output was
 /// dropped before its terminal event (a client that disconnected), and as an error when it
 /// failed, its stream yielded an error, or its stream ended without a terminal event. A rejected
 /// request, which consumed no engine work, is not recorded. The token metrics count only a
@@ -812,21 +783,22 @@ impl Request {
         self
     }
 
-    /// Records the request as `outcome`, with the usage of a finished request, unless it was
+    /// Records the request as finished for `reason`, with the usage of a finished request, unless it was
     /// recorded already.
     ///
     /// The end-to-end latency is the time since the request started on this daemon's monotonic
     /// clock; the queue time is the engine's own measure, which a finished request's usage
     /// carries.
-    pub(crate) fn record(&mut self, outcome: Outcome, usage: Option<&RequestUsage>) {
+    pub(crate) fn record(&mut self, reason: &FinishReason, usage: Option<&RequestUsage>) {
         if std::mem::replace(&mut self.recorded, true) {
             return;
         }
         // A request the client abandoned neither served nor failed.
-        if outcome != Outcome::Abort {
-            OUTCOMES.ended.fetch_add(1, Ordering::Relaxed);
-            if outcome == Outcome::Error {
-                OUTCOMES.failed.fetch_add(1, Ordering::Relaxed);
+        let name = finish_reason(reason);
+        if name != "abort" {
+            REQUESTS.ended.fetch_add(1, Ordering::Relaxed);
+            if name == "error" {
+                REQUESTS.failed.fetch_add(1, Ordering::Relaxed);
             }
         }
 
@@ -840,7 +812,7 @@ impl Request {
 
         recorder.add(
             "uniserve_requests_total",
-            &with(&labels, "outcome", outcome.name()),
+            &with(&labels, "finish_reason", name),
             revision,
             1.0,
         );
@@ -855,7 +827,7 @@ impl Request {
         if self.trace != 0 {
             fields.insert("request".to_owned(), self.trace.to_string().into());
         }
-        fields.insert("outcome".to_owned(), outcome.name().into());
+        fields.insert("finish_reason".to_owned(), name.into());
         fields.insert("latency".to_owned(), latency.into());
         if let Some(session) = &self.session {
             fields.insert("session".to_owned(), session.clone().into());
@@ -875,7 +847,7 @@ impl Request {
         if let Some(request_id) = &self.log {
             info!(
                 %request_id,
-                outcome = outcome.name(),
+                finish_reason = name,
                 prompt_tokens = usage.map_or(0, |usage| usage.prompt_tokens),
                 output_tokens = usage.map_or(0, |usage| usage.output_tokens),
                 latency_s = latency,
@@ -915,20 +887,20 @@ impl crate::api::events::Stats for Request {
                 self.responses.prompt = usage.prompt_tokens;
                 self.responses.generated = usage.output_tokens;
                 self.respond(at, &[], 0);
-                self.record(Outcome::of(reason), Some(usage));
+                self.record(reason, Some(usage));
             }
-            RequestOutput::Failed { .. } => self.record(Outcome::Error, None),
+            RequestOutput::Failed { .. } => self.record(&FinishReason::Error, None),
             RequestOutput::Rejected { .. } => self.recorded = true,
             _ => {}
         }
     }
 
     fn abandoned(&mut self) {
-        self.record(Outcome::Abort, None);
+        self.record(&FinishReason::Aborted, None);
     }
 
-    /// The next image's recorder of the request counts it when it ends there, as its outcome.
-    fn handed_over(&mut self) {
+    /// The next image's recorder of the request counts it when it ends there, as its finish reason.
+    fn adopted(&mut self) {
         self.recorded = true;
     }
 }
@@ -936,9 +908,9 @@ impl crate::api::events::Stats for Request {
 impl Drop for Request {
     /// Records a request whose output ended before its terminal event as aborted, so an
     /// abandoned or dropped response is counted once; a response the next image took over is
-    /// counted by the next image ([`crate::api::events::Stats::handed_over`]).
+    /// counted by the next image ([`crate::api::events::Stats::adopted`]).
     fn drop(&mut self) {
-        self.record(Outcome::Abort, None);
+        self.record(&FinishReason::Aborted, None);
     }
 }
 
@@ -963,7 +935,7 @@ impl Stream for Recorded {
         let next = ready!(self.inner.poll_next_unpin(cx));
         match &next {
             Some(Ok(event)) => crate::api::events::Stats::observe(&mut self.request, event),
-            Some(Err(_)) | None => self.request.record(Outcome::Error, None),
+            Some(Err(_)) | None => self.request.record(&FinishReason::Error, None),
         }
         Poll::Ready(next)
     }
@@ -1118,7 +1090,7 @@ mod tests {
         let calls = rows(
             store,
             "SELECT value FROM stats WHERE name = 'uniserve_scheduler_domain_calls_total' \
-             AND labels['domain'] = 'decode' AND labels['outcome'] = 'launched'",
+             AND labels['domain'] = 'decode' AND labels['status'] = 'launched'",
         )
         .await;
         assert_eq!(calls[0]["value"], 3.0);
@@ -1175,7 +1147,7 @@ mod tests {
     }
 
     /// A finished request is one `request` event with its lengths and latencies, and one count
-    /// under its outcome; a request whose recorder is dropped before it ended counts as an abort.
+    /// under its finish reason; a request whose recorder is dropped before it ended counts as an abort.
     /// Its token and latency metrics are the request probes' (`crate::probes`).
     #[tokio::test]
     async fn a_request_is_recorded_once_when_it_ends() {
@@ -1194,8 +1166,8 @@ mod tests {
         let mut finished = Request::new(recorder.clone(), (0, Some(1)), Instant::now(), None)
             .session(Some("conversation-7".to_owned()))
             .traced(41);
-        finished.record(Outcome::Length, Some(&usage));
-        finished.record(Outcome::Error, None);
+        finished.record(&FinishReason::MaxTokens, Some(&usage));
+        finished.record(&FinishReason::Error, None);
         drop(finished);
         drop(Request::new(
             recorder.clone(),
@@ -1212,7 +1184,7 @@ mod tests {
         .await;
         assert_eq!(events.len(), 2);
         let fields = &events[0]["fields"];
-        assert_eq!(fields["outcome"], "length");
+        assert_eq!(fields["finish_reason"], "length");
         assert_eq!(fields["prompt_tokens"], "12");
         assert_eq!(fields["cached_tokens"], "8");
         assert_eq!(fields["ttft"], "0.02");
@@ -1221,22 +1193,22 @@ mod tests {
         // The trace id its spans name; a request traced nowhere states none.
         assert_eq!(fields["request"], "41");
         assert_eq!(events[0]["revision"], 7);
-        assert_eq!(events[1]["fields"]["outcome"], "abort");
+        assert_eq!(events[1]["fields"]["finish_reason"], "abort");
         assert!(events[1]["fields"].get("request").is_none());
 
-        let outcomes = rows(
+        let reasons = rows(
             store,
-            "SELECT labels['outcome'] AS outcome, sum(value) AS n FROM stats \
+            "SELECT labels['finish_reason'] AS finish_reason, sum(value) AS n FROM stats \
              WHERE name = 'uniserve_requests_total' GROUP BY 1 ORDER BY 1",
         )
         .await;
-        assert_eq!(outcomes.len(), 2);
+        assert_eq!(reasons.len(), 2);
         assert_eq!(
-            (&outcomes[0]["outcome"], &outcomes[0]["n"]),
+            (&reasons[0]["finish_reason"], &reasons[0]["n"]),
             (&"abort".into(), &1.0.into())
         );
         assert_eq!(
-            (&outcomes[1]["outcome"], &outcomes[1]["n"]),
+            (&reasons[1]["finish_reason"], &reasons[1]["n"]),
             (&"length".into(), &1.0.into())
         );
     }

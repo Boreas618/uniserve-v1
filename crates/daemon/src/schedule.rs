@@ -264,7 +264,7 @@ impl Routes {
             }
         };
 
-        // The prompt's pages are held where it was computed and where it is handed off to.
+        // The prompt's pages are held where it was computed and where it is transferred to.
         let mut prefixes = lock(&self.prefixes);
         for index in [first, decode] {
             prefixes.entry(slots[index].key).or_default().insert(&chain);
@@ -502,7 +502,7 @@ mod tests {
             cache: Default::default(),
             generated_token_ids: Vec::new(),
             adapter: 0,
-            hand_off: false,
+            transfer: false,
             lend: None,
         }
     }

@@ -40,7 +40,7 @@ impl MainProcess {
     /// groups. `None` before the start ended.
     ///
     /// A process with no scheduler (a peer) states its limits and no scheduler. It states no KV
-    /// cache segments: nothing of the cache is handed to another epoch, which learns the buffer
+    /// cache segments: nothing of the cache is passed to another epoch, which learns the buffer
     /// pool's cache by `List`.
     pub(super) fn engine_info(&self) -> Option<wire::EngineInfo> {
         let engine = self.engine.as_ref()?;

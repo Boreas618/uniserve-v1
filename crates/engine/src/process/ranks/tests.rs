@@ -24,7 +24,7 @@ use crate::batch::cache::CacheGroupKind;
 use crate::batch::{Phase, Variant};
 use crate::memory::buffers::UNIT_BYTES;
 use crate::memory::encoders;
-use crate::worker::completion::{Outcome, Submission};
+use crate::worker::completion::{Status, Submission};
 use proto::config::{
     BlockConfig, BlockDistribution, EngineArgs, WorkerGroupConfig, WorkerGroupId, WorkerRank,
 };
@@ -105,9 +105,9 @@ fn ask(pair: &mut QueuePair, number: u64, request: &Request) -> Completion {
 /// Waits for a job of the group's workers, which must succeed.
 fn succeeded(submission: crate::worker::Result<Submission>) {
     match submission.unwrap().wait() {
-        Outcome::Success(_) => {}
-        Outcome::Failed(fault) => panic!("the workers refused the job: {fault:?}"),
-        Outcome::Cancelled => panic!("the workers cancelled the job"),
+        Status::Success(_) => {}
+        Status::Failed(fault) => panic!("the workers refused the job: {fault:?}"),
+        Status::Cancelled => panic!("the workers cancelled the job"),
     }
 }
 

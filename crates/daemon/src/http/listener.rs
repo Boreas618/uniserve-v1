@@ -235,7 +235,7 @@ impl Listener {
         }
     }
 
-    /// Accepts on a listening socket the process's previous image handed over,
+    /// Accepts on a listening socket the process's previous image passed on,
     /// taking its descriptors from `next` in [`Listener::hand_over`]'s order.
     pub(crate) fn resume(
         handoff: ListenerHandoff,
@@ -425,17 +425,17 @@ mod tests {
         );
     }
 
-    /// A handed-over Unix listener keeps its ownership in the next image: the
+    /// An adopted Unix listener keeps its ownership in the next image: the
     /// path stays refused to others, and the next image's drop removes it. The
-    /// image that handed it over is replaced by the exec and drops nothing.
+    /// image that passed it on is replaced by the exec and drops nothing.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_handed_over_socket_stays_owned_by_the_next_image() {
+    async fn an_adopted_socket_stays_owned_by_the_next_image() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("uniserve.sock");
         let mut previous = Listener::bind(&uds(&path)).await.unwrap();
 
         let (handoff, descriptors) = previous.hand_over().unwrap();
-        // The exec replaces the image that handed the listener over, which runs no drop.
+        // The exec replaces the image that passed the listener on, which runs no drop.
         let _previous = std::mem::ManuallyDrop::new(previous);
         assert!(path.exists(), "the file stays for the next image");
         let mut descriptors = descriptors.into_iter();

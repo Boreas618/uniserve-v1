@@ -94,7 +94,7 @@ impl BufferPool {
     }
 
     /// Whether a task is outstanding: started and not ended, or not yet
-    /// handed to whoever runs it. A restart in place waits until none is.
+    /// passed to whoever runs it. A restart in place waits until none is.
     pub fn tasks(&self) -> bool {
         let task = |copies: &Vec<Copy>| copies.iter().any(|copy| copy.deadline.is_some());
         !self.started.is_empty() || !self.stopped.is_empty() || self.copies.values().any(task)

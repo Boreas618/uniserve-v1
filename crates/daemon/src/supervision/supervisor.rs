@@ -587,7 +587,7 @@ impl Supervisor {
         ))
     }
 
-    /// Goes on with the processes and reservations the previous image handed over
+    /// Goes on with the processes and reservations the previous image passed on
     /// ([`Supervisor::hand_over`]), with their descriptors in its order.
     ///
     /// # Errors
@@ -667,7 +667,7 @@ impl Supervisor {
 }
 
 impl Drop for Supervisor {
-    /// A daemon's processes never outlive it, unless it handed them over. Its GPU claims drop
+    /// A daemon's processes never outlive it, unless it passed them on. Its GPU claims drop
     /// with its fields after this returns, so they are released only once every process it
     /// supervised ended.
     fn drop(&mut self) {

@@ -5,7 +5,7 @@
 //! group's device block tables, and requests for a group to stamp (`specs/scheduler-design.md`
 //! §2.1, `Executor`). [`WorkerExecutor`] hands each to the node's [`Route`], which numbers the
 //! jobs of the worker group they name and gives them to every rank of the group, the workers of
-//! this node and the peers that hold its other ranks ([`peers`]), in the order they were handed,
+//! this node and the peers that hold its other ranks ([`peers`]), in the order they were passed,
 //! and it returns what they produce to the scheduler as [`Message`]s on its one channel:
 //!
 //! - a batch's output arrives exactly once, as `Message::Output`: the runner's output, or the
@@ -25,7 +25,7 @@
 //!
 //! The scheduler's thread calls `submit`, `map` and `stamp`, which hand the job to the node's
 //! route and never wait for it. Each worker group of the scheduler has one waiter thread, which
-//! takes the group's submissions in the order they were handed and blocks on each in turn until
+//! takes the group's submissions in the order they were passed and blocks on each in turn until
 //! it completes. The workers complete a group's jobs in that order, so a waiter never waits
 //! behind a job that ended after a later one, and since it is the only thread that sends its
 //! group's messages, they arrive in the order the group's jobs were done. Nothing runs on a
@@ -58,7 +58,7 @@ use storage::runtime::{self, Completion, GroupId};
 pub use self::route::Route;
 use crate::batch::{Batch, BatchOutput, Shape};
 use crate::scheduler::{Error, Message};
-use crate::worker::completion::{Outcome, Submission};
+use crate::worker::completion::{Status, Submission};
 
 /// The executor of a scheduler's worker groups, as the scheduler drives it (BP §9 and §17, A1
 /// to A4).
@@ -117,7 +117,7 @@ pub(crate) struct WorkerExecutor {
     shadow: Arc<Mutex<Shadow>>,
 }
 
-/// One submission a group's waiter waits for, in the order the job was handed to the group's
+/// One submission a group's waiter waits for, in the order the job was passed to the group's
 /// ranks, with what the scheduler is sent once it completes. A job the route refused carries the
 /// refusal in place of its submission.
 #[expect(
@@ -128,7 +128,7 @@ enum Wait {
     /// A batch: the `Finish` of each copy that ran with it goes to the scheduler as
     /// `Message::Submit`, then its output as `Message::Output`.
     Batch(Batch, crate::worker::Result<Submission>),
-    /// A shadow batch of the pass numbered here: its outcome goes to the pass.
+    /// A shadow batch of the pass numbered here: its result goes to the pass.
     Shadow(u64, crate::worker::Result<Submission>),
     /// The map of the completion of the request numbered here: nothing is sent.
     Map(runtime::RequestId, crate::worker::Result<Submission>),
@@ -288,7 +288,7 @@ impl Drop for WorkerExecutor {
 }
 
 /// The waiter of worker group `group`: waits for each of the group's submissions in the order
-/// they were handed and sends the scheduler what each returns ([`Wait`]), until its channel is
+/// they were passed and sends the scheduler what each returns ([`Wait`]), until its channel is
 /// closed and empty. A map or a stamp that failed is sent as `Message::Failed`, and the
 /// scheduler stops on it.
 fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>, shadow: &Mutex<Shadow>) {
@@ -309,10 +309,10 @@ fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>, shadow:
             }
 
             Wait::Shadow(pass, submission) => {
-                let outcome = returned(submission)
+                let result = returned(submission)
                     .map(|_| ())
                     .map_err(|(failure, _)| failure);
-                lock(shadow).ended(pass, outcome);
+                lock(shadow).ended(pass, result);
             }
 
             Wait::Map(id, submission) => {
@@ -353,14 +353,14 @@ fn returned(
     submission: crate::worker::Result<Submission>,
 ) -> Result<(BatchOutput, Vec<runtime::Request>), (String, Vec<runtime::Request>)> {
     match submission.map(|submission| submission.wait()) {
-        Ok(Outcome::Success(returned)) => Ok(returned),
-        Ok(Outcome::Failed(fault)) => {
+        Ok(Status::Success(returned)) => Ok(returned),
+        Ok(Status::Failed(fault)) => {
             let finished = fault
                 .downcast_ref::<crate::worker::Error>()
                 .map_or_else(Vec::new, |error| error.finished().to_vec());
             Err((fault.to_string(), finished))
         }
-        Ok(Outcome::Cancelled) => Err((
+        Ok(Status::Cancelled) => Err((
             "the workers closed before they ran the job".to_owned(),
             Vec::new(),
         )),
@@ -373,7 +373,7 @@ fn returned(
 /// executor, which shadows batches while it is open, and the group waiters, which report how
 /// each shadow batch ended.
 ///
-/// A pass shadows the batches handed while it is open, each group and shape once, and closes
+/// A pass shadows the batches passed while it is open, each group and shape once, and closes
 /// once its shadow batches have all ended. A shadow batch ends only after the batch it shadows
 /// and its own paired forwards, so the batches the scheduler hands one after another as it
 /// forms them are shadowed together.
@@ -382,7 +382,7 @@ pub struct Shadow {
     /// The number of the last pass opened, which is the open pass when one is: each shadow batch
     /// names its pass by it.
     passes: u64,
-    /// The open pass: the generation it shadows, and where its outcome goes. `None` while no
+    /// The open pass: the generation it shadows, and where its result goes. `None` while no
     /// pass is open.
     pass: Option<(u64, Sender<Result<(), Error>>)>,
     /// The group and shape of each batch the open pass shadowed.
@@ -432,16 +432,16 @@ impl Shadow {
         Some((self.passes, shadow))
     }
 
-    /// A shadow batch of pass `pass` ended with `outcome`. The pass closes and answers once none
+    /// A shadow batch of pass `pass` ended with `result`. The pass closes and answers once none
     /// of its shadow batches is in flight. A shadow batch of a pass that was ended or replaced
     /// changes nothing.
-    fn ended(&mut self, pass: u64, outcome: Result<(), String>) {
+    fn ended(&mut self, pass: u64, result: Result<(), String>) {
         if self.pass.is_none() || pass != self.passes {
             return;
         }
 
         self.in_flight = self.in_flight.saturating_sub(1);
-        if let Err(failure) = outcome {
+        if let Err(failure) = result {
             self.failure.get_or_insert(failure);
         }
         if self.in_flight > 0 {
@@ -449,14 +449,14 @@ impl Shadow {
         }
 
         if let Some((generation, reply)) = self.pass.take() {
-            let outcome = match self.failure.take() {
+            let result = match self.failure.take() {
                 Some(failure) => Err(Error::Executor(format!(
                     "the shadow pass of generation {generation} failed: {failure}"
                 ))),
                 None => Ok(()),
             };
             // A control thread that stopped waiting has nothing to be told.
-            let _ = reply.send(outcome);
+            let _ = reply.send(result);
         }
     }
 }

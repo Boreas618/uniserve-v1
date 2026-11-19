@@ -130,7 +130,7 @@ fn digested(mut request: DiffusionRequest, text: u8) -> DiffusionRequest {
 /// A text request (`t2va`) of one media unit makes one call of each phase of its chain in the
 /// order of SD §3.3, each reading what the call before it wrote: its text encoding writes its
 /// conditioning, which its latent preparation reads; its steps denoise in order and the last
-/// writes the video and audio latents, which the decoders read once every step is handed over;
+/// writes the video and audio latents, which the decoders read once every step is passed on;
 /// each encode reads what its decode wrote, a muxing call hands over the encoded round, and the
 /// final one reads nothing and returns the artifact. It reads no media and makes no vision or
 /// latent encoding, and no row names a rank.
@@ -223,7 +223,7 @@ fn a_text_request_makes_its_calls_in_order_each_reading_what_the_one_before_wrot
 /// A request of several media units decodes them in rounds of the decoder group's width (one
 /// unit on the harness's one-rank groups): round `k` covers unit `k`, starts once round `k - 1`
 /// completed and reads the splice tail of its last unit, which that round wrote; each round is
-/// encoded once it is decoded and handed to the muxer once encoded, and the final muxing call
+/// encoded once it is decoded and passed to the muxer once encoded, and the final muxing call
 /// follows them all (SD §3.3 `VideoDecode`, `VideoEncode`, `Mux`).
 #[test]
 fn a_request_of_several_units_decodes_in_rounds_of_the_decoder_width_in_order() {

@@ -796,8 +796,8 @@ impl Server {
             let handled = started.elapsed();
             // A request that waits is recorded once its shoot-downs started (below).
             if !matches!(result, Ok(Handling::Wait(_))) && self.trace.on() {
-                let outcome = trace::outcome(self, &result);
-                self.trace_request(id, &request, first, outcome);
+                let status = trace::status(self, &result);
+                self.trace_request(id, &request, first, status);
             }
             match result {
                 Ok(Handling::Response(reply, storages)) => {
@@ -840,17 +840,17 @@ impl Server {
                     self.send_events();
                 }
                 Ok(Handling::Wait(victims)) => {
-                    let outcome = self
+                    let status = self
                         .trace
                         .on()
-                        .then(|| trace::outcome(self, &Ok(Handling::Wait(victims.clone()))));
+                        .then(|| trace::status(self, &Ok(Handling::Wait(victims.clone()))));
                     for victim in victims {
                         let gpus = self.gpus_held_by(&victim.pidfd);
                         self.shootdowns
                             .start(victim.pid, Arc::clone(&victim.pidfd), gpus);
                     }
-                    if let Some(outcome) = outcome {
-                        self.trace_request(id, &request, first, outcome);
+                    if let Some(status) = status {
+                        self.trace_request(id, &request, first, status);
                     }
                     // The request is handled again, from the start, once the
                     // shoot-downs end; it changed nothing yet.

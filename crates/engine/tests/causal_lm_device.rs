@@ -51,7 +51,7 @@ use proto::request::{PrefixCacheDtype, RequestId};
 use storage::runtime::GroupId;
 use tensor::{DType, Tensor};
 
-use device::{DEVICE, Kernels, Outcome};
+use device::{DEVICE, Kernels, TestResult};
 
 const VOCABULARY: usize = 32;
 const HIDDEN: usize = 16;
@@ -131,7 +131,7 @@ impl Drafter for TinyDrafter {
 impl Tiny {
     /// The model over meta weights, with its drafter when `drafting`: what a profile run
     /// computes on.
-    fn meta(drafting: bool) -> Outcome<Self> {
+    fn meta(drafting: bool) -> TestResult<Self> {
         let weight =
             |address: u64, dims: &[usize]| ops::retained(address, dims, DType::F32, &ops::meta());
 
@@ -164,7 +164,7 @@ impl Tiny {
     }
 
     /// The model over weights on the device, with its drafter when `drafting`.
-    fn on_device(stream: &Stream, drafting: bool) -> Outcome<Self> {
+    fn on_device(stream: &Stream, drafting: bool) -> TestResult<Self> {
         let table = units(VOCABULARY, |id| id % HIDDEN);
         let head = units(VOCABULARY, |token| (token + 1) % HIDDEN);
 
@@ -336,19 +336,19 @@ struct Bench {
 
 impl Bench {
     /// A runner that speculates nothing.
-    fn open() -> Outcome<Self> {
+    fn open() -> TestResult<Self> {
         Self::speculating(0)
     }
 
     /// A runner that verifies at most `drafts` drafts a row with the model's drafter, and
     /// none for zero.
-    fn speculating(drafts: u32) -> Outcome<Self> {
+    fn speculating(drafts: u32) -> TestResult<Self> {
         Self::over(config(drafts))
     }
 
     /// A runner that speculates nothing over a cache that lays the draft cache out, which it
     /// keeps for a generation of drafts.
-    fn drafting_later() -> Outcome<Self> {
+    fn drafting_later() -> TestResult<Self> {
         Self::over(CausalLmConfig {
             draft_pool: Some(POOL),
             ..config(0)
@@ -358,7 +358,7 @@ impl Bench {
     /// A runner that verifies at most `drafts` drafts a row, none for zero, over the draft
     /// cache, of a model that keeps a recurrent state laid out for them: lent the state's buffers
     /// and its owner, through which a generation of other drafts lays it out anew.
-    fn stateful(drafts: u32) -> Outcome<Self> {
+    fn stateful(drafts: u32) -> TestResult<Self> {
         Self::built(
             CausalLmConfig {
                 draft_pool: Some(POOL),
@@ -370,12 +370,12 @@ impl Bench {
 
     /// A runner of `config` with the model's drafter when it states drafts, lent the draft
     /// cache when it states a draft pool.
-    fn over(config: CausalLmConfig) -> Outcome<Self> {
+    fn over(config: CausalLmConfig) -> TestResult<Self> {
         Self::built(config, false)
     }
 
     /// [`Bench::over`], of a model that keeps a recurrent state when `stated`.
-    fn built(config: CausalLmConfig, stated: bool) -> Outcome<Self> {
+    fn built(config: CausalLmConfig, stated: bool) -> TestResult<Self> {
         let drafts = config.drafts;
         let model = |model: Tiny| match stated {
             true => model.stated(drafts),
@@ -515,7 +515,7 @@ impl Bench {
     /// that hold no device, the modules its launches name are compiled and loaded, it computes in the runner's region when that holds its peak and in a region of
     /// its own otherwise, and every bucket of it is captured beside the serving graphs and
     /// installed in its graphs. Nothing switches.
-    fn reshape(&mut self, number: u64, options: &GraphOptions) -> Outcome {
+    fn reshape(&mut self, number: u64, options: &GraphOptions) -> TestResult {
         self.reshape_with(number, options, None)
     }
 
@@ -527,7 +527,7 @@ impl Bench {
         number: u64,
         options: &GraphOptions,
         loaded: Option<bool>,
-    ) -> Outcome {
+    ) -> TestResult {
         // A model that keeps a recurrent state lays it out for the drafts it is loaded for.
         let stated = |model: Tiny| match self.state {
             Some(_) => model.stated(options.drafts),
@@ -601,7 +601,7 @@ impl Bench {
 impl Bench {
     /// Rolls generation `number` back on the runner, and gives back the state it laid out, as
     /// the binding does once the workers rolled back.
-    fn rollback(&mut self, number: u64) -> Outcome<bool> {
+    fn rollback(&mut self, number: u64) -> TestResult<bool> {
         let served = self.runner.rollback_shape(number)?;
         if let Some(state) = self.state.as_mut() {
             state
@@ -615,7 +615,7 @@ impl Bench {
 
     /// `count` FP32 values `offset` values into field `field` of the live state the runner
     /// computes over.
-    fn live(&self, field: usize, offset: usize, count: usize) -> Outcome<Vec<f32>> {
+    fn live(&self, field: usize, offset: usize, count: usize) -> TestResult<Vec<f32>> {
         let state = self.state.as_ref().ok_or("the bench keeps no state")?;
         let live = state.memory.lock().unwrap().live()?;
         let mut values = vec![0_f32; count];
@@ -635,7 +635,7 @@ impl Bench {
     }
 
     /// Writes `values` as FP32 `offset` values into field `field` of the live state.
-    fn set_live(&mut self, field: usize, offset: usize, values: &[f32]) -> Outcome {
+    fn set_live(&mut self, field: usize, offset: usize, values: &[f32]) -> TestResult {
         let state = self.state.as_ref().ok_or("the bench keeps no state")?;
         let live = state.memory.lock().unwrap().live()?;
         let (_allocation, source) = device::weight(&self.stream, values, &[values.len()])?;
@@ -657,7 +657,7 @@ impl Bench {
 
 /// The cache whose state region holds the checkpoints of the recurrent state `runs` over one
 /// attention layer of pages of the bench's tokens, which the runner reads none of.
-fn state_cache(runs: &[StateShape]) -> Outcome<KvCacheConfig> {
+fn state_cache(runs: &[StateShape]) -> TestResult<KvCacheConfig> {
     let layout = CacheLayout::hybrid(PAGE, 1, 1, 8, PrefixCacheDtype::BFloat16, runs)?;
 
     Ok(KvCacheConfig {
@@ -672,7 +672,7 @@ fn state_cache(runs: &[StateShape]) -> Outcome<KvCacheConfig> {
 }
 
 /// The device's allocator with room for the states' buffers and their snapshot.
-fn allocator() -> Outcome<platform::Allocator> {
+fn allocator() -> TestResult<platform::Allocator> {
     let mut allocator =
         platform::Allocator::new(&platform::Device::new(DEVICE)?, &[], Arc::new(Unbounded))?;
     allocator.reserve(PoolKind::Resident, 64 << 20)?;
@@ -792,7 +792,7 @@ fn step(slot: u32, id: i32, position: i32) -> Batch {
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_prefill_commits_its_first_token_and_a_decode_step_continues_from_it() -> Outcome {
+fn a_prefill_commits_its_first_token_and_a_decode_step_continues_from_it() -> TestResult {
     let mut bench = Bench::open()?;
 
     // The prompt's last token is 7, and the commit states the slot's positions.
@@ -822,7 +822,7 @@ fn a_prefill_commits_its_first_token_and_a_decode_step_continues_from_it() -> Ou
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_decode_launched_while_the_step_before_is_in_flight_continues_from_its_token() -> Outcome {
+fn a_decode_launched_while_the_step_before_is_in_flight_continues_from_its_token() -> TestResult {
     let mut bench = Bench::open()?;
     bench.runner.execute(&prompt(2, &[5, 6, 7]), &tables())?;
 
@@ -858,7 +858,7 @@ fn a_decode_launched_while_the_step_before_is_in_flight_continues_from_its_token
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_slot_whose_first_step_is_a_decode_starts_from_its_batch_s_row() -> Outcome {
+fn a_slot_whose_first_step_is_a_decode_starts_from_its_batch_s_row() -> TestResult {
     let mut bench = Bench::open()?;
 
     // The request generated two tokens elsewhere: its slot starts at the row's input token,
@@ -875,7 +875,7 @@ fn a_slot_whose_first_step_is_a_decode_starts_from_its_batch_s_row() -> Outcome 
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_batch_s_page_work_is_issued_before_and_after_its_replay() -> Outcome {
+fn a_batch_s_page_work_is_issued_before_and_after_its_replay() -> TestResult {
     let mut bench = Bench::open()?;
     let calls = Arc::new(Mutex::new(Vec::new()));
 
@@ -942,7 +942,7 @@ fn verification(slot: u32, ids: &[i32], position: i32) -> Batch {
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_verification_commits_the_drafts_its_samples_agree_with_and_proposes_the_next() -> Outcome {
+fn a_verification_commits_the_drafts_its_samples_agree_with_and_proposes_the_next() -> TestResult {
     let mut bench = Bench::speculating(2)?;
 
     // The model continues 7 with 6 and 6 with 5: both drafts agree, and the sample after
@@ -981,7 +981,7 @@ fn a_verification_commits_the_drafts_its_samples_agree_with_and_proposes_the_nex
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_prompt_of_a_speculating_runner_proposes_the_drafts_after_its_first_token() -> Outcome {
+fn a_prompt_of_a_speculating_runner_proposes_the_drafts_after_its_first_token() -> TestResult {
     let mut bench = Bench::speculating(2)?;
 
     // The prompt samples the token after it, and the drafter continues from that token on
@@ -1020,7 +1020,7 @@ fn options(decode: &[u32], prefill: &[u32], candidates: u32, drafts: u32) -> Gra
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_generation_of_other_candidates_reports_them_from_its_switch_on() -> Outcome {
+fn a_generation_of_other_candidates_reports_them_from_its_switch_on() -> TestResult {
     let mut bench = Bench::open()?;
     let output = bench.runner.execute(&prompt(2, &[5, 6, 7]), &tables())?;
     assert_eq!(output.calls[0].token_logprobs[0].len(), 1 + 2);
@@ -1056,7 +1056,7 @@ fn a_generation_of_other_candidates_reports_them_from_its_switch_on() -> Outcome
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_generation_of_other_buckets_serves_them_whole_from_its_switch_on() -> Outcome {
+fn a_generation_of_other_buckets_serves_them_whole_from_its_switch_on() -> TestResult {
     let mut bench = Bench::open()?;
     let long: Vec<i32> = (3..15).collect();
 
@@ -1092,7 +1092,7 @@ fn a_generation_of_other_buckets_serves_them_whole_from_its_switch_on() -> Outco
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_generation_of_other_drafts_verifies_them_from_its_switch_on() -> Outcome {
+fn a_generation_of_other_drafts_verifies_them_from_its_switch_on() -> TestResult {
     let mut bench = Bench::speculating(2)?;
 
     // A verification of three drafts is held by no bucket of a runner of two.
@@ -1121,7 +1121,7 @@ fn a_generation_of_other_drafts_verifies_them_from_its_switch_on() -> Outcome {
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_generation_of_drafts_where_none_were_verifies_them_from_its_switch_on() -> Outcome {
+fn a_generation_of_drafts_where_none_were_verifies_them_from_its_switch_on() -> TestResult {
     let mut bench = Bench::drafting_later()?;
     let output = bench.runner.execute(&prompt(2, &[5, 6, 7]), &tables())?;
     assert_eq!(output.calls[0].tokens, [next(7)]);
@@ -1163,7 +1163,7 @@ fn a_generation_of_drafts_where_none_were_verifies_them_from_its_switch_on() -> 
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_generation_of_no_drafts_decodes_from_its_switch_on() -> Outcome {
+fn a_generation_of_no_drafts_decodes_from_its_switch_on() -> TestResult {
     let mut bench = Bench::speculating(2)?;
     let output = bench
         .runner
@@ -1194,7 +1194,7 @@ fn a_generation_of_no_drafts_decodes_from_its_switch_on() -> Outcome {
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_generation_of_other_drafts_moves_a_recurrent_state_from_its_switch_on() -> Outcome {
+fn a_generation_of_other_drafts_moves_a_recurrent_state_from_its_switch_on() -> TestResult {
     let mut bench = Bench::stateful(2)?;
     let output = bench
         .runner

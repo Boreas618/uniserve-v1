@@ -75,7 +75,7 @@ const AHEAD: usize = 1;
 /// assuming it.
 enum Control {
     /// Stop at the boundary just reached and answer with the frozen state, or
-    /// with `None` when this response cannot be handed over.
+    /// with `None` when this response cannot be passed on.
     Pause(oneshot::Sender<Option<Application>>),
     /// The next image did not take the response over: go on producing.
     Resume,
@@ -103,7 +103,7 @@ pub(crate) enum Pause {
     /// next resumes it from.
     Frozen(Application),
     /// The response's session reported no state at its boundary, so it cannot
-    /// be handed over; its driver ended it, and its connection ends too.
+    /// be passed on; its driver ended it, and its connection ends too.
     Ended,
     /// The response ended at its own terminal event; there is nothing to
     /// carry, and the connection is between responses.
@@ -120,7 +120,7 @@ pub(crate) struct ResponseStream {
     /// Frames taken from a failure the connection reads as body frames.
     produced: std::collections::VecDeque<Bytes>,
     /// Whether the response's head waits for the body's first output: one
-    /// document, whose status is the outcome.
+    /// document, whose status is the result.
     head_held: bool,
     /// When a held head must be decided by, and the failure the response
     /// answers with once that passes first: the server's request timeout,
@@ -146,7 +146,7 @@ impl ResponseStream {
 
     /// Starts a body whose head the connection holds until the first output
     /// arrives: a response answered as one document, whose status is its
-    /// outcome (§7.5.1 step 4 — such a response has not started writing when a
+    /// result (§7.5.1 step 4 — such a response has not started writing when a
     /// handoff pauses it). One document writes no keep-alive comment.
     pub(crate) fn start_held(session: Box<dyn Session>) -> Self {
         Self::opening(session, None, true)
@@ -414,7 +414,7 @@ async fn drive(
                         // does not wait for a response to end (design §7.5.1). End
                         // it, and let the connection see the body end.
                         tracing::error!(
-                            "a response in flight cannot be handed over; ending it rather than keeping it"
+                            "a response in flight cannot be passed on; ending it rather than keeping it"
                         );
                         session.abort();
                         return;

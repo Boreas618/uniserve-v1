@@ -2,7 +2,7 @@
 //!
 //! The GPU targets and their hardware facts are described once, in the compile environment's
 //! package (`python/src/uniserve_compile/targets.toml`), which this crate compiles in: the target a
-//! device of a compute capability is compiled for, and the facts every compilation is handed in
+//! device of a compute capability is compiled for, and the facts every compilation is passed in
 //! its request (warp size, architecture families, shared and tensor memory, the matrix
 //! instructions, dependent launch, FP8), so a source states what it requires of a target instead
 //! of restating hardware facts or parsing names.
@@ -20,7 +20,7 @@ use crate::{Error, Result};
 const DESCRIPTION: &str = include_str!("../python/src/uniserve_compile/targets.toml");
 
 /// The hardware facts of one GPU target's architecture, as `targets.toml` states them; every
-/// compilation for the target is handed them.
+/// compilation for the target is passed them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Facts {

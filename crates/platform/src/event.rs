@@ -304,7 +304,7 @@ mod tests {
         // Never recorded: nothing to wait for.
         assert!(event.query()?);
 
-        // A record handed to another thread captures work not issued yet.
+        // A record passed to another thread captures work not issued yet.
         event.queue_record();
         assert!(!event.query()?);
         Ok(())

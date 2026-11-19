@@ -30,7 +30,7 @@ use crate::batch::{BatchId, BatchOutput, Phase};
 use storage::runtime::Request;
 
 use super::Job;
-use crate::worker::completion::{Fault, Outcome, Submission, SubmissionId, SubmissionState};
+use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState};
 use crate::worker::{Error, Result};
 use service::lock;
 
@@ -183,7 +183,7 @@ impl Queue {
 
         if state.closed {
             drop(state);
-            entry.submission.finish(Outcome::Cancelled);
+            entry.submission.finish(Status::Cancelled);
             return;
         }
 
@@ -202,7 +202,7 @@ impl Queue {
 
         if state.closed {
             drop(state);
-            entry.submission.finish(Outcome::Cancelled);
+            entry.submission.finish(Status::Cancelled);
             return;
         }
 
@@ -258,14 +258,14 @@ impl Queue {
             .map(|in_flight| in_flight.activity);
 
         let status = match result {
-            Ok(returned) => Outcome::Success(returned),
+            Ok(returned) => Status::Success(returned),
             Err(error) => {
                 let error = match activity {
                     Some(activity) => Error::in_flight(activity, error),
                     None => error,
                 };
                 let fault: Arc<Fault> = Arc::new(error);
-                Outcome::Failed(fault)
+                Status::Failed(fault)
             }
         };
         submission.finish(status);
@@ -303,7 +303,7 @@ impl Queue {
         self.ready.notify_all();
 
         for entry in cancelled {
-            entry.submission.finish(Outcome::Cancelled);
+            entry.submission.finish(Status::Cancelled);
         }
     }
 }

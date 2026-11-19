@@ -27,7 +27,7 @@ use platform::{Budget, DeviceId, PoolKind, Stream};
 use proto::request::PrefixCacheDtype;
 use tensor::{DType, Tensor};
 
-use device::{DEVICE, Kernels, Outcome};
+use device::{DEVICE, Kernels, TestResult};
 
 /// The bytes of the state's second field, ten FP32 elements.
 const FIELD_BYTES: usize = 40;
@@ -66,7 +66,7 @@ fn shape() -> StateShape {
 
 /// The cache of two attention layers of 4-token pages of one 8-wide BF16 head beside that
 /// state, with a state region of eight checkpoints of four 64-byte planes each.
-fn cache() -> Outcome<KvCacheConfig> {
+fn cache() -> TestResult<KvCacheConfig> {
     let layout = CacheLayout::hybrid(4, 2, 1, 8, PrefixCacheDtype::BFloat16, &[shape()])?;
 
     Ok(KvCacheConfig {
@@ -92,7 +92,7 @@ fn config(trail: u32) -> StateConfig {
 }
 
 /// The device's allocator with room for the state's buffers and its snapshot.
-fn allocator() -> Outcome<platform::Allocator> {
+fn allocator() -> TestResult<platform::Allocator> {
     let mut allocator =
         platform::Allocator::new(&platform::Device::new(DEVICE)?, &[], Arc::new(Unbounded))?;
     allocator.reserve(PoolKind::Resident, 64 << 20)?;
@@ -101,12 +101,12 @@ fn allocator() -> Outcome<platform::Allocator> {
 }
 
 /// The device address of row `row` of the state's second field in `buffer`.
-fn row_address(buffer: &Tensor, row: usize) -> Outcome<u64> {
+fn row_address(buffer: &Tensor, row: usize) -> TestResult<u64> {
     Ok(ops::operand(buffer)?.ptr.address() + (row * FIELD_BYTES) as u64)
 }
 
 /// Reads row `row` of the state's second field in `buffer` back to the host.
-fn read_row(stream: &Stream, buffer: &Tensor, row: usize) -> Outcome<Vec<f32>> {
+fn read_row(stream: &Stream, buffer: &Tensor, row: usize) -> TestResult<Vec<f32>> {
     let mut values = vec![0_f32; FIELD_BYTES / 4];
 
     // SAFETY: the source is one row of the field's buffer, which the state owns, and the
@@ -124,7 +124,7 @@ fn read_row(stream: &Stream, buffer: &Tensor, row: usize) -> Outcome<Vec<f32>> {
 }
 
 /// Writes `values` into row `row` of the state's second field in `buffer`.
-fn write_row(stream: &Stream, buffer: &Tensor, row: usize, values: &[f32]) -> Outcome {
+fn write_row(stream: &Stream, buffer: &Tensor, row: usize, values: &[f32]) -> TestResult {
     // The pattern is placed on the device first, so the row's copy is between device ranges.
     let (_allocation, source) = device::weight(stream, values, &[values.len()])?;
 
@@ -144,7 +144,7 @@ fn write_row(stream: &Stream, buffer: &Tensor, row: usize, values: &[f32]) -> Ou
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_keep_and_a_restore_move_a_checkpoint_through_a_state_unit() -> Outcome {
+fn a_keep_and_a_restore_move_a_checkpoint_through_a_state_unit() -> TestResult {
     let stream = Stream::new(DEVICE)?;
     let cache_config = cache()?;
     let cache = KvCacheMemory::open(cache_config.clone(), (DEVICE, &[]), &LocalStorage, &stream)?;
@@ -177,7 +177,7 @@ fn a_keep_and_a_restore_move_a_checkpoint_through_a_state_unit() -> Outcome {
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_settle_takes_the_trails_entry_as_the_slots_live_state() -> Outcome {
+fn a_settle_takes_the_trails_entry_as_the_slots_live_state() -> TestResult {
     let stream = Stream::new(DEVICE)?;
     let cache_config = cache()?;
 
@@ -236,7 +236,7 @@ fn drafting(drafts: usize) -> StateShape {
 /// The cache of two attention layers of 4-token pages of one 8-wide BF16 head beside the
 /// drafting state: a checkpoint keeps the window's two inputs, the state and the ring's first
 /// group, one 64-byte plane each, whatever the drafts.
-fn drafting_cache() -> Outcome<KvCacheConfig> {
+fn drafting_cache() -> TestResult<KvCacheConfig> {
     let layout = CacheLayout::hybrid(4, 2, 1, 8, PrefixCacheDtype::BFloat16, &[drafting(0)])?;
 
     Ok(KvCacheConfig {
@@ -263,7 +263,7 @@ fn drafting_config(drafts: usize) -> StateConfig {
 }
 
 /// Reads `count` FP32 values `offset` values into `buffer` back to the host.
-fn read(stream: &Stream, buffer: &Tensor, offset: usize, count: usize) -> Outcome<Vec<f32>> {
+fn read(stream: &Stream, buffer: &Tensor, offset: usize, count: usize) -> TestResult<Vec<f32>> {
     let mut values = vec![0_f32; count];
 
     // SAFETY: the source lies inside the buffer, which the state owns, and the destination
@@ -281,7 +281,7 @@ fn read(stream: &Stream, buffer: &Tensor, offset: usize, count: usize) -> Outcom
 }
 
 /// Writes `values` as FP32 `offset` values into `buffer`.
-fn write(stream: &Stream, buffer: &Tensor, offset: usize, values: &[f32]) -> Outcome {
+fn write(stream: &Stream, buffer: &Tensor, offset: usize, values: &[f32]) -> TestResult {
     let (_allocation, source) = device::weight(stream, values, &[values.len()])?;
 
     // SAFETY: the destination lies inside the buffer, which the state owns, and the source the
@@ -305,7 +305,7 @@ fn counting(from: usize, count: usize) -> Vec<f32> {
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_keep_and_a_restore_move_a_windows_history_and_leave_its_draft_rows() -> Outcome {
+fn a_keep_and_a_restore_move_a_windows_history_and_leave_its_draft_rows() -> TestResult {
     let stream = Stream::new(DEVICE)?;
     let cache_config = drafting_cache()?;
     let cache = KvCacheMemory::open(cache_config.clone(), (DEVICE, &[]), &LocalStorage, &stream)?;
@@ -338,7 +338,7 @@ fn a_keep_and_a_restore_move_a_windows_history_and_leave_its_draft_rows() -> Out
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_switch_moves_each_slots_standing_state_into_the_other_drafts_and_back() -> Outcome {
+fn a_switch_moves_each_slots_standing_state_into_the_other_drafts_and_back() -> TestResult {
     let stream = Stream::new(DEVICE)?;
     let cache_config = drafting_cache()?;
     let mut allocator = allocator()?;

@@ -260,7 +260,7 @@ impl crate::api::events::Stats for Unrecorded {
 
     fn abandoned(&mut self) {}
 
-    fn handed_over(&mut self) {}
+    fn adopted(&mut self) {}
 }
 
 /// Wire chat messages and requests for the tests that render or lower chat:

@@ -68,7 +68,7 @@ pub const LOAD_ENTRY: &str = "uniserve_load";
 
 /// Loads the module a compile job published in `directory` on `device`: a cubin with the launch
 /// metadata written beside it (`module.cubin`, `metadata.json`), or a native library
-/// (`module.so`) with its [`LAUNCH_ENTRY`], handed its directory through its [`LOAD_ENTRY`] when it
+/// (`module.so`) with its [`LAUNCH_ENTRY`], passed its directory through its [`LOAD_ENTRY`] when it
 /// exports one.
 ///
 /// # Errors
@@ -255,10 +255,10 @@ pub fn launch(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> R
             for (position, argument) in arguments.iter().enumerate() {
                 // The module's own signature names each position; the packed words are then held
                 // to it, type by type.
-                let name = metadata
-                    .signature
-                    .get(position)
-                    .map_or_else(|| format!("argument {position}"), |parameter| parameter.name.clone());
+                let name = metadata.signature.get(position).map_or_else(
+                    || format!("argument {position}"),
+                    |parameter| parameter.name.clone(),
+                );
                 match argument {
                     Arg::Read(operand) | Arg::Write(operand) => packed.view(name, operand),
                     Arg::Pointer(pointer) => packed.pointer(name, *pointer),

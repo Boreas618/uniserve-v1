@@ -1,7 +1,7 @@
 //! A chat completion's response body, driven one engine event at a time so
 //! that an exec can take it over.
 //!
-//! A handed-over response cannot be a generator, because a restart boundary
+//! An adopted response cannot be a generator, because a restart boundary
 //! is a place to stop: between two engine events, with every frame of the
 //! events consumed so far produced. [`GenerationRun`] therefore pushes: it
 //! takes one event from the request's engine stream, runs it through the
@@ -103,7 +103,7 @@ impl GenerationRun<ChatBodySink> {
     }
 }
 
-/// The output processor of a handed-over response, rebuilt from the parts of its state every
+/// The output processor of an adopted response, rebuilt from the parts of its state every
 /// chat response shares, each of which the state must state.
 fn resumed_output(
     processor: &Processor,
@@ -113,10 +113,10 @@ fn resumed_output(
     assembly: Option<&handoff::Assembly>,
     stats: Box<dyn Stats>,
 ) -> anyhow::Result<OutputProcessor> {
-    let lowering = lowering.context("a handed response states no lowering")?;
-    let decode = decode.context("a handed response states no decoder state")?;
-    let parsers = parsers.context("a handed response states no parser state")?;
-    let assembly = assembly.context("a handed response states no assembly")?;
+    let lowering = lowering.context("an adopted response states no lowering")?;
+    let decode = decode.context("an adopted response states no decoder state")?;
+    let parsers = parsers.context("an adopted response states no parser state")?;
+    let assembly = assembly.context("an adopted response states no assembly")?;
 
     OutputProcessor::resume(
         processor.tokenizer(),
@@ -144,7 +144,7 @@ pub trait ResponseSink: Send + 'static {
 
     /// The response's application state for the next image: the sink's own
     /// state with `output`'s and the position `events` reached; `None` when
-    /// the sink or a parser cannot be handed over at this boundary.
+    /// the sink or a parser cannot be passed on at this boundary.
     fn freeze(&self, output: &mut OutputProcessor, events: &dyn Events) -> Option<Application>;
 
     /// The frames this response writes when it fails, in the sink's own shape:
@@ -360,8 +360,8 @@ impl<S: ResponseSink> GenerationRun<S> {
     }
 }
 
-/// The request's identity in the engine that serves it, as a handed state
-/// carries it; empty once the request ended or was handed over.
+/// The request's identity in the engine that serves it, as an adopted state
+/// carries it; empty once the request ended or was passed on.
 fn engine_request_id(events: &dyn Events) -> String {
     events
         .engine_request_id()
@@ -438,7 +438,7 @@ impl<S: ResponseSink> Session for GenerationRun<S> {
     }
 
     fn detach(&mut self) {
-        self.output.handed_over();
+        self.output.adopted();
         self.events.hand_over();
     }
 
@@ -507,7 +507,7 @@ impl<M: AsRef<[u8]> + Send + Sync + 'static> VideoContentRun<M> {
         }
     }
 
-    /// The same body, going on at the byte `offset` the process that handed
+    /// The same body, going on at the byte `offset` the process that passed
     /// it over reached.
     pub fn resumed_at(mut self, offset: usize) -> Self {
         self.offset = offset.min(self.media.as_ref().as_ref().len());
@@ -837,12 +837,12 @@ mod tests {
         }
     }
 
-    /// The outcome of every request a daemon's store records, in the order they were recorded.
-    async fn recorded_outcomes(recorder: &crate::observation::record::Recorder) -> Vec<Value> {
+    /// The finish reason of every request a daemon's store records, in the order they were recorded.
+    async fn recorded_reasons(recorder: &crate::observation::record::Recorder) -> Vec<Value> {
         let rows = recorder
             .store()
             .query(
-                "SELECT fields['outcome'] AS outcome FROM events \
+                "SELECT fields['finish_reason'] AS finish_reason FROM events \
                  WHERE kind = 'request' ORDER BY time",
             )
             .await
@@ -850,12 +850,14 @@ mod tests {
             .json()
             .unwrap();
         let rows: Vec<Value> = serde_json::from_slice(&rows).unwrap();
-        rows.into_iter().map(|row| row["outcome"].clone()).collect()
+        rows.into_iter()
+            .map(|row| row["finish_reason"].clone())
+            .collect()
     }
 
     /// A request is counted once, by the daemon that ends it. A streamed response the next image
-    /// took over (`detach`) records nothing in the daemon that handed it over, and the
-    /// next's recorder of it counts it with the outcome it ends with there; a response
+    /// took over (`detach`) records nothing in the daemon that passed it on, and the
+    /// next's recorder of it counts it with the finish reason it ends with there; a response
     /// whose client left (`abort`) counts as an abort.
     #[tokio::test]
     async fn a_response_a_successor_took_over_is_counted_by_the_successor() {
@@ -895,15 +897,15 @@ mod tests {
         let (_, failed) = responded(&mut resumed).await;
         assert!(failed.is_none());
         drop(resumed);
-        assert_eq!(recorded_outcomes(&previous).await, Vec::<Value>::new());
-        assert_eq!(recorded_outcomes(&next).await, vec![Value::from("stop")]);
+        assert_eq!(recorded_reasons(&previous).await, Vec::<Value>::new());
+        assert_eq!(recorded_reasons(&next).await, vec![Value::from("stop")]);
 
         let mut left = stream(&previous, engine_events([text_token(b'a')]));
         first_frames(&mut left).await;
         left.abort();
         drop(left);
         assert_eq!(
-            recorded_outcomes(&previous).await,
+            recorded_reasons(&previous).await,
             vec![Value::from("abort")]
         );
     }
@@ -1105,7 +1107,7 @@ mod tests {
     /// next that resumes from it writes exactly the rest: no byte twice,
     /// none missing.
     #[test]
-    fn a_handed_over_video_body_writes_only_the_bytes_after_the_offset() {
+    fn an_adopted_video_body_writes_only_the_bytes_after_the_offset() {
         let media = artifact();
         let mut first = body(&media);
         let waker = futures::task::noop_waker();
@@ -1127,7 +1129,7 @@ mod tests {
         assert_eq!(written(&mut next), &media.as_slice()[first_frame..]);
     }
 
-    /// A body frozen at its last byte, and one handed over beyond it, write
+    /// A body frozen at its last byte, and one passed on beyond it, write
     /// nothing and end: the next image of a finished download does not repeat
     /// it.
     #[test]

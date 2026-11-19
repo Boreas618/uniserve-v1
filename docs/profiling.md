@@ -182,7 +182,7 @@ Every request has a timeline of its own: the stages it passes through in the dae
 | | `submit` | request | The hand-over to the engine, until the engine accepted it |
 | | `detokenize` | request | One engine event's tokens decoded and parsed |
 | | `assemble` | request | One event's outputs assembled into the response's chunks or document |
-| | `send` | request | One event's chunks handed to the connection |
+| | `send` | request | One event's chunks passed to the connection |
 | scheduler | `enqueue` | request | From the main process's receipt until its scheduler took it |
 | | `admit` | request | The admission: from its first round at the buffer pool until its last answer settled it |
 | | `schedule` | batch | The call of the schedule's `pick` in the step that formed the batch |

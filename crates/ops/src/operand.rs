@@ -23,7 +23,7 @@ use crate::{Error, Result, abi};
 /// A borrowed view of device memory: an address, an element type, extents and element strides.
 ///
 /// The address is the first element; a kernel indexes from it with the strides, so a view of a
-/// larger tensor needs no copy to be handed to an operator. Nothing here owns the memory: the
+/// larger tensor needs no copy to be passed to an operator. Nothing here owns the memory: the
 /// caller keeps it alive until the stream work reading it completes, including the replays of a
 /// captured graph.
 #[derive(Clone)]

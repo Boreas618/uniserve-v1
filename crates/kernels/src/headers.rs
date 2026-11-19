@@ -322,7 +322,7 @@ fn headers() -> Vec<Header> {
             committed!("uniserve_expert_exchange.h"),
             "../ops/src/moe/exchange.rs",
             "The structures of `expert_exchange`'s packages: the launch, the fused layer it may \
-             read, the transport's lifecycle and views, and the group channel they are handed",
+             read, the transport's lifecycle and views, and the group channel they are passed",
         )
         .structure::<moe::exchange::FusedLayer>("uniserve_fused_layer")
         .structure::<moe::exchange::Call>("uniserve_exchange_call")

@@ -63,7 +63,7 @@ pub async fn send(send: Send<'_>, request: &TaskRequest) -> Record {
         send.output_len,
     );
     record.base_url = send.base_url.to_owned();
-    let outcome = tokio::time::timeout(send.timeout, async {
+    let result = tokio::time::timeout(send.timeout, async {
         if request.video.is_some() {
             record.prompt_len = send.prompt_len;
             record.video_shape = request.video_shape;
@@ -77,7 +77,7 @@ pub async fn send(send: Send<'_>, request: &TaskRequest) -> Record {
         }
     })
     .await;
-    match outcome {
+    match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) => record.mark_transport_failure(send.clock, &error),
         Err(_) => {
@@ -231,7 +231,7 @@ async fn chat_stream(
     record.prompt_len = send.prompt_len;
     record.output_len = send.output_len;
     record.token_timing_available = false;
-    let mut outcome = sse::Outcome::default();
+    let mut status = sse::Status::default();
     let mut parser = sse::Parser::default();
     let mut lines = sse::Lines::default();
     let mut state = Fold::default();
@@ -248,28 +248,28 @@ async fn chat_stream(
         };
         for line in lines.push(&chunk) {
             if let Some(event) = parser.feed(&line) {
-                state.fold(&event, clock.now(), record, &mut outcome);
+                state.fold(&event, clock.now(), record, &mut status);
             }
         }
     }
     if let Some(line) = lines.finish()
         && let Some(event) = parser.feed(&line)
     {
-        state.fold(&event, clock.now(), record, &mut outcome);
+        state.fold(&event, clock.now(), record, &mut status);
     }
     if let Some(event) = parser.finish() {
-        state.fold(&event, clock.now(), record, &mut outcome);
+        state.fold(&event, clock.now(), record, &mut status);
     }
     record.close_at(state.last_event.unwrap_or_else(|| clock.now()));
     if let Some(error) = failure {
         record.mark_failure("transport_failure", Some(error.to_string()));
         return Ok(());
     }
-    match outcome.classify() {
+    match status.classify() {
         (true, _) => record.mark_success(),
         // An error event is the server's own statement of the failure, which
         // the record keeps beside its classifier.
-        (false, classifier) => record.mark_failure(classifier, outcome.error.clone()),
+        (false, classifier) => record.mark_failure(classifier, status.error.clone()),
     }
     // Images decode once timing is folded; a decode failure replaces the
     // stream's classification.
@@ -292,9 +292,9 @@ impl Fold {
         event: &sse::Event,
         time: f64,
         record: &mut Record,
-        outcome: &mut sse::Outcome,
+        status: &mut sse::Status,
     ) {
-        outcome.observe(event);
+        status.observe(event);
         self.last_event = Some(self.last_event.map_or(time, |last| last.max(time)));
         let payload = match event {
             sse::Event::Done => return,

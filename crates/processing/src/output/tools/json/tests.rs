@@ -203,7 +203,7 @@ fn text_that_ends_inside_a_call_is_malformed() {
 /// A successor's parser resumed from the state goes on where the handing parser stopped, at
 /// every point of a response, and publishes nothing twice.
 #[test]
-fn a_handed_over_parser_goes_on_where_it_stopped() {
+fn an_adopted_parser_goes_on_where_it_stopped() {
     let text = format!(
         "before {}\nafter",
         call("f", r#"{"a": [1, "x"], "b": {"c": true}}"#)

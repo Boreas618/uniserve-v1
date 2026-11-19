@@ -186,7 +186,7 @@ impl MainProcess {
 
     /// Admits one request with the media of its conditions: refused while the engine does not
     /// serve, when it does not convert or when its media do not match its conditions; routed,
-    /// accepted, and handed to its scheduler.
+    /// accepted, and passed to its scheduler.
     fn admit(&mut self, front: usize, request: wire::Request, media: Vec<Arc<MappedMedia>>) {
         let id = request.id;
         let named = request.scheduler;
@@ -557,7 +557,7 @@ impl MainProcess {
                 include_stop_token: false,
                 generated_token_ids: Vec::new(),
                 adapter: 0,
-                hand_off: false,
+                transfer: false,
                 lend: None,
             };
             // A deployment whose limits refuse the request a client could not submit either.

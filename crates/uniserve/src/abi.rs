@@ -226,7 +226,7 @@ pub(crate) mod guest {
         dispatch(entry, method, input, len)
     }
 
-    /// Takes a buffer the base allocated with [`uniserve_alloc`] and handed over packed.
+    /// Takes a buffer the base allocated with [`uniserve_alloc`] and passed on packed.
     pub(crate) fn take(packed: u64) -> Vec<u8> {
         let (pointer, len) = unpack(packed);
         let (pointer, len) = (pointer as usize, len as usize);
@@ -238,7 +238,7 @@ pub(crate) mod guest {
         }
 
         // SAFETY: the base wrote `len` bytes into a buffer `uniserve_alloc(len)` made, whose
-        // ownership it handed over; it is copied out and freed with its own layout.
+        // ownership it passed on; it is copied out and freed with its own layout.
         let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, len) }.to_vec();
         uniserve_free(pointer, len);
         bytes

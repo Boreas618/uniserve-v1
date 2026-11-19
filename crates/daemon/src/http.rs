@@ -1013,11 +1013,11 @@ mod tests {
         assert!(TcpStream::connect(&address).await.is_err());
     }
 
-    /// A deployment the previous image handed over answers the requests that waited in the
+    /// A deployment the previous image passed on answers the requests that waited in the
     /// listener's backlog across the exec: each request sent before the node runs is served by
     /// the deployment's routes, and none is answered that no deployment serves.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_handed_over_deployment_answers_the_requests_its_listener_held() {
+    async fn an_adopted_deployment_answers_the_requests_its_listener_held() {
         let engine = Arc::new(served_engine(crate::test_support::CHAT));
         let (listener, address) = loopback().await;
 

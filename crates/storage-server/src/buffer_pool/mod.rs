@@ -628,7 +628,7 @@ pub struct BufferPool {
     now: u64,
     /// The completions produced and not yet written to their queue pairs.
     completions: Vec<(QueueId, RequestId, Completion)>,
-    /// The tasks to start and the tasks to stop, not yet handed to the
+    /// The tasks to start and the tasks to stop, not yet passed to the
     /// Transfer Server or the connector.
     started: Vec<(QueueId, RequestId)>,
     stopped: Vec<(QueueId, RequestId)>,

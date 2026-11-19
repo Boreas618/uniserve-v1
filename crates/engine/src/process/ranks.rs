@@ -3138,7 +3138,7 @@ fn encoder_memory(
 ///    every rank copies with ([`open_media_memory`]). Two ranks on one device each open their
 ///    own;
 /// 2. the process's media memories are connected, so each rank reaches every other's product
-///    buffer and the parts, and they share their hand-offs;
+///    buffer and the parts, and they share their transfers;
 /// 3. each rank, on a thread of its own, builds its serving runners over its memory in their
 ///    regions of the graph pool, with their shadow regions, profiled again so their buckets can
 ///    be captured, and its media host over the process's one media pool and media runner.

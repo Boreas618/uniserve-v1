@@ -77,7 +77,7 @@ impl ModelRunner {
 
     /// Tokens one page of a causal language model's paged cache holds: the deployment's KV block
     /// size (`proto::config::KvCacheConfig::block_tokens`). The model reads it from the cache it is
-    /// handed (`nn::KvGroup::page_size`), and a block of the buffer pool's KV classes is one page
+    /// passed (`nn::KvGroup::page_size`), and a block of the buffer pool's KV classes is one page
     /// (`specs/buffer-pool.md` §6).
     pub(crate) fn page_tokens(&self) -> u32 {
         self.engine_config().kv_cache.block_tokens()

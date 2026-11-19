@@ -16,9 +16,9 @@ pub type Fields = serde_json::Map<String, serde_json::Value>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// A finished request: its arrival, prompt, prefix hit and output
-    /// lengths, time to first token, time per output token and status.
+    /// lengths, time to first token, time per output token and finish reason.
     Request,
-    /// The outcome of a configuration revision: its writer, changed
+    /// How a configuration revision ended: its writer, changed
     /// options, mode of taking effect, result and duration.
     Revision,
     /// An engine process starting or exiting.

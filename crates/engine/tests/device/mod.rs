@@ -19,7 +19,7 @@ use tensor::{DType, Tensor};
 pub(crate) const DEVICE: DeviceId = DeviceId(0);
 
 /// A failure of the bench itself: a missing device, a module that does not compile or load.
-pub(crate) type Outcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// The compile jobs of the device's modules.
 pub(crate) struct Kernels {
@@ -31,7 +31,7 @@ impl Kernels {
     /// The compile jobs of [`DEVICE`], over a cache of the build directory, with the built-in
     /// kernels made the process's base keyed for the device: every profile run after this names
     /// the modules the device compiles.
-    pub(crate) fn open() -> Outcome<Self> {
+    pub(crate) fn open() -> TestResult<Self> {
         let target = Target::arch(DEVICE.compute_capability()?)?;
         let name = DEVICE.name()?;
         let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -63,7 +63,7 @@ impl Kernels {
         &mut self,
         number: u64,
         keys: &BTreeSet<(&'static str, String)>,
-    ) -> Outcome<Arc<Generation>> {
+    ) -> TestResult<Arc<Generation>> {
         // A launch entry is the path the call resolved to, its kernel's identity and the key of
         // every module its launch reached (`ops::call`).
         let mut wanted: BTreeSet<Key> = BTreeSet::new();
@@ -96,7 +96,7 @@ pub(crate) fn weight(
     stream: &Stream,
     values: &[f32],
     dims: &[usize],
-) -> Outcome<(DeviceAllocation, Tensor)> {
+) -> TestResult<(DeviceAllocation, Tensor)> {
     let bytes: Vec<u8> = values
         .iter()
         .flat_map(|value| value.to_ne_bytes())

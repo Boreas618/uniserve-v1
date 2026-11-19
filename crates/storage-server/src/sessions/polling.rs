@@ -22,7 +22,7 @@
 //!   of what it answers a client with at once ([`Thread::call`]): a session
 //!   opened or closed, an engine found gone, a task's progress and end, a
 //!   peer's holds, the pools' listing, and at an exec of the process the
-//!   freeze and the hand-off. The thread takes work at the start of each turn, and
+//!   freeze and the handoff. The thread takes work at the start of each turn, and
 //!   a send fires the thread's wake, which ends its sleep.
 //! - The thread sends notices ([`Thread::notices`]): a task to start, with
 //!   what it copies, and a task to stop. A notice wakes the main loop
@@ -53,7 +53,7 @@
 //! no `completed` word, so no work starts, while the tasks run to their end
 //! and their completions are written. Once no task is outstanding the
 //! thread's whole state, every pool's image with its queue pairs, passes to
-//! the process's next image ([`Pools::hand_off`], [`Thread::start`]); the
+//! the process's next image ([`Pools::hand_over`], [`Thread::start`]); the
 //! queue pairs keep their indices, and requests submitted meanwhile wait in
 //! the rings.
 
@@ -158,7 +158,7 @@ pub(crate) struct Thread {
 
 impl Thread {
     /// Starts the thread: with no pool, or going on with the state a
-    /// predecessor handed over (`image`, the bytes of [`Pools::hand_off`] in
+    /// predecessor passed on (`image`, the bytes of [`Pools::hand_over`] in
     /// this build's image format, with the queue pairs' descriptors in its
     /// order). `limits` is how long a transfer and a put to the remote store
     /// may take, in nanoseconds.
@@ -166,7 +166,7 @@ impl Thread {
     /// # Errors
     ///
     /// Fails when the pipe or the thread cannot be made, or the state
-    /// handed over cannot be made again.
+    /// passed on cannot be made again.
     pub(crate) fn start(
         limits: (u64, u64),
         image: Option<(Vec<u8>, Vec<OwnedFd>)>,
@@ -425,7 +425,7 @@ impl Watch {
         }
     }
 
-    /// The trace keeps a task the pool handed to whoever runs it.
+    /// The trace keeps a task the pool passed to whoever runs it.
     fn started(&mut self, deployment: &str, task: (QueueId, RequestId)) {
         if let Some(Err(error)) = self
             .trace
@@ -1200,7 +1200,7 @@ impl Pools {
     /// # Errors
     ///
     /// Fails when a pool cannot be written or a descriptor duplicated.
-    pub(crate) fn hand_off(&mut self) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
+    pub(crate) fn hand_over(&mut self) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
         self.frozen = true;
         // The completions the pools produced go into the queue pairs'
         // pending records, which travel in order, and the traces keep them.
@@ -1237,7 +1237,7 @@ impl Pools {
         Ok((bytes, descriptors))
     }
 
-    /// The pools a predecessor handed over in this build's image format,
+    /// The pools a predecessor passed on in this build's image format,
     /// each checked, with their queue pairs, which go on from the indices
     /// the predecessor published.
     fn resume(
@@ -1252,7 +1252,7 @@ impl Pools {
         for (deployment, mut pool, next, queues) in handoff.deployments {
             pool.check().map_err(|inconsistency| {
                 io::Error::other(format!(
-                    "the buffer pool of {deployment} handed over is inconsistent: {inconsistency}"
+                    "the buffer pool of {deployment} passed on is inconsistent: {inconsistency}"
                 ))
             })?;
             // The settings the server serves with after the exec bound the tasks that start from
@@ -1264,13 +1264,13 @@ impl Pools {
             hosted.pool = pool;
             hosted.next = next;
             for queue in queues {
-                let handed = QueueDescriptors::take(&mut descriptors).ok_or_else(|| {
+                let descriptors_of_queue = QueueDescriptors::take(&mut descriptors).ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "a queue pair's descriptors are missing",
                     )
                 })?;
-                let pair = QueuePair::open(handed, false).map_err(io::Error::other)?;
+                let pair = QueuePair::open(descriptors_of_queue, false).map_err(io::Error::other)?;
                 hosted.queues.insert(
                     queue.queue,
                     Queue {

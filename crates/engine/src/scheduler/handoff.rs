@@ -4,7 +4,7 @@
 //! computes a request's prompt and which generates its tokens is the deployment's schedule's
 //! decision on the leader's request path, which names both in the request's route.
 //!
-//! - **The prefill side.** A request that hands off ([`proto::request::GenerationRequest::hand_off`]) runs as any
+//! - **The prefill side.** A request that transfers ([`proto::request::GenerationRequest::transfer`]) runs as any
 //!   other until its prompt is computed and its first token sampled. Once no call of it is in
 //!   flight it lends its owner's
 //!   blocks (`Lend`), which the workers stamp as they stamp a `Detach`, and once the lend took
@@ -28,42 +28,42 @@ use super::request::RequestStatus;
 use super::{Output, Scheduler};
 
 impl Scheduler {
-    /// Whether running request `id` lends its KV now: it hands off, its prompt is computed and a
+    /// Whether running request `id` lends its KV now: it transfers, its prompt is computed and a
     /// token sampled after it, it has not ended, and no call of it is in flight.
-    pub(super) fn hands_off(&self, id: RequestId) -> bool {
+    pub(super) fn transfers(&self, id: RequestId) -> bool {
         let Some(request) = self.requests.get(&id) else {
             return false;
         };
         request.status == RequestStatus::Running
             && request.terminal.is_none()
-            && request.generation().is_some_and(|input| input.hand_off)
+            && request.generation().is_some_and(|input| input.transfer)
             && request.num_computed_tokens >= request.num_prompt_tokens
             && request.token_ids.len() as u32 > request.num_prompt_tokens
             && request.idle()
     }
 
-    /// Lends the KV of every running request that hands off now ([`Self::hands_off`]): called
+    /// Lends the KV of every running request that transfers now ([`Self::transfers`]): called
     /// once per pass of the loop.
     pub(super) fn start_handoffs(&mut self) {
         let due: Vec<RequestId> = self
             .running
             .iter()
             .copied()
-            .filter(|&id| self.hands_off(id))
+            .filter(|&id| self.transfers(id))
             .collect();
         for id in due {
-            self.hand_off(id);
+            self.transfer(id);
         }
     }
 
     /// Lends request `id`'s KV: its owner's `Lend`, stamped by the groups whose device block
     /// tables hold its entries. The request waits out of every batch until the lend's answer.
-    pub(super) fn hand_off(&mut self, id: RequestId) {
+    pub(super) fn transfer(&mut self, id: RequestId) {
         let Some(request) = self.requests.get(&id) else {
             return;
         };
         let Some(owner) = kv::kv_owner(request) else {
-            return self.finish(id, handed(None));
+            return self.finish(id, migratable(None));
         };
         let lease = u64::try_from(self.config.lease.as_nanos()).unwrap_or(u64::MAX);
         if let Some(request) = self.requests.get_mut(&id) {
@@ -102,7 +102,7 @@ impl Scheduler {
             tokens,
             stored,
         };
-        self.finish(id, handed(Some(lend)));
+        self.finish(id, migratable(Some(lend)));
     }
 
     /// The leading full pages of request `id`'s prompt that `cache` holds in the remote store:
@@ -184,8 +184,8 @@ impl Scheduler {
     }
 }
 
-/// The terminal of a request that hands off, with the lend its continuation imports.
-fn handed(lend: Option<Lend>) -> Event {
+/// The terminal of a request that transfers, with the lend its continuation imports.
+fn migratable(lend: Option<Lend>) -> Event {
     Event::Migratable {
         cause: MigrationCause::Handoff,
         denoised_steps: 0,

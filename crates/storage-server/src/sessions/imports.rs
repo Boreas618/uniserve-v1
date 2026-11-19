@@ -12,7 +12,7 @@
 //!   whose Transfer Server WRITEs them into this host's units, which it reaches at the address
 //!   the connection leaves this host from.
 //!
-//! Every import ends its lend once its task ended, whatever its outcome: a lend of this host by
+//! Every import ends its lend once its task ended, whatever its result: a lend of this host by
 //! the pool ([`crate::buffer_pool::BufferPool::give_back`]), one of another host by the
 //! helper's return.
 

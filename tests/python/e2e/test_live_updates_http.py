@@ -411,7 +411,9 @@ def _engine_pids(server: Server) -> set[int]:
 
 def _failed_requests(server: Server) -> float:
     """The requests that ended in an error so far."""
-    return admin.counter(server, "uniserve_requests_total", outcome="error")
+    return admin.counter(
+        server, "uniserve_requests_total", finish_reason="error"
+    )
 
 
 def _flush(server: Server) -> None:
@@ -568,7 +570,7 @@ def test_a_serving_deployment_answers_its_admin_api(deployments: Deployments):
 #: The streams a hot restart hands over: three counts of different lengths,
 #: so their event boundaries fall at different points of the response, and
 #: the number each stream must carry with no gap and no repetition.
-HANDED_STREAMS = (200, 500, 900)
+ADOPTED_STREAMS = (200, 500, 900)
 
 #: The count a restart hands over with a stop string, and the number whose
 #: text stops it: the engine holds a request with stop strings for the
@@ -632,7 +634,7 @@ def _restart_while_streaming(
     # boundaries fall at different events of different requests.
     streams = [
         _count(server.base_url, name, _counting_to(last))
-        for last in HANDED_STREAMS
+        for last in ADOPTED_STREAMS
     ]
     # One more, which a stop string ends after the restart.
     stopped = Stream(
@@ -665,7 +667,7 @@ def _restart_while_streaming(
             "a new request after the restart answered an empty completion"
         )
     for index, (stream, last) in enumerate(
-        zip(streams, HANDED_STREAMS, strict=True)
+        zip(streams, ADOPTED_STREAMS, strict=True)
     ):
         stream.join()
         assert stream.error is None, f"stream {index} failed: {stream.error!r}"

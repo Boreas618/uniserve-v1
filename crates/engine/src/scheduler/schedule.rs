@@ -1765,7 +1765,7 @@ mod tests {
             include_stop_token: false,
             generated_token_ids: Vec::new(),
             adapter: 0,
-            hand_off: false,
+            transfer: false,
             lend: None,
         }
     }
@@ -2156,7 +2156,7 @@ mod tests {
         assert!(bench.scheduler.schedule().is_empty());
     }
 
-    /// Request 1's `Load` of one block on group A, answered `Copy`, which the scheduler handed to
+    /// Request 1's `Load` of one block on group A, answered `Copy`, which the scheduler passed to
     /// group A's workers; groups A and B serve prefills and decodes under the packaged policy.
     /// Returns the number of the `Load`.
     fn copying() -> (Bench, runtime::RequestId) {

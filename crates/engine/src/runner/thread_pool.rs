@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 
-use crate::worker::completion::{Completion, Outcome, Waker};
+use crate::worker::completion::{Completion, Status, Waker};
 use crate::worker::{Error, Result};
 use service::lock;
 
@@ -55,7 +55,7 @@ pub(crate) struct HostTask<A: HostAction> {
 
 impl<A: HostAction> HostTask<A> {
     /// Waits for the task's result.
-    pub(crate) fn wait(&self) -> Outcome<Arc<A::Output>> {
+    pub(crate) fn wait(&self) -> Status<Arc<A::Output>> {
         self.completion.wait()
     }
 
@@ -316,7 +316,7 @@ mod tests {
 
         let task = pool.submit(Counted::new(&runs))?;
         match task.wait() {
-            Outcome::Success(count) => assert_eq!(*count, 1),
+            Status::Success(count) => assert_eq!(*count, 1),
             other => panic!("the task did not succeed: {other:?}"),
         }
 
@@ -339,11 +339,11 @@ mod tests {
         ));
 
         gate.wait();
-        assert!(matches!(running.wait(), Outcome::Success(_)));
-        assert!(matches!(queued.wait(), Outcome::Success(_)));
+        assert!(matches!(running.wait(), Status::Success(_)));
+        assert!(matches!(queued.wait(), Status::Success(_)));
         // The capacity goes back before the result is observable.
         let admitted = pool.submit(Counted::new(&runs))?;
-        assert!(matches!(admitted.wait(), Outcome::Success(_)));
+        assert!(matches!(admitted.wait(), Status::Success(_)));
         assert_eq!(runs.load(Ordering::SeqCst), 3);
         Ok(())
     }
@@ -365,8 +365,8 @@ mod tests {
         pool.abort();
 
         gate.wait();
-        assert!(matches!(running.wait(), Outcome::Success(_)));
-        assert!(matches!(queued.wait(), Outcome::Cancelled));
+        assert!(matches!(running.wait(), Status::Success(_)));
+        assert!(matches!(queued.wait(), Status::Cancelled));
         assert_eq!(runs.load(Ordering::SeqCst), 1, "the queued task never ran");
         Ok(())
     }
@@ -390,7 +390,7 @@ mod tests {
         woken
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the waker fires when the task ends");
-        assert!(matches!(task.wait(), Outcome::Success(_)));
+        assert!(matches!(task.wait(), Status::Success(_)));
 
         task.on_settled(&wake);
         assert!(woken.try_recv().is_ok());
@@ -426,7 +426,7 @@ mod tests {
             input,
             ..Counted::new(&runs)
         })?;
-        assert!(matches!(task.wait(), Outcome::Success(_)));
+        assert!(matches!(task.wait(), Status::Success(_)));
         assert!(held.upgrade().is_none());
         Ok(())
     }

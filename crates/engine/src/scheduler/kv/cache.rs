@@ -1018,7 +1018,7 @@ pub(crate) fn stamped_groups(after: &runtime::Stamps) -> Groups {
 /// for which the answer to its `Finish` speaks; a `Load` answered `Loaded` itself narrowed to no
 /// key, since no leading key had a host copy the owner could not pin instead, so nothing was
 /// copied and no entry was given (BP §11); any other request as it was written. The executor is
-/// handed the request as it was written, which its completion answers (SD §2.1
+/// passed the request as it was written, which its completion answers (SD §2.1
 /// `Executor::map`).
 pub(crate) fn covered(request: &runtime::Request, completion: &Completion) -> runtime::Request {
     let mut narrowed = request.clone();

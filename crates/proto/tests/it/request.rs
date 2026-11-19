@@ -81,7 +81,7 @@ fn generation() -> GenerationRequest {
         include_stop_token: true,
         generated_token_ids: vec![40, 41, 42],
         adapter: 0,
-        hand_off: true,
+        transfer: true,
         lend: Some(proto::request::Lend {
             endpoint: None,
             session: 1,

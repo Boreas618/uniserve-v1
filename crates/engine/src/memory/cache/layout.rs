@@ -158,7 +158,7 @@ impl CacheLayout {
     /// How this rank lays its part of a unit out, as it states it to the Storage Server with its
     /// runs (`storage::protocol::UnitLayout`): the attention groups, each the class of its index
     /// in the session's layout, which a handoff between replicas reshards by their heads. The
-    /// draft and the state groups are not handed off: a decode replica refills the one and the
+    /// draft and the state groups are not transferred: a decode replica refills the one and the
     /// other lies in the state region.
     pub(crate) fn unit_layout(&self) -> ::storage::protocol::UnitLayout {
         let classes = self

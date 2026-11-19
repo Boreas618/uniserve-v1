@@ -87,7 +87,7 @@
 //! Each copy a batch starts is run by a runner whose memory holds both runs of each of its pairs
 //! ([`Runner::maps`]), whichever runner serves the batch: the batch's own when it does, otherwise
 //! the first that does (`crate::runner`, "Which runner runs a copy"). The batch ends with the
-//! copies: once its runner returned, the worker waits for the copies of every runner it handed
+//! copies: once its runner returned, the worker waits for the copies of every runner it passed
 //! some to ([`Runner::wait_copies`]) before it applies their `Finish`. A copy is reported run
 //! when its runner issued it, and failed when the runner refused it or no runner maps it.
 //!
@@ -182,7 +182,7 @@ use storage::runtime::{Completion, GroupId, Request, RequestId};
 
 use crate::batch::{Batch, BatchId, BatchOutput, Phase, Variant};
 
-use self::completion::{Outcome, Submission, Waker, add_stamp};
+use self::completion::{Status, Submission, Waker, add_stamp};
 
 /// The fault of a worker's device: settled once, failed with the sticky error the worker found on
 /// its context, and never otherwise. Its subscribers are told when it settles.
@@ -200,7 +200,7 @@ use crate::runner::{GraphOptions, Runner};
 use self::capture::{Capturer, Key, Readiness, Work};
 
 /// The copies one batch started: the request of each, in the order they were queued, with
-/// whether it was issued; and the runners, by index, that were handed copies, whose copies the
+/// whether it was issued; and the runners, by index, that were passed copies, whose copies the
 /// batch's end waits for.
 type Started = (Vec<(RequestId, bool)>, Vec<usize>);
 
@@ -312,7 +312,7 @@ pub(crate) enum Job {
     Captured {
         generation: u64,
         key: Key,
-        outcome: Result<Option<Graph>>,
+        result: Result<Option<Graph>>,
     },
     /// Switch these buckets to the prepared generation of this number ahead of the others.
     SwitchBuckets(u64, Vec<Key>),
@@ -788,8 +788,8 @@ impl Worker {
     ///
     /// Once the queue is closed.
     pub(crate) fn warm_up(&self) -> Result<Submission> {
-        let handed = self.queue.submit(Job::Capture)?;
-        Ok(self.readiness.wait(self.first, None).joined(vec![handed]))
+        let capture = self.queue.submit(Job::Capture)?;
+        Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
     }
 
     /// Submits the preparation of generation `next` ([`Job::Prepare`]): it begins on every
@@ -874,7 +874,7 @@ impl Worker {
             .collect()
     }
 
-    /// A submission that completes once the outcome of every bucket of `keys` (every bucket the
+    /// A submission that completes once the result of every bucket of `keys` (every bucket the
     /// generation examines, when `keys` is `None`) is installed for generation `number`, and
     /// fails once a capture of the generation failed or the generation was rolled back. A key
     /// of a bucket this worker holds no graph of is ready.
@@ -912,7 +912,7 @@ impl Worker {
         self.readiness.order(number)
     }
 
-    /// Submits the switch of `keys`, buckets whose outcome is installed for the prepared
+    /// Submits the switch of `keys`, buckets whose result is installed for the prepared
     /// generation `number`, to that generation ahead of the others: it takes effect between the
     /// batches submitted before and after it.
     ///
@@ -1020,9 +1020,9 @@ impl Worker {
 
     /// The sticky error the worker found on its device's context, once it found one.
     pub(crate) fn fault(&self) -> Option<platform::Error> {
-        match self.fault.outcome()? {
-            Outcome::Failed(error) => Some(error.as_ref().clone()),
-            Outcome::Success(()) | Outcome::Cancelled => None,
+        match self.fault.status()? {
+            Status::Failed(error) => Some(error.as_ref().clone()),
+            Status::Success(()) | Status::Cancelled => None,
         }
     }
 
@@ -1093,11 +1093,11 @@ impl std::fmt::Debug for Worker {
 /// The value a job sent through `receiver`, once `submission` completed.
 fn returned<T>(submission: &Submission, receiver: &Receiver<T>) -> Result<T> {
     match submission.wait() {
-        Outcome::Success(_) => receiver
+        Status::Success(_) => receiver
             .recv()
             .map_err(|_| Error::State("the worker's job completed without its value")),
-        Outcome::Failed(fault) => Err(Error::Shared(fault)),
-        Outcome::Cancelled => Err(Error::State("the worker closed before it ran the job")),
+        Status::Failed(fault) => Err(Error::Shared(fault)),
+        Status::Cancelled => Err(Error::State("the worker closed before it ran the job")),
     }
 }
 
@@ -1120,7 +1120,7 @@ struct Thread {
     capturer: Capturer,
     /// What the capture thread made ready, as the worker installs it.
     readiness: Arc<Readiness>,
-    /// The flag of each generation handed to the capture thread, which a rollback sets so the
+    /// The flag of each generation passed to the capture thread, which a rollback sets so the
     /// thread examines no further bucket of it.
     cancelled: BTreeMap<u64, Arc<std::sync::atomic::AtomicBool>>,
     counters: Arc<Counters>,
@@ -1459,9 +1459,9 @@ impl Thread {
             Job::Captured {
                 generation,
                 key,
-                outcome,
+                result,
             } => {
-                self.captured(generation, key, outcome)?;
+                self.captured(generation, key, result)?;
                 Ok(done)
             }
             Job::SwitchBuckets(number, keys) => {
@@ -1746,7 +1746,7 @@ impl Thread {
     /// Starts, for the batch runner `index` runs next, the oldest copies no batch has started
     /// that the batch's copy budget `budget` admits, each on the runner whose memory holds it
     /// ([`Thread::copier`]). Returns the copies with whether each was issued, and the runners
-    /// that were handed some: a copy its runner cannot issue, or that no runner maps, is
+    /// that were passed some: a copy its runner cannot issue, or that no runner maps, is
     /// reported failed, and the batch still runs.
     fn start_copies(&mut self, index: usize, budget: u64) -> Started {
         // The queue's order and each copy's bytes over the group are the same on every rank, so
@@ -1759,7 +1759,7 @@ impl Thread {
         // Each copy's request, its runner, and whether a runner can run it. A copy without runs
         // lies in other ranks' memory and asks nothing of this rank.
         let mut routes = Vec::with_capacity(copies.len());
-        let mut handed: BTreeMap<usize, Vec<BlockCopy>> = BTreeMap::new();
+        let mut given: BTreeMap<usize, Vec<BlockCopy>> = BTreeMap::new();
         for copy in copies {
             let request = copy.request;
             if copy.runs.is_empty() {
@@ -1775,7 +1775,7 @@ impl Thread {
             match self.copier(index, &regions) {
                 Some(runner) => {
                     routes.push((request, Some(runner), true));
-                    handed.entry(runner).or_default().push(copy);
+                    given.entry(runner).or_default().push(copy);
                 }
                 None => {
                     tracing::error!(
@@ -1792,7 +1792,7 @@ impl Thread {
 
         // Each runner issues its copies in one call, in the order they were queued.
         let mut issued = BTreeMap::new();
-        for (&runner, copies) in &handed {
+        for (&runner, copies) in &given {
             let result = self.runners[runner].copy(copies);
             if let Err(error) = &result {
                 tracing::warn!(
@@ -1800,7 +1800,7 @@ impl Thread {
                     runner,
                     %error,
                     copies = copies.len(),
-                    "the copies a runner was handed were not issued and are reported failed"
+                    "the copies a runner was passed were not issued and are reported failed"
                 );
             }
             issued.insert(runner, result.is_ok());
@@ -1813,7 +1813,7 @@ impl Thread {
                 (request, ok)
             })
             .collect();
-        (started, handed.into_keys().collect())
+        (started, given.into_keys().collect())
     }
 
     /// The runner that runs a copy whose runs lie in `regions`, those of both runs of each of its
@@ -1918,7 +1918,7 @@ impl Thread {
         }
 
         self.queue.note(format!(
-            "warming up: {} buckets handed to the capture thread",
+            "warming up: {} buckets passed to the capture thread",
             buckets.len()
         ));
         self.hand(kernels, None, buckets, (capture::Instances::new(), false))
@@ -1941,7 +1941,7 @@ impl Thread {
         let mut instances = capture::Instances::new();
         for index in 0..self.runners.len() {
             let prepared = self.prepare_runner(index, next, reshape);
-            let (handed, shaped) = match prepared {
+            let (sent, shaped) = match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     for earlier in &mut self.runners[..=index] {
@@ -1959,7 +1959,7 @@ impl Thread {
                     return Err(error);
                 }
             };
-            buckets.extend(handed);
+            buckets.extend(sent);
             if let Some(shaped) = shaped {
                 instances.insert(index, shaped);
             }
@@ -1988,7 +1988,7 @@ impl Thread {
             generation = number,
             buckets = buckets.len(),
             reshaped = instances.len(),
-            "a generation's buckets were handed to the capture thread"
+            "a generation's buckets were passed to the capture thread"
         );
         let recapture = reshape.is_some_and(|reshape| reshape.recapture);
         self.hand(
@@ -2037,11 +2037,11 @@ impl Thread {
         if !shaped {
             let order = runner.graphs().prepare(&**runner, Arc::clone(next))?;
             let graphs = runner.graphs();
-            let handed = order
+            let sent = order
                 .into_iter()
                 .map(|bucket| ((index, bucket), graphs.launch_table(&bucket)))
                 .collect();
-            return Ok((handed, None));
+            return Ok((sent, None));
         }
 
         // The serving graphs compare the generation's kernels with their own in paired
@@ -2052,12 +2052,12 @@ impl Thread {
             .ok_or(Error::State("a runner that reshaped holds no shape"))?;
         let capture = runner.reshaped_capturer(graphs.beside()?)?;
         let rehearsal = runner.reshaped_capturer(graphs.rehearsal()?)?;
-        let handed = capture
+        let sent = capture
             .buckets()
             .into_iter()
             .map(|bucket| ((index, bucket), None))
             .collect();
-        Ok((handed, Some((capture, rehearsal))))
+        Ok((sent, Some((capture, rehearsal))))
     }
 
     /// Hands `buckets` of generation `kernels` to the capture thread, beside `serving`, and
@@ -2086,9 +2086,9 @@ impl Thread {
     }
 
     /// Installs what the capture thread made of `key` for generation `number`, and states the
-    /// bucket ready. A failed capture fails the generation's readiness; an outcome of a
+    /// bucket ready. A failed capture fails the generation's readiness; a result of a
     /// generation rolled back meanwhile is dropped.
-    fn captured(&mut self, number: u64, key: Key, outcome: Result<Option<Graph>>) -> Result<()> {
+    fn captured(&mut self, number: u64, key: Key, result: Result<Option<Graph>>) -> Result<()> {
         let (index, bucket) = key;
         let rolled_back = self
             .cancelled
@@ -2098,7 +2098,7 @@ impl Thread {
             return Ok(());
         }
 
-        let installed = outcome.and_then(|graph| {
+        let installed = result.and_then(|graph| {
             let runner = self.runners.get(index).ok_or_else(|| {
                 Error::Invariant(format!("the capture thread names runner {index}"))
             })?;
@@ -2321,7 +2321,7 @@ impl Thread {
             );
             let subscribers = self
                 .fault
-                .settle(Outcome::Failed(Arc::new(sticky.clone())))
+                .settle(Status::Failed(Arc::new(sticky.clone())))
                 .unwrap_or_default();
             self.sticky = Some(sticky);
             for wake in subscribers {

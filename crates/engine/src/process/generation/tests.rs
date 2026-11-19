@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::worker::completion::Outcome;
+use crate::worker::completion::Status;
 
 use super::{commit, rollback, switch};
 use crate::process::operations::ask;
@@ -35,7 +35,7 @@ fn prepares(node: &Node, generation: u64) -> bool {
                 None,
             )
             .unwrap();
-        matches!(submission.wait_timeout(LONG), Some(Outcome::Success(_)))
+        matches!(submission.wait_timeout(LONG), Some(Status::Success(_)))
     })
 }
 
@@ -47,7 +47,7 @@ fn holds_one(node: &Node) -> bool {
         let rolled = worker.rollback(99).unwrap();
         assert!(matches!(
             rolled.wait_timeout(LONG),
-            Some(Outcome::Success(_))
+            Some(Status::Success(_))
         ));
     }
     steady

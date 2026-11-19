@@ -527,7 +527,7 @@ pub(crate) mod tests {
 
     /// The time of the stream registered as `name` that [`take`] reports once
     /// every record of the work that completed was delivered: the caller
-    /// synchronized the stream, and a forced flush returns after CUPTI handed
+    /// synchronized the stream, and a forced flush returns after CUPTI passed
     /// every buffer to the delivery callback.
     pub(crate) fn taken(name: &str) -> StreamTime {
         subscriber::flush(true);

@@ -23,7 +23,7 @@
 //! the record follows: a published token (`Event::TextToken`) commits every position before
 //! it, a step that commits prompt positions and publishes no token states them
 //! (`Event::Commit`), and an admission states what its hit found (`Event::Scheduled`). The
-//! engine that continues the request is handed the record and maps the blocks the buffer pool
+//! engine that continues the request is passed the record and maps the blocks the buffer pool
 //! keeps under its keys (the request's prefix and its previous life's private pages, which
 //! `CacheResume` names): it computes again only the positions below the record's that it
 //! finds no block for, and counts them (`uniserve_request_recomputed_tokens_total`). A record
@@ -90,7 +90,7 @@ pub struct Next {
 }
 
 /// Where a request goes: the replica that computes its prompt, and the replica
-/// that generates its tokens when that is another one, to which it is handed
+/// that generates its tokens when that is another one, to which it is passed
 /// off once its first token is sampled.
 #[derive(Clone)]
 pub struct Target {
@@ -136,7 +136,7 @@ impl Migrator {
         decode: Option<Next>,
     ) -> Result<(RequestEvents, Option<u32>), SubmitError> {
         if let Request::Generation(generation) = &mut request {
-            generation.hand_off = decode.is_some();
+            generation.transfer = decode.is_some();
         }
         if let Request::Diffusion(diffusion) = &mut request
             && diffusion.trajectory.id.is_none()
@@ -208,7 +208,7 @@ fn continuation(
             // A handoff's continuation imports what the prefill replica lent and hands
             // nothing off again; a later migration finds no lend, which its import ended.
             if cause == MigrationCause::Handoff {
-                request.hand_off = false;
+                request.transfer = false;
             }
             request.lend = migration.lend.clone();
             reach(request, provenance, num_computed_tokens);
@@ -351,7 +351,7 @@ impl Migrator {
     /// engine's stream `stream`, which goes on after the `consumed` events the previous
     /// consumer reached, with the request's `record` that image held. A request with its
     /// record migrates through this migrator's hold as one submitted here does; one without it
-    /// (an image that handed none over) ends with its engine.
+    /// (an image that passed none over) ends with its engine.
     pub(crate) fn take_over(
         &self,
         stream: EventStream,
@@ -740,7 +740,7 @@ mod tests {
             cache: Default::default(),
             generated_token_ids: Vec::new(),
             adapter: 0,
-            hand_off: false,
+            transfer: false,
             lend: None,
         }
     }
@@ -1272,7 +1272,7 @@ mod tests {
     /// The record of a request names its tokens, its seed and the position its contexts
     /// reached as its engine stated them: prompt positions a step committed without a token,
     /// then every position before each committed token. An engine lost after two tokens leaves
-    /// the record whole, and the engine that serves next is handed it: the prompt and both
+    /// the record whole, and the engine that serves next is passed it: the prompt and both
     /// tokens, the seed the request entered with, the previous life's pages and the position
     /// before its last token. A step's commit is the record's alone: the consumer reads the
     /// scheduling and the tokens.
@@ -1341,7 +1341,7 @@ mod tests {
 
     /// A request taken over with the record the image before an exec held migrates from it
     /// when its engine ends it, as a request submitted here does: the engine that serves next
-    /// is handed the record's tokens and those committed since, the pages its first life named
+    /// is passed the record's tokens and those committed since, the pages its first life named
     /// and the position reached.
     #[tokio::test]
     async fn a_request_taken_over_with_its_record_migrates_from_it() {
@@ -1401,8 +1401,8 @@ mod tests {
     }
 
     /// A request routed to a prefill replica and a decode replica is submitted to the first to
-    /// hand off; at its handoff it continues on the decode replica's scheduler with the lend and
-    /// the token the prefill replica generated, handing off no more, and its consumer reads one
+    /// transfer; at its handoff it continues on the decode replica's scheduler with the lend and
+    /// the token the prefill replica generated, transferring no more, and its consumer reads one
     /// stream to the finish. A handoff is the deployment's own move and counts against no limit.
     #[tokio::test]
     async fn a_handoff_continues_on_the_decode_replica_with_the_lend() {
@@ -1449,14 +1449,14 @@ mod tests {
         assert!(matches!(finished, Event::Finished { .. }), "{finished:?}");
         assert_eq!(tokens, b"abc".map(u32::from));
 
-        let Ok(Request::Generation(handed)) = first_engine.submitted.try_recv() else {
+        let Ok(Request::Generation(submitted)) = first_engine.submitted.try_recv() else {
             panic!("the prefill replica took no token request");
         };
-        assert!(handed.hand_off && handed.lend.is_none());
+        assert!(submitted.transfer && submitted.lend.is_none());
         let Ok(Request::Generation(continued)) = second_engine.submitted.try_recv() else {
             panic!("the decode replica took no token request");
         };
-        assert!(!continued.hand_off);
+        assert!(!continued.transfer);
         assert_eq!(continued.lend, Some(lend()));
         assert_eq!(continued.generated_token_ids, [u32::from(b'a')]);
     }

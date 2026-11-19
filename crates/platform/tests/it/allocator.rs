@@ -638,7 +638,7 @@ fn several_allocators_of_one_pool_book_one_ledger_through_an_adapter() {
     assert_eq!(ledger.total(), one.len() as u64 + two.len() as u64);
 }
 
-/// A buffer handed out before a suspension still names its block afterwards: the
+/// A buffer given out before a suspension still names its block afterwards: the
 /// pool released the block's storage, so exporting it is refused rather than
 /// naming a handle the driver has taken back, and once the restore has mapped
 /// new storage the same buffer exports that storage.
@@ -674,7 +674,7 @@ fn an_exported_block_follows_the_storage_a_restore_maps() {
 /// A block is given out read-write whatever its last holder asked the device
 /// for: the pool puts the access back when it hands the block on.
 ///
-/// A read-only block handed on would fault the next holder's first write, and a
+/// A read-only block passed on would fault the next holder's first write, and a
 /// device fault is a sticky error that kills the process rather than failing the
 /// call — so if the pool ever stops restoring the access, the fill below is what
 /// this test does to itself.

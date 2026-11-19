@@ -7,7 +7,7 @@
 //!   batch's work.
 //!
 //! A span is recorded only while a probe attached to its function (`crate::probes::attached`),
-//! and handed to the probe thread, so the step never waits for a probe. The request records a
+//! and passed to the probe thread, so the step never waits for a probe. The request records a
 //! span names state what the scheduler knows of each request.
 
 use registry::{Closed, Record};

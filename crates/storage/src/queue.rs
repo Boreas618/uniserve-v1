@@ -855,7 +855,7 @@ mod tests {
         assert!(pool.next_request(&mut taken).unwrap());
         assert!(pool.complete(b"done").unwrap());
 
-        // The buffer pool's end is handed to another holder.
+        // The buffer pool's end is passed to another holder.
         let mut successor = QueuePair::open(pool.duplicate().unwrap(), false).unwrap();
         drop(pool);
         assert!(successor.next_request(&mut taken).unwrap());

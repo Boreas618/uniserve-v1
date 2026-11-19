@@ -244,7 +244,7 @@ pub enum Change {
     /// The build configuration or the engines' build changed: a new epoch
     /// starts beside the serving one.
     Epoch,
-    /// The daemon's own options changed: the daemon is handed over to a
+    /// The daemon's own options changed: the daemon is passed on to a
     /// successor, whose own routing applies what else the change states.
     Host,
 }

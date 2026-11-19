@@ -121,7 +121,7 @@ impl NativeLibrary {
     /// without opening the object. The dynamic symbol table is read with the `object` crate's ELF
     /// reader, which bounds-checks every read against `bytes`. Anything it does not understand -
     /// another format, a table that runs off the end, a name that is not UTF-8 - is `None`, so a
-    /// caller diagnosing a fault cannot be handed a second one.
+    /// caller diagnosing a fault cannot be passed a second one.
     #[must_use]
     pub fn defined_functions(bytes: &[u8]) -> Option<Vec<String>> {
         let file = ElfFile64::<Endianness>::parse(bytes).ok()?;

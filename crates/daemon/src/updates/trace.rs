@@ -10,7 +10,7 @@
 //!   events of one wake, a commit, a rollback, a threshold that rolled the trial back, the trial's
 //!   beginning, a relaunch, an answer to a target's ask for room, a standby's promotion), sent the
 //!   outputs `O` in order (commands to engines, requests to nodes with whether the node refused
-//!   them, the epoch requests are routed to, the asks for room handed to the leader) and left the
+//!   them, the epoch requests are routed to, the asks for room passed to the leader) and left the
 //!   state `D` (the update in flight, the updates that ended, the marks, the epochs waiting to be
 //!   retired and the epoch records);
 //! - `{"input": I, "revisions": R}`: the deployment's revisions moved by `I` (a revision begun,

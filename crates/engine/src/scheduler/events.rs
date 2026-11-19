@@ -5,7 +5,7 @@
 //! The scheduler states what it knows of the cache, which is what the events state: the pages
 //! of the full-attention class its queue pair commits, as they enter and leave the device, the
 //! host tier and the remote store (`Cached::tiers`). Each page is offered with its tokens when
-//! its commit is handed to the executor ([`Events::offer`]), which is the one moment the
+//! its commit is passed to the executor ([`Events::offer`]), which is the one moment the
 //! scheduler holds both its key and its tokens; it is stored on a medium once the scheduler
 //! learns a copy of it there ([`Events::changed`]), and forgotten once its commit was answered
 //! without a copy ([`Events::settled`]) or its last copy left. A step's events leave as one
@@ -144,7 +144,7 @@ impl Events {
     }
 
     /// Offers the page of `key`, the block at `position` of a request's `tokens` in pages of
-    /// `block` tokens, whose commit is handed to the executor: `previous` is the key of the page
+    /// `block` tokens, whose commit is passed to the executor: `previous` is the key of the page
     /// before it, `isolation` the request's isolation key. It is tracked from now on, and stored
     /// once a copy of it is learned.
     pub(super) fn offer(

@@ -716,7 +716,7 @@ def artifact_includes(artifact: pathlib.Path) -> list[pathlib.Path]:
     # The vendor's launch code includes the artifact's headers under the
     # distribution's own path, so the export tree is linked where it looks for
     # it: the artifact is the build's input, not the module's, and never enters
-    # the directory a runner is handed.
+    # the directory a runner is passed.
     facade = artifact / "flashinfer/trtllm/batched_gemm"
     facade.mkdir(parents=True, exist_ok=True)
     target = facade / "trtllmGen_bmm_export"

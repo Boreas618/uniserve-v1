@@ -10,7 +10,7 @@
 //!   128, a block of 64, with the normalizer.
 //!
 //! Each module owns the whole host side of its launch — its tensor maps over the strided `[rows,
-//! heads, head_dim]` views, the shared-memory size, the cluster launch — and is handed
+//! heads, head_dim]` views, the shared-memory size, the cluster launch — and is passed
 //! [`SparseCall`]. A generation whose build names no GPU target (one that only keys a meta
 //! forward's modules) keys the tcgen05 module, the serving devices' architecture.
 

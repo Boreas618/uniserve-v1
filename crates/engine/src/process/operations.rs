@@ -545,8 +545,8 @@ fn prepared(preparations: &Receiver<Preparation>, generation: u64, bound: Durati
     let deadline = Instant::now() + bound;
     loop {
         match preparations.recv_deadline(deadline) {
-            Ok((ended, outcome)) if ended == generation => {
-                return outcome.map_err(|reason| {
+            Ok((ended, result)) if ended == generation => {
+                return result.map_err(|reason| {
                     anyhow!(
                         "this process's preparation of generation {generation} failed: {reason}"
                     )

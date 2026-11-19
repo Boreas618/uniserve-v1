@@ -84,10 +84,10 @@ enum Exits<'a> {
     /// the exit ends the wait, and so does its close, with which the daemon's service ends the
     /// processes the connection asked for.
     Owned(&'a mut Connection),
-    /// A control connection the previous image handed over: its report of the exit ends the wait.
-    /// Its close is the previous image's, whose accepted side was not handed over, and says
+    /// A control connection the previous image passed on: its report of the exit ends the wait.
+    /// Its close is the previous image's, whose accepted side was not passed on, and says
     /// nothing of the engine.
-    Handed(&'a mut Connection),
+    Passed(&'a mut Connection),
 }
 
 impl EngineControl {
@@ -121,7 +121,7 @@ impl EngineControl {
         Self::on(requests, processes, host, deployment)
     }
 
-    /// Goes on with the request socket the process's previous image handed over, its listening
+    /// Goes on with the request socket the process's previous image passed on, its listening
     /// `descriptor` at `address`, for engines as [`EngineControl::new`] states them: the engines
     /// the previous image told to dial again find it listening.
     ///
@@ -176,7 +176,7 @@ impl EngineControl {
 
     /// Takes no engine's connection any more: every wait for a dial in progress fails, and so
     /// does every later one, at once. The daemon closes its request socket when its deployment
-    /// ends, handed over to the next image or stopped: what any such wait served is gone, and one
+    /// ends, passed on to the next image or stopped: what any such wait served is gone, and one
     /// left waiting would hold its blocking thread, and so the daemon's exit, for good. The
     /// socket itself closes, and its file goes, with the last owner of this control. Repeated
     /// calls are harmless.
@@ -490,7 +490,7 @@ impl EngineControl {
         abandoned: Option<&Cancellation>,
     ) -> anyhow::Result<EngineClient> {
         self.next_engine.fetch_max(next_engine, Ordering::Relaxed);
-        let exits = control.as_mut().map_or(Exits::Unreported, Exits::Handed);
+        let exits = control.as_mut().map_or(Exits::Unreported, Exits::Passed);
         let (mut reader, mut writer, hello) = self.accept(engine, exits, abandoned)?;
         let version = welcome(&mut writer, &hello, engine)?;
         loop {
@@ -885,16 +885,16 @@ impl EngineControl {
                          before it dialled: the daemon's service ended the process with it"
                     );
                 }
-                Exits::Handed(control) => match still_serving(control) {
+                Exits::Passed(control) => match still_serving(control) {
                     Ok(true) => {}
-                    // The handover's own connection, whose accepted side was not handed over:
+                    // The handover's own connection, whose accepted side was not passed on:
                     // this end reads closed at the first look. Which peer ended is the whole
                     // content of the failure, and this one is the previous image - the engine may
                     // be serving perfectly well, and the dial below is what says so.
                     Ok(false) => {
                         tracing::info!(
                             engine,
-                            "the handed-over control connection closed; waiting for the engine \
+                            "the adopted control connection closed; waiting for the engine \
                              to dial this daemon's request socket"
                         );
                         exits = Exits::Unreported;
@@ -916,7 +916,7 @@ impl EngineControl {
                 self.closed.poll_fd(),
             ];
             descriptors.extend(abandoned.map(Cancellation::poll_fd));
-            if let Exits::Owned(control) | Exits::Handed(control) = &exits {
+            if let Exits::Owned(control) | Exits::Passed(control) = &exits {
                 descriptors.extend(control.poll_fds());
             }
             service::wait_ready(&mut descriptors, None)?;

@@ -1,7 +1,7 @@
 //! How an operation of the worker ended, the completion its waiters share, and the submission of
 //! a job to the workers.
 //!
-//! A host task of a [`ThreadPool`](crate::runner::thread_pool::ThreadPool) ends with an [`Outcome`]
+//! A host task of a [`ThreadPool`](crate::runner::thread_pool::ThreadPool) ends with a [`Status`]
 //! and is waited for through a [`Completion`]. A job submitted to a worker, or to every rank of a
 //! worker group, is waited for through a [`Submission`], which completes with what the job returns:
 //! the batch's output, and the requests the workers hand back for the buffer pool's submission
@@ -9,7 +9,7 @@
 //! a batch ran).
 //!
 //! Nothing here waits by polling: a waiter sleeps on a condition variable, and a [`Waker`] is
-//! called once an outcome lands.
+//! called once a status lands.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -31,7 +31,7 @@ pub(crate) type Fault = dyn std::error::Error + Send + Sync;
 /// not establish that the device stopped addressing it. `E` is the failure's type: the worker's
 /// own error for a host task, a [`Fault`] for a submission.
 #[derive(Debug)]
-pub enum Outcome<T = (), E: ?Sized = Error> {
+pub enum Status<T = (), E: ?Sized = Error> {
     /// The operation completed with its value.
     Success(T),
     /// The operation failed.
@@ -40,7 +40,7 @@ pub enum Outcome<T = (), E: ?Sized = Error> {
     Cancelled,
 }
 
-impl<T: Clone, E: ?Sized> Clone for Outcome<T, E> {
+impl<T: Clone, E: ?Sized> Clone for Status<T, E> {
     fn clone(&self) -> Self {
         match self {
             Self::Success(value) => Self::Success(value.clone()),
@@ -50,7 +50,7 @@ impl<T: Clone, E: ?Sized> Clone for Outcome<T, E> {
     }
 }
 
-/// One completion shared by an operation and its waiters: its outcome, recorded once, the
+/// One completion shared by an operation and its waiters: its status, recorded once, the
 /// waiters it wakes and the callbacks it returns for dispatch.
 ///
 /// `C` is the callback type (such as a [`Waker`]), `T` the operation's value and `E` its failure.
@@ -58,16 +58,16 @@ impl<T: Clone, E: ?Sized> Clone for Outcome<T, E> {
 /// its own lock.
 pub(crate) struct Completion<C, T = (), E: ?Sized = Error> {
     state: Mutex<CompletionState<C, T, E>>,
-    /// Signalled when the outcome lands, so a waiter sleeps instead of polling.
+    /// Signalled when the status lands, so a waiter sleeps instead of polling.
     ready: Condvar,
 }
 
 struct CompletionState<C, T, E: ?Sized> {
-    outcome: Option<Outcome<T, E>>,
+    status: Option<Status<T, E>>,
     callbacks: Vec<C>,
 }
 
-/// A completion that already has its outcome: the second outcome is not recorded.
+/// A completion that already has its status: the second status is not recorded.
 #[derive(Debug, thiserror::Error)]
 #[error("operation has already completed")]
 pub struct Settled;
@@ -76,7 +76,7 @@ impl<C, T, E: ?Sized> Default for Completion<C, T, E> {
     fn default() -> Self {
         Self {
             state: Mutex::new(CompletionState {
-                outcome: None,
+                status: None,
                 callbacks: Vec::new(),
             }),
             ready: Condvar::new(),
@@ -91,55 +91,55 @@ impl<C, T: Clone, E: ?Sized> Completion<C, T, E> {
         lock(&self.state)
     }
 
-    /// The outcome, once the operation ended.
-    pub(crate) fn outcome(&self) -> Option<Outcome<T, E>> {
-        self.state().outcome.clone()
+    /// The status, once the operation ended.
+    pub(crate) fn status(&self) -> Option<Status<T, E>> {
+        self.state().status.clone()
     }
 
-    /// Waits for the operation's outcome.
-    pub(crate) fn wait(&self) -> Outcome<T, E> {
+    /// Waits for the operation's status.
+    pub(crate) fn wait(&self) -> Status<T, E> {
         let mut state = self.state();
         loop {
-            if let Some(outcome) = &state.outcome {
-                return outcome.clone();
+            if let Some(status) = &state.status {
+                return status.clone();
             }
             state = service::wait(&self.ready, state);
         }
     }
 
-    /// Waits at most `timeout` for the outcome; `Duration::ZERO` is a look.
-    pub(crate) fn wait_timeout(&self, timeout: Duration) -> Option<Outcome<T, E>> {
+    /// Waits at most `timeout` for the status; `Duration::ZERO` is a look.
+    pub(crate) fn wait_timeout(&self, timeout: Duration) -> Option<Status<T, E>> {
         let deadline = Instant::now() + timeout;
         let mut state = self.state();
-        while state.outcome.is_none() {
+        while state.status.is_none() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return None;
             }
             state = service::wait_timeout(&self.ready, state, left).0;
         }
-        state.outcome.clone()
+        state.status.clone()
     }
 
     /// Registers a callback, or returns it for immediate dispatch when the operation ended.
     pub(crate) fn subscribe(&self, callback: C) -> Option<C> {
         let mut state = self.state();
-        if state.outcome.is_some() {
+        if state.status.is_some() {
             return Some(callback);
         }
         state.callbacks.push(callback);
         None
     }
 
-    /// Records `outcome` when the operation has none yet, wakes every waiter, and returns the
-    /// callbacks to run; `None` when an outcome was already recorded, which this one does not
+    /// Records `status` when the operation has none yet, wakes every waiter, and returns the
+    /// callbacks to run; `None` when a status was already recorded, which this one does not
     /// replace.
-    pub(crate) fn settle(&self, outcome: Outcome<T, E>) -> Option<Vec<C>> {
+    pub(crate) fn settle(&self, status: Status<T, E>) -> Option<Vec<C>> {
         let mut state = self.state();
-        if state.outcome.is_some() {
+        if state.status.is_some() {
             return None;
         }
-        state.outcome = Some(outcome);
+        state.status = Some(status);
         let callbacks = std::mem::take(&mut state.callbacks);
         drop(state);
         self.ready.notify_all();
@@ -150,12 +150,12 @@ impl<C, T: Clone, E: ?Sized> Completion<C, T, E> {
     /// to run. This does not stop its producer.
     pub(crate) fn cancel(&self) -> (bool, Vec<C>) {
         let mut state = self.state();
-        match state.outcome {
-            Some(Outcome::Cancelled) => return (true, Vec::new()),
+        match state.status {
+            Some(Status::Cancelled) => return (true, Vec::new()),
             Some(_) => return (false, Vec::new()),
             None => {}
         }
-        state.outcome = Some(Outcome::Cancelled);
+        state.status = Some(Status::Cancelled);
         let callbacks = std::mem::take(&mut state.callbacks);
         drop(state);
         self.ready.notify_all();
@@ -168,17 +168,17 @@ impl<C, T: Clone, E> Completion<C, T, E> {
     ///
     /// # Errors
     ///
-    /// [`Settled`] when the operation already has an outcome.
+    /// [`Settled`] when the operation already has a status.
     pub(crate) fn complete(&self, result: Result<T, E>) -> Result<Vec<C>, Settled> {
-        let outcome = match result {
-            Ok(value) => Outcome::Success(value),
-            Err(error) => Outcome::Failed(Arc::new(error)),
+        let status = match result {
+            Ok(value) => Status::Success(value),
+            Err(error) => Status::Failed(Arc::new(error)),
         };
-        self.settle(outcome).ok_or(Settled)
+        self.settle(status).ok_or(Settled)
     }
 }
 
-/// What a completion calls once its outcome lands
+/// What a completion calls once its status lands
 /// ([`HostTask::on_settled`](crate::runner::thread_pool::HostTask::on_settled)).
 ///
 /// It runs on the thread that completed the operation (a device's worker thread, a peer
@@ -207,7 +207,7 @@ pub struct Submission {
 /// The completion state of one submission, which the worker's queue or a peer link completes.
 #[derive(Default)]
 pub(crate) struct SubmissionState {
-    /// The submission's own outcome, which `Completion` records once and waits on.
+    /// The submission's own status, which `Completion` records once and waits on.
     completion: Completion<Waker, (BatchOutput, Vec<Request>), Fault>,
 }
 
@@ -229,32 +229,32 @@ impl Submission {
     /// This submission and the same job's on `peers`, the other ranks of its group, as one.
     ///
     /// The ranks of a group run one job together, so it has ended when every one of them ended.
-    /// The joined outcome is this submission's, with three exceptions: a peer's failure replaces
+    /// The joined status is this submission's, with three exceptions: a peer's failure replaces
     /// it, because a rank that failed leaves the others' output without its part; a call a peer
     /// that ran the batch answered as failed fails, because the rows a call advances may be
     /// shared among the ranks that run it (a decode round's shares, a video encode's units in
     /// each process); and the requests the ranks return are joined, one per request, each with
     /// its stamps joined (the largest stamp each group states, the group's stamp being the
     /// largest over its ranks) and, for a `Finish`, the copy failed when it failed on any rank.
-    /// Ranks that return different requests fail the joined outcome.
+    /// Ranks that return different requests fail the joined status.
     #[must_use]
     pub(crate) fn joined(mut self, peers: Vec<Submission>) -> Self {
         self.peers = peers;
         self
     }
 
-    /// Waits until the submission completed and returns its outcome.
-    pub(crate) fn wait(&self) -> Outcome<(BatchOutput, Vec<Request>), Fault> {
+    /// Waits until the submission completed and returns its status.
+    pub(crate) fn wait(&self) -> Status<(BatchOutput, Vec<Request>), Fault> {
         let own = self.state.completion.wait();
         let peers = self.peers.iter().map(Self::wait).collect();
-        joined_outcome(own, peers)
+        joined_status(own, peers)
     }
 
     /// Waits at most `timeout` for the submission's completion.
     pub fn wait_timeout(
         &self,
         timeout: Duration,
-    ) -> Option<Outcome<(BatchOutput, Vec<Request>), Fault>> {
+    ) -> Option<Status<(BatchOutput, Vec<Request>), Fault>> {
         let deadline = Instant::now() + timeout;
         let own = self
             .state
@@ -265,53 +265,53 @@ impl Submission {
         for peer in &self.peers {
             peers.push(peer.wait_timeout(deadline.saturating_duration_since(Instant::now()))?);
         }
-        Some(joined_outcome(own, peers))
+        Some(joined_status(own, peers))
     }
 
-    /// The submission's outcome, once every part completed.
-    pub(crate) fn outcome(&self) -> Option<Outcome<(BatchOutput, Vec<Request>), Fault>> {
-        let own = self.state.completion.outcome()?;
+    /// The submission's status, once every part completed.
+    pub(crate) fn status(&self) -> Option<Status<(BatchOutput, Vec<Request>), Fault>> {
+        let own = self.state.completion.status()?;
         let mut peers = Vec::with_capacity(self.peers.len());
         for peer in &self.peers {
-            peers.push(peer.outcome()?);
+            peers.push(peer.status()?);
         }
-        Some(joined_outcome(own, peers))
+        Some(joined_status(own, peers))
     }
 }
 
 impl SubmissionState {
-    /// Completes the submission with `outcome`; the first completion stands, and a later one (a
+    /// Completes the submission with `status`; the first completion stands, and a later one (a
     /// cancellation racing a completion) is dropped.
-    pub(crate) fn finish(self: Arc<Self>, outcome: Outcome<(BatchOutput, Vec<Request>), Fault>) {
-        for wake in self.completion.settle(outcome).unwrap_or_default() {
+    pub(crate) fn finish(self: Arc<Self>, status: Status<(BatchOutput, Vec<Request>), Fault>) {
+        for wake in self.completion.settle(status).unwrap_or_default() {
             wake();
         }
     }
 }
 
-/// The outcome of a job on every rank of its group, from this rank's (`own`) and the peers'
+/// The status of a job on every rank of its group, from this rank's (`own`) and the peers'
 /// ([`Submission::joined`]).
-fn joined_outcome(
-    own: Outcome<(BatchOutput, Vec<Request>), Fault>,
-    peers: Vec<Outcome<(BatchOutput, Vec<Request>), Fault>>,
-) -> Outcome<(BatchOutput, Vec<Request>), Fault> {
-    let Outcome::Success((mut output, mut requests)) = own else {
+fn joined_status(
+    own: Status<(BatchOutput, Vec<Request>), Fault>,
+    peers: Vec<Status<(BatchOutput, Vec<Request>), Fault>>,
+) -> Status<(BatchOutput, Vec<Request>), Fault> {
+    let Status::Success((mut output, mut requests)) = own else {
         return own;
     };
 
     for peer in peers {
         match peer {
-            Outcome::Success((theirs, returned)) => {
+            Status::Success((theirs, returned)) => {
                 if let Err(error) = join_requests(&mut requests, returned) {
                     let fault: Arc<Fault> = Arc::new(error);
-                    return Outcome::Failed(fault);
+                    return Status::Failed(fault);
                 }
                 join_output(&mut output, theirs);
             }
             failed => return failed,
         }
     }
-    Outcome::Success((output, requests))
+    Status::Success((output, requests))
 }
 
 /// Joins `other`, another rank's output of the same batch, into `output`: each call `other`
@@ -434,7 +434,7 @@ impl std::fmt::Debug for Submission {
         formatter
             .debug_struct("Submission")
             .field("id", &self.id)
-            .field("completed", &self.outcome().is_some())
+            .field("completed", &self.status().is_some())
             .finish()
     }
 }
@@ -482,7 +482,7 @@ mod tests {
             })?;
 
             assert_eq!(calls.load(Ordering::Relaxed), 1);
-            assert!(matches!(completion.outcome(), Some(Outcome::Success(()))));
+            assert!(matches!(completion.status(), Some(Status::Success(()))));
             assert!(!completion.cancel().0);
             assert!(completion.complete(Ok(())).is_err());
         }
@@ -492,16 +492,16 @@ mod tests {
     #[test]
     fn a_failure_and_a_cancellation_are_done_and_not_succeeded() -> Result<()> {
         let failed = Completion::<Waker>::default();
-        assert!(failed.outcome().is_none());
+        assert!(failed.status().is_none());
         failed.complete(Err(Error::transport("device completion unknown")))?;
-        let Some(Outcome::Failed(error)) = failed.outcome() else {
+        let Some(Status::Failed(error)) = failed.status() else {
             return Err(Error::State("the producer error was lost"));
         };
         assert!(error.to_string().contains("device completion unknown"));
 
         let cancelled = Completion::<Waker>::default();
         assert!(cancelled.cancel().0);
-        assert!(matches!(cancelled.outcome(), Some(Outcome::Cancelled)));
+        assert!(matches!(cancelled.status(), Some(Status::Cancelled)));
         assert!(cancelled.cancel().0);
         assert!(cancelled.complete(Ok(())).is_err());
         Ok(())
@@ -510,7 +510,7 @@ mod tests {
     /// A submission of one rank that completed with `requests`.
     fn completed(requests: Vec<Request>) -> Submission {
         let (submission, state) = Submission::pending(SubmissionId(0));
-        state.finish(Outcome::Success((BatchOutput::default(), requests)));
+        state.finish(Status::Success((BatchOutput::default(), requests)));
         submission
     }
 
@@ -533,13 +533,13 @@ mod tests {
             completed(vec![release(7), finish(false, 7)]),
             completed(vec![release(6), finish(true, 6)]),
         ]);
-        let Some(Outcome::Success((_, requests))) = joined.outcome() else {
+        let Some(Status::Success((_, requests))) = joined.status() else {
             panic!("the joined submission completed");
         };
         assert_eq!(requests, [release(7), finish(false, 7)]);
 
         // Ranks that return other requests for one job leave the group's answer unknown.
         let diverged = completed(vec![release(5)]).joined(vec![completed(vec![])]);
-        assert!(matches!(diverged.outcome(), Some(Outcome::Failed(_))));
+        assert!(matches!(diverged.status(), Some(Status::Failed(_))));
     }
 }

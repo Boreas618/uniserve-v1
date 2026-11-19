@@ -543,7 +543,7 @@ mod tests {
     /// Lends three pages laid out by `from` ranks into the units a group of `to` ranks
     /// allocated, and compares what the copies wrote with the same pages written directly in
     /// the destination's layout. Returns the spans.
-    fn hand_off(from: u32, to: u32, quantized: bool) -> Vec<Span> {
+    fn transfer(from: u32, to: u32, quantized: bool) -> Vec<Span> {
         let (source_pages, destination_pages) = ([2, 3, 6], [4, 5, 1]);
         let mut lent = storages(1, from, quantized);
         write(&mut lent, 1, from, &source_pages, quantized);
@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn a_handoff_reshards_each_page_s_heads_between_two_tensor_parallel_layouts() {
         for (from, to) in [(2, 4), (4, 1), (1, 8), (8, 2), (2, 2)] {
-            let placed = hand_off(from, to, false);
+            let placed = transfer(from, to, false);
             assert!(placed.iter().all(|span| matches!(
                 &span.source,
                 Region::Remote { endpoint, .. } if endpoint == "lender:1"
@@ -609,7 +609,7 @@ mod tests {
     /// column for them, beside the third page's own.
     #[test]
     fn equal_layouts_copy_whole_cells_and_join_consecutive_units() {
-        let placed = hand_off(2, 2, false);
+        let placed = transfer(2, 2, false);
         assert!(placed.iter().all(|span| span.rows == 1));
         let planes = placed
             .iter()
@@ -622,8 +622,8 @@ mod tests {
     /// source cell holds takes its scale, one whose heads two source cells hold is refused.
     #[test]
     fn an_fp8_cell_takes_its_scale_from_the_one_source_cell_holding_its_heads() {
-        hand_off(1, 4, true);
-        hand_off(2, 4, true);
+        transfer(1, 4, true);
+        transfer(2, 4, true);
         let source_runs: Vec<_> = (0..4).map(|rank| runs(1, rank, 4, true)).collect();
         let source_layouts: Vec<_> = (0..4).map(|rank| layout(rank, 4, true)).collect();
         let destination_runs = vec![runs(2, 0, 1, true)];

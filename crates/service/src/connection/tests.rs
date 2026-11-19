@@ -135,10 +135,10 @@ fn messages_cross_unix_and_tcp_connections_in_both_directions() {
     }
 }
 
-/// A Unix listener's path goes with it, but for one handed to another process, which keeps
+/// A Unix listener's path goes with it, but for one passed to another process, which keeps
 /// serving at the path.
 #[test]
-fn a_unix_listener_removes_its_path_unless_handed_over() {
+fn a_unix_listener_removes_its_path_unless_adopted() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("connection.sock");
     let endpoint = Endpoint::unix(&path);
@@ -513,11 +513,11 @@ fn tcp_refuses_descriptors() {
     assert_eq!(refused.kind(), ErrorKind::InvalidInput);
 }
 
-/// A connection handed to another process goes on with the bytes it had received; one holding
-/// descriptors of a frame that has not arrived whole is not handed over, since the descriptors
+/// A connection passed to another process goes on with the bytes it had received; one holding
+/// descriptors of a frame that has not arrived whole is not passed on, since the descriptors
 /// would not cross.
 #[test]
-fn a_handed_over_connection_goes_on_with_what_it_received() {
+fn an_adopted_connection_goes_on_with_what_it_received() {
     let (left, right) = UnixStream::pair().unwrap();
     let mut sender = Connection::new(left.try_clone().unwrap()).unwrap();
     let mut receiver = Connection::new(right).unwrap();

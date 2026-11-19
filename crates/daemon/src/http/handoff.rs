@@ -168,8 +168,8 @@ struct Inner {
     /// and the registry must not keep one alive — a response that ended has to
     /// reach `Drop` for the pause to see it go.
     streaming: Mutex<BTreeMap<u64, std::sync::Weak<Registration>>>,
-    /// The connections that have neither handed themselves over nor a response the pause asks,
-    /// and the connections handed over between two requests.
+    /// The connections that have neither passed themselves over nor a response the pause asks,
+    /// and the connections passed on between two requests.
     connections: Mutex<Connections>,
     /// Notified when a connection hands itself over, ends, or writes a response the pause asks.
     changed: Notify,
@@ -178,7 +178,7 @@ struct Inner {
 #[derive(Debug, Default)]
 struct Connections {
     busy: usize,
-    /// Each connection handed over between two requests: its socket, and the request bytes it
+    /// Each connection passed on between two requests: its socket, and the request bytes it
     /// read and had not parsed, which the next image reads as its own.
     idle: Vec<(OwnedFd, Vec<u8>)>,
 }
@@ -228,7 +228,7 @@ impl Handoff {
     /// it read ahead.
     ///
     /// Responses that end before they freeze are not returned, and neither are responses that
-    /// cannot be handed over: the connection ends such a one rather than keeping it. A
+    /// cannot be passed on: the connection ends such a one rather than keeping it. A
     /// connection in the middle of a request is waited for: its handler responds, and its
     /// response either registers (and is asked) or is written before the connection reaches its
     /// next request boundary.
@@ -287,7 +287,7 @@ impl Handoff {
 #[derive(Debug)]
 pub(crate) struct ConnectionState {
     inner: Arc<Inner>,
-    /// Whether the pause waits for the connection: it neither handed itself over nor writes a
+    /// Whether the pause waits for the connection: it neither passed itself over nor writes a
     /// response the pause asks.
     busy: bool,
 }
@@ -386,7 +386,7 @@ impl Registration {
         let report = self.take_report();
         let (decide, decided) = oneshot::channel();
         frozen.decision = Some(decide);
-        // A round that is gone drops the response it was handed, which resumes
+        // A round that is gone drops the response it was passed, which resumes
         // it (`FrozenStream`'s drop), so the decision always arrives.
         let _ = report.send(Report::Frozen(Box::new(frozen)));
         #[expect(
@@ -397,7 +397,7 @@ impl Registration {
         decision
     }
 
-    /// Reports that the response cannot be handed over at its boundary; its
+    /// Reports that the response cannot be passed on at its boundary; its
     /// connection ends it. The connection calls this once, after it saw the
     /// pause request.
     pub(crate) fn unhandable(&self) {
@@ -442,7 +442,7 @@ mod tests {
     }
 
     /// A pause ends when every response in flight has answered: one that ends
-    /// before it freezes neither holds the pause nor is handed over.
+    /// before it freezes neither holds the pause nor is passed on.
     #[tokio::test]
     async fn a_response_that_ends_before_it_freezes_does_not_hold_the_pause() {
         let handoff = Handoff::new();
@@ -460,11 +460,7 @@ mod tests {
         drop(ended);
 
         let paused = handoff.pause().await.0;
-        assert_eq!(
-            paused.len(),
-            1,
-            "only the response that froze is handed over"
-        );
+        assert_eq!(paused.len(), 1, "only the response that froze is passed on");
         assert_eq!(paused[0].request_id, "kept");
 
         // The exec's decision reaches the response that froze.
@@ -521,13 +517,13 @@ mod tests {
     }
 
     /// A pause hands over a response that registers while it is pausing, so
-    /// the handed set is what is in flight when the pause ends.
+    /// the passed set is what is in flight when the pause ends.
     ///
     /// One response holds the pause open until the test says so, so a
     /// registration that happens while the pause runs is a registration into a
     /// pause that has not concluded.
     #[tokio::test]
-    async fn a_response_that_registers_during_the_pause_is_handed_over_too() {
+    async fn a_response_that_registers_during_the_pause_is_adopted_too() {
         let handoff = Handoff::new();
         let held = handoff.register("held".to_owned());
         let (round_runs, running) = tokio::sync::oneshot::channel();
@@ -557,11 +553,11 @@ mod tests {
         let paused = pausing.await.expect("the pause task").0;
         assert!(
             paused.iter().any(|stream| stream.request_id == "late"),
-            "the response registered during the pause is handed over"
+            "the response registered during the pause is passed on"
         );
         assert!(
             paused.iter().any(|stream| stream.request_id == "held"),
-            "the response that held the pause is handed over"
+            "the response that held the pause is passed on"
         );
         for stream in paused {
             stream.decide(Decision::Resume);

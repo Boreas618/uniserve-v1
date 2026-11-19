@@ -68,7 +68,7 @@ pub const KEPT: usize = 64;
 /// How a revision's change ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Outcome {
+pub enum Status {
     /// The change is converging; nothing decided it yet.
     Converging,
     /// The deployment converged to it, and `current` names it.
@@ -117,7 +117,7 @@ pub struct Record {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effect: Option<Effect>,
     /// How the change ended.
-    pub result: Outcome,
+    pub result: Status,
     /// Why it did not converge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -204,10 +204,10 @@ impl Revisions {
         let mut revisions = serde_json::Map::new();
         for number in self.numbers()? {
             let result = match self.record(number)?.result {
-                Outcome::Converging => "converging",
-                Outcome::Converged => "converged",
-                Outcome::RolledBack => "rolled_back",
-                Outcome::Abandoned => "abandoned",
+                Status::Converging => "converging",
+                Status::Converged => "converged",
+                Status::RolledBack => "rolled_back",
+                Status::Abandoned => "abandoned",
             };
             revisions.insert(number.to_string(), serde_json::json!({"result": result}));
         }
@@ -239,8 +239,8 @@ impl Revisions {
     pub fn abandon(&self) -> anyhow::Result<()> {
         for number in self.numbers()? {
             let mut record = self.record(number)?;
-            if record.result == Outcome::Converging {
-                record.result = Outcome::Abandoned;
+            if record.result == Status::Converging {
+                record.result = Status::Abandoned;
                 record.reason = Some("the leader ended while the revision converged".to_owned());
                 self.write_record(&record)?;
             }
@@ -372,7 +372,7 @@ impl Revisions {
             } else {
                 Effects::of(changes).heaviest()
             },
-            result: Outcome::Converging,
+            result: Status::Converging,
             reason: None,
             seconds: None,
             changes: changes
@@ -446,7 +446,7 @@ impl Revisions {
     fn newest(&self) -> anyhow::Result<Option<u64>> {
         let current = self.current()?;
         for number in self.numbers()?.into_iter().rev() {
-            if Some(number) == current || self.record(number)?.result == Outcome::Converging {
+            if Some(number) == current || self.record(number)?.result == Status::Converging {
                 return Ok(Some(number));
             }
         }
@@ -486,7 +486,7 @@ impl Revisions {
         let mut record = self.record(number)?;
         // The image that converged it, which an exec the change took replaced since its begin.
         record.uniserve = super::uniserve_version();
-        record.result = Outcome::Converged;
+        record.result = Status::Converged;
         record.seconds = Some(seconds);
         self.write_record(&record)?;
 
@@ -505,7 +505,7 @@ impl Revisions {
         Ok(())
     }
 
-    /// Records that revision `number`'s change ended as `outcome` after `seconds`, for
+    /// Records that revision `number`'s change ended as `status` after `seconds`, for
     /// `reason`; `current` stays.
     ///
     /// # Errors
@@ -514,22 +514,22 @@ impl Revisions {
     pub fn ended(
         &self,
         number: u64,
-        outcome: Outcome,
+        status: Status,
         reason: String,
         seconds: f64,
     ) -> anyhow::Result<()> {
         let mut record = self.record(number)?;
-        record.result = outcome;
+        record.result = status;
         record.reason = Some(reason);
         record.seconds = Some(seconds);
         self.write_record(&record)?;
-        let outcome = match outcome {
-            Outcome::Converging => "converging",
-            Outcome::Converged => "converged",
-            Outcome::RolledBack => "rolled_back",
-            Outcome::Abandoned => "abandoned",
+        let result = match status {
+            Status::Converging => "converging",
+            Status::Converged => "converged",
+            Status::RolledBack => "rolled_back",
+            Status::Abandoned => "abandoned",
         };
-        self.traced(serde_json::json!({"k": "ended", "rev": number, "outcome": outcome}));
+        self.traced(serde_json::json!({"k": "ended", "rev": number, "result": result}));
         Ok(())
     }
 
@@ -540,7 +540,7 @@ impl Revisions {
         let numbers = self.numbers()?;
         let old = numbers.len().saturating_sub(kept);
         for number in numbers.into_iter().take(old) {
-            if Some(number) == current || self.record(number)?.result == Outcome::Converging {
+            if Some(number) == current || self.record(number)?.result == Status::Converging {
                 continue;
             }
             let path = self.path(number);
@@ -682,12 +682,12 @@ mod tests {
             }]
         );
         revisions
-            .ended(two, Outcome::RolledBack, "refused".to_owned(), 0.1)
+            .ended(two, Status::RolledBack, "refused".to_owned(), 0.1)
             .unwrap();
         assert_eq!(revisions.current().unwrap(), Some(1));
         let (package, record) = revisions.load(1).unwrap();
         assert_eq!(package, first);
-        assert_eq!(record.result, Outcome::Converged);
+        assert_eq!(record.result, Status::Converged);
     }
 
     /// A change that runs another `uniserve` executable records the daemon's exec as its effect
@@ -732,10 +732,10 @@ mod tests {
                 .unwrap();
         }
         let revisions = Revisions::open(root).unwrap();
-        assert_eq!(revisions.record(2).unwrap().result, Outcome::Converging);
+        assert_eq!(revisions.record(2).unwrap().result, Status::Converging);
         revisions.abandon().unwrap();
         assert_eq!(revisions.current().unwrap(), Some(1));
-        assert_eq!(revisions.record(2).unwrap().result, Outcome::Abandoned);
+        assert_eq!(revisions.record(2).unwrap().result, Status::Abandoned);
     }
 
     /// The keys an engine reports go to the newest revision, the one that converges; a revision
@@ -766,7 +766,7 @@ mod tests {
         );
         revisions.add_module_keys(&[key('c')]).unwrap();
         revisions
-            .ended(two, Outcome::RolledBack, "refused".to_owned(), 0.1)
+            .ended(two, Status::RolledBack, "refused".to_owned(), 0.1)
             .unwrap();
         assert_eq!(
             revisions.module_keys(two).unwrap(),
@@ -798,7 +798,7 @@ mod tests {
                 .begin(&first, "operator", None, &[], false)
                 .unwrap();
             revisions
-                .ended(number, Outcome::RolledBack, "no".to_owned(), 0.0)
+                .ended(number, Status::RolledBack, "no".to_owned(), 0.0)
                 .unwrap();
         }
         let last = revisions

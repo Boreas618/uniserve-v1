@@ -27,7 +27,7 @@ use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
 use crate::runner::{Forward, Runner};
-use crate::worker::completion::{Outcome, Submission, Waker};
+use crate::worker::completion::{Status, Submission, Waker};
 use crate::worker::{Error, Result};
 use service::lock;
 use testkit::LONG;
@@ -423,9 +423,9 @@ fn hold(worker: &Worker) -> (Sender<()>, Submission) {
 /// What `submission`, which succeeds, returned.
 fn returned_by(submission: &Submission) -> (BatchOutput, Vec<Request>) {
     match submission.wait_timeout(LONG) {
-        Some(Outcome::Success(returned)) => returned,
-        Some(Outcome::Failed(error)) => panic!("the job failed: {error}"),
-        Some(Outcome::Cancelled) => panic!("the job was cancelled"),
+        Some(Status::Success(returned)) => returned,
+        Some(Status::Failed(error)) => panic!("the job failed: {error}"),
+        Some(Status::Cancelled) => panic!("the job was cancelled"),
         None => panic!("the job did not complete"),
     }
 }
@@ -438,7 +438,7 @@ fn output_of(submission: &Submission) -> BatchOutput {
 /// The error of `submission`, which fails.
 fn failure_of(submission: &Submission) -> String {
     match submission.wait_timeout(LONG) {
-        Some(Outcome::Failed(error)) => error.to_string(),
+        Some(Status::Failed(error)) => error.to_string(),
         other => panic!("the job did not fail: {other:?}"),
     }
 }
@@ -481,7 +481,7 @@ fn jobs_run_in_submission_order_and_a_control_operation_runs_between_two_batches
     let second = worker.submit(2, batch(2, Phase::Decode, 2)).unwrap();
 
     // Nothing behind the job in flight has run.
-    assert!(first.outcome().is_none());
+    assert!(first.status().is_none());
     assert!(entries(&log).is_empty());
 
     let released = Instant::now();
@@ -545,8 +545,8 @@ fn a_batch_submitted_while_the_one_before_is_in_flight_runs_and_both_end_in_orde
     let (one, land_first) = launched.recv_timeout(LONG).unwrap();
     let (two, land_second) = launched.recv_timeout(LONG).unwrap();
     assert_eq!((one, two), (1, 2));
-    assert!(first.outcome().is_none());
-    assert!(second.outcome().is_none());
+    assert!(first.status().is_none());
+    assert!(second.status().is_none());
     assert_eq!(sequences.completed(), 0);
 
     // The first step's end completes its batch with its output, and the group's `completed`
@@ -554,7 +554,7 @@ fn a_batch_submitted_while_the_one_before_is_in_flight_runs_and_both_end_in_orde
     land_first();
     assert_eq!(output_of(&first).calls[0].tokens, [1]);
     assert_eq!(sequences.completed(), 1);
-    assert!(second.outcome().is_none());
+    assert!(second.status().is_none());
 
     land_second();
     assert_eq!(output_of(&second).calls[0].tokens, [2]);
@@ -605,7 +605,7 @@ fn a_waiter_on_a_submission_is_woken_by_its_completion() {
 
     // The job in flight has not ended, so the batch behind it has not run and its waiter
     // sleeps.
-    assert!(held.outcome().is_none());
+    assert!(held.status().is_none());
     assert!(woke.try_recv().is_err());
     assert!(entries(&log).is_empty());
 
@@ -613,7 +613,7 @@ fn a_waiter_on_a_submission_is_woken_by_its_completion() {
     let status = woke
         .recv_timeout(LONG)
         .expect("the completion wakes the waiter");
-    assert!(matches!(status, Outcome::Success(_)));
+    assert!(matches!(status, Status::Success(_)));
     waiter.join().unwrap();
 }
 
@@ -841,7 +841,7 @@ fn a_switch_before_every_capture_was_installed_switches_no_runner() {
     let (worker, kernels) = worker(&["a", "b"], &log);
     output_of(&worker.warm_up().unwrap());
 
-    // The preparation begins, and the switch is taken before the capture thread handed back
+    // The preparation begins, and the switch is taken before the capture thread given back
     // any bucket.
     let (release, held) = hold(&worker);
     let prepare = worker
@@ -1007,10 +1007,7 @@ fn a_closed_queue_cancels_its_queued_jobs_and_takes_no_other() {
     worker.queue().close();
 
     // The queued job's waiter is woken with the cancellation; the job in flight ends.
-    assert!(matches!(
-        queued.wait_timeout(LONG),
-        Some(Outcome::Cancelled)
-    ));
+    assert!(matches!(queued.wait_timeout(LONG), Some(Status::Cancelled)));
     assert!(matches!(
         worker.submit(2, batch(2, Phase::Decode, 2)),
         Err(Error::State(_))
@@ -1229,7 +1226,7 @@ fn a_stamped_release_removes_its_entries_and_carries_the_last_batch_launched_bef
     let (second, also_held) = hold(&workers[1]);
     let ahead = route.submit(reading(1, 2)).unwrap();
     let stamping = route.stamp(GROUP, vec![release(1)]).unwrap();
-    assert!(stamping.outcome().is_none());
+    assert!(stamping.status().is_none());
     drop((first, second));
     output_of(&held);
     output_of(&also_held);
@@ -1289,7 +1286,7 @@ fn completed_is_the_smallest_ended_sequence_over_the_ranks_and_passes_no_batch_r
     // Once every rank ended the batches, the word covers them, before their outputs are read.
     drop(release);
     let (second, third) = (second.wait(), third.wait());
-    assert!(matches!(second, Outcome::Success(_)) && matches!(third, Outcome::Success(_)));
+    assert!(matches!(second, Status::Success(_)) && matches!(third, Status::Success(_)));
     assert_eq!(word(), 3);
     assert_eq!(sequences.completed(), 3);
 }
@@ -1430,7 +1427,7 @@ fn finished(copies: &[u64], sequence: u64) -> Vec<Request> {
         .collect()
 }
 
-/// The copies `rank` was handed, call by call, with the runs it ran of each.
+/// The copies `rank` was passed, call by call, with the runs it ran of each.
 fn copied(log: &Log, rank: &str) -> Vec<String> {
     entries(log)
         .into_iter()
@@ -1569,7 +1566,7 @@ fn a_copy_no_runner_maps_fails_and_the_copies_beside_it_run() {
     let (_, requests) = returned_by(&route.submit(batch(1, Phase::Decode, 1)).unwrap());
     assert_eq!(requests, [finish(10, false, 1), finish(11, true, 1)]);
 
-    // No runner was handed the first, and the batch's own runner ran the second.
+    // No runner was passed the first, and the batch's own runner ran the second.
     assert_eq!(
         entries(&log),
         [
@@ -1655,7 +1652,7 @@ fn a_batch_that_fails_reports_the_copies_that_started_with_it_failed() {
     // A store every rank starts with the batch the runners refuse, the group's number 1.
     store(&route, 10, DEVICE, 1);
     let submission = route.submit(batch(REFUSED, Phase::Decode, 2)).unwrap();
-    let Some(Outcome::Failed(fault)) = submission.wait_timeout(LONG) else {
+    let Some(Status::Failed(fault)) = submission.wait_timeout(LONG) else {
         panic!("the refused batch fails");
     };
     assert!(
@@ -1685,7 +1682,7 @@ fn a_batch_that_fails_reports_the_copies_that_started_with_it_failed() {
 
     // A failed batch that started no copy carries none.
     let submission = route.submit(batch(REFUSED, Phase::Decode, 2)).unwrap();
-    let Some(Outcome::Failed(fault)) = submission.wait_timeout(LONG) else {
+    let Some(Status::Failed(fault)) = submission.wait_timeout(LONG) else {
         panic!("the refused batch fails");
     };
     assert_eq!(

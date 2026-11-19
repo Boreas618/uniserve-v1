@@ -38,14 +38,14 @@
 namespace uniserve::trtllm {
 namespace {
 
-// The directory of the module's files, as the load entry was handed it. Every device of the process
+// The directory of the module's files, as the load entry was passed it. Every device of the process
 // installs the module, each from its own thread, and each hands the same directory; a kernel's
 // cubin is read at its first launch on a device, from that device's thread.
 //
 // It has internal linkage: every module that includes this header holds its own. A static of an
 // inline function would be one object for the whole process instead, which the compiler binds
 // uniquely (`STB_GNU_UNIQUE`) whatever library opened it, and every trtllm-gen module would then
-// read its cubins from the directory the last one was handed.
+// read its cubins from the directory the last one was passed.
 struct Directory {
   std::mutex mutex;
   std::string path;
@@ -72,7 +72,7 @@ std::string getCubin(const std::string& name, const std::string& /* sha256 */) {
   }
   if (path.empty()) {
     throw std::runtime_error(
-        "the module was handed no directory: its loader calls uniserve_load before a "
+        "the module was passed no directory: its loader calls uniserve_load before a "
         "launch");
   }
   const std::string cubin = path + "/" + name;

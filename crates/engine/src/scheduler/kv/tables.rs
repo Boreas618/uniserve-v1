@@ -2735,7 +2735,7 @@ mod tests {
 
     const A: GroupId = GroupId(0);
 
-    /// What the executor was handed to stamp.
+    /// What the executor was passed to stamp.
     struct Stamps(Arc<Mutex<Vec<runtime::Request>>>);
 
     impl Executor for Stamps {
@@ -2909,7 +2909,7 @@ mod tests {
                 include_stop_token: false,
                 generated_token_ids: Vec::new(),
                 adapter: 0,
-                hand_off: false,
+                transfer: false,
                 lend: None,
             };
             let mut request = Request::new(input.into(), 1, Instant::now(), WINDOW, 0);
@@ -3977,7 +3977,7 @@ mod tests {
             after: Vec::new(),
         });
         let [commit @ runtime::Request::Commit { .. }, _] = &session.stamped()[..] else {
-            panic!("the tail's `Commit` and the `Detach` are handed to group A");
+            panic!("the tail's `Commit` and the `Detach` are passed to group A");
         };
         let mut commit = commit.clone();
         if let runtime::Request::Commit { after, .. } = &mut commit {

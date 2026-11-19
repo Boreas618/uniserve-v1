@@ -550,7 +550,7 @@ impl Kernel<PagedAttention> for PagedTriton {
     fn launch(&self, args: Args) -> Result<()> {
         let extents = check(&args)?;
 
-        // An E4M3 page's own scales; a dense page's programs never read them and are handed the
+        // An E4M3 page's own scales; a dense page's programs never read them and are passed the
         // null address.
         let null = Operand::unread().ptr;
         let quantized = match args.key.dtype {

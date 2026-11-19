@@ -10,7 +10,7 @@
 //!
 //! A value is the table of one rank and is owned by that rank's worker thread: every method
 //! takes `&self` or `&mut self`, nothing is shared and nothing locks. The ranks of a group are
-//! handed the same pairs and requests in the same order, so their tables differ only in which
+//! passed the same pairs and requests in the same order, so their tables differ only in which
 //! run of a block each keeps.
 //!
 //! Every entry belongs to the owner whose request gave it. A slot holds the entries of the owner
@@ -319,7 +319,7 @@ impl BlockTables {
     /// position that changed: the state the position has now, whatever it passed through.
     ///
     /// A change asks for a reset only of an entry that `Allocated` gave since the last call and
-    /// that a batch may still write: a reset writes the units, and a `Commit` handed between the
+    /// that a batch may still write: a reset writes the units, and a `Commit` passed between the
     /// `Allocated` and the next batch made the block read-only (obligation 4).
     pub(crate) fn take_changes(&mut self) -> Vec<Change> {
         let changed = std::mem::take(&mut self.changed);
@@ -645,7 +645,7 @@ impl BlockTables {
     ///   copy's own `Finish` was applied before, which ends it.
     ///
     /// A request that names an owner, a position or a copy the table does not hold changes
-    /// nothing: every group that reads a class is handed the request, whether or not its
+    /// nothing: every group that reads a class is passed the request, whether or not its
     /// table holds the entries.
     ///
     /// # Errors
@@ -808,7 +808,7 @@ impl BlockTables {
     fn check_group(&self, group: GroupId) -> Result<()> {
         if group != self.group {
             return Err(Error::Invalid(format!(
-                "the block table of group {} is handed a completion for group {}",
+                "the block table of group {} is passed a completion for group {}",
                 self.group.0, group.0
             )));
         }
@@ -1270,7 +1270,7 @@ mod tests {
     fn a_group_that_reads_a_class_keeps_its_entries_under_the_slot_of_its_own_owner() {
         // Owner 1 is the request's attachment to this group, in slot 2; owner 7 is its
         // attachment to the group that writes the product class 5, whose completions this
-        // group is handed under slot 2 too.
+        // group is passed under slot 2 too.
         let mut tables = tables();
         attach(&mut tables, 1, 2);
         allocate(&mut tables, 1, 0, 0, &[(DEVICE, 7, 1)]).unwrap();

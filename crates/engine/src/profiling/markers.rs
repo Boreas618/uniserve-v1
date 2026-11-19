@@ -420,7 +420,7 @@ impl Markers {
     ///
     /// # Errors
     ///
-    /// When the stream's device has no markers or a marker's launch fails; `run`'s own outcome
+    /// When the stream's device has no markers or a marker's launch fails; `run`'s own result
     /// is the value.
     pub(crate) fn bracket<T>(
         &self,

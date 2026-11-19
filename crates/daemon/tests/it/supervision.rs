@@ -155,7 +155,7 @@ fn the_first_rank_serves_its_store_on_the_reserved_socket() {
     assert_eq!(served, "served 4\n");
     assert_eq!(engine.exit().status, "exit status: 0");
 
-    // The daemon handed the socket over and holds it no longer: a second launch cannot inherit
+    // The daemon passed the socket on and holds it no longer: a second launch cannot inherit
     // it.
     let mut again = launch("node", "group", 0, 5, model::SUCCEEDS);
     again.inherit = vec![store.reservation];

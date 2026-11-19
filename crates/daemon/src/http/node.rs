@@ -1,6 +1,6 @@
 //! The node: what one daemon process serves on its listeners, through one path whether it
 //! serves the deployment of the package it started with or a deployment the process's previous
-//! image handed it across an exec (`crate::exec`).
+//! image passed it across an exec (`crate::exec`).
 //!
 //! The node binds its listeners when it starts ([`super::serve`]): the client API's address and
 //! the admin API's Unix socket in its instance directory. It serves them for its whole life,
@@ -54,7 +54,7 @@ use crate::leader::Leader;
 use crate::observation::record::Recorder;
 use crate::observation::{Format, Kind};
 use crate::package::Package;
-use crate::package::revision::{KEPT, Outcome, Record, Revisions};
+use crate::package::revision::{KEPT, Record, Revisions, Status};
 use crate::status::{self, NodeState};
 use crate::supervision::{Daemon, Starting};
 use crate::updates::change::Convergence;
@@ -93,17 +93,17 @@ pub(crate) struct Routes {
 }
 
 /// A deployment brought up and not yet served: what [`Node::serve`] serves, whether the node's
-/// own start made it ([`Node::start`]) or the process's previous image handed it over.
+/// own start made it ([`Node::start`]) or the process's previous image passed it on.
 pub(crate) struct Deployment {
     /// The deployment's configuration and the paths it stated.
     pub(crate) config: Config,
     pub(crate) stated: Stated,
     pub(crate) leader: Arc<Leader>,
     pub(crate) jobs: Arc<VideoJobs>,
-    /// The responses the previous image handed over, which the deployment goes on with; none
+    /// The responses the previous image passed on, which the deployment goes on with; none
     /// for a deployment the node brought up.
     pub(crate) adopted: Vec<crate::exec::streams::Takeover>,
-    /// The connections the previous image handed over between two requests: each socket and
+    /// The connections the previous image passed on between two requests: each socket and
     /// the request bytes it read ahead.
     pub(crate) idle: Vec<(OwnedFd, Vec<u8>)>,
     /// The deployment's daemon service; `None` for a deployment served without one (the tests'
@@ -111,7 +111,7 @@ pub(crate) struct Deployment {
     pub(crate) daemon: Option<Daemon>,
     /// The deployment's end: the node's stop.
     pub(crate) token: CancellationToken,
-    /// The change the exec that handed the deployment over serves, which this image ends.
+    /// The change the exec that passed the deployment on serves, which this image ends.
     pub(crate) change: Option<crate::exec::Change>,
     /// Why the image the exec executed refused the handoff, which this image, the one before it,
     /// went on after: the change ends rolled back.
@@ -132,7 +132,7 @@ pub(crate) enum First {
         package: Box<Package>,
         join: Option<(::service::Listener, ::service::Endpoint)>,
     },
-    /// A deployment the process's previous image handed over.
+    /// A deployment the process's previous image passed on.
     Serving(Box<Deployment>),
 }
 
@@ -318,7 +318,7 @@ pub(crate) async fn run(
         }
         First::Serving(brought) => tokio::spawn(Arc::clone(&node).serve(*brought, Some(routed))),
     });
-    // A deployment the previous image handed over serves the first request the listener
+    // A deployment the previous image passed on serves the first request the listener
     // accepts: the listener's backlog holds the connections that arrive across the exec until
     // its routes are the node's, so none of them is answered that no deployment serves. A
     // deployment the node starts itself has no routes until it is up, and the node answers its
@@ -563,7 +563,7 @@ impl Node {
             Ok(None) => {
                 self.revisions.ended(
                     number,
-                    Outcome::Abandoned,
+                    Status::Abandoned,
                     "the node stopped before the deployment came up".to_owned(),
                     began.elapsed().as_secs_f64(),
                 )?;
@@ -572,7 +572,7 @@ impl Node {
             Err(error) => {
                 self.revisions.ended(
                     number,
-                    Outcome::RolledBack,
+                    Status::RolledBack,
                     format!("{error:#}"),
                     began.elapsed().as_secs_f64(),
                 )?;
@@ -744,7 +744,7 @@ impl Node {
 
     /// Serves the brought-up deployment until it ends: its routes take the node's requests and
     /// its readiness is the node's; an exec hands it to the process's next image. At its end it
-    /// drains and comes down; the node then serves no deployment. A deployment handed over in
+    /// drains and comes down; the node then serves no deployment. A deployment passed on in
     /// the middle of a change ends that change first ([`Deployment::change`]). `routed` is told
     /// once the deployment's routes are the node's, before any of its work awaits.
     ///
@@ -845,7 +845,7 @@ impl Node {
             let connections = connections.clone();
             tokio::spawn(async move {
                 if let Err(error) = super::conn::resume(descriptor, read_ahead, connections).await {
-                    warn!("a connection handed over by the exec failed: {error:#}");
+                    warn!("a connection passed on by the exec failed: {error:#}");
                 }
             });
         }
@@ -1162,12 +1162,10 @@ impl Node {
                     .await;
                 self.revisions.converged(number, seconds, KEPT)
             }
-            Err(refused) => self.revisions.ended(
-                number,
-                Outcome::RolledBack,
-                refused.message.clone(),
-                seconds,
-            ),
+            Err(refused) => {
+                self.revisions
+                    .ended(number, Status::RolledBack, refused.message.clone(), seconds)
+            }
         };
         recorded.map_err(ChangeError::state)?;
         match &ended {
@@ -1244,7 +1242,7 @@ impl Node {
         ])
     }
 
-    /// Ends the change the exec that handed the deployment to this image serves, following it
+    /// Ends the change the exec that passed the deployment to this image serves, following it
     /// on the connection of the command that submitted it when that crossed the exec.
     ///
     /// - The image the exec executed refused the handoff, and this image, the one before it,
@@ -1281,7 +1279,7 @@ impl Node {
                     .revisions
                     .ended(
                         number,
-                        Outcome::RolledBack,
+                        Status::RolledBack,
                         message.clone(),
                         began.elapsed().as_secs_f64(),
                     )
@@ -1379,7 +1377,7 @@ impl Node {
                 () = held.cancelled() => {
                     let seconds = began.elapsed().as_secs_f64();
                     self.revisions
-                        .ended(number, Outcome::RolledBack, INTERRUPTED.to_owned(), seconds)
+                        .ended(number, Status::RolledBack, INTERRUPTED.to_owned(), seconds)
                         .map_err(ChangeError::state)?;
                     self.observe_revision(number);
                     return Err(ChangeError::new(StatusCode::CONFLICT, INTERRUPTED));
@@ -1621,7 +1619,7 @@ async fn query(State(node): State<Arc<Node>>, request: Request) -> Response {
     }
 }
 
-/// Serves the responses the process's previous image handed over: each connection writes the
+/// Serves the responses the process's previous image passed on: each connection writes the
 /// bytes the previous image did not write and goes on with the resumed body, through the
 /// deployment's client routes.
 fn adopt_streams(adopted: Vec<crate::exec::streams::Takeover>, server: &super::conn::Server) {

@@ -36,7 +36,7 @@ use ::storage::protocol::{Access, Claim, Key, Location, Role, Scope, StorageReco
 use ::storage::runtime;
 use serde::{Deserialize, Serialize};
 use service::host::SocketLock;
-use service::{Connection, Handed};
+use service::{Connection, SocketHandoff};
 
 use crate::buffer_pool::FORMATS;
 use crate::child::Program;
@@ -248,7 +248,7 @@ impl Server {
         self.traced(|_| {
             serde_json::json!({
                 "kind": "request", "client": "exec", "role": "other", "request": "restart",
-                "outcome": "ok",
+                "status": "ok",
             })
         });
         self.traced(|_| serde_json::json!({ "kind": "restart_agreed" }));
@@ -333,7 +333,7 @@ impl Server {
         let mut client_descriptors = Vec::with_capacity(self.clients.len());
         for (id, client) in std::mem::take(&mut self.clients) {
             let pidfd = client.pidfd.as_ref().map(|pidfd| pidfds.index(pidfd));
-            let Handed {
+            let SocketHandoff {
                 descriptor,
                 unix,
                 received,
@@ -399,7 +399,7 @@ impl Server {
             .into_iter()
             .map(|(pid, pidfd, gpus)| (pid, pidfds.index(&pidfd), gpus))
             .collect();
-        let (sessions, queue_descriptors) = self.sessions.hand_off(|pidfd| pidfds.index(pidfd))?;
+        let (sessions, queue_descriptors) = self.sessions.hand_over(|pidfd| pidfds.index(pidfd))?;
 
         // A listener for other hosts the next settings state otherwise is bound after the exec;
         // this one closes with this server.
@@ -510,7 +510,7 @@ impl Server {
         };
         let mut clients = BTreeMap::new();
         for client in handoff.clients {
-            let connection = Connection::resume(Handed {
+            let connection = Connection::resume(SocketHandoff {
                 descriptor: next()?,
                 unix: client.unix,
                 received: client.received,
@@ -638,7 +638,7 @@ impl Server {
             sessions,
             readiness: None,
             programs: crate::programs::Programs::resume(handoff.programs),
-            // The directory is not handed over: every node, this one among them, states its
+            // The directory is not passed on: every node, this one among them, states its
             // pages again with its next report, on the connections the server goes on with.
             directory: crate::directory::Directory::new(crate::host_name()?, &handoff.settings)?,
             settings: handoff.settings.clone(),

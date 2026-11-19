@@ -4,7 +4,7 @@
 //! model from the server's first state (`tools/verification/device-storage/scripts/trace.py`).
 //!
 //! A record is one JSON line: its number, its event (what the server did and for whom, with the
-//! arguments and the outcome the server decided) and the server's state once it acted. An event is
+//! arguments and the status the server decided) and the server's state once it acted. An event is
 //! a request the model has an action for, a connection's hello or close, the end of a shoot-down,
 //! a task's end, the Transfer Server's exit, and the steps of an exec of the process, which are
 //! the model's restart in place. A request the model leaves out is recorded by its name alone, so
@@ -344,21 +344,21 @@ impl Server {
 
 /// What a request came to, as its record states it: served, waiting for the processes it shoots
 /// down, or refused with the kind of its error.
-pub(crate) fn outcome(
+pub(crate) fn status(
     server: &Server,
     result: &Result<crate::Handling, (::storage::protocol::ErrorKind, String)>,
 ) -> Value {
     match result {
         Ok(crate::Handling::Wait(victims)) => json!({
-            "outcome": "wait",
+            "status": "wait",
             "victims": victims.iter().map(|victim| server.trace.holder(victim)).collect::<BTreeSet<_>>(),
         }),
         Ok(crate::Handling::Response(::storage::protocol::Response::Submitted { task }, _)) => {
-            json!({ "outcome": "ok", "task": task })
+            json!({ "status": "ok", "task": task })
         }
-        Ok(_) => json!({ "outcome": "ok" }),
+        Ok(_) => json!({ "status": "ok" }),
         Err((kind, message)) => {
-            json!({ "outcome": "refused", "error": format!("{kind:?}"), "message": message })
+            json!({ "status": "refused", "error": format!("{kind:?}"), "message": message })
         }
     }
 }
@@ -383,14 +383,14 @@ fn reads(request: &::storage::protocol::Request) -> bool {
 }
 
 impl Server {
-    /// Records client `id`'s `request` with its outcome; `first` is the number the server gave
+    /// Records client `id`'s `request` with its status; `first` is the number the server gave
     /// the first storage it creates while handling it.
     pub(crate) fn trace_request(
         &mut self,
         id: ClientId,
         request: &::storage::protocol::Request,
         first: u64,
-        outcome: Value,
+        status: Value,
     ) {
         use ::storage::protocol::Request;
 
@@ -487,7 +487,7 @@ impl Server {
         self.traced(|_| {
             let mut event = json!({ "kind": "request", "client": client(id), "role": role });
             if let Some(fields) = event.as_object_mut() {
-                for part in [arguments, outcome] {
+                for part in [arguments, status] {
                     if let Value::Object(more) = part {
                         fields.extend(more);
                     }

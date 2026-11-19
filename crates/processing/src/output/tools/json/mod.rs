@@ -137,7 +137,7 @@ impl ToolParser for JsonToolParser {
     }
 
     /// Reads the open call's body again into a new call, which stands where the call of the
-    /// process that handed the state over stood; nothing it publishes again is emitted.
+    /// process that passed the state on stood; nothing it publishes again is emitted.
     fn resume(&mut self, state: super::State) -> Result<()> {
         let super::State::Json(state) = state else {
             return Err(Error::State {

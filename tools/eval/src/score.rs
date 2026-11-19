@@ -134,7 +134,7 @@ pub fn reference_answer(record: &Record) -> Option<Number> {
         .and_then(extract)
 }
 
-/// The outcome counts of one run over its measured rows. Each count of a form
+/// The result counts of one run over its measured rows. Each count of a form
 /// is over successful requests; a failed request is counted in `total` alone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Score {

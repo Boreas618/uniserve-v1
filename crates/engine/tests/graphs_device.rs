@@ -32,7 +32,7 @@ use platform::{DeviceAllocation, DeviceRange, Stream};
 use storage::runtime::GroupId;
 use tensor::{DType, Device, Tensor};
 
-use device::{DEVICE, Kernels, Outcome};
+use device::{DEVICE, Kernels, TestResult};
 
 const VOCABULARY: usize = 32;
 const HIDDEN: usize = 16;
@@ -91,7 +91,7 @@ impl Tiny {
     }
 
     /// The model over weights on the device.
-    fn on_device(stream: &Stream) -> Outcome<Self> {
+    fn on_device(stream: &Stream) -> TestResult<Self> {
         let (table_memory, table) = device::weight(stream, &table_values(), &[VOCABULARY, HIDDEN])?;
         let (gain_memory, gain) = device::weight(stream, &[0.5; HIDDEN], &[HIDDEN])?;
         let (head_memory, head) = device::weight(stream, &head_values(), &[VOCABULARY, HIDDEN])?;
@@ -105,7 +105,7 @@ impl Tiny {
     }
 
     /// The model over host weights: the reference a device result is compared with.
-    fn on_host() -> Outcome<Self> {
+    fn on_host() -> TestResult<Self> {
         let cpu = Device::Cpu;
 
         Ok(Self {
@@ -173,7 +173,7 @@ fn token_batch(columns: [Tensor; 5], rows: usize, bound: u32) -> TokenBatch {
 
 /// The logits of `ids` under key bound `bound`, computed on the host by the model's own
 /// functions on CPU tensors.
-fn host_logits(ids: &[u32], bound: u32) -> Outcome<Vec<Vec<f32>>> {
+fn host_logits(ids: &[u32], bound: u32) -> TestResult<Vec<Vec<f32>>> {
     let model = Tiny::on_host()?;
     let cpu = Device::Cpu;
     let rows = ids.len();
@@ -211,7 +211,7 @@ impl TinyRunner {
     }
 
     /// The logits the graphs' last step of `rows` rows left in `outputs`.
-    fn read(&self, outputs: &[Tensor], rows: usize) -> Outcome<Vec<Vec<f32>>> {
+    fn read(&self, outputs: &[Tensor], rows: usize) -> TestResult<Vec<Vec<f32>>> {
         self.graphs.wait()?;
         let _guard = self.graphs.enter()?;
 
@@ -332,7 +332,7 @@ struct Bench {
 }
 
 impl Bench {
-    fn open() -> Outcome<Self> {
+    fn open() -> TestResult<Self> {
         // The profile run states the keys and the peaks before anything touches the device,
         // under the base keyed for it.
         let mut kernels = Kernels::open()?;
@@ -379,7 +379,7 @@ impl Bench {
     }
 
     /// One replayed step of `ids` under `bound`: its logits.
-    fn step(&mut self, ids: &[u32], bound: u32) -> Outcome<Vec<Vec<f32>>> {
+    fn step(&mut self, ids: &[u32], bound: u32) -> TestResult<Vec<Vec<f32>>> {
         let bucket = self.runner.prepare_inputs(&batch(ids, bound), &tables())?;
         let outputs = self.runner.graphs.replay(&bucket)?;
         self.runner.read(&outputs, ids.len())
@@ -505,7 +505,7 @@ impl Runner for Copies {
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> Outcome {
+fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> TestResult {
     let stream = Stream::new(DEVICE)?;
     let region = DeviceAllocation::linear(DEVICE, 1 << 20)?;
     let range = DeviceRange::new(
@@ -548,7 +548,7 @@ fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> Outcome {
 
 #[test]
 #[ignore = "requires a GPU"]
-fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> Outcome {
+fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> TestResult {
     let mut bench = Bench::open()?;
 
     // The capture launched the profile run's keys, or it would have been refused; the launch
@@ -596,8 +596,8 @@ fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> Ou
 /// product is a native entry), and the steps replayed meanwhile compute what they computed.
 #[test]
 #[ignore = "requires a GPU"]
-fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolled_back() -> Outcome
-{
+fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolled_back()
+-> TestResult {
     let mut bench = Bench::open()?;
     let ids = [4_u32, 8, 15, 16];
     let served = bench.step(&ids, 24)?;
@@ -618,7 +618,7 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
         .collect();
     let serving = Arc::clone(&bench.serving);
     let (buckets_ref, held, next_ref) = (&buckets, &held, &next);
-    let captured = std::thread::scope(|scope| -> Outcome<Vec<(Plan, Option<Graph>)>> {
+    let captured = std::thread::scope(|scope| -> TestResult<Vec<(Plan, Option<Graph>)>> {
         // The instances move to the capture thread, as a worker's do.
         let thread = scope.spawn(move || -> Result<Vec<(Plan, Option<Graph>)>> {
             let context = platform::PrimaryContext::retain(DEVICE)?;
@@ -696,7 +696,7 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
 /// captures it, and the capture succeeds.
 #[test]
 #[ignore = "requires a GPU"]
-fn a_generation_rehearses_a_bucket_it_adds_before_capturing_it() -> Outcome {
+fn a_generation_rehearses_a_bucket_it_adds_before_capturing_it() -> TestResult {
     let bench = Bench::open()?;
     let next = Arc::new(bench.serving.next(2));
     let added = Bucket::decode(3, Variant::DecodeGreedy);

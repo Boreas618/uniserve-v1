@@ -8,7 +8,7 @@
 //! versions of Triton, the CuTe DSL, the CUDA toolkit, cuDNN and the host C++ compiler, the
 //! environment's distributions, its interpreter and the digest of its compile driver and of the
 //! kernel sources' shared library. Every compile job runs through that interpreter with the
-//! description handed back in its request, and the description's digest is part of every key
+//! description passed back in its request, and the description's digest is part of every key
 //! ([`crate::Key`]).
 //!
 //! A host without a source tree, or whose environment uv cannot create, compiles nothing: it
@@ -262,7 +262,7 @@ pub struct Kernels {
 }
 
 /// The toolchain description `uniserve-compile toolchain --json` prints
-/// (`uniserve_compile.toolchain.Toolchain`), which a compile job is handed back in its request.
+/// (`uniserve_compile.toolchain.Toolchain`), which a compile job is passed back in its request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Toolchain {
