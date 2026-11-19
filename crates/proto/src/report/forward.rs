@@ -17,14 +17,14 @@ pub struct StreamTime {
     pub state: String,
 }
 
-/// One operator launch of a descriptor key: the key of
-/// [`ForwardStats::kernel_launches`].
+/// One operator's launches of one kernel: the key of [`ForwardStats::kernel_launches`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct KernelLaunch {
     /// The operator, as its package names it (`gemm`, `index`, ...).
     pub operator: String,
-    /// The descriptor key its launch was bound under.
-    pub key: String,
+    /// The kernel the call resolved to, as its launch table's entry states it: the path it
+    /// resolved at, the kernel's identity and the key of every module its launch reached.
+    pub kernel: String,
 }
 
 /// One driver call one serving thread made that waited for the device: the
@@ -91,7 +91,7 @@ pub struct ForwardStats {
     /// Fence probe records the rank's reader lost: overwritten before it
     /// read them.
     pub fence_records_lost: u64,
-    /// The operator launches of the rank's serving forwards, by operator and descriptor key:
+    /// The operator launches of the rank's serving forwards, by operator and kernel:
     /// each entry of a replayed graph's launch table, and of the profile run's table of a
     /// forward run eagerly. A rank states them about once a second rather than with every
     /// batch, and a report holds what accumulated since the rank last stated them.

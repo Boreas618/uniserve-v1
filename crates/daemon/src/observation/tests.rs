@@ -76,8 +76,8 @@ async fn json(store: &Store, sql: &str) -> serde_json::Value {
 async fn design_queries_read_written_rows() {
     let (store, clock) = store(Retention::default());
     let kernels = "uniserve_kernel_launches_total";
-    let gemm = labels(&[("op", "gemm"), ("descriptor", "bf16")]);
-    let norm = labels(&[("op", "rms_norm"), ("descriptor", "4096")]);
+    let gemm = labels(&[("op", "gemm"), ("kernel", "bf16")]);
+    let norm = labels(&[("op", "rms_norm"), ("kernel", "4096")]);
 
     at(&clock, 0.0);
     store.add(kernels, &gemm, 41, 96.0).unwrap();
@@ -100,7 +100,7 @@ async fn design_queries_read_written_rows() {
 
     let inventory = json(
         &store,
-        "SELECT labels['op'], labels['descriptor'], sum(value) AS launches \
+        "SELECT labels['op'], labels['kernel'], sum(value) AS launches \
          FROM stats WHERE name = 'uniserve_kernel_launches_total' \
          GROUP BY 1, 2 ORDER BY launches DESC",
     )

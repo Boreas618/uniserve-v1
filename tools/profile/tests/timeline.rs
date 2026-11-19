@@ -21,16 +21,16 @@ fn spans(rows: &Value) -> Vec<Span> {
 /// other). Times are nanoseconds since the Unix epoch.
 fn request_path() -> Value {
     json!([
-        {"labels": {"process": "worker", "replica": "0", "rank": "1", "op": "gemm", "descriptor": "bf16"},
-         "fields": {"start": "1000004000", "end": "1000006000", "batch": "7", "kernel": "gemm"}},
+        {"labels": {"process": "worker", "replica": "0", "rank": "1", "op": "gemm", "kernel": "bf16"},
+         "fields": {"start": "1000004000", "end": "1000006000", "batch": "7"}},
         {"labels": {"process": "daemon"},
          "fields": {"start": "1000000000", "end": "1000001000", "request": "r1", "stage": "tokenize"}},
         {"labels": {"process": "scheduler", "replica": "0"},
          "fields": {"start": "1000002000", "end": "1000002500", "request": "r1", "batch": "7"}},
         {"labels": {"process": "worker", "replica": "0", "rank": "0"},
          "fields": {"start": "1000003000", "end": "1000008000", "batch": "7", "stage": "launch"}},
-        {"labels": {"process": "worker", "replica": "0", "rank": "0", "op": "gemm", "descriptor": "bf16"},
-         "fields": {"start": "1000004000", "end": "1000005000", "batch": "7", "kernel": "gemm"}},
+        {"labels": {"process": "worker", "replica": "0", "rank": "0", "op": "gemm", "kernel": "bf16"},
+         "fields": {"start": "1000004000", "end": "1000005000", "batch": "7"}},
         {"labels": {"process": "daemon"},
          "fields": {"start": "1000009000", "end": "1000009500", "request": "r1", "stage": "detokenize"}}
     ])
@@ -109,7 +109,7 @@ fn slices(trace: &Value, pid: i64) -> Vec<(String, String, f64, f64)> {
 /// A request's timeline is a process per place in the request's path, in
 /// that order; the request's spans share its track; the membership record
 /// is a slice on that track whose arrows reach batch 7's first span on each
-/// rank; a kernel keeps its operator and descriptor; times start at the
+/// rank; a kernel keeps its operator and kernel; times start at the
 /// earliest span, in microseconds.
 #[test]
 fn a_request_timeline_links_the_request_to_its_batch_on_every_rank() {
@@ -160,7 +160,7 @@ fn a_request_timeline_links_the_request_to_its_batch_on_every_rank() {
         .expect("the rank 1 kernel");
     assert_eq!(
         gemm["args"],
-        json!({"op": "gemm", "descriptor": "bf16", "batch": "7", "kernel": "gemm"})
+        json!({"op": "gemm", "kernel": "bf16", "batch": "7"})
     );
 
     // Each arrow starts on the membership record and ends on the batch's

@@ -502,10 +502,10 @@ impl Recorder {
             at.insert("state".to_owned(), time.state.clone());
             self.add("uniserve_stream_seconds_total", &at, revision, seconds(us));
         }
-        // The kernel inventory: what each operator launched under each descriptor key.
+        // The kernel inventory: what each operator launched of each kernel.
         for (launch, &count) in &worker.kernel_launches {
             let mut at = with(labels, "op", &launch.operator);
-            at.insert("descriptor".to_owned(), launch.key.clone());
+            at.insert("kernel".to_owned(), launch.kernel.clone());
             self.add(
                 "uniserve_kernel_launches_total",
                 &at,
@@ -1000,7 +1000,7 @@ mod tests {
 
     /// A domain's calls and times are counted under their domain and kind, the fence probes'
     /// step durations are one histogram per phase and module class, in seconds, the kernel
-    /// inventory is one counter per operator and descriptor key, and the experts' tokens one
+    /// inventory is one counter per operator and kernel, and the experts' tokens one
     /// counter per routed layer and expert.
     #[tokio::test]
     async fn breakdowns_are_labelled_by_their_keys() {
@@ -1028,7 +1028,7 @@ mod tests {
                 kernel_launches: [(
                     proto::report::KernelLaunch {
                         operator: "gemm".to_owned(),
-                        key: "m128_n256".to_owned(),
+                        kernel: "m128_n256".to_owned(),
                     },
                     96,
                 )]
@@ -1071,7 +1071,7 @@ mod tests {
         assert_eq!(step[0]["histogram"]["max"], 0.004);
         let kernels = rows(
             store,
-            "SELECT labels['op'] AS op, labels['descriptor'] AS descriptor, sum(value) AS launches \
+            "SELECT labels['op'] AS op, labels['kernel'] AS kernel, sum(value) AS launches \
              FROM stats WHERE name = 'uniserve_kernel_launches_total' GROUP BY 1, 2",
         )
         .await;
@@ -1079,7 +1079,7 @@ mod tests {
         assert_eq!(
             (
                 &kernels[0]["op"],
-                &kernels[0]["descriptor"],
+                &kernels[0]["kernel"],
                 &kernels[0]["launches"]
             ),
             (&"gemm".into(), &"m128_n256".into(), &96.0.into())
