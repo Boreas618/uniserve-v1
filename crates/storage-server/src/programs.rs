@@ -1,5 +1,5 @@
 //! The deployments' KV programs on this server (`specs/kv-cache.md` §5): one instance of each
-//! deployment's program, run by the program host every component of a deployment shares
+//! deployment's program, run by the program host every process of a deployment shares
 //! (`program`), at its two hooks.
 //!
 //! - **Handoff**, on the decode side's server, for every prefill-to-decode handoff

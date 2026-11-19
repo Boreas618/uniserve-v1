@@ -103,10 +103,10 @@ fn synthetic_video() -> std::fs::File {
     file
 }
 
-/// The clip that decodes all of [`synthetic_video`] at its own rate and canvas.
+/// The clip that decodes all of [`synthetic_video`] at its own rate and resolution.
 const VIDEO: VideoClip = VideoClip {
     frame_rate: 10,
-    canvas: (32, 24),
+    resolution: (32, 24),
     frames: 4,
     vae_frames: 4,
     start_frame: 0,
@@ -114,7 +114,7 @@ const VIDEO: VideoClip = VideoClip {
 
 /// RGB24 bytes of every frame `clip` decodes.
 fn clip_bytes(clip: &VideoClip) -> usize {
-    clip.frames as usize * clip.canvas.0 as usize * clip.canvas.1 as usize * 3
+    clip.frames as usize * clip.resolution.0 as usize * clip.resolution.1 as usize * 3
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn reference_videos_refuse_a_clip_the_video_does_not_hold() {
     ));
     // A clip whose rows disagree with the decoded frames is refused.
     let mut wider = VIDEO;
-    wider.canvas = (VIDEO.canvas.0 + 1, VIDEO.canvas.1);
+    wider.resolution = (VIDEO.resolution.0 + 1, VIDEO.resolution.1);
     assert!(matches!(
         read_video(&file, &wider, &mut out),
         Err(Error::Invalid(_))
@@ -196,7 +196,7 @@ fn conditions_refuse_an_encoded_prefix_longer_than_the_decoded_clip() {
     let file = synthetic_video();
     let mut clip = VIDEO;
     clip.vae_frames = clip.frames + 1;
-    let rows = clip.vae_frames as usize * clip.canvas.0 as usize * clip.canvas.1 as usize;
+    let rows = clip.vae_frames as usize * clip.resolution.0 as usize * clip.resolution.1 as usize;
     let mut pixels = vec![0u8; rows * 3];
     assert!(matches!(
         read_conditions(
@@ -245,7 +245,7 @@ fn readers_refuse_a_transform_the_host_cannot_address() {
 
     let file = synthetic_video();
     let mut clip = VIDEO;
-    clip.canvas = (65_536, 65_536);
+    clip.resolution = (65_536, 65_536);
     clip.frames = u32::MAX;
     clip.vae_frames = 1;
     let mut no_frames = Vec::new();

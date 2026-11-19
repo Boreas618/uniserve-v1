@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use proto::MappedMedia;
 use proto::request::{DiffusionRequest, DiffusionSamplingParams, RequestId, Trajectory};
-use proto::video::{Canvas, Condition, Conditions};
+use proto::video::{Condition, Conditions, Resolution};
 use scheduling::processing::video::{
     ConditionInput, Facts, InputError, Length, Process, Reference, ReferenceKind, VideoInput,
     VideoSpec,
@@ -112,11 +112,11 @@ impl VideoGenerationRequest {
 }
 
 /// A `WxH` size.
-fn parse_size(size: &str) -> Result<Canvas, InputError> {
+fn parse_size(size: &str) -> Result<Resolution, InputError> {
     size.split_once('x')
         .and_then(|(width, height)| Some((width.parse().ok()?, height.parse().ok()?)))
         .filter(|(width, height)| *width > 0 && *height > 0)
-        .map(|(width, height)| Canvas { width, height })
+        .map(|(width, height)| Resolution { width, height })
         .ok_or_else(|| {
             InputError::invalid(
                 "size",
@@ -129,7 +129,7 @@ fn parse_size(size: &str) -> Result<Canvas, InputError> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProcessedVideo {
     /// The output raster.
-    pub size: Canvas,
+    pub size: Resolution,
     /// The frames generated.
     pub num_frames: u32,
     /// The output's frame rate, in frames per second.

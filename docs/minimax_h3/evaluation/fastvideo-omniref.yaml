@@ -51,7 +51,7 @@ server:
   port: 18083
   served_model_name: MiniMax-H3
 
-# Requests state their canvas, frames, steps and seed; these defaults fix the
+# Requests state their resolution, frames, steps and seed; these defaults fix the
 # fields H3 requires but requests do not carry.
 default_request:
   negative_prompt: ""

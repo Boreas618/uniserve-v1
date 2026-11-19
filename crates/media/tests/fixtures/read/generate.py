@@ -36,8 +36,8 @@ Manifests (one case per line, one `<name>.out` per case beside the media):
   lossy decoder, zero for a lossless input).
 - `audio/cases.txt`: `name file native_rate start source_samples samples rate`
   (the expected bytes are `[samples, 2]` float32, sample-major).
-- `video/cases.txt`: `name file frame_rate canvas_w canvas_h frames start_frame`
-  (the expected bytes are `[frames, canvas_h, canvas_w, 3]` RGB24).
+- `video/cases.txt`: `name file frame_rate width height frames start_frame`
+  (the expected bytes are `[frames, height, width, 3]` RGB24).
 """
 
 from __future__ import annotations
@@ -304,7 +304,7 @@ def video_cases() -> None:
         file.write(" ".join(str(value) for value in audio_transform) + "\n")
 
     cases = [
-        # (name, source, frame_rate, canvas, frames, start_frame)
+        # (name, source, frame_rate, resolution, frames, start_frame)
         ("scaled", path, 8, (16, 12), 3, 2),
         ("native", path, 10, (32, 24), 5, 0),
         ("soundtrack", soundtrack, 10, (32, 24), 5, 0),

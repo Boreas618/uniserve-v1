@@ -52,11 +52,11 @@ use nn::{
 };
 use processing::minimax_h3::rules::{VisualRows, condition_tiles};
 use processing::minimax_h3::{
-    CANVAS_RULE, ConditionPacking, DenoiserInfo, MIN_SECONDS, PIPELINE_CLASS, PreparedCondition,
-    REFERENCE_LIMITS, ReferenceLimits, ServedCanvas, named_canvases,
+    ConditionPacking, DenoiserInfo, MIN_SECONDS, PIPELINE_CLASS, PreparedCondition,
+    REFERENCE_LIMITS, RESOLUTION_RULE, ReferenceLimits, ServedResolution, named_resolutions,
 };
 use proto::config::{Partition, Quantization};
-use proto::video::Canvas;
+use proto::video::Resolution;
 
 use crate::minimax_h3::adapter::FastVideoLora;
 use crate::minimax_h3::audio_vae::{AudioDecoder, AudioEncoder};
@@ -689,10 +689,10 @@ impl VideoModel for MinimaxH3 {
         }
     }
 
-    fn canvases(&self) -> nn::Result<Vec<(u32, u32)>> {
+    fn resolutions(&self) -> nn::Result<Vec<(u32, u32)>> {
         Ok(resolutions()?
             .into_iter()
-            .map(|served| (served.canvas.width, served.canvas.height))
+            .map(|served| (served.resolution.width, served.resolution.height))
             .collect())
     }
 
@@ -708,7 +708,7 @@ impl VideoModel for MinimaxH3 {
     }
 
     /// `t2va` carries no condition; `fl2va` anchors the first frame, the last or both, each a
-    /// keyframe at the canvas presented in the prompt; `ref2va` carries references of the
+    /// keyframe at the resolution presented in the prompt; `ref2va` carries references of the
     /// client's media, each image and video presented in the prompt, up to the declared limits
     /// ([`REFERENCE_LIMITS`]).
     fn requests(&self) -> Vec<RequestKind> {
@@ -722,7 +722,7 @@ impl VideoModel for MinimaxH3 {
                 },
                 VideoTask::FirstLastToVideoAudio => RequestKind {
                     roles: vec![ConditionRole::FirstFrame, ConditionRole::LastFrame],
-                    media: ConditionMedia::Canvas,
+                    media: ConditionMedia::Resolution,
                     vision_blocks: 2,
                 },
                 VideoTask::ReferenceToVideoAudio => RequestKind {
@@ -740,7 +740,7 @@ impl VideoModel for MinimaxH3 {
         Ok(denoiser.config().capacity_unit())
     }
 
-    /// A keyframe is prepared as request processing prepares it, fitted to the canvas, and
+    /// A keyframe is prepared as request processing prepares it, fitted to the resolution, and
     /// takes the tiles its patches pack into; a reference takes the tiles of its own extents
     /// ([`reference_rows`]).
     fn condition_rows(
@@ -750,7 +750,7 @@ impl VideoModel for MinimaxH3 {
     ) -> nn::Result<u32> {
         let denoiser = self.placed("no condition is laid out")?;
         let packing = self.condition_packing(denoiser)?;
-        let canvas = Canvas { width, height };
+        let resolution = Resolution { width, height };
 
         let mut rows: u32 = 0;
         for (order, condition) in conditions.iter().enumerate() {
@@ -766,14 +766,14 @@ impl VideoModel for MinimaxH3 {
                     order,
                     condition.role,
                     &image,
-                    canvas,
+                    resolution,
                     order,
                     true,
                     processor,
                 )
                 .map_err(|error| ID.config(format!("a keyframe of {width}x{height}: {error}")))?;
 
-                processing::minimax_h3::condition_rows(&[prepared], canvas, &packing)
+                processing::minimax_h3::condition_rows(&[prepared], resolution, &packing)
             };
             rows = rows.saturating_add(taken);
         }
@@ -782,7 +782,7 @@ impl VideoModel for MinimaxH3 {
 
     fn largest_conditions(
         &self,
-        canvas: (u32, u32),
+        resolution: (u32, u32),
         frames: u32,
         rows: u32,
     ) -> nn::Result<Vec<ConditionShape>> {
@@ -791,7 +791,7 @@ impl VideoModel for MinimaxH3 {
             return Ok(Vec::new());
         }
         Ok(largest_references(
-            canvas,
+            resolution,
             frames,
             rows,
             &self.condition_packing(denoiser)?,
@@ -847,7 +847,7 @@ impl VideoModel for MinimaxH3 {
             schedule_points: steps + 1,
             video_shift: f64::from(schedule.video_shift),
             audio_shift: f64::from(schedule.audio_shift),
-            canvases: served_resolutions(sizes)?,
+            resolutions: served_resolutions(sizes)?,
             references: if tasks.contains(&VideoTask::ReferenceToVideoAudio) {
                 REFERENCE_LIMITS
             } else {
@@ -966,12 +966,12 @@ fn served_tasks(stated: &[VideoTask], stages: Option<&BTreeSet<String>>) -> Resu
 }
 
 /// A keyframe of `resolution`, anchoring the frame of `role`.
-fn keyframe(role: ConditionRole, resolution: &ServedCanvas) -> ConditionShape {
+fn keyframe(role: ConditionRole, resolution: &ServedResolution) -> ConditionShape {
     ConditionShape {
         role,
         frames: 1,
-        height: resolution.canvas.height,
-        width: resolution.canvas.width,
+        height: resolution.resolution.height,
+        width: resolution.resolution.width,
         audio_samples: 0,
     }
 }
@@ -1000,8 +1000,8 @@ fn condition_capacity(config: &Config, task: VideoTask) -> Result<u32> {
             VideoTask::ReferenceToVideoAudio => vec![ConditionShape {
                 role: ConditionRole::Reference,
                 frames: FRAMES.clip_frames,
-                height: resolution.canvas.height,
-                width: resolution.canvas.width,
+                height: resolution.resolution.height,
+                width: resolution.resolution.width,
                 audio_samples: FRAMES.clip_frames * AUDIO_SAMPLE_RATE / FPS,
             }],
         };
@@ -1032,13 +1032,13 @@ fn timeline(seconds: f64) -> Result<u32> {
 
 /// The resolutions every H3 checkpoint generates: the resolution rule's of each named aspect
 /// ratio.
-fn resolutions() -> Result<Vec<ServedCanvas>> {
-    named_canvases().map_err(|error| ID.config(format!("the resolution rule: {error}")))
+fn resolutions() -> Result<Vec<ServedResolution>> {
+    named_resolutions().map_err(|error| ID.config(format!("the resolution rule: {error}")))
 }
 
 /// The resolutions of the sizes a deployment serves, each with the aspect ratio that names it,
 /// in the deployment's order.
-fn served_resolutions(sizes: &[(u32, u32)]) -> Result<Vec<ServedCanvas>> {
+fn served_resolutions(sizes: &[(u32, u32)]) -> Result<Vec<ServedResolution>> {
     if sizes.is_empty() {
         return Err(
             ID.config("this deployment serves no size, so no raster could be decoded".to_owned())
@@ -1051,7 +1051,9 @@ fn served_resolutions(sizes: &[(u32, u32)]) -> Result<Vec<ServedCanvas>> {
         .map(|&(width, height)| {
             generated
                 .iter()
-                .find(|served| served.canvas.width == width && served.canvas.height == height)
+                .find(|served| {
+                    served.resolution.width == width && served.resolution.height == height
+                })
                 .cloned()
                 .ok_or_else(|| {
                     ID.config(format!(
@@ -1061,7 +1063,7 @@ fn served_resolutions(sizes: &[(u32, u32)]) -> Result<Vec<ServedCanvas>> {
                             .iter()
                             .map(|served| format!(
                                 "{}x{}",
-                                served.canvas.width, served.canvas.height
+                                served.resolution.width, served.resolution.height
                             ))
                             .collect::<Vec<_>>()
                             .join(", ")
@@ -1092,7 +1094,7 @@ fn reference_rows(shape: &ConditionShape, packing: &ConditionPacking) -> u32 {
     condition_tiles(audio as u32, visual, packing).saturating_mul(packing.tile_rows.get())
 }
 
-/// The largest references a layout of `rows` condition rows holds, for a request at `canvas`
+/// The largest references a layout of `rows` condition rows holds, for a request at `resolution`
 /// lasting at most `longest` frames: the largest image an admitted request presents that the
 /// rows hold, the longest and widest video with its soundtrack they hold, and the longest track
 /// alone they hold, in that order, each present when the rows hold any of its form.
@@ -1101,10 +1103,10 @@ fn reference_rows(shape: &ConditionShape, packing: &ConditionPacking) -> u32 {
 /// references are and are none of a request's own: an opening of the layout encodes its
 /// references one after another, and none is larger in pixels, in frames or in samples than one
 /// of these. An image reference is encoded at a short edge of at most the declared edge
-/// ([`REFERENCE_LIMITS`]`.image_short_edge`) within the canvas rule's aspects, so the largest
+/// ([`REFERENCE_LIMITS`]`.image_short_edge`) within the resolution rule's aspects, so the largest
 /// is that edge by four times it, fewer cells where the rows hold fewer, as square as they
-/// divide. A video reference is put on the canvas of its aspect and lasts at most the generated
-/// video: the longest lasts `longest` frames at `canvas`, its frames and then its sides halved
+/// divide. A video reference is put on the resolution of its aspect and lasts at most the generated
+/// video: the longest lasts `longest` frames at `resolution`, its frames and then its sides halved
 /// until its rows fit.
 fn largest_references(
     (width, height): (u32, u32),
@@ -1129,7 +1131,7 @@ fn largest_references(
     // as square as they divide.
     let tile = packing.tile_rows.get();
     let cells = rows / tile * tile;
-    let (narrow, wide) = (CANVAS_RULE.widest.1.max(1), CANVAS_RULE.widest.0);
+    let (narrow, wide) = (RESOLUTION_RULE.widest.1.max(1), RESOLUTION_RULE.widest.0);
     let short = (REFERENCE_LIMITS.image_short_edge / cell).max(1);
     let side = (f64::from(cells).sqrt() as u32).clamp(1, short);
     let long = (cells / side).min(side * wide / narrow);
@@ -1339,8 +1341,8 @@ mod tests {
     /// The largest references a rung of OmniRef's tiling holds: an image, a video with its
     /// soundtrack and a track alone, none taking more rows than the rung, whatever the client's
     /// media are. The widest rung holds the largest image a request presents (the declared short
-    /// edge by four times it) and the longest video at the canvas; a rung too small for a video
-    /// at the canvas holds one of halved sides.
+    /// edge by four times it) and the longest video at the resolution; a rung too small for a video
+    /// at the resolution holds one of halved sides.
     #[test]
     fn a_rung_holds_the_largest_reference_of_each_form() {
         // OmniRef's tiling: 128-row tiles, a video's token grid in tiles of 4 x 4 x 8 tokens.

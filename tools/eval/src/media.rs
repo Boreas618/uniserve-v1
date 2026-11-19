@@ -149,7 +149,7 @@ pub fn inspect_video(data: &[u8], declared: &str) -> Result<DecodedVideo, VideoE
     let rate = fps_numerator.div_ceil(fps_denominator);
     let clip = media::read::VideoClip {
         frame_rate: rate,
-        canvas: (video.width, video.height),
+        resolution: (video.width, video.height),
         frames,
         vae_frames: frames,
         start_frame: 0,

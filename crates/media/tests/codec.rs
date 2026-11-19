@@ -7,7 +7,7 @@
 //! its frames decoded ([`media::read_video`]) and its soundtrack decoded
 //! ([`media::probe::decoded_track`]) through the FFmpeg libraries the crate
 //! links. They assert what the media output must be: codec, pixel format,
-//! canvas, frame count, frame rate, per-unit content in order, a stereo AAC
+//! resolution, frame count, frame rate, per-unit content in order, a stereo AAC
 //! track covering the video's duration, and the refusals of malformed
 //! assemblies.
 
@@ -50,14 +50,14 @@ fn audio_stream(payload: &[u8]) -> AudioStream {
 }
 
 /// Every video frame of an MP4 of `frames` frames at `width` x `height` and
-/// [`FRAME_RATE`], decoded to packed RGB24 at its own rate and canvas: a frame
+/// [`FRAME_RATE`], decoded to packed RGB24 at its own rate and resolution: a frame
 /// off the stream's timeline would be repeated or dropped by the resampling.
 fn decoded_frames(payload: &[u8], frames: u32, width: u32, height: u32) -> Vec<u8> {
     let mut file = tempfile::tempfile().expect("a scratch file");
     file.write_all(payload).expect("writing the MP4");
     let clip = VideoClip {
         frame_rate: FRAME_RATE,
-        canvas: (width, height),
+        resolution: (width, height),
         frames,
         vae_frames: frames,
         start_frame: 0,
@@ -114,7 +114,7 @@ fn the_serving_encoders_are_available() {
 }
 
 #[test]
-fn each_canvas_encodes_to_a_valid_h264_mp4() {
+fn each_resolution_encodes_to_a_valid_h264_mp4() {
     for (width, height, frames) in [(64u32, 48u32, 3usize), (96, 64, 4), (48, 80, 2)] {
         let payload = encode(width, height, frames, 90);
         let video = video_stream(&payload);
@@ -280,14 +280,14 @@ fn a_session_assembles_a_complete_request_and_refuses_the_rest() {
         Err(Error::Invalid(_))
     ));
 
-    // A unit of another canvas is not this request's.
-    let mut wrong_canvas = MuxSession::open(64, 48, FRAME_RATE, AUDIO_RATE, &[frames, frames])
+    // A unit of another resolution is not this request's.
+    let mut wrong_resolution = MuxSession::open(64, 48, FRAME_RATE, AUDIO_RATE, &[frames, frames])
         .expect("a valid session");
-    wrong_canvas
+    wrong_resolution
         .append(std::slice::from_ref(&encoded))
         .expect("the first unit");
     assert!(matches!(
-        wrong_canvas.append(&[encode(96, 64, frames as usize, 90)]),
+        wrong_resolution.append(&[encode(96, 64, frames as usize, 90)]),
         Err(Error::Invalid(_))
     ));
 

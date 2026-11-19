@@ -65,13 +65,13 @@ pub struct AudioTransform {
     pub rate: u32,
 }
 
-/// The frames and canvas of a reference video's kept clip.
+/// The frames and resolution of a reference video's kept clip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoClip {
     /// The model's frame rate the video is resampled to.
     pub frame_rate: u32,
-    /// The clip's `(width, height)` canvas.
-    pub canvas: (u32, u32),
+    /// The clip's `(width, height)` resolution.
+    pub resolution: (u32, u32),
     /// Kept frames, starting at `start_frame`, that the decode produces.
     pub frames: u32,
     /// The leading decoded frames the condition's pixel rows cover (the
@@ -143,19 +143,19 @@ struct Rgb24 {
 /// A clip comes from a peer, so an extent the host cannot address must fail the
 /// request rather than overflow the arithmetic that sizes its buffers.
 fn clip_bytes(clip: &VideoClip) -> Result<(usize, usize)> {
-    let frame = (clip.canvas.0 as usize)
-        .checked_mul(clip.canvas.1 as usize)
+    let frame = (clip.resolution.0 as usize)
+        .checked_mul(clip.resolution.1 as usize)
         .and_then(|area| area.checked_mul(3))
         .ok_or_else(|| {
             Error::Invalid(format!(
                 "a reference video's clip of {}x{} frames exceeds the host's address space",
-                clip.canvas.0, clip.canvas.1
+                clip.resolution.0, clip.resolution.1
             ))
         })?;
     let total = frame.checked_mul(clip.frames as usize).ok_or_else(|| {
         Error::Invalid(format!(
             "a reference video's clip of {} frames of {}x{} exceeds the host's address space",
-            clip.frames, clip.canvas.0, clip.canvas.1
+            clip.frames, clip.resolution.0, clip.resolution.1
         ))
     })?;
     Ok((frame, total))
@@ -362,7 +362,7 @@ pub fn read_audio(source: &[u8], transform: &AudioTransform, out: &mut [f32]) ->
 /// The video's first stream that is not cover art is decoded, put upright by
 /// its display matrix, resampled to the clip's frame rate (FFmpeg's `fps`
 /// filter), its first `start_frame` resampled frames skipped, and each kept
-/// frame scaled with LANCZOS to the clip's canvas (the scale follows the trim,
+/// frame scaled with LANCZOS to the clip's resolution (the scale follows the trim,
 /// so it never sees a skipped frame) and converted to RGB24: the frames
 /// FFmpeg's command-line tool produces from the file with
 /// `-vf fps=R,trim=start_frame=S,scale=W:H:flags=lanczos,setsar=1 -pix_fmt rgb24`.
@@ -398,7 +398,7 @@ fn extents(condition: &ConditionRead<'_>) -> (usize, usize) {
     let pixels = if let Some(image) = condition.image {
         image.window.2 as usize * image.window.3 as usize
     } else if let Some(clip) = condition.video {
-        clip.vae_frames as usize * clip.canvas.0 as usize * clip.canvas.1 as usize
+        clip.vae_frames as usize * clip.resolution.0 as usize * clip.resolution.1 as usize
     } else {
         0
     };

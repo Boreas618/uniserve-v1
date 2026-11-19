@@ -117,7 +117,7 @@ pub fn changes<T: Reload>(previous: Option<&T>, next: &T) -> Vec<Change> {
     changes
 }
 
-/// The effects one change executes once merged: what each component of the deployment does.
+/// The effects one change executes once merged: what each process of the deployment does.
 ///
 /// The change takes one of two paths. On the fast path the serving engine process takes every
 /// effect in place (`step`, `order`, `program`, `generation`). On the slow path the daemon

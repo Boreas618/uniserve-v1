@@ -112,7 +112,7 @@ The model a deployment's `main` registers for the checkpoint's architecture (`ar
 
 ### Effects
 
-Every option declares how a change of it takes effect, and a change takes the least its options need: the effects of the options it changes, merged per component.
+Every option declares how a change of it takes effect, and a change takes the least its options need: the effects of the options it changes, merged per process (the daemon, the engines, the Storage Server).
 
 | Effect | What happens |
 | --- | --- |

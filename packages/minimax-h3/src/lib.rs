@@ -54,7 +54,7 @@ pub fn register() {
     register::model::<MinimaxH3>(ARCHITECTURE);
 }
 
-/// The longest video, in seconds, and the largest canvas, in latent cells: the bound of a
+/// The longest video, in seconds, and the largest resolution, in latent cells: the bound of a
 /// request's latents.
 const MAX_SECONDS: u32 = 15;
 const MAX_LATENT_CELLS: u32 = (768 / LATENT_COMPRESSION) * (1344 / LATENT_COMPRESSION);
@@ -94,7 +94,7 @@ fn field<T: std::str::FromStr>(request: &Request, name: &str) -> Result<T> {
         .ok_or_else(|| Error::new(format!("the request's record states no `{name}`")))
 }
 
-/// The canvases the network generates, `(width, height)`: the 768-pixel short edge at each named
+/// The resolutions the network generates, `(width, height)`: the 768-pixel short edge at each named
 /// aspect ratio, 21:9 to 9:16.
 const RESOLUTIONS: [(u32, u32); 6] = [
     (1536, 672),
@@ -221,7 +221,7 @@ fn layout_rows(layout: &Layout, vsa: Option<&VsaConfig>) -> usize {
 }
 
 impl MinimaxH3 {
-    /// The rows of the largest layout of `capacity` at any canvas the network generates and any
+    /// The rows of the largest layout of `capacity` at any resolution the network generates and any
     /// timeline of the frame rule up to the capacity's longest: the bound the attention's kernels
     /// are compiled for, one for every layout of a deployment.
     fn max_rows(&self, capacity: &Capacity) -> usize {

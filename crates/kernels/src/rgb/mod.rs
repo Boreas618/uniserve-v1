@@ -35,7 +35,7 @@ pub(crate) fn register(registry: &mut Registry) {
 /// ([`outer_strides`]). A view with a **zero** stride on an axis (a broadcast) and one whose axes
 /// **overlap** (`stride[i]` below `extent[i+1] · stride[i+1]`, two elements sharing a byte) are
 /// refused. A sub-region of a larger raster passes: it is only a bigger outer stride, which is
-/// what the decoder's tile-in-a-canvas write needs.
+/// what the decoder's tile-in-a-resolution write needs.
 fn raster(name: &str, view: &Operand) -> Result<()> {
     let rank = view.rank();
     for axis in 0..rank {
@@ -188,7 +188,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_tile_inside_a_canvas_is_accepted_and_a_broadcast_or_an_overlap_is_not() {
+    fn a_tile_inside_a_raster_is_accepted_and_a_broadcast_or_an_overlap_is_not() {
         let view = |strides: &[u64]| {
             Operand::with_strides(
                 DevicePtr::from_address(0),
@@ -198,7 +198,7 @@ mod tests {
             )
         };
 
-        // One tile of a larger packed raster, placed every 1000 bytes along the canvas's rows.
+        // One tile of a larger packed raster, placed every 1000 bytes along the larger raster's rows.
         let tile = view(&[4 * 1000, 1000, 3, 1]);
         raster("out", &tile).expect("a sub-region is a valid raster");
         assert_eq!(outer_strides(&tile), [4000, 1000, 3]);

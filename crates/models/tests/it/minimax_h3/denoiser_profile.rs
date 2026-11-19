@@ -32,7 +32,7 @@ use proto::config::{PrecisionMode, Quantization, WeightFormat};
 use crate::releases::{FASTH3_4_STEP, FASTH3_4_STEP_NVFP4, FASTH3_8_STEP, MINIMAX_H3};
 
 /// The resolution the profiled deployments serve: 16:9.
-const CANVAS: (u32, u32) = (1344, 768);
+const RESOLUTION: (u32, u32) = (1344, 768);
 
 /// The longest prompt the profiled deployments admit, in rows.
 const TEXT_ROWS: u32 = 2048;
@@ -109,8 +109,8 @@ fn small(model: &dyn VideoModel) -> VideoRequest {
     let condition_rows = (!kind.roles.is_empty()).then_some(LEAST_RUNG);
 
     VideoRequest {
-        width: CANVAS.0,
-        height: CANVAS.1,
+        width: RESOLUTION.0,
+        height: RESOLUTION.1,
         frames: model.timelines(4.0).unwrap()[0],
         fps: model.frame_rate(),
         roles: kind.roles,
@@ -123,25 +123,25 @@ fn small(model: &dyn VideoModel) -> VideoRequest {
 
 /// The largest layout the profiled deployments capture: a fifteen-second output on the widest
 /// condition rung, `rows` rows, of the network's last kind of request, opened with every
-/// keyframe at the canvas when the kind anchors keyframes, or with the largest image reference
+/// keyframe at the resolution when the kind anchors keyframes, or with the largest image reference
 /// the rung holds when it takes references.
 fn large(model: &dyn VideoModel, rows: u32) -> VideoRequest {
     let kind = model.requests().pop().unwrap();
     let frames = model.timeline(15.0).unwrap();
     let conditions: Vec<ConditionShape> = match kind.media {
-        ConditionMedia::Canvas => kind
+        ConditionMedia::Resolution => kind
             .roles
             .iter()
             .map(|role| ConditionShape {
                 role: *role,
                 frames: 1,
-                height: CANVAS.1,
-                width: CANVAS.0,
+                height: RESOLUTION.1,
+                width: RESOLUTION.0,
                 audio_samples: 0,
             })
             .collect(),
         ConditionMedia::Client => model
-            .largest_conditions(CANVAS, frames, rows)
+            .largest_conditions(RESOLUTION, frames, rows)
             .unwrap()
             .into_iter()
             .filter(|reference| reference.frames == 1)
@@ -150,8 +150,8 @@ fn large(model: &dyn VideoModel, rows: u32) -> VideoRequest {
     };
 
     VideoRequest {
-        width: CANVAS.0,
-        height: CANVAS.1,
+        width: RESOLUTION.0,
+        height: RESOLUTION.1,
         frames,
         fps: model.frame_rate(),
         roles: conditions.iter().map(|condition| condition.role).collect(),
@@ -398,7 +398,7 @@ fn small_step_operators(model: &dyn VideoModel) -> BTreeSet<&'static str> {
 /// video decoder `model` places.
 fn decode_operators(model: &dyn VideoModel) -> BTreeSet<&'static str> {
     let decoder = model.video_decoder().unwrap();
-    let (width, height) = CANVAS;
+    let (width, height) = RESOLUTION;
     // One temporal unit: the clip's seven latent frames, decoded whole.
     let clip = Clip {
         frames: 7 * 4,

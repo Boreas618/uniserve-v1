@@ -1159,7 +1159,7 @@ int usv_mux_append(UsvMuxer *muxer, const uint8_t *unit, size_t size,
         close_input(&input);
         return fail_invalid("an encoded media unit has no video");
     }
-    /* Every unit of one request is encoded at the request's canvas; a unit of
+    /* Every unit of one request is encoded at the request's resolution; a unit of
      * another raster would either misalign the rows or change the stream's
      * geometry mid-container, so it fails the request here. */
     AVCodecParameters *geometry = input->streams[index]->codecpar;
@@ -1170,7 +1170,7 @@ int usv_mux_append(UsvMuxer *muxer, const uint8_t *unit, size_t size,
     if (width != expected_width || height != expected_height) {
         close_input(&input);
         return fail_invalid(
-            "an encoded media unit is %dx%d, the request's canvas is %dx%d",
+            "an encoded media unit is %dx%d, the request's resolution is %dx%d",
             width, height, expected_width, expected_height);
     }
     code = mux_stream(muxer, input, index, muxer->video, offset, next);
@@ -1707,8 +1707,8 @@ typedef struct {
     int frame_rate;
     int start_frame;
     int frames;
-    int canvas_width;
-    int canvas_height;
+    int clip_width;
+    int clip_height;
     uint8_t *rgb24;
     /* Clip frames written so far. */
     int decoded;
@@ -1799,8 +1799,8 @@ static int video_reader_open_graph(VideoReader *reader, const AVFrame *frame) {
     av_bprintf(&chain,
                "fps=%d,trim=start_frame=%d,scale=%d:%d:flags=lanczos,setsar=1,"
                "format=pix_fmts=rgb24",
-               reader->frame_rate, reader->start_frame, reader->canvas_width,
-               reader->canvas_height);
+               reader->frame_rate, reader->start_frame, reader->clip_width,
+               reader->clip_height);
     if (!av_bprint_is_complete(&chain)) {
         av_bprint_finalize(&chain, NULL);
         return fail("out of memory describing a reference video's filters");
@@ -1844,8 +1844,8 @@ static int video_reader_open_graph(VideoReader *reader, const AVFrame *frame) {
 
 /* Copies every frame the graph holds into the clip, until the clip is full. */
 static int video_reader_drain(VideoReader *reader) {
-    size_t row_bytes = (size_t)reader->canvas_width * 3;
-    size_t frame_bytes = row_bytes * (size_t)reader->canvas_height;
+    size_t row_bytes = (size_t)reader->clip_width * 3;
+    size_t frame_bytes = row_bytes * (size_t)reader->clip_height;
     while (reader->decoded < reader->frames) {
         int code = av_buffersink_get_frame(reader->sink, reader->filtered);
         if (code == AVERROR(EAGAIN) || code == AVERROR_EOF) {
@@ -1855,8 +1855,8 @@ static int video_reader_drain(VideoReader *reader) {
             return fail_averror("filtering a reference video's frame", code);
         }
         AVFrame *out = reader->filtered;
-        if (out->format != AV_PIX_FMT_RGB24 || out->width != reader->canvas_width ||
-            out->height != reader->canvas_height) {
+        if (out->format != AV_PIX_FMT_RGB24 || out->width != reader->clip_width ||
+            out->height != reader->clip_height) {
             av_frame_unref(out);
             return fail("a reference video's filters produced a frame other than the clip's");
         }
@@ -2001,8 +2001,8 @@ int usv_decode_video(int fd, int frame_rate, int start_frame, int frames, int wi
     reader.frame_rate = frame_rate;
     reader.start_frame = start_frame;
     reader.frames = frames;
-    reader.canvas_width = width;
-    reader.canvas_height = height;
+    reader.clip_width = width;
+    reader.clip_height = height;
     reader.rgb24 = rgb24;
     reader.last_pts = AV_NOPTS_VALUE;
 

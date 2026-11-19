@@ -4,7 +4,7 @@
 //! message is the family's own, and it changes only by additions, as the engine interface's
 //! messages do.
 
-/// What a placed video denoiser serves: the tasks it serves, its fixed schedule, the canvases
+/// What a placed video denoiser serves: the tasks it serves, its fixed schedule, the resolutions
 /// the deployment prepared, the references one request may carry and how a request's
 /// conditions are packed into its rows.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -22,10 +22,10 @@ pub struct VideoDenoiser {
     /// Shift of the audio schedule.
     #[prost(double, tag = "4")]
     pub audio_shift: f64,
-    /// The canvases the deployment serves, in the order the deployment names them; the first
-    /// is the canvas of a request that states no size.
+    /// The resolutions the deployment serves, in the order the deployment names them; the first
+    /// is the resolution of a request that states no size.
     #[prost(message, repeated, tag = "5")]
-    pub canvases: Vec<ServedCanvas>,
+    pub resolutions: Vec<ServedResolution>,
     /// The references one request may carry.
     #[prost(message, optional, tag = "6")]
     pub references: Option<ReferenceLimits>,
@@ -34,10 +34,10 @@ pub struct VideoDenoiser {
     pub condition_packing: Option<ConditionPacking>,
 }
 
-/// A canvas a deployment serves, with the pair its model names it by.
+/// A resolution a deployment serves, with the pair its model names it by.
 #[derive(Clone, PartialEq, prost::Message)]
-pub struct ServedCanvas {
-    /// The resolution class in pixels: the canvas's short edge as the model names it.
+pub struct ServedResolution {
+    /// The resolution class in pixels: the resolution's short edge as the model names it.
     #[prost(uint32, tag = "1")]
     pub short_edge: u32,
     /// The display ratio as `W:H`.
@@ -45,12 +45,12 @@ pub struct ServedCanvas {
     pub aspect_ratio: String,
     /// The raster the pair selects.
     #[prost(message, optional, tag = "3")]
-    pub canvas: Option<Canvas>,
+    pub resolution: Option<Resolution>,
 }
 
 /// A raster in pixels.
 #[derive(Clone, Copy, PartialEq, prost::Message)]
-pub struct Canvas {
+pub struct Resolution {
     /// Width in pixels.
     #[prost(uint32, tag = "1")]
     pub width: u32,

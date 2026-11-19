@@ -2,20 +2,20 @@
 //!
 //! A request states references and a size; MiniMax-H3 serves three tasks, and the references say
 //! which ([`VideoTask`]): none is `t2va`, image keyframes alone (`frame_index` 0 or -1) are
-//! `fl2va`, and any reference without a frame index is `ref2va`. A size selects one of the canvases
-//! the deployment serves; without one, an `fl2va` request takes the canvas rule over its first
-//! keyframe and every other request the deployment's first canvas. A duration
+//! `fl2va`, and any reference without a frame index is `ref2va`. A size selects one of the resolutions
+//! the deployment serves; without one, an `fl2va` request takes the resolution rule over its first
+//! keyframe and every other request the deployment's first resolution. A duration
 //! aligns up to the `17n + 5` frame rule, and a frame count must already be one of it. Every
 //! refusal names the public request parameter at fault.
 
-use scheduling::processing::video::Canvas;
+use scheduling::processing::video::Resolution;
 use serde_json::{Value, json};
 
 use super::prompt::present;
 use super::rules::{KEYFRAME_ANCHORS, REFERENCES, ReferenceSizing};
 use super::{
-    AUDIO_SAMPLE_RATE, CANVAS_RULE, DenoiserInfo, FPS, FRAMES, MAX_SECONDS, MIN_SECONDS,
-    PROCESSOR_FILES, VideoTask,
+    AUDIO_SAMPLE_RATE, DenoiserInfo, FPS, FRAMES, MAX_SECONDS, MIN_SECONDS, PROCESSOR_FILES,
+    RESOLUTION_RULE, VideoTask,
 };
 use crate::media::MediaMetadata;
 use crate::qwen_vl::ProcessorConfig;
@@ -27,8 +27,8 @@ use crate::vocabulary::Vocabulary;
 pub struct H3Processor {
     /// What the placed denoiser serves, as its workers described it.
     pub(super) denoiser: DenoiserInfo,
-    /// The canvas of a request that states no size: the first the deployment serves.
-    pub(super) default_canvas: Canvas,
+    /// The resolution of a request that states no size: the first the deployment serves.
+    pub(super) default_resolution: Resolution,
     /// The deployment's longest output, in seconds (`video_config.max_seconds`).
     pub(super) max_seconds: f64,
     /// How the deployment sizes references.
@@ -56,11 +56,11 @@ impl H3Processor {
         }
         let denoiser = DenoiserInfo::decode(binding.description)
             .map_err(|error| format!("the video worker's denoiser: {error}"))?;
-        let default_canvas = denoiser
-            .canvases
+        let default_resolution = denoiser
+            .resolutions
             .first()
-            .map(|served| served.canvas)
-            .ok_or_else(|| "the video worker's denoiser serves no canvas".to_owned())?;
+            .map(|served| served.resolution)
+            .ok_or_else(|| "the video worker's denoiser serves no resolution".to_owned())?;
 
         let sizing = ReferenceSizing::from_options(binding.processor_options, &denoiser.references)
             .map_err(|message| format!("invalid mm_processor_kwargs: {message}"))?;
@@ -76,7 +76,7 @@ impl H3Processor {
 
         Ok(Self {
             denoiser,
-            default_canvas,
+            default_resolution,
             max_seconds: binding.max_seconds,
             sizing,
             vision,
@@ -158,10 +158,10 @@ impl VideoProcessor for H3Processor {
             "tasks": self.denoiser.tasks.iter().map(|task| task.as_str()).collect::<Vec<_>>(),
             "task_references": task_references,
             "sizes": self.served_sizes(),
-            "canvas_rule": {
-                "short_edge": CANVAS_RULE.short_edge,
-                "multiple": CANVAS_RULE.multiple,
-                "max_pixels": CANVAS_RULE.max_pixels,
+            "resolution_rule": {
+                "short_edge": RESOLUTION_RULE.short_edge,
+                "multiple": RESOLUTION_RULE.multiple,
+                "max_pixels": RESOLUTION_RULE.max_pixels,
             },
             "fps": FPS,
             "audio_sample_rate": AUDIO_SAMPLE_RATE,
@@ -209,13 +209,13 @@ impl VideoProcessor for H3Processor {
         let conditions = generation
             .conditions
             .iter()
-            .map(|condition| condition.describe(generation.canvas))
+            .map(|condition| condition.describe(generation.resolution))
             .collect();
 
         Ok(VideoInput {
-            size: Canvas {
-                width: generation.canvas.width,
-                height: generation.canvas.height,
+            size: Resolution {
+                width: generation.resolution.width,
+                height: generation.resolution.height,
             },
             num_frames: generation.num_frames,
             fps: FPS,
@@ -236,7 +236,7 @@ mod tests {
 
     use super::super::prompt::tests::CharacterTokenizer;
     use super::super::{
-        ConditionPacking, DescriptionError, ReferenceLimits, ServedCanvas, vectors,
+        ConditionPacking, DescriptionError, ReferenceLimits, ServedResolution, vectors,
     };
     use super::*;
     use crate::video::{Length, Reference, ReferenceKind};
@@ -248,19 +248,19 @@ mod tests {
             schedule_points: 9,
             video_shift: 12.0,
             audio_shift: 3.0,
-            canvases: vec![
-                ServedCanvas {
+            resolutions: vec![
+                ServedResolution {
                     short_edge: 768,
                     aspect_ratio: "16:9".to_owned(),
-                    canvas: Canvas {
+                    resolution: Resolution {
                         width: 1344,
                         height: 768,
                     },
                 },
-                ServedCanvas {
+                ServedResolution {
                     short_edge: 768,
                     aspect_ratio: "9:16".to_owned(),
-                    canvas: Canvas {
+                    resolution: Resolution {
                         width: 768,
                         height: 1344,
                     },
@@ -302,7 +302,7 @@ mod tests {
         VideoSpec {
             prompt: "a river".to_owned(),
             negative_prompt: None,
-            size: size.map(|(width, height)| Canvas { width, height }),
+            size: size.map(|(width, height)| Resolution { width, height }),
             length,
             fps: None,
             seed: 7,
@@ -320,10 +320,10 @@ mod tests {
         }
     }
 
-    /// A duration aligns up to the frame rule, a size selects its served canvas, and the seed is
+    /// A duration aligns up to the frame rule, a size selects its served resolution, and the seed is
     /// the request's; the prompt is the conditioner prompt's tokens.
     #[test]
-    fn a_text_request_resolves_its_served_canvas_and_aligned_frames() {
+    fn a_text_request_resolves_its_served_resolution_and_aligned_frames() {
         let processor = processor(&[VideoTask::TextToVideoAudio], 15.0).unwrap();
         let request = spec(Some((768, 1344)), Some(Length::Seconds(5.0)));
         processor.check(&request).unwrap();
@@ -418,7 +418,7 @@ mod tests {
     }
 
     /// A description round-trips through its encoding; one that names a task the family does
-    /// not have, or prepared no canvas, is refused.
+    /// not have, or prepared no resolution, is refused.
     #[test]
     fn a_denoiser_description_round_trips_and_is_validated() {
         let described = description(&[VideoTask::TextToVideoAudio]);
@@ -437,7 +437,7 @@ mod tests {
         );
 
         let bare = DenoiserInfo {
-            canvases: Vec::new(),
+            resolutions: Vec::new(),
             ..described
         };
         assert!(matches!(

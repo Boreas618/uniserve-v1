@@ -69,7 +69,7 @@ pub fn native_request(request: &TaskRequest) -> Result<Native> {
     match video.backend {
         VideoBackend::Uniserve => Ok(Native::Json(request.payload.clone())),
         VideoBackend::Sglang => {
-            // Native admission names its canvas by the short edge and an aspect
+            // Native admission names its resolution by the short edge and an aspect
             // ratio and its frames by a duration, which the point states as the
             // ones resolving to its shape; each reference is a condition whose
             // role is `keyframe` for an anchor and `reference` otherwise.

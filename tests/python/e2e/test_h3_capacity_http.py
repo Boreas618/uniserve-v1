@@ -15,7 +15,7 @@ pytestmark = [
     pytest.mark.model("minimax_h3"),
 ]
 
-#: The canvas every request asks for, one of the default deployment's.
+#: The resolution every request asks for, one of the default deployment's.
 SIZE = "1344x768"
 # Every output length the [4, 15] second API range produces at 24 fps.
 FRAME_COUNTS = tuple(107 + 17 * index for index in range(16))

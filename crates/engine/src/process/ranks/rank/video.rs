@@ -40,7 +40,7 @@ use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
 use crate::memory::client::StorageClient;
 use crate::memory::division::{self, call_window};
 use crate::memory::encoders;
-use crate::memory::latent::host::BankPages;
+use crate::memory::latent::host::BufferPages;
 use crate::parallel::HostGroup;
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::captures::{self, VideoServing};
@@ -149,7 +149,7 @@ pub(crate) struct VideoRank {
     pub(crate) laid: Vec<(VideoRequest, Layout)>,
     /// On a rank that denoises: the trajectory class's `tensors` and `encoding` digests, and the
     /// pages of its host latent region.
-    pub(crate) trajectory: Option<([u8; 32], [u8; 32], BankPages)>,
+    pub(crate) trajectory: Option<([u8; 32], [u8; 32], BufferPages)>,
     /// On a rank that denoises: the denoiser as its family describes it to request processing
     /// (`nn::family::Description::details`), which the engine states to the daemon; empty on any
     /// other rank.
@@ -764,7 +764,7 @@ impl ModelRunner {
     }
 
     /// The configs of the rank's video decoder and its track's decoder of `model`, each `None`
-    /// when the rank serves no such decode: one clip bucket of the decoder's window per canvas
+    /// when the rank serves no such decode: one clip bucket of the decoder's window per resolution
     /// the deployment serves, with the timelines of `laid`, the served requests with the
     /// denoiser's layouts of them ([`VideoRank::laid`]), dealt as the deployment's rounds; one
     /// track bucket per timeline whose layout carries a track.
@@ -2037,7 +2037,7 @@ pub(crate) fn latent_pages(
     video: &proto::config::VideoConfig,
     trajectory: u64,
     slots: u32,
-) -> Result<BankPages> {
+) -> Result<BufferPages> {
     let dtype = DType::F32;
     let bytes = video.latent_page_bytes();
     let sample = dtype
@@ -2051,7 +2051,7 @@ pub(crate) fn latent_pages(
             ops::abi::name(dtype)
         );
     }
-    let pages = BankPages {
+    let pages = BufferPages {
         dtype,
         page_values: bytes / sample,
         trajectory_pages: 0,
@@ -2061,7 +2061,7 @@ pub(crate) fn latent_pages(
     let trajectory_pages = u32::try_from(trajectory.div_ceil(page_bytes))
         .context("a trajectory of more pages than a u32 counts")?;
     Ok(slot_pages(
-        BankPages {
+        BufferPages {
             trajectory_pages,
             ..pages
         },
@@ -2070,8 +2070,8 @@ pub(crate) fn latent_pages(
 }
 
 /// `pages` holding the trajectories of `slots` request slots: every slot's trajectory pages.
-pub(crate) fn slot_pages(pages: BankPages, slots: u32) -> BankPages {
-    BankPages {
+pub(crate) fn slot_pages(pages: BufferPages, slots: u32) -> BufferPages {
+    BufferPages {
         pages: u64::from(pages.trajectory_pages) * u64::from(slots),
         ..pages
     }

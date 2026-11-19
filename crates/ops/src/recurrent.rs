@@ -18,22 +18,22 @@
 //! row's new tokens and `seq_lens [rows]` counts every token the row has seen, so a row's new tokens
 //! sit at absolute positions `seq_lens[r] − (offsets[r + 1] − offsets[r]) ..  seq_lens[r]`. A row
 //! that starts at position zero begins from a zero state; any other row continues from the state its
-//! request slot holds, `slots[r]` naming the slot of the `[slots, …]` banks. A row whose slot is
+//! request slot holds, `slots[r]` naming the slot of the `[slots, …]` buffers. A row whose slot is
 //! `u32::MAX` is padding: it reads and writes no state and writes zeros into its output rows, so a
 //! captured bucket wider than its batch carries finite values.
 //!
 //! A row also names `checkpoints[r]`, an absolute token count at which its state is kept for the
 //! prefix cache: when `start < checkpoints[r] ≤ end`, the state after the token at
-//! `checkpoints[r] − 1` is written into the row's slot of the checkpoint banks, and zero names no
-//! checkpoint. The live banks always end at the row's last token. The infrastructure that owns the
-//! banks moves a checkpoint into the cache pool afterwards (`cache_block_snapshot`,
+//! `checkpoints[r] − 1` is written into the row's slot of the checkpoint buffers, and zero names no
+//! checkpoint. The live buffers always end at the row's last token. The infrastructure that owns the
+//! buffers moves a checkpoint into the cache pool afterwards (`cache_block_snapshot`,
 //! `cache_block_scatter`); neither operator knows the pool.
 //!
 //! ## Trails
 //!
 //! A batch whose rows' tokens may not all stand - a speculative verification, which learns how
 //! many of a row's drafted tokens it accepts only after the forward - asks either operator for a
-//! trail: the state after **every** token, row `t` of a `[tokens, …]` bank for the batch's token
+//! trail: the state after **every** token, row `t` of a `[tokens, …]` buffer for the batch's token
 //! `t`. The infrastructure then installs the state after the last accepted token into the
 //! slot. Only the recurrent walk of the delta rule keeps one; the chunked form solves a chunk at
 //! once and holds no state between its tokens.
@@ -71,7 +71,7 @@ pub struct RowColumns {
     pub query_offsets: Operand,
     /// `[rows]` u32: tokens each row has seen, its new ones included.
     pub seq_lens: Operand,
-    /// `[rows]` u32: each row's slot in the state banks; `u32::MAX` for a padding row.
+    /// `[rows]` u32: each row's slot in the state buffers; `u32::MAX` for a padding row.
     pub slots: Operand,
     /// `[rows]` u32: the absolute token count each row keeps a checkpoint at, zero for none.
     pub checkpoints: Operand,
@@ -131,7 +131,7 @@ pub struct CausalConv1dArgs {
 /// The depthwise causal convolution of a linear-attention layer over a batch of rows that
 /// continue from their slots' last inputs. The taps and the sum are FP32 and the output rounds
 /// once. The state is written after every read of it, so a row's own state view may be its
-/// bank's.
+/// buffer's.
 pub struct CausalConv1d;
 
 impl Op for CausalConv1d {

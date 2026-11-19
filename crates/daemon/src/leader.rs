@@ -1500,7 +1500,7 @@ impl Leader {
     /// prompt, and streams its output.
     ///
     /// Also returns what the request generates: its duration, frames and
-    /// canvas.
+    /// resolution.
     ///
     /// # Errors
     ///

@@ -24,8 +24,8 @@
 //! and registers the numerical side of the same families.
 //!
 //! The family-neutral rules a video request is processed with are stated here once, each
-//! parameterized by values the family states: the frame rule ([`FrameClips`]), the canvas rule
-//! ([`CanvasRule`]), the cover crop ([`cover_crop`]) and the resampled length of a track
+//! parameterized by values the family states: the frame rule ([`FrameClips`]), the resolution rule
+//! ([`ResolutionRule`]), the cover crop ([`cover_crop`]) and the resampled length of a track
 //! ([`resampled_len`]).
 //!
 //! As in the reference serving systems, a family's own request preprocessing is a stage beside its
@@ -34,7 +34,6 @@
 //! rules) and [`minimax_h3`] (MiniMax-H3's request rules, conditioner prompt and processor). The
 //! model crates read those facts from here.
 
-mod canvas;
 pub mod chat;
 mod family;
 mod frames;
@@ -45,19 +44,20 @@ pub mod output;
 pub mod processor;
 pub mod qwen;
 pub mod qwen_vl;
+mod resolution;
 mod serving;
 #[cfg(test)]
 mod testing;
 mod video;
 mod vocabulary;
 
-pub use canvas::{CanvasError, CanvasRule, CoverCrop, cover_crop};
 pub use family::{FAMILIES, Family, Registry, RegistryError, ResolveError, RootFile};
 pub use frames::{ClipSpan, FrameClips, requested_frames};
 pub use image::{ImageBlock, ImageFamily, ImagePatches, ImageProcessor};
 pub use media::{
     AudioMetadata, FrameRate, ImageMetadata, MediaMetadata, VideoMetadata, resampled_len,
 };
+pub use resolution::{CoverCrop, ResolutionError, ResolutionRule, cover_crop};
 pub use serving::{
     ChatCheckpoint, ChatProfile, ChatTemplate, ReasoningFormat, Serving, ToolCallFormat,
 };

@@ -243,8 +243,8 @@ fn unpatchify_video_scatters_tokens_into_a_window_of_the_raster() {
         height * patch_height,
         width * patch_width,
     ];
-    // The raster is placed at row 1, column 2 of a canvas two rows and five columns larger.
-    let canvas = [raster[0], raster[1], raster[2] + 2, raster[3] + 5];
+    // The raster is placed at row 1, column 2 of a raster two rows and five columns larger.
+    let resolution = [raster[0], raster[1], raster[2] + 2, raster[3] + 5];
 
     for affine in [false, true] {
         let host_tokens = host(
@@ -259,7 +259,7 @@ fn unpatchify_video_scatters_tokens_into_a_window_of_the_raster() {
             floats(&host_bias),
         );
 
-        let mut expected = vec![0.0_f32; canvas.iter().product()];
+        let mut expected = vec![0.0_f32; resolution.iter().product()];
         for token in 0..tokens {
             let (t, y, x) = (
                 token / (height * width),
@@ -282,13 +282,14 @@ fn unpatchify_video_scatters_tokens_into_a_window_of_the_raster() {
                     1 + y * patch_height + hi,
                     2 + x * patch_width + wi,
                 );
-                expected[((c * canvas[1] + f) * canvas[2] + r) * canvas[3] + k] = value;
+                expected[((c * resolution[1] + f) * resolution[2] + r) * resolution[3] + k] = value;
             }
         }
 
         let device_tokens = bench.upload(&host_tokens);
         let (scale, bias) = (bench.upload(&host_scale), bench.upload(&host_bias));
-        let stored = bench.upload(&Tensor::zeros(&canvas[..], DType::F32, &Device::Cpu).unwrap());
+        let stored =
+            bench.upload(&Tensor::zeros(&resolution[..], DType::F32, &Device::Cpu).unwrap());
         let window = stored
             .narrow(2, 1, raster[2])
             .unwrap()
@@ -382,8 +383,8 @@ fn rgb_bytes_quantizes_a_window_into_a_window() {
     let (channels, frames, rows, columns) = (3, 2, 5, 7);
     let mean = [0.485_f32, 0.456, 0.406];
     let std = [0.229_f32, 0.224, 0.225];
-    let canvas = [channels, frames, rows + 1, columns + 3];
-    let input = host(pattern(canvas.iter().product(), 13), &canvas[..])
+    let resolution = [channels, frames, rows + 1, columns + 3];
+    let input = host(pattern(resolution.iter().product(), 13), &resolution[..])
         .affine(2.5, 0.0)
         .unwrap()
         .to_dtype(DType::F16)
@@ -575,8 +576,8 @@ fn tile_stitch_fades_the_seams_and_crops_the_overlap() {
         values[(tile * token_rows + cell) * patch + inside]
     };
 
-    let canvas = [channels, frames, side + 1, side + 4];
-    let mut expected = vec![0.0_f32; canvas.iter().product()];
+    let resolution = [channels, frames, side + 1, side + 4];
+    let mut expected = vec![0.0_f32; resolution.iter().product()];
     for channel in 0..channels {
         for frame in 0..frames {
             for y in 0..side {
@@ -605,9 +606,10 @@ fn tile_stitch_fades_the_seams_and_crops_the_overlap() {
                         );
                         value = fade(left, value, column, column_seam);
                     }
-                    expected
-                        [((channel * frames + frame) * canvas[2] + y + 1) * canvas[3] + x + 4] =
-                        value;
+                    expected[((channel * frames + frame) * resolution[2] + y + 1)
+                        * resolution[3]
+                        + x
+                        + 4] = value;
                 }
             }
         }
@@ -619,7 +621,7 @@ fn tile_stitch_fades_the_seams_and_crops_the_overlap() {
         bench.upload(&table),
         bench.upload(&table),
     );
-    let stored = bench.upload(&Tensor::zeros(&canvas[..], DType::F32, &Device::Cpu).unwrap());
+    let stored = bench.upload(&Tensor::zeros(&resolution[..], DType::F32, &Device::Cpu).unwrap());
     let window = stored
         .narrow(2, 1, side)
         .unwrap()

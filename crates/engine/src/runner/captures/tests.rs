@@ -1,5 +1,5 @@
 //! The engine's capture policy over a model's declarations: the condition ladder, one captured
-//! request per canvas, kind, timeline, capacity and rung, the condition sets each layout opens
+//! request per resolution, kind, timeline, capacity and rung, the condition sets each layout opens
 //! with, and the warm prompts, over a model that declares its mathematics and loads nothing.
 
 use std::sync::Arc;
@@ -36,7 +36,7 @@ fn plain() -> RequestKind {
 fn keyframes() -> RequestKind {
     RequestKind {
         roles: vec![ConditionRole::FirstFrame, ConditionRole::LastFrame],
-        media: ConditionMedia::Canvas,
+        media: ConditionMedia::Resolution,
         vision_blocks: 2,
     }
 }
@@ -134,7 +134,7 @@ impl VideoModel for Declared {
         }
     }
 
-    fn canvases(&self) -> nn::Result<Vec<(u32, u32)>> {
+    fn resolutions(&self) -> nn::Result<Vec<(u32, u32)>> {
         Ok(vec![(1344, 768), (768, 1344)])
     }
 
@@ -208,11 +208,11 @@ fn a_ladder_doubles_from_one_keyframe_to_the_capacity() {
     assert_eq!(condition_ladder(64, 64), [64]);
 }
 
-/// A deployment captures one request per canvas, kind of request, timeline and prompt capacity,
+/// A deployment captures one request per resolution, kind of request, timeline and prompt capacity,
 /// a conditioned kind's once per rung and a plain one's with no condition row, each stating its
 /// kind's roles and none of its conditions.
 #[test]
-fn a_deployment_captures_a_request_per_canvas_kind_timeline_capacity_and_rung() {
+fn a_deployment_captures_a_request_per_resolution_kind_timeline_capacity_and_rung() {
     let model = Declared {
         kinds: vec![plain(), keyframes()],
     };

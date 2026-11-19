@@ -472,9 +472,9 @@ pub struct Columns {
     /// `[rows]` the absolute token count after which each row's recurrent state is kept for the
     /// prefix cache, zero for a row that keeps none; empty for a model that keeps no recurrent
     /// state. The model's recurrent layers write that state into the row's slot of the checkpoint
-    /// banks, and the runner moves it into the block a [`StateCopy`] names.
+    /// buffers, and the runner moves it into the block a [`StateCopy`] names.
     pub checkpoints: Vec<i32>,
-    /// The recurrent-state copies between the request slots' banks and their state tables' blocks
+    /// The recurrent-state copies between the request slots' buffers and their state tables' blocks
     /// this batch needs: every restore before the forward, every checkpoint after it.
     pub state_copies: Vec<StateCopy>,
     /// One per call, in call order: what the call does for its request's draft cache, which a
@@ -959,10 +959,10 @@ pub struct NewSlot {
     pub context: Vec<u32>,
 }
 
-/// One copy of a request slot's recurrent state between its banks and a block of its state table.
+/// One copy of a request slot's recurrent state between its buffers and a block of its state table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateCopy {
-    /// The request slot whose banks the copy reads or writes.
+    /// The request slot whose buffers the copy reads or writes.
     pub slot: u32,
     /// The checkpoint's position in the request's state table, whose block the runner finds
     /// through its device block table.
@@ -974,10 +974,10 @@ pub struct StateCopy {
 /// Which way a [`StateCopy`] moves a slot's recurrent state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateDirection {
-    /// The page's checkpoint into the slot's live banks, before the forward: a row that resumes
+    /// The page's checkpoint into the slot's live buffers, before the forward: a row that resumes
     /// from a cached prefix continues from the state its prefix's last token left.
     Restore,
-    /// The slot's checkpoint banks into the page, after the forward: the row's state at the page's
+    /// The slot's checkpoint buffers into the page, after the forward: the row's state at the page's
     /// last token, which a later request reusing the prefix resumes from.
     Keep,
 }

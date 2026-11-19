@@ -4,8 +4,8 @@
 use crate::request::wire;
 
 use super::{
-    AudioClip, Canvas, Condition, ConditionMedia, ConditionRole, ConditionVision, Conditions,
-    ImageFit, VideoClip, VisionGrid,
+    AudioClip, Condition, ConditionMedia, ConditionRole, ConditionVision, Conditions, ImageFit,
+    Resolution, VideoClip, VisionGrid,
 };
 
 /// Why an encoding is no conditions.
@@ -146,21 +146,24 @@ impl TryFrom<wire::VideoCondition> for Condition {
     }
 }
 
-impl From<Canvas> for wire::Canvas {
-    fn from(canvas: Canvas) -> Self {
+impl From<Resolution> for wire::Resolution {
+    fn from(resolution: Resolution) -> Self {
         Self {
-            width: canvas.width,
-            height: canvas.height,
+            width: resolution.width,
+            height: resolution.height,
         }
     }
 }
 
-/// The canvas a message states; a missing one is refused.
-fn canvas(canvas: Option<wire::Canvas>, what: &'static str) -> Result<Canvas, ConditionsError> {
-    let canvas = canvas.ok_or(ConditionsError::Missing(what))?;
-    Ok(Canvas {
-        width: canvas.width,
-        height: canvas.height,
+/// The resolution a message states; a missing one is refused.
+fn resolution(
+    resolution: Option<wire::Resolution>,
+    what: &'static str,
+) -> Result<Resolution, ConditionsError> {
+    let resolution = resolution.ok_or(ConditionsError::Missing(what))?;
+    Ok(Resolution {
+        width: resolution.width,
+        height: resolution.height,
     })
 }
 
@@ -180,10 +183,10 @@ impl TryFrom<wire::ImageFit> for ImageFit {
 
     fn try_from(fit: wire::ImageFit) -> Result<Self, ConditionsError> {
         Ok(Self {
-            resized: canvas(fit.resized, "resized raster")?,
+            resized: resolution(fit.resized, "resized raster")?,
             left: fit.left,
             top: fit.top,
-            size: canvas(fit.size, "kept raster")?,
+            size: resolution(fit.size, "kept raster")?,
         })
     }
 }
@@ -191,7 +194,7 @@ impl TryFrom<wire::ImageFit> for ImageFit {
 impl From<&VideoClip> for wire::VideoClip {
     fn from(clip: &VideoClip) -> Self {
         Self {
-            canvas: Some(clip.canvas.into()),
+            resolution: Some(clip.resolution.into()),
             start_frame: clip.start_frame,
             frames: clip.frames,
             vae_frames: clip.vae_frames,
@@ -204,7 +207,7 @@ impl TryFrom<wire::VideoClip> for VideoClip {
 
     fn try_from(clip: wire::VideoClip) -> Result<Self, ConditionsError> {
         Ok(Self {
-            canvas: canvas(clip.canvas, "video canvas")?,
+            resolution: resolution(clip.resolution, "video resolution")?,
             start_frame: clip.start_frame,
             frames: clip.frames,
             vae_frames: clip.vae_frames,

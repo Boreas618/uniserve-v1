@@ -2,7 +2,7 @@
 //! effects (`specs/configuration.md` §7).
 //!
 //! The target is a whole configuration, compared with the current one option by option
-//! ([`proto::reload::changes`]) and merged into the effects each component executes
+//! ([`proto::reload::changes`]) and merged into the effects each process executes
 //! ([`proto::reload::Effects`]).
 //!
 //! - the daemon's own options: an exec of the daemon, whose next image applies what else

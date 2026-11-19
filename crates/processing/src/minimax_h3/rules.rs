@@ -1,7 +1,7 @@
 //! MiniMax-H3 request rules: what a request generates and how every condition is prepared.
 //!
 //! [`H3Processor::prepare`] resolves everything a request implies before any pixel is decoded: the
-//! generated canvas and frame count, how every condition is prepared (keyframe fit, reference image
+//! generated resolution and frame count, how every condition is prepared (keyframe fit, reference image
 //! size, reference clip at the output frame rate, 32 kHz soundtrack), what the Qwen3-VL conditioner
 //! sees of it (vision grids, 2 fps samples and block timestamps), and the denoiser rows of each
 //! condition's encoder units. [`H3Processor::check`] applies the rules that need no media, so a
@@ -19,7 +19,7 @@
 //! - a reference video runs at 23.976 to 60 frames per second ([`REFERENCE_FRAME_RATES`]) and needs
 //!   at least the fewest frames of the frame rule (one VAE clip and its tail, 22 frames) on that
 //!   timeline after the start offset;
-//! - `ref2va` keyframes are fitted to the target canvas like `fl2va` ones (the first stretched, a
+//! - `ref2va` keyframes are fitted to the target resolution like `fl2va` ones (the first stretched, a
 //!   second cover-cropped) and do not enter the conditioner;
 //! - without a stated length, a `ref2va` request whose references carry exactly one soundtrack
 //!   lasts as long as that soundtrack after its start offset.
@@ -27,20 +27,20 @@
 use std::num::NonZeroU32;
 
 use scheduling::processing::video::{
-    Canvas, ConditionMedia, ConditionRole, ConditionVision, ImageFit, VisionGrid,
+    ConditionMedia, ConditionRole, ConditionVision, ImageFit, Resolution, VisionGrid,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::processor::H3Processor;
 use super::{
-    AUDIO_SAMPLE_RATE, CANVAS_RULE, ConditionPacking, FPS, FRAMES, MIN_SECONDS, PATCH_PIXELS,
+    AUDIO_SAMPLE_RATE, ConditionPacking, FPS, FRAMES, MIN_SECONDS, PATCH_PIXELS, RESOLUTION_RULE,
     ReferenceLimits, VideoTask, audio_latents, patch_rows, track_rows,
 };
-use crate::canvas::{CoverCrop, cover_crop};
 use crate::frames::requested_frames;
 use crate::media::{AudioMetadata, ImageMetadata, MediaMetadata, VideoMetadata, resampled_len};
 use crate::qwen_vl::{ProcessorConfig, sample_frames};
+use crate::resolution::{CoverCrop, cover_crop};
 use crate::video::{ConditionInput, InputError, Length, Reference, ReferenceKind, VideoSpec};
 
 /// The keyframe sets a request may anchor, by the generated frames their `frame_index` values
@@ -120,16 +120,16 @@ struct ProcessorOptions {
 /// (`mm_processor_kwargs`), within what the denoiser declares ([`ReferenceLimits`]).
 ///
 /// A reference is only ever reduced by default: an image whose short edge exceeds
-/// `image_short_edge` scales down to it, and a video with more pixels than the canvas of its aspect
-/// scales down to that canvas, while smaller references keep their own size on the canvas grid. The
+/// `image_short_edge` scales down to it, and a video with more pixels than the resolution of its aspect
+/// scales down to that resolution, while smaller references keep their own size on the resolution grid. The
 /// released pipeline also enlarges smaller ones to those sizes, which `enlarge` selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReferenceSizing {
-    /// Short edge, in pixels, an image reference is encoded at, at most: a multiple of the canvas
+    /// Short edge, in pixels, an image reference is encoded at, at most: a multiple of the resolution
     /// grid up to the edge the denoiser declares.
     pub image_short_edge: u32,
     /// Whether a reference smaller than its encoding size is enlarged to it: an image to
-    /// `image_short_edge` and a video to the canvas of its aspect.
+    /// `image_short_edge` and a video to the resolution of its aspect.
     pub enlarge: bool,
 }
 
@@ -140,7 +140,7 @@ impl ReferenceSizing {
     /// # Errors
     ///
     /// An option this processor does not take, a value of the wrong type, or a short edge off the
-    /// canvas grid or beyond the declared edge, for a denoiser that takes image references.
+    /// resolution grid or beyond the declared edge, for a denoiser that takes image references.
     pub fn from_options(
         options: &Map<String, Value>,
         limits: &ReferenceLimits,
@@ -158,7 +158,7 @@ impl ReferenceSizing {
         let (edge, largest, multiple) = (
             sizing.image_short_edge,
             limits.image_short_edge,
-            CANVAS_RULE.multiple,
+            RESOLUTION_RULE.multiple,
         );
         if limits.images > 0
             && (!edge.is_multiple_of(multiple) || !(multiple..=largest).contains(&edge))
@@ -208,8 +208,8 @@ impl AudioClip {
 /// The frames of a reference video the request conditions on and its soundtrack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct VideoClip {
-    /// The canvas of the video's own display aspect the frames are put on.
-    pub canvas: Canvas,
+    /// The resolution of the video's own display aspect the frames are put on.
+    pub resolution: Resolution,
     /// Frames of the output-rate timeline skipped at the start.
     pub start_frame: u32,
     /// Output-rate frames kept after the start offset, at most the generated frame count; the
@@ -248,7 +248,7 @@ pub enum Vision {
 /// How a condition's media is prepared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preparation {
-    /// A keyframe fitted to the target canvas: stretched onto it (the first keyframe of a
+    /// A keyframe fitted to the target resolution: stretched onto it (the first keyframe of a
     /// request, `cover_crop` `None`) or cover-cropped.
     Keyframe {
         /// The generated frame it anchors: [`ConditionRole::FirstFrame`] or
@@ -258,7 +258,7 @@ pub enum Preparation {
         cover_crop: Option<CoverCrop>,
     },
     /// An image reference resized (LANCZOS) to this size.
-    Image(Canvas),
+    Image(Resolution),
     /// A reference video clip and its soundtrack.
     Video(VideoClip),
     /// An audio reference.
@@ -280,26 +280,26 @@ pub struct PreparedCondition {
 
 impl PreparedCondition {
     /// A keyframe anchoring the frame of `role`, of an image of `image`'s size, fitted to the
-    /// generated `canvas`: the request's first keyframe (`order` 0) is stretched onto it and a
+    /// generated `resolution`: the request's first keyframe (`order` 0) is stretched onto it and a
     /// following one cover-cropped. An `fl2va` keyframe (`presented`) enters the conditioner at
-    /// the canvas's size; a `ref2va` one does not.
+    /// the resolution's size; a `ref2va` one does not.
     ///
     /// # Errors
     ///
-    /// When the processor cannot size the canvas.
+    /// When the processor cannot size the resolution.
     pub fn keyframe(
         index: usize,
         role: ConditionRole,
         image: &ImageMetadata,
-        canvas: Canvas,
+        resolution: Resolution,
         order: usize,
         presented: bool,
         vision: &ProcessorConfig,
     ) -> Result<Self, String> {
-        let crop = (order > 0).then(|| cover_crop(image.width, image.height, canvas));
+        let crop = (order > 0).then(|| cover_crop(image.width, image.height, resolution));
         let seen = if presented {
             let grid = vision
-                .image_grid(canvas.height, canvas.width)
+                .image_grid(resolution.height, resolution.width)
                 .map_err(|error| error.to_string())?;
             Some(Vision::Image {
                 grid,
@@ -319,28 +319,28 @@ impl PreparedCondition {
         })
     }
 
-    /// The condition's role and what the media reader decodes its bytes into. `canvas` is the
-    /// generated canvas, which a keyframe is fitted to.
-    pub fn media(&self, canvas: Canvas) -> (ConditionRole, ConditionMedia) {
+    /// The condition's role and what the media reader decodes its bytes into. `resolution` is the
+    /// generated resolution, which a keyframe is fitted to.
+    pub fn media(&self, resolution: Resolution) -> (ConditionRole, ConditionMedia) {
         match &self.preparation {
             Preparation::Keyframe { role, cover_crop } => {
-                // A stretched keyframe is resized straight onto the canvas; a cover-cropped one
+                // A stretched keyframe is resized straight onto the resolution; a cover-cropped one
                 // past it, then centred.
                 let fit = match cover_crop {
                     None => ImageFit {
-                        resized: canvas,
+                        resized: resolution,
                         left: 0,
                         top: 0,
-                        size: canvas,
+                        size: resolution,
                     },
                     Some(crop) => ImageFit {
-                        resized: Canvas {
+                        resized: Resolution {
                             width: crop.width,
                             height: crop.height,
                         },
                         left: crop.left,
                         top: crop.top,
-                        size: canvas,
+                        size: resolution,
                     },
                 };
                 (*role, ConditionMedia::Image(fit))
@@ -358,7 +358,7 @@ impl PreparedCondition {
                 ConditionRole::Reference,
                 ConditionMedia::Video {
                     clip: scheduling::processing::video::VideoClip {
-                        canvas: clip.canvas,
+                        resolution: clip.resolution,
                         start_frame: clip.start_frame,
                         frames: clip.frames,
                         vae_frames: clip.vae_frames,
@@ -373,18 +373,18 @@ impl PreparedCondition {
         }
     }
 
-    /// Denoiser video rows of each unit the video encoder encodes, in unit order. `canvas` is the
-    /// generated canvas.
+    /// Denoiser video rows of each unit the video encoder encodes, in unit order. `resolution` is the
+    /// generated resolution.
     ///
-    /// A keyframe is one unit, one latent frame of the canvas it is fitted to, and a reference
+    /// A keyframe is one unit, one latent frame of the resolution it is fitted to, and a reference
     /// image one latent frame at its own size. A video's encoded frames are one unit per clip of
     /// the frame rule (five latent frames) and one for the tail (two). An audio reference has none.
-    pub fn latent_units(&self, canvas: Canvas) -> Vec<u32> {
+    pub fn latent_units(&self, resolution: Resolution) -> Vec<u32> {
         match &self.preparation {
-            Preparation::Keyframe { .. } => vec![patch_rows(canvas)],
+            Preparation::Keyframe { .. } => vec![patch_rows(resolution)],
             Preparation::Image(size) => vec![patch_rows(*size)],
             Preparation::Video(clip) => {
-                let rows = patch_rows(clip.canvas);
+                let rows = patch_rows(clip.resolution);
                 let mut units =
                     vec![FRAMES.clip_latent_frames * rows; FRAMES.units(clip.vae_frames) as usize];
                 units.push(FRAMES.tail_latent_frames * rows);
@@ -396,9 +396,9 @@ impl PreparedCondition {
 
     /// The condition as the engine and the workers read it, before its media is published: its
     /// role and decoded media, what the conditioner reads of it, and its denoiser rows
-    /// ([`Self::latent_units`]). `canvas` is the generated canvas.
-    pub fn describe(&self, canvas: Canvas) -> ConditionInput {
-        let (role, media) = self.media(canvas);
+    /// ([`Self::latent_units`]). `resolution` is the generated resolution.
+    pub fn describe(&self, resolution: Resolution) -> ConditionInput {
+        let (role, media) = self.media(resolution);
         let vision = self.vision.as_ref().map(|vision| match vision {
             Vision::Image { grid, tokens } => ConditionVision {
                 grid: *grid,
@@ -420,20 +420,20 @@ impl PreparedCondition {
             role,
             media,
             vision,
-            latent_units: self.latent_units(canvas),
+            latent_units: self.latent_units(resolution),
             audio_rows: self.audio_rows,
         }
     }
 
     /// Tiles of `packing` the condition occupies ([`condition_tiles`]).
-    fn tiles(&self, canvas: Canvas, packing: &ConditionPacking) -> u32 {
+    fn tiles(&self, resolution: Resolution, packing: &ConditionPacking) -> u32 {
         let visual = match &self.preparation {
-            Preparation::Keyframe { .. } => VisualRows::Patches(patch_rows(canvas)),
+            Preparation::Keyframe { .. } => VisualRows::Patches(patch_rows(resolution)),
             Preparation::Image(size) => VisualRows::Patches(patch_rows(*size)),
             Preparation::Video(clip) => VisualRows::Grid([
                 FRAMES.latent_frames(clip.vae_frames),
-                clip.canvas.height / PATCH_PIXELS,
-                clip.canvas.width / PATCH_PIXELS,
+                clip.resolution.height / PATCH_PIXELS,
+                clip.resolution.width / PATCH_PIXELS,
             ]),
             Preparation::Audio(_) => VisualRows::None,
         };
@@ -475,16 +475,16 @@ pub fn condition_tiles(audio_rows: u32, visual: VisualRows, packing: &ConditionP
 /// Denoiser rows `conditions` take in a layout of `packing`: the rows of the tiles each occupies
 /// ([`PreparedCondition`]'s tiles). The denoiser's packing places them in exactly these rows, a
 /// deployment's condition capacity bounds them, and the engine selects a request's graph by them.
-/// `canvas` is the generated canvas, which a keyframe is fitted to.
+/// `resolution` is the generated resolution, which a keyframe is fitted to.
 pub fn condition_rows(
     conditions: &[PreparedCondition],
-    canvas: Canvas,
+    resolution: Resolution,
     packing: &ConditionPacking,
 ) -> u32 {
     let tile = packing.tile_rows.get();
     conditions
         .iter()
-        .map(|condition| condition.tiles(canvas, packing).saturating_mul(tile))
+        .map(|condition| condition.tiles(resolution, packing).saturating_mul(tile))
         .fold(0, u32::saturating_add)
 }
 
@@ -493,8 +493,8 @@ pub fn condition_rows(
 pub struct Generation {
     /// The request's task.
     pub task: VideoTask,
-    /// The generated canvas.
-    pub canvas: Canvas,
+    /// The generated resolution.
+    pub resolution: Resolution,
     /// The requested duration in seconds: the stated length, or the soundtrack's length after its
     /// start offset when that sets it.
     pub duration_seconds: f64,
@@ -507,7 +507,7 @@ pub struct Generation {
 impl Generation {
     /// Denoiser rows the request's conditions take in a layout of `packing` ([`condition_rows`]).
     pub fn condition_rows(&self, packing: &ConditionPacking) -> u32 {
-        condition_rows(&self.conditions, self.canvas, packing)
+        condition_rows(&self.conditions, self.resolution, packing)
     }
 }
 
@@ -515,17 +515,17 @@ impl Generation {
 ///
 /// An image whose short edge exceeds `sizing.image_short_edge` scales down to it; a smaller one
 /// keeps its size, or scales up to that edge under `sizing.enlarge`. Each side then rounds half to
-/// even to the canvas grid. Unlike the canvas rule there is no area cap.
+/// even to the resolution grid. Unlike the resolution rule there is no area cap.
 ///
 /// # Errors
 ///
-/// When the image lies outside the canvas rule's aspects.
+/// When the image lies outside the resolution rule's aspects.
 pub fn reference_image_size(
     width: u32,
     height: u32,
     sizing: &ReferenceSizing,
-) -> Result<Canvas, String> {
-    let rule = &CANVAS_RULE;
+) -> Result<Resolution, String> {
+    let rule = &RESOLUTION_RULE;
     if !rule.admits(width, height) {
         let ((narrow_w, narrow_h), (wide_w, wide_h)) = (rule.narrowest, rule.widest);
         return Err(format!(
@@ -537,7 +537,7 @@ pub fn reference_image_size(
     if !sizing.enlarge {
         scale = scale.min(1.0);
     }
-    Ok(Canvas {
+    Ok(Resolution {
         width: rule.nearest_multiple(f64::from(width) * scale),
         height: rule.nearest_multiple(f64::from(height) * scale),
     })
@@ -588,14 +588,14 @@ pub fn audio_clip(
 ///
 /// The video is resampled to [`FPS`] (each frame held until the slot of the next), its first
 /// `floor(s * FPS + 0.5)` frames are skipped and the rest is truncated to the generated frame
-/// count, on the canvas of its own display aspect. A video with fewer pixels than that canvas keeps
-/// its own displayed size, each side rounded half to even to the canvas grid, unless
-/// `sizing.enlarge` scales it up to the canvas. Its soundtrack is offset by the same start and
+/// count, on the resolution of its own display aspect. A video with fewer pixels than that resolution keeps
+/// its own displayed size, each side rounded half to even to the resolution grid, unless
+/// `sizing.enlarge` scales it up to the resolution. Its soundtrack is offset by the same start and
 /// sized like an audio reference.
 ///
 /// # Errors
 ///
-/// When the display aspect lies outside the canvas rule's aspects, fewer than the frame rule's
+/// When the display aspect lies outside the resolution rule's aspects, fewer than the frame rule's
 /// fewest frames remain after the offset, or the soundtrack or the conditioner's processor refuses.
 pub fn video_reference(
     media: &VideoMetadata,
@@ -604,14 +604,14 @@ pub fn video_reference(
     sizing: &ReferenceSizing,
     vision: &ProcessorConfig,
 ) -> Result<(VideoClip, Vision), String> {
-    let rule = &CANVAS_RULE;
+    let rule = &RESOLUTION_RULE;
     // Display sizes stay far below 2^53, so the conversions are exact.
     let mut size = rule
-        .canvas(media.display_width as f64, media.display_height as f64)
+        .resolution(media.display_width as f64, media.display_height as f64)
         .map_err(|error| format!("the video's {error}"))?;
     let pixels = |width: u32, height: u32| u64::from(width) * u64::from(height);
     if !sizing.enlarge && pixels(media.width, media.height) < pixels(size.width, size.height) {
-        size = Canvas {
+        size = Resolution {
             width: rule.nearest_multiple(f64::from(media.width)),
             height: rule.nearest_multiple(f64::from(media.height)),
         };
@@ -669,7 +669,7 @@ pub fn video_reference(
         .video_grid(sampled, size.height, size.width)
         .map_err(|error| error.to_string())?;
     let clip = VideoClip {
-        canvas: size,
+        resolution: size,
         start_frame: u32::try_from(start_frame).map_err(|_| {
             format!("start_time_seconds skips {start_frame} frames, more than a frame count holds")
         })?,
@@ -817,26 +817,26 @@ impl H3Processor {
     /// The sizes the deployment serves, as a request names them.
     pub(super) fn served_sizes(&self) -> Vec<String> {
         self.denoiser
-            .canvases
+            .resolutions
             .iter()
-            .map(|served| format!("{}x{}", served.canvas.width, served.canvas.height))
+            .map(|served| format!("{}x{}", served.resolution.width, served.resolution.height))
             .collect()
     }
 
-    /// The canvas a request names without consulting media; `None` for an `fl2va` request without
-    /// a size, whose canvas follows its first keyframe.
+    /// The resolution a request names without consulting media; `None` for an `fl2va` request without
+    /// a size, whose resolution follows its first keyframe.
     ///
-    /// A stated size must be one of the canvases the deployment serves. Without one, a `t2va` or
-    /// `ref2va` request takes the deployment's first canvas, the default its configuration
+    /// A stated size must be one of the resolutions the deployment serves. Without one, a `t2va` or
+    /// `ref2va` request takes the deployment's first resolution, the default its configuration
     /// declares by naming it first.
-    fn named_canvas(
+    fn named_resolution(
         &self,
         task: VideoTask,
-        size: Option<Canvas>,
-    ) -> Result<Option<Canvas>, InputError> {
-        let canvases = &self.denoiser.canvases;
+        size: Option<Resolution>,
+    ) -> Result<Option<Resolution>, InputError> {
+        let resolutions = &self.denoiser.resolutions;
         if let Some(size) = size {
-            if canvases.iter().any(|served| served.canvas == size) {
+            if resolutions.iter().any(|served| served.resolution == size) {
                 return Ok(Some(size));
             }
             return Err(InputError::invalid(
@@ -852,7 +852,7 @@ impl H3Processor {
         if task == VideoTask::FirstLastToVideoAudio {
             return Ok(None);
         }
-        Ok(Some(self.default_canvas))
+        Ok(Some(self.default_resolution))
     }
 
     /// The length a request states, as its duration in seconds and its frame count; `None` when
@@ -924,7 +924,7 @@ impl H3Processor {
             ));
         }
 
-        self.named_canvas(task, request.size)?;
+        self.named_resolution(task, request.size)?;
         check_references(task, &request.references, &self.denoiser.references)?;
 
         if self.stated_length(request)?.is_none() {
@@ -978,47 +978,47 @@ impl H3Processor {
             })
     }
 
-    /// The generated canvas: the one the request names, or the one the first keyframe sets through
-    /// the canvas rule, which must be a canvas the deployment serves.
-    fn target_canvas(
+    /// The generated resolution: the one the request names, or the one the first keyframe sets through
+    /// the resolution rule, which must be a resolution the deployment serves.
+    fn target_resolution(
         &self,
         task: VideoTask,
         request: &VideoSpec,
         media: &[MediaMetadata],
-    ) -> Result<Canvas, InputError> {
-        let canvas = match self.named_canvas(task, request.size)? {
+    ) -> Result<Resolution, InputError> {
+        let resolution = match self.named_resolution(task, request.size)? {
             Some(size) => size,
             None => {
-                // `fl2va` without a size: the first keyframe sets the canvas by the canvas rule,
+                // `fl2va` without a size: the first keyframe sets the resolution by the resolution rule,
                 // which must be one the deployment serves.
                 let Some(MediaMetadata::Image(first)) = media.first() else {
                     return Err(reference(0, "the first keyframe is not an image"));
                 };
-                CANVAS_RULE
-                    .canvas(f64::from(first.width), f64::from(first.height))
+                RESOLUTION_RULE
+                    .resolution(f64::from(first.width), f64::from(first.height))
                     .map_err(|error| {
                         reference(
                             0,
-                            format!("the first keyframe sets the canvas, but its {error}"),
+                            format!("the first keyframe sets the resolution, but its {error}"),
                         )
                     })?
             }
         };
         if !self
             .denoiser
-            .canvases
+            .resolutions
             .iter()
-            .any(|served| served.canvas == canvas)
+            .any(|served| served.resolution == resolution)
         {
             return Err(InputError::invalid(
                 SIZE,
                 format!(
                     "resolves to {}x{}, which this deployment does not serve",
-                    canvas.width, canvas.height
+                    resolution.width, resolution.height
                 ),
             ));
         }
-        Ok(canvas)
+        Ok(resolution)
     }
 
     /// Prepares a reference that is not a keyframe, for a generation of `frames` frames.
@@ -1097,7 +1097,7 @@ impl H3Processor {
             }
         }
         let (duration_seconds, frames) = self.resolve_frames(request, &soundtracks)?;
-        let canvas = self.target_canvas(task, request, media)?;
+        let resolution = self.target_resolution(task, request, media)?;
 
         let mut conditions = Vec::with_capacity(references.len());
         let mut keyframes = 0;
@@ -1115,7 +1115,7 @@ impl H3Processor {
                         index,
                         role,
                         image,
-                        canvas,
+                        resolution,
                         keyframes - 1,
                         presented,
                         &self.vision,
@@ -1129,7 +1129,7 @@ impl H3Processor {
         }
         Ok(Generation {
             task,
-            canvas,
+            resolution,
             duration_seconds,
             num_frames: frames,
             conditions,
@@ -1144,7 +1144,7 @@ pub(super) mod tests {
 
     use super::super::prompt::present;
     use super::super::prompt::tests::CharacterTokenizer;
-    use super::super::{DenoiserInfo, REFERENCE_LIMITS, ServedCanvas, vectors};
+    use super::super::{DenoiserInfo, REFERENCE_LIMITS, ServedResolution, vectors};
     use super::*;
     use crate::media::FrameRate;
 
@@ -1153,17 +1153,17 @@ pub(super) mod tests {
         ProcessorConfig::deserialize(&vectors["vision"]).unwrap()
     }
 
-    /// The canvases of the deployment the vectors' requests are stated to, the first the size of a
+    /// The resolutions of the deployment the vectors' requests are stated to, the first the size of a
     /// request that names none.
-    fn vector_canvases() -> Vec<ServedCanvas> {
-        vectors()["deployment"]["canvases"]
+    fn vector_resolutions() -> Vec<ServedResolution> {
+        vectors()["deployment"]["resolutions"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|served| ServedCanvas {
+            .map(|served| ServedResolution {
                 short_edge: served["short_edge"].as_u64().unwrap() as u32,
                 aspect_ratio: served["aspect_ratio"].as_str().unwrap().to_owned(),
-                canvas: size(&served["size"]),
+                resolution: size(&served["size"]),
             })
             .collect()
     }
@@ -1185,27 +1185,27 @@ pub(super) mod tests {
         }
     }
 
-    fn served(short_edge: u32, aspect_ratio: &str, width: u32, height: u32) -> ServedCanvas {
-        ServedCanvas {
+    fn served(short_edge: u32, aspect_ratio: &str, width: u32, height: u32) -> ServedResolution {
+        ServedResolution {
             short_edge,
             aspect_ratio: aspect_ratio.to_owned(),
-            canvas: Canvas { width, height },
+            resolution: Resolution { width, height },
         }
     }
 
-    /// A processor that serves every task and duration the model does, at the canvases of the
+    /// A processor that serves every task and duration the model does, at the resolutions of the
     /// vectors, sized as the released pipeline sizes references (which the vectors follow).
     pub(in crate::minimax_h3) fn processor() -> H3Processor {
         let vectors = vectors();
-        let canvases = vector_canvases();
+        let resolutions = vector_resolutions();
         H3Processor {
-            default_canvas: canvases[0].canvas,
+            default_resolution: resolutions[0].resolution,
             denoiser: DenoiserInfo {
                 tasks: VideoTask::ALL.to_vec(),
                 schedule_points: 9,
                 video_shift: 12.0,
                 audio_shift: 3.0,
-                canvases,
+                resolutions,
                 references: REFERENCE_LIMITS,
                 condition_packing: ConditionPacking::dense(0),
             },
@@ -1215,11 +1215,11 @@ pub(super) mod tests {
         }
     }
 
-    /// The same processor serving only `canvases`, the first the default.
-    fn serving(canvases: Vec<ServedCanvas>) -> H3Processor {
+    /// The same processor serving only `resolutions`, the first the default.
+    fn serving(resolutions: Vec<ServedResolution>) -> H3Processor {
         let mut processor = processor();
-        processor.default_canvas = canvases[0].canvas;
-        processor.denoiser.canvases = canvases;
+        processor.default_resolution = resolutions[0].resolution;
+        processor.denoiser.resolutions = resolutions;
         processor
     }
 
@@ -1230,9 +1230,9 @@ pub(super) mod tests {
         )
     }
 
-    fn size(value: &Value) -> Canvas {
+    fn size(value: &Value) -> Resolution {
         let (width, height) = pair(value);
-        Canvas { width, height }
+        Resolution { width, height }
     }
 
     fn audio_facts(value: &Value) -> AudioMetadata {
@@ -1301,7 +1301,7 @@ pub(super) mod tests {
                 negative_prompt: None,
                 size: request.get("size").map(|size| {
                     let (width, height) = size.as_str().unwrap().split_once('x').unwrap();
-                    Canvas {
+                    Resolution {
                         width: width.parse().unwrap(),
                         height: height.parse().unwrap(),
                     }
@@ -1357,7 +1357,7 @@ pub(super) mod tests {
     }
 
     /// A request of `seconds` at `size` with `references`.
-    fn request(size: Option<Canvas>, seconds: f64, references: Vec<Reference>) -> VideoSpec {
+    fn request(size: Option<Resolution>, seconds: f64, references: Vec<Reference>) -> VideoSpec {
         VideoSpec {
             prompt: "a river".to_owned(),
             negative_prompt: None,
@@ -1373,7 +1373,7 @@ pub(super) mod tests {
     }
 
     /// A text request of `seconds` at `size`.
-    fn text(size: Option<Canvas>, seconds: f64) -> VideoSpec {
+    fn text(size: Option<Resolution>, seconds: f64) -> VideoSpec {
         request(size, seconds, Vec::new())
     }
 
@@ -1395,9 +1395,9 @@ pub(super) mod tests {
         })
     }
 
-    /// A prepared condition in the vectors' layout; `canvas` is the generated canvas. A condition's
+    /// A prepared condition in the vectors' layout; `resolution` is the generated resolution. A condition's
     /// video rows are its encoder units' rows.
-    fn condition_json(condition: &PreparedCondition, canvas: Canvas) -> Value {
+    fn condition_json(condition: &PreparedCondition, resolution: Resolution) -> Value {
         let vision = match &condition.vision {
             None => Value::Null,
             Some(Vision::Image { grid, tokens }) => json!({
@@ -1418,7 +1418,7 @@ pub(super) mod tests {
         };
         let mut entry = json!({
             "index": condition.index,
-            "video_rows": condition.latent_units(canvas).iter().sum::<u32>(),
+            "video_rows": condition.latent_units(resolution).iter().sum::<u32>(),
             "audio_rows": condition.audio_rows,
             "vision": vision,
         });
@@ -1434,7 +1434,7 @@ pub(super) mod tests {
             Preparation::Audio(clip) => json!({"kind": "audio", "clip": audio_json(&clip)}),
             Preparation::Video(clip) => json!({
                 "kind": "video",
-                "canvas": [clip.canvas.width, clip.canvas.height],
+                "resolution": [clip.resolution.width, clip.resolution.height],
                 "start_frame": clip.start_frame,
                 "clip_frames": clip.frames,
                 "vae_frames": clip.vae_frames,
@@ -1515,7 +1515,7 @@ pub(super) mod tests {
     fn keyframe_crops_match_the_reference() {
         for case in vectors()["keyframe_cases"].as_array().unwrap() {
             let (width, height) = pair(&case["size"]);
-            let crop = cover_crop(width, height, size(&case["canvas"]));
+            let crop = cover_crop(width, height, size(&case["resolution"]));
             assert_eq!(json!(crop), case["cover_crop"], "{case}");
         }
     }
@@ -1525,14 +1525,14 @@ pub(super) mod tests {
     /// condition's rows. A still image is one unit.
     #[test]
     fn latent_units_partition_the_condition_rows() {
-        let canvas = Canvas {
+        let resolution = Resolution {
             width: 1344,
             height: 768,
         };
         let video = PreparedCondition {
             index: 0,
             preparation: Preparation::Video(VideoClip {
-                canvas,
+                resolution,
                 start_frame: 0,
                 frames: 124,
                 vae_frames: 124,
@@ -1542,20 +1542,20 @@ pub(super) mod tests {
             audio_rows: 0,
         };
         // A video's units are its encoder windows.
-        let units = video.latent_units(canvas);
+        let units = video.latent_units(resolution);
         assert_eq!(units, [vec![5 * 1008; 7], vec![2 * 1008]].concat());
         assert_eq!(units.iter().sum::<u32>(), FRAMES.latent_frames(124) * 1008);
 
         // A reference image is one latent frame at its own size, a keyframe one at the generated
-        // canvas.
+        // resolution.
         let image = PreparedCondition {
-            preparation: Preparation::Image(Canvas {
+            preparation: Preparation::Image(Resolution {
                 width: 3648,
                 height: 2048,
             }),
             ..video.clone()
         };
-        assert_eq!(image.latent_units(canvas), [7296]);
+        assert_eq!(image.latent_units(resolution), [7296]);
         let keyframe = PreparedCondition {
             preparation: Preparation::Keyframe {
                 role: ConditionRole::FirstFrame,
@@ -1563,7 +1563,7 @@ pub(super) mod tests {
             },
             ..video
         };
-        assert_eq!(keyframe.latent_units(canvas), [1008]);
+        assert_eq!(keyframe.latent_units(resolution), [1008]);
     }
 
     /// A sparse denoiser's tiles hold each condition's audio and pixels apart, and a video fills
@@ -1572,7 +1572,7 @@ pub(super) mod tests {
     /// the `ceil(37/4) * ceil(24/4) * ceil(42/8)` tiles of a `[4, 4, 8]` tile.
     #[test]
     fn condition_rows_count_whole_tiles() {
-        let canvas = Canvas {
+        let resolution = Resolution {
             width: 1344,
             height: 768,
         };
@@ -1587,7 +1587,7 @@ pub(super) mod tests {
             audio_rows: 0,
         };
         assert_eq!(
-            condition_rows(std::slice::from_ref(&keyframe), canvas, &packing),
+            condition_rows(std::slice::from_ref(&keyframe), resolution, &packing),
             8 * 128
         );
 
@@ -1604,7 +1604,7 @@ pub(super) mod tests {
         };
         let video = PreparedCondition {
             preparation: Preparation::Video(VideoClip {
-                canvas,
+                resolution,
                 start_frame: 0,
                 frames: 124,
                 vae_frames: 124,
@@ -1614,7 +1614,7 @@ pub(super) mod tests {
         };
         let video_tiles = 37_u32.div_ceil(4) * 24_u32.div_ceil(4) * 42_u32.div_ceil(8);
         assert_eq!(
-            condition_rows(&[keyframe, audio, video], canvas, &packing),
+            condition_rows(&[keyframe, audio, video], resolution, &packing),
             (8 + 1 + video_tiles) * 128
         );
     }
@@ -1629,10 +1629,10 @@ pub(super) mod tests {
             }
             let generation = Request::parse(case).prepare().unwrap();
             for condition in &generation.conditions {
-                let described = condition.describe(generation.canvas);
+                let described = condition.describe(generation.resolution);
                 assert_eq!(
                     described.latent_units,
-                    condition.latent_units(generation.canvas),
+                    condition.latent_units(generation.resolution),
                     "{}",
                     case["name"]
                 );
@@ -1662,7 +1662,7 @@ pub(super) mod tests {
                 continue;
             }
             let (clip, seen) = prepared.unwrap();
-            assert_eq!(clip.canvas, size(&case["canvas"]), "{case}");
+            assert_eq!(clip.resolution, size(&case["resolution"]), "{case}");
             assert_eq!(u64::from(clip.start_frame), case["start_frame"], "{case}");
             assert_eq!(u64::from(clip.frames), case["clip_frames"], "{case}");
             assert_eq!(u64::from(clip.vae_frames), case["vae_frames"], "{case}");
@@ -1682,7 +1682,7 @@ pub(super) mod tests {
             assert_eq!(json!([grid.t, grid.h, grid.w]), case["vision_grid"]);
             assert_eq!(u64::from(block_tokens), case["block_tokens"], "{case}");
             assert_eq!(
-                u64::from(latents * patch_rows(clip.canvas)),
+                u64::from(latents * patch_rows(clip.resolution)),
                 case["rows"],
                 "{case}"
             );
@@ -1690,11 +1690,11 @@ pub(super) mod tests {
     }
 
     /// A reference is only ever reduced unless the deployment enlarges: an image above the short
-    /// edge and a video above the canvas of its aspect scale down as the released pipeline scales
-    /// them, and smaller ones keep their own size on the canvas grid.
+    /// edge and a video above the resolution of its aspect scale down as the released pipeline scales
+    /// them, and smaller ones keep their own size on the resolution grid.
     #[test]
     fn references_are_enlarged_only_on_request() {
-        let sized = |width, height| Canvas { width, height };
+        let sized = |width, height| Resolution { width, height };
         let (reduced, released) = (reduced(), released());
         let image = |width, height, sizing: &ReferenceSizing| {
             reference_image_size(width, height, sizing).unwrap()
@@ -1719,7 +1719,7 @@ pub(super) mod tests {
 
         let vision = vision(&vectors());
         let video = |width: u32, height: u32, sizing: &ReferenceSizing| {
-            // Only the display aspect's ratio matters to the canvas rule.
+            // Only the display aspect's ratio matters to the resolution rule.
             let facts = VideoMetadata {
                 display_width: u64::from(width),
                 display_height: u64::from(height),
@@ -1735,10 +1735,10 @@ pub(super) mod tests {
             video_reference(&facts, 0.0, 124, sizing, &vision)
                 .unwrap()
                 .0
-                .canvas
+                .resolution
         };
-        // 720p holds fewer pixels than the 16:9 canvas: 720 is 22.5 patches and rounds half to
-        // even. 1080p is reduced to the canvas.
+        // 720p holds fewer pixels than the 16:9 resolution: 720 is 22.5 patches and rounds half to
+        // even. 1080p is reduced to the resolution.
         assert_eq!(video(1280, 720, &reduced), sized(1280, 704));
         assert_eq!(video(1920, 1080, &reduced), sized(1344, 768));
         assert_eq!(video(1280, 720, &released), sized(1344, 768));
@@ -1778,7 +1778,7 @@ pub(super) mod tests {
 
     /// The sizing reads the processor options a deployment states, absent ones keeping their
     /// defaults (the image edge the denoiser declares), and refuses an option the processor does
-    /// not take; its short edge lies on the canvas grid up to the declared edge.
+    /// not take; its short edge lies on the resolution grid up to the declared edge.
     #[test]
     fn the_sizing_reads_processor_options() {
         let read = |options: Value, limits: &ReferenceLimits| {
@@ -1837,7 +1837,7 @@ pub(super) mod tests {
         }
     }
 
-    /// Whole requests resolve to the reference's canvas, frame counts, condition preparation,
+    /// Whole requests resolve to the reference's resolution, frame counts, condition preparation,
     /// vision grids and rows.
     #[test]
     fn requests_match_the_reference() {
@@ -1847,7 +1847,11 @@ pub(super) mod tests {
             };
             let name = &case["name"];
             let generation = Request::parse(case).prepare().unwrap();
-            assert_eq!(generation.canvas, size(&expected["canvas"]), "{name}");
+            assert_eq!(
+                generation.resolution,
+                size(&expected["resolution"]),
+                "{name}"
+            );
             assert_eq!(
                 u64::from(generation.num_frames),
                 expected["num_frames"],
@@ -1856,7 +1860,7 @@ pub(super) mod tests {
             let video_rows: u32 = generation
                 .conditions
                 .iter()
-                .flat_map(|condition| condition.latent_units(generation.canvas))
+                .flat_map(|condition| condition.latent_units(generation.resolution))
                 .sum();
             let audio_rows: u32 = generation.conditions.iter().map(|c| c.audio_rows).sum();
             assert_eq!(
@@ -1881,7 +1885,7 @@ pub(super) mod tests {
             let conditions: Vec<Value> = generation
                 .conditions
                 .iter()
-                .map(|condition| condition_json(condition, generation.canvas))
+                .map(|condition| condition_json(condition, generation.resolution))
                 .collect();
             assert_eq!(Value::from(conditions), expected["conditions"], "{name}");
         }
@@ -1905,20 +1909,20 @@ pub(super) mod tests {
         }
     }
 
-    const LANDSCAPE: Canvas = Canvas {
+    const LANDSCAPE: Resolution = Resolution {
         width: 1344,
         height: 768,
     };
 
-    /// A deployment serves only the canvases its workers prepare; another size is refused before
+    /// A deployment serves only the resolutions its workers prepare; another size is refused before
     /// any media is needed.
     #[test]
-    fn prepared_canvases_restrict_the_size() {
+    fn prepared_resolutions_restrict_the_size() {
         let processor = serving(vec![served(768, "16:9", 1344, 768)]);
         let generation = processor.prepare(&text(None, 5.0), &[]).unwrap();
-        assert_eq!(generation.canvas, LANDSCAPE);
+        assert_eq!(generation.resolution, LANDSCAPE);
 
-        let portrait = Canvas {
+        let portrait = Resolution {
             width: 768,
             height: 1344,
         };
@@ -1928,41 +1932,41 @@ pub(super) mod tests {
         assert_eq!(param(error), "size");
     }
 
-    /// A deployment that declares 480p canvases serves them: a stated size is the canvas the
-    /// deployment declares, a request without one takes the deployment's first canvas, and a size
+    /// A deployment that declares 480p resolutions serves them: a stated size is the resolution the
+    /// deployment declares, a request without one takes the deployment's first resolution, and a size
     /// it did not prepare is refused before any media is needed.
     #[test]
-    fn declared_canvases_are_the_sizes_served() {
-        let canvas = |width, height| Canvas { width, height };
+    fn declared_resolutions_are_the_sizes_served() {
+        let resolution = |width, height| Resolution { width, height };
         let processor = serving(vec![
             served(768, "16:9", 1344, 768),
             served(480, "21:9", 992, 416),
             served(480, "16:9", 832, 480),
         ]);
         for (size, expected) in [
-            (Some(canvas(992, 416)), canvas(992, 416)),
-            (Some(canvas(832, 480)), canvas(832, 480)),
+            (Some(resolution(992, 416)), resolution(992, 416)),
+            (Some(resolution(832, 480)), resolution(832, 480)),
             (None, LANDSCAPE),
         ] {
             let generation = processor.prepare(&text(size, 5.0), &[]).unwrap();
-            assert_eq!(generation.canvas, expected, "{size:?}");
+            assert_eq!(generation.resolution, expected, "{size:?}");
         }
-        for size in [canvas(1280, 720), canvas(768, 768)] {
+        for size in [resolution(1280, 720), resolution(768, 768)] {
             let error = processor.check_request(&text(Some(size), 5.0)).unwrap_err();
             assert!(error.to_string().contains("is not served"), "{error}");
             assert_eq!(param(error), "size");
         }
 
-        // The first canvas a deployment names is its default, whatever its ratio.
+        // The first resolution a deployment names is its default, whatever its ratio.
         let wide_first = serving(vec![served(480, "21:9", 992, 416)]);
         let generation = wide_first.prepare(&text(None, 5.0), &[]).unwrap();
-        assert_eq!(generation.canvas, canvas(992, 416));
+        assert_eq!(generation.resolution, resolution(992, 416));
     }
 
-    /// An `fl2va` request without a size takes the canvas its first keyframe sets through the
-    /// canvas rule, at its 768-pixel short edge, but only onto a canvas the deployment declares.
+    /// An `fl2va` request without a size takes the resolution its first keyframe sets through the
+    /// resolution rule, at its 768-pixel short edge, but only onto a resolution the deployment declares.
     #[test]
-    fn a_keyframe_canvas_lands_on_a_declared_canvas() {
+    fn a_keyframe_resolution_lands_on_a_declared_resolution() {
         let processor = serving(vec![served(768, "16:9", 1344, 768)]);
         let first = Reference {
             kind: ReferenceKind::Image,
@@ -1972,9 +1976,9 @@ pub(super) mod tests {
         let keyframed = request(None, 5.0, vec![first]);
         assert!(processor.check_request(&keyframed).is_ok());
         let keyframe = |width, height| [MediaMetadata::Image(ImageMetadata { width, height })];
-        // A 7:4 keyframe at a 768-pixel short edge is 1344x768, the declared canvas.
+        // A 7:4 keyframe at a 768-pixel short edge is 1344x768, the declared resolution.
         let generation = processor.prepare(&keyframed, &keyframe(1400, 800)).unwrap();
-        assert_eq!(generation.canvas, LANDSCAPE);
+        assert_eq!(generation.resolution, LANDSCAPE);
         // A 4:3 keyframe sets 1024x768, which the deployment does not serve.
         let error = processor
             .prepare(&keyframed, &keyframe(1024, 768))

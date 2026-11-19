@@ -25,7 +25,7 @@
 //! what `numpy.rint` and Rust's `f32::round_ties_even` do.
 //!
 //! **`out` may be a sub-region of a larger raster, and so may `input`**: the write goes through
-//! `out`'s own strides, so a channel tile placed inside a canvas is one launch rather than a pass and
+//! `out`'s own strides, so a channel tile placed inside a larger raster is one launch rather than a pass and
 //! a copy — which is what the decoder needs, since each decoded tile lands in a sub-region of one
 //! clip raster. The rule is the crate's: the **innermost** axis is unit-strided (the channels of
 //! `[frames, rows, columns, 3]`, the columns of the read side), **rows must not overlap** (each

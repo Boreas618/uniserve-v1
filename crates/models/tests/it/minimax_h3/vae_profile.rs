@@ -22,7 +22,7 @@ use nn::vae::Tiling;
 use nn::{Checkpoint, Clip, DType, Decoder, LatentShape, MetaWeights, PipelineIndex, WeightLoader};
 use nn_testing::{meta, record, report};
 use processing::minimax_h3::{
-    AUDIO_LATENTS_PER_SECOND, FRAMES, MAX_SECONDS, MIN_SECONDS, named_canvases,
+    AUDIO_LATENTS_PER_SECOND, FRAMES, MAX_SECONDS, MIN_SECONDS, named_resolutions,
 };
 use proto::video::Layout;
 
@@ -65,10 +65,10 @@ fn audio_stage() -> (Checkpoint, AudioVaeConfig) {
 
 /// The smallest and the largest resolution the family names, `(width, height)` in pixels.
 fn served_resolutions() -> [(u32, u32); 2] {
-    let mut resolutions: Vec<(u32, u32)> = named_canvases()
+    let mut resolutions: Vec<(u32, u32)> = named_resolutions()
         .unwrap()
         .iter()
-        .map(|served| (served.canvas.width, served.canvas.height))
+        .map(|served| (served.resolution.width, served.resolution.height))
         .collect();
     resolutions.sort_by_key(|(width, height)| (width * height, *width));
 

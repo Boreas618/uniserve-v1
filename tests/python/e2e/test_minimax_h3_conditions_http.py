@@ -46,7 +46,7 @@ WORKLOADS = Path("docs", "minimax_h3", "evaluation", "workloads")
 #: The reference media the workloads name, by their paths in it.
 INPUTS = assets.CHECKPOINTS["minimax-h3-inputs"]
 
-#: The size every request below resolves to: the 16:9 keyframe's canvas, and
+#: The size every request below resolves to: the 16:9 keyframe's resolution, and
 #: the first size the reference deployments serve.
 SIZE = "1344x768"
 
@@ -73,7 +73,7 @@ def _request(repository: Path, workload: str, inputs: Path) -> dict[str, Any]:
     a canonical path inside its media directory, and the Hugging Face cache
     holds a file as a link into its blob store, so each medium is copied
     from the cache into `inputs`. The request states no size, so the
-    server's own default holds: the first keyframe's canvas for fl2va, the
+    server's own default holds: the first keyframe's resolution for fl2va, the
     deployment's first served size for ref2va.
     """  # noqa: D205
     manifest = repository / WORKLOADS / f"{workload}-warmup.jsonl"
@@ -157,7 +157,7 @@ def test_base_first_frame_request(
 
         response = api.post("/v1/videos/sync", json=request)
         (tmp_path / "fl2va.mp4").write_bytes(response.content)
-        # The 16:9 keyframe resolves the 1344x768 canvas of the 192 frames
+        # The 16:9 keyframe resolves the 1344x768 resolution of the 192 frames
         # the row states.
         media.assert_generated(
             response, size=SIZE, frames=192, media_format=media.MINIMAX_H3
