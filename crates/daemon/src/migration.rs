@@ -77,7 +77,14 @@ use crate::engine::hold::{Kept, RequestHold};
 /// The most times a request a replica's role refused is routed again before
 /// the refusal reaches its consumer: enough for a role change racing a route,
 /// few enough that a deployment whose roles take no such request answers it.
-pub const REROUTES: u32 = 3;
+pub const REROUTES: u32 = 8;
+
+/// The wait before a refused request is routed again, doubled with each time it was: a role
+/// switch takes effect at each replica's next step, so for a moment the replicas' roles may
+/// lag the leader's, or no replica's role may take the request, and the request waits rather
+/// than fails (`specs/kv-data-plane.md` §5, E1: a switch changes which requests a replica
+/// takes and fails none). [`REROUTES`] waits from this sum to about two and a half seconds.
+const REROUTE_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Where a request goes next: the hold of a replica's engine and the scheduler
 /// of it the route names (`None` lets the engine choose).
@@ -508,10 +515,15 @@ impl RequestEvents {
             return Err(refused());
         };
         let mut submitted = request.request();
-        let Some(target) = reroute.reroute(&submitted) else {
-            return Err(refused());
+        let target = loop {
+            tokio::time::sleep(REROUTE_WAIT * 2u32.pow(self.rerouted.min(16))).await;
+            self.rerouted += 1;
+            match reroute.reroute(&submitted) {
+                Some(target) => break target,
+                None if self.rerouted < REROUTES => {}
+                None => return Err(refused()),
+            }
         };
-        self.rerouted += 1;
         if let Request::Generation(generation) = &mut submitted {
             // A request that has not yet handed off hands off when the new route splits it.
             if generation.lend.is_none() && generation.generated_token_ids.is_empty() {
@@ -1424,6 +1436,67 @@ mod tests {
                 decode: None,
             })
         }
+    }
+
+    /// Routes no request until it was asked `after` times, then every request to one hold: the
+    /// replicas' roles while a role switch takes effect.
+    struct Late {
+        asked: std::sync::atomic::AtomicU32,
+        after: u32,
+        hold: Arc<RequestHold>,
+    }
+
+    impl Reroute for Late {
+        fn reroute(&self, request: &Request) -> Option<Target> {
+            let asked = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (asked >= self.after).then(|| Fixed(Some(Arc::clone(&self.hold))).reroute(request))?
+        }
+    }
+
+    /// A request refused while no replica's role takes it, as when two replicas swap their
+    /// roles and one has switched before the other, waits and is served once a role takes it.
+    #[tokio::test]
+    async fn a_request_no_role_takes_yet_is_served_once_one_does() {
+        let refusing = scripted_client(1, |_| {
+            vec![Event::Rejected {
+                kind: RejectionKind::Role,
+                message:
+                    "a decode replica continues requests whose prompts other replicas computed"
+                        .to_owned(),
+            }]
+        })
+        .0;
+        let served = Arc::new(RequestHold::new());
+        served.serve(client());
+        let routes: Arc<dyn Reroute> = Arc::new(Late {
+            asked: std::sync::atomic::AtomicU32::new(0),
+            after: 3,
+            hold: served,
+        });
+        let hold = Arc::new(RequestHold::new());
+        hold.serve(Arc::new(refusing));
+        let migrator = Migrator::new(Arc::clone(&hold), 0, Some(Arc::downgrade(&routes)));
+        let (mut events, _) = migrator
+            .submit(Request::Generation(Box::new(request(2))), None, None)
+            .await
+            .unwrap();
+        let ended = loop {
+            match events.recv().await {
+                Some(event) if event.is_terminal() => break event,
+                Some(_) => {}
+                None => panic!("the request ended without a terminal event"),
+            }
+        };
+        assert!(
+            matches!(
+                ended,
+                Event::Finished {
+                    completion_tokens: 2,
+                    ..
+                }
+            ),
+            "{ended:?}"
+        );
     }
 
     /// A request a replica's role refuses is routed again and served where the new route names;
