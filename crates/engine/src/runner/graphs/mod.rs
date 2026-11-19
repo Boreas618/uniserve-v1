@@ -693,10 +693,16 @@ impl Graphs {
 
         let mut operators = Vec::new();
         for (operator, key, _) in &graph.table {
-            let replaced = matches!(
-                (state.serving.kernel(operator, key), next.kernel(operator, key)),
-                (Ok(held), Ok(new)) if !Arc::ptr_eq(held, new)
+            let (held, new) = (
+                state.serving.images(operator, key),
+                next.images(operator, key),
             );
+            let replaced = !held.is_empty()
+                && !new.is_empty()
+                && held
+                    .iter()
+                    .zip(&new)
+                    .any(|(held, new)| !Arc::ptr_eq(held, new));
             if replaced && !operators.contains(operator) {
                 operators.push(*operator);
             }
@@ -1204,12 +1210,14 @@ impl Graphs {
         let new_shapes = held.is_none_or(|held| !same_launches(held, &profiled));
         let rehearse = capture
             && profiled.iter().any(|(operator, key, _)| {
-                let Ok(kernel) = next.kernel(operator, key) else {
-                    return false;
-                };
-                let held = serving.and_then(|serving| serving.kernel(operator, key).ok());
-                !kernel.is_cubin()
-                    && (new_shapes || held.is_none_or(|held| !Arc::ptr_eq(held, kernel)))
+                let held = serving.map(|serving| serving.images(operator, key));
+                next.images(operator, key).iter().any(|kernel| {
+                    !kernel.is_cubin()
+                        && (new_shapes
+                            || held.as_ref().is_none_or(|held| {
+                                !held.iter().any(|held| Arc::ptr_eq(held, kernel))
+                            }))
+                })
             });
         Ok(Plan { capture, rehearse })
     }
@@ -2163,11 +2171,12 @@ fn kernel_changed(
     serving: &Generation,
     next: &Generation,
 ) -> bool {
-    match (serving.kernel(operator, key), next.kernel(operator, key)) {
-        (Ok(held), Ok(new)) => !Arc::ptr_eq(held, new),
-        (Err(_), Err(_)) => false,
-        _ => true,
-    }
+    let (held, new) = (serving.images(operator, key), next.images(operator, key));
+    held.len() != new.len()
+        || held
+            .iter()
+            .zip(&new)
+            .any(|(held, new)| !Arc::ptr_eq(held, new))
 }
 
 /// The launches of `table` whose kernel is another in `next` than in `serving`, as indices

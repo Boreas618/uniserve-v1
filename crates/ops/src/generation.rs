@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use compile::{Build, Key};
 
 use crate::descriptor;
-use crate::registry::Registry;
 use crate::kernel::Image;
+use crate::registry::Registry;
 use crate::{Error, Op, Result};
 
 /// One kernel of a generation: which operator and descriptor it was compiled for.
@@ -58,7 +58,9 @@ pub fn set_base(registry: Arc<Registry>, build: Option<Arc<Build>>) {
 
 /// Whether a base was set ([`set_base`]).
 pub fn has_base() -> bool {
-    BASE.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    BASE.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
 }
 
 /// The kernels one runner may launch, indexed by (operator, descriptor key).
@@ -167,9 +169,37 @@ impl Generation {
         self.kernel(O::NAME, &key)
     }
 
-    /// Whether a kernel for `operator` and `key` is present.
+    /// Whether a kernel for `operator` and `key` is present: for an operator the generation's
+    /// registry covers, a launch entry (`ops::call`'s: the path the call resolved to, its
+    /// kernel's identity and the key of every module its launch reached) whose every module the
+    /// generation loaded; for any other, the kernel the generation holds for the key.
     pub fn contains(&self, operator: &'static str, key: &str) -> bool {
+        if self.registry.covers(operator) {
+            return key
+                .split(' ')
+                .skip(2)
+                .all(|word| Key::parse(word).is_ok_and(|key| self.modules.contains_key(&key)));
+        }
         self.kernels.contains_key(&(operator, key.to_owned()))
+    }
+
+    /// The loaded images a launch of `operator` with the launch entry `key` runs: for an
+    /// operator the generation's registry covers, the modules the entry names that the
+    /// generation loaded; for any other, the kernel it holds for the key.
+    pub fn images(&self, operator: &'static str, key: &str) -> Vec<Arc<Image>> {
+        if self.registry.covers(operator) {
+            return key
+                .split(' ')
+                .skip(2)
+                .filter_map(|word| Key::parse(word).ok())
+                .filter_map(|key| self.modules.get(&key).cloned())
+                .collect();
+        }
+        self.kernels
+            .get(&(operator, key.to_owned()))
+            .cloned()
+            .into_iter()
+            .collect()
     }
 
     /// How many kernels the generation holds.
