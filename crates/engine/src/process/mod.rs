@@ -50,7 +50,7 @@ mod start;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -226,18 +226,11 @@ pub fn run(launch: EngineArgs, registry: &nn::family::Registry) -> Result<()> {
     let room = main.room();
     let registry = registry.clone();
     let start: Start = Box::new(move |launch| {
-        // The ranks' kernels are resolved at the node's Build Server. The client connects to the
-        // launch's socket again once the server it reached closed the connection, so a
-        // generation after the deployment replaced its Build Server reaches the new one.
-        let socket = Path::new(&launch.build_server);
-        let build = build_server::Client::connect(socket)
-            .with_context(|| format!("connecting to the Build Server at {}", socket.display()))?;
         // Every scheduler serves the deployment's schedule, when its module registers one.
         let schedule = generation::schedule(launch.engine_config.package.as_ref())?;
         let liveness = Liveness::new(lost);
 
-        let build = Some(Arc::new(Mutex::new(build)));
-        start::start(launch, &registry, &storage, build, schedule, liveness, room)
+        start::start(launch, &registry, &storage, schedule, liveness, room)
     });
     if let Err(failed) = main.serve(start, filed) {
         let error = format!("{:#}", failed.error);

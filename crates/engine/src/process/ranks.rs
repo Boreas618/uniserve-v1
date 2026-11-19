@@ -2574,7 +2574,7 @@ fn product_buffer(layout: &Open, rank: &LoadedRank) -> Result<u8> {
 ///   generation it serves lacks, which `resolve` resolves into that generation, as the load
 ///   resolved its profile run's: a state copy's key carries the cache's units, which the profile
 ///   run's owners hold the fewest of. Its graphs launch the same kernels whatever the
-///   numbering. A start with no Build Server (`None`, the meta device) resolves nothing;
+///   numbering. A start on the meta device resolves nothing;
 /// - the graph pool with the scratch and resident pools, the cache over those segments, the
 ///   recurrent state, the scratch pages of paired forwards, and the serving runner in its region
 ///   of the graph pool with its shadow region beside it, profiled again so its buckets can be

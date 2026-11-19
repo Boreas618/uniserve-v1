@@ -1249,9 +1249,8 @@ impl Node {
     ///
     /// - The image the exec executed refused the handoff, and this image, the one before it,
     ///   went on as it was: the change ends rolled back, naming why.
-    /// - Otherwise this image serves the change's daemon options. The deployment's Build Server
-    ///   serves with this image's settings first ([`Node::serve_build_server`]), the replica's
-    ///   standby starts, and the rest of the change converges, on trial while the command lives:
+    /// - Otherwise this image serves the change's daemon options. The replica's standby starts,
+    ///   and the rest of the change converges, on trial while the command lives:
     ///   on the slow path an epoch update to engines of this image's build. A change that
     ///   needed no update of the engines is held on trial for `update_config.trial`.
     /// - A change that converged commits: the previous image is released. One that did not
@@ -1358,23 +1357,7 @@ impl Node {
             )
         })?;
         let began = Instant::now();
-        if let Err(error) = self.serve_build_server(&routes.leader).await {
-            let message = format!(
-                "the deployment's Build Server does not serve with this daemon's settings: \
-                 {error:#}"
-            );
-            self.revisions
-                .ended(
-                    number,
-                    Outcome::RolledBack,
-                    message.clone(),
-                    began.elapsed().as_secs_f64(),
-                )
-                .map_err(ChangeError::state)?;
-            self.observe_revision(number);
-            return Err(ChangeError::new(StatusCode::INTERNAL_SERVER_ERROR, message));
-        }
-        // The standby resolves its engine at the server of this image's settings.
+        // The standby runs this image's build.
         routes.leader.replicas()[0].start_standby();
         let (stored, _) = self.revisions.load(number).map_err(ChangeError::state)?;
         let held = command.map_or_else(CancellationToken::new, super::command::Connection::held);
@@ -1404,28 +1387,6 @@ impl Node {
             }
         }
         Ok(record)
-    }
-
-    /// Has the deployment's Build Server on this node serve with the settings this daemon serves
-    /// with ([`Leader::build_settings`]), stopping a server of other settings and starting it
-    /// again with them (`ensure_build_server`): what the image after an exec does once it
-    /// serves, since the server served the image before it until the exec. A start from a
-    /// `source` tree installs the tree's packages before the server serves, which takes minutes
-    /// while the deployment serves on.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the server cannot be stopped or started.
-    async fn serve_build_server(&self, leader: &Leader) -> Result<()> {
-        let settings = leader.build_settings();
-        let deployment = self.deployment.clone();
-        tokio::task::spawn_blocking(move || {
-            let runtime = service::RuntimeDirectory::of_user()
-                .context("finding the user's runtime directory")?;
-            crate::engine::control::ensure_build_server(&runtime, &deployment, &settings).map(drop)
-        })
-        .await
-        .context("starting the deployment's Build Server did not complete")?
     }
 
     /// The controllers of the revision that serves, which start in the background

@@ -70,7 +70,6 @@ fn start_on_meta(server: &StorageServer, launch: &EngineArgs) -> Engine {
         &registry,
         &storage_launch(server, launch),
         None,
-        None,
         liveness,
         no_room(),
     )
@@ -304,7 +303,6 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
         &registry,
         &storage,
         None,
-        None,
         liveness,
         no_room(),
     )
@@ -408,7 +406,6 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
         &registry,
         &storage,
         None,
-        None,
         liveness,
         no_room(),
     )
@@ -426,7 +423,6 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
         &parked,
         &registry,
         &storage,
-        None,
         None,
         liveness,
         no_room(),
@@ -482,7 +478,6 @@ fn a_meta_start_of_a_media_launch_builds_one_engine_whose_close_ends_the_session
         &launch,
         &registry,
         &storage,
-        None,
         None,
         liveness,
         no_room(),
@@ -550,7 +545,6 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
         &launch,
         &registry,
         &storage,
-        None,
         None,
         liveness,
         no_room(),

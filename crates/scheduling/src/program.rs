@@ -133,7 +133,7 @@ pub const INTERFACE_VERSION: u32 = 1;
 /// The custom section of a program module that states what it is: its [`Kind`]'s code, then the
 /// version of the interface it was compiled against as a little-endian `u32` ([`section`]). The
 /// export macro writes it ([`export!`](crate::export));
-/// a host reads it before it links the module, and a Build Server records it.
+/// a host reads it before it links the module.
 pub const SECTION: &str = "uniserve.program";
 
 /// The bytes of a module's [`SECTION`] for a program of `kind` compiled against `version`.

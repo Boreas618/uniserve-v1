@@ -1,7 +1,6 @@
 //! Fixtures shared by the crate's tests, one each: the byte tokenizer, in-storage tokenizer
 //! loading, the engine over fakes below its schedulers, an engine a test plays itself, the video
-//! service, the server's router, the connection requests are served over, and a deployment's Build
-//! Server as a daemon finds it serving ([`build_server`]).
+//! service, the server's router and the connection requests are served over.
 //!
 //! Requests travel over an HTTP/1.1 connection the daemon's own connection code serves
 //! (`http::conn`) into the server's router (`http::router`) and a real `Leader`, whose client

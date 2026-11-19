@@ -86,7 +86,7 @@ def test_a_restarted_engine_loads_a_prompts_blocks_from_the_host_tier(
         "model": CHECKPOINTS["qwen3"].model,
         "served_model_name": SERVED_MODEL,
     }
-    with runtime_directory(uniserve, tmp_path / "storage") as runtime:
+    with runtime_directory(tmp_path / "storage") as runtime:
         with deployments.serve(
             config, name=SERVED_MODEL, log="first", runtime=runtime
         ) as server:
@@ -118,7 +118,7 @@ def test_a_stopping_engine_stores_its_last_blocks_to_the_host_tier(
         "model": CHECKPOINTS["qwen3"].model,
         "served_model_name": SERVED_MODEL,
     }
-    with runtime_directory(uniserve, tmp_path / "storage") as runtime:
+    with runtime_directory(tmp_path / "storage") as runtime:
         with deployments.serve(
             config, name=SERVED_MODEL, log="first", runtime=runtime
         ) as server:

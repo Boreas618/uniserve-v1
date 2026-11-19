@@ -19,7 +19,7 @@ apt-get install -y build-essential python3.12-dev pkg-config cmake git curl ca-c
 rustup toolchain install
 ```
 
-`rustup toolchain install` installs the Rust release `rust-toolchain.toml` pins. `uv run uniserve serve PACKAGE` from the repository root builds the `uniserve` executable the first time and serves the package, whose `build_config = { source = "." }` names the repository as the source tree of the host's Build Server. The host's Build Server, which the daemon starts, installs the tree's programs. Every kernel an engine's profile runs name compiles through the compile cache while the engine prepares, before its first serving step, for the host's GPU model, unless a root of the cache already holds it (`compile_config`, [Configuration](../configuration.md#compile_config)): the compile environment of the repository, which the engine's start creates with uv, locks its compilers (Triton, the CuTe DSL, FlashInfer and FlashAttention-4, [its README](../../crates/compile/python/README.md)), and the CUDA toolkit is the one NVIDIA's packages register with pkg-config.
+`rustup toolchain install` installs the Rust release `rust-toolchain.toml` pins. `uv run uniserve serve PACKAGE` from the repository root builds the `uniserve` executable the first time and serves the package. Every kernel an engine's profile runs name compiles through the compile cache while the engine prepares, before its first serving step, for the host's GPU model, unless a root of the cache already holds it (`compile_config`, [Configuration](../configuration.md#compile_config)): the compile environment of the repository, which the engine's start creates with uv, locks its compilers (Triton, the CuTe DSL, FlashInfer and FlashAttention-4, [its README](../../crates/compile/python/README.md)), and the CUDA toolkit is the one NVIDIA's packages register with pkg-config.
 
 ## Checkpoints
 
@@ -56,8 +56,7 @@ sed -i -e 's/^name = .*/name = "fasth3-vsa"/' \
   -e 's|^model = .*|model = "MiniMaxAI/MiniMax-H3"|' -e '/^served_model_name/a\
 lora_dir = "fasth3-adapter/vsa-datafree"\
 max_running_requests = 2\
-admin_config = { host = "0.0.0.0", port = 8000 }\
-build_config = { source = "." }' fasth3-vsa/Cargo.toml
+admin_config = { host = "0.0.0.0", port = 8000 }' fasth3-vsa/Cargo.toml
 uniserve serve fasth3-vsa
 ```
 
@@ -86,8 +85,7 @@ cp -r configs/minimax_h3/ulysses4 fasth3
 sed -i -e 's/^name = .*/name = "fasth3"/' -e '/^served_model_name/a\
 max_running_requests = 2\
 max_model_len = 2048\
-admin_config = { host = "0.0.0.0", port = 8000 }\
-build_config = { source = "." }' fasth3/Cargo.toml
+admin_config = { host = "0.0.0.0", port = 8000 }' fasth3/Cargo.toml
 uniserve serve fasth3
 ```
 
@@ -99,7 +97,6 @@ model = "MiniMaxAI/MiniMax-H3"
 served_model_name = "MiniMax-H3"
 max_model_len = 2048
 admin_config = { host = "0.0.0.0", port = 8000 }
-build_config = { source = "." }
 video_config = { max_seconds = 8, text_capacities = [2048] }
 ```
 
@@ -111,7 +108,6 @@ model = "MiniMaxAI/MiniMax-H3"
 served_model_name = "MiniMax-H3"
 max_model_len = 8192
 admin_config = { host = "0.0.0.0", port = 8000 }
-build_config = { source = "." }
 video_config = { max_seconds = 5, text_capacities = [8192], max_condition_rows = 40960 }
 media_config = { directory = "/srv/media" }
 ```
@@ -122,7 +118,6 @@ model = "FastVideo/FastVideo-FastH3-Omni-8-Step-V1"
 served_model_name = "MiniMax-H3-OmniRef"
 max_model_len = 8192
 admin_config = { host = "0.0.0.0", port = 8000 }
-build_config = { source = "." }
 video_config = { max_seconds = 5, text_capacities = [8192], max_condition_rows = 49152 }
 media_config = { directory = "/srv/media" }
 ```
@@ -182,16 +177,14 @@ A deployment of several ranks needs NCCL 2.30.4 or later on the loader's default
 
 ### Two hosts
 
-The two-host packages list their hosts in `hosts`, the leader first, as `rank-1` and `rank-2`, and place the second host's ranks as `rank-2/cuda:0-3` (a rank entry without a host runs on the leader's). A deployment on other hosts states their host names (`uname -n`) in `hosts` and in its ranks. Each host resolves the leader's name. Start `uniserve serve` with the same package on both hosts, each package stating its own host's Build Server (`build_config`): the leader binds the join port (`admin_config.join`, 29700 unless stated) on every interface and logs `awaiting the deployment's other nodes`; the second host's daemon finds itself in `hosts` and joins the leader at the first host's name and that port, and the leader starts its workers on the second host once its own start completes. A worker compiled from other sources than the leader is refused at registration, naming both builds:
+The two-host packages list their hosts in `hosts`, the leader first, as `rank-1` and `rank-2`, and place the second host's ranks as `rank-2/cuda:0-3` (a rank entry without a host runs on the leader's). A deployment on other hosts states their host names (`uname -n`) in `hosts` and in its ranks. Each host resolves the leader's name. Start `uniserve serve` with the same package on both hosts: the leader binds the join port (`admin_config.join`, 29700 unless stated) on every interface and logs `awaiting the deployment's other nodes`; the second host's daemon finds itself in `hosts` and joins the leader at the first host's name and that port, and the leader starts its workers on the second host once its own start completes. A worker compiled from other sources than the leader is refused at registration, naming both builds:
 
 ```bash
-# on rank-1, then on rank-2, from the repository root of each: the deployment's crate, with the
-# host's own Build Server
+# on rank-1, then on rank-2, from the repository root of each: the deployment's crate
 cp -r configs/minimax_h3/ulysses8-two-host fasth3-two-host
 sed -i -e 's/^name = .*/name = "fasth3-two-host"/' -e '/^served_model_name/a\
 max_running_requests = 2\
-admin_config = { host = "0.0.0.0", port = 8000 }\
-build_config = { source = "." }' fasth3-two-host/Cargo.toml
+admin_config = { host = "0.0.0.0", port = 8000 }' fasth3-two-host/Cargo.toml
 uniserve serve fasth3-two-host
 ```
 
@@ -388,7 +381,7 @@ Each encoded element differs from its value by at most what its format's roundin
 
 | Symptom | Remedy |
 | --- | --- |
-| A kernel package's compile error in the Build Server's log | Check what `crates/build-server/python/.venv/bin/uniserve-build-server toolchain` reports (the CUDA 13 toolkit through `pkg-config cudart-13.0`, and the C++ compiler). |
+| A kernel's compile error in an engine's log | Check what `crates/compile/python/.venv/bin/uniserve-compile toolchain` reports (the CUDA 13 toolkit through `pkg-config cudart-13.0`, and the C++ compiler). |
 | `unsupported FastH3 checkpoint` | Use a checkpoint from the table above; the message names the `fastvideo_inference.json` field it cannot serve. |
 | `checkpoint format 'modelopt_nvfp4' owns its numerical configuration` | Drop `quantization` for a packed NVFP4 checkpoint. |
 | `the video VAE decoder computes in fp16` | Select `video_vae = "fp16"` or `"nvfp4"`. |

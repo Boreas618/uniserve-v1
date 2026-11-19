@@ -4,7 +4,7 @@
 //! A frame is little-endian: an 8-byte header, the payload's length and the number of descriptors
 //! that travel with it (two `u32`), then the payload, then one carrier byte for every further
 //! [`MAX_DESCRIPTORS`] descriptors. Every protocol's frames take this layout, whatever codec its
-//! payload has (Protobuf for the process and request interfaces and the Build Server, MessagePack
+//! payload has (Protobuf for the process and request interfaces, MessagePack
 //! for the Storage Server and the engines' peer link); over TCP a frame carries no descriptor.
 //!
 //! Descriptors cross with `SCM_RIGHTS`, at most [`MAX_DESCRIPTORS`] per `sendmsg`: a frame's first

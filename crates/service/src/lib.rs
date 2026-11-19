@@ -8,12 +8,11 @@
 //! [`Readiness`] record, written to the descriptor its caller passed ([`ReadyFd`]) and served by
 //! its status route; callers read the record instead of choosing ports or deriving paths.
 //!
-//! The Storage Server and the Build Server are a deployment's servers on each of its nodes
-//! ([`host`]): one of each per deployment and node, in the deployment's runtime directory
-//! ([`RuntimeDirectory::deployment`]), owning its socket by a lock, publishing its readiness
-//! record beside its socket, started detached from its starter when absent ([`host::start`]) and
-//! stopped by its `stop` request or SIGTERM ([`host::stop`]). A server logs to standard error in the one convention of every process ([`logging`])
-//! and stops on SIGTERM or SIGINT ([`stop_signals`]), the one stop mechanism every process waits
+//! A deployment's storage is served on each of its nodes by the node's daemon ([`host`]): one
+//! storage server per deployment and node, in the deployment's runtime directory
+//! ([`RuntimeDirectory::deployment`]), owning its socket by a lock and publishing its readiness
+//! record beside its socket. A process logs to standard error in the one convention of every
+//! process ([`logging`]) and stops on SIGTERM or SIGINT ([`stop_signals`]), the one stop mechanism every process waits
 //! on. A supervised process states the error it ends with to its supervisor ([`exit_reason`]).
 //!
 //! Every process interface runs on one [`Connection`] over a Unix or TCP

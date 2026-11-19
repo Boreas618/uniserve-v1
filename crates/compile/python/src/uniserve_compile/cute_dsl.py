@@ -1,9 +1,9 @@
 """The CuTe DSL compile driver: a package's ``spec`` to a native ``module.so``.
 
-The Build Server compiles a CuTe DSL package's descriptor by handing its request
-to :func:`build` with the package's ``spec``, and keeps what it writes into the
-request's output directory: ``module.so``, a shared object with the C entry the
-package declares and the kernel's cubin embedded.
+The compile cache compiles a CuTe DSL package's descriptor by handing its
+request to :func:`build` with the package's ``spec``, and keeps what it writes
+into the request's output directory: ``module.so``, a shared object with the C
+entry the package declares and the kernel's cubin embedded.
 
 Steps: compile the kernel for the request's target (no GPU is read: the target
 is stated to the DSL, and fake tensors and a fake stream describe the runtime

@@ -278,7 +278,7 @@ mod tests {
         let (config, _) = parse(&package(
             "served_model_name = \"served\"\nhosts = [\"rank-0\", \"rank-1\"]\n\
              tensor_parallel_size = 2\ndata_parallel_size = 2\nmax_model_len = 4096\n\
-             mem_fraction_static = 0.5\n[build_config]\nsource = \"/srv/uniserve\"\n\
+             mem_fraction_static = 0.5\n\
              [quantization]\nmode = \"quality\"\nmodules = { mlp = \"bf16\" }\n",
         ))
         .unwrap();

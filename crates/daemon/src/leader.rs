@@ -714,16 +714,6 @@ impl Leader {
         service::lock(&self.replicas()[0].config).storage_settings()
     }
 
-    /// The settings of the deployment's Build Server on the leader's node: the `build_config`
-    /// of the daemon options the deployment serves with, which every replica's configuration
-    /// carries. A package's other settings take effect only through the exec its change takes,
-    /// whose next image serves with them.
-    pub(crate) fn build_settings(&self) -> build_server::command::Settings {
-        service::lock(&self.replicas()[0].config)
-            .build_config
-            .clone()
-    }
-
     /// Has the deployment's Storage Server on every node serve with `settings`
     /// (`EngineControl::configure_storage`), and returns once each does: what a change of
     /// `storage_config` or of the Mooncake connector does to the servers, before the engines
@@ -776,17 +766,11 @@ impl Leader {
     ) -> anyhow::Result<Self> {
         // The deployment's name is the updater's: every node's daemon and servers know it by it.
         let deployment = updates.deployment().to_owned();
-        let build_server = crate::engine::control::ensure_build_server(
-            &service::RuntimeDirectory::of_user()?,
-            &deployment,
-            &config.build_config,
-        )?;
         let control = Arc::new(EngineControl::new(
             &config.request_socket(instance),
             daemon,
             config.leader_host(),
             deployment,
-            build_server,
         )?);
 
         let hosts = epoch_hosts(&config.engine_config()?)?;

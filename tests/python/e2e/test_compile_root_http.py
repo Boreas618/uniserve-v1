@@ -76,7 +76,7 @@ def test_a_start_reads_a_root_built_ahead_and_compiles_nothing(
     package = deployments.package("qwen3-ahead", options())
     log = deployments.directory / "compile.log"
     with (
-        runtime_directory(deployments.uniserve) as runtime,
+        runtime_directory() as runtime,
         log.open("wb") as out,
     ):
         ended = subprocess.run(

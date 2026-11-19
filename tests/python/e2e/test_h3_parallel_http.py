@@ -421,7 +421,6 @@ def test_block_bindings_release_cancelled_requests(
 def test_block_bindings_on_two_hosts_release_cancelled_requests(
     deployments: Deployments,
     peer_host: RemoteHost,
-    repository: Path,
     tmp_path: Path,
     layout: str,
     grouping: str,
@@ -461,7 +460,6 @@ def test_block_bindings_on_two_hosts_release_cancelled_requests(
         deployments.follower(
             peer_host,
             server,
-            repository,
             calibration=calibration,
             reads=True,
         ),
@@ -522,7 +520,7 @@ def test_replicas_on_two_hosts_serve_complete_media(
             ),
             serving=False,
         ) as server,
-        deployments.follower(peer_host, server, repository),
+        deployments.follower(peer_host, server),
         media.api(server) as api,
         ThreadPoolExecutor(max_workers=len(payloads)) as pool,
     ):

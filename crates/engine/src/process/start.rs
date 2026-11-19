@@ -6,8 +6,8 @@
 //! [`Engine::new`] builds it over a session and one executor per scheduler, which is where the
 //! binary and a test of the control thread part: the binary's executors are the ranks', a test's
 //! are fakes, and everything above them is the same. The ranks' side is what the rank start
-//! adds: the node's workers, the weight binding over the ranks' storages, the head of the session,
-//! the Build Server and the links to the epoch's other main processes.
+//! adds: the node's workers, the weight binding over the ranks' storages, the head of the session
+//! and the links to the epoch's other main processes.
 //!
 //! [`start`] is the binary's construction (`specs/engine-worker-port.md` §1.1,
 //! `specs/buffer-pool.md` §14.1), in this order:
@@ -123,8 +123,6 @@ pub struct Engine {
     pub(crate) binding: Arc<WeightBinding>,
     /// The head of the session with the buffer pool, which grants and withdraws its segments.
     pub(crate) head: Option<Arc<Mutex<StorageClient>>>,
-    /// The Build Server's client.
-    pub(crate) build: Option<Arc<Mutex<build_server::Client>>>,
     /// On the scheduler node, the links to the epoch's other main processes.
     pub(crate) remotes: Vec<Arc<Remote>>,
     /// On a peer, its link to the scheduler node.
@@ -213,7 +211,7 @@ impl Engine {
     /// one (none for the built-in schedule alone); `session` what ends the session.
     ///
     /// The generation batches are assembled for is [`FIRST_GENERATION`]. The ranks' side is empty: no worker, a weight binding of no
-    /// rank, no head, Build Server, kernel package or peer link.
+    /// rank, no head, kernel package or peer link.
     ///
     /// # Errors
     ///
@@ -364,7 +362,6 @@ impl Engine {
                 Vec::new(),
             )),
             head: None,
-            build: None,
             remotes: Vec::new(),
             upstream: None,
             prepared: None,
@@ -416,7 +413,6 @@ impl Engine {
             groups,
             binding,
             head,
-            build,
             remotes,
             upstream,
             liveness,
@@ -488,7 +484,7 @@ impl Engine {
         if let Some(upstream) = &upstream {
             upstream.close();
         }
-        drop((remotes, liveness, build, prepared));
+        drop((remotes, liveness, prepared));
 
         // The weight binding holds the owners of every rank's device storage; a peer's
         // operations thread held it until its link closed.
@@ -520,7 +516,7 @@ impl Engine {
 /// pool, the workers and the schedulers (module documentation). Its checkpoint is served by
 /// the family of `registry` that claims the class it declares, its ranks' storage is at the
 /// Storage Server the daemon's claim answered with (`storage`), their kernels are compiled through
-/// the compile cache, `build` is the Build Server's client, and `schedule` is the deployment's
+/// the compile cache, and `schedule` is the deployment's
 /// module every scheduler's schedule is registered from. `liveness` is what a lost
 /// peer link marks; an engine of one main process holds it nowhere.
 ///
@@ -541,7 +537,6 @@ pub(crate) fn start(
     launch: &EngineArgs,
     registry: &nn::family::Registry,
     storage: &crate::memory::client::StorageLaunch,
-    build: Option<Arc<Mutex<build_server::Client>>>,
     schedule: Option<registry::Module>,
     liveness: Arc<Liveness>,
     room: Arc<dyn RoomAsk>,
@@ -611,7 +606,7 @@ pub(crate) fn start(
             launch,
             storage,
             (&model_runner, ranks),
-            (build.clone(), resolved),
+            resolved,
             channel,
             liveness,
         );
@@ -778,7 +773,6 @@ pub(crate) fn start(
     engine.head = Some(head);
     engine.video = video;
     engine.shares_regions = Some(shares_regions);
-    engine.build = build;
     if !remotes.is_empty() {
         engine.liveness = Some(liveness);
     }
@@ -875,10 +869,7 @@ fn start_peer(
     launch: &EngineArgs,
     storage: &StorageLaunch,
     (model_runner, mut ranks): (&ModelRunner, Vec<LoadedRank>),
-    (build, resolve): (
-        Option<Arc<Mutex<build_server::Client>>>,
-        Option<&Resolve<'_>>,
-    ),
+    resolve: Option<&Resolve<'_>>,
     mut channel: service::Connection,
     liveness: Arc<Liveness>,
 ) -> Result<Engine> {
@@ -995,7 +986,6 @@ fn start_peer(
         groups: Some(route),
         binding,
         head: None,
-        build,
         video: Vec::new(),
         shares_regions: None,
         remotes: Vec::new(),

@@ -1,7 +1,8 @@
 # Qwen3 MoE with dedicated experts on two hosts: a TP2 attention replica on
 # the leader's host and two expert ranks on the second host, exchanging
-# tokens through DeepEP: an exchange with attention ranks is a key only the
-# DeepEP package covers, so the Build Server selects it.
+# tokens through DeepEP: an exchange whose group's leading ranks hold no
+# experts is called at the key `disaggregated`, at which the built-in kernels
+# register DeepEP alone, so the registry resolves it.
 
 [package]
 name = "afd-qwen3-moe"

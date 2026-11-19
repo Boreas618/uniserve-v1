@@ -1,7 +1,6 @@
-//! An engine's side of the process interface, which the tests drive a daemon with; the stand-in
-//! Build Server a daemon's node ensures before its engines start; and the stand-in engines it
-//! starts, which are the test crate's `stand-in-engine` binary, the image the tests' nodes run
-//! their engines from.
+//! An engine's side of the process interface, which the tests drive a daemon with; a node's
+//! runtime directory; and the stand-in engines a daemon starts, which are the test crate's
+//! `stand-in-engine` binary, the image the tests' nodes run their engines from.
 
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -30,27 +29,26 @@ pub(crate) mod model {
     pub(crate) const SERVES_STORE: &str = "serves-store";
 }
 
-/// The deployment the cases' daemons serve, whose servers the stand-ins are.
+/// The deployment the cases' daemons serve.
 pub(crate) const DEPLOYMENT: &str = "deployment";
 
-/// The options of the single node `host`, whose process socket is `socket` and whose
-/// deployment's Build Server is `build_server`, in the node's runtime directory.
+/// The options of the single node `host`, whose process socket is `socket` and whose runtime
+/// directory is `runtime`, which holds its GPU registration file.
 pub(crate) fn single_node(
     host: &str,
     socket: PathBuf,
-    build_server: &BuildServerStandIn,
+    runtime: service::RuntimeDirectory,
 ) -> DaemonOptions {
     DaemonOptions {
         deployment: DEPLOYMENT.to_owned(),
-        runtime: build_server.runtime(),
-        gpus: build_server.runtime().path().join("gpus"),
+        gpus: runtime.path().join("gpus"),
+        runtime,
         nnodes: 1,
         node_rank: 0,
         host: host.to_owned(),
         dist_init_addr: None,
         socket,
         join_timeout: daemon::JOIN_TIMEOUT,
-        build_server: build_server.settings(),
         storage: storage::Settings::default(),
         // Every engine the node starts is the stand-in engine, which the test crate built.
         image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
@@ -324,62 +322,8 @@ impl Process {
     }
 }
 
-/// A stand-in for the deployment's Build Server on a node: it owns the server's socket and states
-/// its readiness, which is what a daemon's node checks before it starts its engines. The
-/// stand-in engines resolve no kernels, so it answers no request: a connection it accepts is
-/// closed.
-pub(crate) struct BuildServerStandIn {
-    /// The node's runtime directory, which holds the deployment's directory and the socket.
-    runtime: service::RuntimeDirectory,
-    socket: PathBuf,
-}
-
-impl BuildServerStandIn {
-    /// Serves as the Build Server of [`DEPLOYMENT`] in the runtime directory within `node`, a
-    /// node's own directory, owning its socket as a Build Server does.
-    pub(crate) fn serve(node: &std::path::Path) -> Self {
-        Self::serve_for(node, DEPLOYMENT)
-    }
-
-    /// Serves as the Build Server of `deployment` in the runtime directory within `node`, as
-    /// [`Self::serve`] serves [`DEPLOYMENT`]'s.
-    pub(crate) fn serve_for(node: &std::path::Path, deployment: &str) -> Self {
-        std::fs::create_dir_all(node).unwrap();
-        let runtime = service::RuntimeDirectory::within(node).unwrap();
-        let socket = build_server::socket(&runtime, deployment).unwrap();
-        let (listener, starting) = service::host::bind::<build_server::command::Settings>(&socket)
-            .unwrap()
-            .owned(&socket)
-            .expect("no server owns the stand-in's socket");
-        let lock = starting
-            .finish(&build_server::readiness(
-                &socket,
-                &build_server::command::Settings::default(),
-            ))
-            .unwrap();
-        std::thread::spawn(move || {
-            let _lock = lock;
-            for stream in listener.incoming() {
-                if stream.is_err() {
-                    return;
-                }
-            }
-        });
-        Self { runtime, socket }
-    }
-
-    /// The settings of the Build Server a daemon of this node states, which this one serves with.
-    pub(crate) fn settings(&self) -> build_server::command::Settings {
-        build_server::command::Settings::default()
-    }
-
-    /// The runtime directory of the node this Build Server serves.
-    pub(crate) fn runtime(&self) -> service::RuntimeDirectory {
-        self.runtime.clone()
-    }
-
-    /// Its socket.
-    pub(crate) fn socket(&self) -> PathBuf {
-        self.socket.clone()
-    }
+/// The runtime directory within `node`, a node's own directory, which it creates.
+pub(crate) fn runtime(node: &std::path::Path) -> service::RuntimeDirectory {
+    std::fs::create_dir_all(node).unwrap();
+    service::RuntimeDirectory::within(node).unwrap()
 }

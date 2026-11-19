@@ -2279,9 +2279,8 @@ pub struct EngineArgs {
     /// It offsets the ports of each scheduler's own endpoints (`kv_events_config.endpoint`).
     #[serde(default)]
     pub replica: u32,
-    /// The deployment, by its policy package's name: the name its daemon, Storage Server and
-    /// Build Server on every node serve it under, which keys its claims and pages at the
-    /// Storage Server.
+    /// The deployment, by its package's name: the name its daemon and storage server on every
+    /// node serve it under, which keys its claims and pages at the storage server.
     pub deployment: String,
     /// This node's host identity, which keys this rank's storage claim.
     pub host: String,
@@ -2297,8 +2296,6 @@ pub struct EngineArgs {
     /// or the launch generation in the epoch-switch path, where that is the
     /// only allocator.
     pub engine: u64,
-    /// The Build Server's socket.
-    pub build_server: String,
     /// The keys of the compiled modules the deployment's revision records
     /// (`specs/design.md` §7): every module the revision's engines loaded, which the daemon's
     /// engine control states when it launches the process. The engine finds each module of its
@@ -2382,7 +2379,6 @@ impl EngineArgs {
             requests: String::new(),
             processes: String::new(),
             engine: 0,
-            build_server: String::new(),
             module_keys: Vec::new(),
             devices: Vec::new(),
             group: String::new(),

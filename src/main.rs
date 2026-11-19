@@ -2,10 +2,10 @@
 //!
 //! A deployment runs this executable as its processes: a node's daemon (`serve`), the engine
 //! process of each node and epoch (`engine`, [`engine::command`]), which the daemon starts from
-//! its own image, and the deployment's servers `storage-server` and `build-server`, whose commands
-//! are their crates' own. `compile` builds a deployment's read-only module root ahead of serving by
-//! running its start. A daemon that moves to a new image therefore starts its next engines
-//! from that image: what makes an engine of another build run is that the daemon's image changed.
+//! its own image, and `storage-server`, whose commands are its crate's own. `compile` builds a
+//! deployment's read-only module root ahead of serving by running its start. A daemon that moves
+//! to a new image therefore starts its next engines from that image: what makes an engine of
+//! another build run is that the daemon's image changed.
 //!
 //! `main` parses the command line and runs its command. `serve` installs tracing and builds the
 //! Tokio runtime; its module hands the policy package it reads to `daemon::serve` with a
@@ -85,9 +85,6 @@ fn main() -> Result<std::process::ExitCode> {
         }
         Command::StorageServer(args) => storage_server::command::run(*args, &cli.log.levels())
             .map(|()| std::process::ExitCode::SUCCESS),
-        Command::BuildServer(args) => build_server::command::run(*args, &cli.log.levels())
-            .map(|()| std::process::ExitCode::SUCCESS)
-            .map_err(anyhow::Error::new),
     }
 }
 

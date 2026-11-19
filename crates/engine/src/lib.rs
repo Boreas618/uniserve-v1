@@ -4,12 +4,12 @@
 //! launch ([`proto::config::EngineArgs`], read from the sealed file the
 //! process inherits, `proto::LAUNCH_OPTION`): the epoch's engine
 //! configuration, what the process takes over from the one it succeeds, the
-//! request address, the Storage Server namespacing, the Build Server's
-//! socket, the devices, the rank and the durations. [`run`] takes it, starts
-//! the control thread, one scheduler per DP rank and one worker per device,
-//! and serves until its daemon commands it down or the epoch fails. [`serve`]
-//! is the same control thread over two given connections and a [`Start`], the
-//! function that builds the started epoch ([`Engine`]): the process's loads
+//! request address, the Storage Server namespacing, the devices, the rank
+//! and the durations. [`run`] takes it, starts the control thread, one
+//! scheduler per DP rank and one worker per device, and serves until its
+//! daemon commands it down or the epoch fails. [`serve`] is the same control
+//! thread over two given connections and a [`Start`], the function that
+//! builds the started epoch ([`Engine`]): the process's loads
 //! ranks, a test's builds fakes. The process itself is the `engine` command of
 //! the `uniserve` executable ([`command`]), which a node's daemon starts from its
 //! own image.
@@ -26,7 +26,7 @@
 //! | [`runner`] | The runners (causal language model, encoder, vision, denoiser, decoder, media host), graphs, buckets, the sampler | worker |
 //! | [`memory`] | A rank's memory: block tables, product buffers, the KV cache's planes, recurrent state, weights, the division of the quota, the client of the Storage Server (head and rank) | worker, start |
 //! | `profiling`, `parallel` | Profiling sessions and markers; the host groups ranks agree over | worker, start |
-//! | [`modules`] | Resolution of packages at the Build Server and the load of their modules | start, jobs |
+//! | [`modules`] | The built-in kernel package as the base registry and the compile jobs of the modules the profile runs name | start, jobs |
 
 pub mod batch;
 pub mod command;

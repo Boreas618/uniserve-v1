@@ -1,48 +1,11 @@
-//! The module vocabulary: the package revision that fills an interface, the module set an epoch
-//! runs, and the operators a build has (design section 5.1).
-//!
-//! The daemon selects packages with the Build Server's `prepare` and records them in the epoch
-//! record, and the processes that run a program `resolve` the ones they are told to load. The
-//! vocabulary is stated here, below all of them, so a daemon or a scheduler names packages without
-//! linking the numerical library, and the record key and the wire message cannot drift apart. A
-//! package's parameters are a TOML table, so its arguments keep the types their configuration
-//! fields have, and the process interface carries each as a typed `Value` (`wire`).
-//!
-//! The revision fixes everything a module is built from (design section 5.2), so a path in the
-//! Build Server's module store needs nothing else to name one module: the same revision of the
-//! same package is the same module on every host.
-
-mod wire;
-
-use serde::{Deserialize, Serialize};
-
-pub use wire::WireError;
+//! The module vocabulary: the operators a build has, by the name a kernel's key starts with, and
+//! the tables the base and its kernels share (the commit table and the sampler's parameters),
+//! stated here below every consumer so a daemon or a scheduler names them without linking the
+//! numerical library.
 
 /// Which phase of a request an operator call belongs to ([`crate::phase::Phase`]), which the
 /// scheduler and a kernel's key name work by alike.
 pub use crate::phase::Phase;
-
-/// One package: the backend that implements an interface, the backend's revision, and the
-/// arguments given to it.
-///
-/// `backend` is the name of an installed implementation (design section 5.1). `arguments` are the package's parameters, which come from the
-/// configuration fields that are not part of the build config.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PackageRevision {
-    pub backend: String,
-    /// Which installation of the backend's package this is: one more than the revisions installed
-    /// before it (design section 5.1).
-    pub revision: u32,
-    #[serde(default)]
-    pub arguments: toml::Table,
-}
-
-/// The interface every program package implements, as its packages are filed: a wasm32 program
-/// module, which states its kind in its own section (`scheduling::program::SECTION`).
-pub const PROGRAM: &str = "program";
-
-/// The key of the one module a program package builds: it fills a whole interface.
-pub const SINGLE_KEY: &str = "default";
 
 /// The operators of this build, by the name a kernel's key starts with.
 ///

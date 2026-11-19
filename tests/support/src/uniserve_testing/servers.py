@@ -29,9 +29,10 @@ from pathlib import Path
 from typing import Any
 
 #: The test's variables a launched server inherits: the search path its
-#: programs are run from (the Build Server runs its environment's program
-#: from it), the user's home, and Hugging Face's standard variables, which
-#: name the cache, the endpoint, the token and offline operation.
+#: programs are run from (the cargo a daemon and its engines build the
+#: deployment's module with), the user's home, and Hugging Face's standard
+#: variables, which name the cache, the endpoint, the token and offline
+#: operation.
 INHERITED = ("PATH", "HOME")
 HUGGING_FACE = "HF_"
 
@@ -117,10 +118,6 @@ class Server:
         #: where it starts its deployment's servers; ``None`` for another
         #: server.
         self.runtime: Path | None = None
-        #: The Build Server of a daemon's deployment, which its daemon
-        #: started (:class:`uniserve_testing.builds.BuildServer`), once the
-        #: daemon serves; ``None`` for another server.
-        self.build_server: Any = None
         self._records = records
         self._pending = b""
         self._address = address

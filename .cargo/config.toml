@@ -1,5 +1,5 @@
-# Cargo configuration of every build of the workspace, which the Build Server's
-# snapshot of a cargo package carries with the workspace's manifest and lockfile.
+# Cargo configuration of every build of the workspace, which cargo reads in
+# the directory it runs in and in its parents.
 
 # A wasm32 program reaches nothing but its host functions. The JSON Schema
 # validator a processing program types tool-call values with draws hash seeds
@@ -8,8 +8,8 @@
 # library's (`crates/processing/src/entropy.rs`), which every processing
 # program's module links. The setting is the workspace's, not a program
 # crate's, since cargo reads the configuration of the directory it runs in and
-# of its parents: the Build Server builds from its snapshot's workspace root,
-# and a test builds a program's module from its own crate's directory, which
-# need not be the program's.
+# of its parents: a deployment's module is built from its root crate's
+# directory (`registry::Module::build`), and a test builds a program's module
+# from its own crate's directory, which need not be the program's.
 [target.wasm32-unknown-unknown]
 rustflags = ["--cfg", 'getrandom_backend="custom"']

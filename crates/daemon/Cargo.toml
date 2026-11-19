@@ -56,9 +56,6 @@ rustix = { workspace = true, features = ["net", "time"] }
 llm-multimodal.workspace = true
 # The media decoders condition media is probed with, the ones that read it.
 media.workspace = true
-# The Build Server's client, which an epoch's modules are selected with
-# (`epoch`, the generation layer of a change).
-build-server.workspace = true
 # The OTLP messages of the observation store's push (`observation::export`).
 opentelemetry-proto.workspace = true
 prost.workspace = true

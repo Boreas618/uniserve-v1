@@ -250,7 +250,6 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
         deployments.follower(
             peer_host,
             server,
-            repository,
             calibration=calibration,
             reads=True,
         ),

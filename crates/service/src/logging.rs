@@ -5,7 +5,7 @@
 //! threads or a Tokio runtime (a deployment's server after it detached). Each event is written as
 //! one line of the form `(<process> pid=<pid>) <LEVEL> <MM-DD HH:MM:SS> [<file>:<line>]
 //! <fields>`, where the process is the label (`Daemon` for `uniserve serve`, `Engine` for an
-//! engine process, `StorageServer`, `BuildServer` and the Storage Server's helpers for a
+//! engine process, `StorageServer` and the Storage Server's helpers for a
 //! deployment's servers), with the active spans, if any, written as `outer{..}:inner{..}: ` before the fields.
 //!
 //! The levels are tracing's (`off`, `error`, `warn`, `info`, `debug`, `trace`) and come from the
