@@ -1,6 +1,7 @@
 //! The model packages against the native families they replace, on the meta backend over the
 //! released checkpoints' headers: `packages/qwen3` against `models::qwen3::family::FAMILY`
-//! (Qwen3-32B and Qwen3-30B-A3B), `packages/qwen36` against `HYBRID_FAMILY` and the drafter of
+//! (Qwen3-32B and Qwen3-30B-A3B), `packages/qwen36` against `HYBRID_FAMILY`, its vision tower
+//! (`packages/qwen3-vl`) against the native `VisionTower`, and the drafter of
 //! `packages/qwen36-mtp` against the native `Mtp`.
 //!
 //! A package (registered by its root crate under `tests/deployments`) is built for wasm32 and
@@ -26,7 +27,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use nn::family::{TextModel, TextPlacement};
-use nn::{DType, KvCache, MetaWeights, Phase, RecurrentState, Tensor, WeightLoader};
+use nn::{DType, ImageRows, KvCache, MetaWeights, Phase, RecurrentState, Tensor, WeightLoader};
 use nn_testing::text::{self, WORKSPACE_BYTES};
 use nn_testing::{Launch, PAGE_TOKENS, Release, meta, record};
 
@@ -256,6 +257,147 @@ fn the_qwen36_package_launches_what_the_native_family_launches() {
         &TextPlacement::WHOLE,
     );
     assert_steps_agree(&*native, &*package);
+}
+
+/// `expected` and `actual`, the launches of the native family and of the package over `what`,
+/// are the same kernels in the same order.
+fn assert_launches_agree(what: &str, expected: &[Launch], actual: &[Launch]) {
+    let first = expected
+        .iter()
+        .zip(actual)
+        .position(|(native, package)| native != package);
+    assert!(
+        first.is_none() && expected.len() == actual.len(),
+        "{what}: {} launches against {}, the first difference at {first:?}: {:?} against {:?}",
+        expected.len(),
+        actual.len(),
+        first.and_then(|index| expected.get(index)),
+        first.and_then(|index| actual.get(index)),
+    );
+    println!("{what}: {} launches agree", actual.len());
+}
+
+/// A rank that serves the vision tower beside the whole model.
+const WITH_VISION: TextPlacement = TextPlacement {
+    vision: true,
+    ..TextPlacement::WHOLE
+};
+
+/// The Qwen3.6 package encodes an image as the native family's vision tower does: an image of
+/// 448 x 672 pixels is sized to the same 28 x 42 patch grid, laid out as the same patch rows,
+/// placed at the same M-RoPE coordinates, and its 294 rows are computed by the same kernels in
+/// the same order.
+#[test]
+#[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
+fn the_qwen36_package_encodes_an_image_as_the_native_tower_does() {
+    let (native, package) = models(
+        QWEN3_6_35B_A3B,
+        models::qwen3::family::HYBRID_FAMILY,
+        "qwen36",
+        &WITH_VISION,
+    );
+    let (tower, encoder) = (
+        native.vision().expect("the native tower"),
+        package.vision().expect("the package's tower"),
+    );
+
+    let grid = tower.image_grid(448, 672).expect("an image's grid");
+    assert_eq!(grid, [1, 28, 42]);
+    assert_eq!(encoder.image_grid(448, 672).expect("an image's grid"), grid);
+    let rows = tower.image_rows(grid).expect("whole merge blocks");
+    assert_eq!(encoder.image_rows(grid).expect("whole merge blocks"), rows);
+    assert_eq!(rows, 294);
+    assert_eq!((encoder.position_axes(), tower.position_axes()), (3, 3));
+    assert_eq!(encoder.patch_format(), tower.patch_format());
+    assert_eq!(encoder.max_image_rows(), tower.max_image_rows());
+    assert_eq!(encoder.bucket_grid(rows).ok(), tower.bucket_grid(rows).ok());
+    let at = |vision: &dyn nn::Vision| {
+        vision
+            .image_positions(grid, 7)
+            .and_then(|positions| Ok(positions.flatten_all()?.to_vec1::<i32>()?))
+            .expect("the block's coordinates")
+    };
+    assert_eq!(at(encoder), at(tower));
+
+    let encode = |vision: &dyn nn::Vision| {
+        let (encoded, recording) = record(&[], || {
+            let format = vision.patch_format();
+            let pixels = meta((28 * 42, format.width() as usize), format.dtype);
+            let features = meta((rows as usize, native.hidden() as usize), native.dtype());
+            vision.encode_image(grid, &pixels, &features)
+        });
+        encoded.unwrap_or_else(|error| panic!("the image's rows: {error}"));
+        recording.launches
+    };
+    assert_launches_agree(
+        "an image of 28x42 patches",
+        &encode(tower),
+        &encode(encoder),
+    );
+}
+
+/// A prefill whose tokens hold an image's rows: the package places the rows the runner lends it
+/// and turns each token by its M-RoPE coordinates, launching the kernels the native family
+/// launches over the embeddings the runner placed the same rows in, in the same order.
+#[test]
+#[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
+fn the_qwen36_package_prefills_image_rows_as_the_native_family_does() {
+    let (native, package) = models(
+        QWEN3_6_35B_A3B,
+        models::qwen3::family::HYBRID_FAMILY,
+        "qwen36",
+        &WITH_VISION,
+    );
+    assert_eq!(package.cache(), native.cache());
+    assert_eq!(package.state_layers(), native.state_layers());
+
+    let (rows, tokens) = (2_usize, 512_usize);
+    let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize);
+    let hidden = native.hidden() as usize;
+    let images = |batch: nn::TokenBatch| nn::TokenBatch {
+        rope_positions: Some(meta((3, tokens), DType::I32)),
+        image_rows: Some(ImageRows {
+            features: meta((tokens, hidden), native.dtype()),
+            marks: meta((tokens, 1), DType::U8),
+        }),
+        ..batch
+    };
+    let batch = images(batch(Phase::Prefill, rows, tokens, row_pages));
+    let choose = |logits: &Tensor| Ok(meta(logits.dims()[0], DType::U32));
+
+    // The runner's prefill of a native model: the image rows placed in the embeddings
+    // (`Features::merge`), the layers, the logits of the rows that choose.
+    let expected = step(&*native, &batch, |ids, cache, state| {
+        let embedded = native.embed_input_ids(ids)?;
+        let image_rows = batch.image_rows.as_ref().expect("the image rows");
+        let placed = image_rows
+            .marks
+            .broadcast_as(embedded.shape())?
+            .where_cond(&image_rows.features, &embedded)?;
+        let hidden = native.forward(&batch, cache, Some(state), None, &placed)?;
+        let gathered = hidden.index_select(&batch.logits_rows, 0)?;
+        let logits = native.compute_logits(&gathered)?;
+        choose(&logits).map(drop)
+    });
+    let actual = step(&*package, &batch, |ids, cache, state| {
+        let sampling = meta((rows, 4), DType::F32);
+        let mut select = choose;
+        let stepped = package.step(
+            &batch,
+            (ids, &batch.logits_rows, &sampling),
+            (cache, Some(state)),
+            &mut select,
+        );
+        stepped
+            .expect("a package computes its step whole")
+            .map(drop)
+    });
+
+    assert_launches_agree(
+        "a prefill of 2 rows of 256 tokens holding image rows",
+        &model_launches("the native family", expected),
+        &model_launches("the package", actual),
+    );
 }
 
 /// The Qwen3 package's forward of Qwen3-30B-A3B, every layer routed over 128 experts, launches

@@ -1,5 +1,6 @@
-//! The text encoder's vision tower: Qwen3-VL's ViT, whose merged patch rows replace a prompt's
-//! image placeholders and whose DeepStack features join the first layers' output.
+//! The Qwen3-VL vision tower as package code: Qwen3-VL's ViT, whose merged patch rows replace a
+//! prompt's image placeholders, and whose DeepStack features (a tower that states them) join a
+//! language model's first layers.
 //!
 //! ```text
 //! hidden   = patch_embed(pixels) + position_embedding(grid)   the table bilinearly sampled
@@ -8,8 +9,20 @@
 //! features = [merger(hidden), deepstack_merger_k(hidden after block k)...]
 //! ```
 //!
-//! The prompt's coordinates (Qwen3-VL's `get_rope_index`), a grid's patch coordinates, the
-//! position table's taps and weights and the frames' offsets are host arithmetic over the grid.
+//! The module tree is vLLM's `Qwen3_VisionTransformer` (`vllm/model_executor/models/
+//! qwen3_vl.py`) and transformers' `Qwen3VLVisionModel`. A grid's patch coordinates, the position
+//! table's taps and weights and the frames' offsets are host arithmetic over the grid.
+//!
+//! A causal language model that takes images declares the tower's output as a context keyed by
+//! content, one row of its width a position, and serves two calls of the base with it:
+//!
+//! | Call | What it computes | Here |
+//! | --- | --- | --- |
+//! | `encode` | One image's merged rows, from its patch rows, into the context | [`VisionTower::encode`] |
+//! | a prefill | The image rows in place of their placeholders' embeddings | [`place`] |
+//!
+//! A model that computes a prompt whole (a text encoder) places its images itself, by the
+//! prompt's coordinates ([`rope_index`]) and image rows ([`vision_rows`]).
 
 use serde_json::Value;
 use uniserve::nn::{Linear, Rotary};
@@ -23,6 +36,10 @@ use uniserve::prelude::*;
 const LAYER_NORM_EPS: f32 = 1e-6;
 const ROPE_THETA: f32 = 10_000.0;
 
+/// The field of an `encode` call's request record that states the image's patch grid,
+/// `"time,rows,columns"`, as the base writes it.
+pub const GRID: &str = "grid";
+
 /// A tensor the operator `launch` binds.
 fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
     let mut out = Tensor::unbound();
@@ -30,23 +47,32 @@ fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
     Ok(out)
 }
 
-/// What the tower reads of `text_encoder/config.json`'s `vision_config`.
+/// What the tower reads of a configuration's `vision_config`, and the placeholder ids the
+/// configuration states beside it.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct VisionConfig {
+pub struct VisionConfig {
     depth: usize,
     hidden: usize,
     heads: usize,
     merge: usize,
     side: usize,
     deepstack: Vec<usize>,
+    /// The width of a merged row: the language model's.
+    pub out_hidden: usize,
     /// The prompt's placeholder ids of an image's and a video's merged patches.
-    pub(crate) image_token: u32,
-    pub(crate) video_token: u32,
+    pub image_token: u32,
+    pub video_token: u32,
 }
 
 impl VisionConfig {
-    pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
-        let file = "text_encoder/config.json";
+    /// The tower the checkpoint's configuration file `file` states (`config.json` of a
+    /// `*ForConditionalGeneration` checkpoint, a pipeline's `text_encoder/config.json`): its
+    /// `vision_config` and its `image_token_id` and `video_token_id`.
+    ///
+    /// # Errors
+    ///
+    /// A file the checkpoint does not hold, or one that states no tower.
+    pub fn read(checkpoint: &Checkpoint, file: &str) -> Result<Self> {
         let value: Value = serde_json::from_slice(&checkpoint.file(file)?)?;
         let vision = value
             .get("vision_config")
@@ -78,13 +104,14 @@ impl VisionConfig {
                         .collect()
                 })
                 .unwrap_or_default(),
+            out_hidden: count(vision, "out_hidden_size")?,
             image_token: count(&value, "image_token_id")? as u32,
             video_token: count(&value, "video_token_id")? as u32,
         })
     }
 
     /// The DeepStack features the tower writes beside its merged rows.
-    pub(crate) fn deepstack(&self) -> usize {
+    pub fn deepstack(&self) -> usize {
         self.deepstack.len()
     }
 }
@@ -126,11 +153,7 @@ fn vision_block([time, height, width]: [usize; 3], merge: usize, origin: i32) ->
 /// The rotary coordinates `[3, tokens]` (axis-major) of a prompt whose image placeholder runs
 /// present `grids`, in order: text advances one clock step a token on every axis, an image block
 /// takes its grid's coordinates from the clock and advances it by its wider side.
-pub(crate) fn rope_index(
-    ids: &[u32],
-    grids: &[[usize; 3]],
-    config: &VisionConfig,
-) -> Result<Vec<i32>> {
+pub fn rope_index(ids: &[u32], grids: &[[usize; 3]], config: &VisionConfig) -> Result<Vec<i32>> {
     let placeholder = |id: u32| id == config.image_token || id == config.video_token;
     let mut grids = grids.iter();
     let mut axes = [Vec::new(), Vec::new(), Vec::new()];
@@ -163,7 +186,7 @@ pub(crate) fn rope_index(
 }
 
 /// The prompt rows an image's merged patches replace.
-pub(crate) fn vision_rows(ids: &[u32], config: &VisionConfig) -> Vec<u32> {
+pub fn vision_rows(ids: &[u32], config: &VisionConfig) -> Vec<u32> {
     (0_u32..)
         .zip(ids)
         .filter(|(_, id)| **id == config.image_token || **id == config.video_token)
@@ -308,8 +331,8 @@ impl PatchMerger {
     }
 }
 
-/// The vision tower.
-pub(crate) struct VisionTower {
+/// The Qwen3-VL vision tower.
+pub struct VisionTower {
     patch_embed: Linear,
     pos_embed: Tensor,
     rotary: Rotary,
@@ -320,8 +343,12 @@ pub(crate) struct VisionTower {
 }
 
 impl VisionTower {
-    /// The tower at `weights` (`model.visual`).
-    pub(crate) fn new(config: VisionConfig, weights: &Weights<'_>) -> Result<Self> {
+    /// The tower of `config` at `weights` (`model.visual`).
+    ///
+    /// # Errors
+    ///
+    /// A tensor the checkpoint does not hold.
+    pub fn new(config: VisionConfig, weights: &Weights<'_>) -> Result<Self> {
         let linear = |weights: Weights<'_>| Linear::biased(weights, Parallel::None);
         let merger = |weights: Weights<'_>, postshuffle: bool| -> Result<PatchMerger> {
             Ok(PatchMerger {
@@ -396,7 +423,11 @@ impl VisionTower {
     /// The features of one image of the patch grid `grid` from its `[patches, tubelet]` pixels:
     /// `[merged rows, width · (1 + deepstack)]`, the merged rows and then each DeepStack
     /// feature.
-    pub(crate) fn forward(&self, grid: [usize; 3], pixels: &Tensor) -> Result<Tensor> {
+    ///
+    /// # Errors
+    ///
+    /// Pixels that do not describe the grid.
+    pub fn forward(&self, grid: [usize; 3], pixels: &Tensor) -> Result<Tensor> {
         let [time, height, width] = grid;
         let (merge, heads) = (self.config.merge, self.config.heads);
         let hidden_width = self.config.hidden;
@@ -456,10 +487,11 @@ impl VisionTower {
                     })
                 })
             };
-            let query = turned(window(0)?)?;
-            let key = turned(window(hidden_width)?)?;
-            let value = window(2 * hidden_width)?;
+            // The three projections, then the query and the key turned.
+            let (query, key, value) =
+                (window(0)?, window(hidden_width)?, window(2 * hidden_width)?);
             drop(normalized);
+            let (query, key) = (turned(query)?, turned(key)?);
 
             let attended = made(|out| {
                 call::<DenseAttentionVarlen>(DenseAttentionVarlenArgs {
@@ -501,4 +533,69 @@ impl VisionTower {
         features.extend(deepstack);
         Tensor::concat(&features.iter().collect::<Vec<_>>(), 1)
     }
+}
+
+impl VisionTower {
+    /// The model's `encode` of one image: the base's call that writes the context keyed by
+    /// content. The context's past half is the image's patch rows, `[patches, tubelet]` in the
+    /// processor's layout, and its merged rows are written into the present half, `[rows,
+    /// out_hidden]`; the grid is the [`GRID`] field of the record of the call's one request. A
+    /// causal language model places the merged rows alone: a tower that states DeepStack features
+    /// computes them, and they are not kept.
+    ///
+    /// # Errors
+    ///
+    /// A call of no request or whose record states no grid, or pixels that do not describe it.
+    pub fn encode(&self, requests: &[Request], context: &mut Context) -> Result<()> {
+        let [request] = requests else {
+            return Err(Error::new(format!(
+                "an encode of one image is lent {} requests",
+                requests.len()
+            )));
+        };
+        let grid = grid(request)?;
+        let (pixels, rows) = context.split();
+
+        let features = self.forward(grid, pixels)?;
+        let merged = features
+            .narrow(1, 0, self.config.out_hidden)?
+            .contiguous()?;
+        rows.slice_set(&merged, 0, 0)
+    }
+}
+
+/// The patch grid `[time, rows, columns]` an encode's request record states ([`GRID`]).
+///
+/// # Errors
+///
+/// A record that states no grid of three extents.
+pub fn grid(request: &Request) -> Result<[usize; 3]> {
+    let stated = request
+        .extra(GRID)
+        .ok_or_else(|| Error::new(format!("the encode's record states no `{GRID}`")))?;
+    let extents: Vec<usize> = stated
+        .split(',')
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|_| Error::new(format!("the grid `{stated}` is not three extents")))?;
+
+    <[usize; 3]>::try_from(extents)
+        .map_err(|_| Error::new(format!("the grid `{stated}` is not three extents")))
+}
+
+/// `embedded`, a prefill's embeddings `[tokens, hidden]`, with its image rows placed: each token
+/// at which the context keyed by content holds a row takes that row in place of its embedding,
+/// as Qwen3-VL scatters the tower's rows over the placeholders' embeddings. A step lent no rows
+/// of the context (a decode) is `embedded` as it is.
+///
+/// # Errors
+///
+/// Rows or marks of other extents than the embeddings.
+pub fn place(embedded: Tensor, context: &mut Context) -> Result<Tensor> {
+    let (rows, marks) = context.split();
+    if rows.handle() == 0 {
+        return Ok(embedded);
+    }
+
+    marks.where_cond(rows, &embedded)
 }

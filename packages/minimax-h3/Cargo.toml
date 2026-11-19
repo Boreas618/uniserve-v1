@@ -7,6 +7,7 @@ publish = false
 description = "MiniMax-H3 and its FastH3 students (`MiniMaxH3ModularPipeline`) as a package: the video-and-audio diffusion transformer, its schedule, its conditioning and its solver."
 
 [dependencies]
+qwen3-vl = { path = "../qwen3-vl" }
 serde_json.workspace = true
 uniserve.workspace = true
 

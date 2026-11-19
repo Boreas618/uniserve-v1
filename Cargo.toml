@@ -49,6 +49,7 @@ members = [
     "packages/prefill-share",
     "packages/priority",
     "packages/qwen3",
+    "packages/qwen3-vl",
     "packages/qwen36",
     "packages/qwen36-mtp",
     "packages/reclaim",

@@ -27,6 +27,10 @@ pub struct RopeParameters {
     /// The share of a head's channels the embedding rotates.
     #[serde(default = "whole")]
     pub partial_rotary_factor: f32,
+    /// The frequencies of the rotated channels each M-RoPE axis (time, row, column) turns by,
+    /// dealt to the axes in turn (`mrope_interleaved`): the rotation of an image's rows.
+    #[serde(default)]
+    pub mrope_section: Vec<usize>,
 }
 
 fn whole() -> f32 {

@@ -1,5 +1,6 @@
 //! The model: open, declare, next, forward.
 
+use qwen3_vl::{VisionConfig, VisionTower};
 use uniserve::nn::{Embedding, Head, Heads, RmsNorm, Rotary, sample};
 use uniserve::prelude::*;
 
@@ -16,6 +17,9 @@ pub struct Qwen36State {
     /// The gated delta layers' state: each layer's last convolution inputs and its matrices,
     /// overwritten by every step.
     pub gdn: Context,
+    /// Each image's rows as the vision tower encodes them: one row of the model's width a
+    /// position, a function of the image alone.
+    pub image: Context,
 }
 
 /// What a decoder layer mixes its tokens with.
@@ -122,15 +126,21 @@ impl DecoderLayer {
     }
 }
 
-/// Qwen3.6's language model on one rank.
+/// Qwen3.6 on one rank: its language model and its vision tower.
 pub struct Qwen36 {
     embed_tokens: Embedding,
     layers: Vec<DecoderLayer>,
     norm: RmsNorm,
     lm_head: Head,
+    /// The rotation of a step whose every token sits at one position on every axis: the
+    /// default spectrum over the rotated channels, which interleaved M-RoPE is for such a step.
     rotary: Rotary,
+    /// The rotation of a step that places image rows, each token at its own coordinates.
+    mrope: Rotary,
+    visual: VisionTower,
     kv_bytes: usize,
     gdn_bytes: usize,
+    image_bytes: usize,
 }
 
 impl Qwen36 {
@@ -144,9 +154,14 @@ impl Qwen36 {
         &self.lm_head
     }
 
-    /// The batch's rotation factors, every layer's.
+    /// The batch's rotation factors, every layer's: of each token's position, `[tokens]`, or of
+    /// its coordinates on the three M-RoPE axes, `[3, tokens]`, for a step that places image
+    /// rows.
     pub fn rope(&self, positions: &Tensor) -> Result<(Tensor, Tensor)> {
-        self.rotary.forward(positions)
+        match positions.shape().len() {
+            1 => self.rotary.forward(positions),
+            _ => self.mrope.forward(positions),
+        }
     }
 
     /// The decoder stack and the final norm over the batch's embeddings `hidden`: the last
@@ -219,12 +234,20 @@ impl Model for Qwen36 {
         };
         let element = embed_tokens.dtype().size();
 
+        let vision = VisionConfig::read(checkpoint, "config.json")?;
+        let image_bytes = vision.out_hidden * element;
+        let visual = VisionTower::new(vision, &checkpoint.weights().at("model").at("visual"))?;
+        let rope = &text.rope_parameters;
+
         Ok(Self {
             lm_head: Head::new(head, text.vocab_size)?,
             norm: RmsNorm::centred(weights.at("norm"), text.rms_norm_eps)?,
-            rotary: Rotary::new(text.rope_parameters.rope_theta, text.rotary_dim())?,
+            rotary: Rotary::new(rope.rope_theta, text.rotary_dim())?,
+            mrope: Rotary::interleaved(rope.rope_theta, text.rotary_dim(), &rope.mrope_section)?,
+            visual,
             kv_bytes: text.attention_bytes(mesh, element),
             gdn_bytes: text.gated_delta_bytes(mesh, element),
+            image_bytes,
             embed_tokens,
             layers,
         })
@@ -234,6 +257,7 @@ impl Model for Qwen36 {
         Qwen36State {
             kv: Context::append(self.kv_bytes),
             gdn: Context::overwrite(self.gdn_bytes),
+            image: Context::append(self.image_bytes).content(),
         }
     }
 
@@ -245,12 +269,21 @@ impl Model for Qwen36 {
         }
     }
 
+    /// A step of the language model, or the `encode` of an image's rows into the context keyed
+    /// by content, which the base calls for each image before the prefill that places it.
     fn forward(&self, batch: &mut Batch<Qwen36State>) -> Result<Outputs> {
-        let hidden = self.embed_tokens.forward(batch.ids)?;
+        if batch.function() == "encode" {
+            self.visual.encode(batch.requests, &mut batch.state.image)?;
+            return Ok(Outputs::default());
+        }
+
+        // A prefill's image tokens take the rows their images encoded to.
+        let embedded = self.embed_tokens.forward(batch.ids)?;
+        let hidden = qwen3_vl::place(embedded, &mut batch.state.image)?;
 
         // Every attention layer turns its queries and keys by the factors of the batch's
         // positions, over the leading channels of each head.
-        let (cos, sin) = self.rotary.forward(batch.positions)?;
+        let (cos, sin) = self.rope(batch.positions)?;
         let normalized = self.decode(hidden, (&cos, &sin), batch.state)?;
         drop((cos, sin));
 
