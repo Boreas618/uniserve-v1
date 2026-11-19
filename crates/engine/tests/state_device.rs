@@ -32,11 +32,11 @@ use device::{DEVICE, Kernels, TestResult};
 /// The bytes of the state's second field, ten FP32 elements.
 const FIELD_BYTES: usize = 40;
 
-/// A budget that books whatever it is asked.
+/// A budget that reserves whatever it is asked.
 struct Unbounded;
 
 impl Budget for Unbounded {
-    fn book(&self, _: DeviceId, _: PoolKind, _: u64) -> platform::Result<()> {
+    fn reserve(&self, _: DeviceId, _: PoolKind, _: u64) -> platform::Result<()> {
         Ok(())
     }
 }

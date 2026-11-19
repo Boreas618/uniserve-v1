@@ -234,7 +234,7 @@ pub(super) fn video_split(
                 .any(|block| candidate.blocks.contains_key(*block))
         })
         .collect();
-    // Both sides as a pair in either refusal: the launch's name is the daemon's roster label and the
+    // Both sides as a pair in either refusal: the launch's name is the daemon's process label and the
     // page's ids are the deployment's groups, and a reader who sees only one side cannot tell which
     // of the two statements to correct.
     let placed = match (named, placing.as_slice()) {

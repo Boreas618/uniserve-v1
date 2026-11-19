@@ -31,7 +31,7 @@
 //! The masked-by-slot rule is deliberate: a length stored under the row mask rather than under
 //! `slot >= 0` would make a padded row write `state[-1]`, which a CUDA launch turns into a write
 //! outside the tensor. The sentinel is honoured here on every store, and the
-//! catalogue states it.
+//! registry states it.
 
 pub use proto::module::commit::COMMIT_FIELDS;
 

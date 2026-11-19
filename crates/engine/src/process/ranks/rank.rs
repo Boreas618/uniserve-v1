@@ -120,10 +120,10 @@ pub(crate) struct ModelRunner {
     /// The request slots this rank holds: the deployment's `max_running_requests`, or the fewer
     /// the division of its GPU's share decides ([`ModelRunner::with_slots`]).
     slots: u32,
-    /// The bucket catalog every device of this rank captures: the build config's sizes within the
+    /// The buckets every device of this rank captures: the build config's sizes within the
     /// batch bound, with a speculating deployment's verification and drafter buckets. The bound is
     /// the deployment's running requests whatever slots the division decides: the scheduling
-    /// policy's limits are stated against that catalogue, and a batch holds at most the group's
+    /// policy's limits are stated against those buckets, and a batch holds at most the group's
     /// slots whatever its buckets hold (`Capacity::holds`).
     buckets: Buckets,
     /// This rank's ordinal among the deployment's ranks (every worker group's, in the order the
@@ -179,7 +179,7 @@ pub(crate) fn catalog(
     }
     let tokens_bound = config.model.max_model_len;
     // A stated token tier above the bound that admits it is refused here, before the
-    // catalogue is built and long before any weight is mapped; a stated decode tier above the
+    // buckets are built and long before any weight is mapped; a stated decode tier above the
     // request bound only sizes a batch. `tier_refusal` is where that asymmetry is stated and
     // argued.
     if let Some(sizes) = &tokens

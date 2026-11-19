@@ -44,7 +44,7 @@ use crate::process::binding::{Released, WeightBinding};
 use crate::scheduler::Message;
 
 /// Starts the drain of every scheduler (`specs/scheduler-design.md` §3.8): each admits nothing
-/// new from here on, ends its queued requests as migratable at once and its running ones by
+/// new from here on, ends its waiting requests as migratable at once and its running ones by
 /// themselves or at `deadline`; with no deadline (a complete drain, before an epoch that processes
 /// requests otherwise) it runs every request it holds to its end, admitting the queued ones in
 /// their turn. With `shrink` it gives its device regions back as they end.

@@ -42,13 +42,13 @@ use crate::runner::RunnerId;
 use crate::worker::{Error, Result};
 use service::lock;
 
-/// What a device's pools map, as the pools' reservation last booked it: published at every
-/// booking that succeeded, so a reader (the process's metrics) states the pools' usage without
+/// What a device's pools map, as the pools' reservation last reserved it: published at every
+/// reservation that succeeded, so a reader (the process's metrics) states the pools' usage without
 /// taking the pool, which its owners hold across captures, suspensions and restores.
 pub(crate) struct Usage {
     /// The device's CUDA ordinal.
     device: u32,
-    /// The epoch's limit of the GPU, which the report states and every booking restates; lowered
+    /// The epoch's limit of the GPU, which the report states and every reservation restates; lowered
     /// in place when the deployment's share of the GPU is ([`GraphPool::set_limit`]).
     limit: AtomicU64,
     /// The bytes each pool maps, at its `PoolKind::index`.
@@ -87,12 +87,12 @@ struct Reservation {
     total: u64,
     /// The bytes each pool last stated, at its `PoolKind::index`.
     mapped: Mutex<[u64; PoolKind::ALL.len()]>,
-    /// Where the bytes of a booking that succeeded are published.
+    /// Where the bytes of a reservation that succeeded are published.
     usage: Arc<Usage>,
 }
 
 impl Budget for Reservation {
-    fn book(&self, device: DeviceId, pool: PoolKind, bytes: u64) -> platform::Result<()> {
+    fn reserve(&self, device: DeviceId, pool: PoolKind, bytes: u64) -> platform::Result<()> {
         let mut mapped = lock(&self.mapped);
 
         let mut stated = *mapped;
@@ -128,7 +128,7 @@ pub struct GraphPool {
 }
 
 impl GraphPool {
-    /// The limit of the GPU's quota every booking of the pools restates from now on: the epoch's
+    /// The limit of the GPU's quota every reservation of the pools restates from now on: the epoch's
     /// lowered share of the GPU, which the rank reserves under once its cache gave back what the
     /// lower limit leaves no room for. The pools' address ranges, reserved under the limit they
     /// opened with, hold any lower one.
@@ -375,12 +375,12 @@ impl GraphPool {
     }
 
     /// What the rank reports of the device's allocator: the limit its mappings are reserved
-    /// against and the bytes each pool maps, as the pools' reservation last booked them.
+    /// against and the bytes each pool maps, as the pools' reservation last reserved them.
     pub fn usage(&self) -> DeviceMemory {
         self.usage.report()
     }
 
-    /// The pools' usage as their reservation publishes it at every booking, which a reader
+    /// The pools' usage as their reservation publishes it at every reservation, which a reader
     /// reports without taking the pool ([`Usage::report`]).
     pub(crate) fn gauge(&self) -> Arc<Usage> {
         Arc::clone(&self.usage)

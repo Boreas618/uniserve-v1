@@ -901,7 +901,7 @@ impl CudaGraphConfig {
     /// These are the bounds the engine admits a batch under and the bounds a
     /// scheduling policy's declared limits must fit inside
     /// (`crate::catalog::largest_tier`, which both ends read). Absent when the
-    /// deployment states no catalog: the worker's own catalogue then bounds
+    /// deployment states no catalog: the worker's own buckets then bound
     /// the batch, and there is no stated figure to hold a policy against.
     pub fn tiers(&self) -> crate::catalog::Tiers {
         let sizes = |values: &Option<Vec<NonZeroU32>>| -> Vec<u32> {
@@ -1977,7 +1977,7 @@ pub struct EngineConfig {
     pub model: ModelConfig,
     /// The ranks' division of the model and the requests.
     pub parallel: ParallelConfig,
-    /// Concurrently resident requests: the request slots every rank holds, or the fewer its share
+    /// Concurrently running requests: the request slots every rank holds, or the fewer its share
     /// of its GPU holds.
     pub max_running_requests: NonZeroUsize,
     /// Token work admitted in one scheduling step; the engine's default when unset.

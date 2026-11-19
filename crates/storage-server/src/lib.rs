@@ -770,7 +770,7 @@ impl Server {
         welcome
     }
 
-    /// Respond to every client's queued requests that can be responded now.
+    /// Respond to every client's waiting requests that can be responded now.
     fn serve_queues(&mut self) {
         let ids: Vec<ClientId> = self.clients.keys().copied().collect();
         for id in ids {
@@ -778,7 +778,7 @@ impl Server {
         }
     }
 
-    /// Respond to one client's queued requests in order, until one waits.
+    /// Respond to one client's waiting requests in order, until one waits.
     fn serve_queue(&mut self, id: ClientId) {
         loop {
             let Some(client) = self.clients.get_mut(&id) else {

@@ -18,7 +18,7 @@
 //! `ratio` times the signal, which for a wide vocoder stage is its largest allocation by far. One
 //! program keeps the upsampled signal inside the block that produced it and writes only the final
 //! `[channels, length]` result, so this operator is the whole chain and it is the only form of it
-//! the catalogue declares.
+//! the registry declares.
 //!
 //! At `ratio = 2` and `kernel = 12` the constants read as replicate pad `5`, crop `15` on each
 //! side, low-pass pads `(5, 6)`. They are derived here rather than written as literals, because a

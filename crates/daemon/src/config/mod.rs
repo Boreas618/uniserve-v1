@@ -304,7 +304,7 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(generation)]
     pub package: Option<proto::config::Package>,
-    /// Concurrently resident requests, clamped to what the workers hold.
+    /// Concurrently running requests, clamped to what the workers hold.
     #[reload(epoch)]
     pub max_running_requests: NonZeroUsize,
     /// Token work admitted in one scheduling step, 8192 when unset; token

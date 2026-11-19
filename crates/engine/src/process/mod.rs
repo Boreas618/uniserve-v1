@@ -35,7 +35,7 @@
 //! and everything above that seam is the same code.
 
 pub(crate) mod binding;
-pub(crate) mod catalogue;
+pub(crate) mod family;
 mod daemon;
 mod epoch;
 mod generation;

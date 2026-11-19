@@ -131,7 +131,7 @@ hosts = ["gb200-a", "gb200-b"]   # a deployment of two nodes, the leader first
 | `model`, `model_dir`, `served_model_name`, `max_model_len` | The checkpoint, its served name and context length |
 | `hosts` | The deployment's nodes by host name, the leader first; every node serves the same package |
 | `tensor_parallel_size`, `data_parallel_size` | Parallel configuration without a layout: the tensor- and data-parallel shorthand |
-| `max_running_requests`, `mem_fraction_static` | Resident requests and each GPU worker's device-storage share |
+| `max_running_requests`, `mem_fraction_static` | Running requests and each GPU worker's device-storage share |
 | `worker_groups` | The layout: worker groups placed on devices and hosts, and the blocks each runs |
 
 | Table | Options for |
@@ -227,7 +227,7 @@ The [architecture guide](docs/architecture.md) describes how the daemons, the en
 
 ```text
 src/                    The root package, `uniserve`: the command line, logging, the `serve` command, and `main.rs`, which dispatches every command; the base executable holds the daemon with its storage server and the Transfer Server, and links no engine or model
-crates/engine/          The main process of a node and epoch: its control thread, one scheduler per data-parallel rank, the executor each scheduler hands its batches to, the batch vocabulary, the peer link, one worker thread per device with its runners, graphs and memory owners, the client of the daemon's storage server, and the catalogue that resolves a checkpoint to its model family
+crates/engine/          The main process of a node and epoch: its control thread, one scheduler per data-parallel rank, the executor each scheduler hands its batches to, the batch vocabulary, the peer link, one worker thread per device with its runners, graphs and memory owners, the client of the daemon's storage server, and the family module that resolves a checkpoint to its model family
 crates/proto/           The interfaces across builds: the request interface and the process interface (Protobuf), and the video condition vocabulary
 crates/scheduling/      The KV program's interface and the messages of request processing
 crates/storage/         The storage server's protocol and client

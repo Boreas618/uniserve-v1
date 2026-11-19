@@ -1,6 +1,6 @@
 //! A device's allocator: one reserved virtual address range per pool, device
 //! storage created and mapped on demand, freed blocks kept and given out
-//! again, and every mapping booked against the device's budget before it is
+//! again, and every mapping reserved against the device's budget before it is
 //! made (design 4.1).
 //!
 //! There is no framework cache allocator behind this crate, so every byte of
@@ -15,9 +15,9 @@
 //! addresses a captured graph holds never move while the pool lives. Physical
 //! storage returns to the driver when the pool is dropped.
 //!
-//! The budget is the Storage Server's per-device ledger, which the worker
+//! The budget is the Storage Server's per-device quota, which the worker
 //! implements over its storage client ([`Budget`]); this crate never talks to
-//! the Server. Every mapping books the pool's new cumulative total first, so
+//! the Server. Every mapping reserves the pool's new cumulative total first, so
 //! an allocation that would exceed the device's budget fails before any
 //! storage is created and leaves the pool exactly as it was.
 
@@ -76,29 +76,29 @@ impl fmt::Display for PoolKind {
     }
 }
 
-/// A device's budget, booked as the Storage Server's ledger books it: `bytes`
+/// A device's budget, reserved as the Storage Server's quota reserves it: `bytes`
 /// is the new cumulative total for `(device, pool)`, not a delta, so a
-/// booking either fits and is recorded or is refused and changes nothing.
+/// reservation either fits and is recorded or is refused and changes nothing.
 ///
-/// The worker implements this over the storage client's booking request;
+/// The worker implements this over the storage client's reservation request;
 /// `platform` never talks to the Storage Server itself.
 pub trait Budget: Send + Sync {
-    /// Books `bytes` as the total of `pool` on `device`, failing with no room.
+    /// Reserves `bytes` as the total of `pool` on `device`, failing with no room.
     ///
     /// One call carries one pool's total, never the total over the device: the
-    /// allocator books each of its pools separately, so a budget that enforces
+    /// allocator reserves each of its pools separately, so a budget that enforces
     /// a device-wide or deployment-wide limit adds the kinds up itself. A
-    /// refused booking must leave the allocator nothing to undo — the booking
+    /// refused reservation must leave the allocator nothing to undo — the reservation
     /// comes before the storage is created, and a refusal maps nothing.
     ///
     /// One budget instance serves one allocator. A device that holds several
     /// allocators of the same pool — a rank's graph pools are several — cannot
     /// hand them all the same instance and record `bytes` as that pool's
     /// total: the second allocator's call would replace the first's total and
-    /// the ledger would count less than the device holds. Give each allocator
+    /// the quota would count less than the device holds. Give each allocator
     /// an adapter that keeps that allocator's last total and passes the
-    /// difference on, so the ledger behind all of them sums them.
-    fn book(&self, device: DeviceId, pool: PoolKind, bytes: u64) -> Result<()>;
+    /// difference on, so the quota behind all of them sums them.
+    fn reserve(&self, device: DeviceId, pool: PoolKind, bytes: u64) -> Result<()>;
 }
 
 /// The physical storage behind a [`Buffer`]: the driver's allocation handle,
@@ -349,7 +349,7 @@ pub struct Allocator {
 }
 
 impl Allocator {
-    /// An allocator for `device` that books every mapping against `budget`
+    /// An allocator for `device` that reserves every mapping against `budget`
     /// and grants each of `peers`, other devices that can address `device`'s
     /// storage, access to every block it maps. No pool is reserved yet;
     /// [`Self::reserve`] sets each one's range.
@@ -383,7 +383,7 @@ impl Allocator {
     }
 
     /// Reserves `bytes` of virtual addresses for `pool`, rounded up to the
-    /// allocation granularity; nothing is mapped and nothing is booked until
+    /// allocation granularity; nothing is mapped and nothing is reserved until
     /// the first allocation from the pool. Reserving a pool that already has a
     /// range fails.
     pub fn reserve(&mut self, pool: PoolKind, bytes: usize) -> Result<()> {
@@ -411,12 +411,12 @@ impl Allocator {
 
     /// Storage of at least `bytes` from `pool`, at an address the pool keeps:
     /// a freed block of the same rounded size, or new storage created and
-    /// mapped, whose mapping is booked against the device's budget first.
+    /// mapped, whose mapping is reserved against the device's budget first.
     ///
     /// # Errors
     ///
     /// Fails when the pool is not reserved, when the reservation is exhausted,
-    /// when the driver cannot create or map the storage, and when the booking
+    /// when the driver cannot create or map the storage, and when the reservation
     /// refuses the pool's new total — in which case nothing was created or
     /// mapped.
     pub fn allocate(&mut self, pool: PoolKind, bytes: usize) -> Result<Buffer> {
@@ -441,14 +441,14 @@ impl Allocator {
     /// `parts` buffers of at least `bytes` each from `pool`, back to back: part
     /// `i + 1` starts where part `i` ends, every part the same rounded length,
     /// so a holder addresses them as one range and can give its tail back part
-    /// by part ([`Self::release`]). Every part is new storage, booked before it
+    /// by part ([`Self::release`]). Every part is new storage, reserved before it
     /// is created.
     ///
     /// # Errors
     ///
     /// Fails when the pool is not reserved or suspended, when its reservation
     /// cannot hold the range, when the driver cannot create or map a part, and
-    /// when a booking refuses; nothing of the range stays mapped then.
+    /// when a reservation refuses; nothing of the range stays mapped then.
     pub fn allocate_parts(
         &mut self,
         pool: PoolKind,
@@ -472,7 +472,7 @@ impl Allocator {
 
     /// Gives `buffer`'s storage back to the driver for good, where
     /// [`Self::free`] keeps it mapped for the pool's next allocation: the
-    /// pool's booked total drops by it, and its addresses are not given out
+    /// pool's reserved total drops by it, and its addresses are not given out
     /// again unless they end what the pool gave out. Nothing may address the
     /// buffer any more.
     ///
@@ -514,7 +514,7 @@ impl Allocator {
     }
 
     /// The physical storage `pool` maps now, or would map once restored:
-    /// exactly what has been booked for it.
+    /// exactly what has been reserved for it.
     pub fn mapped_bytes(&self, pool: PoolKind) -> usize {
         self.pools[pool.index()]
             .as_ref()
@@ -523,7 +523,7 @@ impl Allocator {
 
     /// Suspends every reserved pool for a parked standby (design 2.5): each
     /// block's contents are copied to page-locked host storage, the physical
-    /// storage is released at unchanged addresses, and each pool's booked total
+    /// storage is released at unchanged addresses, and each pool's reserved total
     /// drops to what it maps, so the parked process does not hold the device's
     /// budget for storage it no longer uses.
     ///
@@ -545,7 +545,7 @@ impl Allocator {
     }
 
     /// Maps new physical storage at every suspended block's address and copies
-    /// its saved contents back, booking each pool's new total before each
+    /// its saved contents back, reservation each pool's new total before each
     /// mapping. Restoring an allocator that is not suspended does nothing.
     ///
     /// This is all or nothing across the allocator. If any pool cannot be

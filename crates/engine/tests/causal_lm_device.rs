@@ -304,11 +304,11 @@ fn config(drafts: u32) -> CausalLmConfig {
     }
 }
 
-/// A budget that books whatever it is asked.
+/// A budget that reserves whatever it is asked.
 struct Unbounded;
 
 impl Budget for Unbounded {
-    fn book(&self, _: DeviceId, _: PoolKind, _: u64) -> platform::Result<()> {
+    fn reserve(&self, _: DeviceId, _: PoolKind, _: u64) -> platform::Result<()> {
         Ok(())
     }
 }

@@ -31,7 +31,7 @@ from uniserve_testing.servers import Server
 
 #: How long one video generation may take, in seconds (scaled by the
 #: server's time scale): the longest the cases send is the base release's
-#: 49 denoising steps of an eight-second video, after the requests resident
+#: 49 denoising steps of an eight-second video, after the requests running
 #: before it.
 GENERATION_S = 3600.0
 
