@@ -690,7 +690,7 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
     Ok(())
 }
 
-/// A generation that adds a bucket under the serving kernels, as a catalog of other buckets
+/// A generation that adds a bucket under the serving kernels, as other buckets
 /// does: the new bucket runs the product's native entry at a shape no serving bucket ran, which
 /// chooses its algorithm at its first run, so the bucket is rehearsed before the capture thread
 /// captures it, and the capture succeeds.

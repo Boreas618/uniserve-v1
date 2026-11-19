@@ -147,7 +147,7 @@ pub(crate) struct ModelRunner {
     condition_rows: Option<u32>,
 }
 
-/// The bucket catalog every rank of a deployment of `config` captures under the sizes of
+/// The buckets every rank of a deployment of `config` captures under the sizes of
 /// `cuda_graph`, before a speculating deployment's drafts make its decode buckets verifications
 /// (`Buckets::with_drafts`): the sizes within the bounds a batch may reach, the requests in
 /// flight and the context a prefill chunk cannot exceed, since a bucket above either would be
@@ -158,7 +158,7 @@ pub(crate) struct ModelRunner {
 ///
 /// A configuration whose context length was not resolved, a stated token tier above the bound
 /// that admits it ([`tier_refusal`]), or sizes of which no bucket fits.
-pub(crate) fn catalog(
+pub(crate) fn graph_buckets(
     config: &proto::config::EngineConfig,
     cuda_graph: &proto::config::CudaGraphConfig,
 ) -> Result<Buckets> {
@@ -237,8 +237,8 @@ impl ModelRunner {
         }
         // A speculating deployment's decode steps are verifications, each prefill and
         // verification followed by its drafter's bucket.
-        let buckets =
-            catalog(build, &build.cuda_graph)?.with_drafts(build.speculative.num_draft_tokens);
+        let buckets = graph_buckets(build, &build.cuda_graph)?
+            .with_drafts(build.speculative.num_draft_tokens);
         let rows_bound = u32::try_from(build.max_running_requests.get())
             .context("more request slots than the protocol addresses")?;
         let mut runner = Self {
@@ -721,7 +721,7 @@ impl ModelRunner {
         &self.devices
     }
 
-    /// The bucket catalog this rank captures.
+    /// The buckets this rank captures.
     pub(crate) fn buckets(&self) -> &Buckets {
         &self.buckets
     }

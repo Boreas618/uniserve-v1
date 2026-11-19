@@ -4,9 +4,9 @@
 //! they bound a step to, the schedulers' limits and the generation limits every request is
 //! checked against.
 //!
-//! Every rank of a deployment captures one catalog (`crate::process::ranks::rank::catalog`), so
+//! Every rank of a deployment captures one set of buckets (`crate::process::ranks::rank::graph_buckets`), so
 //! what a group's workers capture under other options follows from the options alone, on the
-//! scheduler node as on every peer: a group that serves token phases states the catalog's
+//! scheduler node as on every peer: a group that serves token phases states the buckets'
 //! shapes, with a speculating generation's verifications, and the token phases they serve, beside
 //! the shapes of whatever else it serves (its vision encodings), and a group of no token phase
 //! states what it stated. A
@@ -20,7 +20,7 @@ use proto::config::{EngineConfig, SchedulerConfig};
 use proto::request::GenerationLimits;
 use storage::runtime::GroupId;
 
-use super::ranks::rank::catalog;
+use super::ranks::rank::graph_buckets;
 use super::start::{lowered, step_budget};
 use crate::batch::capacity::variants;
 use crate::batch::{Capacity, Phase, Shape};
@@ -29,18 +29,18 @@ use crate::scheduler::GraphLimits;
 use crate::scheduler::{Ceilings, ceilings};
 
 /// The options the runners of a deployment of `config` take under `options`, a generation's
-/// graph options: the catalog of their sizes within the deployment's bounds, their candidates
+/// graph options: the buckets of their sizes within the deployment's bounds, their candidates
 /// and their drafts.
 ///
 /// # Errors
 ///
-/// A catalog the deployment's bounds refuse (`catalog`).
+/// Buckets the deployment's bounds refuse (`buckets`).
 pub(crate) fn runner_options(
     config: &EngineConfig,
     options: &proto::config::GraphOptions,
 ) -> Result<GraphOptions> {
     Ok(GraphOptions {
-        buckets: catalog(config, &options.cuda_graph)?,
+        buckets: graph_buckets(config, &options.cuda_graph)?,
         candidates: options.max_logprobs,
         drafts: options.num_draft_tokens,
         package: options.package.clone(),
@@ -92,7 +92,7 @@ impl Bounds {
 
     /// These bounds, of an engine of `config`, under `options`, the runners' options of a
     /// generation of other graph options: every group that serves token phases states the
-    /// shapes of the options' catalog with their drafts, the ceilings and the generation limits
+    /// shapes of the options' buckets with their drafts, the ceilings and the generation limits
     /// follow from them, `max_logprobs` candidates are what a request may ask for, and the
     /// schedulers are configured with the options' drafts, the batched tokens the new ceilings
     /// leave and the new graph tiers.

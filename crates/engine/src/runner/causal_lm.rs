@@ -133,7 +133,7 @@
 //!
 //! ## Shapes
 //!
-//! What a kernel generation's options fix of the runner is its shape: the bucket catalog, the
+//! What a kernel generation's options fix of the runner is its shape: the buckets, the
 //! candidates a scored row reports and the drafts a verification holds (`GraphOptions`), with
 //! what follows from them (the config, the input layout, the samplers, the ban masks, a
 //! speculating runner's kept outputs, the feature buffer) and the graphs captured for them. A
@@ -473,7 +473,7 @@ impl CausalLmRunner {
         Ok(stated(config, model)?.1.bytes())
     }
 
-    /// The phases a runner of `model` over `buckets`, the catalog with its drafts
+    /// The phases a runner of `model` over `buckets`, the buckets with their drafts
     /// (`Buckets::with_drafts`), serves: those its buckets are launched as (`Buckets::phases`),
     /// with no refill for a model whose layers or drafter keep a recurrent state.
     pub(crate) fn served_phases(buckets: &Buckets, model: &dyn TextModel) -> Vec<Phase> {
@@ -1011,7 +1011,7 @@ impl CausalLmRunner {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a catalog of a bucket that is no causal forward, of more tokens
+    /// [`Error::Invalid`] for a bucket that is no causal forward, of more tokens
     /// than a member of an expert union sends, or a verification longer than the recurrent
     /// state's trail, for drafts of a model that loaded no drafter or over a cache that lays no
     /// draft cache out, or a state that is not the model's under the options; what `graphs` and

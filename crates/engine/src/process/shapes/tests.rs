@@ -27,7 +27,7 @@ fn sizes(sizes: &[u32]) -> Option<Vec<NonZeroU32>> {
 }
 
 /// `config`'s options with decodes of `decode` rows and prefills of `prefill` tokens.
-fn catalog(config: &EngineConfig, decode: &[u32], prefill: &[u32]) -> GraphOptions {
+fn graph_buckets(config: &EngineConfig, decode: &[u32], prefill: &[u32]) -> GraphOptions {
     GraphOptions {
         cuda_graph: CudaGraphConfig {
             decode_batch_sizes: sizes(decode),
@@ -37,7 +37,7 @@ fn catalog(config: &EngineConfig, decode: &[u32], prefill: &[u32]) -> GraphOptio
     }
 }
 
-/// The bounds of `config`'s engine as it starts, its one group stating its catalog's shapes and
+/// The bounds of `config`'s engine as it starts, its one group stating its buckets' shapes and
 /// an image encoding beside them.
 fn serving(config: &EngineConfig) -> Bounds {
     let options = runner_options(config, &config.graph_options()).unwrap();
@@ -85,13 +85,13 @@ fn token_shapes(capacity: &Capacity) -> Vec<(u32, u32)> {
 }
 
 #[test]
-fn a_generation_s_catalog_bounds_the_groups_steps_and_requests() {
+fn a_generation_s_buckets_bound_the_groups_steps_and_requests() {
     let config = config();
     let bounds = serving(&config);
 
     // Decodes of up to four rows and prefills of up to 64 tokens, with three candidates and
     // verifications of two drafts.
-    let mut options = catalog(&config, &[1, 4], &[64]);
+    let mut options = graph_buckets(&config, &[1, 4], &[64]);
     options.max_logprobs = 3;
     options.num_draft_tokens = 2;
     let runners = runner_options(&config, &options).unwrap();
@@ -127,11 +127,11 @@ fn a_generation_s_catalog_bounds_the_groups_steps_and_requests() {
 }
 
 #[test]
-fn a_catalog_above_the_longest_sequence_is_refused() {
+fn buckets_above_the_longest_sequence_are_refused() {
     let config = config();
 
     // A token tier above the longest sequence is captured and never filled.
-    let long = catalog(&config, &[1, 2], &[128]);
+    let long = graph_buckets(&config, &[1, 2], &[128]);
     let refused = format!("{:#}", runner_options(&config, &long).unwrap_err());
     assert!(refused.contains("max_model_len"), "{refused}");
 }

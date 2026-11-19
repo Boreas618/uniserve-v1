@@ -150,7 +150,7 @@ pub(crate) fn layer_fields(runs: &[StateShape]) -> impl Iterator<Item = &[StateF
 
 impl StateConfig {
     /// The recurrent state of `model` for a runner of `slots` request slots over `buckets`, the
-    /// catalog with its verifications (`Buckets::with_drafts`) when the deployment drafts `drafts`
+    /// buckets with its verifications (`Buckets::with_drafts`) when the deployment drafts `drafts`
     /// tokens a step, with its drafter's when it drafts with one that keeps a state; `None` for a
     /// model that keeps none. `model` is the one the drafts load: its fields are laid out for
     /// them.

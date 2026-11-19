@@ -301,33 +301,33 @@ mod tests {
         }
     }
 
-    /// A token bound stated above the deployment's own graph catalog is refused by the option's
+    /// A token bound stated above the deployment's own graph buckets is refused by the option's
     /// name, before any weight loads: the engine admits no batch larger than its largest
     /// captured bucket. A bound at the ceiling is admitted, and a stated value is never clamped
     /// to fit.
     #[test]
     fn a_token_bound_above_the_captured_graphs_is_refused_by_name() {
-        let catalog = "[cuda_graph_config]\nprefill_token_sizes = [512]\n";
+        let graph_buckets = "[cuda_graph_config]\nprefill_token_sizes = [512]\n";
         let refusal = |text: String| {
             let (config, stated) = parse(&text).unwrap();
             format!("{:#}", config.validate(&stated).unwrap_err())
         };
 
         let (config, stated) = parse(&package(&format!(
-            "max_num_batched_tokens = 512\n{catalog}"
+            "max_num_batched_tokens = 512\n{graph_buckets}"
         )))
         .unwrap();
         config
             .validate(&stated)
-            .expect("a bound at the catalog's ceiling is admitted");
-        let (config, stated) = parse(&package(catalog)).unwrap();
+            .expect("a bound at the buckets' ceiling is admitted");
+        let (config, stated) = parse(&package(graph_buckets)).unwrap();
         config
             .validate(&stated)
-            .expect("an unstated budget follows the catalog");
+            .expect("an unstated budget follows the buckets");
         assert_eq!(config.cuda_graph_config.tiers().tokens, Some(512));
 
         let message = refusal(package(&format!(
-            "max_num_batched_tokens = 1024\n{catalog}"
+            "max_num_batched_tokens = 1024\n{graph_buckets}"
         )));
         assert!(
             message.contains("`max_num_batched_tokens` is 1024"),
@@ -343,7 +343,7 @@ mod tests {
         let (config, stated) = parse(&package(decodes)).unwrap();
         config
             .validate(&stated)
-            .expect("an unstated batch follows the catalog");
+            .expect("an unstated batch follows the buckets");
         assert_eq!(config.cuda_graph_config.tiers().rows, Some(8));
         let message = refusal(package(&format!(
             "{decodes}[scheduler_config]\nmax_batch = 16\n"
@@ -355,7 +355,7 @@ mod tests {
 
         // The prefill chunk is the same bound and is refused the same way.
         let message = refusal(package(&format!(
-            "{catalog}[scheduler_config]\nchunked_prefill_size = 1024\n"
+            "{graph_buckets}[scheduler_config]\nchunked_prefill_size = 1024\n"
         )));
         assert!(
             message.contains("`scheduler_config.chunked_prefill_size` is 1024"),

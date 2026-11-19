@@ -328,7 +328,7 @@ pub const DEFAULT_MAX_RUNNING_REQUESTS: usize = 128;
 /// The section states the waiting queue, the prefill chunk and the batch; the scheduling policy
 /// is the policy package's scheduling program (`[programs.<name>]`). When the
 /// engine starts a scheduler it resolves the rest from the configuration and the ranks' captured
-/// catalog ([`SchedulerConfig::of`]): those fields are never read from a configuration file and
+/// buckets ([`SchedulerConfig::of`]): those fields are never read from a configuration file and
 /// never written to one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
@@ -343,11 +343,11 @@ pub struct SchedulerConfig {
     #[reload(step)]
     pub chunked_prefill_size: Option<NonZeroUsize>,
     /// Calls assembled into one forward batch; once resolved, the largest bucket of the ranks'
-    /// catalog, which is what the workers accept.
+    /// buckets, which is what the workers accept.
     #[reload(step)]
     pub max_batch: NonZeroUsize,
     /// Token budget of one generation scheduling pass, resolved: the configuration's
-    /// `max_num_batched_tokens`, or what the ranks' catalog bounds a step to. Each selected call is
+    /// `max_num_batched_tokens`, or what the ranks' buckets bound a step to. Each selected call is
     /// charged its token work, which for a denoising call covers its latent units and guidance
     /// branches.
     #[serde(skip)]
@@ -365,7 +365,7 @@ pub struct SchedulerConfig {
     pub draft_tokens: usize,
     /// The captured graph sizes the ranks state, in tokens, ascending and without duplicates:
     /// `Room.graph_tiers`, the bound a scheduled batch must fit. Empty when they state none, and on a
-    /// reconfigure, which carries no graph catalog: a worker then runs its own captured catalog or
+    /// reconfigure, which carries no graph buckets: a worker then runs its own captured buckets, or
     /// eagerly, and the tier bound is honest but vacuous.
     #[serde(skip)]
     #[reload(generation)]
@@ -455,8 +455,8 @@ impl Default for SchedulerConfig {
 }
 
 impl SchedulerConfig {
-    /// The limits of a scheduler of `engine` whose ranks' captured catalog bounds a step to
-    /// `max_batch` calls and `max_num_batched_tokens` tokens, `graph_tiers` being the catalog's
+    /// The limits of a scheduler of `engine` whose ranks' captured buckets bound a step to
+    /// `max_batch` calls and `max_num_batched_tokens` tokens, `graph_tiers` being the buckets'
     /// sizes in tokens, ascending (§4.4, §4.5).
     ///
     /// The rest is the configuration's: its running requests, its waiting queue and the prefill
@@ -888,10 +888,10 @@ pub const DEFAULT_BESIDE_ROWS: NonZeroU32 = nonzero(1024);
 #[serde(default, deny_unknown_fields)]
 pub struct CudaGraphConfig {
     /// Decode batch sizes captured, strictly increasing; the worker's
-    /// catalog when unset.
+    /// buckets when unset.
     pub decode_batch_sizes: Option<Vec<NonZeroU32>>,
     /// Prefill token counts captured, strictly increasing; the worker's
-    /// catalog when unset.
+    /// buckets when unset.
     pub prefill_token_sizes: Option<Vec<NonZeroU32>>,
 }
 
@@ -900,10 +900,10 @@ impl CudaGraphConfig {
     ///
     /// These are the bounds the engine admits a batch under and the bounds a
     /// scheduling policy's declared limits must fit inside
-    /// (`crate::catalog::largest_tier`, which both ends read). Absent when the
-    /// deployment states no catalog: the worker's own buckets then bound
+    /// (`crate::buckets::largest_tier`, which both ends read). Absent when the
+    /// deployment states no buckets: the worker's own buckets then bound
     /// the batch, and there is no stated figure to hold a policy against.
-    pub fn tiers(&self) -> crate::catalog::Tiers {
+    pub fn tiers(&self) -> crate::buckets::Tiers {
         let sizes = |values: &Option<Vec<NonZeroU32>>| -> Vec<u32> {
             values
                 .iter()
@@ -911,7 +911,7 @@ impl CudaGraphConfig {
                 .map(|size| size.get())
                 .collect::<Vec<_>>()
         };
-        crate::catalog::largest_tier(
+        crate::buckets::largest_tier(
             &sizes(&self.decode_batch_sizes),
             &sizes(&self.prefill_token_sizes),
         )
@@ -986,7 +986,7 @@ impl Default for PeakMemory {
     }
 }
 
-/// The options a kernel generation captures the engines' CUDA graphs for: the bucket catalog
+/// The options a kernel generation captures the engines' CUDA graphs for: the buckets
 /// (`cuda_graph_config`), the candidates every sampling graph computes for a scored row
 /// (`max_logprobs`), the drafts a verification holds at most
 /// (`speculative_config.num_draft_tokens`), and the deployment's package, whose model and
@@ -1005,8 +1005,8 @@ pub struct GraphOptions {
     pub package: Option<Package>,
 }
 
-/// The sizes of a wire catalog: `sizes` when `stated`, every one nonzero, and the worker's own
-/// catalog otherwise.
+/// The sizes of wire buckets: `sizes` when `stated`, every one nonzero, and the worker's own
+/// buckets otherwise.
 fn stated_sizes(
     sizes: Vec<u32>,
     stated: bool,
@@ -1022,7 +1022,7 @@ fn stated_sizes(
         .map(Some)
 }
 
-/// The wire catalog of `sizes`: the sizes, and whether the catalog states them.
+/// The wire buckets of `sizes`: the sizes, and whether the buckets state them.
 fn wire_sizes(sizes: Option<&Vec<NonZeroU32>>) -> (Vec<u32>, bool) {
     match sizes {
         Some(sizes) => (sizes.iter().map(|size| size.get()).collect(), true),
@@ -1059,7 +1059,7 @@ impl From<&GraphOptions> for crate::process::GraphOptions {
 impl TryFrom<crate::process::GraphOptions> for GraphOptions {
     type Error = String;
 
-    /// The options a `Prepare` states; a catalog of a size of zero is refused.
+    /// The options a `Prepare` states; a bucket size of zero is refused.
     fn try_from(wire: crate::process::GraphOptions) -> Result<Self, String> {
         Ok(Self {
             cuda_graph: CudaGraphConfig {
@@ -2055,7 +2055,7 @@ impl EngineConfig {
     /// generation-layer value. The generation layer's values are the scheduling policy's
     /// parameters (the scheduler section, the batched token budget, the speculative cost
     /// figures); the graph options a kernel generation captures the engine's graphs for (the
-    /// bucket catalog, `max_logprobs` and the drafts); the values the serving engine takes at a step boundary
+    /// the buckets, `max_logprobs` and the drafts); the values the serving engine takes at a step boundary
     /// (the probes' switches, the NVTX ranges, the queue depth, the workers' bounds, report
     /// period and copy budget); and the media section, which the frontend reads. A switch the engine takes in place only
     /// when it is switched off (`kv_cache_config.prefix_caching`, `host_tier`) stays in the
@@ -2142,7 +2142,7 @@ impl EngineConfig {
     }
 
     /// Takes from `target` the values a kernel generation moves the serving engines to
-    /// (`moe_config.microbatches`, and the graph options: the bucket catalog, `max_logprobs` and
+    /// (`moe_config.microbatches`, and the graph options: the buckets, `max_logprobs` and
     /// `speculative_config.num_draft_tokens`): what a relaunch and a standby start from once the
     /// generation committed.
     pub fn take_generation(&mut self, target: &EngineConfig) {

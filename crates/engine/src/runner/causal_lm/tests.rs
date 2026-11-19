@@ -2557,7 +2557,7 @@ fn a_generation_of_other_graph_options_switches_the_runner_to_its_buckets_whole(
         submission.unwrap().wait_timeout(LONG)
     };
 
-    // The catalog drops the decode bucket of four rows and the prefill of eighty tokens, and
+    // The buckets drop the decode bucket of four rows and the prefill of eighty tokens, and
     // gains a decode bucket of eight rows; a scored row reports one candidate fewer.
     let options = crate::runner::GraphOptions {
         buckets: Buckets::causal_lm(&[2, 8], &[8], true),
@@ -2663,9 +2663,9 @@ fn unspeculating() -> CausalLmRunner {
 /// serves decodes again. Each refuses the serving model where it loads no drafter.
 #[test]
 fn a_generation_of_drafts_from_or_to_none_switches_between_decodes_and_verifications() {
-    let catalog = Buckets::causal_lm(&[2, 4], &[8, 80], true);
+    let graph_buckets = Buckets::causal_lm(&[2, 4], &[8, 80], true);
     let options = |drafts: u32| crate::runner::GraphOptions {
-        buckets: catalog.clone(),
+        buckets: graph_buckets.clone(),
         candidates: CANDIDATES,
         drafts,
         package: None,
