@@ -79,10 +79,11 @@ impl DecoderLayer {
 }
 
 /// The routed experts of decoder layer `layer` at `weights` (`<layer>.mlp`), at the rank `mesh`
-/// places. The checkpoint stores one module an expert (`experts.<e>.{gate,up,down}_proj`): the
-/// rank reads its window of the experts' up rows, then their gate rows, as one stack, and their
-/// down projections as another, each its block of the intermediate width
-/// ([`DeviceMesh::expert_tensor`]).
+/// places. The checkpoint stores one module an expert (`experts.<e>.{gate,up,down}_proj`), dense
+/// or in a packed representation its export declares: the rank holds the expert axis's window of
+/// the block's slots, each the expert the deployment's order places there, and its block of each
+/// expert's intermediate width ([`DeviceMesh::expert_tensor`]), read as the grouped products'
+/// stacks in the representation the checkpoint stores them in (`Weights::experts`).
 fn experts(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, layer: usize) -> Result<Moe> {
     let (experts, intermediate) = (config.num_experts, config.moe_intermediate_size);
     if experts % mesh.experts.parts as usize != 0 {
@@ -100,8 +101,6 @@ fn experts(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, layer: usiz
             width.parts
         )));
     }
-    let columns = [width.range(intermediate)];
-    let list = weights.at("experts");
 
     let routing = Routing {
         experts,
@@ -109,35 +108,16 @@ fn experts(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, layer: usiz
         renormalize: config.norm_topk_prob,
         block: format!("layers.{layer}.mlp.experts"),
     };
-    let held = routing.held(mesh)?;
-    let mut up_gate = Vec::with_capacity(2 * held.len());
-    let mut down = Vec::with_capacity(held.len());
-    for &expert in &held {
-        let module = list.at(expert);
-        up_gate.push(module.at("up_proj").at("weight"));
-        up_gate.push(module.at("gate_proj").at("weight"));
-        down.push(module.at("down_proj").at("weight"));
-    }
-    let by_rows = [(0, &columns[..])];
-    let by_columns = [(1, &columns[..])];
-    let up_gate: Vec<_> = up_gate
-        .into_iter()
-        .map(|weights| (weights, &by_rows[..]))
-        .collect();
-    let down: Vec<_> = down
-        .into_iter()
-        .map(|weights| (weights, &by_columns[..]))
-        .collect();
-
-    // The concatenations are `[held · 2 · intermediate, hidden]` and `[held · hidden,
-    // intermediate]`: viewed as one matrix an expert.
-    let (held, block) = (held.len(), columns[0].len());
-    let up_gate = Weights::concat(&up_gate)?.reshape(&[held, 2 * block, config.hidden_size])?;
-    let down = Weights::concat(&down)?.reshape(&[held, config.hidden_size, block])?;
+    let stacks = weights.at("experts").experts(
+        ["up_proj", "gate_proj", "down_proj"],
+        (experts, &routing.block),
+        mesh.experts.range(experts),
+        width.range(intermediate),
+    )?;
 
     Ok(Moe::new(
         Linear::new(weights.at("gate"), Parallel::None)?,
-        (up_gate, down),
+        stacks,
         routing,
         mesh,
     ))
@@ -194,7 +174,7 @@ impl Model for Qwen3 {
         Ok(Self {
             lm_head: Head::vocab_parallel(head, config.vocab_size, mesh.tensor)?,
             norm: RmsNorm::new(weights.at("norm"), config.rms_norm_eps)?,
-            rotary: Rotary::new(config.rope_theta, config.head_dim)?,
+            rotary: Rotary::new(config.rope_theta().map_err(Error::new)?, config.head_dim)?,
             kv_bytes: config.kv_bytes(held.len(), kv_heads, embed_tokens.dtype().size()),
             embed_tokens,
             layers,
