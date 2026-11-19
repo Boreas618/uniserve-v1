@@ -281,6 +281,69 @@ Every request generates one video.
 
 `POST /v1/videos` creates an asynchronous job instead and returns its record, which states the generated `size`, `num_frames`, `fps` and `seconds` (the generated duration as a decimal string); `GET /v1/videos/{id}` reports its state (`queued`, `in_progress`, `completed`, `failed`) and progress, `GET /v1/videos/{id}/content` returns the MP4, `GET /v1/videos` lists jobs and `DELETE` cancels one. Jobs live in the server process for `video_job_config.retention` seconds (one hour by default), within `video_job_config.max_bytes` of retained MP4s (1 GiB by default); a job whose video does not fit fails with `artifact_capacity_exceeded`. Synchronous requests do not use the job store.
 
+## The MiniMax-H3 package
+
+MiniMax-H3 is also a model package, `packages/minimax-h3`: a library crate whose `register` registers its `Model` for the pipeline class `MiniMaxH3ModularPipeline`. A deployment that composes it computes every stage of the pipeline in its module instead of the engine's own family ([Model packages](../architecture.md#model-packages)):
+
+```toml
+# fasth3/Cargo.toml
+[package]
+name = "fasth3"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+minimax-h3 = { path = "/srv/uniserve/packages/minimax-h3" }
+uniserve = { path = "/srv/uniserve/crates/uniserve" }
+
+[package.metadata.uniserve]
+model = "FastVideo/FastVideo-FastH3-8-Step-V2"
+served_model_name = "FastH3"
+max_model_len = 2048
+video_config = { max_seconds = 5, text_capacities = [2048], sizes = ["1344x768"] }
+
+[[package.metadata.uniserve.worker_groups]]
+id = "flow"
+ranks = ["cuda:0"]
+queue_depth = 6
+[package.metadata.uniserve.worker_groups.blocks.text_encoder]
+[package.metadata.uniserve.worker_groups.blocks.transformer]
+[package.metadata.uniserve.worker_groups.blocks.video_decoder]
+distribution = "temporal_units"
+[package.metadata.uniserve.worker_groups.blocks.audio_decoder]
+distribution = "temporal_units"
+[package.metadata.uniserve.worker_groups.blocks.latent_encoder]
+ranks = [0]
+[package.metadata.uniserve.worker_groups.blocks.video_codec]
+distribution = "temporal_units"
+[package.metadata.uniserve.worker_groups.blocks.muxer]
+ranks = [0]
+[package.metadata.uniserve.worker_groups.blocks.media_reader]
+ranks = [0]
+```
+
+```rust
+// fasth3/src/main.rs
+fn main() {
+    minimax_h3::register();
+}
+```
+
+The model reads its checkpoint itself: the network's `transformer/config.json`, the schedulers' shifts, and a FastH3 export's `fastvideo_inference.json` (its DMD ladder and its attention, dense or video sparse); the base release runs its 50-point grid. A request keeps four contexts: the prompt's features and the conditioning the network reads, appended and keyed by content, and the video and audio latents, which every denoising step overwrites. Its `next` names the denoising steps a request has left. Its `forward` computes the function each call of the pipeline names:
+
+| Function | Computes |
+| --- | --- |
+| `encode` | The prompt's features: Qwen3-VL's first 50 language layers over its tokens, a keyframe's merged patches from the vision tower in place of its placeholders and its DeepStack features added |
+| `initialize` | Every schedule level's modulation, once the weights are read |
+| `noise`, `condition_noise` | The request's seeded draws: each keyframe's anchoring draw, then the video and the audio latents |
+| `condition`, `condition_media` | The refined prompt rows, and each keyframe's rows: its pixels encoded by the video VAE's encoder, anchored at its draw and projected |
+| `denoise` | One evaluation of the diffusion transformer over the request's packed rows and the Euler step of both latents |
+| `gather_video`, `decode_video` | A clip's latent block and its frames from the video VAE's ViT decoder, in 256-pixel tiles |
+| `decode_audio` | The track's waveform from the BigVGAN vocoder |
+| `splice` | A decoded clip's runs on the timeline, its first frames faded against its predecessor |
+
+A deployment of the package serves text-to-video (`t2va`) and keyframe (`fl2va`) requests with the pipeline placed whole on each of its ranks, and its answers are the engine's own family's, byte for byte, for the 8-step and the 4-step FastH3 checkpoints; a deployment that splits the network (Ulysses, an all-gather degree, a tensor or layer split) or its text encoder over ranks is refused when the rank loads, and so are a request's reference conditions (`ref2va`, a condition's soundtrack) and a packed NVFP4 checkpoint's weights.
+
 ## Precision
 
 A dense BF16 checkpoint states its precision with `quantization`. A mode gives four modules a representation each, and `modules` overrides parts of a mode by the names `attention`, `mlp`, `text_encoder` and `video_vae`, as in `quantization = { mode = "quality", modules = { video_vae = "fp16" } }`:
