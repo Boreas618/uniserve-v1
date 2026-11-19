@@ -163,6 +163,7 @@ pub fn dtype_code(dtype: DType) -> u32 {
         DType::I32 => 4,
         DType::U32 => 5,
         DType::U8 => 6,
+        DType::I64 => 7,
     }
 }
 
@@ -176,6 +177,7 @@ pub fn dtype_of(code: u32) -> Option<DType> {
         4 => DType::I32,
         5 => DType::U32,
         6 => DType::U8,
+        7 => DType::I64,
         _ => return None,
     })
 }

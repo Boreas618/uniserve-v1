@@ -207,7 +207,7 @@ fn loaded(
     };
     let module = super::module(&deployment).unwrap_or_else(|error| panic!("the package: {error}"));
     let architecture = super::architecture(&checkpoint).expect("the checkpoint's architecture");
-    let loader = WeightLoader::new(&checkpoint, &store, None);
+    let loader = super::loader(&checkpoint, &store).expect("the checkpoint's declaration");
     let package = super::load(
         &module,
         (&architecture, &family.request),
@@ -498,13 +498,27 @@ fn assert_launches_agree(what: &str, expected: &[Launch], actual: &[Launch]) {
         .iter()
         .zip(actual)
         .position(|(native, package)| native != package);
+    // The launches around the first difference, both sides', which locate it in the forward.
+    let around = |launches: &[Launch]| {
+        let at = first.unwrap_or(expected.len().min(actual.len()));
+        let window = at.saturating_sub(16)..(at + 8).min(launches.len());
+        launches[window.clone()]
+            .iter()
+            .zip(window)
+            .map(|(launch, index)| format!("{index} {launch:?}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     assert!(
         first.is_none() && expected.len() == actual.len(),
-        "{what}: {} launches against {}, the first difference at {first:?}: {:?} against {:?}",
+        "{what}: {} launches against {}, the first difference at {first:?}: {:?} against {:?}\n\
+         native:\n{}\npackage:\n{}",
         expected.len(),
         actual.len(),
         first.and_then(|index| expected.get(index)),
         first.and_then(|index| actual.get(index)),
+        around(expected),
+        around(actual),
     );
     println!("{what}: {} launches agree", actual.len());
 }
@@ -819,5 +833,105 @@ fn a_kernel_package_s_calls_name_the_modules_they_reach() {
         assert_eq!(words[0], "add_rms_norm", "{compilation}");
         assert_eq!(words.len(), 2, "one module per call: {compilation}");
         compile::Key::parse(words[1]).unwrap_or_else(|_| panic!("a module key: {compilation}"));
+    }
+}
+
+/// Qwen3.8 Flash Next exported by RadixArk, its experts NVFP4, at the commit the end-to-end
+/// cases serve.
+const QWEN3_8_FLASH_NEXT_NVFP4: Release = Release {
+    repository: "RadixArk/Qwen3.8-Flash-Next-NVFP4",
+    revision: "7b719225242aacd3dbd3f9407468c2ee9a9d2594",
+};
+
+/// One field as the base lays it out: its element type, its extents and its kind of rows.
+type LaidField = (DType, Vec<usize>, String);
+
+/// The runs of layers of `shapes` with their fields' types, extents and kinds of rows: what the
+/// base lays out, whatever names the fields carry.
+fn laid_out(shapes: &[nn::family::StateShape]) -> Vec<(u32, Vec<LaidField>)> {
+    shapes
+        .iter()
+        .map(|shape| {
+            let fields = shape
+                .fields
+                .iter()
+                .map(|field| (field.dtype, field.dims.clone(), format!("{:?}", field.rows)))
+                .collect();
+            (shape.layers, fields)
+        })
+        .collect()
+}
+
+/// The Qwen3.8 Flash Next package's forward launches, bucket for bucket, the kernels the native
+/// family launches, in the same order: the per-token columns, the n-gram context and its
+/// embedding, every hyper-connected layer (gated delta networks, indexed attention with its
+/// index keys and ring, the PLE layer, the NVFP4 experts and the shared expert), the read-out
+/// and the logits. Its contexts are laid out as the native family's cache (with its index keys)
+/// and recurrent state, and it reads the ids before each entry as the native family does.
+#[test]
+#[ignore = "reads the Hugging Face release RadixArk/Qwen3.8-Flash-Next-NVFP4 and builds a package \
+            for wasm32"]
+fn the_qwen4_exp_package_launches_what_the_native_family_launches() {
+    let (native, package) = models(
+        QWEN3_8_FLASH_NEXT_NVFP4,
+        models::qwen4_exp::family::FAMILY,
+        "qwen4-exp",
+        &TextPlacement::WHOLE,
+    );
+    assert_eq!(package.cache(), native.cache());
+    assert_eq!(
+        laid_out(&package.state_layers()),
+        laid_out(&native.state_layers())
+    );
+    assert_eq!(package.token_history(), native.token_history());
+    assert_eq!(
+        (package.hidden(), package.vocabulary(), package.dtype()),
+        (native.hidden(), native.vocabulary(), native.dtype())
+    );
+
+    let choose = |logits: &Tensor| Ok(meta(logits.dims()[0], DType::U32));
+    let width = native.token_history().map_or(0, |history| history.width) as usize;
+    for (phase, rows, tokens) in [(Phase::Decode, 8_usize, 8_usize), (Phase::Prefill, 2, 512)] {
+        let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize).max(2);
+        let batch = text::batch(
+            phase,
+            [
+                meta(tokens, DType::I32),
+                meta(tokens, DType::U32),
+                meta(rows, DType::U32),
+                meta(rows + 1, DType::U32),
+                meta(rows, DType::U32),
+            ],
+            Some((meta(tokens, DType::U32), meta((rows, width), DType::U32))),
+            PAGE_TOKENS,
+            PAGE_TOKENS * row_pages as u32,
+        );
+
+        let expected = step(&*native, &batch, &[], |ids, cache, state| {
+            let embedded = native.embed_input_ids(ids)?;
+            let hidden = native.forward(&batch, cache, Some(state), None, &embedded)?;
+            let gathered = hidden.index_select(&batch.logits_rows, 0)?;
+            let logits = native.compute_logits(&gathered)?;
+            choose(&logits).map(drop)
+        });
+        let actual = step(&*package, &batch, &[], |ids, cache, state| {
+            let sampling = meta((rows, 4), DType::F32);
+            let mut select = choose;
+            let stepped = package.step(
+                &batch,
+                (ids, &batch.logits_rows, &sampling),
+                (cache, Some(state), None),
+                &mut select,
+            );
+            stepped
+                .expect("a package computes its step whole")
+                .map(drop)
+        });
+
+        assert_launches_agree(
+            &format!("a {phase:?} step of {rows} entries of {tokens} tokens"),
+            &expected,
+            &actual,
+        );
     }
 }

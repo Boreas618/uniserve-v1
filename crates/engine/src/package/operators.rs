@@ -115,6 +115,24 @@ pub(crate) fn host_tensor(shape: &[usize], dtype: DType, bytes: &[u8]) -> Result
             shape,
             &Device::Cpu,
         ),
+        DType::I64 => Tensor::from_vec(
+            words(8)
+                .map(|word| {
+                    i64::from_le_bytes([
+                        word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+                    ])
+                })
+                .collect::<Vec<_>>(),
+            shape,
+            &Device::Cpu,
+        ),
+        DType::BF16 => Tensor::from_vec(
+            words(2)
+                .map(|word| half::bf16::from_bits(u16::from_le_bytes([word[0], word[1]])))
+                .collect::<Vec<_>>(),
+            shape,
+            &Device::Cpu,
+        ),
         DType::U8 => Tensor::from_vec(bytes.to_vec(), shape, &Device::Cpu),
         other => return Err(format!("a host tensor of {other:?} values")),
     };
@@ -224,6 +242,81 @@ impl TensorHost {
                     _ => lhs.broadcast_mul(rhs),
                 }
                 .map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("unary", [Read(x), Integer(function), Output]) => (|| {
+                use uniserve::ops::unary::{ABS, SIGMOID, SIGN, SILU, SQRT};
+
+                let x = self.tensor(*x)?;
+                let made = match *function as usize {
+                    SIGMOID => x.sigmoid(),
+                    SILU => x.silu(),
+                    ABS => x.abs(),
+                    SQRT => x.sqrt(),
+                    SIGN => x.sign(),
+                    other => return Err(format!("{key}: no unary function has the code {other}")),
+                }
+                .map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("binary", [Read(lhs), Read(rhs), Integer(function), Output]) => (|| {
+                use uniserve::ops::binary::{
+                    ADD, DIV, EQ, GE, LT, MAXIMUM, MINIMUM, MUL, REMAINDER, SUB, XOR,
+                };
+
+                let (lhs, rhs) = (self.tensor(*lhs)?, self.tensor(*rhs)?);
+                let made = match *function as usize {
+                    ADD => lhs.broadcast_add(rhs),
+                    SUB => lhs.broadcast_sub(rhs),
+                    MUL => lhs.broadcast_mul(rhs),
+                    DIV => lhs.broadcast_div(rhs),
+                    MAXIMUM => lhs.broadcast_maximum(rhs),
+                    MINIMUM => lhs.broadcast_minimum(rhs),
+                    REMAINDER => lhs.broadcast_remainder(rhs),
+                    XOR => lhs.broadcast_bitwise_xor(rhs),
+                    GE => lhs.broadcast_ge(rhs),
+                    LT => lhs.broadcast_lt(rhs),
+                    EQ => lhs.broadcast_eq(rhs),
+                    other => {
+                        return Err(format!("{key}: no binary function has the code {other}"));
+                    }
+                }
+                .map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("scalar", [Read(x), Integer(function), Float(value), Output]) => (|| {
+                use uniserve::ops::binary::{EQ, GE, LT, MAXIMUM, MINIMUM};
+
+                let (x, value) = (self.tensor(*x)?, f64::from(*value));
+                let made = match *function as usize {
+                    MAXIMUM => x.maximum(value),
+                    MINIMUM => x.minimum(value),
+                    GE => x.ge(value),
+                    LT => x.lt(value),
+                    EQ => x.eq(value),
+                    other => {
+                        return Err(format!(
+                            "{key}: no function of a scalar has the code {other}"
+                        ));
+                    }
+                }
+                .map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("mean", [Read(x), Integer(axis), Output]) => (|| {
+                let made = self.tensor(*x)?.mean(*axis as usize).map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
+            ("view_as", [Read(x), Integer(code), Output]) => (|| {
+                let made = self
+                    .tensor(*x)?
+                    .view(element(*code)?)
+                    .map_err(tensor_fail)?;
                 Ok(vec![self.made(made)])
             })(),
 

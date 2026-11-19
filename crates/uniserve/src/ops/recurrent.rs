@@ -11,8 +11,9 @@ use crate::ops::Op;
 use crate::tensor::Tensor;
 
 /// The depthwise causal convolution of `x`, `[tokens, channels]`, each request continuing from
-/// the last inputs its context holds: `out[t] = act(Σ_j weight[:, j] · x[t − (width − 1 − j)])`,
-/// `act` the SiLU with `silu`, the sum in FP32 rounded once into `x`'s type.
+/// the last inputs its context holds: `out[t] = act(Σ_j weight[:, j] · x[t − (width − 1 − j) ·
+/// dilation])`, `act` the SiLU with `silu` and the identity without, the sum in FP32 rounded once
+/// into `x`'s type. A layer's window holds the last `(width − 1) · dilation` inputs.
 pub struct CausalConv1d;
 
 pub struct CausalConv1dArgs<'a> {
@@ -21,6 +22,8 @@ pub struct CausalConv1dArgs<'a> {
     /// `[channels, width]`: each channel's taps, the oldest input's first.
     pub weight: &'a Tensor,
     pub silu: bool,
+    /// Inputs between consecutive taps: one for adjacent inputs.
+    pub dilation: usize,
     /// The context's halves: what earlier steps left and what this step writes.
     pub past: &'a Tensor,
     pub present: &'a mut Tensor,
@@ -39,6 +42,7 @@ impl Op for CausalConv1d {
             Arg::Read(arguments.x),
             Arg::Read(arguments.weight),
             Arg::Integer(usize::from(arguments.silu)),
+            Arg::Integer(arguments.dilation),
             Arg::Read(arguments.past),
             Arg::Write(arguments.present),
             Arg::Integer(arguments.layer),
@@ -49,12 +53,13 @@ impl Op for CausalConv1d {
     fn from_arguments<'a>(
         arguments: Vec<crate::compute::Arg<'a>>,
     ) -> crate::Result<CausalConv1dArgs<'a>> {
-        let [x, weight, silu, past, present, layer, out] =
+        let [x, weight, silu, dilation, past, present, layer, out] =
             crate::ops::listed(Self::NAME, arguments)?;
         Ok(CausalConv1dArgs {
             x: x.read()?,
             weight: weight.read()?,
             silu: silu.integer()? != 0,
+            dilation: dilation.integer()?,
             past: past.read()?,
             present: present.write()?,
             layer: layer.integer()?,
@@ -73,7 +78,17 @@ impl Op for CausalConv1d {
 /// ```
 ///
 /// with `q̂`, `k̂` the L2-normalized query and key of the key head that serves the value head.
+/// A matrix is stored in the order [`axes`] names.
 pub struct GatedDeltaRule;
+
+/// The orders a delta rule's matrix `S` of one value head is stored in: the `axes` argument of
+/// [`GatedDeltaRule`].
+pub mod axes {
+    /// `[key_dim, value_dim]`.
+    pub const KEY_VALUE: usize = 0;
+    /// `[value_dim, key_dim]`.
+    pub const VALUE_KEY: usize = 1;
+}
 
 pub struct GatedDeltaRuleArgs<'a> {
     pub query: &'a Tensor,
@@ -87,6 +102,8 @@ pub struct GatedDeltaRuleArgs<'a> {
     pub a_log: &'a Tensor,
     /// `[value_heads]`: each head's time-step bias.
     pub dt_bias: &'a Tensor,
+    /// The order of a matrix's axes, one of [`axes`].
+    pub axes: usize,
     /// The context's halves: what earlier steps left and what this step writes.
     pub past: &'a Tensor,
     pub present: &'a mut Tensor,
@@ -109,6 +126,7 @@ impl Op for GatedDeltaRule {
             Arg::Read(arguments.b),
             Arg::Read(arguments.a_log),
             Arg::Read(arguments.dt_bias),
+            Arg::Integer(arguments.axes),
             Arg::Read(arguments.past),
             Arg::Write(arguments.present),
             Arg::Integer(arguments.layer),
@@ -127,6 +145,7 @@ impl Op for GatedDeltaRule {
             b,
             a_log,
             dt_bias,
+            axes,
             past,
             present,
             layer,
@@ -140,6 +159,7 @@ impl Op for GatedDeltaRule {
             b: b.read()?,
             a_log: a_log.read()?,
             dt_bias: dt_bias.read()?,
+            axes: axes.integer()?,
             past: past.read()?,
             present: present.write()?,
             layer: layer.integer()?,

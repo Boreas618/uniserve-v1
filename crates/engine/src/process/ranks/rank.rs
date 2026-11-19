@@ -820,7 +820,7 @@ impl ModelRunner {
             let module = crate::package::module(package)?;
             let architecture = crate::package::architecture(&opened)?;
             if crate::package::serves(&module, &opened, &architecture)? {
-                let loader = nn::WeightLoader::new(&opened, weights, None);
+                let loader = crate::package::loader(&opened, weights)?;
                 return Ok(crate::package::load(
                     &module,
                     (&architecture, &self.family.request),

@@ -1003,8 +1003,10 @@ impl Op for GatedRmsNorm {
     }
 }
 
+mod indexed;
 mod moe;
 mod recurrent;
 
+pub use indexed::*;
 pub use moe::*;
 pub use recurrent::*;

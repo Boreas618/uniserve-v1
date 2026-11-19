@@ -20,9 +20,11 @@ use crate::ops::{
 use crate::tensor::{DType, Tensor};
 
 mod diffusion;
+mod gated_delta;
 mod moe;
 
 pub use diffusion::*;
+pub use gated_delta::*;
 pub use moe::*;
 
 /// A token embedding table, whole or split by vocabulary rows over the tensor axis
@@ -691,20 +693,25 @@ impl Head {
             out: &mut gathered,
         })?;
 
-        let projected = self.projection.forward(&gathered)?;
-        drop(gathered);
+        self.project(&gathered)
+    }
+
+    /// The logits of `hidden`, its rows already gathered: `[rows, vocabulary]` FP32.
+    pub fn project(&self, hidden: &Tensor) -> Result<Tensor> {
+        let rows = hidden.len();
+        let projected = self.projection.forward(hidden)?;
 
         // The group's shards of every row, side by side: rank `r`'s columns at `r · shard`.
         let shards = match self.ranks {
             1 => projected,
             ranks => {
                 let width = self.projection.features();
-                let mut shards = Tensor::temporary(&[rows.len(), width * ranks], projected.dtype());
+                let mut shards = Tensor::temporary(&[rows, width * ranks], projected.dtype());
                 collective::all_gather(&projected, &mut shards)?;
                 shards
             }
         };
-        let mut logits = Tensor::temporary(&[rows.len(), self.vocabulary], DType::F32);
+        let mut logits = Tensor::temporary(&[rows, self.vocabulary], DType::F32);
 
         call::<VocabUnpad>(VocabUnpadArgs {
             projected: &shards,

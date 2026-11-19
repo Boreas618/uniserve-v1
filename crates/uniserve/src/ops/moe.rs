@@ -368,3 +368,43 @@ impl Op for SigmoidGatedAdd {
         })
     }
 }
+
+/// The stacks of a routed block's experts that a rank holds, read from the checkpoint module
+/// `list` that holds one module an expert (`<list>.<e>.<up>.weight` and so on for the up, gate
+/// and down projections `projections` names), in the representation the checkpoint stores them in and the grouped
+/// products read: for dense experts `up_gate`, `[held, 2 · intermediate, hidden]`, each expert's
+/// up rows before its gate rows, and `down`, `[held, hidden, intermediate]`; for NVFP4 experts the
+/// calibrated packed stacks the base keeps with their scales, whose element type (U8) keys the
+/// products' packed kernels.
+pub struct Experts;
+
+pub struct ExpertsArgs<'a> {
+    /// The checkpoint module holding the experts, `model.layers.3.mlp.experts`.
+    pub list: &'a str,
+    /// The up, gate and down projections' module names, written `"up_proj,gate_proj,down_proj"`.
+    pub projections: &'a str,
+    /// The block's experts.
+    pub experts: usize,
+    /// The first expert this rank holds, and how many it holds.
+    pub first: usize,
+    pub held: usize,
+    pub up_gate: &'a mut Tensor,
+    pub down: &'a mut Tensor,
+}
+
+impl Op for Experts {
+    const NAME: &'static str = "experts";
+    type Args<'a> = ExpertsArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut ExpertsArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Text(arguments.list),
+            Arg::Text(arguments.projections),
+            Arg::Integer(arguments.experts),
+            Arg::Integer(arguments.first),
+            Arg::Integer(arguments.held),
+            Arg::Output(arguments.up_gate),
+            Arg::Output(arguments.down),
+        ]
+    }
+}

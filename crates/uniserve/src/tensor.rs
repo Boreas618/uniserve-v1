@@ -12,6 +12,7 @@ pub enum DType {
     F32,
     Fp8,
     I32,
+    I64,
     U32,
     U8,
 }
@@ -23,6 +24,7 @@ impl DType {
             Self::Fp8 | Self::U8 => 1,
             Self::Bf16 | Self::F16 => 2,
             Self::F32 | Self::I32 | Self::U32 => 4,
+            Self::I64 => 8,
         }
     }
 
@@ -34,6 +36,7 @@ impl DType {
             Self::F32 => "f32",
             Self::Fp8 => "fp8",
             Self::I32 => "i32",
+            Self::I64 => "i64",
             Self::U32 => "u32",
             Self::U8 => "u8",
         }
@@ -67,6 +70,14 @@ impl Element for u32 {
 
 impl Element for i32 {
     const DTYPE: DType = DType::I32;
+
+    fn bytes(self) -> Vec<u8> {
+        self.to_le_bytes().to_vec()
+    }
+}
+
+impl Element for i64 {
+    const DTYPE: DType = DType::I64;
 
     fn bytes(self) -> Vec<u8> {
         self.to_le_bytes().to_vec()
@@ -162,6 +173,24 @@ impl Tensor {
         let bytes: Vec<u8> = values.iter().flat_map(|value| value.bytes()).collect();
 
         base::tensor_host(&bytes, shape, T::DTYPE)
+    }
+
+    /// A host tensor of extents `shape` holding `bytes`, the little-endian elements of
+    /// `dtype`: a constant of a type no host value of the package's own spells, such as BF16
+    /// values a model computes as their bits.
+    ///
+    /// # Errors
+    ///
+    /// Another number of bytes than the shape's elements of `dtype` hold.
+    pub fn from_bytes(bytes: &[u8], shape: &[usize], dtype: DType) -> Result<Self> {
+        if bytes.len() != shape.iter().product::<usize>() * dtype.size() {
+            return Err(crate::Error::new(format!(
+                "{} bytes for a tensor of {shape:?} {dtype:?}",
+                bytes.len()
+            )));
+        }
+
+        base::tensor_host(bytes, shape, dtype)
     }
 
     /// A tensor of the step's workspace. Its storage is made by the first kernel that writes

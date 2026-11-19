@@ -1,4 +1,4 @@
-"""Qwen3.8 Flash Next served by its native family, its answers recorded.
+"""Qwen3.8 Flash Next served as a package in place of its native family.
 
 ``specs/design.md`` §14.2, stage 3.
 
@@ -6,13 +6,19 @@ The NVFP4 export of Qwen3.8 Flash Next (``Qwen4ExpForConditionalGeneration``:
 gated delta networks and indexed attention, routed experts over four
 hyper-connected residual streams, and a PLE layer whose n-gram embedding
 passes through a convolution of taps three tokens apart) serves greedy chat
-requests without speculation through the family ``models::qwen4_exp``, on
-one GPU. Each prompt's greedy tokens with the tokens ranked beside them, and
-the answer to a prompt whose positions are scored (``prompt_logprobs``), are
-written to the case's directory (``answers.json``, ``{"native": {"answers",
-"scored"}}``): the reference a model package of the family is held to by
-vLLM's near-tie rule, served with the same options (:func:`options`), so
-both compute every request in the same buckets.
+requests without speculation on one GPU, first through the native family
+``models::qwen4_exp`` and then as the model package ``packages/qwen4-exp``
+(a deployment crate that depends on the interface crate and the package, and
+whose ``main`` registers it), with the same options (:func:`options`), so
+both compute every request in the same buckets. The package declares the
+family's contexts: every attention layer's keys and values with their index
+keys (one compressed key a group of tokens), and the recurrent state of the
+gated delta layers, the indexer's ring of recent raw keys and the PLE
+layer's convolution window. Each prompt's greedy tokens with the tokens
+ranked beside them, and the answer to a prompt whose positions are scored
+(``prompt_logprobs``), are held to the native family's by vLLM's near-tie
+rule and written to the case's directory (``answers.json``,
+``{"native" | "package": {"answers", "scored"}}``).
 
 A greedy answer that lists the planets names the first of them, and one that
 explains the colour of the sky names its scattering: the recorded answers
@@ -22,6 +28,7 @@ are the model's, not those of a forward that computes something else.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -40,6 +47,13 @@ PROMPTS = (
     chat.long_prompt(12),
     chat.long_prompt(25),
 )
+
+# The `main` of a deployment that serves the package.
+MAIN = "fn main() {\n    qwen4_exp::register();\n}\n"
+
+# The line the engine writes when a rank serves the deployment's model
+# package (`crates/engine/src/package/mod.rs`).
+SERVED = "the deployment's model package serves the checkpoint's architecture"
 
 # The prompt the scoring records, and the tokens ranked at each position.
 SCORED_PROMPT = PROMPTS[2]
@@ -106,39 +120,76 @@ def answers(base_url: str) -> tuple[list[Ranked], dict[str, Any]]:
     return ranked, scored
 
 
+def _dependencies(repository: Path) -> dict[str, Any]:
+    """The ``[dependencies]`` of a deployment of the interface crate and the
+    Qwen3.8 Flash Next package.
+    """  # noqa: D205
+    return {
+        "uniserve": {"path": str(repository / "crates" / "uniserve")},
+        "qwen4-exp": {"path": str(repository / "packages" / "qwen4-exp")},
+    }
+
+
+def _prompt_ranked(answer: dict[str, Any]) -> list[tuple[str, set[str]]]:
+    """Each scored prompt position's most likely token with the tokens
+    ranked beside it.
+    """  # noqa: D205
+    ranked = []
+    for position in answer["prompt_logprobs"]:
+        if not position:
+            continue
+        likeliest = max(position, key=position.__getitem__)
+        ranked.append((likeliest, set(position)))
+    return ranked
+
+
 def _text(ranked: Ranked) -> str:
     """The text of an answer's tokens."""
     return "".join(token for token, _ in ranked)
 
 
-def test_the_native_family_answers_greedy_chat_requests(
-    deployments: Deployments,
+def test_the_qwen4_exp_package_answers_as_the_native_family(
+    deployments: Deployments, repository: Path
 ):
     with deployments.serve(options(), name="native") as server:
-        native, scored = answers(server.base_url)
+        native, native_scored = answers(server.base_url)
+
+    with deployments.serve(
+        options(),
+        name="package",
+        dependencies=_dependencies(repository),
+        main=MAIN,
+    ) as server:
+        package, scored = answers(server.base_url)
+        log = Path(server.log_path).read_text(errors="replace")
 
     (deployments.directory / "answers.json").write_text(
         json.dumps(
-            {"native": {"answers": native, "scored": scored}},
+            {
+                "native": {"answers": native, "scored": native_scored},
+                "package": {"answers": package, "scored": scored},
+            },
             default=sorted,
             indent=1,
         )
     )
-    for index, ranked in enumerate(native):
-        assert ranked, f"prompt {index}: an answer of no tokens"
-        for position, (token, top) in enumerate(ranked):
-            assert token in top, (
-                f"prompt {index}: greedy token {position} {token!r} is not "
-                f"among its ranked tokens {sorted(top)}"
-            )
+    # The native answers are the model's: the planets in order, the sky's
+    # colour by scattering.
     assert "Mercury" in _text(native[0]), _text(native[0])
     assert "scatter" in _text(native[1]).lower(), _text(native[1])
 
-    # Every prompt position after the first is scored, and the scored
-    # answer is the greedy answer to the same prompt up to a near tie.
-    positions = scored["prompt_logprobs"]
-    assert len(positions) == scored["usage"]["prompt_tokens"]
-    assert all(positions[1:]), "a prompt position without its scores"
+    # The rank served the package's model, built from the crate, and its
+    # answers and prompt scores are the native family's up to a near tie.
+    assert SERVED in log
+    for index, (expected, actual) in enumerate(
+        zip(native, package, strict=True)
+    ):
+        chat.assert_logprobs_close(expected, actual, f"prompt {index}")
     chat.assert_logprobs_close(
-        native[2], chat.ranked_tokens(scored), "the scored answer"
+        _prompt_ranked(native_scored), _prompt_ranked(scored), "the prompt"
+    )
+    chat.assert_logprobs_close(
+        chat.ranked_tokens(native_scored),
+        chat.ranked_tokens(scored),
+        "the scored answer",
     )

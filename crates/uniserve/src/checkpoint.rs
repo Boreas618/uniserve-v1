@@ -5,7 +5,7 @@ use std::ops::Range;
 use serde::de::DeserializeOwned;
 
 use crate::mesh::Parallel;
-use crate::ops::{Load, LoadArgs, call};
+use crate::ops::{Experts, ExpertsArgs, Load, LoadArgs, call};
 use crate::tensor::Tensor;
 use crate::{Error, Result, base};
 
@@ -123,6 +123,36 @@ impl Weights<'_> {
 
         let stored = base::checkpoint_select(first.checkpoint, &named)?;
         first.load(stored)
+    }
+
+    /// The stacks of a routed block's experts held at this position, which holds one module an
+    /// expert: the experts `held` of `experts`, their up, gate and down projections named
+    /// `projections`. The base reads them in the representation the checkpoint stores them in,
+    /// and the grouped products read them as they are ([`crate::ops::Experts`]): dense experts
+    /// as `[held, 2 · intermediate, hidden]`, each expert's up rows before its gate rows, and
+    /// `[held, hidden, intermediate]`.
+    ///
+    /// # Errors
+    ///
+    /// A projection the checkpoint lacks, or experts of other extents than the first's.
+    pub fn experts(
+        &self,
+        projections: [&str; 3],
+        experts: usize,
+        held: Range<usize>,
+    ) -> Result<(Tensor, Tensor)> {
+        let (mut up_gate, mut down) = (Tensor::unbound(), Tensor::unbound());
+
+        call::<Experts>(ExpertsArgs {
+            list: &self.path,
+            projections: &projections.join(","),
+            experts,
+            first: held.start,
+            held: held.len(),
+            up_gate: &mut up_gate,
+            down: &mut down,
+        })?;
+        Ok((up_gate, down))
     }
 
     /// The part of a read this position's tensor is under `selection`.
