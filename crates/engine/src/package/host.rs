@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use nn::family::{ExpertOrder, ExpertShape, StateField, StateRows};
 use nn::functional::{self as f, Activation, StateAxes, WeightOrder};
@@ -103,6 +103,12 @@ pub(crate) struct TensorHost {
     opened: HashMap<String, Tensor>,
     /// The packed expert stacks `open` read, by name, which a model opened again binds as well.
     opened_stacks: HashMap<String, Nvfp4Stack>,
+    /// The projections whose weights the checkpoint stores encoded (NVFP4, FP8), read as the
+    /// shared library's projections of their scheme, by the key the read named them by.
+    opened_projections: HashMap<String, Arc<nn::modules::Linear>>,
+    /// The encoded projections the package holds, by the handle of the weight it read: a
+    /// product over such a handle is the projection's own (`gemm`).
+    projections: HashMap<u32, Arc<nn::modules::Linear>>,
     /// The packed expert stacks the package holds, by the handle of the stack's values: the
     /// grouped products over such a handle run the stack's packed kernels.
     packed: HashMap<u32, Nvfp4Stack>,
@@ -188,7 +194,11 @@ pub(crate) fn selected_key(parts: &[uniserve::base::Part]) -> String {
 /// index in it: `[tokens, kv_heads, head_dim]` and their element type.
 /// What every `open` of a host read, for a host a model is opened again in: the tensors and the
 /// packed expert stacks, by name.
-pub(crate) type Read = (HashMap<String, Tensor>, HashMap<String, Nvfp4Stack>);
+pub(crate) type Read = (
+    HashMap<String, Tensor>,
+    HashMap<String, Nvfp4Stack>,
+    HashMap<String, Arc<nn::modules::Linear>>,
+);
 
 /// A routed block's expert stacks as the base holds them.
 pub(crate) enum ExpertStacks {
@@ -350,6 +360,8 @@ impl TensorHost {
             loader: None,
             opened: HashMap::new(),
             opened_stacks: HashMap::new(),
+            opened_projections: HashMap::new(),
+            projections: HashMap::new(),
             packed: HashMap::new(),
             fused: HashMap::new(),
             opening: false,
@@ -391,10 +403,14 @@ impl TensorHost {
     /// The host of a model opened again from the checkpoint at `root`, in a new instance of its
     /// module: it holds what the earlier host's `open` read (`opened`), so the new `open` needs
     /// no loader and binds the same device memory.
-    pub(crate) fn reopened(root: PathBuf, (opened, opened_stacks): Read) -> Self {
+    pub(crate) fn reopened(
+        root: PathBuf,
+        (opened, opened_stacks, opened_projections): Read,
+    ) -> Self {
         Self {
             opened,
             opened_stacks,
+            opened_projections,
             opening: true,
             ..Self::new(root)
         }
@@ -406,6 +422,7 @@ impl TensorHost {
         (
             std::mem::take(&mut self.opened),
             std::mem::take(&mut self.opened_stacks),
+            std::mem::take(&mut self.opened_projections),
         )
     }
 
@@ -663,6 +680,65 @@ impl TensorHost {
         self.opened.insert(key("up_gate"), up_gate.clone());
         self.opened.insert(key("down"), down.clone());
         Ok(ExpertStacks::Dense(up_gate, down))
+    }
+
+    /// The projection whose weight `name` (`<module>.weight`) the checkpoint stores encoded,
+    /// at the share `split` of its `axis` (the output channels for axis 0, the contraction for
+    /// axis 1), read through the loader the first time; `None` for a weight stored dense or one
+    /// of no projection.
+    fn encoded_projection(
+        &mut self,
+        name: &str,
+        axis: u32,
+        split: Split,
+    ) -> Result<Option<Arc<nn::modules::Linear>>, String> {
+        let Some(module) = name.strip_suffix(".weight") else {
+            return Ok(None);
+        };
+        let key = opened_key(name, axis, split);
+        if let Some(projection) = self.opened_projections.get(&key) {
+            return Ok(Some(Arc::clone(projection)));
+        }
+        let loader = self.loader()?;
+        let scheme = loader.scheme(name);
+        if scheme == nn::quantization::Scheme::Dense {
+            return Ok(None);
+        }
+
+        // The projection's extents, `[outputs, inputs]`, from its stored weight: NVFP4 packs two
+        // codes a byte along the contraction.
+        let stored = loader
+            .checkpoint()
+            .tensor(name)
+            .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+        let &[outputs, columns] = stored.shape.dims() else {
+            return Err(format!(
+                "{name}: an encoded projection of {:?}",
+                stored.shape.dims()
+            ));
+        };
+        let inputs = match scheme {
+            nn::quantization::Scheme::Nvfp4 => 2 * columns,
+            _ => columns,
+        };
+        let rank = nn::Split::new(split.parts, split.index).map_err(|error| error.to_string())?;
+        let parallel = match (split.parts, axis) {
+            (1, _) => nn::modules::Parallel::None,
+            (_, 0) => nn::modules::Parallel::Column(rank),
+            _ => nn::modules::Parallel::Row(rank),
+        };
+        let config = nn::modules::LinearConfig {
+            inputs: inputs as u32,
+            outputs: outputs as u32,
+            bias: false,
+            parallel,
+        };
+        let projection = nn::modules::Linear::load(&config, loader.root().pp(module))
+            .map_err(|error| format!("loading `{module}`: {error}"))?
+            .local();
+        let projection = Arc::new(projection);
+        self.opened_projections.insert(key, Arc::clone(&projection));
+        Ok(Some(projection))
     }
 
     /// The tensor `open` read under `name`, read through the loader by `read` the first time.
@@ -1174,11 +1250,15 @@ impl TensorHost {
 
         match (operator, arguments) {
             ("load", [Argument::Read(stored), Argument::Output]) => {
-                // The checkpoint's tensor, as its loader read it onto the device.
+                // The checkpoint's tensor, as its loader read it onto the device; an encoded
+                // projection's weight stays the projection's.
                 let tensor = self.tensor(*stored)?.clone();
                 let handle = self.tensors.adopt(Slot::Bound(tensor));
                 if let Some(name) = self.read.get(stored).cloned() {
                     self.read.insert(handle, name);
+                }
+                if let Some(projection) = self.projections.get(stored).cloned() {
+                    self.projections.insert(handle, projection);
                 }
                 Ok(vec![handle])
             }
@@ -1232,12 +1312,17 @@ impl TensorHost {
                     Argument::Write(out),
                 ],
             ) => {
-                let product = f::linear(
-                    self.tensor(*x)?,
-                    self.tensor(*weight)?,
-                    None,
-                    WeightOrder::NxK,
-                )
+                // An encoded weight's product is its projection's, unreduced: the package's
+                // layer reduces a row-parallel product itself.
+                let product = match self.projections.get(weight) {
+                    Some(projection) => projection.forward(self.tensor(*x)?),
+                    None => f::linear(
+                        self.tensor(*x)?,
+                        self.tensor(*weight)?,
+                        None,
+                        WeightOrder::NxK,
+                    ),
+                }
                 .map_err(fail)?;
                 self.bind(*out, product)?;
                 Ok(Vec::new())
@@ -2086,6 +2171,15 @@ impl Host for TensorHost {
         axis: u32,
         split: Split,
     ) -> Result<u32, String> {
+        // A projection's weight the checkpoint stores encoded is read with its scales as the
+        // shared library's projection of its scheme, at the rank's share of it.
+        if let Some(projection) = self.encoded_projection(name, axis, split)? {
+            let handle = self.tensors.adopt(Slot::Bound(projection.weight().clone()));
+            self.projections.insert(handle, projection);
+            self.read.insert(handle, name.to_owned());
+            return Ok(handle);
+        }
+
         let tensor = match split.parts {
             1 => self.opened(name.to_owned(), |loader| read_tensor(loader, name, None))?,
             _ => self.opened(opened_key(name, axis, split), |loader| {
