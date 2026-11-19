@@ -8,7 +8,7 @@
 //! names the controller as its submitter ([`Output`], `Node::apply`). The options it changed
 //! take its values; every other option keeps the value of the revision that serves when the
 //! update is applied ([`merge`]), so submitters that change different options do not undo one
-//! another. A controller reads the deployment's time series through `stats` ([`Series`], the
+//! another. A controller reads the deployment's time series through `stats` ([`Host`], the
 //! observation store's `stats` table).
 //!
 //! A controller's fields are soft state: they live as long as the instance. A change of the
@@ -61,13 +61,13 @@ pub(crate) struct Output {
 
 /// The base's answer to a controller's calls: the deployment's time series, read from the
 /// observation store.
-pub(crate) struct Series {
+pub(crate) struct Host {
     stats: Stats,
     /// The series a controller named, by their handle less one: the handle `0` names none.
     names: Vec<String>,
 }
 
-impl Series {
+impl Host {
     /// The window of the series of handle `series` over the last `window_ns`.
     fn window(&self, series: u32, window_ns: u64) -> Option<Window> {
         let name = self.names.get(series.checked_sub(1)? as usize)?;
@@ -79,7 +79,7 @@ impl Series {
     }
 }
 
-impl uniserve::host::Host for Series {
+impl uniserve::host::Host for Host {
     fn series(&mut self, name: &str) -> u32 {
         let index = match self.names.iter().position(|named| named == name) {
             Some(index) => index,
@@ -153,8 +153,7 @@ fn take(config: &Config, input: &Options, output: &Options) -> Result<Config, St
         next.max_num_batched_tokens = NonZeroUsize::new(output.max_num_batched_tokens as usize);
     }
     if output.max_running_requests != input.max_running_requests {
-        next.max_running_requests =
-            positive("max_running_requests", output.max_running_requests)?;
+        next.max_running_requests = positive("max_running_requests", output.max_running_requests)?;
     }
     if output.chunked_prefill_size != input.chunked_prefill_size {
         next.scheduler_config.chunked_prefill_size = Some(positive(
@@ -176,7 +175,7 @@ fn take(config: &Config, input: &Options, output: &Options) -> Result<Config, St
 struct Instance {
     /// What the module is built from; `None` for a deployment without a module.
     package: Option<proto::config::Package>,
-    registry: Option<Registry<Series>>,
+    registry: Option<Registry<Host>>,
 }
 
 /// The controllers the leader runs.
@@ -313,7 +312,7 @@ impl Task {
 fn load(
     package: Option<&proto::config::Package>,
     store: &Store,
-) -> Result<Option<Registry<Series>>, String> {
+) -> Result<Option<Registry<Host>>, String> {
     let Some(package) = package else {
         return Ok(None);
     };
@@ -322,7 +321,7 @@ fn load(
         .join("packages");
     let module =
         Module::build(Path::new(&package.directory), &cache).map_err(|error| error.to_string())?;
-    let host = || Series {
+    let host = || Host {
         stats: store.stats(),
         names: Vec::new(),
     };
@@ -386,7 +385,10 @@ async fn run(
         let period = match period {
             Ok(Ok(period)) if !period.is_zero() => period,
             Ok(Ok(_)) => {
-                warn!(controller = name, "the controller's period is zero: it ends");
+                warn!(
+                    controller = name,
+                    "the controller's period is zero: it ends"
+                );
                 return;
             }
             Ok(Err(error)) => {
@@ -394,7 +396,10 @@ async fn run(
                 Duration::from_secs(10)
             }
             Err(error) => {
-                warn!(controller = name, "the controller's call did not complete: {error}");
+                warn!(
+                    controller = name,
+                    "the controller's call did not complete: {error}"
+                );
                 return;
             }
         };
@@ -422,14 +427,20 @@ async fn run(
                 continue;
             }
             Err(error) => {
-                warn!(controller = name, "the controller's call did not complete: {error}");
+                warn!(
+                    controller = name,
+                    "the controller's call did not complete: {error}"
+                );
                 return;
             }
         };
         let output = match take(&config, &read, &returned) {
             Ok(output) => output,
             Err(error) => {
-                warn!(controller = name, "the controller's options are refused: {error}");
+                warn!(
+                    controller = name,
+                    "the controller's options are refused: {error}"
+                );
                 continue;
             }
         };
@@ -450,8 +461,14 @@ async fn run(
             answered = answer => answered,
         };
         match answered {
-            Ok(Ok(revision)) => info!(controller = name, revision, "the controller's update converged"),
-            Ok(Err(reason)) => warn!(controller = name, "the controller's update did not converge: {reason}"),
+            Ok(Ok(revision)) => info!(
+                controller = name,
+                revision, "the controller's update converged"
+            ),
+            Ok(Err(reason)) => warn!(
+                controller = name,
+                "the controller's update did not converge: {reason}"
+            ),
             Err(_) => return,
         }
     }

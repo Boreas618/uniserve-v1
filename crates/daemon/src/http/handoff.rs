@@ -8,7 +8,7 @@
 //! pause ([`Handoff::pause`]): admissions close, each response stops at its next event boundary
 //! and reports the state the next image continues from together with a descriptor of its socket,
 //! and each connection between two requests reports its socket with the request bytes it read
-//! ahead ([`Idle`]) and leaves it to the next image. The pause ends once no connection is in the
+//! ahead and leaves it to the next image. The pause ends once no connection is in the
 //! middle of a request that has no response registered yet (its head read, its handler running)
 //! and every registered response answered: so every connection crosses the exec, at a request
 //! boundary or at a response's event boundary.
@@ -62,7 +62,7 @@ pub(crate) enum Decision {
 ///
 /// An exec closes admissions when its pause starts, for good: the deployment's next request is
 /// the next image's, and a connection that reaches a request boundary hands itself over there
-/// ([`Idle`]) instead of starting a request this image would serve. A response already in flight
+/// instead of starting a request this image would serve. A response already in flight
 /// is unaffected — it is what the pause is for.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Admissions(CancellationToken);
@@ -82,22 +82,6 @@ impl Admissions {
     pub(crate) async fn closed(&self) {
         self.0.cancelled().await;
     }
-}
-
-/// A connection that crossed an exec between two requests: its socket, and the request bytes it
-/// read and had not parsed, which the next image reads as its own.
-#[derive(Debug)]
-pub(crate) struct Idle {
-    pub(crate) descriptor: OwnedFd,
-    pub(crate) read_ahead: Vec<u8>,
-}
-
-/// What a pause stopped: every response frozen at its event boundary, and every connection
-/// between two requests.
-#[derive(Debug, Default)]
-pub(crate) struct Paused {
-    pub(crate) streams: Vec<FrozenStream>,
-    pub(crate) idle: Vec<Idle>,
 }
 
 /// One response in flight, frozen at an event boundary: everything the next
@@ -194,7 +178,9 @@ struct Inner {
 #[derive(Debug, Default)]
 struct Connections {
     busy: usize,
-    idle: Vec<Idle>,
+    /// Each connection handed over between two requests: its socket, and the request bytes it
+    /// read and had not parsed, which the next image reads as its own.
+    idle: Vec<(OwnedFd, Vec<u8>)>,
 }
 
 impl Handoff {
@@ -236,14 +222,15 @@ impl Handoff {
 
     /// Closes admissions, asks every response in flight to stop at its next event boundary, and
     /// returns once every connection reached a boundary: the frozen responses with their
-    /// sockets, and the connections between two requests.
+    /// sockets, and the connections between two requests, each its socket and the request bytes
+    /// it read ahead.
     ///
     /// Responses that end before they freeze are not returned, and neither are responses that
     /// cannot be handed over: the connection ends such a one rather than keeping it. A
     /// connection in the middle of a request is waited for: its handler responds, and its
     /// response either registers (and is asked) or is written before the connection reaches its
     /// next request boundary.
-    pub(crate) async fn pause(&self) -> Paused {
+    pub(crate) async fn pause(&self) -> (Vec<FrozenStream>, Vec<(OwnedFd, Vec<u8>)>) {
         // No connection starts a request from here on: each hands itself over at its next
         // request boundary.
         self.inner.admitting.close();
@@ -266,7 +253,7 @@ impl Handoff {
             if fresh.is_empty() {
                 if service::lock(&self.inner.connections).busy == 0 {
                     let idle = std::mem::take(&mut service::lock(&self.inner.connections).idle);
-                    return Paused { streams, idle };
+                    return (streams, idle);
                 }
                 changed.await;
                 continue;
@@ -324,7 +311,7 @@ impl ConnectionState {
 
     /// Hands the connection over at a request boundary: its socket and the request bytes it
     /// read ahead travel to the next image.
-    pub(crate) fn idle(mut self, idle: Idle) {
+    pub(crate) fn idle(mut self, idle: (OwnedFd, Vec<u8>)) {
         self.settled();
         service::lock(&self.inner.connections).idle.push(idle);
         self.inner.changed.notify_waiters();
@@ -428,7 +415,7 @@ impl Drop for Registration {
 mod tests {
     use std::sync::Arc;
 
-    use super::{Decision, FrozenStream, Handoff, Idle, Registration};
+    use super::{Decision, FrozenStream, Handoff, Registration};
 
     /// A frozen response's minimal state: a socket descriptor is all the
     /// pause needs of it beyond the state the connection filled in.
@@ -468,7 +455,7 @@ mod tests {
         // The other response's connection ends before it can freeze.
         drop(ended);
 
-        let paused = handoff.pause().await.streams;
+        let paused = handoff.pause().await.0;
         assert_eq!(
             paused.len(),
             1,
@@ -497,7 +484,7 @@ mod tests {
                 kept.report(frozen("kept")).await
             }
         });
-        drop(handoff.pause().await.streams);
+        drop(handoff.pause().await.0);
         assert_eq!(freezing.await.expect("the freeze task"), Decision::Resume);
     }
 
@@ -521,14 +508,11 @@ mod tests {
         // The request is answered and the connection reaches its boundary with a request's
         // first bytes read ahead.
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
-        connection.idle(Idle {
-            descriptor: socket.into(),
-            read_ahead: b"GET /health".to_vec(),
-        });
-        let paused = pausing.await.expect("the pause task");
-        assert!(paused.streams.is_empty());
-        assert_eq!(paused.idle.len(), 1);
-        assert_eq!(paused.idle[0].read_ahead, b"GET /health");
+        connection.idle((socket.into(), b"GET /health".to_vec()));
+        let (streams, idle) = pausing.await.expect("the pause task");
+        assert!(streams.is_empty());
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle[0].1, b"GET /health");
         assert!(!handoff.admissions().open(), "admissions stay closed");
     }
 
@@ -566,7 +550,7 @@ mod tests {
         });
         go_on.send(()).expect("the pause goes on");
 
-        let paused = pausing.await.expect("the pause task").streams;
+        let paused = pausing.await.expect("the pause task").0;
         assert!(
             paused.iter().any(|stream| stream.request_id == "late"),
             "the response registered during the pause is handed over"

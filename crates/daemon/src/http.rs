@@ -340,7 +340,10 @@ pub(crate) fn router(
 
     let mut authenticated = Router::new()
         .route("/version", get(version))
-        .route("/metrics", get(metrics).with_state(engine.recorder().clone()))
+        .route(
+            "/metrics",
+            get(metrics).with_state(engine.recorder().clone()),
+        )
         .merge(api);
     if let Some(key) = &server.api_key {
         let key: Arc<str> = Arc::from(key.as_str());
@@ -941,7 +944,10 @@ mod tests {
                 idle: Vec::new(),
                 daemon: None,
                 token,
-                then: None,
+                change: None,
+                refused: None,
+                commanded: None,
+                previous: None,
             };
             let state = tempfile::tempdir()?;
             let revisions = Arc::new(crate::package::revision::Revisions::open(

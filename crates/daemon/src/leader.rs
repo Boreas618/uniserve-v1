@@ -281,20 +281,6 @@ pub enum Task {
     VideoGeneration,
 }
 
-/// What a replica does beside an update in flight, by the update's form.
-pub(crate) enum Following {
-    /// The serving engine moves to another root package's module or policy in place:
-    /// a commit makes `config` and `modules` what a relaunch and a standby
-    /// start from.
-    Generation {
-        config: Box<Config>,
-        modules: crate::epoch::ModuleSet,
-    },
-    /// The target engines of another epoch serve the deployment from the
-    /// first one's `Serving`.
-    Epoch(EpochTarget),
-}
-
 /// The target of an epoch update, which its follower joins and routes the deployment to.
 pub(crate) struct EpochTarget {
     /// What starts and joins the replicas' engines.
@@ -604,10 +590,7 @@ impl Leader {
     /// A route that names two replicas computes the prompt on the first, which hands the KV off
     /// once the first token is sampled, and generates the tokens on the second
     /// ([`crate::migration::Next`]).
-    async fn route(
-        &self,
-        request: &Request,
-    ) -> Result<(Arc<Replica>, Target), SubmitError> {
+    async fn route(&self, request: &Request) -> Result<(Arc<Replica>, Target), SubmitError> {
         let least = self.replica_for_request().await?;
         let serving = self.replicas.serving_now();
         let candidates = candidates(&serving);
@@ -1323,7 +1306,10 @@ impl Leader {
         let served = service::lock(&replica.served)
             .clone()
             .context("no engine serves the deployment")?;
-        let client = replica.hold.client().context("no engine serves the deployment")?;
+        let client = replica
+            .hold
+            .client()
+            .context("no engine serves the deployment")?;
         let processor = Self::processor_of(config, prepared, client.info(), &served)?;
         self.replicas.process_with(Arc::new(processor));
         info!(
@@ -1543,9 +1529,7 @@ impl Leader {
             )
             .await?;
         let prompt_tokens = request.prompt_token_ids.len();
-        let (events, placement) = self
-            .submit(Request::Diffusion(Box::new(request)))
-            .await?;
+        let (events, placement) = self.submit(Request::Diffusion(Box::new(request))).await?;
         let output = crate::api::output::media_output(
             request_id.clone(),
             started,
@@ -2190,31 +2174,27 @@ impl Replica {
         &self.hold
     }
 
-    /// Follows update `number` for this replica until it ends: what the
-    /// daemon does beside the update's own phase machine.
+    /// Runs `follower` on a task of its own: what this replica does beside an update's own phase
+    /// machine until the update ends, [`Self::follow_generation`] or [`Self::follow_epoch`] by the
+    /// update's form.
     ///
-    /// For both forms it reads the trial's thresholds (`options.rollback`)
-    /// and commits the update once its trial lasted `options.trial`. For the generation form
-    /// it keeps the committed configuration and module set, and replaces the
-    /// standby with one of them. For the epoch form, which the first replica
-    /// follows for the whole deployment, it joins every target replica's
-    /// engines, routes new requests to the target from its first `Serving`,
-    /// and back to the previous epoch from its first `Serving` again when the
-    /// update rolls back.
+    /// For both forms the follower reads the trial's thresholds (`options.rollback`) and commits
+    /// the update once its trial lasted `options.trial`. For the generation form it keeps the
+    /// committed configuration and module set, and replaces the standby with one of them. For
+    /// the epoch form, which the first replica follows for the whole deployment, it joins every
+    /// target replica's engines, routes new requests to the target from its first `Serving`,
+    /// and back to the previous epoch from its first `Serving` again when the update rolls back.
+    /// It wakes on the update's own progress ([`crate::updates::Updater::watch`]), at the trial's
+    /// end and, during the trial, on the interval the thresholds are read at.
     ///
-    /// The task wakes on the update's own progress
-    /// ([`crate::updates::Updater::watch`]), at the trial's end and, during the
-    /// trial, on the interval the thresholds are read at.
+    /// The update's options may read back further than the deployment's own: every replica
+    /// keeps its reports for the update's span from now on.
     pub(crate) fn follow(
         self: &Arc<Self>,
-        updater: Arc<crate::updates::Updater>,
-        number: u64,
-        options: crate::config::UpdateConfig,
-        following: Following,
+        options: &crate::config::UpdateConfig,
+        follower: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
-        // The update's options may read back further than the deployment's own: every replica
-        // keeps its reports for the update's span from now on.
-        let span = crate::observe::span(&options);
+        let span = crate::observe::span(options);
         let replicas = self
             .registry
             .upgrade()
@@ -2223,21 +2203,7 @@ impl Replica {
         for replica in replicas.iter().chain(std::iter::once(self)) {
             replica.observer.retain(span);
         }
-        let replica = Arc::clone(self);
-        tokio::spawn(async move {
-            match following {
-                Following::Generation { config, modules } => {
-                    replica
-                        .follow_generation(&updater, number, &options, *config, modules)
-                        .await;
-                }
-                Following::Epoch(target) => {
-                    // The epoch form's follower holds both epochs' launch
-                    // arguments and configurations across its whole wait.
-                    Box::pin(replica.follow_epoch(&updater, number, &options, target)).await;
-                }
-            }
-        });
+        tokio::spawn(follower);
     }
 
     /// Resolves once update `number` ended, or once the updater states another update or none:
@@ -2299,7 +2265,7 @@ impl Replica {
     }
 
     /// [`Self::follow`] for the generation form.
-    async fn follow_generation(
+    pub(crate) async fn follow_generation(
         self: &Arc<Self>,
         updater: &Arc<crate::updates::Updater>,
         number: u64,
@@ -2378,7 +2344,7 @@ impl Replica {
     /// does the same the other way. Each replica's hold serves its new engine
     /// at once, and requests go to the replicas whose engine serves, so none
     /// waits for a target that is not yet ready.
-    async fn follow_epoch(
+    pub(crate) async fn follow_epoch(
         self: &Arc<Self>,
         updater: &Arc<crate::updates::Updater>,
         number: u64,
@@ -4095,10 +4061,7 @@ mod tests {
         let mut streams = Vec::new();
         let mut serving = Vec::new();
         for _ in 0..2 {
-            let (stream, core) = engine
-                .submit(text_request())
-                .await
-                .expect("submit request");
+            let (stream, core) = engine.submit(text_request()).await.expect("submit request");
             streams.push(stream);
             serving.push(core);
         }
