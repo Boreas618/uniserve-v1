@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::interface;
-use crate::model::Outputs;
 use crate::request::Request;
 
 /// HTTP as a handler sees it. The connection, its parsing and its writes stay in the base.
@@ -39,14 +38,21 @@ pub mod http {
     }
 }
 
-/// An endpoint of the API, registered at its path.
+/// An endpoint of the API, registered at its path (`uniserve::register::handler`).
+///
+/// The base keeps the connection: it reads an HTTP request to a path the deployment registers
+/// a handler at, has `accept` turn it into a new request ([`Request::chat`]), records and
+/// computes it as any chat request, and while the request generates calls `respond` with the
+/// completion so far. The bytes `respond` returns are the response body so far: each call
+/// returns the previous call's bytes extended, and the base writes the difference.
 #[interface]
 pub trait Handler {
-    /// Turns an HTTP request into an inference request, which the base records.
+    /// Turns an HTTP request into a new inference request, which the base records.
     fn accept(&self, http: &http::Request) -> Result<Request>;
 
-    /// Turns a step's outputs for `request` into bytes of the response.
-    fn respond(&self, request: &Request, outputs: &Outputs) -> Vec<u8>;
+    /// The response body for `request` while it generates: everything `completion` holds so
+    /// far, the previous call's bytes extended.
+    fn respond(&self, request: &Request, completion: &Completion) -> Vec<u8>;
 }
 
 /// A chat conversation.

@@ -37,6 +37,13 @@ use crate::api::tokenizer::DynTokenizer;
 /// The interface a processor is registered under.
 const PROCESSOR: &str = "Processor";
 
+/// The interface an endpoint of the API is registered under, at its path.
+const HANDLER: &str = "Handler";
+
+/// The methods of `Handler` in their declaration order.
+const ACCEPT: u32 = 0;
+const RESPOND: u32 = 1;
+
 /// The methods of `Processor` in their declaration order.
 const RENDER: u32 = 0;
 const PARSE: u32 = 1;
@@ -92,9 +99,9 @@ pub struct Processors {
     families: &'static [processing::Family],
     /// Their declarations, which a checkpoint resolves by.
     declared: Vec<Family>,
-    /// The deployment's module, when it registers a processor: its instance, called one call at
-    /// a time, whose calls read nothing of the base (the host `()`), and the digest of what it is
-    /// built from.
+    /// The deployment's module, when it registers a processor or a handler: its instance,
+    /// called one call at a time, whose calls read nothing of the base (the host `()`), and the
+    /// digest of what it is built from.
     module: Option<(Mutex<Registry<()>>, String)>,
 }
 
@@ -224,14 +231,63 @@ impl Processors {
         method: u32,
         arguments: &A,
     ) -> Result<R, Error> {
+        self.invoke(PROCESSOR, architecture, method, arguments)
+    }
+
+    /// Calls method `method` of the module's implementation of `interface` at `key` on
+    /// `arguments`.
+    fn invoke<A: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        interface: &str,
+        key: &str,
+        method: u32,
+        arguments: &A,
+    ) -> Result<R, Error> {
         let (registry, _) = self
             .module
             .as_ref()
-            .ok_or_else(|| Error::Module("the deployment registers no processor".to_owned()))?;
+            .ok_or_else(|| Error::Module(format!("the deployment registers no {interface}")))?;
 
         service::lock(registry)
-            .call(PROCESSOR, architecture, method, arguments)
+            .call(interface, key, method, arguments)
             .map_err(|error| Error::Module(error.to_string()))
+    }
+
+    /// Whether the module registers a handler at the API path `path` (or a path above it).
+    pub fn handles(&self, path: &str) -> bool {
+        self.module
+            .as_ref()
+            .is_some_and(|(registry, _)| service::lock(registry).resolves(HANDLER, path))
+    }
+
+    /// The new request the handler at `path` makes of `http`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Module`] for a handler that refuses the request, fails or traps.
+    pub fn accept(
+        &self,
+        path: &str,
+        http: &uniserve::handler::http::Request,
+    ) -> Result<uniserve::request::Request, Error> {
+        let accepted: Result<uniserve::request::Request, uniserve::Error> =
+            self.invoke(HANDLER, path, ACCEPT, &(http,))?;
+        accepted.map_err(|error| Error::Module(error.to_string()))
+    }
+
+    /// The response body the handler at `path` writes for `request` once it generated
+    /// `completion`: the previous call's body extended.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Module`] for a handler that fails or traps.
+    pub fn respond(
+        &self,
+        path: &str,
+        request: &uniserve::request::Request,
+        completion: &Completion,
+    ) -> Result<Vec<u8>, Error> {
+        self.invoke(HANDLER, path, RESPOND, &(request, completion))
     }
 }
 
@@ -249,7 +305,7 @@ fn load(package: &proto::config::Package) -> Result<Option<(Mutex<Registry<()>>,
         .map_err(|error| Error::Module(error.to_string()))?;
     let registry = Registry::new(&[], Some(&module), || (), Budget::DAEMON)
         .map_err(|error| Error::Module(error.to_string()))?;
-    if registry.keys(PROCESSOR).is_empty() {
+    if registry.keys(PROCESSOR).is_empty() && registry.keys(HANDLER).is_empty() {
         return Ok(None);
     }
     Ok(Some((Mutex::new(registry), package.digest.clone())))

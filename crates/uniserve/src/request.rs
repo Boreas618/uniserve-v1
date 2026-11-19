@@ -16,12 +16,37 @@ pub struct RequestId(pub u64);
 pub struct Request {
     pub(crate) id: RequestId,
     pub(crate) group: Option<GroupId>,
+    /// A new request's parsed request as a handler states it: a chat completion request in
+    /// OpenAI's schema; `None` for the view of a request the base already records.
+    #[serde(default)]
+    pub(crate) chat: Option<Vec<u8>>,
 }
 
 impl Request {
     /// The view of request `id`, which group `group` computes: what the base hands a package.
     pub fn new(id: RequestId, group: Option<GroupId>) -> Self {
-        Self { id, group }
+        Self {
+            id,
+            group,
+            chat: None,
+        }
+    }
+
+    /// A new request, as a handler's `accept` returns it: `body` is a chat completion request in
+    /// OpenAI's schema (`messages`, `max_tokens`, the sampling fields, `logprobs`), which the
+    /// base parses into the request's record and computes as any chat request.
+    pub fn chat(body: Vec<u8>) -> Self {
+        Self {
+            id: RequestId(0),
+            group: None,
+            chat: Some(body),
+        }
+    }
+
+    /// The chat completion request a handler stated for a new request; `None` for a request
+    /// the base already records.
+    pub fn body(&self) -> Option<&[u8]> {
+        self.chat.as_deref()
     }
 
     /// The request's identifier.
