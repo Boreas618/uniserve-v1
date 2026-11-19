@@ -12,7 +12,7 @@
 //!
 //! A span's labels are where it ran: `process` (`daemon`, `scheduler`, `worker`, `storage`), the
 //! `replica` of an engine's, the `host` of a daemon's or a Storage Server's, a scheduler's
-//! `scheduler`, a worker's `group` and `rank`, and a kernel's `op`, `descriptor` and `module`.
+//! `scheduler`, a worker's `group` and `rank`, and a kernel's `op`, `kernel` and `module`.
 //! Its fields are `start` and `end` (nanoseconds since the Unix epoch on the host clock), the
 //! `request` (the trace id the daemon gave the request) or the `batch` (`<epoch>.<batch id>`,
 //! which names one batch in the deployment), a stage's `stage` or a kernel's `kernel` (its
@@ -85,9 +85,8 @@ pub(crate) fn event(span: &Span, place: Place<'_>, revision: u64) -> Event {
         }
         Name::Kernel(kernel) => {
             labels.insert("op".to_owned(), kernel.op.clone());
-            labels.insert("descriptor".to_owned(), kernel.descriptor.clone());
+            labels.insert("kernel".to_owned(), kernel.kernel.clone());
             labels.insert("module".to_owned(), kernel.module.clone());
-            fields.insert("kernel".to_owned(), kernel.op.clone().into());
             fields.insert("layers".to_owned(), kernel.layers.to_string().into());
         }
     }
@@ -156,8 +155,8 @@ mod tests {
         Name::Stage(name.to_owned())
     }
 
-    /// A worker's kernel span is labelled with its replica, group, rank, operator, descriptor
-    /// and module, and its batch is qualified by its epoch; a Storage Server's names its host
+    /// A worker's kernel span is labelled with its replica, group, rank, operator, kernel and
+    /// module, and its batch is qualified by its epoch; a Storage Server's names its host
     /// and states its bytes.
     #[test]
     fn a_span_is_labelled_by_where_it_ran() {
@@ -168,7 +167,7 @@ mod tests {
                 Label::Worker { group: 1, rank: 3 },
                 Name::Kernel(Kernel {
                     op: "gemm".to_owned(),
-                    descriptor: "bf16_4096".to_owned(),
+                    kernel: "bf16_4096".to_owned(),
                     module: "model.layers.0.mlp".to_owned(),
                     layers: 48,
                 }),
@@ -187,16 +186,13 @@ mod tests {
         assert_eq!(label("replica"), Some("2"));
         assert_eq!((label("group"), label("rank")), (Some("1"), Some("3")));
         assert_eq!(
-            (label("op"), label("descriptor"), label("module")),
+            (label("op"), label("kernel"), label("module")),
             (Some("gemm"), Some("bf16_4096"), Some("model.layers.0.mlp"))
         );
         let field = |key: &str| event.fields.get(key).and_then(|value| value.as_str());
         assert_eq!((field("start"), field("end")), (Some("1000"), Some("1010")));
         assert_eq!(field("batch"), Some("7.41"));
-        assert_eq!(
-            (field("kernel"), field("layers")),
-            (Some("gemm"), Some("48"))
-        );
+        assert_eq!(field("layers"), Some("48"));
         assert_eq!(field("request"), None);
         assert_eq!(event.kind, Kind::Span);
         assert_eq!(event.revision, 5);

@@ -64,8 +64,8 @@ pub use self::view::{Events, Series, Stats, Window};
 pub use proto::histogram::Histogram;
 
 /// The labels of a row, by key: its place in the deployment (replica,
-/// scheduler, group, rank, device, stream, module, operator, descriptor
-/// key), its phase and bucket.
+/// scheduler, group, rank, device, stream, module, operator, kernel), its
+/// phase and bucket.
 pub type Labels = BTreeMap<String, String>;
 
 /// The label of an event's writer: the start, the operator, the Dynamo

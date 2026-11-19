@@ -7,10 +7,10 @@
 //! `replica`, a daemon's or Storage Server's `host`, a scheduler's `scheduler`
 //! and a worker's `group` and `rank`; fields `start` and `end` (nanoseconds
 //! since the Unix epoch on the host clock), `request` (a request's trace id)
-//! or `batch` (`<epoch>.<batch id>`), and `stage` (a host stage's name) or
-//! `kernel` (the kernel's operator; `op`, `descriptor` and `module` are
-//! labels). A row that names both a request and a batch is the scheduler's
-//! membership record of the request in the batch.
+//! or `batch` (`<epoch>.<batch id>`), and `stage` (a host stage's name); a
+//! kernel's span is labelled `op` (its operator), `kernel` and `module`, and
+//! is named by its operator. A row that names both a request and a batch is
+//! the scheduler's membership record of the request in the batch.
 //!
 //! The trace has a process per place a span ran (replica, host, process,
 //! scheduler, group, rank), ordered daemon, scheduler, worker, storage. In
@@ -245,7 +245,7 @@ impl Entry {
         let name = span
             .fields
             .get("stage")
-            .or_else(|| span.fields.get("kernel"))
+            .or_else(|| span.labels.get("op"))
             .cloned()
             .or_else(|| batch.as_ref().map(|id| format!("batch {id}")))
             .unwrap_or_else(|| "span".to_owned());

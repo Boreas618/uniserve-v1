@@ -514,8 +514,9 @@ pub fn records() -> Vec<(Label, Vec<Record>)> {
 pub struct Kernel {
     /// The operator the launch table names.
     pub op: String,
-    /// The operator's descriptor key.
-    pub descriptor: String,
+    /// The kernel the launch resolved to, as the launch table's entry states it: the path it
+    /// resolved at, the kernel's identity and the key of every module the launch reached.
+    pub kernel: String,
     /// The module path the launch is inside; empty outside every module.
     pub module: String,
     /// The layers of the kind whose representative instance holds the launch: what the
@@ -969,7 +970,7 @@ mod tests {
         let spans = spans(&records, |site| {
             (site == 0).then(|| Kernel {
                 op: "gemm".to_owned(),
-                descriptor: "bf16".to_owned(),
+                kernel: "bf16".to_owned(),
                 module: "model.layers.0.mlp".to_owned(),
                 layers: 48,
             })

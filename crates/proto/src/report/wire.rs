@@ -222,7 +222,7 @@ impl From<&ForwardStats> for wire::ForwardStats {
                 .iter()
                 .map(|(launch, &count)| wire::KernelLaunches {
                     operator: launch.operator.clone(),
-                    key: launch.key.clone(),
+                    kernel: launch.kernel.clone(),
                     count,
                 })
                 .collect(),
@@ -308,7 +308,7 @@ impl From<wire::ForwardStats> for ForwardStats {
                 .map(|launch| {
                     let key = KernelLaunch {
                         operator: launch.operator,
-                        key: launch.key,
+                        kernel: launch.kernel,
                     };
                     (key, launch.count)
                 })
@@ -411,7 +411,7 @@ mod tests {
             kernel_launches: [(
                 KernelLaunch {
                     operator: "gemm".to_owned(),
-                    key: "m128_n256".to_owned(),
+                    kernel: "m128_n256".to_owned(),
                 },
                 9,
             )]

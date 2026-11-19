@@ -57,10 +57,10 @@
 //!
 //! **Kernel probes.** A capture of a forward that enters the family's step stack also places a
 //! probe before and after kernels ([`Plan`]): the stack's child ranges are its layers, two of
-//! which are of one kind when their classes and the operators and descriptor keys of their
-//! launch tables are the same, and each kind's instance `profiling_config.kernel_instance` names
+//! which are of one kind when their classes and the operators and kernels of their launch
+//! tables are the same, and each kind's instance `profiling_config.kernel_instance` names
 //! carries a probe pair around each of its launches, as does every launch outside the layers.
-//! Each probed launch is a site, named by its operator, its descriptor key, its module path and
+//! Each probed launch is a site, named by its operator, its kernel, its module path and
 //! the layers of its kind; its probes are stamps of the reserved class [`KERNEL_CLASS`], whose
 //! switch word follows `profiling_config.kernel_probes`. Where the probes lie is the
 //! generation's ([`Markers::place`]), so moving them captures every bucket again.
@@ -237,7 +237,7 @@ struct Instances {
     instance_classes: Vec<u32>,
     /// Each kernel probe's site, by its instance number.
     sites: HashMap<u32, service::span::Kernel>,
-    /// Each site's instance number, by its operator, descriptor key and module path.
+    /// Each site's instance number, by its operator, kernel and module path.
     site_numbers: HashMap<(&'static str, String, String), u32>,
 }
 
@@ -406,7 +406,7 @@ impl Plan {
     }
 }
 
-/// A kind of layer: its class, and the operators and descriptor keys its launch table states in
+/// A kind of layer: its class, and the operators and kernels its launch table states in
 /// launch order.
 type Kind<'a> = (&'a str, Vec<(&'a str, &'a str)>);
 
@@ -626,7 +626,7 @@ impl Markers {
             site,
             service::span::Kernel {
                 op: operator.to_owned(),
-                descriptor: key.to_owned(),
+                kernel: key.to_owned(),
                 module: path.to_owned(),
                 layers,
             },
@@ -1630,7 +1630,7 @@ mod tests {
         let spans = service::span::spans(&[(service::span::Label::None, ring.read())], |site| {
             (site == 3).then(|| service::span::Kernel {
                 op: "gemm".to_owned(),
-                descriptor: "k".to_owned(),
+                kernel: "k".to_owned(),
                 module: "model.layers.0.mlp".to_owned(),
                 layers: 48,
             })
@@ -1825,7 +1825,7 @@ mod tests {
 
     /// A captured forward carries a probe pair around each launch of its layers' kind's chosen
     /// instance and of every launch outside its layers, and none around the other instance's:
-    /// every replay's kernel spans name, in launch order, the operator, descriptor key and module
+    /// every replay's kernel spans name, in launch order, the operator, kernel and module
     /// path of those entries of the forward's launch table, with the layers each stands for,
     /// within the step's own span on the host clock, though the graph was captured on another
     /// stream than the one it replays on.
@@ -1943,7 +1943,7 @@ mod tests {
                 assert!(step.start <= span.start && span.start <= span.end && span.end <= step.end);
                 timed.push((
                     kernel.op.clone(),
-                    kernel.descriptor.clone(),
+                    kernel.kernel.clone(),
                     kernel.module.clone(),
                     kernel.layers,
                 ));

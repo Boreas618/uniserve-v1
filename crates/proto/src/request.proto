@@ -1002,7 +1002,7 @@ message ForwardStats {
   map<string, uint64> spec_verify_path_counts = 28;
   // Each profiling session's progress on the rank, by session.
   map<uint64, ProfileProgress> profile = 29;
-  // The operator launches of the rank's serving forwards by operator and descriptor key.
+  // The operator launches of the rank's serving forwards by operator and kernel.
   repeated KernelLaunches kernel_launches = 30;
   // The tokens each routed layer's experts processed, by layer.
   repeated ExpertTokens expert_tokens = 31;
@@ -1035,10 +1035,11 @@ message StreamTime {
   uint64 us = 3;
 }
 
-// The launches of one operator under one descriptor key (`ForwardStats.kernel_launches`).
+// The launches of one operator's kernel (`ForwardStats.kernel_launches`): the kernel as the
+// launch table's entry states it (path, kernel identity, module keys).
 message KernelLaunches {
   string operator = 1;
-  string key = 2;
+  string kernel = 2;
   uint64 count = 3;
 }
 

@@ -1989,7 +1989,7 @@ impl State {
                 }
                 let launch = KernelLaunch {
                     operator: (*operator).to_owned(),
-                    key: key.clone(),
+                    kernel: key.clone(),
                 };
                 *self.kernels.entry(launch).or_default() += forwards;
             }
