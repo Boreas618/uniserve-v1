@@ -9,6 +9,8 @@ description = "The core's one mechanism: a deployment's module in wasmtime insta
 [dependencies]
 postcard.workspace = true
 serde.workspace = true
+# cargo's messages, which name the binary a build of a deployment's root crate made.
+serde_json.workspace = true
 # The interface crate: the byte layout at the module boundary (`uniserve::abi`) and the types
 # whose messages cross it.
 uniserve.workspace = true

@@ -80,68 +80,15 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
     if let Some(module) = modules.get(package) {
         return Ok(module.clone());
     }
-    let file = build(Path::new(&package.directory))?;
-    let bytes = std::fs::read(&file).map_err(|source| nn::Error::Io { path: file, source })?;
-    let module = Module::new(&bytes).map_err(refused)?;
-    modules.insert(package.clone(), module.clone());
-    Ok(module)
-}
-
-/// Builds the root crate in `directory` for wasm32 and returns its module's file.
-fn build(directory: &Path) -> nn::Result<PathBuf> {
     let cache = service::cache_directory()
         .map_err(|source| nn::Error::Io {
             path: PathBuf::from("$XDG_CACHE_HOME"),
             source,
         })?
         .join("packages");
-    let manifest = directory.join("Cargo.toml");
-
-    // The toolchain the crate pins (its `rust-toolchain.toml`, or the tree's it lies in), run
-    // through rustup's cargo when the process's environment names none.
-    let cargo = std::env::var_os("CARGO")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let home = std::env::var_os("HOME")?;
-            Some(PathBuf::from(home).join(".cargo/bin/cargo"))
-        })
-        .filter(|cargo| cargo.exists())
-        .unwrap_or_else(|| PathBuf::from("cargo"));
-    let output = std::process::Command::new(cargo)
-        .current_dir(directory)
-        .args(["build", "--release", "--offline", "--quiet"])
-        .args(["--target", "wasm32-unknown-unknown"])
-        .args(["--message-format", "json-render-diagnostics"])
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .arg("--target-dir")
-        .arg(&cache)
-        .output()
-        .map_err(|source| nn::Error::Io {
-            path: manifest.clone(),
-            source,
-        })?;
-    if !output.status.success() {
-        return Err(refused(format!(
-            "building {}: {}",
-            directory.display(),
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-
-    // The binary's artifact: the one executable the build reports.
-    output
-        .stdout
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
-        .filter(|message| message["reason"] == "compiler-artifact")
-        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
-        .ok_or_else(|| {
-            refused(format!(
-                "{} builds no binary: a deployment's root crate is a program with a `main`",
-                directory.display()
-            ))
-        })
+    let module = Module::build(Path::new(&package.directory), &cache).map_err(refused)?;
+    modules.insert(package.clone(), module.clone());
+    Ok(module)
 }
 
 /// The architecture the checkpoint states (`specs/design.md` §3.4): the first of
