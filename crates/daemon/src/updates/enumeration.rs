@@ -418,7 +418,7 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
                 for kind in [
                     Kind::Prepared(process::Prepared {
                         generation: 2,
-                        uncompared: Vec::new(),
+                        ..Default::default()
                     }),
                     Kind::PrepareFailed(process::PrepareFailed {
                         reason: "a kernel did not build".to_owned(),

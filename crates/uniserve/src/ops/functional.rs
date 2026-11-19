@@ -121,6 +121,21 @@ impl crate::ops::Op for RotaryFactors {
             crate::compute::Arg::Output(arguments.sin),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<RotaryFactorsArgs<'a>> {
+        let [positions, inv_freq, sections, interleaved, cos, sin] =
+            crate::ops::listed(Self::NAME, arguments)?;
+        Ok(RotaryFactorsArgs {
+            positions: positions.read()?,
+            inv_freq: inv_freq.read()?,
+            sections: sections.text()?,
+            interleaved: interleaved.integer()?,
+            cos: cos.output()?,
+            sin: sin.output()?,
+        })
+    }
 }
 
 operator! {
@@ -340,6 +355,18 @@ impl crate::ops::Op for StitchTiles {
             crate::compute::Arg::Output(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<StitchTilesArgs<'a>> {
+        let [rasters, rows, columns, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(StitchTilesArgs {
+            rasters: rasters.read()?,
+            rows: rows.text()?,
+            columns: columns.text()?,
+            out: out.output()?,
+        })
+    }
 }
 
 operator! {
@@ -450,6 +477,22 @@ impl crate::ops::Op for Conv3d {
             Arg::Output(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<Conv3dArgs<'a>> {
+        let [x, weight, bias, geometry, groups, precision, out] =
+            crate::ops::listed(Self::NAME, arguments)?;
+        Ok(Conv3dArgs {
+            x: x.read()?,
+            weight: weight.read()?,
+            bias: bias.read()?,
+            geometry: geometry.text()?,
+            groups: groups.integer()?,
+            precision: precision.integer()?,
+            out: out.output()?,
+        })
+    }
 }
 
 /// `x` (`[batch, channels, frames, rows, columns]`) padded causally: `front` frames before the
@@ -481,6 +524,19 @@ impl crate::ops::Op for CausalPad {
             Arg::Integer(arguments.padding),
             Arg::Output(arguments.out),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<CausalPadArgs<'a>> {
+        let [x, spatial, front, padding, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(CausalPadArgs {
+            x: x.read()?,
+            spatial: spatial.text()?,
+            front: front.integer()?,
+            padding: padding.integer()?,
+            out: out.output()?,
+        })
     }
 }
 
@@ -520,6 +576,24 @@ impl crate::ops::Op for FrameNormPad {
             Arg::Integer(arguments.padding),
             Arg::Output(arguments.out),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<FrameNormPadArgs<'a>> {
+        let [x, weight, bias, groups, eps, spatial, front, padding, out] =
+            crate::ops::listed(Self::NAME, arguments)?;
+        Ok(FrameNormPadArgs {
+            x: x.read()?,
+            weight: weight.read()?,
+            bias: bias.read()?,
+            groups: groups.integer()?,
+            eps: eps.float()?,
+            spatial: spatial.text()?,
+            front: front.integer()?,
+            padding: padding.integer()?,
+            out: out.output()?,
+        })
     }
 }
 

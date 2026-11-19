@@ -9,8 +9,9 @@
 use crate::mesh::Split;
 
 /// One argument of an operator call to a kernel of the base, decoded from its
-/// [`crate::abi::ArgEntry`].
-#[derive(Clone, Debug, PartialEq)]
+/// [`crate::abi::ArgEntry`]; a list of them is also what the base hands a module's kernel a call
+/// in (`launch_arguments` of the `Kernel` interface).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Argument {
     /// A tensor the kernel reads.
     Read(u32),
@@ -138,12 +139,12 @@ pub trait Host: Send + 'static {
 
     /// The kernel the module registered at `path` begins a call at `key`: what the base records
     /// of the call begins.
-    fn entered(&mut self, key: &str, path: &str) {
+    fn begin_call(&mut self, key: &str, path: &str) {
         let _ = (key, path);
     }
 
-    /// The call [`Host::entered`] began ended.
-    fn exited(&mut self, key: &str, path: &str) {
+    /// The call [`Host::begin_call`] began ended.
+    fn end_call(&mut self, key: &str, path: &str) {
         let _ = (key, path);
     }
 
@@ -154,8 +155,8 @@ pub trait Host: Send + 'static {
         false
     }
 
-    /// Lends the candidate side twins of the tensors `written`, each holding its tensor's bytes:
-    /// the handles name the twins until [`Host::restore`].
+    /// Lends the candidate side shadow outputs of the tensors `written`, each holding its
+    /// tensor's bytes: the handles name the outputs until [`Host::restore`].
     fn lend(&mut self, written: &[u32]) -> Result<(), String> {
         let _ = written;
         Err(self.absent("lend"))
@@ -167,10 +168,18 @@ pub trait Host: Send + 'static {
         Err(self.absent("restore"))
     }
 
-    /// Compares the twins the candidate wrote with the tensors the reference wrote at the
-    /// handles `written` for the call at `key`, and records the pair.
-    fn compare(&mut self, key: &str, written: &[u32]) -> Result<(), String> {
-        let _ = (key, written);
+    /// Computes the call at `key` on `arguments` as the side the update replaces computes it,
+    /// the reference, writing the tensors at the handles `written`: with the kernel the replaced
+    /// side's module registers at the longest path covering the key, else with the base's. Then
+    /// compares the shadow outputs the candidate wrote with what the reference wrote, and records
+    /// the pair.
+    fn compare(
+        &mut self,
+        key: &str,
+        arguments: &[Argument],
+        written: &[u32],
+    ) -> Result<(), String> {
+        let _ = (key, arguments, written);
         Err(self.absent("compare"))
     }
 

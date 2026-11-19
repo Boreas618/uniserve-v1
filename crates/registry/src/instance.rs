@@ -464,10 +464,10 @@ fn launch_module<H: Host>(
 }
 
 /// A call at `key` of a function an update changed, computed by both sides on the same inputs
-/// (`specs/design.md` §5.4): the module's kernel `entry`, the candidate, writes twins of the
-/// tensors the call writes, each holding its tensor's bytes; the base's kernel at the key, the
-/// reference the serving side computes it with, then writes the tensors themselves; and the host
-/// compares the pair.
+/// (`specs/design.md` §5.4): the module's kernel `entry`, the candidate, writes shadow outputs in
+/// place of the tensors the call writes, each holding its tensor's bytes; the host then computes
+/// the reference, the call as the side the update replaces computes it, into the tensors
+/// themselves, and compares the pair ([`Host::compare`]).
 fn compared<H: Host>(
     caller: &mut Caller<'_, State<H>>,
     key: &str,
@@ -511,8 +511,32 @@ fn compared<H: Host>(
         return Ok(Err(error));
     }
 
-    let reference = host.call(key, &arguments).map(drop);
-    Ok(reference.and_then(|()| host.compare(key, &written)))
+    Ok(host.compare(key, &arguments, &written))
+}
+
+/// A call at `key` of a function an update changed that the base's kernel computes on the
+/// candidate side, `arguments` making no tensor: the base's kernel writes shadow outputs in place
+/// of the tensors the call writes, and the host computes the reference into the tensors
+/// themselves and compares the pair, as [`compared`] does for a module's kernel.
+fn compared_base<H: Host>(
+    host: &mut H,
+    key: &str,
+    arguments: &[Argument],
+) -> std::result::Result<(), String> {
+    let written: Vec<u32> = arguments
+        .iter()
+        .filter_map(|argument| match argument {
+            Argument::Write(handle) => Some(*handle),
+            _ => None,
+        })
+        .collect();
+
+    host.lend(&written)?;
+    let candidate = host.call(key, arguments).map(drop);
+    let restored = host.restore(&written);
+    candidate.and(restored)?;
+
+    host.compare(key, arguments, &written)
 }
 
 /// The arguments of an operator call to a kernel of the base, decoded from their entries, with
@@ -768,17 +792,34 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
                 .map(|(path, entry)| (path.to_owned(), entry));
             let (path, module, result) = match resolved {
                 Some((path, entry)) => {
-                    caller.data_mut().host.entered(&key, &path);
+                    caller.data_mut().host.begin_call(&key, &path);
                     let result = if caller.data_mut().host.compares(&key) {
                         compared(&mut caller, &key, entry, typed, (entries, count))?
                     } else {
                         launch_module(&mut caller, entry, typed)?
                     };
-                    caller.data_mut().host.exited(&key, &path);
+                    caller.data_mut().host.end_call(&key, &path);
                     (path, true, result)
                 }
                 None => {
                     let (arguments, outputs) = arguments(&mut caller, entries, count)?;
+                    // A call of a changed function the base's kernel computes on this side (a
+                    // path only the side the update replaces registers a kernel at) is compared
+                    // as a module's kernel is; one that makes tensors has nothing to lend.
+                    let host = &mut caller.data_mut().host;
+                    if outputs.is_empty() && host.compares(&key) {
+                        let result = compared_base(host, &key, &arguments);
+                        let span = Span {
+                            interface: "Kernel".to_owned(),
+                            key: key.clone(),
+                            method: 0,
+                            module: false,
+                            start,
+                            end: Clock::now(),
+                        };
+                        observe(caller.data_mut(), &span);
+                        return Ok(status(&mut caller, result));
+                    }
                     let result = caller.data_mut().host.call(&key, &arguments);
                     let result = match result {
                         Ok(handles) if handles.len() == outputs.len() => {

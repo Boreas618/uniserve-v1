@@ -343,8 +343,9 @@ pub trait Runner: Forward {
 
     /// A forward of the serving shape that computes with the model of the prepared shape, over
     /// `graphs`: what an update's paired forward runs on a batch the serving shape computed, so
-    /// both sides' functions read the same inputs (`specs/design.md` §5.4). `None` while no shape
-    /// of another model is prepared.
+    /// both sides' functions read the same inputs, each compared call taking its reference from
+    /// the serving model (`specs/design.md` §5.4). `None` while no shape of another model is
+    /// prepared.
     ///
     /// # Errors
     ///

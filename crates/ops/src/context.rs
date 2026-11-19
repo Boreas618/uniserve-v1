@@ -72,7 +72,7 @@ pub(crate) struct State {
     pub(crate) reached: Option<Vec<compile::Key>>,
     /// The comparison of an update's two sides a paired forward computes under
     /// ([`crate::comparison`]).
-    pub(crate) comparison: Option<Arc<dyn crate::comparison::Comparison>>,
+    pub(crate) comparison: Option<Arc<Mutex<crate::Comparison>>>,
     /// The communicator collectives are issued through: the group of the axis the forward
     /// addresses ([`crate::collective::along`]), the first axis outside any.
     pub(crate) group: Option<Arc<Group>>,
@@ -364,8 +364,9 @@ impl Context {
     /// Starts the recording of a launch table: `(operator, key, module path, bytes)` per launch,
     /// in launch order. A table already being recorded is dropped.
     ///
-    /// `bytes` is what the twins of the call take when an update compares it ([`crate::call`]):
-    /// the tensors it writes ([`crate::Args::written`]), each twin from a 256-byte boundary. A
+    /// `bytes` is what the shadow outputs of the call take when an update compares it
+    /// ([`crate::comparison::bytes`]): the tensors it writes ([`crate::Args::written`]), each from
+    /// a 256-byte boundary. A
     /// graph break's entry, and a call of a deployment module's kernel, states zero.
     ///
     /// Execution starts and takes a table outside the forward it records, so a profiler range
@@ -394,7 +395,7 @@ impl Context {
 
     /// The comparison of an update's two sides the forwards under this context compute, or
     /// `None` outside a paired forward ([`crate::comparison`]).
-    pub fn set_comparison(&self, comparison: Option<Arc<dyn crate::comparison::Comparison>>) {
+    pub fn set_comparison(&self, comparison: Option<Arc<Mutex<crate::Comparison>>>) {
         self.state().comparison = comparison;
     }
 

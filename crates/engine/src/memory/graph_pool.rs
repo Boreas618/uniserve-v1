@@ -346,8 +346,13 @@ impl GraphPool {
     ///
     /// When the pool was opened without scratch, its addresses are exhausted, or the quota
     /// refuses the mapping.
-    pub fn shadow(&mut self, bytes: u64) -> Result<ops::Twins> {
-        Ok(ops::Twins::new(&mut self.allocator, bytes)?)
+    pub fn shadow(&mut self, bytes: u64) -> Result<Buffer> {
+        let bytes = usize::try_from(bytes.max(ops::allocator::ALIGNMENT)).map_err(|_| {
+            Error::Invalid(format!(
+                "a shadow region of {bytes} bytes is larger than usize::MAX"
+            ))
+        })?;
+        Ok(self.allocator.allocate(PoolKind::Scratch, bytes)?)
     }
 
     /// The device's allocator, for an owner that maps its buffers from the pools: the

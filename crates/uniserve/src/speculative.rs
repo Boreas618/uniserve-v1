@@ -56,6 +56,18 @@ impl Op for Accept {
             Arg::Write(arguments.commit),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<AcceptArgs<'a>> {
+        let [drafts, chosen, offsets, commit] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(AcceptArgs {
+            drafts: drafts.read()?,
+            chosen: chosen.read()?,
+            offsets: offsets.read()?,
+            commit: commit.write()?,
+        })
+    }
 }
 
 /// The runner of a speculative model: a step executes twice, verification and then drafting.

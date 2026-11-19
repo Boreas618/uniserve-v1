@@ -729,6 +729,10 @@ message Prepared {
   // changed output shape or element type, a launch with no shadow output).
   // Empty states every replaced operator was compared.
   repeated string uncompared = 2;
+  // The keys of every compiled module the engine loaded (`compile::Key`),
+  // this generation's among them: the daemon adds them to the record of the
+  // revision that converges (`EngineArgs::module_keys`).
+  repeated string module_keys = 3;
 }
 
 message PrepareFailed {
@@ -764,6 +768,9 @@ message Parked {
   // switch, rather than regions of its own, into which the serving epoch's
   // memory moves as it drains. Unset by an engine of an earlier build.
   optional bool shares_regions = 3;
+  // The keys of every compiled module the engine loaded (`compile::Key`),
+  // which the daemon adds to the record of the revision it starts for.
+  repeated string module_keys = 4;
 }
 
 // A target's start lacks room in its GPUs' quotas: for each GPU, the bytes
@@ -789,6 +796,9 @@ message Serving {
   // The generation of modules it executes. The daemon compares it with the
   // epoch's own before it moves requests onto a promoted engine.
   uint64 generation = 2;
+  // The keys of every compiled module the engine loaded (`compile::Key`),
+  // which the daemon adds to the record of the revision it serves.
+  repeated string module_keys = 3;
 }
 
 message Drained {

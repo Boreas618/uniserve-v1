@@ -2577,6 +2577,8 @@ impl Runner for CausalLmRunner {
         if Arc::ptr_eq(&prepared.model, &self.model) {
             return Ok(None);
         }
+        // The prepared model's compared calls take their references from the serving model.
+        crate::package::replaces(&prepared.model, &self.model);
         Ok(Some(self.paired(Arc::clone(&prepared.model), graphs)?))
     }
 

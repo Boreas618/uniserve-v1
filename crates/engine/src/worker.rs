@@ -1881,17 +1881,13 @@ impl Thread {
         };
         // Each call was logged as it was compared; the forward's summary is its count and its
         // largest difference.
-        let calls = graphs
+        let (calls, largest) = graphs
             .compare(&*forward, &bucket, (&self.compared.0, self.compared.1))?
             .unwrap_or_default();
-        let largest = calls
-            .iter()
-            .map(|call| call.difference)
-            .fold(0.0_f32, f32::max);
         tracing::info!(
             device = ?self.device,
             runner = index,
-            calls = calls.len(),
+            calls,
             largest,
             %bucket,
             generation = batch.kernels,

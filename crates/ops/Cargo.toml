@@ -21,6 +21,8 @@ tensor.workspace = true
 # The operator names and phases the kernel library keys its generations by.
 proto.workspace = true
 thiserror.workspace = true
+# The line an update's comparison logs for each call it compared (`comparison`).
+tracing.workspace = true
 # A host value's BF16 and F16 bytes, rounded as the tensor library's element types round.
 half.workspace = true
 # The layout of each call structure a native package receives (`abi::Layout`), derived from the

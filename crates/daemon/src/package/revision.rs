@@ -5,8 +5,8 @@
 //! ```text
 //! <state>/
 //!   revisions/
-//!     41/  source/  revision.toml
-//!     42/  source/  revision.toml
+//!     41/  source/  module_keys  revision.toml
+//!     42/  source/  module_keys  revision.toml
 //!   current -> revisions/41
 //! ```
 //!
@@ -14,6 +14,14 @@
 //! `revision.toml` records where it was read from (its address, the commit, the digest of what
 //! its module is built from), the checkpoint's revision, the version of `uniserve`, who
 //! submitted it, which options changed and how each took effect, and how the change ended.
+//!
+//! `module_keys` records the key of every compiled module the revision's engines loaded
+//! (`compile::Key`, one per line, ascending; `specs/design.md` §7). A revision begins with the
+//! keys of the current one, whose modules its engines start out holding, and each key an engine
+//! reports while the revision is the newest ([`record_module_keys`]) is added. Every engine
+//! started for the revision, a relaunch, a standby, an epoch's target, a node's restart, is
+//! launched with the record ([`recorded_module_keys`]) and finds those modules in the compile
+//! cache by their keys, compiling none of them.
 //!
 //! A change writes its revision's directory, synced, before it converges ([`Revisions::begin`]);
 //! once it converged, `current` is replaced by a link to it in one rename
@@ -27,7 +35,7 @@
 //! (`$XDG_STATE_HOME`, else `~/.local/state`), never the runtime directory, which ends with the
 //! user's session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
@@ -43,6 +51,9 @@ const RECORD: &str = "revision.toml";
 
 /// The directory of a revision that holds the root package's files.
 const SOURCE: &str = "source";
+
+/// The file of a revision that records the key of every compiled module its engines loaded.
+const MODULE_KEYS: &str = "module_keys";
 
 /// The link to the revision that serves.
 const CURRENT: &str = "current";
@@ -163,6 +174,20 @@ impl Revisions {
             root,
             trace: OnceLock::new(),
         })
+    }
+
+    /// The state directory of `deployment` on this node, when it holds revisions; it is not
+    /// created.
+    ///
+    /// # Errors
+    ///
+    /// Fails when neither variable names the user's state directory.
+    fn existing(deployment: &str) -> anyhow::Result<Option<Self>> {
+        let root = directory(deployment)?;
+        Ok(root.join(REVISIONS).is_dir().then(|| Self {
+            root,
+            trace: OnceLock::new(),
+        }))
     }
 
     /// Records every change of the revisions from now on in `trace`, starting with the
@@ -378,6 +403,13 @@ impl Revisions {
                 .with_context(|| format!("removing {}", temporary.display()))?;
         }
         package.write(&temporary.join(SOURCE))?;
+        // The revision's engines start out holding the current revision's modules.
+        if let Some(current) = self.current()? {
+            let keys = self.module_keys(current)?;
+            if !keys.is_empty() {
+                write_synced(&temporary.join(MODULE_KEYS), lines(&keys).as_bytes())?;
+            }
+        }
         write_synced(
             &temporary.join(RECORD),
             toml::to_string_pretty(&record)
@@ -390,6 +422,64 @@ impl Revisions {
         sync_directory(&self.root.join(REVISIONS))?;
         self.traced(serde_json::json!({"k": "begin", "rev": number}));
         Ok(number)
+    }
+
+    /// The keys revision `number` records of the compiled modules its engines loaded, ascending;
+    /// none when it records no file of them.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file exists but cannot be read.
+    pub fn module_keys(&self, number: u64) -> anyhow::Result<BTreeSet<String>> {
+        let path = self.path(number).join(MODULE_KEYS);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+            Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// The revision a running engine belongs to: the newest one that converges, or the current
+    /// one when none converges; `None` before any revision.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the directory or a record cannot be read.
+    fn newest(&self) -> anyhow::Result<Option<u64>> {
+        let current = self.current()?;
+        for number in self.numbers()?.into_iter().rev() {
+            if Some(number) == current || self.record(number)?.result == Outcome::Converging {
+                return Ok(Some(number));
+            }
+        }
+        Ok(current)
+    }
+
+    /// Adds `keys` to the record of the newest revision ([`Self::newest`]), synced; nothing when
+    /// it records every one already.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the record cannot be read or written.
+    pub fn add_module_keys(&self, keys: &[String]) -> anyhow::Result<()> {
+        let Some(number) = self.newest()? else {
+            return Ok(());
+        };
+        let mut recorded = self.module_keys(number)?;
+        let before = recorded.len();
+        recorded.extend(keys.iter().cloned());
+        if recorded.len() == before {
+            return Ok(());
+        }
+        write_synced(
+            &self.path(number).join(MODULE_KEYS),
+            lines(&recorded).as_bytes(),
+        )
     }
 
     /// Records that the deployment converged to revision `number` after `seconds`, and makes it
@@ -477,6 +567,42 @@ impl Revisions {
         let text = toml::to_string_pretty(record).context("printing the revision's record")?;
         write_synced(&self.path(record.revision).join(RECORD), text.as_bytes())
     }
+}
+
+/// The keys `deployment`'s newest revision records of the compiled modules its engines loaded
+/// ([`Revisions::newest`]), ascending: what the daemon's engine control states in the launch of
+/// every engine it starts. Empty for a deployment with no revision on this node.
+///
+/// # Errors
+///
+/// Fails when the state directory or the record cannot be read.
+pub(crate) fn recorded_module_keys(deployment: &str) -> anyhow::Result<Vec<String>> {
+    let Some(revisions) = Revisions::existing(deployment)? else {
+        return Ok(Vec::new());
+    };
+    Ok(match revisions.newest()? {
+        Some(number) => revisions.module_keys(number)?.into_iter().collect(),
+        None => Vec::new(),
+    })
+}
+
+/// Adds `keys`, which an engine of `deployment` reported loading, to the record of its newest
+/// revision ([`Revisions::add_module_keys`]); nothing for a deployment with no revision on this
+/// node.
+///
+/// # Errors
+///
+/// Fails when the state directory or the record cannot be read or written.
+pub(crate) fn record_module_keys(deployment: &str, keys: &[String]) -> anyhow::Result<()> {
+    match Revisions::existing(deployment)? {
+        Some(revisions) => revisions.add_module_keys(keys),
+        None => Ok(()),
+    }
+}
+
+/// `keys`, one per line.
+fn lines<'a>(keys: impl IntoIterator<Item = &'a String>) -> String {
+    keys.into_iter().map(|key| format!("{key}\n")).collect()
 }
 
 /// The value at the option path `path` of the configuration table `table`.
@@ -617,6 +743,53 @@ mod tests {
         revisions.abandon().unwrap();
         assert_eq!(revisions.current().unwrap(), Some(1));
         assert_eq!(revisions.record(2).unwrap().result, Outcome::Abandoned);
+    }
+
+    /// The keys an engine reports go to the newest revision, the one that converges; a revision
+    /// begins with the current one's keys, and a rolled-back one leaves the current one's record
+    /// as it was.
+    #[test]
+    fn a_revision_records_the_module_keys_its_engines_loaded() {
+        let state = tempfile::tempdir().unwrap();
+        let revisions = Revisions::open(state.path().to_owned()).unwrap();
+        let first = package("model = \"m\"\n");
+        let key = |digit: char| digit.to_string().repeat(64);
+
+        let one = revisions.begin(&first, "start", None, &[], false).unwrap();
+        revisions.add_module_keys(&[key('b'), key('a')]).unwrap();
+        revisions.converged(one, 0.1, KEPT).unwrap();
+        revisions.add_module_keys(&[key('a')]).unwrap();
+        assert_eq!(
+            revisions.module_keys(one).unwrap(),
+            BTreeSet::from([key('a'), key('b')])
+        );
+
+        let two = revisions
+            .begin(&first, "operator", Some(&first), &[], false)
+            .unwrap();
+        assert_eq!(
+            revisions.module_keys(two).unwrap(),
+            BTreeSet::from([key('a'), key('b')])
+        );
+        revisions.add_module_keys(&[key('c')]).unwrap();
+        revisions
+            .ended(two, Outcome::RolledBack, "refused".to_owned(), 0.1)
+            .unwrap();
+        assert_eq!(
+            revisions.module_keys(two).unwrap(),
+            BTreeSet::from([key('a'), key('b'), key('c')])
+        );
+        assert_eq!(
+            revisions.module_keys(one).unwrap(),
+            BTreeSet::from([key('a'), key('b')])
+        );
+
+        // With no revision converging, the current one is the newest.
+        revisions.add_module_keys(&[key('d')]).unwrap();
+        assert_eq!(
+            revisions.module_keys(one).unwrap(),
+            BTreeSet::from([key('a'), key('b'), key('d')])
+        );
     }
 
     /// Pruning keeps the newest revisions and the current one, however old.

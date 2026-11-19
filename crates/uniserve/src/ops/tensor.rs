@@ -145,6 +145,17 @@ impl Op for BroadcastAs {
             Arg::Output(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<BroadcastAsArgs<'a>> {
+        let [x, shape, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(BroadcastAsArgs {
+            x: x.read()?,
+            shape: shape.text()?,
+            out: out.output()?,
+        })
+    }
 }
 
 /// A tensor of zeros of the extents `shape` and the element type `dtype` on the device `like`
@@ -172,6 +183,16 @@ impl Op for Zeros {
             Arg::Integer(arguments.dtype),
             Arg::Output(arguments.out),
         ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<crate::compute::Arg<'a>>) -> crate::Result<ZerosArgs<'a>> {
+        let [like, shape, dtype, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(ZerosArgs {
+            like: like.read()?,
+            shape: shape.text()?,
+            dtype: dtype.integer()?,
+            out: out.output()?,
+        })
     }
 }
 
@@ -205,6 +226,17 @@ impl Op for Permute {
             Arg::Text(arguments.dims),
             Arg::Output(arguments.out),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<PermuteArgs<'a>> {
+        let [x, dims, out] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(PermuteArgs {
+            x: x.read()?,
+            dims: dims.text()?,
+            out: out.output()?,
+        })
     }
 }
 

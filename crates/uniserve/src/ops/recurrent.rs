@@ -45,6 +45,22 @@ impl Op for CausalConv1d {
             Arg::Write(arguments.out),
         ]
     }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<CausalConv1dArgs<'a>> {
+        let [x, weight, silu, past, present, layer, out] =
+            crate::ops::listed(Self::NAME, arguments)?;
+        Ok(CausalConv1dArgs {
+            x: x.read()?,
+            weight: weight.read()?,
+            silu: silu.integer()? != 0,
+            past: past.read()?,
+            present: present.write()?,
+            layer: layer.integer()?,
+            out: out.write()?,
+        })
+    }
 }
 
 /// The gated delta rule over `query` and `key`, `[tokens, key_heads, key_dim]`, and `value`,
@@ -98,5 +114,36 @@ impl Op for GatedDeltaRule {
             Arg::Integer(arguments.layer),
             Arg::Write(arguments.out),
         ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<crate::compute::Arg<'a>>,
+    ) -> crate::Result<GatedDeltaRuleArgs<'a>> {
+        let [
+            query,
+            key,
+            value,
+            a,
+            b,
+            a_log,
+            dt_bias,
+            past,
+            present,
+            layer,
+            out,
+        ] = crate::ops::listed(Self::NAME, arguments)?;
+        Ok(GatedDeltaRuleArgs {
+            query: query.read()?,
+            key: key.read()?,
+            value: value.read()?,
+            a: a.read()?,
+            b: b.read()?,
+            a_log: a_log.read()?,
+            dt_bias: dt_bias.read()?,
+            past: past.read()?,
+            present: present.write()?,
+            layer: layer.integer()?,
+            out: out.write()?,
+        })
     }
 }

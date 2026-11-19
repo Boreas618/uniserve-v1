@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Weak;
 
 use nn::family::{ExpertOrder, ExpertShape, StateField, StateRows};
 use nn::functional::{self as f, Activation, StateAxes, WeightOrder};
@@ -68,6 +69,10 @@ pub(crate) enum Slot {
 /// kernel is.
 pub(crate) type Select<'a> = dyn FnMut(&Tensor) -> nn::Result<Tensor> + 'a;
 
+/// The method of the `Kernel` interface that launches a kernel of a module on an argument list
+/// (`uniserve::ops::Op::from_arguments`).
+const LAUNCH_ARGUMENTS: u32 = 1;
+
 /// The base's side of a model's instance on a rank.
 pub(crate) struct TensorHost {
     pub(crate) tensors: Handles<Slot>,
@@ -109,9 +114,13 @@ pub(crate) struct TensorHost {
     /// The modules the package's kernels asked for (`Host::module`), by the handle each was
     /// answered with: a launch names one of them.
     modules: Vec<ops::compute::Module>,
-    /// The tensors a compared call writes, held while the candidate writes their twins through
-    /// the same handles (`Host::lend`).
+    /// The tensors a compared call writes, held while the candidate writes their shadow outputs
+    /// through the same handles (`Host::lend`).
     lent: Vec<(u32, Tensor)>,
+    /// The instance of the model this host's model is prepared to replace, while an update
+    /// prepares it ([`super::replaces`]): a compared call's reference is that instance's kernel
+    /// where its module registers one covering the call (`Host::compare`).
+    pub(crate) replaced: Weak<super::Loaded>,
     /// The present half of the context of rows lent to the call in progress, and the tensor a
     /// copy kept in it ([`TensorHost::lend_rows`]).
     rows: Option<(u32, Option<u32>)>,
@@ -238,6 +247,7 @@ impl TensorHost {
             overwritten: Vec::new(),
             modules: Vec::new(),
             lent: Vec::new(),
+            replaced: Weak::new(),
             rows: None,
             bracketed: Vec::new(),
             entered: Vec::new(),
@@ -677,6 +687,79 @@ impl TensorHost {
             Some(Slot::Declared { .. }) => Err(format!("output {handle} was never written")),
             None => Err(format!("no tensor is named {handle}")),
         }
+    }
+
+    /// Computes the call at `key` on `arguments` with the kernel the module of the replaced
+    /// model's instance registers at the longest path covering the key (`Kernel`'s
+    /// `launch_arguments`): each tensor is lent into that instance's handles for the call, and a
+    /// tensor it wrote is taken back at its own handle, a declared tensor the kernel made the
+    /// storage of included. Returns whether such a kernel computed the call: `false` while no
+    /// model is replaced, or its module registers no kernel covering the key.
+    ///
+    /// # Errors
+    ///
+    /// The replaced instance's refusal or its kernel's failure, a handle that names no tensor, or
+    /// a kernel that made tensors.
+    fn launch_replaced(&mut self, key: &str, arguments: &[Argument]) -> Result<bool, String> {
+        let Some(replaced) = self.replaced.upgrade() else {
+            return Ok(false);
+        };
+        let mut loaded = service::lock(&replaced);
+        let instance = &mut loaded.0;
+        if instance.table().resolve("Kernel", key).is_none() {
+            return Ok(false);
+        }
+
+        // Each tensor of the call, lent there: its handle here, its handle there, and whether
+        // the call writes it.
+        let host = instance.host_mut();
+        let mut lent = Vec::new();
+        let mut listed = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            listed.push(match argument {
+                Argument::Read(handle) | Argument::Write(handle) => {
+                    let slot = self
+                        .tensors
+                        .get(*handle)
+                        .cloned()
+                        .ok_or_else(|| format!("no tensor is named {handle}"))?;
+                    let there = host.tensors.lend(slot);
+                    let written = matches!(argument, Argument::Write(_));
+                    lent.push((*handle, there, written));
+                    if written {
+                        Argument::Write(there)
+                    } else {
+                        Argument::Read(there)
+                    }
+                }
+                other => other.clone(),
+            });
+        }
+
+        self.launched += 1;
+        let made = instance.call::<_, Vec<u32>>("Kernel", key, LAUNCH_ARGUMENTS, &listed);
+
+        let host = instance.host_mut();
+        for (handle, there, written) in lent {
+            let slot = host.tensors.take(there);
+            if written && let Some(slot) = slot {
+                self.tensors
+                    .rebind(handle, slot)
+                    .ok_or_else(|| format!("no tensor is named {handle}"))?;
+            }
+        }
+        let made =
+            made.map_err(|error| format!("{key}, as the replaced module computes it: {error}"))?;
+        if !made.is_empty() {
+            for handle in made {
+                host.tensors.take(handle);
+            }
+            return Err(format!(
+                "{key}, as the replaced module computes it, made tensors, which a comparison of \
+                 its two sides cannot lend"
+            ));
+        }
+        Ok(true)
     }
 
     /// The base's kernel at `key` on `arguments`.
@@ -1508,18 +1591,19 @@ impl Host for TensorHost {
         self.launch(key, arguments)
     }
 
-    fn entered(&mut self, _key: &str, _path: &str) {
+    fn begin_call(&mut self, _key: &str, _path: &str) {
         ops::begin_call();
     }
 
     /// A launch table names a module's kernel by the path it is registered at and the identity
     /// [`ops::PACKAGE`]: the modules its launch reached are the ones a generation loads for it.
-    fn exited(&mut self, _key: &str, path: &str) {
+    fn end_call(&mut self, _key: &str, path: &str) {
         ops::end_call(path, ops::PACKAGE);
     }
 
     fn compares(&mut self, key: &str) -> bool {
-        ops::comparison::current().is_some_and(|(comparison, _)| comparison.compares(key))
+        ops::comparison::current()
+            .is_some_and(|(comparison, _)| ops::comparison::lock(&comparison).compares(key))
     }
 
     fn lend(&mut self, written: &[u32]) -> Result<(), String> {
@@ -1534,13 +1618,13 @@ impl Host for TensorHost {
             .map(ops::operand)
             .collect::<ops::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
-        let twins = comparison
+        let outputs = ops::comparison::lock(&comparison)
             .lend(&operands, &stream)
             .map_err(|error| error.to_string())?;
 
-        for ((&handle, tensor), twin) in written.iter().zip(tensors).zip(twins) {
+        for ((&handle, tensor), output) in written.iter().zip(tensors).zip(outputs) {
             let lent = ops::retained(
-                twin.ptr.address(),
+                output.ptr.address(),
                 tensor.dims(),
                 tensor.dtype(),
                 tensor.device(),
@@ -1560,9 +1644,24 @@ impl Host for TensorHost {
         Ok(())
     }
 
-    fn compare(&mut self, key: &str, written: &[u32]) -> Result<(), String> {
+    fn compare(
+        &mut self,
+        key: &str,
+        arguments: &[Argument],
+        written: &[u32],
+    ) -> Result<(), String> {
         let (comparison, stream) = ops::comparison::current()
             .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
+
+        // The reference: the replaced model's module's kernel where it registers one covering
+        // the key, the base's otherwise.
+        let reference = if self.launch_replaced(key, arguments)? {
+            "module"
+        } else {
+            self.launch(key, arguments)?;
+            "base"
+        };
+
         let references = written
             .iter()
             .map(|&handle| {
@@ -1570,8 +1669,8 @@ impl Host for TensorHost {
                     .and_then(|tensor| ops::operand(tensor).map_err(|error| error.to_string()))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        comparison
-            .compare(key, &references, &stream)
+        ops::comparison::lock(&comparison)
+            .compare(key, reference, &references, &stream)
             .map_err(|error| error.to_string())
     }
 

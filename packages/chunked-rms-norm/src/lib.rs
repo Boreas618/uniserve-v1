@@ -1,8 +1,9 @@
 //! `add_rms_norm` as a Triton program that traverses a row in fixed chunks (`add_rms_norm.py`).
 //!
 //! The built-in kernel loads a whole row into one program's registers, its tile the row rounded
-//! up to a power of two; this one holds a chunk of [`CHUNK`] elements whatever the row's width,
-//! and traverses the row twice: once to add the residual and sum the squares, once to normalize. A
+//! up to a power of two; this one holds a chunk of elements whatever the row's width, and traverses
+//! the row twice: once to add the residual and sum the squares, once to normalize. The chunk's
+//! width is the package's parameter, which the deployment states in its `register` call. A
 //! deployment that registers it replaces every `add_rms_norm` call of its model.
 
 use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
@@ -20,15 +21,25 @@ const SOURCE: Source = Source::Triton {
     kernel: "add_rms_norm",
 };
 
-/// The elements one program holds of a row at a time.
-pub const CHUNK: i64 = 1024;
-
 /// `add_rms_norm`, one program a row, the row traversed in chunks.
-pub struct ChunkedAddRmsNorm;
+pub struct Chunked {
+    /// The elements one program holds of a row at a time: a power of two, as a Triton block's
+    /// extent is.
+    pub chunk: usize,
+}
 
-/// Registers [`ChunkedAddRmsNorm`] for every call of `add_rms_norm`.
-pub fn register() {
-    register::kernel::<AddRmsNorm>("", ChunkedAddRmsNorm);
+/// Registers [`Chunked`] for every call of `add_rms_norm`, traversing a row in chunks of `chunk`
+/// elements.
+///
+/// # Panics
+///
+/// A chunk that is not a power of two, which no Triton program's block takes.
+pub fn register(chunk: usize) {
+    assert!(
+        chunk.is_power_of_two(),
+        "add_rms_norm traverses a row in chunks of a power of two elements, not {chunk}"
+    );
+    register::kernel::<AddRmsNorm>("", Chunked { chunk });
 }
 
 /// Triton's name of a pointer to elements of `dtype`. Every operand is a tensor the base
@@ -51,7 +62,7 @@ fn pointer(dtype: DType) -> Result<Value> {
     })
 }
 
-impl Kernel<AddRmsNorm> for ChunkedAddRmsNorm {
+impl Kernel<AddRmsNorm> for Chunked {
     fn launch(&self, arguments: AddRmsNormArgs<'_>) -> Result<()> {
         let AddRmsNormArgs {
             x,
@@ -100,7 +111,7 @@ impl Kernel<AddRmsNorm> for ChunkedAddRmsNorm {
                     aligned: false,
                 },
             ),
-            ("CHUNK", Value::Integer(CHUNK)),
+            ("CHUNK", Value::from(self.chunk)),
             ("CENTRED", Value::Bool(centred)),
             ("num_warps", Value::Integer(4)),
         ];

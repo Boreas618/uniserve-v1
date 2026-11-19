@@ -877,6 +877,10 @@ impl EngineControl {
             "a remote engine needs the deployment's network control address"
         );
 
+        // The engine finds the modules the deployment's revision records by their keys: a
+        // relaunch, a standby and a restarted node compile none of them.
+        let mut launch = launch.clone();
+        launch.module_keys = crate::package::revision::recorded_module_keys(&self.deployment)?;
         control.deliver(&process::Upstream {
             kind: Some(upstream::Kind::Request(process::Request {
                 id: 1,
@@ -888,7 +892,7 @@ impl EngineControl {
                     inherit,
                     // The node that starts the process runs it from its daemon's image and passes
                     // it the launch.
-                    launch: serde_json::to_vec(launch).context("encoding the launch file")?,
+                    launch: serde_json::to_vec(&launch).context("encoding the launch file")?,
                 })),
             })),
         })?;

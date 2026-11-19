@@ -412,6 +412,8 @@ fn an_engine_started_on_the_meta_device_serves_and_shuts_down() {
             kind: Some(report::Kind::Serving(proto::process::Serving {
                 launch_generation: launch.engine,
                 generation: 1,
+                // A meta engine loads no compiled module.
+                module_keys: Vec::new(),
             })),
         }))
     );

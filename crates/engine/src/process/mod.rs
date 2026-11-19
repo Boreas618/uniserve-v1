@@ -1137,6 +1137,9 @@ impl MainProcess {
                     proto::process::Prepared {
                         generation,
                         uncompared,
+                        // The generation's modules are loaded: the daemon adds every key to
+                        // the record of the revision that converges.
+                        module_keys: crate::modules::kernels::loaded_keys(),
                     },
                 )));
             }
@@ -2089,9 +2092,12 @@ fn device_bytes(devices: &[wire::DeviceBytes]) -> Result<BTreeMap<[u8; 16], u64>
 }
 
 /// The functions a generation of the graph options `stated` changes against the serving ones,
-/// `serving`: the paths the kernels of its deployment module are registered at that the serving
-/// module registers no kernel at, whose calls the serving side computes with the base's own; and
-/// the deployment's tolerance of their difference (`worker_config.compare_tolerance`).
+/// `serving`: when the deployment module changed, every path either module registers a kernel at.
+/// A path the new module registers is computed by its kernel and compared with what the serving
+/// side computes the call with (the serving module's kernel covering the call, else the base's);
+/// a path only the serving module registers is computed by the base's kernel on the new side and
+/// compared with the serving module's. The second value is the deployment's tolerance of their
+/// difference (`worker_config.compare_tolerance`).
 ///
 /// # Errors
 ///
@@ -2104,10 +2110,11 @@ fn compared(
     if serving.package == stated.package {
         return Ok((Vec::new(), 0.0));
     }
-    let held =
-        crate::package::kernels(serving.package.as_ref()).map_err(|error| error.to_string())?;
-    let next =
-        crate::package::kernels(stated.package.as_ref()).map_err(|error| error.to_string())?;
-    let changed = next.difference(&held).cloned().collect();
-    Ok((changed, config.worker.compare_tolerance))
+    let paths = |package| crate::package::kernels(package).map_err(|error| error.to_string());
+    let mut changed = paths(stated.package.as_ref())?;
+    changed.extend(paths(serving.package.as_ref())?);
+    Ok((
+        changed.into_iter().collect(),
+        config.worker.compare_tolerance,
+    ))
 }
