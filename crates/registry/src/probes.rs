@@ -126,3 +126,337 @@ impl Probes {
         first
     }
 }
+
+/// What the base knows of a request when a span closes: every field a probe reads through
+/// `uniserve::request::Request`. Instants are nanoseconds since the UNIX epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Record {
+    pub id: u64,
+    pub priority: i32,
+    pub arrived_at: u64,
+    pub admitted_at: u64,
+    pub emitted_at: u64,
+    pub prompt: u32,
+    pub generated: u32,
+    pub pending: u32,
+}
+
+impl Record {
+    /// The value of the field `field` (`uniserve::base::RequestField`'s order).
+    fn field(&self, field: u32) -> u64 {
+        match field {
+            0 => self.priority as i64 as u64,
+            1 => self.arrived_at,
+            2 => self.emitted_at,
+            3 => u64::from(self.generated),
+            4 => u64::from(self.pending),
+            5 => u64::from(self.prompt),
+            6 => self.admitted_at,
+            _ => 0,
+        }
+    }
+}
+
+/// One call of an attached function with everything its probes may read: the span's times and
+/// step, the arguments the function saw, and the request records they name.
+#[derive(Debug)]
+pub struct Closed {
+    pub function: Function,
+    /// When the call entered and returned, nanoseconds since the UNIX epoch.
+    pub start: u64,
+    pub end: u64,
+    pub step: u64,
+    /// The request the function was called with (`Handler::respond`'s).
+    pub request: Option<u64>,
+    /// The queue (`Schedule::pick`'s) and the batch (`Runner::run`'s, a kernel's).
+    pub queue: Option<uniserve::schedule::Queue>,
+    pub batch: Option<uniserve::schedule::Batch>,
+    /// The record of every request the span names, by id.
+    pub records: Vec<Record>,
+    /// The tokens the call chose (`Model::forward`'s).
+    pub tokens: Vec<u32>,
+    /// What the function's `range_marker` kernel wrote.
+    pub record: Vec<u8>,
+    /// The same call computed by the other side of an update.
+    pub reference: Option<Box<Closed>>,
+}
+
+impl Closed {
+    /// A call of `function` from `start` to `end` in step `step`, with no argument stated.
+    pub fn new(function: Function, start: u64, end: u64, step: u64) -> Self {
+        Self {
+            function,
+            start,
+            end,
+            step,
+            request: None,
+            queue: None,
+            batch: None,
+            records: Vec::new(),
+            tokens: Vec::new(),
+            record: Vec::new(),
+            reference: None,
+        }
+    }
+
+    /// The span message a probe receives, numbered `id`.
+    fn span(&self, id: u64) -> Span {
+        use uniserve::time::Instant;
+
+        Span::new(
+            id,
+            Instant::from_nanos(self.start),
+            Instant::from_nanos(self.end),
+            self.step,
+        )
+    }
+}
+
+/// The kinds of metric a probe writes, in `uniserve::base::MetricKind`'s order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Kind {
+    Counter,
+    Gauge,
+    Histogram,
+}
+
+/// One value a probe wrote: a counter's increase, a gauge's reading or a histogram's
+/// observation, under the metric's name and labels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sample {
+    pub kind: Kind,
+    pub name: String,
+    pub labels: Vec<(String, String)>,
+    pub value: f64,
+}
+
+/// The base's time series as a probe's instance reads them (`uniserve::stats::stats`): the
+/// store of the process the probes run in.
+pub trait Series: Send + 'static {
+    /// The `quantile` of the series `name` over its last `window`.
+    fn quantile(&self, name: &str, window: std::time::Duration, quantile: f64) -> f64;
+
+    /// The increase per second of the counter `name` over its last `window`.
+    fn rate(&self, name: &str, window: std::time::Duration) -> f64;
+}
+
+/// A process whose probes read no series: every reading is not a number.
+pub struct Unread;
+
+impl Series for Unread {
+    fn quantile(&self, _name: &str, _window: std::time::Duration, _quantile: f64) -> f64 {
+        f64::NAN
+    }
+
+    fn rate(&self, _name: &str, _window: std::time::Duration) -> f64 {
+        f64::NAN
+    }
+}
+
+/// The base's side of a probe's instance: the span it closes, the series it reads, and the
+/// metrics the probes wrote since the embedder last took them.
+pub struct Observer {
+    closing: Option<std::sync::Arc<Closed>>,
+    samples: Vec<Sample>,
+    /// The series a probe named, by their handle less one.
+    names: Vec<String>,
+    series: Box<dyn Series>,
+}
+
+impl Observer {
+    fn new(series: Box<dyn Series>) -> Self {
+        Self {
+            closing: None,
+            samples: Vec::new(),
+            names: Vec::new(),
+            series,
+        }
+    }
+
+    /// The span `span` numbers: `1` the one closing, `2` its reference.
+    fn closed(&self, span: u64) -> Option<&Closed> {
+        let closing = self.closing.as_deref()?;
+        match span {
+            1 => Some(closing),
+            2 => closing.reference.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn name(&self, series: u32) -> Option<&str> {
+        self.names
+            .get(series.checked_sub(1)? as usize)
+            .map(String::as_str)
+    }
+}
+
+impl Host for Observer {
+    fn span_field(&mut self, span: u64, field: u32) -> Vec<u8> {
+        let Some(closed) = self.closed(span) else {
+            return Vec::new();
+        };
+        let encode = |value: &dyn erased::Message| value.encode();
+
+        match field {
+            0 => encode(&closed.function),
+            1 => closed
+                .request
+                .map(|id| id.to_le_bytes().to_vec())
+                .unwrap_or_default(),
+            2 => closed
+                .tokens
+                .iter()
+                .flat_map(|token| token.to_le_bytes())
+                .collect(),
+            3 => closed.record.clone(),
+            4 => match (span, &closed.reference) {
+                (1, Some(reference)) => encode(&reference.span(2)),
+                _ => Vec::new(),
+            },
+            5 => closed.queue.as_ref().map(|q| encode(q)).unwrap_or_default(),
+            6 => closed.batch.as_ref().map(|b| encode(b)).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn request_field(&mut self, request: u64, field: u32) -> u64 {
+        let record = self.closing.as_deref().and_then(|closing| {
+            closing
+                .records
+                .iter()
+                .chain(
+                    closing
+                        .reference
+                        .iter()
+                        .flat_map(|reference| &reference.records),
+                )
+                .find(|record| record.id == request)
+        });
+        record.map_or(0, |record| record.field(field))
+    }
+
+    fn series(&mut self, name: &str) -> u32 {
+        if let Some(index) = self.names.iter().position(|known| known == name) {
+            return index as u32 + 1;
+        }
+        self.names.push(name.to_owned());
+        self.names.len() as u32
+    }
+
+    fn series_quantile(&mut self, series: u32, window_ns: u64, quantile: f64) -> f64 {
+        let window = std::time::Duration::from_nanos(window_ns);
+        self.name(series).map_or(f64::NAN, |name| {
+            self.series.quantile(name, window, quantile)
+        })
+    }
+
+    fn series_rate(&mut self, series: u32, window_ns: u64) -> f64 {
+        let window = std::time::Duration::from_nanos(window_ns);
+        self.name(series)
+            .map_or(f64::NAN, |name| self.series.rate(name, window))
+    }
+
+    fn metric(&mut self, kind: u32, message: &[u8], value: f64) {
+        let kind = match kind {
+            0 => Kind::Counter,
+            1 => Kind::Gauge,
+            _ => Kind::Histogram,
+        };
+        // A message that is no metric's name and labels is the package's fault; the value is
+        // dropped, as a write the base cannot place.
+        if let Ok((name, labels)) =
+            uniserve::abi::decode::<(String, Vec<(String, String)>)>(message)
+        {
+            self.samples.push(Sample {
+                kind,
+                name,
+                labels,
+                value,
+            });
+        }
+    }
+}
+
+/// The messages a span's fields are.
+mod erased {
+    pub(super) trait Message {
+        fn encode(&self) -> Vec<u8>;
+    }
+
+    impl<T: serde::Serialize> Message for T {
+        fn encode(&self) -> Vec<u8> {
+            uniserve::abi::encode(self).unwrap_or_default()
+        }
+    }
+}
+
+/// The probes of one process: the built-in ones and the deployment module's, in an instance of
+/// their own, attached to the functions the process calls.
+///
+/// A process closes its spans on the thread that holds its runtime, off the path of the calls
+/// it observes: the embedder records a [`Closed`] where the call returns and hands it here.
+pub struct Runtime {
+    registry: Registry<Observer>,
+    probes: Probes,
+}
+
+impl Runtime {
+    /// The probes of `builtins` and of `module`, attached to `functions`, reading series from
+    /// what `series` makes.
+    ///
+    /// # Errors
+    ///
+    /// What loading the module or a probe's `enabled` fails with.
+    pub fn new(
+        builtins: &[crate::Builtin],
+        module: Option<&crate::Module>,
+        functions: &[Function],
+        mut series: impl FnMut() -> Box<dyn Series>,
+        budget: crate::Budget,
+    ) -> Result<Self> {
+        let mut registry = Registry::new(builtins, module, || Observer::new(series()), budget)?;
+        let probes = Probes::attach(&mut registry, functions)?;
+
+        Ok(Self { registry, probes })
+    }
+
+    /// The functions the probes attached to.
+    pub fn probes(&self) -> &Probes {
+        &self.probes
+    }
+
+    /// Hands `closed` to every probe attached to its function.
+    ///
+    /// # Errors
+    ///
+    /// The first failure of a probe ([`Probes::close`]).
+    pub fn close(&mut self, closed: Closed) -> Result<()> {
+        if !self.probes.attached(closed.function.name()) {
+            return Ok(());
+        }
+        let function = closed.function.name().to_owned();
+        let span = closed.span(1);
+        let closed = std::sync::Arc::new(closed);
+
+        self.registry.host_mut().closing = Some(std::sync::Arc::clone(&closed));
+        if let Some(module) = self.registry.module() {
+            module.host_mut().closing = Some(closed);
+        }
+        let result = self.probes.close(&mut self.registry, &function, &span);
+
+        self.registry.host_mut().closing = None;
+        if let Some(module) = self.registry.module() {
+            module.host_mut().closing = None;
+        }
+        result
+    }
+
+    /// The metrics the probes wrote since the last call, in the order written.
+    pub fn take(&mut self) -> Vec<Sample> {
+        let mut samples = std::mem::take(&mut self.registry.host_mut().samples);
+        if let Some(module) = self.registry.module() {
+            samples.append(&mut module.host_mut().samples);
+        }
+        samples
+    }
+}
