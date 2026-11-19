@@ -493,7 +493,10 @@ impl Request {
 
     /// Whether a token that [`Request::check_stop`] judged `stop` is sent to the daemon
     /// (`S/output.rs:862-893`): every token that continues the request; a stop token only with
-    /// `include_stop_token`; any other token that ends it unless it is one of `eos`.
+    /// `include_stop_token`; the end-of-sequence token that ends it as `Eos` never; any other
+    /// token that ends it always. An end-of-sequence id that reaches the token limit, as under
+    /// `ignore_eos`, is a generated token like any other: it is counted in the request's usage,
+    /// so it is sent with its logprobs, whatever text it decodes to.
     pub(crate) fn publishes(
         &self,
         token: u32,
@@ -505,7 +508,8 @@ impl Request {
             Some((_, Some(StopReason::Token(_)))) => self
                 .generation()
                 .is_some_and(|request| request.include_stop_token),
-            Some(_) => !eos.contains(&token),
+            Some((FinishReason::Eos, _)) => !eos.contains(&token),
+            Some(_) => true,
         }
     }
 
@@ -1236,7 +1240,7 @@ mod tests {
         assert!(request.publishes(5, None, &[EOS]));
         assert!(!request.publishes(9, stop.as_ref(), &[EOS]));
         assert!(request.publishes(5, limit.as_ref(), &[EOS]));
-        assert!(!request.publishes(EOS, limit.as_ref(), &[EOS]));
+        assert!(request.publishes(EOS, limit.as_ref(), &[EOS]));
         assert!(!request.publishes(EOS, Some(&(FinishReason::Eos, None)), &[EOS]));
 
         let mut input = tokens(&[1], 4);
