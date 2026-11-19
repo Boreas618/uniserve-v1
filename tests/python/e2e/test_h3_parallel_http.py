@@ -480,7 +480,7 @@ def test_replicas_on_two_hosts_serve_complete_media(
     many concurrent requests as the deployment admits reach both hosts'
     replicas, and each answer is complete media.
     """
-    # Two resident requests on each host's replica. One five-second duration
+    # Two running requests on each host's replica. One five-second duration
     # and one text capacity keep the startup capture small.
     max_running_requests = 4
     payloads = [
@@ -558,7 +558,7 @@ def test_video_jobs_retain_content_and_cancel_active_work(
                     "max_model_len": 1024,
                     "video_config": {"text_capacities": [1024]},
                     # Full-duration decoder graphs beside BF16 weights and
-                    # two resident request slots need more than the default
+                    # two running request slots need more than the default
                     # share.
                     "mem_fraction_static": 0.92,
                 },
@@ -672,7 +672,7 @@ def test_video_jobs_retain_content_and_cancel_active_work(
                 tolerance=media.BF16_COMPOSITION,
             )
 
-        # Cancel more requests than the two resident slots, including a
+        # Cancel more requests than the two running slots, including a
         # genuinely active job.
         for seed in range(3):
             active = api.post(

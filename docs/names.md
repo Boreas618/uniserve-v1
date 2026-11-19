@@ -17,3 +17,4 @@ A documented option, metric, wire or API name that changed is listed here beside
 | `daemon::package::revision::Outcome` | `daemon::package::revision::Status` | the daemon's API |
 | `engine::worker::completion::Outcome` | `engine::worker::completion::Status` | the engine's API |
 | `service::Handed` | `service::SocketHandoff` | the service library's API |
+| `platform::Budget::book` | `platform::Budget::reserve` | the platform library's API |

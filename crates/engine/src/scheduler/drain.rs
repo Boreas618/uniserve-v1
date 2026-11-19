@@ -1,5 +1,5 @@
 //! Leaving the engine (`specs/scheduler-design.md` §3.8): a drain admits nothing, ends every
-//! queued request as migratable at once, lets the running ones end by themselves until its
+//! waiting request as migratable at once, lets the running ones end by themselves until its
 //! deadline and ends the rest as migratable then, a video request at a step boundary. A drain to
 //! an epoch of another layout also gives the device memory back as requests end, by `Resize`.
 //!
@@ -47,7 +47,7 @@ impl Scheduler {
         self.drain_due(Instant::now());
     }
 
-    /// A drain's work at every pass of the loop: every queued request leaves as migratable, a
+    /// A drain's work at every pass of the loop: every waiting request leaves as migratable, a
     /// request that arrived since the drain began included; once the deadline has passed every
     /// running request does too, but a video request whose denoising is fully scheduled, which
     /// runs to its end; and with `shrink` the device regions give back what came free.
@@ -219,7 +219,7 @@ mod tests {
             .collect()
     }
 
-    /// A queued request leaves at once, one that arrives during the drain at the next pass, and a
+    /// A waiting request leaves at once, one that arrives during the drain at the next pass, and a
     /// running one at the deadline.
     #[test]
     fn a_drain_ends_queued_requests_at_once_and_running_ones_at_its_deadline() {

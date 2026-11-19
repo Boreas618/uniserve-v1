@@ -30,8 +30,8 @@ pub(super) fn tier_refusal(
         .find(|size| *size != 0 && *size > longest)?;
     Some(format!(
         "cuda_graph_config.prefill_token_sizes states {stated}, above the {longest} that \
-         max_model_len admits: the bucket would be captured and never filled, and the catalogue a \
-         policy's token budget is checked against is the one capture keeps - so this rank would \
+         max_model_len admits: the bucket would be captured and never filled, and the buckets a \
+         policy's token budget is checked against are the ones capture keeps - so this rank would \
          refuse a policy against a bound the deployment never named"
     ))
 }
@@ -71,11 +71,11 @@ mod tests {
             "a decode tier above the request bound was refused, which the live-update deployment \
              states deliberately"
         );
-        // And a zero in a stated catalogue is a size of nothing, not a refusal.
+        // And a zero in stated buckets is a size of nothing, not a refusal.
         assert_eq!(
             tier_refusal(None, 8, &[0, 4, 512], 512),
             None,
-            "a zero in a stated prefill catalogue was refused"
+            "a zero in stated prefill buckets was refused"
         );
     }
 }

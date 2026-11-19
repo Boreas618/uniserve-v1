@@ -542,7 +542,7 @@ pub(crate) fn start(
     room: Arc<dyn RoomAsk>,
 ) -> Result<Engine> {
     let family =
-        crate::process::catalogue::resolve(registry, Path::new(&launch.engine_config.model.model))?;
+        crate::process::family::resolve(registry, Path::new(&launch.engine_config.model.model))?;
     let model_runner = ModelRunner::of(launch, family)?;
     let meta = launch.engine_config.device.device == DeviceKind::Meta;
 

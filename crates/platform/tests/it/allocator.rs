@@ -1,6 +1,6 @@
 //! The device-storage allocator of design 4.1 against a real driver: pools as
 //! reserved ranges, blocks created and mapped on demand, freed blocks given
-//! out again, mappings booked against the device's budget before they are
+//! out again, mappings reserved against the device's budget before they are
 //! made, and blocks exported as POSIX descriptors.
 //!
 //! These tests need a CUDA device; they take the driver lock of `gpu.rs`, so
@@ -17,8 +17,8 @@ use platform::{
 
 use crate::gpu::{DEVICE, exclusive_driver, read};
 
-/// The budget the worker implements over the storage client's booking
-/// request (design 8): it records every total booked and refuses totals above
+/// The budget the worker implements over the storage client's reservation
+/// request (design 8): it records every total reserved and refuses totals above
 /// a limit the test can change.
 struct RecordingBudget {
     limit: AtomicU64,
@@ -37,16 +37,16 @@ impl RecordingBudget {
         self.limit.store(limit, Ordering::Relaxed);
     }
 
-    /// How many bookings the budget was asked for, whatever their pool.
-    fn bookings(&self) -> usize {
+    /// How many reservations the budget was asked for, whatever their pool.
+    fn reservations(&self) -> usize {
         self.totals
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
     }
 
-    /// The last total booked for `pool`, if the budget booked one.
-    fn booked(&self, pool: PoolKind) -> Option<u64> {
+    /// The last total reserved for `pool`, if the budget reserved one.
+    fn reserved(&self, pool: PoolKind) -> Option<u64> {
         self.totals
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -58,7 +58,7 @@ impl RecordingBudget {
 }
 
 impl Budget for RecordingBudget {
-    fn book(&self, device: DeviceId, pool: PoolKind, bytes: u64) -> platform::Result<()> {
+    fn reserve(&self, device: DeviceId, pool: PoolKind, bytes: u64) -> platform::Result<()> {
         if bytes > self.limit.load(Ordering::Relaxed) {
             return Err(Error::InvalidArgument(format!(
                 "the budget of {device} refuses {bytes} bytes for its {pool:?} pool"
@@ -72,12 +72,12 @@ impl Budget for RecordingBudget {
     }
 }
 
-/// An allocator that books against `budget`, which stands for the worker's
+/// An allocator that reserves against `budget`, which stands for the worker's
 /// budget over its storage client.
 fn with_budget(device: &platform::Device, budget: &Arc<RecordingBudget>) -> Allocator {
     let recording: Arc<RecordingBudget> = Arc::clone(budget);
-    let ledger: Arc<dyn Budget> = recording;
-    Allocator::new(device, &[], ledger).unwrap()
+    let quota: Arc<dyn Budget> = recording;
+    Allocator::new(device, &[], quota).unwrap()
 }
 
 #[test]
@@ -96,17 +96,20 @@ fn an_allocation_over_the_device_budget_fails_before_it_maps_anything() {
         "the budget's refusal reaches the caller unchanged, got {refused:?}"
     );
     assert_eq!(allocator.mapped_bytes(PoolKind::Scratch), 0);
-    assert_eq!(budget.booked(PoolKind::Scratch), None);
+    assert_eq!(budget.reserved(PoolKind::Scratch), None);
 
     // With room, the same allocation maps storage, and the pool's mapped bytes
-    // are exactly the total the budget was asked to book.
+    // are exactly the total the budget was asked to reserve.
     budget.set_limit(8 << 20);
     let buffer = allocator.allocate(PoolKind::Scratch, 1 << 20).unwrap();
     assert!(buffer.len() >= 1 << 20);
     assert_eq!(buffer.device(), DEVICE);
     assert_eq!(buffer.pool(), PoolKind::Scratch);
     assert_eq!(allocator.mapped_bytes(PoolKind::Scratch), buffer.len());
-    assert_eq!(budget.booked(PoolKind::Scratch), Some(buffer.len() as u64));
+    assert_eq!(
+        budget.reserved(PoolKind::Scratch),
+        Some(buffer.len() as u64)
+    );
 }
 
 #[test]
@@ -178,7 +181,7 @@ fn parts_lie_back_to_back_and_a_released_tail_leaves_the_budget() {
     }
     let mapped = 5 * part;
     assert_eq!(allocator.mapped_bytes(PoolKind::Resident), mapped);
-    assert_eq!(budget.booked(PoolKind::Resident), Some(mapped as u64));
+    assert_eq!(budget.reserved(PoolKind::Resident), Some(mapped as u64));
 
     // One write across the boundary of the first two parts reads back whole.
     let host = platform::PinnedBuffer::new(DEVICE, 32).unwrap();
@@ -192,7 +195,7 @@ fn parts_lie_back_to_back_and_a_released_tail_leaves_the_budget() {
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![0x6b; 32]);
 
-    // The last two parts are given back: the budget books what stays, and the first part keeps
+    // The last two parts are given back: the budget reserves what stays, and the first part keeps
     // its contents across a suspension and a restore.
     let mut parts = parts;
     for buffer in parts.split_off(2) {
@@ -200,7 +203,7 @@ fn parts_lie_back_to_back_and_a_released_tail_leaves_the_budget() {
     }
     let held = 3 * part;
     assert_eq!(allocator.mapped_bytes(PoolKind::Resident), held);
-    assert_eq!(budget.booked(PoolKind::Resident), Some(held as u64));
+    assert_eq!(budget.reserved(PoolKind::Resident), Some(held as u64));
 
     allocator.suspend().unwrap();
     allocator.restore().unwrap();
@@ -293,10 +296,10 @@ fn a_suspended_allocator_gives_its_budget_back_and_restores_its_blocks() {
     allocator.suspend().unwrap();
     assert_eq!(allocator.mapped_bytes(PoolKind::Scratch), 0);
     assert_eq!(allocator.mapped_bytes(PoolKind::Graph), 0);
-    assert_eq!(budget.booked(PoolKind::Scratch), Some(0));
-    assert_eq!(budget.booked(PoolKind::Graph), Some(0));
+    assert_eq!(budget.reserved(PoolKind::Scratch), Some(0));
+    assert_eq!(budget.reserved(PoolKind::Graph), Some(0));
 
-    // Restoring maps the storage again at the same addresses, books exactly
+    // Restoring maps the storage again at the same addresses, reserves exactly
     // what it maps, and brings every block's contents back.
     allocator.restore().unwrap();
     assert_eq!(first.address(), first_address, "addresses are restored");
@@ -305,11 +308,11 @@ fn a_suspended_allocator_gives_its_budget_back_and_restores_its_blocks() {
     assert_eq!(allocator.mapped_bytes(PoolKind::Scratch), scratch_bytes);
     assert_eq!(allocator.mapped_bytes(PoolKind::Graph), graph.len());
     assert_eq!(
-        budget.booked(PoolKind::Scratch),
+        budget.reserved(PoolKind::Scratch),
         Some(scratch_bytes as u64),
-        "the last total booked is exactly what the pool maps again"
+        "the last total reserved is exactly what the pool maps again"
     );
-    assert_eq!(budget.booked(PoolKind::Graph), Some(graph.len() as u64));
+    assert_eq!(budget.reserved(PoolKind::Graph), Some(graph.len() as u64));
 
     let host = platform::PinnedBuffer::new(DEVICE, 16).unwrap();
     // SAFETY: the block is mapped again and holds its saved contents; the host
@@ -378,7 +381,7 @@ fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
     let stream = device.stream().unwrap();
     let graph = allocator.allocate(PoolKind::Graph, 1 << 20).unwrap();
     let scratch = allocator.allocate(PoolKind::Scratch, 1 << 20).unwrap();
-    // The resident block is the large one: the budget books each pool's *own*
+    // The resident block is the large one: the budget reserves each pool's *own*
     // total, so an allowance that refuses one pool's restore has to sit between
     // that pool's total and the others'. Twice the graph block, after the
     // driver rounds both, is larger than the graph block on every device.
@@ -394,8 +397,8 @@ fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
     allocator.suspend().unwrap();
     assert_eq!(allocator.mapped_bytes(PoolKind::Resident), 0);
 
-    // The allowance shrinks to what the graph and scratch pools book, which is
-    // below what the resident pool books: a budget books one pool's total, not
+    // The allowance shrinks to what the graph and scratch pools reserve, which is
+    // below what the resident pool reserves: a budget reserves one pool's total, not
     // the sum over the three, so the refusal can only land on a pool whose own
     // total is over the allowance. Both figures come from the blocks the driver
     // actually gave out, because a block is rounded up to the device's
@@ -419,9 +422,9 @@ fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
             "{pool:?} stayed promoted after the failure"
         );
         assert_eq!(
-            budget.booked(pool),
+            budget.reserved(pool),
             Some(0),
-            "{pool:?} stayed booked after the failure"
+            "{pool:?} stayed reserved after the failure"
         );
     }
 
@@ -445,10 +448,10 @@ fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
 /// a graph captured over it before runs correctly after the restore; a freed
 /// block is given out again at its address.
 ///
-/// The bookings are part of the behaviour: mapping a block books the pool's
-/// total before the storage exists, a suspension books the pool down to
-/// nothing and the restore books it back, and giving out a freed block books
-/// nothing at all because it maps nothing. (That a refused booking leaves
+/// The reservations are part of the behaviour: mapping a block reserves the pool's
+/// total before the storage exists, a suspension reserves the pool down to
+/// nothing and the restore reserves it back, and giving out a freed block reserves
+/// nothing at all because it maps nothing. (That a refused reservation leaves
 /// nothing mapped is
 /// [`an_allocation_over_the_device_budget_fails_before_it_maps_anything`].)
 #[test]
@@ -466,9 +469,9 @@ fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
     let mapped = allocator.mapped_bytes(PoolKind::Graph);
     assert_eq!(mapped, first.len() + second.len());
     assert_eq!(
-        budget.booked(PoolKind::Graph),
+        budget.reserved(PoolKind::Graph),
         Some(mapped as u64),
-        "the pool books the storage it maps, and the booking carries the pool's total"
+        "the pool reserves the storage it maps, and the reservation carries the pool's total"
     );
     let stream = device.stream().unwrap();
     let host = PinnedBuffer::new(DEVICE, 256).unwrap();
@@ -494,7 +497,7 @@ fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
         "a suspended allocator gives out nothing"
     );
     assert_eq!(
-        budget.booked(PoolKind::Graph),
+        budget.reserved(PoolKind::Graph),
         Some(0),
         "a suspended pool maps nothing, so the budget must stop counting it: an over-count \
          would refuse an allocation that fits"
@@ -502,7 +505,7 @@ fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
     allocator.restore().unwrap();
     assert_eq!(allocator.mapped_bytes(PoolKind::Graph), mapped);
     assert_eq!(
-        budget.booked(PoolKind::Graph),
+        budget.reserved(PoolKind::Graph),
         Some(mapped as u64),
         "the storage counts again once the restore has mapped it"
     );
@@ -518,10 +521,10 @@ fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
     assert_eq!(read(&host), vec![9; 256]);
 
     drop(fill);
-    // The baseline for "books nothing new" is taken after the restore, because
-    // the suspension and the restore do book: the first books the pool down to
-    // nothing, the second books back what it maps.
-    let bookings = budget.bookings();
+    // The baseline for "reserves nothing new" is taken after the restore, because
+    // the suspension and the restore do reserve: the first reserves the pool down to
+    // nothing, the second reserves back what it maps.
+    let reservations = budget.reservations();
     let address = second.address();
     allocator.free(second);
     let again = allocator.allocate(PoolKind::Graph, 1 << 20).unwrap();
@@ -532,21 +535,21 @@ fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
     );
     assert_eq!(allocator.mapped_bytes(PoolKind::Graph), mapped);
     assert_eq!(
-        budget.bookings(),
-        bookings,
-        "giving out a freed block books nothing new"
+        budget.reservations(),
+        reservations,
+        "giving out a freed block reserves nothing new"
     );
 }
 
-/// The device's ledger behind several allocators of the same pool: it counts
+/// The device's quota behind several allocators of the same pool: it counts
 /// what they hold together, adding what each reports and releasing what each
 /// gives up.
-struct SharedLedger {
+struct SharedQuota {
     total: AtomicU64,
     limit: u64,
 }
 
-impl SharedLedger {
+impl SharedQuota {
     fn new(limit: u64) -> Arc<Self> {
         Arc::new(Self {
             total: AtomicU64::new(0),
@@ -562,7 +565,7 @@ impl SharedLedger {
         let held = self.total() + bytes;
         if held > self.limit {
             return Err(Error::InvalidArgument(format!(
-                "the device's ledger refuses {held} bytes of a {}-byte allowance",
+                "the device's quota refuses {held} bytes of a {}-byte allowance",
                 self.limit
             )));
         }
@@ -571,71 +574,69 @@ impl SharedLedger {
     }
 }
 
-/// One allocator's place in a [`SharedLedger`]: a booking carries that
+/// One allocator's place in a [`SharedQuota`]: a reservation carries that
 /// allocator's own pool total, so the adapter keeps the total it last reported
 /// and passes the difference on — the shape a device with several allocators of
 /// one pool needs (a rank's graph pools are several).
 struct Adapter {
-    ledger: Arc<SharedLedger>,
+    quota: Arc<SharedQuota>,
     last: Mutex<u64>,
 }
 
 impl Budget for Adapter {
-    fn book(&self, _device: DeviceId, _pool: PoolKind, bytes: u64) -> platform::Result<()> {
+    fn reserve(&self, _device: DeviceId, _pool: PoolKind, bytes: u64) -> platform::Result<()> {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         if bytes >= *last {
-            self.ledger.add(bytes - *last)?;
+            self.quota.add(bytes - *last)?;
         } else {
-            self.ledger
-                .total
-                .fetch_sub(*last - bytes, Ordering::Relaxed);
+            self.quota.total.fetch_sub(*last - bytes, Ordering::Relaxed);
         }
-        // The ledger moved before this adapter's total does, so a refusal leaves
+        // The quota moved before this adapter's total does, so a refusal leaves
         // both as they were.
         *last = bytes;
         Ok(())
     }
 }
 
-fn with_adapter(device: &platform::Device, ledger: &Arc<SharedLedger>) -> Allocator {
+fn with_adapter(device: &platform::Device, quota: &Arc<SharedQuota>) -> Allocator {
     let adapter = Arc::new(Adapter {
-        ledger: Arc::clone(ledger),
+        quota: Arc::clone(quota),
         last: Mutex::new(0),
     });
-    let booking: Arc<dyn Budget> = adapter;
-    Allocator::new(device, &[], booking).unwrap()
+    let reservation: Arc<dyn Budget> = adapter;
+    Allocator::new(device, &[], reservation).unwrap()
 }
 
 #[test]
 #[ignore = "requires a CUDA device"]
-fn several_allocators_of_one_pool_book_one_ledger_through_an_adapter() {
+fn several_allocators_of_one_pool_reserve_one_quota_through_an_adapter() {
     let _driver = exclusive_driver();
     let device = platform::Device::new(DEVICE).unwrap();
-    let ledger = SharedLedger::new(32 << 20);
-    let mut first = with_adapter(&device, &ledger);
-    let mut second = with_adapter(&device, &ledger);
+    let quota = SharedQuota::new(32 << 20);
+    let mut first = with_adapter(&device, &quota);
+    let mut second = with_adapter(&device, &quota);
     first.reserve(PoolKind::Graph, 8 << 20).unwrap();
     second.reserve(PoolKind::Graph, 8 << 20).unwrap();
 
-    // A booking carries the allocator's own pool total, not a device-wide one,
+    // A reservation carries the allocator's own pool total, not a device-wide one,
     // which is what lets an adapter tell the two apart.
     let one = first.allocate(PoolKind::Graph, 4096).unwrap();
     assert_eq!(first.mapped_bytes(PoolKind::Graph), one.len());
-    assert_eq!(ledger.total(), one.len() as u64);
+    assert_eq!(quota.total(), one.len() as u64);
     let two = second.allocate(PoolKind::Graph, 4096).unwrap();
     assert_eq!(second.mapped_bytes(PoolKind::Graph), two.len());
     assert_eq!(
-        ledger.total(),
+        quota.total(),
         one.len() as u64 + two.len() as u64,
-        "the ledger counts what both allocators hold"
+        "the quota counts what both allocators hold"
     );
 
-    // A suspension reports the pool down to nothing, and the ledger releases
+    // A suspension reports the pool down to nothing, and the quota releases
     // exactly that allocator's share; the restore puts it back.
     first.suspend().unwrap();
-    assert_eq!(ledger.total(), two.len() as u64);
+    assert_eq!(quota.total(), two.len() as u64);
     first.restore().unwrap();
-    assert_eq!(ledger.total(), one.len() as u64 + two.len() as u64);
+    assert_eq!(quota.total(), one.len() as u64 + two.len() as u64);
 }
 
 /// A buffer given out before a suspension still names its block afterwards: the

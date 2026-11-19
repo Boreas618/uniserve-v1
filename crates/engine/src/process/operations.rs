@@ -135,7 +135,7 @@ pub(crate) fn sleep(
     }
 
     // Every segment of every device region, the KV planes' and the state units', leaves its
-    // space's ledger before any rank releases it: a segment the ledger still held would be given
+    // space's quota before any rank releases it: a segment the quota still held would be given
     // to a region with no memory behind it.
     {
         let mut head = lock(head);

@@ -116,7 +116,7 @@ fn wake(wakers: Vec<Waker>) {
 
 /// A queued task as its pool holds it: the call that runs it, or cancels it when its argument
 /// says the pool was aborted.
-type Queued = Box<dyn FnOnce(bool) + Send>;
+type Task = Box<dyn FnOnce(bool) + Send>;
 
 struct PoolState {
     /// How many tasks the pool admits at once, running and queued together.
@@ -128,7 +128,7 @@ struct PoolState {
     /// The queued tasks are cancelled instead of run.
     aborted: bool,
     /// The queued tasks in submission order.
-    queue: VecDeque<Queued>,
+    queue: VecDeque<Task>,
 }
 
 /// A bounded pool of threads for one kind of blocking host work.

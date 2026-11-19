@@ -115,7 +115,7 @@ fn succeeded(submission: crate::worker::Result<Submission>) {
 pub(crate) fn loaded(launch: &EngineArgs) -> Vec<LoadedRank> {
     let registry = nn::family::Registry::new([models::qwen3::family::FAMILY]).unwrap();
     let family =
-        crate::process::catalogue::resolve(&registry, Path::new(&launch.engine_config.model.model))
+        crate::process::family::resolve(&registry, Path::new(&launch.engine_config.model.model))
             .unwrap();
     let model_runner = ModelRunner::of(launch, family).unwrap();
 
@@ -512,7 +512,7 @@ fn a_meta_media_rank_opens_its_media_memory_and_spawns_its_runners() {
     // The rank's load and its runners' profile run: every phase of a video request on its one
     // rank, a slot's row holding the largest trajectory, and its group's product sizes.
     let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::catalogue::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let mut ranks =
         load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
@@ -725,7 +725,7 @@ fn a_meta_media_rank_opens_its_media_memory_and_spawns_its_runners() {
 fn a_media_group_holds_as_many_request_slots_as_its_ranks_shares_hold() {
     let launch = video_launch();
     let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::catalogue::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let load = || load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
     let region = |open: &storage::runtime::Open, name: &str| {
@@ -809,7 +809,7 @@ fn a_parallel_group_takes_its_block_s_ranks_in_their_stated_order() {
     launch.world_size = 4;
 
     let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::catalogue::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
     let runners = ModelRunner::of(&launch, family).unwrap().ranks().unwrap();
     assert_eq!(runners.len(), 4);
     for runner in &runners {
@@ -856,7 +856,7 @@ fn a_denoiser_block_forms_a_group_along_each_axis_of_its_partition() {
         launch.world_size = 4;
 
         let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-        let family = crate::process::catalogue::resolve(&registry, &fast_h3()).unwrap();
+        let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
         let runners = ModelRunner::of(&launch, family).unwrap().ranks().unwrap();
         runners
             .iter()
@@ -933,7 +933,7 @@ fn every_denoising_rank_encodes_the_conditions_of_its_requests() {
     launch.world_size = 2;
 
     let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::catalogue::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let ranks = load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
 
@@ -1018,7 +1018,7 @@ fn a_group_of_no_phase_spawns_a_worker_that_serves_nothing() {
     launch.world_size = 3;
 
     let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::catalogue::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let mut ranks =
         load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
@@ -1050,7 +1050,7 @@ fn the_conditioning_lies_with_the_text_encoder_and_the_denoising_group_reads_it(
     let launch = split_launch();
 
     let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::catalogue::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let mut ranks =
         load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
@@ -1172,7 +1172,7 @@ fn a_device_holds_a_rank_of_the_text_group_and_one_of_a_flow_replica() {
 
     // Sixteen ranks, two on each device: text rank `i` and the rank of flow replica `i`.
     let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::catalogue::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let placed = model_runner.ranks().unwrap();
     assert_eq!(placed.len(), 16);
@@ -1327,7 +1327,7 @@ fn two_host_ranks(layout: Layout, checkpoint: &Path) -> (EngineArgs, Vec<LoadedR
     let load = |host: &str, listener: Option<std::net::TcpListener>| {
         let launch = two_host_launch(layout, host, checkpoint);
         let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-        let family = crate::process::catalogue::resolve(&registry, checkpoint).unwrap();
+        let family = crate::process::family::resolve(&registry, checkpoint).unwrap();
         let model_runner = ModelRunner::of(&launch, family).unwrap();
         let meeting = Meeting::World(crate::parallel::Rendezvous {
             listener,
@@ -1616,7 +1616,7 @@ fn the_e1_deployment_starts_within_its_gpu_s_quota_at_a_fraction_of_0_70() {
         "the checkpoint's {checkpoint} bytes against the {RETAINED_WEIGHTS} retained"
     );
 
-    // The catalogue's largest bucket is 128 rows of 16384 tokens, and the scratch page set of the
+    // The largest bucket is 128 rows of 16384 tokens, and the scratch page set of the
     // rank's paired forwards is that bucket's pages, `ceil(16384 / 64) + 128`.
     assert_eq!(rank.model_runner.buckets().bounds(), (128, 16_384));
     assert_eq!(text.config.scratch_pages, 256 + 128);
@@ -1981,7 +1981,7 @@ fn a_host_numbers_its_text_ranks_by_their_places_in_the_deployment() {
         launch.world_size = 4;
 
         let registry = nn::family::Registry::new([models::qwen3::family::FAMILY]).unwrap();
-        let family = crate::process::catalogue::resolve(
+        let family = crate::process::family::resolve(
             &registry,
             Path::new(&launch.engine_config.model.model),
         )
@@ -2040,7 +2040,7 @@ fn a_rank_opening_resolves_the_kernels_of_its_cache_over_its_region_s_units() {
         let mut launch = launch();
         launch.engine_config.model.model = fixture.to_string_lossy().into_owned();
         let registry = nn::family::Registry::new([family]).unwrap();
-        let family = crate::process::catalogue::resolve(
+        let family = crate::process::family::resolve(
             &registry,
             Path::new(&launch.engine_config.model.model),
         )
@@ -2149,7 +2149,7 @@ fn a_rank_opening_resolves_the_kernels_of_its_cache_over_its_region_s_units() {
 fn the_regions_of_a_media_group_serve_the_slots_it_kept() {
     let launch = video_launch();
     let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::catalogue::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let ranks = load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
     let open = layout(&launch, &ranks).unwrap();
@@ -2342,7 +2342,7 @@ fn a_pipeline_and_a_sequence_group_start_as_one_group_of_the_session() {
 fn a_text_group_splits_its_model_along_one_axis_and_every_group_alike() {
     let registry = nn::family::Registry::new([models::qwen3::family::FAMILY]).unwrap();
     let refused = |launch: &EngineArgs| -> String {
-        let family = crate::process::catalogue::resolve(
+        let family = crate::process::family::resolve(
             &registry,
             Path::new(&launch.engine_config.model.model),
         )
@@ -2458,7 +2458,7 @@ fn a_tensor_group_runs_no_exchange_with_or_without_expert_parallelism() {
 fn expert_parallelism_places_whole_experts_on_a_tensor_group_and_shares_them_in_a_union() {
     let registry = nn::family::Registry::new([models::qwen3::family::FAMILY]).unwrap();
     let placements = |launch: &EngineArgs| -> Vec<nn::family::TextPlacement> {
-        let family = crate::process::catalogue::resolve(
+        let family = crate::process::family::resolve(
             &registry,
             Path::new(&launch.engine_config.model.model),
         )
@@ -2548,7 +2548,7 @@ fn a_pipeline_or_sequence_group_with_expert_parallelism_is_refused() {
     };
     for mut launch in [parallel_launch(2, stages), parallel_launch(2, members)] {
         launch.engine_config.moe.expert_parallel = true;
-        let family = crate::process::catalogue::resolve(
+        let family = crate::process::family::resolve(
             &registry,
             Path::new(&launch.engine_config.model.model),
         )

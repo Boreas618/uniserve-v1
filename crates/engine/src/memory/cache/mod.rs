@@ -1614,10 +1614,10 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU"]
     fn a_paired_forward_s_row_reads_its_whole_history_in_the_scratch_pages() -> Result<()> {
-        /// A budget that books every mapping: the test's scratch pool has the device to itself.
+        /// A budget that reserves every mapping: the test's scratch pool has the device to itself.
         struct Unbounded;
         impl platform::Budget for Unbounded {
-            fn book(&self, _: DeviceId, _: platform::PoolKind, _: u64) -> platform::Result<()> {
+            fn reserve(&self, _: DeviceId, _: platform::PoolKind, _: u64) -> platform::Result<()> {
                 Ok(())
             }
         }

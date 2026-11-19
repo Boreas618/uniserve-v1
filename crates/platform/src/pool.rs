@@ -20,7 +20,7 @@
 //! the pool between the two.
 //!
 //! A pool made for an [`crate::Allocator`] belongs to one of the allocator's
-//! pools and books every new mapping against the device's budget before the
+//! pools and reserves every new mapping against the device's budget before the
 //! storage is created ([`crate::Budget`]). The blocks it maps are
 //! [`crate::allocator::Block`]s, which the allocator's buffers export as POSIX
 //! descriptors.
@@ -49,9 +49,9 @@ struct Chunk {
     free: bool,
 }
 
-/// The pool's kind and the budget every new mapping is booked against before
+/// The pool's kind and the budget every new mapping is reserved against before
 /// its storage is created.
-struct Booking {
+struct Quota {
     kind: PoolKind,
     budget: Arc<dyn Budget>,
 }
@@ -74,8 +74,8 @@ pub struct VirtualPool {
     used: usize,
     chunks: Vec<Chunk>,
     suspended: bool,
-    /// Set for an allocator's pools, whose mappings are booked.
-    booking: Option<Booking>,
+    /// Set for an allocator's pools, whose mappings are reserved.
+    quota: Option<Quota>,
 }
 
 impl VirtualPool {
@@ -99,7 +99,7 @@ impl VirtualPool {
 
     /// Reserves `bytes` of virtual addresses on `device` for one of an
     /// allocator's pools: every block it maps uses `handle_type` handles, is
-    /// booked against `budget` as `kind` before its storage is created, and is
+    /// reserved against `budget` as `kind` before its storage is created, and is
     /// addressed by `device` and each of `peers`.
     pub(crate) fn with_budget(
         device: DeviceId,
@@ -109,8 +109,8 @@ impl VirtualPool {
         kind: PoolKind,
         budget: Arc<dyn Budget>,
     ) -> Result<Self> {
-        let booking = Some(Booking { kind, budget });
-        Self::with_handle_type(device, bytes, handle_type, peers, booking)
+        let quota = Some(Quota { kind, budget });
+        Self::with_handle_type(device, bytes, handle_type, peers, quota)
     }
 
     /// The extent in which a pool of `handle_type` blocks on `device` maps each block: the
@@ -144,7 +144,7 @@ impl VirtualPool {
         bytes: usize,
         handle_type: HandleType,
         peers: &[DeviceId],
-        booking: Option<Booking>,
+        quota: Option<Quota>,
     ) -> Result<Self> {
         let context = PrimaryContext::retain(device)?;
         let ordinal = device.handle()?;
@@ -169,7 +169,7 @@ impl VirtualPool {
             used: 0,
             chunks: Vec::new(),
             suspended: false,
-            booking,
+            quota,
         })
     }
 
@@ -183,7 +183,7 @@ impl VirtualPool {
     }
 
     /// The bytes of physical storage the pool maps now: every block whose
-    /// storage is mapped, and so exactly what its budget has booked for it.
+    /// storage is mapped, and so exactly what its budget has reserved for it.
     pub fn mapped_bytes(&self) -> usize {
         self.chunks
             .iter()
@@ -192,14 +192,14 @@ impl VirtualPool {
             .sum()
     }
 
-    /// Books the pool's current total, after its storage changed. The storage
+    /// Reserves the pool's current total, after its storage changed. The storage
     /// exists or is gone already, so a refusal cannot undo the change; the
     /// caller reports the failure of the operation that made it.
-    fn rebook(&self) {
-        if let Some(booking) = &self.booking {
-            let _ = booking
+    fn reserve_total(&self) {
+        if let Some(quota) = &self.quota {
+            let _ = quota
                 .budget
-                .book(self.device, booking.kind, self.mapped_bytes() as u64);
+                .reserve(self.device, quota.kind, self.mapped_bytes() as u64);
         }
     }
 
@@ -283,13 +283,13 @@ impl VirtualPool {
     /// `parts` blocks of at least `bytes` each, mapped back to back from the end of what the
     /// pool gave out: part `i + 1` starts where part `i` ends, so the parts are one range a
     /// caller addresses as a whole, whose tail it can give back part by part
-    /// ([`Self::release`]). Every part is new storage, never a freed chunk, and is booked before
+    /// ([`Self::release`]). Every part is new storage, never a freed chunk, and is reserved before
     /// it is created.
     ///
     /// # Errors
     ///
     /// Fails when the pool is suspended, when the reservation cannot hold the range, when the
-    /// driver cannot create or map a part, and when a booking refuses; the parts this call
+    /// driver cannot create or map a part, and when a reservation refuses; the parts this call
     /// mapped before the failure are released again, so nothing of the range stays.
     pub(crate) fn allocate_parts(
         &mut self,
@@ -343,7 +343,7 @@ impl VirtualPool {
     }
 
     /// Gives the storage of the block at `address` back to the driver for good: it is unmapped
-    /// and released, the pool's booked total drops by it, and the pool never gives its
+    /// and released, the pool's reserved total drops by it, and the pool never gives its
     /// addresses out again, unless they end what it gave out. A block given out before is no
     /// storage afterwards, so its holder makes no use of it. An address the pool did not give
     /// out is ignored.
@@ -432,13 +432,13 @@ impl VirtualPool {
     }
 
     /// Creates `bytes` of physical storage and maps it at `offset`, readable
-    /// and writable by the pool's device and its peers, booking it against the
+    /// and writable by the pool's device and its peers, reservation it against the
     /// pool's budget first when the pool has one. Returns the block.
     fn map_handle(&self, offset: u64, bytes: usize) -> Result<u64> {
-        if let Some(booking) = &self.booking {
+        if let Some(quota) = &self.quota {
             let total = self.mapped_bytes() as u64 + bytes as u64;
-            // The booking comes first: a refusal must leave nothing mapped.
-            booking.budget.book(self.device, booking.kind, total)?;
+            // The reservation comes first: a refusal must leave nothing mapped.
+            quota.budget.reserve(self.device, quota.kind, total)?;
         }
         let ordinal = self.device.handle()?;
         let address = self.address + offset;
@@ -487,12 +487,12 @@ impl VirtualPool {
             Ok(handle) => Ok(handle),
             Err(error) => {
                 // Nothing stayed mapped, so the pool's total is what it was
-                // before the booking; restoring it must not mask the failure.
-                if let Some(booking) = &self.booking {
+                // before the reservation; restoring it must not mask the failure.
+                if let Some(quota) = &self.quota {
                     let _ =
-                        booking
+                        quota
                             .budget
-                            .book(self.device, booking.kind, self.mapped_bytes() as u64);
+                            .reserve(self.device, quota.kind, self.mapped_bytes() as u64);
                 }
                 Err(error)
             }
@@ -557,7 +557,7 @@ impl VirtualPool {
             self.chunks[index].saved = Some(saved);
             // The device maps this storage no longer, so its budget must stop
             // counting it: an over-count would refuse an allocation that fits.
-            self.rebook();
+            self.reserve_total();
         }
         self.suspended = true;
         Ok(())
@@ -568,7 +568,7 @@ impl VirtualPool {
     ///
     /// # Errors
     ///
-    /// Fails when the driver cannot create or map a chunk, when a booking
+    /// Fails when the driver cannot create or map a chunk, when a reservation
     /// refuses the chunk's new total, or when a copy fails — and then maps
     /// nothing: the chunks this call had already mapped are released again
     /// before the error is returned, so the pool ends exactly as suspended as
@@ -643,7 +643,7 @@ impl VirtualPool {
                 Ok(())
             }
             Some(error) => {
-                // A half-restored pool would book part of its storage, which a
+                // A half-restored pool would reserve part of its storage, which a
                 // standby's accounting must not have to reason about.
                 for index in mapped {
                     let _ = self.release_chunk(index);
@@ -654,7 +654,7 @@ impl VirtualPool {
     }
 
     /// Releases the chunk `index` this pool mapped, keeping its saved contents
-    /// and the booked total true to what the pool maps.
+    /// and the reserved total true to what the pool maps.
     /// Releases the storage of the chunk at `index` and keeps the block: a
     /// buffer given out before may still hold it, and a pool that was rolled
     /// back out of a restore may be restored again into the same block.
@@ -681,7 +681,7 @@ impl VirtualPool {
             )
         })?;
         block.unmap();
-        self.rebook();
+        self.reserve_total();
         Ok(())
     }
 }
@@ -691,9 +691,9 @@ impl Drop for VirtualPool {
         let context = self.context.clone();
         let device = self.device;
         let release = self
-            .booking
+            .quota
             .as_ref()
-            .map(|booking| (booking.kind, Arc::clone(&booking.budget)));
+            .map(|quota| (quota.kind, Arc::clone(&quota.budget)));
         let (address, reserved) = (self.address, self.reserved);
         let mapped: Vec<(u64, usize, u64)> = self
             .chunks
@@ -725,9 +725,9 @@ impl Drop for VirtualPool {
             });
             // The pool's storage is gone, so the device's budget stops counting
             // it. Releasing the last of a deployment's pools may outlive its
-            // ledger client, hence best effort.
+            // quota client, hence best effort.
             if let Some((kind, budget)) = release {
-                let _ = budget.book(device, kind, 0);
+                let _ = budget.reserve(device, kind, 0);
             }
             result
         });

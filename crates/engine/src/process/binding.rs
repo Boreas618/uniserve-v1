@@ -390,7 +390,7 @@ pub(crate) struct WeightBinding {
 /// What one rank's device maps, published by the owners of that memory at each change, so the
 /// process's metrics read it without taking the rank ([`WeightBinding::memory`]).
 struct Gauge {
-    /// The device's pools, which their reservation publishes at every booking.
+    /// The device's pools, which their reservation publishes at every reservation.
     pools: Arc<Usage>,
     /// The bytes the rank's KV cache maps on the device, on a rank that keeps one: published by
     /// the binding when it opens over the cache and after every change of the cache's segments,
@@ -880,7 +880,7 @@ impl WeightBinding {
     }
 
     /// Every rank's share of its GPU from now on, `fractions`'s by the rank's number, this
-    /// process's ranks then every peer's: each rank's reservation and its graph pools' bookings
+    /// process's ranks then every peer's: each rank's reservation and its graph pools' reservations
     /// restate the limit of the new share, which the Storage Server holds the GPU's quota to.
     /// The caller gave back first what the lower limit leaves no room for
     /// ([`Self::lowered_limits`]).

@@ -698,7 +698,7 @@ fn a_pitched_copy_across_a_released_segment_is_refused() {
 /// process maps it, and its creating handle stays with the mapping until
 /// the segment is released: NVML attributes the storage to this process
 /// meanwhile, as `created_bytes` counts it for capacity planning, which
-/// books it apart from the process's own, and to no process once released.
+/// reserves it apart from the process's own, and to no process once released.
 #[test]
 #[ignore = "requires a CUDA device and NVML"]
 fn a_created_segment_is_counted_as_created_until_it_is_released() {

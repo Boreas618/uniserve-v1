@@ -140,7 +140,7 @@ pub struct Holding {
 
 /// One KV action of the tiering hook: the page `key` goes from one place to another, and stays
 /// at its source when `copy`. A move to a lower tier of the same node is a demotion; a copy
-/// toward the replica a queued request will run on is a prefetch.
+/// toward the replica a waiting request will run on is a prefetch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Move {
     pub key: Key,

@@ -33,11 +33,11 @@ impl BufferPool {
     /// Adds a range of a memory space to its free ranges: its memory exists
     /// on every rank that maps the space and is in no region.
     pub fn grant(&mut self, space: u8, offset: u64, bytes: u64) {
-        insert_range(self.ledger(space), offset, bytes);
+        insert_range(self.free_ranges(space), offset, bytes);
     }
 
     /// The free ranges of a memory space, empty until a range is granted.
-    fn ledger(&mut self, space: u8) -> &mut BTreeMap<u64, u64> {
+    fn free_ranges(&mut self, space: u8) -> &mut BTreeMap<u64, u64> {
         while self.quota.len() <= usize::from(space) {
             self.quota.push(BTreeMap::new());
         }
@@ -430,7 +430,7 @@ impl BufferPool {
         }
         self.spaces.push(stated.space.clone());
         let space = (self.spaces.len() - 1) as u8;
-        self.ledger(space);
+        self.free_ranges(space);
         if !stated.segments.is_empty() {
             return space;
         }

@@ -48,7 +48,7 @@ ops.workspace = true
 # (`DType`).
 tensor.workspace = true
 platform.workspace = true
-# The one rule a checkpoint's root files resolve to a model family by (`process::catalogue`).
+# The one rule a checkpoint's root files resolve to a model family by (`process::family`).
 processing.workspace = true
 proto.workspace = true
 # The peer link's messages between the engine processes of an epoch, in MessagePack.

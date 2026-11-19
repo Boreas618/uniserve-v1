@@ -152,7 +152,7 @@ fn regions_past_the_quota_are_refused_and_reserve_nothing() {
     assert!(refused.is_err());
 
     // The first region was mapped and reserved before the second was refused; its storage
-    // goes back through the process's reclaimer, which unmaps it and then books the pool's
+    // goes back through the process's reclaimer, which unmaps it and then reserves the pool's
     // reservation down to nothing. A flush waits for that release.
     platform::reclaim::flush().unwrap();
     assert_eq!(reserved(&client, device), 0);
