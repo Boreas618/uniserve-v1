@@ -4,10 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "A deployment of the dense Qwen3 package with an API endpoint of its own: `/v1/echo`, a handler that answers a prompt sent as plain text with the model's greedy completion."
+description = "A deployment of the dense Qwen3 package with API endpoints of its own: `/v1/echo`, a handler that answers a prompt sent as plain text with the model's greedy completion, and a chat endpoint covering the built-in one that decodes every request greedily."
 
 [dependencies]
+openai = { path = "../../../packages/openai" }
 qwen3 = { path = "../../../packages/qwen3" }
+serde_json.workspace = true
 uniserve.workspace = true
 
 [lints]

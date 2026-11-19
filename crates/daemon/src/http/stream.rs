@@ -53,6 +53,7 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) use crate::api::body::{Session, Step};
 pub(crate) use proto::handoff::stream::Application;
 
+use crate::api::body::Document;
 use crate::api::openai::error::ApiError;
 use crate::http::handoff::Registration;
 
@@ -116,7 +117,7 @@ pub(crate) struct ResponseStream {
     /// whose head is not written yet, with the sink's document for it. The
     /// connection states such a failure in the head it has not sent; one that
     /// already wrote the head reads the document as the body's last frames.
-    frames: mpsc::Receiver<Result<Bytes, (ApiError, Vec<Bytes>)>>,
+    frames: mpsc::Receiver<Result<Bytes, Document>>,
     /// Frames taken from a failure the connection reads as body frames.
     produced: std::collections::VecDeque<Bytes>,
     /// Whether the response's head waits for the body's first output: one
@@ -187,7 +188,7 @@ impl ResponseStream {
     ///
     /// Cancel safe: the head's deadline is a point in time, so a call that
     /// starts again after a cancelled one waits for the same deadline.
-    pub(crate) async fn opened(&mut self) -> Result<Bytes, (ApiError, Vec<Bytes>)> {
+    pub(crate) async fn opened(&mut self) -> Result<Bytes, Document> {
         if let Some(frame) = self.produced.pop_front() {
             return Ok(frame);
         }
@@ -206,22 +207,19 @@ impl ResponseStream {
             None => self.frames.recv().await,
         };
         produced.unwrap_or_else(|| {
-            let error = ApiError::server_error(
+            Err(Document::error(&ApiError::server_error(
                 "the response ended before it wrote its document".to_owned(),
-            );
-            let document = failure_document(&error);
-            Err((error, vec![document]))
+            )))
         })
     }
 
     /// The held head's deadline passed before the body produced anything:
     /// the driver cancels the request, and the response responds `error` with
     /// its document.
-    async fn expired(&mut self, error: ApiError) -> Result<Bytes, (ApiError, Vec<Bytes>)> {
+    async fn expired(&mut self, error: ApiError) -> Result<Bytes, Document> {
         // A driver that already ended has no request left to cancel.
         let _ = self.control.send(Control::Abort).await;
-        let document = failure_document(&error);
-        Err((error, vec![document]))
+        Err(Document::error(&error))
     }
 
     /// The next body frame; `None` once the body ended.
@@ -240,8 +238,8 @@ impl ResponseStream {
             Ok(frame) => Some(frame),
             // A failure the connection is reading as body frames: its head is
             // already written, so the sink's document is all that is left.
-            Err((_, frames)) => {
-                self.produced.extend(frames);
+            Err(document) => {
+                self.produced.extend(document.body);
                 self.produced.pop_front()
             }
         }
@@ -261,9 +259,9 @@ impl ResponseStream {
     /// [`Self::pause`], collecting the frames into `frames`.
     async fn pause_into(&mut self, frames: &mut Vec<Bytes>) -> Pause {
         // A failure is read as frames of a response whose head is written.
-        let mut keep = |produced: Result<Bytes, (ApiError, Vec<Bytes>)>| match produced {
+        let mut keep = |produced: Result<Bytes, Document>| match produced {
             Ok(frame) => frames.push(frame),
-            Err((_, failure)) => frames.extend(failure),
+            Err(document) => frames.extend(document.body),
         };
         let (response, paused) = oneshot::channel();
         if self.control.send(Control::Pause(response)).await.is_err() {
@@ -357,17 +355,6 @@ impl ResponseBody {
     }
 }
 
-/// The document a failure responds with when the body produced none: the
-/// error's own JSON, which is what a sink's `failed` writes for it.
-pub(crate) fn failure_document(error: &ApiError) -> Bytes {
-    #[expect(
-        clippy::expect_used,
-        reason = "an error response is a structure of strings, which always serializes"
-    )]
-    let document = serde_json::to_vec(&error.to_error_response()).expect("an error document");
-    Bytes::from(document)
-}
-
 /// Makes `stream` the body of `response`, of `length` bytes or of unknown
 /// length, paused through `registration`: the connection writes the body from
 /// it, in place of the response's own.
@@ -389,7 +376,7 @@ pub(crate) fn attach(
 /// messages before each step.
 async fn drive(
     mut session: Box<dyn Session>,
-    frames: mpsc::Sender<Result<Bytes, (ApiError, Vec<Bytes>)>>,
+    frames: mpsc::Sender<Result<Bytes, Document>>,
     mut control: mpsc::Receiver<Control>,
 ) {
     loop {
@@ -477,13 +464,10 @@ async fn drive(
                 session.abort();
                 return;
             }
-            Step::Failed {
-                error,
-                frames: produced,
-            } => {
+            Step::Document(document) => {
                 // The connection has not written the head, so it states the
-                // failure there: this step is the body's last.
-                let _ = frames.send(Err((error, produced))).await;
+                // document's there: this step is the body's last.
+                let _ = frames.send(Err(document)).await;
                 return;
             }
         }

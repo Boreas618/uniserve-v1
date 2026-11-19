@@ -163,52 +163,31 @@ fn take_over(
     let request_id = &record.request_id;
     let descriptor = next()?;
     let body = match application {
-        handoff::stream::Application::ChatStream(chat) => {
+        handoff::stream::Application::Handled(handled) => {
             let events = leader.take_over_request(
-                chat.engine_replica,
-                &chat.engine_request_id,
-                chat.consumed_events,
-                chat.acknowledgement.as_ref(),
-                &chat.request,
+                handled.engine_replica,
+                &handled.engine_request_id,
+                handled.consumed_events,
+                handled.acknowledgement.as_ref(),
+                &handled.request,
             )?;
             let started = crate::api::output::started_instant(
-                chat.assembly
+                handled
+                    .assembly
                     .as_ref()
                     .map_or(0, |assembly| assembly.started_unix_us),
             );
-            let stats = leader.stat_logger(request_id, chat.engine_replica, started);
-            let run = crate::api::openai::run::GenerationRun::resume_stream(
-                &chat,
+            let stats = leader.stat_logger(request_id, handled.engine_replica, started);
+            let run = crate::api::handlers::Handled::resume(
+                &handled,
                 &leader.processor(),
                 Box::new(events),
                 Box::new(stats),
             )?;
-            // Server-sent events: the body keeps its connection alive while
-            // it waits for the engine.
-            ResponseStream::start(Box::new(run), Some(keep_alive))
-        }
-        handoff::stream::Application::ChatResponse(chat) => {
-            let events = leader.take_over_request(
-                chat.engine_replica,
-                &chat.engine_request_id,
-                chat.consumed_events,
-                chat.acknowledgement.as_ref(),
-                &chat.request,
-            )?;
-            let started = crate::api::output::started_instant(
-                chat.assembly
-                    .as_ref()
-                    .map_or(0, |assembly| assembly.started_unix_us),
-            );
-            let stats = leader.stat_logger(request_id, chat.engine_replica, started);
-            let run = crate::api::openai::run::GenerationRun::resume_collection(
-                &chat,
-                &leader.processor(),
-                Box::new(events),
-                Box::new(stats),
-            )?;
-            // One JSON body: no server-sent events, so no keep-alive comment.
-            ResponseStream::start(Box::new(run), None)
+            // A body of server-sent events keeps its connection alive while it waits for the
+            // engine; any other body writes nothing but its own bytes.
+            let keep_alive = handled.events.then_some(keep_alive);
+            ResponseStream::start(Box::new(run), keep_alive)
         }
         handoff::stream::Application::VideoContent(content) => {
             // The artifact is this image's own retained media: the job was adopted

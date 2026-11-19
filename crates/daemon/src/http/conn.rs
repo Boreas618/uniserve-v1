@@ -67,7 +67,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 use tracing::{debug, error, trace, warn};
 
-use crate::api::openai::error::ApiError;
+use crate::api::body::Document;
 use crate::http::handoff::{self, Admissions, ConnectionState, Decision, FrozenStream};
 use crate::http::listener::Listener;
 use crate::http::stream::{Pause, ResponseBody, ResponseStream};
@@ -206,8 +206,8 @@ pub(crate) async fn adopt(
                 }
                 connection.write_frame(&frame, framing, None).await?;
             }
-            Err((error, frames)) => {
-                connection.write_failure(error, frames, closing).await?;
+            Err(document) => {
+                connection.write_document(document, None, closing).await?;
                 finished();
                 if closing {
                     let _ = connection.io.shutdown().await;
@@ -721,8 +721,10 @@ impl Connection {
             if let Some(opened) = opened {
                 match opened {
                     Ok(frame) => opening = Some(frame),
-                    Err((error, frames)) => {
-                        return self.write_failure(error, frames, closing).await;
+                    Err(document) => {
+                        return self
+                            .write_document(document, Some(&parts.headers), closing)
+                            .await;
                     }
                 }
             }
@@ -784,25 +786,39 @@ impl Connection {
         Ok(())
     }
 
-    /// Responds to a response that failed before its head was written: the status
-    /// is the failure's, and the body is the sink's document for it.
-    async fn write_failure(
+    /// Responds with the document of a response whose head was held: its status and headers,
+    /// over the held head's other headers (`held`, such as the request's identifier), and its
+    /// body.
+    async fn write_document(
         &mut self,
-        error: ApiError,
-        frames: Vec<Bytes>,
+        document: Document,
+        held: Option<&axum::http::HeaderMap>,
         closing: bool,
     ) -> anyhow::Result<ConnectionStatus> {
         // Nothing of the response is written yet: whatever was queued as its
-        // head is replaced by the one the failure states.
+        // head is replaced by the one the document states.
         self.pending.clear();
-        let response = axum::response::IntoResponse::into_response(error);
+        if document.status == StatusCode::INTERNAL_SERVER_ERROR {
+            error!(
+                body = %String::from_utf8_lossy(&document.body.concat()),
+                "a request failed with a server error"
+            );
+        }
+        let mut response = Response::new(());
+        *response.status_mut() = document.status;
+        if let Some(held) = held {
+            response.headers_mut().clone_from(held);
+        }
+        for (name, value) in document.headers {
+            response.headers_mut().insert(name, value);
+        }
         let parts = response.into_parts().0;
-        let length: u64 = frames.iter().map(|frame| frame.len() as u64).sum();
+        let length: u64 = document.body.iter().map(|frame| frame.len() as u64).sum();
         let framing = ResponseFraming::Length(length);
         let head = head_bytes(&parts, framing, closing);
         self.pending.extend_from_slice(&head);
         self.body_bytes = 0;
-        for frame in &frames {
+        for frame in &document.body {
             self.body_bytes += frame.len() as u64;
             self.pending.extend_from_slice(frame);
         }
@@ -1785,6 +1801,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::api::openai::error::ApiError;
     use crate::http::handoff::{Handoff, Registration};
     use crate::http::stream::{self, ResponseStream, Session, Step};
 
@@ -2191,7 +2208,7 @@ mod tests {
 
         fn freeze(&mut self) -> Option<stream::Application> {
             self.freezable
-                .then(|| stream::Application::ChatStream(Default::default()))
+                .then(|| stream::Application::Handled(Default::default()))
         }
 
         fn abort(&mut self) {}
@@ -2233,7 +2250,7 @@ mod tests {
         }
 
         fn freeze(&mut self) -> Option<stream::Application> {
-            Some(stream::Application::ChatResponse(Default::default()))
+            Some(stream::Application::Handled(Default::default()))
         }
 
         fn abort(&mut self) {}
@@ -2800,10 +2817,10 @@ mod tests {
         let document = Bytes::from_static(
             br#"{"error":{"message":"the engine failed","type":"server_error"}}"#,
         );
-        let mut client = serve_document(Some(Step::Failed {
-            error: ApiError::server_error("the engine failed".to_owned()),
-            frames: vec![Bytes::clone(&document)],
-        }));
+        let mut client = serve_document(Some(Step::Document(Document {
+            body: vec![Bytes::clone(&document)],
+            ..Document::error(&ApiError::server_error("the engine failed".to_owned()))
+        })));
         client.send(&head_bytes_of("GET /document HTTP/1.1")).await;
 
         let response = client.read_response().await;
@@ -2861,10 +2878,10 @@ mod tests {
             br#"{"error":{"message":"the engine failed","type":"server_error"}}"#,
         );
         let body = ResponseStream::start_held(Box::new(DocumentSession {
-            step: Some(Step::Failed {
-                error: ApiError::server_error("the engine failed".to_owned()),
-                frames: vec![Bytes::clone(&document)],
-            }),
+            step: Some(Step::Document(Document {
+                body: vec![Bytes::clone(&document)],
+                ..Document::error(&ApiError::server_error("the engine failed".to_owned()))
+            })),
         }));
         let (_predecessor, descriptor, mut client) = previous_socket();
         // The head the previous image held, with nothing written: a provisional
@@ -2917,22 +2934,18 @@ mod tests {
         events: mpsc::UnboundedReceiver<proto::request::Event>,
         streamed: bool,
     ) -> Box<dyn Session> {
-        use crate::api::openai::chat_completions::ChatStreamEmitter;
-        use crate::api::openai::run::{ChatBodySink, GenerationRun};
-        use crate::api::test_support::{ChannelEvents, Unrecorded, configured_tokenizer};
-
-        let response = proto::handoff::ChatResponseOptions {
-            request_id: "chatcmpl-r".to_owned(),
-            response_model: "model".to_owned(),
-            ..Default::default()
+        use crate::api::handlers::Handled;
+        use crate::api::test_support::{
+            ChannelEvents, Unrecorded, chat_request, configured_tokenizer, processors,
         };
+
         let lowering = proto::handoff::Lowering {
             prompt_token_ids: vec![u32::from(b'p')],
             decode_options: Some(proto::handoff::TextDecode {
                 skip_special_tokens: true,
                 ..Default::default()
             }),
-            response: Some(response.clone()),
+            request_id: "r".to_owned(),
             ..Default::default()
         };
         let output = crate::api::output::OutputProcessor::new(
@@ -2944,20 +2957,23 @@ mod tests {
         )
         .expect("an output processor");
 
-        let events = Box::new(ChannelEvents::new(events));
-        if streamed {
-            Box::new(GenerationRun::new(
-                events,
-                output,
-                ChatStreamEmitter::new(&response),
-            ))
-        } else {
-            Box::new(GenerationRun::new(
-                events,
-                output,
-                ChatBodySink::new(&response),
-            ))
-        }
+        let processors = processors();
+        let request = chat_request(
+            &processors,
+            serde_json::json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "p"}],
+                "stream": streamed,
+            }),
+        );
+        Box::new(Handled::new(
+            processors,
+            "/v1/chat/completions".to_owned(),
+            request,
+            Box::new(ChannelEvents::new(events)),
+            output,
+            streamed,
+        ))
     }
 
     /// Routes that serve one request over an engine that never responds, whose

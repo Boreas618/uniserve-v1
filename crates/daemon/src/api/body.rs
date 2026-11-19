@@ -12,10 +12,40 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use bytes::Bytes;
 use proto::handoff::stream::Application;
 
 use crate::api::openai::ApiError;
+
+/// A response's whole document, decided when its body ended: the status and headers its held
+/// head states, and its body.
+#[derive(Debug, Clone)]
+pub struct Document {
+    pub status: StatusCode,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub body: Vec<Bytes>,
+}
+
+impl Document {
+    /// The document `error` responds with: its status and the API's error document.
+    pub fn error(error: &ApiError) -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "an error response is a structure of strings, which always serializes"
+        )]
+        let body = serde_json::to_vec(&error.to_error_response()).expect("an error document");
+
+        Self {
+            status: error.status_code(),
+            headers: vec![(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            body: vec![Bytes::from(body)],
+        }
+    }
+}
 
 /// One step of a response's driver.
 pub enum Step {
@@ -26,17 +56,11 @@ pub enum Step {
     Migrate,
     /// The response ended; no later frame follows.
     Ended,
-    /// The response failed before anything was written: the connection responds
-    /// it with `error`'s status and `frames`, which are the sink's own shape of
-    /// the failure. Only a response whose head is held reports this — a
-    /// response whose head is written reports its failure as frames inside the
+    /// The response's whole document, for a response whose head is held: the connection
+    /// writes its status and headers in place of the held head, then its body; this step is the
+    /// body's last. A response whose head is written reports a failure as frames inside the
     /// stream, where the status is already stated.
-    Failed {
-        /// The failure, whose status the held head states.
-        error: ApiError,
-        /// The body the failure responds with.
-        frames: Vec<Bytes>,
-    },
+    Document(Document),
 }
 
 /// A response body produced from one request's engine events, freezable at an

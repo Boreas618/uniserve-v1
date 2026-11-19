@@ -86,6 +86,23 @@ impl<H: Host> Registry<H> {
                 .is_some_and(|module| module.table().resolve(interface, key).is_some())
     }
 
+    /// The key of the implementation of `interface` that covers `key`: the most specific one it is
+    /// registered at, of the built-in ones and the module's.
+    pub fn covering(&self, interface: &str, key: &str) -> Option<String> {
+        let builtin = self.builtins.resolve(interface, key).map(|(path, _)| path);
+        let module = self
+            .module
+            .as_ref()
+            .and_then(|module| module.table().resolve(interface, key))
+            .map(|(path, _)| path);
+
+        match (builtin, module) {
+            (Some(built), Some(deployed)) if built.len() > deployed.len() => Some(built.to_owned()),
+            (_, Some(deployed)) => Some(deployed.to_owned()),
+            (built, None) => built.map(str::to_owned),
+        }
+    }
+
     /// Every key some implementation of `interface` is registered at, the built-in ones and the
     /// module's, each once.
     pub fn keys(&self, interface: &str) -> Vec<String> {

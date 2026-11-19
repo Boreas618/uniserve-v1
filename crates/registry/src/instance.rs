@@ -988,6 +988,17 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
         },
     )?;
 
+    linker.func_wrap(M, "now", |mut caller: Caller<'_, State<H>>| {
+        caller.data_mut().host.now()
+    })?;
+
+    linker.func_wrap(M, "models", |mut caller: Caller<'_, State<H>>| {
+        let names = caller.data_mut().host.models();
+        let message =
+            abi::encode(&names).map_err(|error| wasmtime::Error::msg(error.to_string()))?;
+        give(&mut caller, &message)
+    })?;
+
     linker.func_wrap(M, "queue_options", |mut caller: Caller<'_, State<H>>| {
         let options = caller.data_mut().host.queue_options();
         give(&mut caller, &options)

@@ -35,13 +35,13 @@ message Stream {
   string request_id = 2;
   // What the response is made of, as the route that began it.
   oneof application {
-    // A chat completion streamed as server-sent events (`stream: true`).
-    ChatStream chat_stream = 3;
-    // One chat completion responded as a single JSON body (`stream: false`).
-    ChatResponse chat_response = 4;
     // A video job's artifact, streamed from the job's retained media.
     VideoContent video_content = 5;
+    // A response a handler writes from its request's outputs.
+    Handled handled = 6;
   }
+  reserved 3, 4;
+  reserved "chat_stream", "chat_response";
 }
 
 // The HTTP/1.1 exchange of the response. The socket itself travels beside the
@@ -86,9 +86,9 @@ message Http {
   uint64 body_bytes = 10;
 }
 
-// A chat completion streamed as server-sent events, stopped at an event
+// A response the handler at `path` writes from its request's outputs, stopped at an event
 // boundary.
-message ChatStream {
+message Handled {
   // The request's record (`uniserve.request.Request`): the request as this
   // process submitted it, with the tokens it committed, its seed and the
   // position its contexts reached (`CacheResume.num_computed_tokens`). The
@@ -108,26 +108,32 @@ message ChatStream {
   Processor processor = 4;
   // The assistant blocks the response assembled so far.
   Assembly assembly = 5;
-  // The OpenAI chunks and server-sent events the response produced.
-  ChatChunks chunks = 6;
+  // The API path whose handler writes the response.
+  string path = 6;
+  // The request as the handler accepted it (`uniserve::request::Request`, its extra fields
+  // and whether it streams), as the module boundary encodes it.
+  bytes accepted = 7;
+  // The outputs of a response that does not stream, which its handler is given at once when
+  // the request ends, as the module boundary encodes them (`uniserve::handler::Output`).
+  bytes outputs = 8;
   // Engine events this process consumed, and the token count they carried:
   // the position on the request interface this state continues from.
-  uint64 consumed_events = 7;
-  uint64 consumed_tokens = 8;
-  // Whether the terminal usage chunk (stream_options.include_usage) is still
-  // owed to the client.
-  bool usage_owed = 9;
+  uint64 consumed_events = 9;
+  uint64 consumed_tokens = 10;
   // The request's identity in the engine that serves it: the stream the
   // successor takes over (with `consumed_events`) instead of submitting the
   // request again.
-  string engine_request_id = 10;
+  string engine_request_id = 11;
   // Which of the deployment's engine replicas serves the request: the
   // successor's connection to that one takes the stream over.
-  uint32 engine_replica = 11;
+  uint32 engine_replica = 12;
   // Where the engine stream's stop-string acknowledgements stand, for a
   // request whose tokens await the daemon's decoder; absent for one that
   // does not.
-  Acknowledgement acknowledgement = 12;
+  Acknowledgement acknowledgement = 13;
+  // Whether the body is server-sent events, which the successor keeps alive
+  // with comments while it waits for the engine.
+  bool events = 14;
 }
 
 // Where a request's stop-string acknowledgements stand on its engine stream
@@ -146,35 +152,6 @@ message Acknowledgement {
   // Of those, the tokens this process's decoder acknowledged as completing
   // no stop string.
   uint64 acknowledged_tokens = 2;
-}
-
-// One chat completion responded as a single JSON body.
-message ChatResponse {
-  // The request's record, as `ChatStream.request`.
-  bytes request = 1;
-  // How input processing lowered the request, as `ChatStream.lowering`.
-  Lowering lowering = 2;
-  // The incremental detokenizer and the stop-string decisions.
-  Decode decode = 3;
-  // The parsers' state.
-  Processor processor = 4;
-  // The assistant blocks assembled so far.
-  Assembly assembly = 5;
-  // What the non-streaming response collected: the message, token ids,
-  // logprobs, images and usage.
-  ChatCollection collection = 6;
-  // The request's identity in the engine that serves it, as
-  // `ChatStream.engine_request_id`; `consumed_events` and `consumed_tokens`
-  // are `ChatStream.consumed_events` and `ChatStream.consumed_tokens`.
-  string engine_request_id = 7;
-  uint64 consumed_events = 8;
-  uint64 consumed_tokens = 9;
-  // Which of the deployment's engine replicas serves the request, as
-  // `ChatStream.engine_replica`.
-  uint32 engine_replica = 10;
-  // Where its stop-string acknowledgements stand, as
-  // `ChatStream.acknowledgement`.
-  Acknowledgement acknowledgement = 11;
 }
 
 // A video job's artifact streamed as the response body.
@@ -199,12 +176,13 @@ message Lowering {
   bool prompt_logprobs = 3;
   // Whether generated-token log-probabilities were requested.
   bool logprobs = 4;
-  // The response's OpenAI fields.
-  ChatResponseOptions response = 6;
+  // The request's identity, which names it in errors and logs.
+  string request_id = 9;
   // The response's clock is its assembly's (`Assembly.started_unix_us`). Its
-  // parsers are the request's processor's, whose state is `Processor`.
-  reserved 5, 7, 8;
-  reserved "parser", "compile_us", "started_unix_us";
+  // parsers are the request's processor's, whose state is `Processor`. Its
+  // response's fields are its handler's (`Handled.accepted`).
+  reserved 5, 6, 7, 8;
+  reserved "parser", "compile_us", "started_unix_us", "response";
 }
 
 // Incremental detokenization and stop strings of one generation.
@@ -217,31 +195,6 @@ message TextDecode {
   repeated string stop_strings = 3;
   // Generated tokens before stop strings can end the request.
   uint32 min_tokens = 4;
-}
-
-// The OpenAI fields every chunk and the final body of a chat response carry.
-message ChatResponseOptions {
-  // The response identifier.
-  string request_id = 1;
-  // The model name the response reports.
-  string response_model = 2;
-  // Whether streamed responses carry a terminal usage chunk.
-  bool include_usage = 3;
-  // Whether generated-token logprobs were requested.
-  bool requested_logprobs = 4;
-  // Whether prompt-token logprobs were requested.
-  bool include_prompt_logprobs = 5;
-  // Whether parsed reasoning is exposed.
-  bool include_reasoning = 6;
-  // Whether token identifiers are exposed.
-  bool return_token_ids = 7;
-  // Whether textual tokens are token-identifier placeholders.
-  bool return_tokens_as_token_ids = 8;
-  // The response timestamp, in seconds since the UNIX epoch, shared by every
-  // chunk.
-  uint64 created = 9;
-  // How many of a generated position's candidates `top_logprobs` lists.
-  uint32 top_logprobs = 10;
 }
 
 // The incremental detokenizer and the stop-string decisions of the events
@@ -345,42 +298,6 @@ message OpenToolCall {
   string id = 2;
   string name = 3;
   string arguments = 4;
-}
-
-// The chat-completion chunks and server-sent events of a streamed response.
-message ChatChunks {
-  // Whether a tool call was published, which the finish reason follows.
-  reserved 2, 3;
-  reserved "image_steps", "completed_images";
-  bool saw_tool_calls = 1;
-  // Whether a reasoning block is open that the client does not see.
-  bool inside_hidden_reasoning = 4;
-  // Whether the current update's metadata belongs to hidden reasoning.
-  bool suppress_current_update_metadata = 5;
-  // Body frames produced, and whether the terminal `[DONE]` event is written.
-  uint64 frames = 6;
-  bool done = 7;
-  // The response's `created` timestamp, in seconds since the UNIX epoch,
-  // which every chunk repeats.
-  uint64 created = 9;
-}
-
-// What a non-streaming chat completion collected from the request's events.
-message ChatCollection {
-  // The assistant message's closed blocks.
-  repeated AssistantBlock blocks = 1;
-  // The prompt's token identifiers.
-  repeated uint32 prompt_token_ids = 2;
-  // Prompt logprobs, when collected.
-  optional DecodedPromptLogprobs prompt_logprobs = 3;
-  // Generated-token logprobs concatenated across updates.
-  optional DecodedLogprobs logprobs = 4;
-  // Generated token identifiers.
-  repeated uint32 token_ids = 5;
-  // A collector is passed on only before the terminal event, so its state
-  // states no finish reason, usage or stop reason.
-  reserved 6, 7, 8, 9, 10;
-  reserved "images", "image_steps_per_image", "finish_reason", "usage", "stop_reason";
 }
 
 // One closed assistant content block.

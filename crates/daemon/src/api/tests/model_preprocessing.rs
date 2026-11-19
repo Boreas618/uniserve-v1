@@ -577,11 +577,10 @@ fn a_harness_conversation_grows_by_its_new_turns() {
         serde_json::json!({"role": "tool", "tool_call_id": "call_1", "content": "fn main() {}"}),
     ]);
 
-    let (first_turn, first_lowering) = turn(first);
+    let (first_turn, _) = turn(first);
     let (second_turn, _) = turn(second);
 
     assert_eq!(first_turn.max_und_tokens, 64);
-    assert!(first_lowering.response.unwrap().include_usage);
     assert!(first_turn.cache.isolation_key.is_some());
     assert_eq!(
         first_turn.cache.isolation_key,

@@ -287,6 +287,20 @@ pub trait Host: Send + 'static {
         None
     }
 
+    /// The base's clock: nanoseconds since the UNIX epoch.
+    fn now(&mut self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+            })
+    }
+
+    /// The names a request may name the served model by, the served model name first.
+    fn models(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The message of the options that serve.
     fn queue_options(&mut self) -> Vec<u8> {
         Vec::new()

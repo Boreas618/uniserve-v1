@@ -89,6 +89,8 @@ mod imports {
         pub(super) fn request_extra(request: u64, name: *const u8, len: usize) -> i64;
 
         pub(super) fn queue_options() -> u64;
+        pub(super) fn models() -> u64;
+        pub(super) fn now() -> u64;
         pub(super) fn group_hit(group: u32, request: u64) -> u32;
         pub(super) fn series(name: *const u8, len: usize) -> u32;
         pub(super) fn series_quantile(series: u32, window_ns: u64, quantile: f64) -> f64;
@@ -810,6 +812,43 @@ pub fn request_extra(request: &Request, name: &str) -> Option<String> {
         native::expect("request_extra", |host| {
             Ok(host.request_extra(request.id().0, name))
         })
+    }
+}
+
+/// The base's clock now: nanoseconds since the UNIX epoch.
+pub fn now() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    // SAFETY: an import with no arguments.
+    unsafe {
+        imports::now()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        native::expect("now", |host| Ok(host.now()))
+    }
+}
+
+/// The names a request may name the served model by, the served model name first.
+pub fn models() -> Vec<String> {
+    #[cfg(target_arch = "wasm32")]
+    let bytes = {
+        // SAFETY: an import with no arguments; it hands over the names' message.
+        crate::abi::guest::take(unsafe { imports::models() })
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = {
+        let names = native::expect("models", |host| Ok(host.models()));
+        match crate::abi::encode(&names) {
+            Ok(bytes) => bytes,
+            Err(error) => panic!("the base's model names: {error}"),
+        }
+    };
+
+    match crate::abi::decode(&bytes) {
+        Ok(names) => names,
+        Err(error) => panic!("the base's model names: {error}"),
     }
 }
 

@@ -22,6 +22,11 @@ impl Instant {
     pub const fn as_nanos(self) -> u64 {
         self.0
     }
+
+    /// The base's clock now.
+    pub fn now() -> Self {
+        Self(crate::base::now())
+    }
 }
 
 impl Sub for Instant {

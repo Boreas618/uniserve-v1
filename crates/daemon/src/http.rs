@@ -14,7 +14,7 @@ pub mod command;
 pub(crate) mod conn;
 pub(crate) mod handoff;
 pub(crate) mod listener;
-mod middleware;
+pub(crate) mod middleware;
 pub(crate) mod node;
 pub(crate) mod state;
 pub(crate) mod stream;
@@ -35,7 +35,7 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
 use crate::api::openai::video_jobs::VideoJobs;
-use crate::api::openai::{self, ApiError, chat_completions, videos};
+use crate::api::openai::{ApiError, videos};
 use crate::config::{Config, MediaConfig, ServerConfig};
 use crate::http::listener::Listener;
 use crate::http::middleware::ConcurrencyLimit;
@@ -310,40 +310,45 @@ pub(crate) fn router(
         Arc::clone(&handoff),
         server.stream_keep_alive,
     );
-    let mut generation = Router::new();
-    let mut api = openai::models_router(Arc::clone(&app));
-    for task in engine.supported_tasks() {
-        match task {
-            Task::Generate => {
-                generation = generation.merge(chat_completions::router(Arc::clone(&app)));
-            }
-            Task::VideoGeneration => {
-                generation = generation.merge(videos::generation_router(
-                    Arc::clone(&app),
-                    video_body_limit,
-                ));
-                api = api.merge(videos::job_router(
-                    Arc::clone(&app),
-                    Arc::clone(&jobs),
-                    video_body_limit,
-                ));
-            }
-        }
+    // The video routes, of a video model alone; their generation route is admitted under the
+    // in-flight limit.
+    let overloaded =
+        |message| ApiError::service_unavailable("server_overloaded", message).into_response();
+    let mut api = Router::new();
+    if engine.supported_tasks().contains(&Task::VideoGeneration) {
+        let generation = videos::generation_router(Arc::clone(&app), video_body_limit);
+        let jobs = videos::job_router(Arc::clone(&app), Arc::clone(&jobs), video_body_limit);
+        api = timeout(jobs).merge(limited(timeout(generation), overloaded));
     }
-    let generation = limited(timeout(generation), |message| {
-        ApiError::service_unavailable("server_overloaded", message).into_response()
-    });
-    let api = timeout(api)
-        .merge(generation)
-        .layer(from_fn(move |request: Request, next: Next| {
-            middleware::track_http_metrics(recorder.clone(), request, next)
-        }));
+    let routed = recorder.clone();
+    let api = api.layer(from_fn(move |request: Request, next: Next| {
+        middleware::track_http_metrics(routed.clone(), request, next)
+    }));
 
-    // A path no built-in endpoint serves is the deployment's handlers' (`api::handlers`), behind
-    // the same API key, and not found when no handler covers it.
+    // Every other path is served by the handler that covers it (`api::handlers`): the built-in
+    // endpoints and the deployment's. A handled request that computes is admitted under the
+    // in-flight limit, which the handler path reads; every handled request is recorded under the
+    // path of the handler that serves it.
     let mut handled = Router::new()
         .fallback(crate::api::handlers::serve)
         .with_state(Arc::clone(&app));
+    if let Some(limit) = &limit {
+        handled = handled.layer(axum::Extension(limit.clone()));
+    }
+    if let Some(timeout) = server.request_timeout {
+        handled = handled.layer(from_fn(move |request: Request, next: Next| {
+            middleware::enforce_timeout(timeout, request, next)
+        }));
+    }
+    let handlers = Arc::clone(&engine);
+    handled = handled.layer(from_fn(move |request: Request, next: Next| {
+        let path = handlers
+            .processor()
+            .processors()
+            .covering(request.uri().path())
+            .unwrap_or_else(|| "unmatched".to_owned());
+        middleware::record_http_metrics(recorder.clone(), path, request, next)
+    }));
     if let Some(key) = &server.api_key {
         let key: Arc<str> = Arc::from(key.as_str());
         handled = handled.layer(from_fn(move |request: Request, next: Next| {

@@ -554,11 +554,7 @@ impl Processor {
             }),
             prompt_logprobs: generation.sampling.prompt_logprobs_requested(),
             logprobs: generation.sampling.generated_logprobs_requested(),
-            response: Some(response_options(
-                request_id,
-                request,
-                generation.sampling.n_logprobs,
-            )),
+            request_id: request_id.to_owned(),
         };
         Ok((generation, lowering, session))
     }
@@ -573,39 +569,6 @@ pub fn prompt_tail<'p>(tokenizer: &HuggingFaceTokenizer, prompt: &'p [u32]) -> &
         .rposition(|id| tokenizer.is_special_id(*id))
         .unwrap_or(0);
     &prompt[start..]
-}
-
-/// The OpenAI fields the response to `request` carries, named `request_id`.
-///
-/// The route has checked that `request.model` names the served model or a loaded adapter, so
-/// the response names it back. `top_logprobs` is the count of a generated position's candidates
-/// the engine request computes, which the response lists.
-fn response_options(
-    request_id: &str,
-    request: &ChatCompletionRequest,
-    top_logprobs: u32,
-) -> handoff::ChatResponseOptions {
-    handoff::ChatResponseOptions {
-        request_id: request_id.to_owned(),
-        response_model: request.model.clone(),
-        include_usage: request
-            .stream_options
-            .as_ref()
-            .and_then(|options| options.include_usage)
-            .unwrap_or(false),
-        requested_logprobs: request.logprobs,
-        // Only a response returned as one document carries prompt logprobs.
-        include_prompt_logprobs: request.prompt_logprobs.is_some(),
-        include_reasoning: request.include_reasoning,
-        return_token_ids: request.return_token_ids.unwrap_or(false),
-        return_tokens_as_token_ids: request.return_tokens_as_token_ids.unwrap_or(false),
-        // One timestamp for the whole response, shared by every streamed chunk.
-        created: crate::api::since_epoch().as_secs(),
-        // How many of a generated position's candidates `top_logprobs` lists, the sampled
-        // token first: the request's count, zero when unset, as vLLM's
-        // `chat_top_logprobs_limit`.
-        top_logprobs,
-    }
 }
 
 /// Checks the rules of a chat request that its schema does not state.

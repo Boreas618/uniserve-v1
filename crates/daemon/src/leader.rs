@@ -15,7 +15,7 @@
 //!    it when it migrates;
 //! 3. the events are assembled into public [`RequestOutput`] events: a
 //!    token request's by the body that writes its response
-//!    (`openai::run::GenerationRun`, through the `OutputProcessor`
+//!    (`api::handlers::Handled`, through the `OutputProcessor`
 //!    [`Leader::generate`] built), a media request's by
 //!    [`output::media_output`] wrapped in `RequestStats`; either records the
 //!    request's metrics once.
@@ -1199,13 +1199,14 @@ impl Leader {
     /// output processor that turns them into the response named `request_id`.
     ///
     /// The caller drives the body one engine event at a time
-    /// (`openai::run::GenerationRun`), so the response can stop at an engine
+    /// (`api::handlers::Handled`), so the response can stop at an engine
     /// event boundary and go on in the daemon's next image.
     ///
     /// The request's `image_url` parts are fetched only for a model that
     /// accepts image input; for any other model, input processing refuses them
     /// without network access. `adapter` is the LoRA adapter the request's
-    /// model names, when it names one.
+    /// model names, when it names one. `started` is when the request arrived, the origin of
+    /// every latency it reports.
     ///
     /// # Errors
     ///
@@ -1217,6 +1218,7 @@ impl Leader {
         request: crate::api::protocol::ChatCompletionRequest,
         adapter: Option<AdapterSelection>,
         trace: u64,
+        started: Instant,
     ) -> Result<
         (
             Box<dyn crate::api::events::Events>,
@@ -1224,7 +1226,6 @@ impl Leader {
         ),
         crate::api::openai::ApiError,
     > {
-        let started = Instant::now();
         let session = request.prompt_cache_key.clone();
         // The request is processed, and its output decoded, by the processor that serves when it
         // arrives, whatever replaces it meanwhile.

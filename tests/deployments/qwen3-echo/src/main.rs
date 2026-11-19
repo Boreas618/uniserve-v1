@@ -1,10 +1,14 @@
-//! A deployment of the dense Qwen3 model with an endpoint of its own: `POST /v1/echo` takes a
-//! prompt as plain text and responds with the model's greedy completion of it as plain text,
-//! streamed as it generates and ended by a newline.
+//! A deployment of the dense Qwen3 model with two endpoints of its own:
+//!
+//! - `POST /v1/echo` takes a prompt as plain text and responds with the model's greedy
+//!   completion of it as plain text, streamed as it generates and ended by a newline;
+//! - `POST /v1/chat/completions` covers the built-in chat endpoint: it is the built-in one
+//!   (`openai::ChatCompletions`), with every request decoded greedily whatever its sampling
+//!   fields state.
 
-use uniserve::handler::{Completion, Handler, http};
+use openai::ChatCompletions;
+use uniserve::handler::{Failure, Handler, Output, http};
 use uniserve::request::Request;
-use uniserve::{Error, Result};
 
 /// The model name the endpoint's requests state, the deployment's `served_model_name`.
 const MODEL: &str = "qwen3-handler";
@@ -15,52 +19,85 @@ const MAX_TOKENS: u32 = 32;
 /// The endpoint: a plain-text prompt in, its greedy completion out.
 struct Echo;
 
-/// `text` as the contents of a JSON string.
-fn escaped(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
-        match character {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            control if control < ' ' => escaped.push_str(&format!("\\u{:04x}", control as u32)),
-            other => escaped.push(other),
-        }
-    }
-    escaped
+/// A plain-text refusal of status `status`.
+fn refused(status: u16, message: &str) -> http::Response {
+    http::Response::new(status)
+        .header("content-type", "text/plain")
+        .body(message.as_bytes().to_vec())
 }
 
 impl Handler for Echo {
-    fn accept(&self, http: &http::Request) -> Result<Request> {
+    fn accept(&self, http: &http::Request) -> Result<Request, http::Response> {
         let prompt = std::str::from_utf8(http.body())
-            .map_err(|error| Error::new(format!("the prompt is not UTF-8: {error}")))?;
+            .map_err(|error| refused(400, &format!("the prompt is not UTF-8: {error}")))?;
         if prompt.is_empty() {
-            return Err(Error::new("the request states no prompt"));
+            return Err(refused(400, "the request states no prompt"));
         }
 
         // One user message, answered greedily without the model's reasoning.
-        let body = format!(
-            "{{\"model\":\"{MODEL}\",\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}],\
-             \"max_tokens\":{MAX_TOKENS},\"temperature\":0,\
-             \"chat_template_kwargs\":{{\"enable_thinking\":false}}}}",
-            escaped(prompt)
-        );
-        Ok(Request::chat(body.into_bytes()))
+        let body = serde_json::json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": MAX_TOKENS,
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": false},
+        });
+        Ok(Request::chat(body.to_string().into_bytes()).streamed())
     }
 
-    fn respond(&self, _request: &Request, completion: &Completion) -> Vec<u8> {
-        // The text so far; the end of generation ends the line.
-        let mut body = completion.text().as_bytes().to_vec();
-        if completion.finished() {
-            body.push(b'\n');
+    fn respond(&self, _request: &Request, outputs: &[Output]) -> http::Response {
+        // The head, before any output.
+        if outputs.is_empty() {
+            return http::Response::new(200).header("content-type", "text/plain");
         }
-        body
+
+        // The text each step adds; the end of generation ends the line.
+        let mut body = Vec::new();
+        for output in outputs {
+            match output {
+                Output::Text(text) => body.extend_from_slice(text.as_bytes()),
+                Output::Finished { .. } => body.push(b'\n'),
+                Output::Failed(Failure { message, .. }) => {
+                    body.extend_from_slice(format!("\nfailed: {message}\n").as_bytes());
+                }
+                _ => {}
+            }
+        }
+        http::Response::new(200).body(body)
+    }
+}
+
+/// The built-in chat endpoint, with every request decoded greedily.
+struct Greedy;
+
+impl Handler for Greedy {
+    fn accept(&self, http: &http::Request) -> Result<Request, http::Response> {
+        // A body that is not a JSON object goes to the built-in endpoint as it came, which
+        // refuses it.
+        let Ok(serde_json::Value::Object(mut body)) = serde_json::from_slice(http.body()) else {
+            return ChatCompletions.accept(http);
+        };
+        body.insert("temperature".to_owned(), serde_json::json!(0));
+        body.remove("top_p");
+        body.remove("top_k");
+
+        let greedy = http::Request::new(
+            http.method(),
+            http.path(),
+            http.headers().to_vec(),
+            serde_json::Value::Object(body).to_string().into_bytes(),
+        );
+        ChatCompletions.accept(&greedy)
+    }
+
+    fn respond(&self, request: &Request, outputs: &[Output]) -> http::Response {
+        ChatCompletions.respond(request, outputs)
     }
 }
 
 fn main() {
     qwen3::register();
     uniserve::register::handler("/v1/echo", Echo);
+    // At the built-in chat endpoint's own path: the deployment's registration covers it.
+    uniserve::register::handler("/v1/chat/completions", Greedy);
 }

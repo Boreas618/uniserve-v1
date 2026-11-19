@@ -1407,6 +1407,7 @@ dependencies = [
  "libc",
  "llm-multimodal",
  "media",
+ "openai",
  "opentelemetry-proto",
  "platform",
  "png",
@@ -2252,7 +2253,9 @@ dependencies = [
 name = "deployment-qwen3-echo"
 version = "2.0.0"
 dependencies = [
+ "openai",
  "qwen3",
+ "serde_json",
  "uniserve",
 ]
 
@@ -4608,6 +4611,15 @@ name = "oorandom"
 version = "11.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
+
+[[package]]
+name = "openai"
+version = "2.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uniserve",
+]
 
 [[package]]
 name = "opentelemetry"
