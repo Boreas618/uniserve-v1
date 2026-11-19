@@ -1,6 +1,6 @@
-//! The operators DeepSeek-V4 computes beyond the base's, each with its Triton program
-//! (`deepseek_v4.py`): the block-scaled products, the routed experts, the hyper-connections and
-//! the attention over a request's overwritten state.
+//! The operators DeepSeek-V4.1 computes beyond the base's, each with its Triton program
+//! (`deepseek_v41.py`): the block-scaled products, the routed experts, the engram lookups, the
+//! hyper-connections and the attention over a request's overwritten state.
 //!
 //! Each operator is declared here with its kernel, registered by [`register`].
 
@@ -9,12 +9,12 @@ use uniserve::ops::{Kernel, Op};
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, register};
 
-/// The programs' source, `deepseek_v4.py`.
-const TEXT: &str = include_str!("deepseek_v4.py");
+/// The programs' source, `deepseek_v41.py`.
+const TEXT: &str = include_str!("deepseek_v41.py");
 
 /// The programs, each the function of its operator's name in a module of that name: one source,
 /// the file named for each.
-const PROGRAMS: &[&str] = &[
+const PROGRAMS: [&str; 23] = [
     "block_linear",
     "swiglu",
     "route",
@@ -27,49 +27,114 @@ const PROGRAMS: &[&str] = &[
     "hc_weights",
     "hc_reduce",
     "hc_post",
-    "hc_head",
     "hc_expand",
     "rope_heads",
     "key_prepare",
     "compress",
+    "select_entries",
     "attend",
     "commit",
+    "engram_hash",
+    "engram_record",
+    "engram_lookup",
+    "engram_gate",
 ];
 
-/// The files of every program's module.
-const FILES: [File; 19] = {
-    let mut files = [File {
-        path: "",
+/// The file of every program's module, `<program>.py`, each holding the whole source.
+const FILES: [File; 23] = [
+    File {
+        path: "block_linear.py",
         text: TEXT,
-    }; 19];
-    let paths = [
-        "block_linear.py",
-        "swiglu.py",
-        "route.py",
-        "align.py",
-        "expert_up.py",
-        "expert_down.py",
-        "combine.py",
-        "add_round.py",
-        "hc_mix.py",
-        "hc_weights.py",
-        "hc_reduce.py",
-        "hc_post.py",
-        "hc_head.py",
-        "hc_expand.py",
-        "rope_heads.py",
-        "key_prepare.py",
-        "compress.py",
-        "attend.py",
-        "commit.py",
-    ];
-    let mut index = 0;
-    while index < 19 {
-        files[index].path = paths[index];
-        index += 1;
-    }
-    files
-};
+    },
+    File {
+        path: "swiglu.py",
+        text: TEXT,
+    },
+    File {
+        path: "route.py",
+        text: TEXT,
+    },
+    File {
+        path: "align.py",
+        text: TEXT,
+    },
+    File {
+        path: "expert_up.py",
+        text: TEXT,
+    },
+    File {
+        path: "expert_down.py",
+        text: TEXT,
+    },
+    File {
+        path: "combine.py",
+        text: TEXT,
+    },
+    File {
+        path: "add_round.py",
+        text: TEXT,
+    },
+    File {
+        path: "hc_mix.py",
+        text: TEXT,
+    },
+    File {
+        path: "hc_weights.py",
+        text: TEXT,
+    },
+    File {
+        path: "hc_reduce.py",
+        text: TEXT,
+    },
+    File {
+        path: "hc_post.py",
+        text: TEXT,
+    },
+    File {
+        path: "hc_expand.py",
+        text: TEXT,
+    },
+    File {
+        path: "rope_heads.py",
+        text: TEXT,
+    },
+    File {
+        path: "key_prepare.py",
+        text: TEXT,
+    },
+    File {
+        path: "compress.py",
+        text: TEXT,
+    },
+    File {
+        path: "select_entries.py",
+        text: TEXT,
+    },
+    File {
+        path: "attend.py",
+        text: TEXT,
+    },
+    File {
+        path: "commit.py",
+        text: TEXT,
+    },
+    File {
+        path: "engram_hash.py",
+        text: TEXT,
+    },
+    File {
+        path: "engram_record.py",
+        text: TEXT,
+    },
+    File {
+        path: "engram_lookup.py",
+        text: TEXT,
+    },
+    File {
+        path: "engram_gate.py",
+        text: TEXT,
+    },
+];
 
 /// Triton's pointer type of a tensor's elements. Every operand is a tensor the base allocated or
 /// a weight, whose rows start on sixteen-byte bounds.
@@ -143,10 +208,9 @@ fn launch(
         }
     }
 
-    let index = PROGRAMS
-        .iter()
-        .position(|program| *program == kernel)
-        .ok_or_else(|| Error::new(format!("no program `{kernel}`")))?;
+    let Some(index) = PROGRAMS.iter().position(|program| *program == kernel) else {
+        return Err(Error::new(format!("no program `{kernel}`")));
+    };
     let source = Source::Triton {
         files: std::slice::from_ref(&FILES[index]),
         module: PROGRAMS[index],
@@ -159,6 +223,15 @@ fn launch(
 /// A program's warps.
 fn warps(count: i64) -> Constant {
     ("num_warps", Value::Integer(count))
+}
+
+/// The lanes the programs over a batch's requests search its offsets in: a power of two
+/// beyond the batch's requests.
+fn request_lanes(offsets: &Tensor) -> Constant {
+    (
+        "REQUESTS",
+        Value::from(offsets.len().next_power_of_two().max(2)),
+    )
 }
 
 /// Declares an operator of named fields, in the order its kernel reads them: `read`
@@ -201,10 +274,9 @@ macro_rules! operator {
 
 operator! {
     /// `out[:, g] = x[:, g] · weight[g]ᵀ` for each of `groups` groups of `x`'s columns and
-    /// `weight`'s rows: a 16-bit weight, or an E4M3 weight with one E8M0 scale a 128 × 128
-    /// block (`scale`), whose product quantizes each row's 128 activations of a block to E4M3
-    /// at a power-of-two scale (`quantize` 1) or decodes the weight to BF16 (`quantize` 0).
-    /// `out` `[rows, groups · columns]` in its own element type.
+    /// `weight`'s rows: a 16-bit weight, or an E4M3 weight with one E8M0 scale a 32 × 32 block
+    /// (`scale`). With `quantize` 1 each row's activations are quantized to E4M3 per 32 at a
+    /// power-of-two scale first. `out` `[rows, groups · columns]` in its own element type.
     BlockLinear, BlockLinearArgs = "block_linear" {
         x: read,
         weight: read,
@@ -259,7 +331,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                 ("BLOCK_M", Value::from(tile)),
                 ("BLOCK_N", Value::Integer(128)),
                 ("WEIGHT", Value::Integer(i64::from(blocked))),
-                ("QUANT", Value::Bool(blocked && a.quantize == 1)),
+                ("QUANT", Value::Bool(a.quantize == 1)),
                 warps(4),
                 ("num_stages", Value::Integer(3)),
             ],
@@ -299,17 +371,13 @@ impl Kernel<Swiglu> for SwigluKernel {
 
 operator! {
     /// Each token's experts and their weights from its router logits `logits` `[tokens,
-    /// experts]` FP32: the experts of a hashed layer's `table` row of the token's id (`ids`),
-    /// else the `top` largest `sqrt(softplus(logit)) + bias`; each weight its expert's score
-    /// over the chosen scores' sum, times `scale`. `out` `[tokens, 2 · top]` I32: the experts,
-    /// then the weights' FP32 bits.
+    /// experts]` FP32: the `top` largest `sqrt(softplus(logit)) + bias`, each weight its
+    /// expert's score over the chosen scores' sum, times `scale`. `out` `[tokens, 2 · top]`
+    /// I32: the experts, then the weights' FP32 bits.
     Route, RouteArgs = "route" {
         logits: read,
         bias: read,
-        table: read,
-        ids: read,
         scale: float,
-        hashed: integer,
         out: write,
     }
 }
@@ -328,17 +396,14 @@ impl Kernel<Route> for RouteKernel {
             vec![
                 Param::Read("logits_ptr", a.logits),
                 Param::Read("bias_ptr", a.bias),
-                Param::Read("table_ptr", a.table),
-                Param::Read("ids_ptr", a.ids),
                 Param::Write("out_ptr", a.out),
                 Param::Float("scale", a.scale),
-                Param::Int("vocabulary", a.table.len()),
             ],
             &[
                 ("EXPERTS", Value::from(experts)),
+                ("PADDED", Value::from(experts.next_power_of_two())),
                 ("TOP", Value::from(top)),
                 ("LANES", Value::from(top.next_power_of_two())),
-                ("HASHED", Value::Bool(a.hashed == 1)),
                 warps(4),
             ],
             [tokens, 1, 1],
@@ -405,9 +470,10 @@ impl Kernel<Align> for AlignKernel {
                 Param::Int("capacity", grouping.capacity),
                 Param::Int("block_count", grouping.tiles),
                 Param::Int("first", a.first),
+                Param::Int("held", a.held),
             ],
             &[
-                ("HELD", Value::from(a.held)),
+                ("HELD", Value::from(a.held.next_power_of_two())),
                 ("TOP", Value::from(top)),
                 ("BLOCK_M", Value::from(EXPERT_TILE)),
                 ("CHUNK", Value::Integer(1024)),
@@ -422,10 +488,10 @@ impl Kernel<Align> for AlignKernel {
 operator! {
     /// The first expert product of every route and its gated activation: `out[slot] = weight ·
     /// silu(min(g, limit)) · clamp(u, ±limit)`, `g` and `u` the route's expert's gate and up
-    /// products of its token's row of `x` `[tokens, depth]`, read in BF16. `up_gate` `[held, 2 ·
-    /// width, depth / 2]` U8 holds each held expert's FP4 gate rows, then its up rows, `scale`
-    /// `[held, 2 · width, depth / 32]` their E8M0 scales; `aligned` is [`Align`]'s output and
-    /// `routes` [`Route`]'s; `out` `[capacity, width]` BF16.
+    /// products of its token's row of `x` `[tokens, depth]`, quantized to E4M3 per 32.
+    /// `up_gate` `[held, 2 · width, depth / 2]` U8 holds each held expert's FP4 gate rows, then
+    /// its up rows, `scale` `[held, 2 · width, depth / 32]` their E8M0 scales; `aligned` is
+    /// [`Align`]'s output and `routes` [`Route`]'s; `out` `[capacity, width]` BF16.
     ExpertUp, ExpertUpArgs = "expert_up" {
         x: read,
         aligned: read,
@@ -473,9 +539,9 @@ impl Kernel<ExpertUp> for ExpertUpKernel {
 
 operator! {
     /// The second expert product of every route: `out[route] = h[slot] · downᵀ` of the slot's
-    /// expert, `h` `[capacity, depth]` BF16, `down` `[held, width, depth / 2]` U8 FP4 with its
-    /// scales `scale`, `aligned` [`Align`]'s output; `out` `[routes, width]` BF16 at each held
-    /// route.
+    /// expert, `h` `[capacity, depth]` BF16 quantized to E4M3 per 32, `down` `[held, width,
+    /// depth / 2]` U8 FP4 with its scales `scale`, `aligned` [`Align`]'s output; `out`
+    /// `[routes, width]` BF16 at each held route.
     ExpertDown, ExpertDownArgs = "expert_down" {
         h: read,
         aligned: read,
@@ -671,16 +737,18 @@ impl Kernel<HcWeights> for HcWeightsKernel {
 }
 
 operator! {
-    /// A block's input from a token's streams `x` `[tokens, hc, dim]`, `out = Σ_i pre_i · x_i`
-    /// with `pre` from [`HcWeights`]'s output `weights`: `[tokens, dim]` BF16.
-    HcReduce, HcReduceArgs = "hc_reduce" { weights: read, x: read, out: write }
+    /// A sublayer's input from a token's streams `x` `[tokens, hc, dim]`, `out = Σ_i pre_i ·
+    /// x_i` with `pre` from [`HcWeights`]'s output `weights` `[tokens, (2 + hc) · hc]`, or with
+    /// `first` 1 the first stream (`weights` unread): `[tokens, dim]` BF16.
+    HcReduce, HcReduceArgs = "hc_reduce" { weights: read, x: read, first: integer, out: write }
 }
 
 struct HcReduceKernel;
 
 impl Kernel<HcReduce> for HcReduceKernel {
     fn launch(&self, a: HcReduceArgs<'_>) -> Result<()> {
-        let (tokens, dim, hc) = (a.x.len(), a.out.width(), streams_of(a.weights.width()));
+        let (tokens, dim) = (a.x.len(), a.out.width());
+        let hc = a.x.shape().get(1).copied().unwrap_or(1);
         if tokens == 0 {
             return Ok(());
         }
@@ -696,6 +764,7 @@ impl Kernel<HcReduce> for HcReduceKernel {
             &[
                 ("HC", Value::from(hc)),
                 ("BLOCK", Value::Integer(1024)),
+                ("FIRST", Value::Bool(a.first == 1)),
                 warps(4),
             ],
             [tokens, dim.div_ceil(1024), 1],
@@ -704,9 +773,9 @@ impl Kernel<HcReduce> for HcReduceKernel {
 }
 
 operator! {
-    /// `out_j = post_j · f + Σ_i comb[i, j] · residual_i`: a block's output `f` `[tokens, dim]`
-    /// spread over the streams of `residual` `[tokens, hc, dim]`, BF16 like it; `post` and
-    /// `comb` from [`HcWeights`]'s output `weights`.
+    /// `out_j = post_j · f + Σ_i comb[i, j] · residual_i`: a sublayer's output `f` `[tokens,
+    /// dim]` spread over the streams of `residual` `[tokens, hc, dim]`, BF16 like it; `post`
+    /// and `comb` from [`HcWeights`]'s output `weights`.
     HcPost, HcPostArgs = "hc_post" { f: read, residual: read, weights: read, out: write }
 }
 
@@ -734,50 +803,6 @@ impl Kernel<HcPost> for HcPostKernel {
                 warps(4),
             ],
             [tokens, dim.div_ceil(1024), 1],
-        )
-    }
-}
-
-operator! {
-    /// The head's reduction of each token's streams, `out = Σ_i pre_i · x_i` with `pre =
-    /// sigmoid(mixes · scale + base) + eps`: `x` `[tokens, hc, dim]`, `out` `[tokens, dim]`
-    /// BF16.
-    HcHead, HcHeadArgs = "hc_head" {
-        mixes: read,
-        scale: read,
-        base: read,
-        x: read,
-        eps: float,
-        out: write,
-    }
-}
-
-struct HcHeadKernel;
-
-impl Kernel<HcHead> for HcHeadKernel {
-    fn launch(&self, a: HcHeadArgs<'_>) -> Result<()> {
-        let (tokens, hc, dim) = (a.x.len(), a.mixes.width(), a.out.width());
-        if tokens == 0 {
-            return Ok(());
-        }
-
-        launch(
-            "hc_head",
-            vec![
-                Param::Read("mixes_ptr", a.mixes),
-                Param::Read("scale_ptr", a.scale),
-                Param::Read("base_ptr", a.base),
-                Param::Read("x_ptr", a.x),
-                Param::Write("out_ptr", a.out),
-                Param::Int("dim", dim),
-                Param::Float("eps", a.eps),
-            ],
-            &[
-                ("HC", Value::from(hc)),
-                ("BLOCK", Value::Integer(1024)),
-                warps(4),
-            ],
-            [tokens, 1, 1],
         )
     }
 }
@@ -849,14 +874,14 @@ pub struct RopeHeadsArgs<'a> {
     pub x: &'a mut Tensor,
     pub positions: &'a Tensor,
     pub rotation: Rotation<'a>,
-    pub eps: f32,
-    pub norm: bool,
+    /// Whether each head is then rounded to E2M1 per 32 at a power-of-two scale.
+    pub quantize: bool,
     pub inverse: bool,
 }
 
-/// Each head of `x` in place: with `norm` divided by its RMS (`eps`), then its trailing
-/// channels turned by the token's angles (each pair's `position · freq`), or back by them with
-/// `inverse`.
+/// Each head of `x` in place: its trailing channels turned by the token's angles (each pair's
+/// `position · freq`), or back by them with `inverse`; with `quantize` the head is then rounded
+/// to E2M1 per 32 (the indexer's queries).
 pub struct RopeHeads;
 
 impl Op for RopeHeads {
@@ -868,7 +893,8 @@ impl Op for RopeHeads {
             Arg::Write(a.x),
             Arg::Read(a.positions),
             Arg::Read(a.rotation.freq),
-            Arg::Float(a.eps),
+            Arg::Integer(usize::from(a.quantize)),
+            Arg::Integer(usize::from(a.inverse)),
         ]
     }
 }
@@ -888,7 +914,6 @@ impl Kernel<RopeHeads> for RopeHeadsKernel {
             Param::Read("positions_ptr", a.positions),
             Param::Read("freq_ptr", a.rotation.freq),
             Param::Int("heads", heads),
-            Param::Float("eps", a.eps),
         ];
         params.extend(a.rotation.params());
         let [rope, yarn] = a.rotation.constants();
@@ -897,7 +922,7 @@ impl Kernel<RopeHeads> for RopeHeadsKernel {
             params,
             &[
                 ("DIM", Value::from(dim)),
-                ("NORM", Value::Bool(a.norm)),
+                ("QUANT", Value::Bool(a.quantize)),
                 ("INVERSE", Value::Bool(a.inverse)),
                 rope,
                 yarn,
@@ -916,8 +941,8 @@ pub struct KeyPrepareArgs<'a> {
     pub rotation: Rotation<'a>,
 }
 
-/// A token's key in place: its trailing channels turned at its position, the rest rounded to
-/// E4M3 per 64 channels.
+/// A token's window key in place: its trailing channels turned at its position, then the row
+/// rounded to E4M3 per 32 channels at a power-of-two scale.
 pub struct KeyPrepare;
 
 impl Op for KeyPrepare {
@@ -958,59 +983,47 @@ impl Kernel<KeyPrepare> for KeyPrepareKernel {
     }
 }
 
-/// Where one layer's state lies in a request's state row, in bytes, and the shape of its
-/// pooling.
+/// Where a compressing source's state lies in a request's state row, in bytes: the source
+/// layer's pooled projections, entries and index keys, which the layers it serves read.
 #[derive(Clone, Copy, Debug)]
-pub struct StateRows {
-    /// The keys of the last `window` positions, one BF16 row of `head_dim` a position modulo
-    /// `window`.
-    pub ring: usize,
-    /// The tokens one entry pools, `0` for a layer that does not compress.
+pub struct SourceRows {
+    /// The positions one entry pools.
     pub ratio: usize,
-    /// The compressor's projections of the last `coff · ratio` positions, one FP32 row of
-    /// `coff · head_dim` a position modulo `coff · ratio`: keys, then scores with their
-    /// positional bias added.
+    /// The compressor's projections of the last `ratio` positions, one FP32 row of `head_dim` a
+    /// position modulo `ratio`: keys, then scores (none for `ratio` 1).
     pub pool_kv: usize,
     pub pool_score: usize,
     /// The entries, one BF16 row of `head_dim` a group, `capacity` of them.
     pub stored: usize,
+    /// The index keys, one BF16 row of `index_head_dim` a group.
+    pub keys: usize,
     pub capacity: usize,
-    pub window: usize,
-}
-
-/// The lanes the programs over a batch's requests search its offsets in: a power of two
-/// beyond the batch's requests.
-fn request_lanes(offsets: &Tensor) -> Constant {
-    (
-        "REQUESTS",
-        Value::from(offsets.len().next_power_of_two().max(2)),
-    )
 }
 
 /// The arguments of [`Compress`].
 pub struct CompressArgs<'a> {
-    /// `[tokens, 2 · coff · dim]` FP32: the step's compressor keys, then scores.
+    /// `[tokens, ratio > 1 ? 2 · dim : dim]` FP32: the step's compressor keys, then scores.
     pub projections: &'a Tensor,
-    /// `[ratio, coff · dim]` FP32.
-    pub ape: &'a Tensor,
-    /// `[dim]`: the entries' norm.
+    /// `[dim]`: the latents' norm.
     pub norm: &'a Tensor,
+    /// `[index_dim, dim]` BF16 and `[index_dim]`: the index keys' projection and norm.
+    pub wk: &'a Tensor,
+    pub k_norm: &'a Tensor,
     pub rotation: Rotation<'a>,
-    /// `[rows, bytes]` U8: the state pool, each request's row as it left it.
-    pub state: &'a Tensor,
+    /// `[rows, bytes]` U8: the state pool, written in place.
+    pub state: &'a mut Tensor,
     /// `[requests]` U32: each request's row of the pool.
     pub slots: &'a Tensor,
     pub positions: &'a Tensor,
     pub offsets: &'a Tensor,
-    pub rows: StateRows,
+    pub rows: SourceRows,
     pub eps: f32,
-    /// `[tokens, dim]` BF16: the entry of each token that ends a group.
-    pub entries: &'a mut Tensor,
 }
 
-/// The entries the step's tokens complete: each token at the end of a group of `ratio` writes
-/// the softmax-weighted pool of the group's keys, normalized, turned at the group's first
-/// position and rounded to E4M3 outside the rotated channels.
+/// The entries and index keys the step's tokens complete, written into their requests' state:
+/// each token at the end of a group of `ratio` positions pools the group's keys, normalizes
+/// them, and writes the latent's index key and its entry, each turned at the group's first
+/// position and rounded to E2M1.
 pub struct Compress;
 
 impl Op for Compress {
@@ -1020,14 +1033,14 @@ impl Op for Compress {
     fn arguments<'a>(a: &'a mut CompressArgs<'_>) -> Vec<Arg<'a>> {
         vec![
             Arg::Read(a.projections),
-            Arg::Read(a.ape),
             Arg::Read(a.norm),
+            Arg::Read(a.wk),
+            Arg::Read(a.k_norm),
             Arg::Read(a.rotation.freq),
-            Arg::Read(a.state),
             Arg::Read(a.slots),
             Arg::Read(a.positions),
             Arg::Read(a.offsets),
-            Arg::Write(a.entries),
+            Arg::Write(a.state),
         ]
     }
 }
@@ -1036,29 +1049,33 @@ struct CompressKernel;
 
 impl Kernel<Compress> for CompressKernel {
     fn launch(&self, a: CompressArgs<'_>) -> Result<()> {
-        let (tokens, dim) = (a.entries.len(), a.entries.width());
+        let (tokens, dim) = (a.projections.len(), a.norm.len());
         if tokens == 0 {
             return Ok(());
         }
-        let (requests, bytes) = (a.offsets.len() - 1, a.state.width());
+        let (requests, bytes, pool_rows) = (a.offsets.len() - 1, a.state.width(), a.state.len());
         let lanes = request_lanes(a.offsets);
+        let rows = a.rows;
 
         let mut params = vec![
             Param::Read("proj_ptr", a.projections),
-            Param::Read("ape_ptr", a.ape),
             Param::Read("norm_ptr", a.norm),
+            Param::Read("wk_ptr", a.wk),
+            Param::Read("k_norm_ptr", a.k_norm),
             Param::Read("freq_ptr", a.rotation.freq),
-            Param::Read("state_ptr", a.state),
+            Param::Write("state_ptr", a.state),
             Param::Read("slots_ptr", a.slots),
             Param::Read("positions_ptr", a.positions),
             Param::Read("offsets_ptr", a.offsets),
-            Param::Write("entries_ptr", a.entries),
             Param::Int("requests", requests),
             Param::Int("tokens", tokens),
-            Param::Int("pool_rows", a.state.len()),
+            Param::Int("pool_rows", pool_rows),
             Param::Int("state_bytes", bytes),
-            Param::Int("pool_kv", a.rows.pool_kv),
-            Param::Int("pool_score", a.rows.pool_score),
+            Param::Int("pool_kv", rows.pool_kv),
+            Param::Int("pool_score", rows.pool_score),
+            Param::Int("stored", rows.stored),
+            Param::Int("keys", rows.keys),
+            Param::Int("capacity", rows.capacity),
             Param::Float("eps", a.eps),
         ];
         params.extend(a.rotation.params());
@@ -1067,60 +1084,115 @@ impl Kernel<Compress> for CompressKernel {
             "compress",
             params,
             &[
-                ("RATIO", Value::from(a.rows.ratio)),
-                ("COFF", Value::from(crate::attention::overlap(a.rows.ratio))),
+                ("RATIO", Value::from(rows.ratio)),
+                ("PROJ", Value::from(a.projections.width())),
                 ("DIM", Value::from(dim)),
+                ("INDEX", Value::from(a.wk.len())),
                 ("BLOCK_C", Value::Integer(64)),
                 lanes,
                 rope,
                 yarn,
                 warps(4),
+                ("num_stages", Value::Integer(1)),
             ],
             [tokens, 1, 1],
         )
     }
 }
 
-/// The arguments of [`Attend`].
-pub struct AttendArgs<'a> {
-    /// `[tokens, heads, dim]` BF16.
-    pub query: &'a Tensor,
-    /// `[tokens, dim]` BF16: the step's keys.
-    pub keys: &'a Tensor,
-    /// `[tokens, dim]` BF16: the entries the step's tokens complete.
-    pub entries: &'a Tensor,
-    pub state: &'a Tensor,
-    pub slots: &'a Tensor,
-    /// `[heads]` FP32.
-    pub sink: &'a Tensor,
-    pub positions: &'a Tensor,
-    pub offsets: &'a Tensor,
-    pub rows: StateRows,
-    pub scale: f32,
-    /// `[tokens, heads, dim]` BF16.
-    pub out: &'a mut Tensor,
+operator! {
+    /// The entries each token's attention reads, the indexer's top `out.width()`: each token's
+    /// score of the entries its position sees (the groups of `ratio` positions ended at or
+    /// before it), `Σ_h relu(q_h · k) · w_h · scale` of its index queries `query` `[tokens,
+    /// heads, index_dim]` BF16 and weights `weights` `[tokens, heads]` BF16 against the state's
+    /// index keys (`keys` byte offset, `capacity` rows), into the scratch `scores` `[tokens,
+    /// capacity]` FP32. `out` `[tokens, topk]` I32 lists the highest in increasing order, every
+    /// visible entry while they number no more; `-1` fills the rest.
+    SelectEntries, SelectEntriesArgs = "select_entries" {
+        query: read,
+        weights: read,
+        state: read,
+        slots: read,
+        positions: read,
+        offsets: read,
+        keys: integer,
+        capacity: integer,
+        ratio: integer,
+        scale: float,
+        scores: write,
+        out: write,
+    }
 }
 
-/// Each token's heads over its window's keys and the entries its position sees, a sink in
-/// each head's softmax.
-pub struct Attend;
+struct SelectEntriesKernel;
 
-impl Op for Attend {
-    const NAME: &'static str = "attend";
-    type Args<'a> = AttendArgs<'a>;
+impl Kernel<SelectEntries> for SelectEntriesKernel {
+    fn launch(&self, a: SelectEntriesArgs<'_>) -> Result<()> {
+        let shape = a.query.shape();
+        let (tokens, heads, index) = (shape[0], shape[1], shape[2]);
+        if tokens == 0 {
+            return Ok(());
+        }
+        let (requests, bytes, pool_rows) = (a.offsets.len() - 1, a.state.width(), a.state.len());
+        let lanes = request_lanes(a.offsets);
+        let topk = a.out.width();
 
-    fn arguments<'a>(a: &'a mut AttendArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(a.query),
-            Arg::Read(a.keys),
-            Arg::Read(a.entries),
-            Arg::Read(a.state),
-            Arg::Read(a.slots),
-            Arg::Read(a.sink),
-            Arg::Read(a.positions),
-            Arg::Read(a.offsets),
-            Arg::Write(a.out),
-        ]
+        launch(
+            "select_entries",
+            vec![
+                Param::Read("q_ptr", a.query),
+                Param::Read("w_ptr", a.weights),
+                Param::Read("state_ptr", a.state),
+                Param::Read("slots_ptr", a.slots),
+                Param::Read("positions_ptr", a.positions),
+                Param::Read("offsets_ptr", a.offsets),
+                Param::Write("scores_ptr", a.scores),
+                Param::Write("out_ptr", a.out),
+                Param::Int("requests", requests),
+                Param::Int("tokens", tokens),
+                Param::Int("pool_rows", pool_rows),
+                Param::Int("state_bytes", bytes),
+                Param::Int("keys", a.keys),
+                Param::Int("capacity", a.capacity),
+                Param::Float("scale", a.scale),
+            ],
+            &[
+                ("RATIO", Value::from(a.ratio)),
+                ("HEADS", Value::from(heads)),
+                ("INDEX", Value::from(index)),
+                ("TOPK", Value::from(topk)),
+                ("BLOCK", Value::Integer(64)),
+                lanes,
+                warps(4),
+                ("num_stages", Value::Integer(1)),
+            ],
+            [tokens, 1, 1],
+        )
+    }
+}
+
+operator! {
+    /// Each token's heads of `query` `[tokens, heads, dim]` BF16 over its window's keys (the
+    /// step's `keys` `[tokens, dim]`, the earlier ones the state's ring at byte offset `ring`,
+    /// one row a position modulo `window`) and the state's entries (byte offset `stored`) that
+    /// `list` `[tokens, topk]` I32 names (`-1` none; `topk` 0: none at all, `list` unread),
+    /// with a sink of logit `sink[h]` in each head's softmax: `out` `[tokens, heads, dim]`
+    /// BF16.
+    Attend, AttendArgs = "attend" {
+        query: read,
+        keys: read,
+        list: read,
+        state: read,
+        slots: read,
+        sink: read,
+        positions: read,
+        offsets: read,
+        ring: integer,
+        stored: integer,
+        window: integer,
+        topk: integer,
+        scale: float,
+        out: write,
     }
 }
 
@@ -1143,7 +1215,7 @@ impl Kernel<Attend> for AttendKernel {
             vec![
                 Param::Read("q_ptr", a.query),
                 Param::Read("keys_ptr", a.keys),
-                Param::Read("entries_ptr", a.entries),
+                Param::Read("list_ptr", a.list),
                 Param::Read("state_ptr", a.state),
                 Param::Read("slots_ptr", a.slots),
                 Param::Read("sink_ptr", a.sink),
@@ -1154,17 +1226,16 @@ impl Kernel<Attend> for AttendKernel {
                 Param::Int("tokens", tokens),
                 Param::Int("pool_rows", pool_rows),
                 Param::Int("state_bytes", bytes),
-                Param::Int("ring", a.rows.ring),
-                Param::Int("stored", a.rows.stored),
-                Param::Int("capacity", a.rows.capacity),
+                Param::Int("ring", a.ring),
+                Param::Int("stored", a.stored),
                 Param::Float("scale", a.scale),
             ],
             &[
-                ("RATIO", Value::from(a.rows.ratio)),
                 ("HEADS", Value::from(heads)),
                 ("GROUP", Value::from(group)),
                 ("DIM", Value::from(dim)),
-                ("WINDOW", Value::from(a.rows.window)),
+                ("WINDOW", Value::from(a.window)),
+                ("TOPK", Value::from(a.topk)),
                 ("BLOCK", Value::Integer(32)),
                 lanes,
                 warps(8),
@@ -1175,39 +1246,24 @@ impl Kernel<Attend> for AttendKernel {
     }
 }
 
-/// The arguments of [`Commit`].
-pub struct CommitArgs<'a> {
-    pub keys: &'a Tensor,
-    pub projections: &'a Tensor,
-    pub entries: &'a Tensor,
-    pub ape: &'a Tensor,
-    pub positions: &'a Tensor,
-    pub offsets: &'a Tensor,
-    pub slots: &'a Tensor,
-    pub rows: StateRows,
-    /// `[rows, bytes]` U8: the state pool, each request's row written in place.
-    pub state: &'a mut Tensor,
-}
-
-/// The step's tokens written into their requests' state: each key into the window's ring,
-/// each token's projections into the pool's ring, and each entry a token completes.
-pub struct Commit;
-
-impl Op for Commit {
-    const NAME: &'static str = "commit";
-    type Args<'a> = CommitArgs<'a>;
-
-    fn arguments<'a>(a: &'a mut CommitArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(a.keys),
-            Arg::Read(a.projections),
-            Arg::Read(a.entries),
-            Arg::Read(a.ape),
-            Arg::Read(a.positions),
-            Arg::Read(a.offsets),
-            Arg::Read(a.slots),
-            Arg::Write(a.state),
-        ]
+operator! {
+    /// The step's tokens written into their requests' state: each window key of `keys` `[tokens,
+    /// dim]` into the ring at byte offset `ring` (one row a position modulo `window`) and, for
+    /// a source that pools `ratio` > 1 positions an entry, each token's `projections` `[tokens,
+    /// 2 · dim]` FP32 into its pool ring (`pool_kv`, `pool_score`); `projections` is unread
+    /// otherwise.
+    Commit, CommitArgs = "commit" {
+        keys: read,
+        projections: read,
+        positions: read,
+        offsets: read,
+        slots: read,
+        ring: integer,
+        window: integer,
+        ratio: integer,
+        pool_kv: integer,
+        pool_score: integer,
+        state: write,
     }
 }
 
@@ -1221,15 +1277,12 @@ impl Kernel<Commit> for CommitKernel {
         }
         let (requests, bytes, pool_rows) = (a.offsets.len() - 1, a.state.width(), a.state.len());
         let lanes = request_lanes(a.offsets);
-        let rows = a.rows;
 
         launch(
             "commit",
             vec![
                 Param::Read("keys_ptr", a.keys),
                 Param::Read("proj_ptr", a.projections),
-                Param::Read("entries_ptr", a.entries),
-                Param::Read("ape_ptr", a.ape),
                 Param::Read("positions_ptr", a.positions),
                 Param::Read("offsets_ptr", a.offsets),
                 Param::Write("state_ptr", a.state),
@@ -1238,23 +1291,230 @@ impl Kernel<Commit> for CommitKernel {
                 Param::Int("tokens", tokens),
                 Param::Int("pool_rows", pool_rows),
                 Param::Int("state_bytes", bytes),
-                Param::Int("ring", rows.ring),
-                Param::Int("pool_kv", rows.pool_kv),
-                Param::Int("pool_score", rows.pool_score),
-                Param::Int("stored", rows.stored),
-                Param::Int("capacity", rows.capacity),
+                Param::Int("ring", a.ring),
+                Param::Int("pool_kv", a.pool_kv),
+                Param::Int("pool_score", a.pool_score),
             ],
             &[
-                ("RATIO", Value::from(rows.ratio)),
-                ("COFF", Value::from(crate::attention::overlap(rows.ratio))),
+                ("RATIO", Value::from(a.ratio)),
                 ("DIM", Value::from(dim)),
-                ("WINDOW", Value::from(rows.window)),
+                ("WINDOW", Value::from(a.window)),
                 ("BLOCK", Value::Integer(512)),
                 lanes,
                 warps(4),
                 ("num_stages", Value::Integer(1)),
             ],
             [tokens, 1, 1],
+        )
+    }
+}
+
+operator! {
+    /// Each token's engram table rows (`out` `[tokens, layers, (ngram - 1) · heads]` I32): the
+    /// hashes of the n-grams ending at it, over the normalized ids `map` `[vocabulary]` I32 of
+    /// its token `ids` and the `ngram - 1` before it (`pad`'s before the sequence; the ones
+    /// before the request's first position of the step from the state's `history`, one I32 a
+    /// position modulo `ngram`), each layer's I64 `multipliers` `[layers, ngram, 2]` U32 words,
+    /// its `primes` `[layers, ngram - 1, heads]` I32 and its heads' row ranges' `starts`
+    /// `[layers, (ngram - 1) · heads]` I32.
+    EngramHash, EngramHashArgs = "engram_hash" {
+        ids: read,
+        positions: read,
+        offsets: read,
+        slots: read,
+        state: read,
+        map: read,
+        multipliers: read,
+        primes: read,
+        starts: read,
+        history: integer,
+        pad: integer,
+        out: write,
+    }
+}
+
+struct EngramHashKernel;
+
+impl Kernel<EngramHash> for EngramHashKernel {
+    fn launch(&self, a: EngramHashArgs<'_>) -> Result<()> {
+        let tokens = a.ids.len();
+        if tokens == 0 {
+            return Ok(());
+        }
+        let (requests, bytes, pool_rows) = (a.offsets.len() - 1, a.state.width(), a.state.len());
+        let lanes = request_lanes(a.offsets);
+        let (layers, ngram) = (a.multipliers.shape()[0], a.multipliers.shape()[1]);
+        let heads = a.primes.shape()[2];
+
+        launch(
+            "engram_hash",
+            vec![
+                Param::Read("ids_ptr", a.ids),
+                Param::Read("positions_ptr", a.positions),
+                Param::Read("offsets_ptr", a.offsets),
+                Param::Read("slots_ptr", a.slots),
+                Param::Read("state_ptr", a.state),
+                Param::Read("map_ptr", a.map),
+                Param::Read("multipliers_ptr", a.multipliers),
+                Param::Read("primes_ptr", a.primes),
+                Param::Read("starts_ptr", a.starts),
+                Param::Write("out_ptr", a.out),
+                Param::Int("requests", requests),
+                Param::Int("tokens", tokens),
+                Param::Int("pool_rows", pool_rows),
+                Param::Int("state_bytes", bytes),
+                Param::Int("history", a.history),
+                Param::Int("vocabulary", a.map.len()),
+                Param::Int("pad", a.pad),
+            ],
+            &[
+                ("LAYERS", Value::from(layers)),
+                ("NGRAM", Value::from(ngram)),
+                ("HEADS", Value::from(heads)),
+                lanes,
+                warps(1),
+            ],
+            [tokens, 1, 1],
+        )
+    }
+}
+
+operator! {
+    /// Each request's last `ngram` normalized ids of the step (`map` of its `ids`) written into
+    /// its state's `history`, one I32 a position modulo `ngram`.
+    EngramRecord, EngramRecordArgs = "engram_record" {
+        ids: read,
+        positions: read,
+        offsets: read,
+        slots: read,
+        map: read,
+        history: integer,
+        ngram: integer,
+        state: write,
+    }
+}
+
+struct EngramRecordKernel;
+
+impl Kernel<EngramRecord> for EngramRecordKernel {
+    fn launch(&self, a: EngramRecordArgs<'_>) -> Result<()> {
+        let tokens = a.ids.len();
+        if tokens == 0 {
+            return Ok(());
+        }
+        let (requests, bytes, pool_rows) = (a.offsets.len() - 1, a.state.width(), a.state.len());
+        let lanes = request_lanes(a.offsets);
+
+        launch(
+            "engram_record",
+            vec![
+                Param::Read("ids_ptr", a.ids),
+                Param::Read("positions_ptr", a.positions),
+                Param::Read("offsets_ptr", a.offsets),
+                Param::Read("slots_ptr", a.slots),
+                Param::Write("state_ptr", a.state),
+                Param::Read("map_ptr", a.map),
+                Param::Int("requests", requests),
+                Param::Int("tokens", tokens),
+                Param::Int("pool_rows", pool_rows),
+                Param::Int("state_bytes", bytes),
+                Param::Int("history", a.history),
+                Param::Int("vocabulary", a.map.len()),
+            ],
+            &[("NGRAM", Value::from(a.ngram)), lanes, warps(1)],
+            [tokens, 1, 1],
+        )
+    }
+}
+
+operator! {
+    /// Each token's rows of the engram table of layer `layer` (`hashes` [`EngramHash`]'s output)
+    /// that this rank holds (rows `first ..` of the table, `table` `[rows, dim]` E4M3 with one
+    /// E8M0 `scale` per 32), decoded to BF16, the others zero: `out` `[tokens, cols · dim]`.
+    EngramLookup, EngramLookupArgs = "engram_lookup" {
+        hashes: read,
+        table: read,
+        scale: read,
+        layer: integer,
+        first: integer,
+        out: write,
+    }
+}
+
+struct EngramLookupKernel;
+
+impl Kernel<EngramLookup> for EngramLookupKernel {
+    fn launch(&self, a: EngramLookupArgs<'_>) -> Result<()> {
+        let tokens = a.hashes.len();
+        if tokens == 0 {
+            return Ok(());
+        }
+        let (layers, cols) = (a.hashes.shape()[1], a.hashes.shape()[2]);
+
+        launch(
+            "engram_lookup",
+            vec![
+                Param::Read("hashes_ptr", a.hashes),
+                Param::Read("table_ptr", a.table),
+                Param::Read("scale_ptr", a.scale),
+                Param::Write("out_ptr", a.out),
+                Param::Int("layer", a.layer),
+                Param::Int("first", a.first),
+                Param::Int("rows", a.table.len()),
+            ],
+            &[
+                ("LAYERS", Value::from(layers)),
+                ("COLS", Value::from(cols)),
+                ("DIM", Value::from(a.table.width())),
+                warps(2),
+            ],
+            [tokens, cols, 1],
+        )
+    }
+}
+
+operator! {
+    /// Each token's streams `h` `[tokens, hc, dim]` BF16 with its engram value written in
+    /// through each stream's gate: `kv` `[tokens, (hc + 1) · dim]` BF16 holds each stream's key
+    /// and then the value, `q_weight` and `k_weight` `[hc, dim]` BF16 the gate's weights. `out`
+    /// like `h`.
+    EngramGate, EngramGateArgs = "engram_gate" {
+        h: read,
+        kv: read,
+        q_weight: read,
+        k_weight: read,
+        eps: float,
+        out: write,
+    }
+}
+
+struct EngramGateKernel;
+
+impl Kernel<EngramGate> for EngramGateKernel {
+    fn launch(&self, a: EngramGateArgs<'_>) -> Result<()> {
+        let shape = a.h.shape();
+        let (tokens, hc, dim) = (shape[0], shape[1], shape[2]);
+        if tokens == 0 {
+            return Ok(());
+        }
+
+        launch(
+            "engram_gate",
+            vec![
+                Param::Read("h_ptr", a.h),
+                Param::Read("kv_ptr", a.kv),
+                Param::Read("q_weight_ptr", a.q_weight),
+                Param::Read("k_weight_ptr", a.k_weight),
+                Param::Write("out_ptr", a.out),
+                Param::Float("eps", a.eps),
+            ],
+            &[
+                ("HC", Value::from(hc)),
+                ("DIM", Value::from(dim)),
+                ("BLOCK", Value::Integer(1024)),
+                warps(4),
+            ],
+            [tokens, hc, 1],
         )
     }
 }
@@ -1273,11 +1533,15 @@ pub fn register() {
     register::kernel::<HcWeights>("", HcWeightsKernel);
     register::kernel::<HcReduce>("", HcReduceKernel);
     register::kernel::<HcPost>("", HcPostKernel);
-    register::kernel::<HcHead>("", HcHeadKernel);
     register::kernel::<HcExpand>("", HcExpandKernel);
     register::kernel::<RopeHeads>("", RopeHeadsKernel);
     register::kernel::<KeyPrepare>("", KeyPrepareKernel);
     register::kernel::<Compress>("", CompressKernel);
+    register::kernel::<SelectEntries>("", SelectEntriesKernel);
     register::kernel::<Attend>("", AttendKernel);
     register::kernel::<Commit>("", CommitKernel);
+    register::kernel::<EngramHash>("", EngramHashKernel);
+    register::kernel::<EngramRecord>("", EngramRecordKernel);
+    register::kernel::<EngramLookup>("", EngramLookupKernel);
+    register::kernel::<EngramGate>("", EngramGateKernel);
 }

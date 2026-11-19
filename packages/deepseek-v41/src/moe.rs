@@ -1,9 +1,9 @@
-//! The feed-forward block of every DeepSeek-V4 layer: 256 routed experts in FP4 and one shared
-//! expert in E4M3 (the reference's `MoE`, `Gate` and `Expert`).
+//! The feed-forward block of every DeepSeek-V4.1 layer: 384 routed experts in FP4 and one
+//! shared expert in E4M3 (the reference's `MoE`, `Gate` and `Expert`).
 //!
 //! ```text
 //! scores       = sqrt(softplus(x · gateᵀ))                         FP32
-//! ids          = tid2eid[token]  (a hashed layer)  |  top-6 of scores + bias
+//! ids          = top-6 of scores + bias
 //! weights      = scores[ids] / Σ scores[ids] · 1.5
 //! routed       = Σ_routes w2_e(weight · silu(min(w1_e x, 10)) · clamp(w3_e x, ±10))
 //! out          = routed + shared(x)
@@ -26,19 +26,12 @@ use crate::kernels::{
 };
 use crate::linear::BlockScaled;
 
-/// How a layer chooses its tokens' experts.
-enum Selector {
-    /// By the token's id: `[vocabulary, top]` I32, each id's experts.
-    Hashed(Tensor),
-    /// By the scores plus each expert's bias, `[experts]` FP32.
-    Scored(Tensor),
-}
-
 /// A layer's routed experts and its shared expert, on one rank.
 pub struct Experts {
     /// `[experts, hidden]` BF16: the router, whose logits are FP32.
     gate: BlockScaled,
-    selector: Selector,
+    /// `[experts]` FP32: each expert's bias in the choice of experts, not in their weights.
+    bias: Tensor,
     /// `[held, 2 · intermediate, hidden / 2]` U8: each held expert's FP4 `w1` rows, then its
     /// `w3` rows; `[held, 2 · intermediate, hidden / 32]` their scales.
     up_gate: (Tensor, Tensor),
@@ -77,14 +70,8 @@ fn stack(
 }
 
 impl Experts {
-    /// The block at `weights` (`layers.<layer>.ffn`) of layer `layer`, at the rank `mesh`
-    /// places.
-    pub fn new(
-        config: &Config,
-        weights: Weights<'_>,
-        mesh: &DeviceMesh,
-        layer: usize,
-    ) -> Result<Self> {
+    /// The block at `weights` (`layers.<layer>.ffn`), at the rank `mesh` places.
+    pub fn new(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh) -> Result<Self> {
         let experts = config.n_routed_experts;
         let split = mesh.tensor;
         if !experts.is_multiple_of(split.parts as usize) || config.n_shared_experts != 1 {
@@ -99,10 +86,7 @@ impl Experts {
         let count = held.len();
 
         let gate = weights.at("gate");
-        let selector = match layer < config.num_hash_layers {
-            true => Selector::Hashed(gate.at("tid2eid").tensor(Parallel::None)?),
-            false => Selector::Scored(gate.at("bias").tensor(Parallel::None)?),
-        };
+        let bias = gate.at("bias").tensor(Parallel::None)?;
 
         let routed = weights.at("experts");
         let up_gate = (
@@ -142,7 +126,7 @@ impl Experts {
 
         Ok(Self {
             gate: BlockScaled::new(gate, Parallel::None)?,
-            selector,
+            bias,
             up_gate,
             down,
             shared_up_gate: BlockScaled::from_parts(joined("weight")?, Some(joined("scale")?)),
@@ -155,25 +139,17 @@ impl Experts {
         })
     }
 
-    /// The block over `x` `[tokens, hidden]` BF16, whose tokens are `ids`: `[tokens, hidden]`
-    /// BF16.
-    pub fn forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
+    /// The block over `x` `[tokens, hidden]` BF16: `[tokens, hidden]` BF16.
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let tokens = x.len();
         let (top, held) = (self.top, self.held.len());
 
         let logits = self.gate.forward(x, DType::F32)?;
         let mut routes = Tensor::temporary(&[tokens, 2 * top], DType::I32);
-        let (bias, table, hashed) = match &self.selector {
-            Selector::Hashed(table) => (&logits, table, 1),
-            Selector::Scored(bias) => (bias, &logits, 0),
-        };
         call::<Route>(RouteArgs {
             logits: &logits,
-            bias,
-            table,
-            ids,
+            bias: &self.bias,
             scale: self.scale,
-            hashed,
             out: &mut routes,
         })?;
         drop(logits);

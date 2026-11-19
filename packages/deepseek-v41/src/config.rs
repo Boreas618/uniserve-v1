@@ -1,8 +1,8 @@
-//! The fields of `config.json` the model reads.
+//! The fields of `config.json` the model reads: the checkpoint's text configuration.
 
 use serde::Deserialize;
 
-/// A DeepSeek-V4 checkpoint's configuration (`DeepseekV4ForCausalLM`).
+/// A DeepSeek-V4.1 checkpoint's text configuration (`DeepseekV41ForCausalLM`'s `text_config`).
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
     pub vocab_size: usize,
@@ -20,18 +20,27 @@ pub struct Config {
     /// The groups of heads the output projection maps through a rank of `o_lora_rank` each.
     pub o_groups: usize,
     pub o_lora_rank: usize,
-    /// The tokens every query attends before it, its own included.
+    /// The positions every query attends before it, its own included.
     pub sliding_window: usize,
-    /// Each layer's compression of its keys: `0` for none, else the tokens one compressed
-    /// entry pools.
+    /// Each layer's compressed entries: `0` for none, else the positions one entry pools.
     pub compress_ratios: Vec<usize>,
-    /// The indexer's heads and their width, and the compressed entries it selects.
+    /// The layers that compress their keys into entries; the layers after one up to the next
+    /// read its entries.
+    pub kv_source_layer_ids: Vec<usize>,
+    /// The layers whose indexer selects the entries; the layers after one up to the next attend
+    /// its selection.
+    pub index_source_layer_ids: Vec<usize>,
+    /// The indexer's heads, their width and the entries it selects.
     pub index_n_heads: usize,
     pub index_head_dim: usize,
     pub index_topk: usize,
+    /// The indexer's first level: the blocks of `candidate_block_size` entries it keeps,
+    /// `candidate_topk_blocks` of them.
+    pub candidate_topk_blocks: usize,
+    pub candidate_block_size: usize,
 
     pub rope_theta: f32,
-    /// The base of the rotary embedding of a layer that compresses its keys.
+    /// The base of the rotary embedding of a layer with entries.
     pub compress_rope_theta: f32,
     pub rope_scaling: RopeScaling,
 
@@ -39,8 +48,6 @@ pub struct Config {
     pub n_shared_experts: usize,
     pub num_experts_per_tok: usize,
     pub moe_intermediate_size: usize,
-    /// The leading layers that route each token by its id (`tid2eid`).
-    pub num_hash_layers: usize,
     pub routed_scaling_factor: f32,
     /// The bound of the experts' gated activation.
     pub swiglu_limit: f32,
@@ -49,9 +56,19 @@ pub struct Config {
     pub hc_mult: usize,
     pub hc_sinkhorn_iters: usize,
     pub hc_eps: f32,
+
+    /// The layers whose residual streams take an n-gram lookup, each its table's rows.
+    pub engram_layer_ids: Vec<usize>,
+    pub engram_num_embeddings: Vec<usize>,
+    /// The longest n-gram hashed: the token and the `engram_max_ngram_size - 1` before it.
+    pub engram_max_ngram_size: usize,
+    pub engram_n_heads: usize,
+    pub engram_head_dim: usize,
+    /// The token that stands for a position before the sequence in an n-gram.
+    pub engram_pad_token_id: usize,
 }
 
-/// YaRN's frequency interpolation (`rope_scaling`), applied in the layers that compress.
+/// YaRN's frequency interpolation (`rope_scaling`), applied in the layers with entries.
 #[derive(Clone, Debug, Deserialize)]
 pub struct RopeScaling {
     pub factor: f32,
@@ -61,10 +78,26 @@ pub struct RopeScaling {
 }
 
 impl Config {
-    /// The tokens one compressed entry of layer `layer` pools, `0` for a layer that does not
-    /// compress.
+    /// The positions one entry of layer `layer` pools, `0` for a layer without entries.
     pub fn ratio(&self, layer: usize) -> usize {
         self.compress_ratios.get(layer).copied().unwrap_or(0)
+    }
+
+    /// The source a layer with entries reads them from: the last `sources` layer at or before
+    /// it.
+    pub fn source(sources: &[usize], layer: usize) -> Option<usize> {
+        sources
+            .iter()
+            .copied()
+            .filter(|source| *source <= layer)
+            .max()
+    }
+
+    /// The positions a request's state holds the entries of: the reach of the indexer's first
+    /// level, whose selection is every entry within it. The model computes the reference exactly
+    /// over contexts of no more.
+    pub fn positions(&self) -> usize {
+        self.candidate_topk_blocks * self.candidate_block_size
     }
 
     /// YaRN's interpolation of a compressing layer's frequencies, `(factor, low, high)`: the

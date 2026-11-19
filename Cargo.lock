@@ -2167,7 +2167,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "deepseek-v4"
+name = "deepseek-v41"
 version = "2.0.0"
 dependencies = [
  "serde",
@@ -2176,10 +2176,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "deepseek-v4-flash"
+name = "deepseek-v41-flash"
 version = "2.0.0"
 dependencies = [
- "deepseek-v4",
+ "deepseek-v41",
  "uniserve",
 ]
 
