@@ -241,7 +241,8 @@ pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
                 .get(8..16)
                 .and_then(|field| field.try_into().ok())
                 .map(u64::from_le_bytes);
-            clock = mono.zip(real);
+            // A pool's clock of 0 is one never told the time, which pairs with no real time.
+            clock = mono.zip(real).filter(|(mono, _)| *mono > 0).or(clock);
             continue;
         }
         if kind == HOLDINGS {
