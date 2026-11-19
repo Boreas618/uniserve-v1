@@ -1646,6 +1646,134 @@ fn a_borrow_holds_the_lent_blocks_until_its_peer_releases_them() {
     assert_eq!(fixture.free(UNITS), before);
 }
 
+/// Two replicas that each take prefills and decodes, one KV unit each, and two requests handed
+/// off across them (D8 of `specs/kv-data-plane.md` §2): each prefill's lend holds its replica's
+/// only unit, so each continuation's import, which reserves the decode's blocks only once the
+/// lend it reads stands, finds no room on its replica, and asked again it still finds none: a
+/// wait across the two replicas that neither replica's admission sees. The lends' leases end
+/// it: once they pass, both units are free, each import fails for want of a standing lend, and
+/// each continuation's own admission takes its replica's unit to compute its prompt.
+#[test]
+fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leases() {
+    /// Submits `request` on `queue` and returns its completion.
+    fn asked(fixture: &mut Fixture, queue: (u32, u16), request: Request) -> Option<Completion> {
+        let id = fixture.submit(queue, request);
+        fixture.answer(id)
+    }
+
+    /// The import, by the continuation of a request whose prefill ran on the replica of session
+    /// `from`, of the one page that replica's prefill lent, pushed into a block of its own.
+    fn crossing(from: u32) -> Request {
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, 0, 1)],
+            lender: lender(from, 1),
+            push: true,
+            transport: scheduling::kv::Transport::Nixl,
+            trace: 0,
+        }
+    }
+
+    // Each replica is a session of its own: one group over a memory of its own, whose KV blocks
+    // are taken from a region of one unit.
+    let mut fixture = Fixture::new();
+    let mut replicas = Vec::new();
+    for (session, space, memory, slots) in [(2, 8, 0, 1), (3, 9, 1, 2)] {
+        fixture.pool.grant(space, 0, 1 << 20);
+        let name = format!("units of replica {session}");
+        let units = fixture
+            .pool
+            .open_region(&name, Tier::Device, space, (64, 64), 1, 1, 2);
+        let regions = vec![vec![units], Vec::new(), vec![5, 6], vec![5]];
+        fixture.pool.open(
+            session,
+            u64::from(session),
+            false,
+            classes(),
+            vec![(GroupId(0), group(memory, slots, regions, PART))],
+        );
+        replicas.push(((session, 0), units));
+    }
+    fixture.checked();
+    let [(one, units_one), (two, units_two)] = replicas[..] else {
+        unreachable!("two replicas")
+    };
+
+    // Each replica's prefill (owner 1) computes its request's prompt into the replica's only
+    // unit and lends it for 50; owner 2 is the continuation of the other replica's request.
+    fixture.pool.tick(100);
+    for queue in [one, two] {
+        let attach = |owner| Request::Attach {
+            owner: OwnerId(owner),
+            group: GroupId(0),
+        };
+        assert!(matches!(
+            asked(&mut fixture, queue, attach(1)),
+            Some(Completion::Attached { .. })
+        ));
+        let allocate = Request::Allocate {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            count: 1,
+            units: 0,
+        };
+        assert!(matches!(
+            asked(&mut fixture, queue, allocate),
+            Some(Completion::Allocated { .. })
+        ));
+        let lend = Request::Lend {
+            owner: OwnerId(1),
+            lease: 50,
+            after: Vec::new(),
+        };
+        assert_eq!(asked(&mut fixture, queue, lend), Some(Completion::Done));
+        assert!(matches!(
+            asked(&mut fixture, queue, attach(2)),
+            Some(Completion::Attached { .. })
+        ));
+    }
+
+    // Each continuation's import finds its replica's only unit lent to the other's: it takes
+    // nothing and starts no task, and its admission returns it to the queue. Asked again before
+    // the leases pass, it finds no room still.
+    for now in [100, 149] {
+        fixture.pool.tick(now);
+        fixture.checked();
+        let full = |region| Some(Completion::Full { region });
+        assert_eq!(asked(&mut fixture, one, crossing(3)), full(units_one));
+        assert_eq!(asked(&mut fixture, two, crossing(2)), full(units_two));
+        assert_eq!(fixture.pool.started(), Vec::new());
+        assert_eq!((fixture.free(units_one), fixture.free(units_two)), (0, 0));
+    }
+
+    // The leases pass: each lend releases its owner, as a `Detach` would, and frees its unit.
+    fixture.pool.tick(150);
+    fixture.checked();
+    assert_eq!((fixture.free(units_one), fixture.free(units_two)), (1, 1));
+
+    // No lend stands: each import fails at once, taking nothing, and the continuation's own
+    // admission takes its replica's unit, into which it computes its prompt.
+    for (queue, from, units) in [(one, 3, units_one), (two, 2, units_two)] {
+        assert_eq!(
+            asked(&mut fixture, queue, crossing(from)),
+            Some(Completion::Failed)
+        );
+        let allocate = Request::Allocate {
+            owner: OwnerId(2),
+            class: KV,
+            at: 0,
+            count: 1,
+            units: 0,
+        };
+        assert!(matches!(
+            asked(&mut fixture, queue, allocate),
+            Some(Completion::Allocated { .. })
+        ));
+        assert_eq!(fixture.free(units), 0);
+    }
+}
+
 #[test]
 fn a_prefetch_brings_the_leading_keys_into_the_host_tier_by_its_deadline() {
     let mut fixture = Fixture::new();
