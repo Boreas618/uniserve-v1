@@ -611,16 +611,16 @@ THEOREM StepReserve ==
   <1> USE <1>0 DEF TypeInv
   <1> DEFINE r == rd[q]
              s == ds[q]
-             hit == {i \in Full[q] : Cached(r, Key(s, Prefix[q][i])) # {}}
-             need == ItemsOf(q) \ hit
+             held == {i \in Full[q] : Cached(r, Key(s, Prefix[q][i])) # {}}
              at(i) == CHOOSE f \in Cached(r, Key(s, Prefix[q][i])) : TRUE
   <1>1. /\ phase[q] = "routed" /\ \A i \in Items : fill[q][i] = NONE
         /\ UNCHANGED <<content, fkey, lease, hkey, hcontent, store, dir, seen, role, seed, switches>>
         /\ UNCHANGED <<phase, rp, rd, ps, ds, pstate, pf, xfers, moves, nmoves, misread>>
     BY DEF Reserve, tiers, known, env, flight
-  <1>2. PICK a \in [Items -> Frames] :
-          /\ Distinct(a, need, FreeFrames(r))
-          /\ LET new == {a[i] : i \in need}
+  <1>2. PICK hit \in SUBSET held, a \in [Items -> Frames] :
+          /\ Distinct(a, ItemsOf(q) \ hit, FreeFrames(r))
+          /\ LET need == ItemsOf(q) \ hit
+                 new == {a[i] : i \in need}
                  reused == {at(i) : i \in hit}
              IN /\ df' = [df EXCEPT ![q] = [i \in Items |->
                               IF i \in hit THEN at(i) ELSE IF i \in need THEN a[i] ELSE NONE]]
@@ -631,7 +631,8 @@ THEOREM StepReserve ==
                 /\ via' = [via EXCEPT ![q] = [i \in Items |->
                               IF i \in hit THEN "hit" ELSE NONE]]
     BY DEF Reserve, Assignments
-  <1> DEFINE new == {a[i] : i \in need}
+  <1> DEFINE need == ItemsOf(q) \ hit
+             new == {a[i] : i \in need}
              reused == {at(i) : i \in hit}
   <1>3. /\ df' = [df EXCEPT ![q] = [i \in Items |->
                     IF i \in hit THEN at(i) ELSE IF i \in need THEN a[i] ELSE NONE]]
@@ -640,13 +641,13 @@ THEOREM StepReserve ==
         /\ fill' = [fill EXCEPT ![q] = [i \in Items |->
                     IF i \in hit THEN "ok" ELSE IF i \in need THEN "wait" ELSE NONE]]
         /\ via' = [via EXCEPT ![q] = [i \in Items |-> IF i \in hit THEN "hit" ELSE NONE]]
-    BY <1>2 DEF new, reused
-  <1>4. /\ \A i : i \in hit <=> i \in Full[q] /\ Cached(r, Key(s, Prefix[q][i])) # {}
+    BY <1>2 DEF need, new, reused
+  <1>4. /\ \A i : i \in hit => i \in Full[q] /\ Cached(r, Key(s, Prefix[q][i])) # {}
         /\ \A i : i \in need <=> i \in ItemsOf(q) /\ i \notin hit
         /\ \A f : f \in new <=> \E i \in need : a[i] = f
         /\ \A f : f \in reused <=> \E i \in hit : at(i) = f
         /\ \A i \in hit : at(i) \in Cached(r, Key(s, Prefix[q][i]))
-    BY DEF hit, need, new, reused, at
+    BY <1>2 DEF held, need, new, reused, at
   <1>5. r \in Replicas /\ s \in Seeds /\ r = rd[q] /\ s = ds[q]
     BY <1>1 DEF IndInv, RouteInv, RouteOf, r, s
   <1>6. \A i \in hit : /\ i \in Full[q] /\ i \in Items
@@ -676,7 +677,7 @@ THEOREM StepReserve ==
   <1>7. \A i \in need : /\ a[i] \in FreeFrames(r)
                         /\ \A j \in need : i # j => a[i] # a[j]
                         /\ i \in ItemsOf(q) /\ i \in Items
-    BY <1>2, <1>4 DEF Distinct, ItemsOf, Items, FullNames
+    BY <1>2, <1>4 DEF Distinct, need, ItemsOf, Items, FullNames
   <1>8. \A f \in new : /\ f \in Frames /\ FrameReplica[f] = r
                        /\ owner[f] = NONE /\ fkey[f] = NoKey /\ pins[f] = {} /\ lease[f] = {}
                        /\ \A x \in Requests : pstate[x] = "computed" => \A i \in ItemsOf(x) : pf[x][i] # f
