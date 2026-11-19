@@ -374,15 +374,16 @@ def test_prefill_share_bounds_prompts_to_a_quarter_of_a_step(
     assert observed["decoded_during_prefill"] > whole + 1, observed
 
 
-#: Each replica's scheduler, by its label.
-SCHEDULERS = ("0", "1")
+#: The two replicas, by the ``replica`` label of their rows: each an engine
+#: of its own whose one scheduler is labelled ``scheduler="0"``.
+REPLICAS = ("0", "1")
 
 
 def per_scheduler(server: Server, name: str) -> dict[str, float]:
     """The counter `name` of each replica's scheduler."""
     return {
-        scheduler: admin.counter(server, name, scheduler=scheduler)
-        for scheduler in SCHEDULERS
+        replica: admin.counter(server, name, replica=replica)
+        for replica in REPLICAS
     }
 
 
@@ -719,15 +720,17 @@ def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
         "observed",
         json.dumps(
             {
-                "result": applied.record and applied.record["result"],
+                "refused": applied.refused,
                 "answered": len(answers),
                 "failures": failures,
                 "faulted": log.count("the schedule faulted"),
             }
         ),
     )
-    assert applied.record is not None, applied.output
-    assert applied.record["result"] == "rolled_back", applied.record
+    # The update is refused by the rollback the schedule's fault took, and
+    # the deployment serves on at the revision it served.
+    assert applied.code != 0, applied.output
+    assert (applied.refused or "").startswith("schedule_rolled_back"), applied
     assert "the schedule faulted" in log
     assert answers
     assert not failures, failures

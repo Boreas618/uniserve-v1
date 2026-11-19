@@ -189,6 +189,10 @@ impl Routes {
             Fuel::DAEMON,
         )
         .map_err(|error| error.to_string())?;
+        tracing::info!(
+            module = digest.as_deref().unwrap_or("none"),
+            "the deployment's schedule serves the request path"
+        );
         *served = Some(Served { digest, registry });
         Ok(())
     }

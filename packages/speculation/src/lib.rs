@@ -122,14 +122,15 @@ impl Schedule for Speculation {
         let mut requests = budget.requests;
         let mut free: Vec<u32> = queue.groups().iter().map(Group::free).collect();
 
-        // The measurements of the requests that decode, taking in their last step.
+        // The measurements of the requests that decode, taking in their last step. A request
+        // whose call is in flight has nothing pending this step and keeps its measurement.
+        self.measured
+            .retain(|id, _| queue.running().any(|request| request.id() == *id));
         let decoding: Vec<&Request> = queue
             .running()
             .filter(|request| request.generated() > 0 && request.pending() > 0)
             .filter(|request| request.group().is_some_and(|group| group < batches.len()))
             .collect();
-        self.measured
-            .retain(|id, _| decoding.iter().any(|request| request.id() == *id));
         for request in &decoding {
             self.measured
                 .entry(request.id())
@@ -288,6 +289,34 @@ mod tests {
 
         assert!(drafts(&batches, 1) >= 4, "{:?}", work(&batches));
         assert_eq!(drafts(&batches, 2), 1, "{:?}", work(&batches));
+    }
+
+    /// A request whose verification is in flight at a step has nothing pending there and keeps
+    /// what was measured of it: steps alternating with its calls in flight still raise its grant.
+    #[test]
+    fn a_call_in_flight_keeps_the_measured_acceptance() {
+        let mut base = Base::default();
+        let mut schedule = Speculation::new(0.5);
+        base.record(1, decoding(1, 1, 7));
+
+        let queue = base.queue(&[4096]);
+        let mut batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        for _ in 0..6 {
+            // The call is in flight: the step computes nothing of the request.
+            let granted = drafts(&batches, 1);
+            base.record_mut(1).pending = 0;
+            let queue = base.queue(&[4096]);
+            base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+
+            // Its call returned, every draft accepted.
+            let record = base.record_mut(1);
+            record.pending = 8;
+            record.generated += 1 + granted;
+            let queue = base.queue(&[4096]);
+            batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        }
+
+        assert!(drafts(&batches, 1) >= 4, "{:?}", work(&batches));
     }
 
     /// The drafts request `id` was granted in `batches`.

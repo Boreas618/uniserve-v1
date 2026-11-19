@@ -124,7 +124,8 @@ fn a_switch_serves_the_new_schedule_and_a_rollback_the_one_it_replaced() {
 }
 
 /// A schedule that traps while a trial keeps the one it replaced is replaced by that one, which
-/// serves on: the request it trapped on is computed by the kept schedule.
+/// serves on: the request it trapped on is computed by the kept schedule, and the generation's
+/// rollback that follows the fault finds it serving.
 #[test]
 fn a_trap_of_a_switched_schedule_serves_the_kept_one() {
     let mut harness = Deployment::tokens().build();
@@ -139,6 +140,7 @@ fn a_trap_of_a_switched_schedule_serves_the_kept_one() {
     assert!(faults[0].contains("instance ended"), "{faults:?}");
     assert_eq!(harness.tokens(id).len(), 3);
     assert_eq!(harness.failure(), None);
+    assert_eq!(rollback(&mut harness), Ok(()));
 }
 
 /// A value the interface refuses is the package's fault: with nothing kept a fresh instance of
