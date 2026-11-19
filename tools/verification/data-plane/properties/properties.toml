@@ -121,7 +121,7 @@ formulas = ["Finality", "Released"]
 assumptions = ["E1", "M1"]
 violated_by = []
 status = "checked"
-configurations = ["MC_Finality", "MC_FinalityReshard", "MC_FinalityHybrid", "MC_FinalityReuse"]
+configurations = ["MC_Finality", "MC_FinalityReshard", "MC_FinalityHybrid", "MC_FinalityReuse", "MC_FinalityStale", "MC_FinalitySwitch"]
 not_proved = """A proof ranks each request's progress through every other request's and the \
 environment's steps by ENABLED over the whole model and states room as an assumption; the design \
 configurations are not searched for it, since liveness checking admits no symmetry."""
