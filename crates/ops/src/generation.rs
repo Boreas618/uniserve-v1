@@ -109,7 +109,7 @@ impl Generation {
         self.modules.keys()
     }
 
-    /// The generation's number, which graph capture and purge carry.
+    /// The generation's number, which graph capture and release carry.
     pub const fn number(&self) -> u64 {
         self.number
     }

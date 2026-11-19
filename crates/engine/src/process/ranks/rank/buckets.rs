@@ -8,7 +8,7 @@
 ///   policy's `max_num_batched_tokens` to the largest token count its groups' buckets hold
 ///   (`crate::scheduler::policy::ceilings`, from `Capacity::buckets`), and a policy that declares
 ///   more is refused. A token tier capture drops therefore changes what a deployment's policy may
-///   declare, and the deployment would find that out at its precopy - after weights, from a
+///   declare, and the deployment would find that out while its update prepares - after weights, from a
 ///   sentence about two numbers its own file does not contain. It is refused here instead.
 /// - **The row bound only sizes a batch.** A decode tier above the request bound changes no
 ///   policy's declaration: the scheduler forms batches of at most the group's slots

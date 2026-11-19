@@ -6,7 +6,7 @@
 //! host that holds no toolchain finds every module a read-only root holds, and a release whose
 //! root holds every module its packages reach compiles nothing at a first start.
 //!
-//! Publication: a compile job writes into a staging directory beside the module's place in the
+//! Publication: a compile job writes into a temporary directory beside the module's place in the
 //! writable root; the cache writes the record [`COMMITTED`] there last, fsyncs every file and
 //! renames the directory into place in one step. Only a directory with the record is a module,
 //! and the record arrives with every file, so a reader never finds a partial module, and a job
@@ -27,8 +27,8 @@ pub const COMMITTED: &str = ".committed";
 /// host without a toolchain computes its keys against ([`Cache::toolchain`]).
 pub const TOOLCHAIN: &str = "toolchain";
 
-/// The prefix of a staging directory's name in the writable root.
-const STAGING: &str = ".staged-";
+/// The prefix of a temporary directory's name in the writable root.
+const TEMPORARY: &str = ".staged-";
 
 /// The directory of the writable root that holds the locks of the keys being compiled.
 const LOCKS: &str = ".locks";
@@ -134,7 +134,7 @@ impl Cache {
         Ok(file)
     }
 
-    /// A new staging directory for a module of `key`, in the writable root.
+    /// A new temporary directory for a module of `key`, in the writable root.
     ///
     /// # Errors
     ///
@@ -142,7 +142,7 @@ impl Cache {
     pub fn stage(&self, key: &Key) -> Result<PathBuf> {
         let staged =
             self.writable
-                .join(format!("{STAGING}{}-{}", key.as_str(), std::process::id()));
+                .join(format!("{TEMPORARY}{}-{}", key.as_str(), std::process::id()));
         if staged.exists() {
             std::fs::remove_dir_all(&staged).map_err(|error| Error::io(&staged, error))?;
         }

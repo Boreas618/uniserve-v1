@@ -14,7 +14,7 @@
 //! and resolves the symbol with the type the caller declares.
 //!
 //! The library's handle is held while anything holds it and closed when the
-//! last owner drops it; the order a generation purge follows (destroy or
+//! last owner drops it; the order a generation's release follows (destroy or
 //! rebind the graphs that call it first) is the owner's rule, not this
 //! module's. The library's code stays mapped until the process exits
 //! ([`NativeLibrary::open`]).

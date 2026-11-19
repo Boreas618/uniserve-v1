@@ -49,7 +49,7 @@ def compile(request: Request) -> None:
             headers = fetch.includes(pinned, staged)
         except fetch.FetchError as error:
             raise SystemExit(
-                f"staging the fastvideo pin failed: {error}"
+                f"copying the fastvideo pin failed: {error}"
             ) from error
 
         unit = cuda.Unit(

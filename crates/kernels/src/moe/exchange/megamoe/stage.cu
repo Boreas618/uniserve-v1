@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The device half of the megamoe module's staging: the routes the fused kernel reads.
+// The device half of the megamoe module's route preparation: the routes the fused kernel reads.
 //
 // The kernel reads 64-bit expert ids and masks a row by the id -1. A captured launch
 // covers a bucket's extent, of which only the live rows are the batch's, so the rows

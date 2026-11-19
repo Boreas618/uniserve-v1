@@ -347,7 +347,7 @@ pub struct CausalLmRunner {
     features: Option<Features>,
     /// The bytes of the input block of the step being prepared: a batch's columns are padded
     /// here, where a refusal costs nothing, before anything of the step is issued.
-    staged: Vec<u8>,
+    inputs: Vec<u8>,
     /// The page-locked memory each step's outputs are copied to behind it; `None` for graphs
     /// that hold no device.
     readback: Option<Readback>,
@@ -701,7 +701,7 @@ impl CausalLmRunner {
             regions: None,
             stream,
             features: None,
-            staged: Vec::new(),
+            inputs: Vec::new(),
             readback,
             launched: 0,
             flights: VecDeque::new(),
@@ -1341,7 +1341,7 @@ impl CausalLmRunner {
             draft_cache: self.draft_cache.clone(),
             stream: None,
             features,
-            staged: Vec::new(),
+            inputs: Vec::new(),
             readback: None,
             launched: 0,
             flights: VecDeque::new(),
@@ -1548,8 +1548,8 @@ impl CausalLmRunner {
         mapping: &[u32],
         scratch: Option<&[Range<u32>]>,
     ) -> Result<()> {
-        self.stage(batch, bucket, tables, mapping, scratch)?;
-        self.prepare_staged(bucket)
+        self.fill_inputs(batch, bucket, tables, mapping, scratch)?;
+        self.write_inputs(bucket)
     }
 
     /// Pads `batch`'s columns to `bucket` in the runner's own bytes of the input block, with
@@ -1559,7 +1559,7 @@ impl CausalLmRunner {
     /// are those of every capacity class of it. A runner that speculates also pads the columns
     /// of the drafter's forward behind the bucket, which lie in the same block, with each row's
     /// draft pages from `tables`.
-    fn stage(
+    fn fill_inputs(
         &mut self,
         batch: &Batch,
         bucket: &Bucket,
@@ -1567,7 +1567,7 @@ impl CausalLmRunner {
         mapping: &[u32],
         scratch: Option<&[Range<u32>]>,
     ) -> Result<Vec<u32>> {
-        self.staged.resize(self.layout.bytes() as usize, 0);
+        self.inputs.resize(self.layout.bytes() as usize, 0);
         let vocabulary = self.model.vocabulary();
         let verify = verifies(bucket.variant);
 
@@ -1583,7 +1583,7 @@ impl CausalLmRunner {
                 &rows,
                 bucket,
                 mapping,
-                &mut self.staged,
+                &mut self.inputs,
             )?;
             sampler::adjustments(
                 &rows.biased,
@@ -1601,7 +1601,7 @@ impl CausalLmRunner {
                 bucket,
                 mapping,
                 scratch,
-                &mut self.staged,
+                &mut self.inputs,
             )?;
             let columns = &batch.columns;
             sampler::adjustments(
@@ -1623,21 +1623,21 @@ impl CausalLmRunner {
                 &batch.columns,
                 &drafted,
                 bucket,
-                &mut self.staged,
+                &mut self.inputs,
             )?;
         }
         Ok(masks)
     }
 
-    /// Prepares the step of `bucket` over the staged columns: they are written into the input
+    /// Prepares the step of `bucket` over the filled columns: they are written into the input
     /// block, with the host values the bucket's forward computes.
-    fn prepare_staged(&self, bucket: &Bucket) -> Result<()> {
+    fn write_inputs(&self, bucket: &Bucket) -> Result<()> {
         // The meta forward that writes the host values computes over the serving cache: a
         // forward's host values follow from the bucket alone.
         self.paired.set(false);
 
         self.graphs.prepare_inputs(self, bucket, |block| {
-            block[..self.staged.len()].copy_from_slice(&self.staged);
+            block[..self.inputs.len()].copy_from_slice(&self.inputs);
             Ok(())
         })
     }
@@ -1759,7 +1759,7 @@ impl CausalLmRunner {
 
         // A refused call writes nothing and fails alone; the others are served.
         let (mapping, refused) = self.slot_mapping(batch, tables)?;
-        let masks = self.stage(batch, &base, tables, &mapping, None)?;
+        let masks = self.fill_inputs(batch, &base, tables, &mapping, None)?;
         let images = self.image_copies(batch, tables)?;
 
         // The slot state's writes, ahead of the replay that reads them. A step launched while
@@ -1796,7 +1796,7 @@ impl CausalLmRunner {
             }
             None => base,
         };
-        self.prepare_staged(&bucket)?;
+        self.write_inputs(&bucket)?;
         span::end(Stage::CopyIn, id);
 
         let launched = Instant::now();
@@ -1808,7 +1808,7 @@ impl CausalLmRunner {
         // graph reads what that graph kept: the stream's order is their synchronization.
         let proposals = match &drafter {
             Some(drafter) => {
-                self.prepare_staged(drafter)?;
+                self.write_inputs(drafter)?;
                 self.graphs.replay(drafter)?
             }
             None => Vec::new(),

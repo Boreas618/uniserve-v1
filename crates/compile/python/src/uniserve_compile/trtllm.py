@@ -24,7 +24,7 @@ This module is the one statement of what those packages share:
   code's units as the CUDA driver's units, with the include directory every
   native compile gets (the kernel library's), compiled and linked into
   ``module.so`` by :func:`uniserve_compile.cuda.native`;
-- staging a pinned trtllm-gen library (:func:`stage`);
+- copying a pinned trtllm-gen library into a scratch directory (:func:`stage`);
 - the libraries' tables read into typed kernels (:func:`fmha_table`,
   :func:`bmm_table`, with the vendor's enumerations, :func:`enumerations`),
   the one selection of a package's kernels by the options they were built
@@ -213,7 +213,7 @@ def stage(
         fetch.stage(pinned, request.cache, staged, names)
     except fetch.FetchError as error:
         raise SystemExit(
-            f"staging the {library} artifact failed: {error}"
+            f"copying the {library} artifact failed: {error}"
         ) from error
 
 
@@ -648,18 +648,18 @@ def publish(
     request: Request,
     library: str,
     kernels: Sequence[Kernel],
-    staging: pathlib.Path,
+    scratch: pathlib.Path,
 ) -> None:
     """Publishes the kernels' cubins beside the module, under :data:`CUBINS`.
 
-    Each cubin is staged from the pinned library into ``staging`` (verified
+    Each cubin is staged from the pinned library into ``scratch`` (verified
     against the pin's manifest) and copied into the module's output, its own
     bytes and not a link into the cache of pins. A cubin whose digest in the
     manifest is not the hash the library's table states for its kernel is
     refused: the module's loader reads the published file in place of the
     hash the launch code hands it.
     """
-    stage(request, library, staging, [kernel.cubin for kernel in kernels])
+    stage(request, library, scratch, [kernel.cubin for kernel in kernels])
     try:
         digests = fetch.manifest(fetch.pin(library), request.cache)
     except fetch.FetchError as error:
@@ -673,7 +673,7 @@ def publish(
     published = request.output / CUBINS
     published.mkdir(parents=True, exist_ok=True)
     for kernel in kernels:
-        shutil.copyfile(staging / kernel.cubin, published / kernel.cubin)
+        shutil.copyfile(scratch / kernel.cubin, published / kernel.cubin)
     print(f"published {len(kernels)} cubins", file=sys.stderr)
 
 
@@ -774,12 +774,12 @@ def build_routed_gemm(
     `cuMemsetD32Async`, a driver call of its own.
     """
     library = ROUTED_GEMM.library
-    with cuda.scratch(request) as staging:
+    with cuda.scratch(request) as scratch:
         published = headers(request, library)
-        stage(request, library, staging, published)
-        header = (staging / BMM_TABLE).read_text()
+        stage(request, library, scratch, published)
+        header = (scratch / BMM_TABLE).read_text()
         declarations = "\n".join(
-            (staging / name).read_text()
+            (scratch / name).read_text()
             for name in published
             if name != BMM_TABLE
         )
@@ -800,7 +800,7 @@ def build_routed_gemm(
         kernels = select(
             bmm_table(header, declarations, enums), options, request.target
         )
-        publish(request, library, kernels, staging)
+        publish(request, library, kernels, scratch)
 
         # The compile reads a table of this descriptor's tactics and nothing
         # else. The staged files are links into the cache of pins, which every
@@ -808,7 +808,7 @@ def build_routed_gemm(
         # own hash, so a write through them would corrupt it. The filtered
         # table therefore gets a file and an include directory of its own,
         # searched first.
-        filtered = staging / "filtered/include"
+        filtered = scratch / "filtered/include"
         filtered.mkdir(parents=True, exist_ok=True)
         (filtered / "flashinferMetaInfo.h").write_text(
             filtered_header(header, kernels)
@@ -818,7 +818,7 @@ def build_routed_gemm(
             request,
             ROUTED_GEMM,
             unit,
-            includes=artifact_includes(staging),
+            includes=artifact_includes(scratch),
             entry_definitions={
                 **geometry(request.fields),
                 **(entry_definitions or {}),

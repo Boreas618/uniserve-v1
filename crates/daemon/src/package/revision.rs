@@ -372,21 +372,21 @@ impl Revisions {
 
         // The revision is written under a name that is no number and renamed into place, so a
         // crash never leaves a partial revision.
-        let staging = self.root.join(REVISIONS).join(format!("{number}.new"));
-        if staging.exists() {
-            std::fs::remove_dir_all(&staging)
-                .with_context(|| format!("removing {}", staging.display()))?;
+        let temporary = self.root.join(REVISIONS).join(format!("{number}.new"));
+        if temporary.exists() {
+            std::fs::remove_dir_all(&temporary)
+                .with_context(|| format!("removing {}", temporary.display()))?;
         }
-        package.write(&staging.join(SOURCE))?;
+        package.write(&temporary.join(SOURCE))?;
         write_synced(
-            &staging.join(RECORD),
+            &temporary.join(RECORD),
             toml::to_string_pretty(&record)
                 .context("printing the revision's record")?
                 .as_bytes(),
         )?;
         let path = self.path(number);
-        std::fs::rename(&staging, &path)
-            .with_context(|| format!("renaming {} into place", staging.display()))?;
+        std::fs::rename(&temporary, &path)
+            .with_context(|| format!("renaming {} into place", temporary.display()))?;
         sync_directory(&self.root.join(REVISIONS))?;
         self.traced(serde_json::json!({"k": "begin", "rev": number}));
         Ok(number)
@@ -407,14 +407,14 @@ impl Revisions {
         record.seconds = Some(seconds);
         self.write_record(&record)?;
 
-        let staging = self.root.join(format!("{CURRENT}.new"));
-        if std::fs::symlink_metadata(&staging).is_ok() {
-            std::fs::remove_file(&staging)
-                .with_context(|| format!("removing {}", staging.display()))?;
+        let temporary = self.root.join(format!("{CURRENT}.new"));
+        if std::fs::symlink_metadata(&temporary).is_ok() {
+            std::fs::remove_file(&temporary)
+                .with_context(|| format!("removing {}", temporary.display()))?;
         }
-        std::os::unix::fs::symlink(Path::new(REVISIONS).join(number.to_string()), &staging)
-            .with_context(|| format!("linking {}", staging.display()))?;
-        std::fs::rename(&staging, self.root.join(CURRENT))
+        std::os::unix::fs::symlink(Path::new(REVISIONS).join(number.to_string()), &temporary)
+            .with_context(|| format!("linking {}", temporary.display()))?;
+        std::fs::rename(&temporary, self.root.join(CURRENT))
             .with_context(|| format!("replacing {}", self.root.join(CURRENT).display()))?;
         sync_directory(&self.root)?;
         self.prune(kept)?;
@@ -502,13 +502,13 @@ pub(crate) fn write_synced(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         .parent()
         .with_context(|| format!("{} has no directory", path.display()))?;
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let staging = path.with_extension("new");
-    let mut file = std::fs::File::create(&staging)
-        .with_context(|| format!("creating {}", staging.display()))?;
+    let temporary = path.with_extension("new");
+    let mut file = std::fs::File::create(&temporary)
+        .with_context(|| format!("creating {}", temporary.display()))?;
     file.write_all(contents)
         .and_then(|()| file.sync_all())
-        .with_context(|| format!("writing {}", staging.display()))?;
-    std::fs::rename(&staging, path).with_context(|| format!("writing {}", path.display()))?;
+        .with_context(|| format!("writing {}", temporary.display()))?;
+    std::fs::rename(&temporary, path).with_context(|| format!("writing {}", path.display()))?;
     sync_directory(parent)
 }
 

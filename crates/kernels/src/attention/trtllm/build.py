@@ -108,28 +108,28 @@ def compile(request: Request) -> None:
     """
     library = trtllm.FMHA.library
     data = trtllm.data_tree()
-    with cuda.scratch(request) as staging:
-        trtllm.stage(request, library, staging, [TABLE])
+    with cuda.scratch(request) as scratch:
+        trtllm.stage(request, library, scratch, [TABLE])
         enums = trtllm.enumerations(
             (data / one).read_text() for one in ENUMERATIONS
         )
         kernels = trtllm.select(
-            trtllm.fmha_table((staging / TABLE).read_text(), enums),
+            trtllm.fmha_table((scratch / TABLE).read_text(), enums),
             {
                 name: trtllm.resolve(value, enums)
                 for name, value in options(request.fields).items()
             },
             request.target,
         )
-        trtllm.publish(request, library, kernels, staging)
+        trtllm.publish(request, library, kernels, scratch)
 
         # The launch code's header refuses to compile without the table's
         # hash, which FlashInfer's own build defines.
-        table_hash = hashlib.sha256((staging / TABLE).read_bytes()).hexdigest()
+        table_hash = hashlib.sha256((scratch / TABLE).read_bytes()).hexdigest()
         trtllm.build(
             request,
             trtllm.FMHA,
             ENTRY,
-            includes=[staging / "include"],
+            includes=[scratch / "include"],
             definitions={"TLLM_GEN_FMHA_METAINFO_HASH": f'"{table_hash}"'},
         )
