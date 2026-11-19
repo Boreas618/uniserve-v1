@@ -1742,17 +1742,18 @@ impl Server {
             return;
         };
         let ((deployment, _), task, ok) = (running.session, running.task, running.ok);
-        let lend = running.lend;
+        let (lend, release) = (running.lend, running.release);
         self.sessions.thread.send(move |pools| {
             pools.ended(&deployment, task, ok);
             // An import's lend of this host ends once the pool took the task's end.
             if let Some((session, owner)) = lend {
                 pools.give_back(&deployment, session, owner);
             }
+            // A lend of another host: the helper returns it once this sender is gone, which the
+            // pool's thread drops only here, after it took the task's end. Dropped on this
+            // thread instead, the return could reach the lender before the pool took the end.
+            drop(release);
         });
-        // A lend of another host: the helper returns it once the sender, which `running`
-        // holds, is gone, after the pool's thread took the end sent above.
-        drop(running.release);
     }
 
     /// The child process `pid` that ran a pool's task lost its connection:
