@@ -1,0 +1,177 @@
+"""The Qwen3 model served as a package in place of the native family.
+
+``specs/design.md`` §14.2, stage 3.
+
+Qwen3-32B (``Qwen3ForCausalLM``) and Qwen3-30B-A3B (``Qwen3MoeForCausalLM``,
+every layer routed over 128 experts) serve as the model package
+``packages/qwen3``: the deployment is a crate that depends on the interface
+crate and on the package, and whose ``main`` registers it. A request keeps
+the package's one context, every layer's keys and values. Each checkpoint's
+greedy answers, and the most likely tokens the package ranks at every
+position of a scored prompt (``prompt_logprobs``, which a prefill that
+scores its prompt computes in the package's own forward), are held to the
+native family's on the same GPU and buckets by vLLM's near-tie rule. Both
+deployments' answers are written to the case's directory
+(``answers.json``).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from uniserve_testing import chat
+from uniserve_testing.assets import CHECKPOINTS
+from uniserve_testing.deployments import Deployments
+
+pytestmark = [pytest.mark.e2e, pytest.mark.gpu]
+
+SERVED_MODEL = "qwen3-package"
+MAX_TOKENS = 48
+PROMPTS = (
+    "Name the planets of the solar system in order from the sun.",
+    "Explain in two sentences why the sky is blue.",
+    chat.long_prompt(12),
+    chat.long_prompt(25),
+)
+
+# The `main` of a deployment that serves the package.
+MAIN = "fn main() {\n    qwen3::register();\n}\n"
+
+# The line the engine writes when a rank serves the deployment's model
+# package (`crates/engine/src/package/mod.rs`).
+SERVED = "the deployment's model package serves the checkpoint's architecture"
+
+# The prompt the scoring compares, and the tokens ranked at each position.
+SCORED_PROMPT = PROMPTS[2]
+TOP = 5
+
+Ranked = list[list[tuple[str, set[str]]]]
+
+
+def _options(checkpoint: str) -> dict[str, Any]:
+    """The options of every deployment of `checkpoint`: each captures the
+    same graphs, so the package and the native family compute every request
+    in the same buckets.
+    """  # noqa: D205
+    return {
+        "model": CHECKPOINTS[checkpoint].model,
+        "served_model_name": SERVED_MODEL,
+        "max_model_len": 4096,
+        "cuda_graph_config": {
+            "prefill_token_sizes": [1024],
+            "decode_batch_sizes": [1, 2, 4, 8],
+        },
+    }
+
+
+def _dependencies(repository: Path) -> dict[str, Any]:
+    """The ``[dependencies]`` of a deployment of the interface crate and the
+    Qwen3 package.
+    """  # noqa: D205
+    return {
+        "uniserve": {"path": str(repository / "crates" / "uniserve")},
+        "qwen3": {"path": str(repository / "packages" / "qwen3")},
+    }
+
+
+def _answers(base_url: str) -> tuple[Ranked, dict[str, Any]]:
+    """Each prompt's greedy tokens with the tokens ranked beside them, and
+    the answer to :data:`SCORED_PROMPT` with its prompt positions scored.
+    """  # noqa: D205
+    ranked = [
+        chat.ranked_tokens(
+            chat.complete(
+                base_url,
+                chat.body(
+                    SERVED_MODEL,
+                    prompt,
+                    MAX_TOKENS,
+                    **chat.GREEDY,
+                    **chat.NO_THINKING,
+                    logprobs=True,
+                    top_logprobs=TOP,
+                ),
+            )
+        )
+        for prompt in PROMPTS
+    ]
+    scored = chat.complete(
+        base_url,
+        chat.body(
+            SERVED_MODEL,
+            SCORED_PROMPT,
+            MAX_TOKENS,
+            **chat.GREEDY,
+            **chat.NO_THINKING,
+            logprobs=True,
+            top_logprobs=TOP,
+            prompt_logprobs=TOP,
+        ),
+    )
+    return ranked, scored
+
+
+def _prompt_ranked(answer: dict[str, Any]) -> list[tuple[str, set[str]]]:
+    """Each scored prompt position's most likely token with the tokens
+    ranked beside it: a position states its token's and its most likely
+    tokens' log-probabilities by token.
+    """  # noqa: D205
+    ranked = []
+    for position in answer["prompt_logprobs"]:
+        if not position:
+            continue
+        likeliest = max(position, key=position.__getitem__)
+        ranked.append((likeliest, set(position)))
+    return ranked
+
+
+@pytest.mark.parametrize(
+    "checkpoint",
+    [
+        pytest.param("qwen3-dense", marks=pytest.mark.model("qwen3-dense")),
+        pytest.param("qwen3", marks=pytest.mark.model("qwen3")),
+    ],
+)
+def test_the_qwen3_package_answers_as_the_native_family(
+    deployments: Deployments, repository: Path, checkpoint: str
+):
+    options = _options(checkpoint)
+    with deployments.serve(options, name="native") as server:
+        native, native_scored = _answers(server.base_url)
+
+    with deployments.serve(
+        options,
+        name="package",
+        dependencies=_dependencies(repository),
+        main=MAIN,
+    ) as server:
+        answers, scored = _answers(server.base_url)
+        log = Path(server.log_path).read_text(errors="replace")
+
+    (deployments.directory / "answers.json").write_text(
+        json.dumps(
+            {
+                "native": {"answers": native, "scored": native_scored},
+                "package": {"answers": answers, "scored": scored},
+            },
+            default=sorted,
+            indent=1,
+        )
+    )
+    # The rank served the package's model, built from the crate.
+    assert SERVED in log
+    for index, (expected, actual) in enumerate(
+        zip(native, answers, strict=True)
+    ):
+        chat.assert_logprobs_close(expected, actual, f"prompt {index}")
+    chat.assert_logprobs_close(
+        _prompt_ranked(native_scored), _prompt_ranked(scored), "the prompt"
+    )
+    chat.assert_logprobs_close(
+        chat.ranked_tokens(native_scored),
+        chat.ranked_tokens(scored),
+        "the scored answer",
+    )
