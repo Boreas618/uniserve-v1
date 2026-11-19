@@ -111,8 +111,8 @@ pub struct CausalConv1dArgs {
     /// from window row zero.
     #[written]
     pub checkpoint: Operand,
-    /// `[tokens, width − 1, channels]`: receives, for each token, the inputs up to and including
-    /// it, when the batch keeps a trail.
+    /// `[tokens, (width − 1) · dilation, channels]`: receives, for each token, the history up to
+    /// and including it, when the batch keeps a trail.
     #[written]
     pub trail: Option<Operand>,
     /// The requests' slots, when a request owns several: the window row a row's history begins

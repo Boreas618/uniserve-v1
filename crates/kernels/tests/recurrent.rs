@@ -1,12 +1,14 @@
-//! The recurrent kernels on the device: the causal convolution and the gated delta rule, in its
-//! recurrent walk and its chunked form, against the CPU's computation of the same functions over
-//! the same slots, checkpoints and trail.
+//! The recurrent kernels on the device: the causal convolution, adjacent with its SiLU and dilated
+//! without it, and the gated delta rule, in its recurrent walk and its chunked form over states of
+//! key rows and of value rows, against the CPU's computation of the same functions over the same
+//! slots, checkpoints and trail.
 
 // The checks unwrap; clippy's test detection needs the crate to say it is a test crate.
 #![cfg(test)]
 
 mod support;
 
+use nn::functional::StateAxes;
 use nn::{DType, Device, NO_SLOT, Phase, RecurrentState, Tensor, TokenBatch};
 
 /// The widths of the checks: a convolution of four taps over 64 channels, and a rule of two key
@@ -37,15 +39,15 @@ fn column(values: &[u32]) -> Tensor {
 type Columns<'a> = [&'a [u32]; 4];
 
 /// The CPU state of one layer over [`SLOTS`] slots: the rows' offsets, lengths, slots and
-/// checkpoints, the window and the matrix fields with the slots' prior contents, and a trail of
-/// `trail` tokens when the batch keeps one.
-fn state(rows: Columns<'_>, trail: Option<usize>) -> RecurrentState {
+/// checkpoints, the window of `history` rows and the matrix fields with the slots' prior contents,
+/// and a trail of `trail` tokens when the batch keeps one.
+fn state(rows: Columns<'_>, history: usize, trail: Option<usize>) -> RecurrentState {
     let fields = |leading: usize, phase: f32| {
         vec![
             values(
-                leading * (WIDTH - 1) * CHANNELS,
+                leading * history * CHANNELS,
                 phase,
-                (leading, WIDTH - 1, CHANNELS),
+                (leading, history, CHANNELS),
             ),
             values(
                 leading * VALUE_HEADS * KEY_DIM * VALUE_DIM,
@@ -155,29 +157,39 @@ fn the_convolution_continues_each_row_as_the_cpu_does() {
         return;
     };
 
-    // Seven tokens: a row of three that starts its sequence in slot 1 and keeps a checkpoint
-    // after its second token, a row of two that continues slot 0, a padding row of one, and the
-    // bucket's last token, which no row names; the batch keeps a trail.
-    let rows: Columns<'_> = [&[0, 3, 5, 6], &[3, 9, 1], &[1, 0, NO_SLOT], &[2, 0, 0]];
-    let tokens = 7;
+    // Sixteen tokens: a row of twelve that starts its sequence in slot 1 and keeps a checkpoint
+    // after its tenth token, a row of two that continues slot 0 at position 7, a padding row of
+    // one, and the bucket's last token, which no row names; the batch keeps a trail. Each form
+    // reads its taps from the row's own inputs and from its slot's: the gated delta network's,
+    // adjacent taps with their SiLU, and the PLE layer's, taps three inputs apart whose sum is
+    // left unactivated, a history of nine inputs.
+    let rows: Columns<'_> = [&[0, 12, 14, 15], &[12, 9, 1], &[1, 0, NO_SLOT], &[10, 0, 0]];
+    let tokens = 16;
     let x = values(tokens * CHANNELS, 2.0, (tokens, CHANNELS));
     let weight = values(CHANNELS * WIDTH, 3.0, (CHANNELS, WIDTH));
-    let convolve = |x: &Tensor, weight: &Tensor, batch: &TokenBatch, state: &RecurrentState| {
-        nn::functional::causal_conv1d(x, weight, 1, true, batch, state, 0, 0)
-    };
+    let (device_x, device_weight) = (bench.upload(&x), bench.upload(&weight));
 
-    let expected = state(rows, Some(tokens));
-    let out = convolve(&x, &weight, &batch(Phase::Decode), &expected).unwrap();
+    for (dilation, activation) in [(1, true), (3, false)] {
+        let history = (WIDTH - 1) * dilation as usize;
+        let convolve = |x: &Tensor, weight: &Tensor, batch: &TokenBatch, state: &RecurrentState| {
+            nn::functional::causal_conv1d(x, weight, dilation, activation, batch, state, 0, 0)
+        };
 
-    let device = upload(&mut bench, &state(rows, Some(tokens)));
-    let (x, weight) = (bench.upload(&x), bench.upload(&weight));
-    let decode = batch(Phase::Decode);
-    let got = bench.run(|| convolve(&x, &weight, &decode, &device));
+        let expected = state(rows, history, Some(tokens));
+        let out = convolve(&x, &weight, &batch(Phase::Decode), &expected).unwrap();
 
-    let tolerance = 1e-5;
-    let difference = support::max_difference(&bench.download(&got), &out);
-    assert!(difference <= tolerance, "the convolution: {difference}");
-    assert_state(&bench, &device, &expected, tolerance);
+        let device = upload(&mut bench, &state(rows, history, Some(tokens)));
+        let decode = batch(Phase::Decode);
+        let got = bench.run(|| convolve(&device_x, &device_weight, &decode, &device));
+
+        let tolerance = 1e-5;
+        let difference = support::max_difference(&bench.download(&got), &out);
+        assert!(
+            difference <= tolerance,
+            "the convolution of dilation {dilation}: {difference}"
+        );
+        assert_state(&bench, &device, &expected, tolerance);
+    }
 }
 
 /// The rule's inputs over `tokens` tokens: one row of every head, `[tokens, heads, 128]` (the
@@ -194,9 +206,14 @@ fn rule_inputs(tokens: usize) -> [Tensor; 5] {
     ]
 }
 
-/// The gated delta rule of `inputs` over the matrix field of `state`, the queries, keys and values
-/// read as views of the one row of heads.
-fn rule(inputs: &[Tensor; 5], batch: &TokenBatch, state: &RecurrentState) -> nn::Result<Tensor> {
+/// The gated delta rule of `inputs` over the matrix field of `state`, stored in the order `axes`,
+/// the queries, keys and values read as views of the one row of heads.
+fn rule(
+    inputs: &[Tensor; 5],
+    axes: StateAxes,
+    batch: &TokenBatch,
+    state: &RecurrentState,
+) -> nn::Result<Tensor> {
     let [heads, a, b, a_log, dt_bias] = inputs;
     nn::functional::gated_delta_rule(
         &heads.narrow(1, 0, KEY_HEADS)?,
@@ -206,7 +223,7 @@ fn rule(inputs: &[Tensor; 5], batch: &TokenBatch, state: &RecurrentState) -> nn:
         b,
         a_log,
         dt_bias,
-        nn::functional::StateAxes::KeyValue,
+        axes,
         batch,
         state,
         0,
@@ -222,7 +239,8 @@ fn the_rule_walks_a_decode_and_solves_a_prefill_as_the_cpu_does() {
 
     // A decode of three rows of one or two tokens, one of them padding, keeping a trail; and a
     // prefill of a row of 70 tokens from the start of its sequence, checkpointed at the page
-    // boundary 64, and a row of 10 continuing slot 0 at position 64.
+    // boundary 64, and a row of 10 continuing slot 0 at position 64. Each over states of key rows
+    // and of value rows (the square heads give both orders one extent).
     let cases: [(Phase, Columns<'_>, Option<usize>, f32); 2] = [
         (
             Phase::Decode,
@@ -238,21 +256,24 @@ fn the_rule_walks_a_decode_and_solves_a_prefill_as_the_cpu_does() {
             2e-3,
         ),
     ];
-    for (phase, rows, trail, tolerance) in cases {
+    for ((phase, rows, trail, tolerance), axes) in cases
+        .into_iter()
+        .flat_map(|case| [(case, StateAxes::KeyValue), (case, StateAxes::ValueKey)])
+    {
         let tokens = (*rows[0].last().unwrap()) as usize;
         let inputs = rule_inputs(tokens);
-        let expected = state(rows, trail);
-        let out = rule(&inputs, &batch(phase), &expected).unwrap();
+        let expected = state(rows, WIDTH - 1, trail);
+        let out = rule(&inputs, axes, &batch(phase), &expected).unwrap();
 
-        let device = upload(&mut bench, &state(rows, trail));
+        let device = upload(&mut bench, &state(rows, WIDTH - 1, trail));
         let device_inputs = inputs.each_ref().map(|input| bench.upload(input));
         let step = batch(phase);
-        let got = bench.run(|| rule(&device_inputs, &step, &device));
+        let got = bench.run(|| rule(&device_inputs, axes, &step, &device));
 
         let difference = support::max_difference(&bench.download(&got), &out);
         assert!(
             difference <= tolerance,
-            "the {phase:?} rule's output: {difference}"
+            "the {phase:?} rule's output over {axes:?}: {difference}"
         );
         assert_state(&bench, &device, &expected, tolerance);
     }

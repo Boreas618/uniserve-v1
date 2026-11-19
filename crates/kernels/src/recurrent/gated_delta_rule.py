@@ -7,18 +7,20 @@ Per value head ``h`` (reading key head ``h // (value_heads / key_heads)``) and t
     q̂ = q · rsqrt(Σq² + 1e-6) · scale,   k̂ = k · rsqrt(Σk² + 1e-6)
     S ← exp(g) · S;   S ← S + k̂ ⊗ β (v − k̂ᵀS);   o = q̂ᵀS
 
-with ``S`` the head's ``[key_dim, value_dim]`` state. Row ``r``'s new tokens are
-``offsets[r] .. offsets[r + 1]`` at absolute positions ``start .. end`` with
-``end = seq_lens[r]``; a row starting at position zero begins from a zero state,
-any other from its slot's, and the slot keeps the state after the row's last
-token. When ``start < checkpoints[r] ≤ end`` names a position the walk stops at,
+with ``S`` the head's ``[key_dim, value_dim]`` state, stored as it is
+(``VALUE_ROWS`` cleared) or transposed, ``[value_dim, key_dim]`` (``VALUE_ROWS``
+set). Row ``r``'s new tokens are ``offsets[r] .. offsets[r + 1]`` at absolute
+positions ``start .. end`` with ``end = seq_lens[r]``; a row starting at
+position zero begins from a zero state, any other from its slot's, and the slot
+keeps the state after the row's last token. When ``start < checkpoints[r] ≤ end`` names a position the walk stops at,
 the state after the token at ``checkpoints[r] − 1`` also goes into the slot of the
 checkpoint bank. A negative slot is a padding row: zero output, no state.
 
 A recurrent walk may also keep its **trail**: when ``trailing`` is set, the state after every
-token ``t`` of the batch goes into row ``t`` of ``trail`` (``[tokens, value_heads, key_dim,
-value_dim]``), so a caller that learns afterwards how many of a row's tokens stand (a speculative
-verification) can take the slot's state after any of them. The chunked form keeps no trail.
+token ``t`` of the batch goes into row ``t`` of ``trail`` (``[tokens, value_heads, …]``, each
+head's matrix in the state's order), so a caller that learns afterwards how many of a row's
+tokens stand (a speculative verification) can take the slot's state after any of them. The
+chunked form keeps no trail.
 
 One program owns ``BLOCK`` value columns of one value head of one row, so the
 state it carries is ``key_dim × BLOCK`` FP32 and it never shares a state column
@@ -132,6 +134,7 @@ def _recurrent(
     head,
     key_head,
     columns,
+    within,
     bank,
     a_log,
     dt_bias,
@@ -142,10 +145,12 @@ def _recurrent(
     KEY_DIM: tl.constexpr,  # noqa: N803
     VALUE_DIM: tl.constexpr,  # noqa: N803
 ):
-    """Walk ``count`` tokens one at a time from ``state``; answer the state after the last."""
+    """Walk ``count`` tokens one at a time from ``state``; answer the state after the last.
+
+    ``within`` is the offset of each element of the program's ``[key_dim, BLOCK]`` tile in one
+    head's stored matrix, the trail's as the slot's.
+    """
     keys = tl.arange(0, KEY_DIM)
-    # This program's columns of one token's `[key_dim, value_dim]` state of this head in the trail.
-    within = keys[:, None] * VALUE_DIM + columns[None, :]
     for index in range(0, count):
         token = (first + index).to(tl.int64)
         q = tl.load(query_ptr + token * row_stride + key_head * KEY_DIM + keys).to(tl.float32)
@@ -325,6 +330,7 @@ def _gated_delta_rule_kernel(
     BLOCK: tl.constexpr,  # noqa: N803
     CHUNK: tl.constexpr,  # noqa: N803
     LEVELS: tl.constexpr,  # noqa: N803
+    VALUE_ROWS: tl.constexpr,  # noqa: N803
 ):
     """Advance ``BLOCK`` value columns of one value head of one row.
 
@@ -353,12 +359,13 @@ def _gated_delta_rule_kernel(
                 tl.zeros((BLOCK,), dtype=tl.float32),
             )
     else:
-        # This program's columns of the slot's `[key_dim, value_dim]` state of this head.
-        bank = (
-            (slot.to(tl.int64) * VALUE_HEADS + head) * (KEY_DIM * VALUE_DIM)
-            + keys[:, None] * VALUE_DIM
-            + columns[None, :]
-        )
+        # This program's `[key_dim, BLOCK]` tile of one head's matrix: element `(k, v)` lies at
+        # `k · value_dim + v` of a matrix of key rows and at `v · key_dim + k` of one of value rows.
+        if VALUE_ROWS:
+            within = keys[:, None] + columns[None, :] * KEY_DIM
+        else:
+            within = keys[:, None] * VALUE_DIM + columns[None, :]
+        bank = (slot.to(tl.int64) * VALUE_HEADS + head) * (KEY_DIM * VALUE_DIM) + within
         if start > 0:
             state = tl.load(state_ptr + bank)
         else:
@@ -385,6 +392,7 @@ def _gated_delta_rule_kernel(
                 head,
                 key_head,
                 columns,
+                within,
                 bank,
                 a_log,
                 dt_bias,
