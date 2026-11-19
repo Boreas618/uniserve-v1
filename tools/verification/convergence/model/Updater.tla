@@ -5,8 +5,9 @@
 (* (crates/daemon/src/updates/update.rs, `Update`), the updater that runs  *)
 (* one update at a time (updates/mod.rs, `Updater`), the epoch records it  *)
 (* writes (crates/daemon/src/epoch.rs, `Epochs`) and the deployment's      *)
-(* revisions in its state directory (crates/daemon/src/policy/revision.rs, *)
-(* `Revisions`, as crates/daemon/src/http/node.rs drives them).            *)
+(* revisions in its state directory                                        *)
+(* (crates/daemon/src/package/revision.rs, `Revisions`, as                 *)
+(* crates/daemon/src/http/node.rs drives them).                            *)
 (*                                                                         *)
 (* `Step(d, input, refuse)` is the daemon state after `input`, and         *)
 (* `Sent(d, input, refuse)` what it sent doing so: commands to engines,    *)
@@ -624,10 +625,10 @@ AdvanceUpdater(w, es) ==
 OnUpdate(w, Op(_)) == IF w.d.active THEN Settle(Op(w)) ELSE w
 
 (***************************************************************************)
-(* Revisions: `revs[n]` = [result, locked], `cur` the revision `current`  *)
-(* names (0 for none). A revision converges once its update committed, or *)
-(* with no update when its change took effect in place, and only once its *)
-(* lock is written.                                                        *)
+(* Revisions: `revs[n]` = [result], `cur` the revision `current` names (0  *)
+(* for none). A revision converges once its update committed, or with no   *)
+(* update when its change took effect in place; a start brings up the      *)
+(* stored package of `current`.                                            *)
 (***************************************************************************)
 UpdateEnded(d, n, phase) == \E k \in DOMAIN d.ended : d.ended[k] = <<n, phase>>
 UpdateFailed(d, n) == UpdateEnded(d, n, "rolled_back") \/ UpdateEnded(d, n, "abandoned")
@@ -636,19 +637,16 @@ InFlight(d, n) == d.active /\ d.u.n = n
 ConvergeAllowed(d, n) ==
     /\ n \in DOMAIN d.revs
     /\ d.revs[n].result = "converging"
-    /\ d.revs[n].locked \/ "UnlockedConverge" \in Hazards
     /\ ~InFlight(d, n)
-    /\ ~UpdateFailed(d, n)
+    /\ ~UpdateFailed(d, n) \/ "UncheckedConverge" \in Hazards
 
 Allowed(d, input) ==
     CASE input.k = "begin" -> /\ input.rev \notin DOMAIN d.revs
                               /\ \A m \in DOMAIN d.revs : m < input.rev
-      [] input.k = "lock" -> input.rev \in DOMAIN d.revs /\ d.revs[input.rev].result = "converging"
       [] input.k = "converged" -> ConvergeAllowed(d, input.rev)
       [] input.k = "ended" -> input.rev \in DOMAIN d.revs /\ d.revs[input.rev].result = "converging"
-      [] input.k = "start" -> /\ input.rev = d.cur
+      [] input.k = "start" -> /\ input.rev = d.cur \/ "StartNewest" \in Hazards
                               /\ input.rev \in DOMAIN d.revs
-                              /\ input.locked = d.revs[input.rev].locked
       [] OTHER -> TRUE
 
 \* `prune`: the revisions older than the newest `Kept`, but for `current` and every revision
@@ -664,9 +662,8 @@ SetRev(d, n, r) == [d EXCEPT !.revs = [x \in DOMAIN @ \cup {n} |-> IF x = n THEN
 
 RevisionStep(d, input) ==
     CASE input.k = "begin" ->
-            LET d1 == SetRev(d, input.rev, [result |-> "converging", locked |-> FALSE])
+            LET d1 == SetRev(d, input.rev, [result |-> "converging"])
             IN IF "EarlyCurrent" \in Hazards THEN [d1 EXCEPT !.cur = input.rev] ELSE d1
-      [] input.k = "lock" -> SetRev(d, input.rev, [d.revs[input.rev] EXCEPT !.locked = TRUE])
       [] input.k = "converged" ->
             Prune([SetRev(d, input.rev, [d.revs[input.rev] EXCEPT !.result = "converged"]) EXCEPT !.cur = input.rev])
       [] input.k = "ended" -> SetRev(d, input.rev, [d.revs[input.rev] EXCEPT !.result = input.outcome])
@@ -677,7 +674,7 @@ RevisionStep(d, input) ==
                                      ELSE old[n]]]
       [] input.k = "start" -> d
 
-RevisionInputs == {"begin", "lock", "converged", "ended", "abandon", "start"}
+RevisionInputs == {"begin", "converged", "ended", "abandon", "start"}
 
 (***************************************************************************)
 (* One input.                                                             *)
