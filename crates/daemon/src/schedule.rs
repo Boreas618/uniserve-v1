@@ -25,6 +25,11 @@
 //! per scheduler as SGLang's cache-aware router keeps one per worker ([`Prefixes`]): it may lag
 //! the device cache, which costs only reuse.
 //!
+//! A schedule reads the deployment's time series on this path as a controller does: `stats(name)`
+//! is the observation store's `stats` table by metric name (`time_to_first_token_seconds`, for
+//! one), and a metric the schedule records is written there under the revision that serves, so
+//! a schedule's soft state it publishes as a gauge is a series of the deployment like any other.
+//!
 //! The leader holds every response to the interface as an engine does: a batch names a group of the
 //! queue, a request appears once per call and is one the queue lists, a work computes 1 to
 //! `pending()` tokens, the running work stays within the budget; a refused value, a trap or
@@ -44,6 +49,8 @@ use service::lock;
 use tracing::warn;
 
 use crate::config::Config;
+use crate::observation::Labels;
+use crate::observation::record::Recorder;
 use uniserve::options::Options;
 use uniserve::request::{Request as View, RequestId as ViewId};
 use uniserve::schedule::{Batch, Budget, Group, Queue};
@@ -90,13 +97,37 @@ struct Inputs {
     request: u64,
 }
 
-/// The registry's host on the leader's request path.
-#[derive(Clone, Debug, Default)]
-struct Host(Arc<Mutex<Inputs>>);
+/// The registry's host on the leader's request path: the inputs of the call in progress, and
+/// the deployment's observation store the schedule's series are read from and its metrics
+/// written to (`None` in a unit test, whose series read no observation).
+#[derive(Clone, Default)]
+struct Host {
+    inputs: Arc<Mutex<Inputs>>,
+    recorder: Option<Recorder>,
+    /// The series the schedule named, by their handle less one: the handle `0` names none.
+    names: Arc<Mutex<Vec<String>>>,
+}
+
+impl Host {
+    /// The window of the series of handle `series` over the last `window_ns`.
+    fn window(&self, series: u32, window_ns: u64) -> Option<crate::observation::Window> {
+        let recorder = self.recorder.as_ref()?;
+        let name = lock(&self.names)
+            .get(series.checked_sub(1)? as usize)?
+            .clone();
+        Some(
+            recorder
+                .store()
+                .stats()
+                .series(&name)
+                .window(std::time::Duration::from_nanos(window_ns)),
+        )
+    }
+}
 
 impl registry::Host for Host {
     fn request_field(&mut self, request: u64, field: u32) -> u64 {
-        let inputs = lock(&self.0);
+        let inputs = lock(&self.inputs);
         let Some(fields) = inputs.fields.get(&request) else {
             return 0;
         };
@@ -111,15 +142,63 @@ impl registry::Host for Host {
     }
 
     fn queue_options(&mut self) -> Vec<u8> {
-        lock(&self.0).options.clone()
+        lock(&self.inputs).options.clone()
     }
 
     fn group_hit(&mut self, group: u32, request: u64) -> u32 {
-        let inputs = lock(&self.0);
+        let inputs = lock(&self.inputs);
         if inputs.request != request {
             return 0;
         }
         inputs.hits.get(group as usize).copied().unwrap_or(0)
+    }
+
+    fn series(&mut self, name: &str) -> u32 {
+        let mut names = lock(&self.names);
+        let index = match names.iter().position(|named| named == name) {
+            Some(index) => index,
+            None => {
+                names.push(name.to_owned());
+                names.len() - 1
+            }
+        };
+        u32::try_from(index + 1).unwrap_or(0)
+    }
+
+    fn series_quantile(&mut self, series: u32, window_ns: u64, quantile: f64) -> f64 {
+        // A window of no observation has no quantile: not a number, over no bound.
+        self.window(series, window_ns)
+            .and_then(|window| window.quantile(quantile))
+            .unwrap_or(f64::NAN)
+    }
+
+    fn series_rate(&mut self, series: u32, window_ns: u64) -> f64 {
+        self.window(series, window_ns)
+            .and_then(|window| window.rate())
+            .unwrap_or(f64::NAN)
+    }
+
+    fn metric(&mut self, kind: u32, message: &[u8], value: f64) {
+        let Some(recorder) = &self.recorder else {
+            return;
+        };
+        // A message that is no metric's name and labels, or a value the store refuses (not
+        // finite, a counter's negative delta), is the package's fault: the value is dropped, as
+        // a write the base cannot place.
+        let Ok((name, labels)) = uniserve::abi::decode::<(String, Vec<(String, String)>)>(message)
+        else {
+            return;
+        };
+        let labels: Labels = labels.into_iter().collect();
+        let (store, revision) = (recorder.store(), recorder.revision());
+        let written = match kind {
+            0 => store.add(&name, &labels, revision, value),
+            1 => store.set(&name, &labels, revision, value),
+            _ => store.observe(&name, &labels, revision, value),
+        };
+        if let Err(error) = written {
+            warn!(%error, "a metric of the deployment's schedule is not recorded");
+        }
     }
 }
 
@@ -138,6 +217,18 @@ pub(crate) struct Routes {
 }
 
 impl Routes {
+    /// The routes of a deployment whose observation store `recorder` writes: the schedule reads
+    /// its series there and records its metrics there.
+    pub(crate) fn new(recorder: Recorder) -> Self {
+        Self {
+            host: Host {
+                recorder: Some(recorder),
+                ..Host::default()
+            },
+            ..Self::default()
+        }
+    }
+
     /// Whether the registry of `package`'s module is the one loaded.
     pub(crate) fn loaded(&self, package: Option<&Package>) -> bool {
         let digest = package.map(|package| &package.digest);
@@ -327,7 +418,7 @@ impl Routes {
         };
         let queue = Queue::new(running, waiting, groups, Moment::from_nanos(now()));
         let budget = budget(config);
-        *lock(&self.host.0) = inputs;
+        *lock(&self.host.inputs) = inputs;
 
         let batches: Vec<Batch> = served
             .registry

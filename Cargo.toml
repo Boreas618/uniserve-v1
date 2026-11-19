@@ -49,6 +49,7 @@ members = [
     "packages/latency",
     "packages/layout",
     "packages/minimax-h3",
+    "packages/pd-schedule",
     "packages/prefill-share",
     "packages/priority",
     "packages/qwen3",

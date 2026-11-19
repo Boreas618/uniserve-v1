@@ -1102,7 +1102,7 @@ impl Leader {
             updates: Arc::downgrade(&updates),
             held: AtomicUsize::new(0),
             processor: std::sync::Mutex::new(Arc::new(processor)),
-            routes: Arc::default(),
+            routes: Arc::new(crate::schedule::Routes::new(recorder.clone())),
         });
         for replica in replicas.serving.borrow().iter() {
             replica.monitor();

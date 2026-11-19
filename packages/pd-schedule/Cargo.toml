@@ -1,0 +1,17 @@
+[package]
+name = "pd-schedule"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Prefill and decode disaggregation whose ratio follows the measured time to first token and time per output token, the verification length from the drafter's survival, and the order in a shortage."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base the unit tests answer the schedule's calls from.
+uniserve-testing.workspace = true
+
+[lints]
+workspace = true
