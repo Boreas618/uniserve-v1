@@ -382,6 +382,17 @@ impl Watch {
         Self { trace }
     }
 
+    /// The pool's holdings were read for the cluster directory: the trace marks where, among
+    /// its inputs, the node's report states the pool.
+    fn reported(&mut self, deployment: &str) {
+        let Some(trace) = &mut self.trace else {
+            return;
+        };
+        if let Err(error) = trace.reported() {
+            self.stop(deployment, &error);
+        }
+    }
+
     /// The pool acted on an input: the trace records it. `input` is made only while the pool is
     /// traced.
     fn acted(&mut self, deployment: &str, input: impl FnOnce() -> Input) {
@@ -1140,10 +1151,11 @@ impl Pools {
 
     /// What every deployment's pool holds on each tier ([`BufferPool::holdings`]), as this
     /// node reports it to the cluster directory.
-    pub(crate) fn holdings(&self) -> Vec<(String, Vec<storage::protocol::Holding>)> {
+    pub(crate) fn holdings(&mut self) -> Vec<(String, Vec<storage::protocol::Holding>)> {
         self.deployments
-            .iter()
+            .iter_mut()
             .map(|(deployment, hosted)| {
+                hosted.watch.reported(deployment);
                 let tiers = hosted
                     .pool
                     .holdings()

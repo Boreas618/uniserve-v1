@@ -63,6 +63,10 @@ pub(super) const WITHDRAW: u8 = 23;
 /// one: no input, but what places a trace's inputs on one time line with other hosts' traces and
 /// other processes' records (`super::plane`). A replay skips them.
 pub(super) const CLOCK: u8 = 24;
+/// The kind of the records that mark where the pool's holdings were read for the node's report
+/// to the cluster directory (`crate::directory`): no input either, which a replay skips; the data
+/// plane's model reads it as the node's report of the state its pool is in there.
+pub(super) const HOLDINGS: u8 = 25;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 pub(crate) enum Input {
@@ -318,6 +322,17 @@ impl Trace {
             self.stamp(self.clock.0)?;
         }
         self.append(input)
+    }
+
+    /// Marks that the pool's holdings were read for the cluster directory, after the inputs
+    /// recorded so far: a record of the kind [`HOLDINGS`] with no body.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the record cannot be written.
+    pub(crate) fn reported(&mut self) -> io::Result<()> {
+        self.position += frame(&mut self.inputs, HOLDINGS, &[])?;
+        Ok(())
     }
 
     /// States the real-time clock beside `now`, the pool's monotonic clock as the trace records

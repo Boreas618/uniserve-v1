@@ -19,8 +19,9 @@ use storage::protocol::{Key, Segment};
 use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId, Stamps, Tier};
 
 use super::trace::{
-    BORROW, CLOCK, CLOSE, COMPLETED, COMPLETION, DONE, ENDED, GIVE_BACK, GRANT, HOLD, IMAGE, Input,
-    OPEN, PUBLISH, RELEASE_BORROWS, RELEASE_HOLDS, REQUEST, ROLL_BACK, START, TICK, Task, WITHDRAW,
+    BORROW, CLOCK, CLOSE, COMPLETED, COMPLETION, DONE, ENDED, GIVE_BACK, GRANT, HOLD, HOLDINGS,
+    IMAGE, Input, OPEN, PUBLISH, RELEASE_BORROWS, RELEASE_HOLDS, REQUEST, ROLL_BACK, START, TICK,
+    Task, WITHDRAW,
 };
 use super::{Block, BufferPool, ClientId, Copy, Deferred, Held, Memories, QueueId, Target};
 
@@ -160,8 +161,8 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<Repla
     let bytes = read(inputs)?;
     let mut records = Vec::new();
     for (at, kind, body) in frames(&bytes)? {
-        // A clock record places the trace in time and is no input.
-        if kind == CLOCK {
+        // A clock record places the trace in time, a holdings record marks a report: no input.
+        if kind == CLOCK || kind == HOLDINGS {
             continue;
         }
         let input = Input::decode(kind, body)

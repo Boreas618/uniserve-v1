@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use storage::runtime::{Request, Tier};
 
 use super::replay::{SessionNames, apply, frames, stated_input};
-use super::trace::{CLOCK, Input};
+use super::trace::{CLOCK, HOLDINGS, Input};
 use super::{Block, BufferPool, Held, Target};
 
 /// A block's name: its runs.
@@ -242,6 +242,12 @@ pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
                 .and_then(|field| field.try_into().ok())
                 .map(u64::from_le_bytes);
             clock = mono.zip(real);
+            continue;
+        }
+        if kind == HOLDINGS {
+            // The node's report to the cluster directory reads the pool as it stands here.
+            let real = clock.map(|(mono, real)| real.saturating_add(pool.now).saturating_sub(mono));
+            write(json!({ "n": replayed, "mono": pool.now, "real": real, "input": "report" }))?;
             continue;
         }
         let input = Input::decode(kind, body)
