@@ -42,12 +42,15 @@ pub struct Record {
 }
 
 /// The base of a test: request records by identifier, the serving options, each group's hit of
-/// each request, and the instant of the step.
+/// each request, the value each time series reads, and the instant of the step.
 #[derive(Debug)]
 pub struct Base {
     records: BTreeMap<u64, Record>,
     hits: BTreeMap<(u32, u64), u32>,
     options: Options,
+    /// Each named series and the value every window of it reads, by the series' handle (its
+    /// index plus one: the handle `0` names no series).
+    series: Vec<(String, f64)>,
     now: u64,
 }
 
@@ -73,6 +76,7 @@ impl Base {
             records: BTreeMap::new(),
             hits: BTreeMap::new(),
             options,
+            series: Vec::new(),
             now: 0,
         }
     }
@@ -108,6 +112,23 @@ impl Base {
     /// next.
     pub fn hit(&mut self, group: GroupId, request: u64, positions: u32) {
         self.hits.insert((group as u32, request), positions);
+    }
+
+    /// States that every window of the time series `name` reads `value`: its quantiles and its
+    /// rate alike. A series the test states nothing of reads zero, as one with no observation.
+    pub fn series(&mut self, name: &str, value: f64) {
+        match self.series.iter_mut().find(|(series, _)| series == name) {
+            Some((_, read)) => *read = value,
+            None => self.series.push((name.to_owned(), value)),
+        }
+    }
+
+    /// The value the series of handle `handle` reads.
+    fn read(&self, handle: u32) -> f64 {
+        handle
+            .checked_sub(1)
+            .and_then(|index| self.series.get(index as usize))
+            .map_or(0.0, |(_, value)| *value)
     }
 
     /// Sets the instant of the next step, in nanoseconds.
@@ -208,6 +229,25 @@ impl Host for Base {
 
     fn group_hit(&mut self, group: u32, request: u64) -> u32 {
         self.hits.get(&(group, request)).copied().unwrap_or(0)
+    }
+
+    fn series(&mut self, name: &str) -> u32 {
+        let index = match self.series.iter().position(|(series, _)| series == name) {
+            Some(index) => index,
+            None => {
+                self.series.push((name.to_owned(), 0.0));
+                self.series.len() - 1
+            }
+        };
+        u32::try_from(index + 1).unwrap_or(0)
+    }
+
+    fn series_quantile(&mut self, series: u32, _window_ns: u64, _quantile: f64) -> f64 {
+        self.read(series)
+    }
+
+    fn series_rate(&mut self, series: u32, _window_ns: u64) -> f64 {
+        self.read(series)
     }
 }
 

@@ -1,0 +1,17 @@
+[package]
+name = "chunk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A controller: the prefill chunk halved when time per output token misses its target and doubled when time to first token does."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base the unit tests answer the controller's reads of time series from.
+uniserve-testing.workspace = true
+
+[lints]
+workspace = true

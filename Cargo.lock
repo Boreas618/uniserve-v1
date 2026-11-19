@@ -820,6 +820,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "chunk"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
+]
+
+[[package]]
 name = "chunked-prefill"
 version = "2.0.0"
 dependencies = [
@@ -3688,6 +3696,14 @@ dependencies = [
  "platform",
  "proto",
  "tensor",
+]
+
+[[package]]
+name = "layout"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
 ]
 
 [[package]]

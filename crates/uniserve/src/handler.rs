@@ -55,25 +55,37 @@ pub struct Messages {
     pub(crate) json: Vec<u8>,
 }
 
-/// What a model generated for one request.
+/// What a model generated for one request so far: its text, and whether generation ended.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Completion {
     pub(crate) text: String,
+    pub(crate) finished: bool,
 }
 
 /// The model-specific side of a chat endpoint, registered at the model's architecture: an
 /// interface the endpoint's package declares and model packages implement.
+///
+/// The base renders every chat request of the architecture with `render` and tokenizes the
+/// prompt it returns. While the response streams it calls `parse` on everything generated so far
+/// and sends what the message gained since the previous call; a parse holds back what it cannot
+/// decide yet (the start of a delimiter) until a later call, or the last one, whose completion
+/// is finished.
 #[interface]
 pub trait Processor {
     /// Renders a conversation as the model's prompt.
     fn render(&self, messages: &Messages) -> String;
 
-    /// Parses a completion into the message the API returns, as JSON.
+    /// Parses a completion into the message the API returns, as JSON: an object of
+    /// `content`, `reasoning_content` and `tool_calls` (each `{"function": {"name",
+    /// "arguments"}}`), as OpenAI's chat completion message states them. Each call returns the
+    /// previous call's message extended: the base sends the difference.
     fn parse(&self, completion: &Completion) -> Vec<u8>;
 }
 
 impl Messages {
-    /// The conversation `json` a client sent.
+    /// The conversation `json`: the request's `messages` and `tools`, as the client sent them,
+    /// with the template arguments the deployment and the request state
+    /// (`chat_template_kwargs`).
     pub fn new(json: Vec<u8>) -> Self {
         Self { json }
     }
@@ -85,13 +97,21 @@ impl Messages {
 }
 
 impl Completion {
-    /// The completion `text`.
-    pub fn new(text: impl Into<String>) -> Self {
-        Self { text: text.into() }
+    /// The completion `text`; `finished` once generation ended.
+    pub fn new(text: impl Into<String>, finished: bool) -> Self {
+        Self {
+            text: text.into(),
+            finished,
+        }
     }
 
-    /// The generated text.
+    /// The text generated so far.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Whether generation ended: nothing follows the text.
+    pub fn finished(&self) -> bool {
+        self.finished
     }
 }
