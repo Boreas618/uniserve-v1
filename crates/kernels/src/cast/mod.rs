@@ -38,8 +38,7 @@ fn float_width(dtype: DType) -> Option<u32> {
 /// float (`NARROWS`), the one conversion that names its rounding.
 fn steps(input: DType, output: DType) -> (bool, bool) {
     let half = |dtype| matches!(dtype, DType::F16 | DType::BF16);
-    let through =
-        (half(input) && output != DType::F32) || (half(output) && input != DType::F32);
+    let through = (half(input) && output != DType::F32) || (half(output) && input != DType::F32);
     let last = if through { DType::F32 } else { input };
     let narrows = matches!(
         (float_width(last), float_width(output)),
@@ -89,6 +88,10 @@ impl Kernel<Cast> for CastTriton {
         let mut arguments = vec![Arg::Read(&x), Arg::Write(&out), Arg::I64(elements as i64)];
         arguments.extend(strided::extents(&out));
         arguments.extend(strided::strides(&x));
-        compute::launch(&module, LaunchGrid::covering(elements, BLOCK)?, &mut arguments)
+        compute::launch(
+            &module,
+            LaunchGrid::covering(elements, BLOCK)?,
+            &mut arguments,
+        )
     }
 }

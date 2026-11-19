@@ -64,6 +64,10 @@ impl Kernel<Fill> for FillTriton {
         arguments.extend(strided::extents(&destination));
         arguments.extend(strided::strides(&destination));
         arguments.push(Arg::U64(args.bits));
-        compute::launch(&module, LaunchGrid::covering(elements, BLOCK)?, &mut arguments)
+        compute::launch(
+            &module,
+            LaunchGrid::covering(elements, BLOCK)?,
+            &mut arguments,
+        )
     }
 }

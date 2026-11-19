@@ -16,7 +16,7 @@ use nn::{DType, Tensor};
 use ops::Tolerance;
 use ops::dynamic_scale::{FP8_RANGE, NVFP4_RANGE};
 use support::Bench;
-use support::operands::{assert_close, reals, real, values};
+use support::operands::{assert_close, real, reals, values};
 
 #[test]
 fn the_dynamic_scales_are_the_cpus_bit_for_bit() {
@@ -33,8 +33,10 @@ fn the_dynamic_scales_are_the_cpus_bit_for_bit() {
                 let (encode, alpha) = dynamic_scales(&x, &weight_amax, range).unwrap();
 
                 let (device, device_amax) = (bench.upload(&x), bench.upload(&weight_amax));
-                let (got_encode, got_alpha) = bench.run(|| dynamic_scales(&device, &device_amax, range));
-                let (got_encode, got_alpha) = (bench.download(&got_encode), bench.download(&got_alpha));
+                let (got_encode, got_alpha) =
+                    bench.run(|| dynamic_scales(&device, &device_amax, range));
+                let (got_encode, got_alpha) =
+                    (bench.download(&got_encode), bench.download(&got_alpha));
                 assert_close(&label, &got_encode, &real(&encode), Tolerance::exact());
                 assert_close(&label, &got_alpha, &real(&alpha), Tolerance::exact());
             }
@@ -47,7 +49,12 @@ fn the_dynamic_scales_are_the_cpus_bit_for_bit() {
     let (encode, _) = dynamic_scales(&zeros, &weight_amax, FP8_RANGE).unwrap();
     let (device, device_amax) = (bench.upload(&zeros), bench.upload(&weight_amax));
     let (got, _) = bench.run(|| dynamic_scales(&device, &device_amax, FP8_RANGE));
-    assert_close("zeros", &bench.download(&got), &real(&encode), Tolerance::exact());
+    assert_close(
+        "zeros",
+        &bench.download(&got),
+        &real(&encode),
+        Tolerance::exact(),
+    );
 }
 
 #[test]
@@ -70,11 +77,19 @@ fn the_fp8_product_matches_the_cpu_with_and_without_a_bias() {
             for biased in [false, true] {
                 let label = format!("linear_fp8 {dtype:?} {m}x{n}x{k} biased {biased}");
                 let (encode, alpha) = dynamic_scales(&x, &weight_amax, FP8_RANGE).unwrap();
-                let expected = linear_fp8(&x, &weight, biased.then_some(&bias), &encode, &alpha).unwrap();
+                let expected =
+                    linear_fp8(&x, &weight, biased.then_some(&bias), &encode, &alpha).unwrap();
 
-                let inputs = [&x, &weight, &bias, &encode, &alpha].map(|tensor| bench.upload(tensor));
+                let inputs =
+                    [&x, &weight, &bias, &encode, &alpha].map(|tensor| bench.upload(tensor));
                 let out = bench.run(|| {
-                    linear_fp8(&inputs[0], &inputs[1], biased.then_some(&inputs[2]), &inputs[3], &inputs[4])
+                    linear_fp8(
+                        &inputs[0],
+                        &inputs[1],
+                        biased.then_some(&inputs[2]),
+                        &inputs[3],
+                        &inputs[4],
+                    )
                 });
                 let out = bench.download(&out);
                 let bound = Tolerance::dot(k as u64, DType::F32, dtype);

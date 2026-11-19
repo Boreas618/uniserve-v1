@@ -57,6 +57,10 @@ impl Kernel<CopyStrided> for CopyTriton {
         arguments.extend(strided::extents(&destination));
         arguments.extend(strided::strides(&source));
         arguments.extend(strided::strides(&destination));
-        compute::launch(&module, LaunchGrid::covering(elements, BLOCK)?, &mut arguments)
+        compute::launch(
+            &module,
+            LaunchGrid::covering(elements, BLOCK)?,
+            &mut arguments,
+        )
     }
 }

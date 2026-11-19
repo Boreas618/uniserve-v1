@@ -22,7 +22,7 @@ use nn::{DType, Device, Tensor};
 use ops::index::{Args, Function, Index};
 use support::Bench;
 use support::operands::{
-    View,     self, Draw, FLOATS, INTEGERS, assert_same, bits, integers, real, reals, values, whole,
+    self, Draw, FLOATS, INTEGERS, View, assert_same, bits, integers, real, reals, values, whole,
 };
 
 /// The shapes a case indexes: the source's shape, the axis, and the other side's extent along it.
@@ -83,7 +83,10 @@ fn unravel(mut at: usize, dims: &[usize]) -> Vec<usize> {
 
 /// The row-major position of the multi-index `index` in a tensor of `dims`.
 fn ravel(index: &[usize], dims: &[usize]) -> usize {
-    index.iter().zip(dims).fold(0, |position, (&at, &extent)| position * extent + at)
+    index
+        .iter()
+        .zip(dims)
+        .fold(0, |position, (&at, &extent)| position * extent + at)
 }
 
 /// The contiguous tensor itself.
@@ -125,9 +128,16 @@ fn check_gather(
     indices: (&Tensor, View<'_>),
     axis: usize,
 ) {
-    let (x, chosen) = ((source.1)(source.0).unwrap(), (indices.1)(indices.0).unwrap());
+    let (x, chosen) = (
+        (source.1)(source.0).unwrap(),
+        (indices.1)(indices.0).unwrap(),
+    );
     let dtype = x.dtype();
-    let label = format!("gather {dtype:?} by {:?} {name} axis {axis} {:?}", chosen.dtype(), chosen.dims());
+    let label = format!(
+        "gather {dtype:?} by {:?} {name} axis {axis} {:?}",
+        chosen.dtype(),
+        chosen.dims()
+    );
     let destination = values(dtype, chosen.dims(), 999);
     let got = launched(bench, Function::Gather, source, indices, &destination, axis);
 
@@ -142,7 +152,8 @@ fn check_gather(
         let mut index = unravel(at, chosen.dims());
         index[axis] = pick as usize;
         let position = ravel(&index, x.dims());
-        expected[at * size..(at + 1) * size].copy_from_slice(&from[position * size..(position + 1) * size]);
+        expected[at * size..(at + 1) * size]
+            .copy_from_slice(&from[position * size..(position + 1) * size]);
     }
     let expected = Tensor::from_raw_buffer(&expected, dtype, chosen.dims(), &Device::Cpu).unwrap();
     assert_same(&label, &got, &expected);
@@ -159,7 +170,11 @@ fn added(dtype: DType, held: &[u8], value: &[u8]) -> Vec<u8> {
             reals(&[f64::from(sum)], &[1], dtype)
         }
         DType::F64 => reals(&[real(&held)[0] + real(&value)[0]], &[1], dtype),
-        _ => integers(&[whole(&held)[0].wrapping_add(whole(&value)[0])], &[1], dtype),
+        _ => integers(
+            &[whole(&held)[0].wrapping_add(whole(&value)[0])],
+            &[1],
+            dtype,
+        ),
     };
     bits(&total)
 }
@@ -174,7 +189,10 @@ fn check_scatter(
     destination: &Tensor,
     axis: usize,
 ) {
-    let (x, chosen) = ((source.1)(source.0).unwrap(), (indices.1)(indices.0).unwrap());
+    let (x, chosen) = (
+        (source.1)(source.0).unwrap(),
+        (indices.1)(indices.0).unwrap(),
+    );
     let dtype = x.dtype();
     let label = format!(
         "{function} {dtype:?} by {:?} {name} axis {axis} {:?} into {:?}",
@@ -206,7 +224,8 @@ fn check_scatter(
         };
         expected[target].copy_from_slice(&stored);
     }
-    let expected = Tensor::from_raw_buffer(&expected, dtype, destination.dims(), &Device::Cpu).unwrap();
+    let expected =
+        Tensor::from_raw_buffer(&expected, dtype, destination.dims(), &Device::Cpu).unwrap();
     assert_same(&label, &got, &expected);
 }
 
@@ -245,24 +264,52 @@ fn every_primitive_on_every_element_and_index_type() {
 
             // `gather`: an index per destination element.
             let chosen = positions(index_type, &wide, base, shape[axis]);
-            check_gather(&mut bench, "contiguous", (&source, &itself), (&chosen, &itself), axis);
+            check_gather(
+                &mut bench,
+                "contiguous",
+                (&source, &itself),
+                (&chosen, &itself),
+                axis,
+            );
             // `index_select`: an index vector, repeated off the axis.
             let vector = positions(index_type, &[other], base + 1, shape[axis]);
             let spread = repeated(wide.clone(), axis);
-            check_gather(&mut bench, "an index vector", (&source, &itself), (&vector, &spread), axis);
+            check_gather(
+                &mut bench,
+                "an index vector",
+                (&source, &itself),
+                (&vector, &spread),
+                axis,
+            );
 
             // `scatter_set` and `scatter_add_set`: an index per source element, into a longer
             // axis.
             for function in [Function::ScatterSet, Function::ScatterAdd] {
                 let destination = values(dtype, &wide, base + 2);
                 let chosen = positions(index_type, shape, base + 3, other);
-                check_scatter(&mut bench, function, "contiguous", (&source, &itself), (&chosen, &itself), &destination, axis);
+                check_scatter(
+                    &mut bench,
+                    function,
+                    "contiguous",
+                    (&source, &itself),
+                    (&chosen, &itself),
+                    &destination,
+                    axis,
+                );
             }
             // `index_add`: an index vector along the source's axis, repeated off it.
             let destination = values(dtype, &wide, base + 4);
             let vector = positions(index_type, &[shape[axis]], base + 5, other);
             let spread = repeated(shape.to_vec(), axis);
-            check_scatter(&mut bench, Function::ScatterAdd, "an index vector", (&source, &itself), (&vector, &spread), &destination, axis);
+            check_scatter(
+                &mut bench,
+                Function::ScatterAdd,
+                "an index vector",
+                (&source, &itself),
+                (&vector, &spread),
+                &destination,
+                axis,
+            );
         }
     }
 }
@@ -281,16 +328,42 @@ fn an_element_that_only_moves_is_gathered_and_set_as_its_bytes() {
         let source = values(dtype, shape, base);
 
         let chosen = positions(index_type, &wide, base + 1, shape[axis]);
-        check_gather(&mut bench, "contiguous", (&source, &itself), (&chosen, &itself), axis);
+        check_gather(
+            &mut bench,
+            "contiguous",
+            (&source, &itself),
+            (&chosen, &itself),
+            axis,
+        );
         let vector = positions(index_type, &[other], base + 2, shape[axis]);
         let spread = repeated(wide.clone(), axis);
-        check_gather(&mut bench, "an index vector", (&source, &itself), (&vector, &spread), axis);
+        check_gather(
+            &mut bench,
+            "an index vector",
+            (&source, &itself),
+            (&vector, &spread),
+            axis,
+        );
         let drawn = values(dtype, &reversal(shape), base + 3);
-        check_gather(&mut bench, "reversed in memory", (&drawn, &reversed), (&chosen, &itself), axis);
+        check_gather(
+            &mut bench,
+            "reversed in memory",
+            (&drawn, &reversed),
+            (&chosen, &itself),
+            axis,
+        );
 
         let destination = values(dtype, &wide, base + 4);
         let chosen = positions(index_type, shape, base + 5, other);
-        check_scatter(&mut bench, Function::ScatterSet, "contiguous", (&source, &itself), (&chosen, &itself), &destination, axis);
+        check_scatter(
+            &mut bench,
+            Function::ScatterSet,
+            "contiguous",
+            (&source, &itself),
+            (&chosen, &itself),
+            &destination,
+            axis,
+        );
     }
 }
 
@@ -301,32 +374,60 @@ fn strided_operands_are_traversed() {
     };
 
     // A source and indices whose axes lie reversed in memory, and a stepped source.
-    for (dtype, index_type) in [(DType::BF16, DType::U32), (DType::F32, DType::I64), (DType::I32, DType::U8)] {
+    for (dtype, index_type) in [
+        (DType::BF16, DType::U32),
+        (DType::F32, DType::I64),
+        (DType::I32, DType::U8),
+    ] {
         for seed in 0..5_u64 {
             let (shape, axis, other) = SHAPES[seed as usize + 1];
             let wide = traversed(shape, axis, other);
             let source = values(dtype, &reversal(shape), 700 + seed);
             let chosen = positions(index_type, &reversal(&wide), 710 + seed, shape[axis]);
-            check_gather(&mut bench, "reversed in memory", (&source, &reversed), (&chosen, &reversed), axis);
+            check_gather(
+                &mut bench,
+                "reversed in memory",
+                (&source, &reversed),
+                (&chosen, &reversed),
+                axis,
+            );
 
             // Every other element along every axis, from the second.
             let doubled: Vec<usize> = shape.iter().map(|extent| 2 * extent).collect();
             let stepped_source = values(dtype, &doubled, 720 + seed);
             let stepped = |tensor: &Tensor| -> nn::Result<Tensor> {
                 // Each axis of `2·e` elements split into `[e, 2]`, then the second of each pair.
-                let split: Vec<usize> = tensor.dims().iter().flat_map(|&extent| [extent / 2, 2]).collect();
+                let split: Vec<usize> = tensor
+                    .dims()
+                    .iter()
+                    .flat_map(|&extent| [extent / 2, 2])
+                    .collect();
                 let mut view = tensor.reshape(split)?;
                 for axis in (0..tensor.rank()).rev() {
                     view = view.narrow(2 * axis + 1, 1, 1)?.squeeze(2 * axis + 1)?;
                 }
                 Ok(view)
             };
-            check_gather(&mut bench, "stepped", (&stepped_source, &stepped), (&chosen, &reversed), axis);
+            check_gather(
+                &mut bench,
+                "stepped",
+                (&stepped_source, &stepped),
+                (&chosen, &reversed),
+                axis,
+            );
 
             for function in [Function::ScatterSet, Function::ScatterAdd] {
                 let destination = values(dtype, &wide, 730 + seed);
                 let chosen = positions(index_type, &reversal(shape), 740 + seed, other);
-                check_scatter(&mut bench, function, "reversed in memory", (&source, &reversed), (&chosen, &reversed), &destination, axis);
+                check_scatter(
+                    &mut bench,
+                    function,
+                    "reversed in memory",
+                    (&source, &reversed),
+                    (&chosen, &reversed),
+                    &destination,
+                    axis,
+                );
             }
         }
     }
@@ -339,12 +440,27 @@ fn one_index_repeated_along_the_whole_axis() {
     };
 
     // A set leaves the last source, an add sums them all.
-    for dtype in [DType::BF16, DType::F16, DType::F32, DType::F64, DType::I16, DType::U8] {
+    for dtype in [
+        DType::BF16,
+        DType::F16,
+        DType::F32,
+        DType::F64,
+        DType::I16,
+        DType::U8,
+    ] {
         let source = values(dtype, &[40, 3], 800);
         let destination = values(dtype, &[5, 3], 801);
         let chosen = integers(&[2; 120], &[40, 3], DType::U32);
         for function in [Function::ScatterSet, Function::ScatterAdd] {
-            check_scatter(&mut bench, function, "one index repeated", (&source, &itself), (&chosen, &itself), &destination, 0);
+            check_scatter(
+                &mut bench,
+                function,
+                "one index repeated",
+                (&source, &itself),
+                (&chosen, &itself),
+                &destination,
+                0,
+            );
         }
     }
 }

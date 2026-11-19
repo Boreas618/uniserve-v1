@@ -12,10 +12,10 @@
 //! batch and stores its id in the stream's step cell; the markers the replay runs read the cell,
 //! so every stamp names its step.
 //!
-//! **The kernels.** The device code is the package of the `range_marker` operator
-//! (`crates/ops/kernels/range_marker`): a stamp kernel, and a clock kernel for calibrations. The
-//! Build Server builds it for each device's target, and the start installs it through the
-//! engine's module load like every operator's package ([`keys`]).
+//! **The kernels.** The device code is the built-in kernel package's range markers
+//! (`crates/kernels/src/range_marker`): a stamp kernel, and a clock kernel for calibrations. The
+//! start compiles both through the compile cache for its devices and loads them, as it does every
+//! module a profile run names.
 //!
 //! **What a marker does.** It reads the device switch: a word per class and a master word, in
 //! device storage. A marker whose words are off returns at once, so switching markers needs no
@@ -75,13 +75,13 @@
 //! keeps (the buffers, the step cells, the steps not yet ended, the histograms) is that device's,
 //! because two ranks of one group run one batch id at once.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crossbeam_channel::Sender;
-use ops::{Arguments, Image, KernelEntry, LaunchGrid};
+use ops::{Arguments, Image, LaunchGrid};
 use platform::{DeviceAllocation, DeviceId, DevicePtr, PinnedBuffer, Stream};
 use proto::config::ProfilingConfig;
 use proto::histogram::Histogram;
@@ -90,12 +90,6 @@ use proto::report::FenceStep;
 use super::artifact::{ClockRow, Message};
 use crate::worker::{Error, Result};
 use service::lock;
-
-/// The descriptor key of the `range_marker` package's stamp kernel.
-const STAMP_KERNEL: &str = "function_stamp";
-
-/// The descriptor key of the `range_marker` package's clock kernel.
-const CLOCK_KERNEL: &str = "function_clock";
 
 /// `log2` of the stamps a half holds: 4096 stamps, 64 KiB.
 const SHIFT: u32 = 12;
@@ -140,15 +134,6 @@ pub(crate) fn classes(profiling: &ProfilingConfig, step_stack: &str) -> Vec<Stri
         .unwrap_or_else(|| vec![step_stack.to_owned()])
 }
 
-/// The kernels a process launches for its markers, by operator, as the module load selects their
-/// packages: the `range_marker` package's stamp and clock kernels.
-pub(crate) fn keys() -> BTreeMap<String, BTreeSet<String>> {
-    BTreeMap::from([(
-        proto::module::operator::RANGE_MARKER.to_owned(),
-        BTreeSet::from([STAMP_KERNEL.to_owned(), CLOCK_KERNEL.to_owned()]),
-    )])
-}
-
 /// What one marker wrote, as a reader takes it from a device's buffer and a session's writer
 /// stores it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,39 +166,12 @@ struct Launched {
     stage: Arc<str>,
 }
 
-/// The `range_marker` package's two kernels, loaded on one device.
-struct Kernels {
-    stamp: Arc<Image>,
-    clock: Arc<Image>,
-}
-
-impl Kernels {
-    /// The stamp and clock kernels among `entries`, `device`'s installed modules of the package.
-    ///
-    /// # Errors
-    ///
-    /// When the entries lack either kernel.
-    fn of(device: DeviceId, entries: &[KernelEntry]) -> Result<Self> {
-        let find = |key: &str| {
-            entries
-                .iter()
-                .find(|entry| {
-                    entry.operator == proto::module::operator::RANGE_MARKER
-                        && entry.descriptor == key
-                })
-                .map(|entry| Arc::clone(&entry.kernel))
-                .ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "the range markers of {device} have no {key} kernel of the {} package",
-                        proto::module::operator::RANGE_MARKER
-                    ))
-                })
-        };
-        Ok(Self {
-            stamp: find(STAMP_KERNEL)?,
-            clock: find(CLOCK_KERNEL)?,
-        })
-    }
+/// The range markers' two modules (`kernels::range_marker`), loaded on one device.
+pub(crate) struct Kernels {
+    /// The stamp of the device's timer at a range's entry and exit.
+    pub(crate) stamp: Arc<Image>,
+    /// The read of the same clock a calibration takes.
+    pub(crate) clock: Arc<Image>,
 }
 
 /// A device's marker resources: the kernels, the switch, the counter, the step cells and the
@@ -524,7 +482,7 @@ impl ops::Profiler for Capture {
 
 impl Markers {
     /// Installs the markers of the classes `patterns` name (`*` matches any run) on every device
-    /// of `kernels`, each with its installed modules of the `range_marker` package ([`keys`]),
+    /// of `kernels`, each with its loaded stamp and clock modules (`kernels::range_marker`),
     /// every switch word on as `enabled` says but those of the classes `off` names, as the
     /// process's markers. A graph captured from here on carries them ([`profiler`]).
     ///
@@ -538,7 +496,7 @@ impl Markers {
     /// instance of each kind of layer carries them in every generation [`Markers::place`] names
     /// no other placement for.
     pub(crate) fn install(
-        kernels: Vec<(DeviceId, Vec<KernelEntry>)>,
+        kernels: Vec<(DeviceId, Kernels)>,
         patterns: Vec<String>,
         (enabled, off, kernel_probes): (bool, &[String], bool),
         stack: String,
@@ -546,7 +504,7 @@ impl Markers {
     ) -> Result<Arc<Self>> {
         let devices = kernels
             .into_iter()
-            .map(|(device, entries)| DeviceMarkers::new(device, Kernels::of(device, &entries)?))
+            .map(|(device, kernels)| DeviceMarkers::new(device, kernels))
             .collect::<Result<Vec<_>>>()?;
         let markers = Arc::new(Self {
             devices,
@@ -1795,30 +1753,73 @@ mod tests {
         assert!(release(&mut launched, 99).is_none());
     }
 
-    /// The `range_marker` package's modules on `device`, as the start installs them: selected and
-    /// built for the device's target at the Build Server of the deployment `device-cases` on this
-    /// host (`build_server::socket`), which holds the package.
-    fn kernels(device: DeviceId) -> Vec<KernelEntry> {
-        installed(device, &keys())
+    /// The compile jobs of the device tests: the tree's compile environment, a cache in the
+    /// system's temporary directory, for `device`'s target and model.
+    fn jobs(device: DeviceId) -> compile::Jobs {
+        let tree = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::env::temp_dir().join("uniserve-markers-tests");
+        compile::Jobs::new(
+            compile::Cache::new(Vec::new(), root.join("modules")).unwrap(),
+            Some(&tree),
+            compile::Limits::new(root.join("slots")),
+            root.join("pins"),
+            compile::Target::arch(device.compute_capability().unwrap()).unwrap(),
+            device.name().unwrap(),
+        )
+        .unwrap()
     }
 
-    /// The modules of `wanted` (descriptor keys by operator) on `device`, from the Build Server
-    /// of the deployment `device-cases` on this host.
-    fn installed(
-        device: DeviceId,
-        wanted: &BTreeMap<String, BTreeSet<String>>,
-    ) -> Vec<KernelEntry> {
-        let socket = build_server::socket(
-            &service::RuntimeDirectory::of_user().unwrap(),
-            "device-cases",
-        )
-        .unwrap();
-        let mut client = build_server::Client::connect(&socket).unwrap();
-        let targets = [build_server::Target::arch(device.compute_capability().unwrap()).unwrap()];
-        let (packages, routes) =
-            crate::modules::load::select(&mut client, &targets, &Default::default(), wanted)
-                .unwrap();
-        crate::modules::load::install(&mut client, device, &packages, &routes).unwrap()
+    /// The range markers' stamp and clock modules on `device`, compiled as the start compiles
+    /// them.
+    fn kernels(device: DeviceId) -> Kernels {
+        let jobs = jobs(device);
+        let load = |constants: Vec<compile::Constant>| {
+            let source = kernels::range_marker::SOURCE;
+            let request = compile::Request {
+                key: jobs.key(&source, &constants).unwrap(),
+                source,
+                constants,
+            };
+            let directory = jobs.ensure(&[request]).unwrap().remove(0);
+            let device = platform::Device::new(device).unwrap();
+            Arc::new(ops::compute::load(&device, &directory).unwrap())
+        };
+        Kernels {
+            stamp: load(kernels::range_marker::stamp()),
+            clock: load(kernels::range_marker::clock()),
+        }
+    }
+
+    /// The modules a recorded launch table's calls reached, compiled and loaded on `device`: the
+    /// generation a capture of the recorded forward launches from.
+    fn installed(device: DeviceId, table: &[(&'static str, String, String)]) -> ops::Generation {
+        let jobs = jobs(device);
+        let keys: std::collections::BTreeSet<compile::Key> = table
+            .iter()
+            .flat_map(|(_, entry, _)| {
+                entry
+                    .split(' ')
+                    .skip(2)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .map(|word| compile::Key::parse(&word).unwrap())
+            .collect();
+        let requests: Vec<compile::Request> = keys
+            .iter()
+            .map(|key| ops::compute::request(key).unwrap())
+            .collect();
+        let directories = jobs.ensure(&requests).unwrap();
+        let platform_device = platform::Device::new(device).unwrap();
+        let modules: Vec<(compile::Key, Arc<Image>)> = keys
+            .into_iter()
+            .zip(directories)
+            .map(|(key, directory)| {
+                let image = ops::compute::load(&platform_device, &directory).unwrap();
+                (key, Arc::new(image))
+            })
+            .collect();
+        ops::Generation::new(1, []).with_modules(modules)
     }
 
     /// A captured forward carries a probe pair around each launch of its layers' kind's chosen
@@ -1828,8 +1829,7 @@ mod tests {
     /// within the step's own span on the host clock, though the graph was captured on another
     /// stream than the one it replays on.
     #[test]
-    #[ignore = "requires a GPU and the host's Build Server holding the range_marker and rms_norm \
-                packages"]
+    #[ignore = "requires a GPU"]
     fn a_layers_kernel_probes_time_each_launch_its_table_states() {
         use tensor::DType;
 
@@ -1881,14 +1881,7 @@ mod tests {
             .map(|(operator, key, path, _)| (operator, key, path))
             .collect();
         let ranges = meta.take_ranges();
-        let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (operator, key, _) in &table {
-            wanted
-                .entry((*operator).to_owned())
-                .or_default()
-                .insert(key.clone());
-        }
-        let generation = Arc::new(ops::Generation::new(1, installed(device, &wanted)));
+        let generation = Arc::new(installed(device, &table));
 
         // The capture, over device operands and a region for the activations, on a stream of
         // its own beside the one the graph replays on, as a capture thread's.
@@ -1973,7 +1966,7 @@ mod tests {
     /// step markers counts once in the histogram of its stage and the module's class, and once in
     /// the stage's own; a calibration samples the device's clock.
     #[test]
-    #[ignore = "requires a GPU and the host's Build Server holding the range_marker package"]
+    #[ignore = "requires a GPU"]
     fn a_captured_range_times_its_module_at_every_replay() {
         let device = DeviceId(0);
         let markers = Markers::install(

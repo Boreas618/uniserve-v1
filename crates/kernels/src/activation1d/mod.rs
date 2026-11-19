@@ -120,7 +120,14 @@ impl Kernel<Activation1d> for Activation1dTriton {
             ("BLOCK", BLOCK.into()),
             ("num_warps", WARPS.into()),
         ];
-        for name in ["channels", "kernel", "ratio", "length", "out_length", "block"] {
+        for name in [
+            "channels",
+            "kernel",
+            "ratio",
+            "length",
+            "out_length",
+            "block",
+        ] {
             constants.push((name, Value::of("i32")));
         }
         let module = compute::module(&ACTIVATION1D, &constants)?;

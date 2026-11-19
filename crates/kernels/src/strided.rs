@@ -88,7 +88,11 @@ pub(crate) const INDICES: [DType; 3] = [DType::U8, DType::U32, DType::I64];
 /// The element type a program addresses `dtype` elements as: an element type that only moves is
 /// addressed as its byte.
 pub(crate) fn address(dtype: DType) -> DType {
-    if dtype == DType::F8E4M3 { DType::U8 } else { dtype }
+    if dtype == DType::F8E4M3 {
+        DType::U8
+    } else {
+        dtype
+    }
 }
 
 /// The type a program computes `dtype` elements in (`uniserve_kernels.strided`'s `COMPUTE`): a
@@ -325,7 +329,11 @@ pub(crate) fn extents<'a>(operand: &Operand) -> [Arg<'a>; SLOTS - 1] {
     let pad = SLOTS.saturating_sub(operand.rank());
     std::array::from_fn(|index| {
         let slot = index + 1;
-        let extent = if slot < pad { 1 } else { operand.dim(slot - pad) };
+        let extent = if slot < pad {
+            1
+        } else {
+            operand.dim(slot - pad)
+        };
         Arg::I64(extent as i64)
     })
 }
@@ -336,7 +344,11 @@ pub(crate) fn extents<'a>(operand: &Operand) -> [Arg<'a>; SLOTS - 1] {
 pub(crate) fn strides<'a>(operand: &Operand) -> [Arg<'a>; SLOTS] {
     let pad = SLOTS.saturating_sub(operand.rank());
     std::array::from_fn(|slot| {
-        let stride = if slot < pad { 0 } else { operand.stride(slot - pad) };
+        let stride = if slot < pad {
+            0
+        } else {
+            operand.stride(slot - pad)
+        };
         Arg::I64(stride as i64)
     })
 }

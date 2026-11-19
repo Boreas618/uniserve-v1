@@ -17,8 +17,8 @@ use ops::Tolerance;
 use ops::reduce::{Args, Function, Reduce};
 use support::Bench;
 use support::operands::{
-    View,     self, FLOATS, INTEGERS, LAYOUTS, Layout, assert_close, assert_integers, assert_within, integers, real,
-    reals, values, whole,
+    self, FLOATS, INTEGERS, LAYOUTS, Layout, View, assert_close, assert_integers, assert_within,
+    integers, real, reals, values, whole,
 };
 
 /// The functions every element type folds with.
@@ -84,10 +84,22 @@ fn check(
     let length = groups.first().map_or(0, Vec::len);
 
     if function.indexes() || !dtype.is_float() {
-        let elements = if dtype.is_float() { Vec::new() } else { whole(&x) };
-        let reals = if dtype.is_float() { real(&x) } else { Vec::new() };
+        let elements = if dtype.is_float() {
+            Vec::new()
+        } else {
+            whole(&x)
+        };
+        let reals = if dtype.is_float() {
+            real(&x)
+        } else {
+            Vec::new()
+        };
         let value = |at: usize| -> f64 {
-            if dtype.is_float() { reals[at] } else { elements[at] as f64 }
+            if dtype.is_float() {
+                reals[at]
+            } else {
+                elements[at] as f64
+            }
         };
         let expected: Vec<i64> = groups
             .iter()
@@ -174,7 +186,14 @@ fn every_function_folds_a_short_reduction_and_several_tiles() {
             let seed = seed as u64;
             let short = values(dtype, &[37, 5], seed);
             let long = values(dtype, &[3, 2 * 1024 + 22], seed + 10);
-            check(&mut bench, function, "shorter than a tile", &short, &itself, &[1]);
+            check(
+                &mut bench,
+                function,
+                "shorter than a tile",
+                &short,
+                &itself,
+                &[1],
+            );
             check(&mut bench, function, "several tiles", &long, &itself, &[1]);
         }
     }
@@ -196,10 +215,38 @@ fn the_largest_magnitude_of_a_floating_type() {
             &[2, 4],
             dtype,
         );
-        check(&mut bench, Function::AbsMax, "shorter than a tile", &short, &itself, &[1]);
-        check(&mut bench, Function::AbsMax, "several tiles", &long, &itself, &[1]);
-        check(&mut bench, Function::AbsMax, "a wide block", &wide, &itself, &[1]);
-        check(&mut bench, Function::AbsMax, "infinities", &edges, &itself, &[1]);
+        check(
+            &mut bench,
+            Function::AbsMax,
+            "shorter than a tile",
+            &short,
+            &itself,
+            &[1],
+        );
+        check(
+            &mut bench,
+            Function::AbsMax,
+            "several tiles",
+            &long,
+            &itself,
+            &[1],
+        );
+        check(
+            &mut bench,
+            Function::AbsMax,
+            "a wide block",
+            &wide,
+            &itself,
+            &[1],
+        );
+        check(
+            &mut bench,
+            Function::AbsMax,
+            "infinities",
+            &edges,
+            &itself,
+            &[1],
+        );
     }
 }
 
@@ -216,8 +263,22 @@ fn a_program_folds_several_hundred_outputs() {
             let seed = seed as u64;
             let apart = values(dtype, &[2, 300], seed + 40);
             let adjacent = values(dtype, &[300, 3], seed + 50);
-            check(&mut bench, function, "outputs adjacent", &apart, &itself, &[0]);
-            check(&mut bench, function, "reductions adjacent", &adjacent, &itself, &[1]);
+            check(
+                &mut bench,
+                function,
+                "outputs adjacent",
+                &apart,
+                &itself,
+                &[0],
+            );
+            check(
+                &mut bench,
+                function,
+                "reductions adjacent",
+                &adjacent,
+                &itself,
+                &[1],
+            );
         }
     }
 }
@@ -283,7 +344,14 @@ fn every_layout_is_reduced() {
                 check(&mut bench, function, name, &base, &view, axes);
             }
             if dtype == DType::BF16 {
-                check(&mut bench, Function::AbsMax, name, &base, &view, &[rank - 1]);
+                check(
+                    &mut bench,
+                    Function::AbsMax,
+                    name,
+                    &base,
+                    &view,
+                    &[rank - 1],
+                );
                 check(&mut bench, Function::AbsMax, name, &base, &view, &every);
             }
         }
@@ -309,10 +377,36 @@ fn the_first_of_equal_values_wins() {
         };
         let both: Vec<i64> = across.iter().chain(&other).copied().collect();
         let spread = integers(&both, &[2, across.len()], dtype);
-        for function in [Function::ArgMin, Function::ArgMax, Function::Min, Function::Max] {
-            check(&mut bench, function, "ties within a tile", &within, &itself, &[1]);
-            check(&mut bench, function, "ties across tiles", &spread, &itself, &[1]);
-            check(&mut bench, function, "ties down a column", &within, &itself, &[0]);
+        for function in [
+            Function::ArgMin,
+            Function::ArgMax,
+            Function::Min,
+            Function::Max,
+        ] {
+            check(
+                &mut bench,
+                function,
+                "ties within a tile",
+                &within,
+                &itself,
+                &[1],
+            );
+            check(
+                &mut bench,
+                function,
+                "ties across tiles",
+                &spread,
+                &itself,
+                &[1],
+            );
+            check(
+                &mut bench,
+                function,
+                "ties down a column",
+                &within,
+                &itself,
+                &[0],
+            );
         }
     }
 }
@@ -325,10 +419,17 @@ fn an_infinity_is_an_element_like_any_other() {
 
     // And a row of one value returns its first index.
     let (inf, ninf) = (f64::INFINITY, f64::NEG_INFINITY);
-    let edges = [ninf, ninf, ninf, ninf, 1.0, inf, inf, 0.0, -2.0, ninf, 3.0, 3.0];
+    let edges = [
+        ninf, ninf, ninf, ninf, 1.0, inf, inf, 0.0, -2.0, ninf, 3.0, 3.0,
+    ];
     for dtype in FLOATS {
         let x = reals(&edges, &[3, 4], dtype);
-        for function in [Function::Min, Function::Max, Function::ArgMin, Function::ArgMax] {
+        for function in [
+            Function::Min,
+            Function::Max,
+            Function::ArgMin,
+            Function::ArgMax,
+        ] {
             check(&mut bench, function, "infinities", &x, &itself, &[1]);
         }
     }
@@ -350,11 +451,32 @@ fn an_integer_sum_wraps_and_a_sum_over_no_element_is_zero() {
     ];
     for (dtype, fill) in wrapping {
         let x = integers(&[fill; 27], &[3, 9], dtype);
-        check(&mut bench, Function::Sum, "a sum that wraps", &x, &itself, &[1]);
+        check(
+            &mut bench,
+            Function::Sum,
+            "a sum that wraps",
+            &x,
+            &itself,
+            &[1],
+        );
     }
 
     for dtype in [DType::F32, DType::BF16, DType::I64] {
-        check(&mut bench, Function::Sum, "no element", &values(dtype, &[4, 0], 1), &itself, &[1]);
-        check(&mut bench, Function::Sum, "no element", &values(dtype, &[3, 0, 5], 2), &itself, &[1]);
+        check(
+            &mut bench,
+            Function::Sum,
+            "no element",
+            &values(dtype, &[4, 0], 1),
+            &itself,
+            &[1],
+        );
+        check(
+            &mut bench,
+            Function::Sum,
+            "no element",
+            &values(dtype, &[3, 0, 5], 2),
+            &itself,
+            &[1],
+        );
     }
 }

@@ -23,7 +23,14 @@ fn patterns(width: usize) -> &'static [u64] {
     match width {
         8 => &[0x00, 0x80, 0xff, 0x5a, 0x7f],
         16 => &[0x0000, 0x8000, 0xffff, 0x3c5a, 0x7fff, 0x7f80, 0x7c00],
-        32 => &[0x0000_0000, 0x8000_0000, 0xffff_ffff, 0x3fc0_0000, 0x7fff_ffff, 0x7f80_0000],
+        32 => &[
+            0x0000_0000,
+            0x8000_0000,
+            0xffff_ffff,
+            0x3fc0_0000,
+            0x7fff_ffff,
+            0x7f80_0000,
+        ],
         _ => &[
             0x0,
             0x8000_0000_0000_0000,
@@ -53,7 +60,10 @@ fn check(bench: &mut Bench, name: &str, buffer: &Tensor, ranges: &[Range], patte
     let size = operands::size(dtype);
     let filled = positions(buffer.dims(), ranges);
     let element = &pattern.to_le_bytes()[..size];
-    let elements: Vec<u8> = filled.iter().flat_map(|_| element.iter().copied()).collect();
+    let elements: Vec<u8> = filled
+        .iter()
+        .flat_map(|_| element.iter().copied())
+        .collect();
     assert_same(&label, &got, &placed(buffer, &filled, &elements));
 }
 
@@ -68,7 +78,13 @@ fn every_pattern_fills_a_whole_tensor_of_every_element_type() {
         let length = 2 * 1024 + 9;
         let buffer = values(dtype, &[length], seed as u64);
         for &pattern in patterns(operands::size(dtype) * 8) {
-            check(&mut bench, "a whole tensor", &buffer, &[(0, length, 1)], pattern);
+            check(
+                &mut bench,
+                "a whole tensor",
+                &buffer,
+                &[(0, length, 1)],
+                pattern,
+            );
         }
     }
 }
@@ -85,7 +101,11 @@ fn a_block_is_filled_and_the_rest_left() {
         ("every other element", &[40], &[(3, 19, 2)]),
         ("a block of rank 2", &[5, 9], &[(1, 3, 1), (2, 4, 1)]),
         ("whole rows of rank 2", &[5, 9], &[(1, 3, 1), (0, 9, 1)]),
-        ("a block of rank 3", &[4, 6, 8], &[(1, 2, 1), (2, 3, 1), (3, 4, 1)]),
+        (
+            "a block of rank 3",
+            &[4, 6, 8],
+            &[(1, 2, 1), (2, 3, 1), (3, 4, 1)],
+        ),
         (
             "a block of rank 4",
             &[3, 5, 4, 6],
@@ -98,7 +118,14 @@ fn a_block_is_filled_and_the_rest_left() {
         ),
         ("one element", &[3, 4], &[(1, 1, 1), (2, 1, 1)]),
     ];
-    let types = [DType::BF16, DType::F32, DType::I64, DType::U8, DType::F64, DType::F8E4M3];
+    let types = [
+        DType::BF16,
+        DType::F32,
+        DType::I64,
+        DType::U8,
+        DType::F64,
+        DType::F8E4M3,
+    ];
     for (seed, dtype) in types.into_iter().enumerate() {
         let pattern = patterns(operands::size(dtype) * 8)[3];
         for (name, shape, ranges) in blocks {

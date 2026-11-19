@@ -99,19 +99,29 @@ pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compil
     .context("the compile cache of the start's devices")?;
 
     kernels::install(Some(Arc::new(jobs.build().clone())));
-    Ok(Some(Arc::new(Compiler { jobs })))
+    let compiler = Arc::new(Compiler { jobs });
+    // A process starts one epoch: its compiler is the one every later step of the start reads.
+    let _ = COMPILER.set(Arc::clone(&compiler));
+    Ok(Some(compiler))
 }
 
-/// The keys of `keys` the base registry's kernels compute, as the keys of the modules their calls
+/// The compiler of the process's devices, once its start made one.
+static COMPILER: std::sync::OnceLock<Arc<Compiler>> = std::sync::OnceLock::new();
+
+/// The compiler of the process's devices: `None` before a start of devices made one.
+pub(crate) fn compiler() -> Option<&'static Compiler> {
+    COMPILER.get().map(Arc::as_ref)
+}
+
+/// The keys of `keys` that registered kernels compute, as the keys of the modules their calls
 /// reached, and the rest, which a generation resolves otherwise.
 pub(crate) fn module_keys(keys: &Keys) -> Result<(Keys, BTreeSet<Key>)> {
-    let base = ops::Generation::new(0, []);
-    let registry = base.registry();
-
     let mut rest = Keys::new();
     let mut modules = BTreeSet::new();
     for (operator, entry) in keys {
-        if !registry.covers(operator) {
+        // A registered kernel's call names the path it resolved to, its identity and its modules,
+        // separated by spaces; a descriptor key holds none.
+        if !entry.contains(' ') {
             rest.insert((*operator, entry.clone()));
             continue;
         }
@@ -156,6 +166,41 @@ impl Compiler {
                 let image = ops::compute::load(&device, &directory)
                     .with_context(|| format!("loading module {key} from {}", directory.display()))?;
                 Ok((key.clone(), Arc::new(image)))
+            })
+            .collect()
+    }
+
+    /// The modules of `sources`, each a source and its constants, loaded on `device`: what a
+    /// part of the engine that launches modules itself (the range markers) compiles at the start.
+    ///
+    /// # Errors
+    ///
+    /// Two constants of one module sharing a name, a compile job's failure, or a module the device
+    /// does not load.
+    pub(crate) fn images(
+        &self,
+        device: DeviceId,
+        sources: &[(compile::Source, Vec<compile::Constant>)],
+    ) -> Result<Vec<Arc<Image>>> {
+        let requests = sources
+            .iter()
+            .map(|(source, constants)| {
+                Ok(compile::Request {
+                    key: self.jobs.key(source, constants)?,
+                    source: *source,
+                    constants: constants.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let directories = self.jobs.ensure(&requests)?;
+
+        let device = platform::Device::new(device)?;
+        directories
+            .iter()
+            .map(|directory| {
+                let image = ops::compute::load(&device, directory)
+                    .with_context(|| format!("loading the module in {}", directory.display()))?;
+                Ok(Arc::new(image))
             })
             .collect()
     }
