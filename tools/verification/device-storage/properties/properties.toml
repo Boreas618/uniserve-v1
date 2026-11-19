@@ -103,4 +103,9 @@ formulas = ["TaskFinality"]
 violated_by = ["BusyHandover"]
 guarantee_to = ["buffer-pool A5 (liveness)", "buffer-pool P4"]
 status = "checked"
-configurations = ["MC_Finality"]
+configurations = ["MC_Finality", "MC_Tasks", "MC_Restart"]
+not_proved = """Checked in every configuration with a task (`MC_Tasks` and `MC_Restart` under \
+`FairSpec` on their own constants, `MC_Finality` with a restart in place among two tasks), with no \
+symmetry (log.md entries 7 and 8); `MC_Claims`, `MC_Quota` and `MC_Foreign` have no task. Not proved: \
+nothing in this model is; a proof ranks each task's chunks through the Transfer Server's steps, its \
+loss and the server's reaping with ENABLED over the whole model."""
