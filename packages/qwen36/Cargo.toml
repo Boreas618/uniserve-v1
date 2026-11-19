@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The hybrid Qwen3.6 model (`Qwen3_5MoeForConditionalGeneration`, its language model) as a package: gated attention and gated delta network layers, routed experts with a shared expert, an appended context of the attention layers' keys and values and an overwritten context of the gated delta layers' state."
+description = "The hybrid Qwen3.6 model (`Qwen3_5MoeForConditionalGeneration`) as a package: gated attention and gated delta network layers, routed experts with a shared expert, the Qwen3-VL vision tower, an appended context of the attention layers' keys and values, an overwritten context of the gated delta layers' state and an appended context of its images' rows keyed by content."
 
 [dependencies]
+qwen3-vl = { path = "../qwen3-vl" }
 serde.workspace = true
 uniserve.workspace = true
 

@@ -3,7 +3,7 @@
 //! computes it.
 //!
 //! ```text
-//! hidden = embed_tokens(ids)
+//! hidden = embed_tokens(ids);  hidden[image tokens] = the images' rows   (a prefill's)
 //! layer i:  x, residual = input_layernorm(hidden, residual)    zero-centred; the first alone
 //!           hidden = self_attn(x)       gated attention over the appended keys and values
 //!                 or linear_attn(x)     a gated delta network over the overwritten state
@@ -14,9 +14,11 @@
 //! ```
 //!
 //! Three layers of every four mix with a gated delta network, the fourth with gated attention
-//! whose rotary embedding turns a quarter of each head. A request keeps two contexts: the
-//! attention layers' keys and values, a position a token, never changed once written; and the
-//! gated delta layers' state, a fixed size, overwritten by every step.
+//! whose rotary embedding turns a quarter of each head, by interleaved M-RoPE over each token's
+//! time, row and column. A request keeps three contexts: the attention layers' keys and values,
+//! a position a token, never changed once written; the gated delta layers' state, a fixed size,
+//! overwritten by every step; and its images' rows, which the Qwen3-VL vision tower encodes
+//! (`encode`), a position an image token, keyed by the image alone (`qwen3_vl`).
 
 pub mod attention;
 pub mod config;

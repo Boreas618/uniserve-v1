@@ -16,12 +16,11 @@
 //! holds a run of placeholders for each, which the vision tower's merged rows replace before the
 //! first layer, its DeepStack features added to the first layers' outputs.
 
+use qwen3_vl::{VisionConfig, VisionTower, rope_index, vision_rows};
 use serde_json::Value;
 use uniserve::nn::{Embedding, Linear, Mlp, RmsNorm, Rotary};
 use uniserve::ops::{DenseAttentionVarlen, DenseAttentionVarlenArgs, QkNormRope, QkNormRopeArgs};
 use uniserve::prelude::*;
-
-use crate::vision::{VisionConfig, VisionTower, rope_index, vision_rows};
 
 /// The layers whose output the denoiser reads.
 const RETAINED_LAYERS: usize = 50;

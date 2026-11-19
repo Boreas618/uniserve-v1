@@ -33,8 +33,8 @@ mod packing;
 mod splice;
 mod text;
 mod vae;
-mod vision;
 
+use qwen3_vl::VisionConfig;
 use uniserve::ops::{EulerStep, EulerStepArgs, PhiloxNormal, PhiloxNormalArgs};
 use uniserve::prelude::*;
 
@@ -45,7 +45,6 @@ use crate::network::{Modulation, Refiner, Transformer, levels};
 use crate::packing::{Condition, Layout, Role, VideoRequest};
 use crate::text::{TextConfig, TextEncoder};
 use crate::vae::{VideoDecoder, VideoVaeConfig};
-use crate::vision::VisionConfig;
 
 /// The pipeline class a checkpoint's `model_index.json` names.
 pub const ARCHITECTURE: &str = "MiniMaxH3ModularPipeline";
@@ -540,7 +539,7 @@ impl Model for MinimaxH3 {
             text_encoder: TextEncoder::new(
                 (
                     TextConfig::read(checkpoint)?,
-                    VisionConfig::read(checkpoint)?,
+                    VisionConfig::read(checkpoint, "text_encoder/config.json")?,
                 ),
                 &checkpoint.weights().at("text_encoder"),
             )?,
