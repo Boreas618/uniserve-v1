@@ -1013,6 +1013,60 @@ mod tests {
         assert!(TcpStream::connect(&address).await.is_err());
     }
 
+    /// A deployment the previous image handed over answers the requests that waited in the
+    /// listener's backlog across the exec: each request sent before the node runs is served by
+    /// the deployment's routes, and none is answered that no deployment serves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handed_over_deployment_answers_the_requests_its_listener_held() {
+        let engine = Arc::new(served_engine(crate::test_support::CHAT));
+        let (listener, address) = loopback().await;
+
+        // The connections and their requests arrive before the node serves: the kernel
+        // completes each connection into the listener's backlog, as it does while an exec
+        // runs.
+        let mut waiting = Vec::new();
+        for _ in 0..8 {
+            let body = chat_body(1, false).to_string();
+            let mut connection = TcpStream::connect(&address).await.unwrap();
+            connection
+                .write_all(
+                    format!(
+                        "POST /v1/chat/completions HTTP/1.1\r\nhost: test\r\n\
+                         content-type: application/json\r\ncontent-length: {}\r\n\
+                         connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            waiting.push(connection);
+        }
+
+        let runtime = tempfile::tempdir().unwrap();
+        let shutdown = CancellationToken::new();
+        let server = spawn_server(
+            &engine,
+            listener,
+            Config::default(),
+            runtime.path(),
+            &shutdown,
+        );
+        for mut connection in waiting {
+            let mut response = Vec::new();
+            connection.read_to_end(&mut response).await.unwrap();
+            let response = String::from_utf8_lossy(&response);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
     /// A request that never completes holds the drain only until the
     /// shutdown budget runs out: the server waits for it for the whole
     /// budget, measured from the cancellation, and returns once the budget
