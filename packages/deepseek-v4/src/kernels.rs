@@ -87,6 +87,7 @@ fn pointer(tensor: &Tensor) -> Value {
         DType::F32 => "*fp32",
         DType::Fp8 => "*fp8e4nv",
         DType::I32 => "*i32",
+        DType::I64 => "*i64",
         DType::U32 => "*u32",
         DType::U8 => "*u8",
     };

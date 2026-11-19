@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use nn::family::{
-    CacheShape, ExpertOrder, ExpertShape, StateField, StateRows, StateShape, TextModel,
+    CacheShape, ExpertOrder, ExpertShape, IndexKeys, StateField, StateRows, StateShape, TextModel,
     TextPlacement, TokenHistory,
 };
 use nn::{
@@ -130,6 +130,22 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
     let module = Module::build(Path::new(&package.directory), &cache).map_err(refused)?;
     modules.insert(package.clone(), module.clone());
     Ok(module)
+}
+
+/// The loader a package's model reads `checkpoint` through, over `weights`: the checkpoint's own
+/// quantization declaration resolved against its shards, so a packed weight is read in its packed
+/// representation whichever model reads it.
+///
+/// # Errors
+///
+/// A declaration the checkpoint states that no operator serves, or one its shards contradict.
+pub(crate) fn loader<'a>(
+    checkpoint: &'a nn::Checkpoint,
+    weights: &'a dyn nn::RetainedWeights,
+) -> nn::Result<WeightLoader<'a>> {
+    let mut loader = WeightLoader::new(checkpoint, weights, None);
+    loader.declare(&nn::quantization::Declaration::read(checkpoint)?)?;
+    Ok(loader)
 }
 
 /// The architecture the checkpoint states (`specs/design.md` §3.4): the first of
@@ -254,11 +270,15 @@ pub(crate) fn load(
         .vocabulary
         .ok_or_else(|| refused("its forward computes no logits over a vocabulary"))?;
     let backings = layout(
-        (&host.keys, &host.draft_keys),
+        (&host.keys, &host.draft_keys, &host.index_keys),
         &host.states,
         &host.rows,
         (&contexts, row_bytes(&table, dtype)?),
     )?;
+    let history = host.history.map(|(width, fill)| TokenHistory {
+        width: width as u32,
+        fill: fill as u32,
+    });
     let experts = host.experts.clone();
     let (routed, exchanged) = (host.routed, host.exchanged.clone());
 
@@ -342,6 +362,7 @@ pub(crate) fn load(
         cache,
         draft,
         states,
+        history,
         backings,
         images: images.map(|rules| Images {
             model: Weak::clone(this),
@@ -560,7 +581,7 @@ enum Backing {
 ///
 /// A window has no layout for a package yet, and refuses the model.
 fn layout(
-    (keys, draft_keys): (&Keys, &Keys),
+    (keys, draft_keys, index_keys): (&Keys, &Keys, &BTreeMap<String, (usize, usize)>),
     recorded: &BTreeMap<String, BTreeMap<usize, Vec<StateField>>>,
     rows: &BTreeMap<String, (Vec<usize>, DType)>,
     (contexts, row): (&[(String, Context)], usize),
@@ -592,9 +613,9 @@ fn layout(
         } else if !context.appends() {
             Backing::State(overwritten(name, bytes, recorded.get(name))?)
         } else if let Some(layers) = keys.get(name) {
-            Backing::Pages(pages(name, bytes, layers)?)
+            Backing::Pages(pages(name, bytes, layers, index_keys.get(name))?)
         } else if let Some(layers) = draft_keys.get(name) {
-            Backing::DraftPages(pages(name, bytes, layers)?)
+            Backing::DraftPages(pages(name, bytes, layers, index_keys.get(name))?)
         } else if let Some((shape, dtype)) = rows.get(name) {
             let width = shape.last().copied().unwrap_or(0);
             let row = width * dtype.size_in_bytes().unwrap_or(0);
@@ -639,11 +660,13 @@ fn layout(
 }
 
 /// The cache of the appended context `name` of `bytes` a position whose attention layers write
-/// the keys `layers`, by the layer's index in it.
+/// the keys `layers`, by the layer's index in it, and keep beside them the index keys `index`
+/// states, `(width, ratio)`: one key of `width` elements for every `ratio` positions.
 fn pages(
     name: &str,
     bytes: usize,
     layers: &BTreeMap<usize, (Vec<usize>, DType)>,
+    index: Option<&(usize, usize)>,
 ) -> nn::Result<CacheShape> {
     let count = layers.len();
     let Some((key, dtype)) = layers.values().next() else {
@@ -666,7 +689,9 @@ fn pages(
     let element = dtype
         .size_in_bytes()
         .ok_or_else(|| refused("its keys are of an element type of no whole bytes"))?;
-    let written = count * 2 * kv_heads * head_dim * element;
+    // An index key of `width` elements stands for `ratio` positions: a position's share of it.
+    let indexed = index.map_or(0, |(width, ratio)| width * element / ratio.max(&1));
+    let written = count * (2 * kv_heads * head_dim * element + indexed);
     if bytes != written {
         return Err(refused(format!(
             "its appended context `{name}` holds {bytes} bytes a position and its layers write \
@@ -677,7 +702,10 @@ fn pages(
         layers: count as u32,
         kv_heads: kv_heads as u32,
         head_dim: head_dim as u32,
-        index_keys: None,
+        index_keys: index.map(|&(width, ratio)| IndexKeys {
+            width: width as u32,
+            ratio: ratio as u32,
+        }),
     })
 }
 
@@ -782,6 +810,8 @@ struct PackageModel {
     /// The recurrent state of the overwritten contexts: their runs of layers, the first
     /// context's first. A verification keeps the state after each of its tokens in the trail.
     states: Vec<StateShape>,
+    /// The ids before each entry the model's forward reads, which every step lends it.
+    history: Option<TokenHistory>,
     /// What backs each context the model declares, by name, in its order.
     backings: Vec<(String, Backing)>,
     /// The image processor of a model that encodes images (one that declares a context keyed by
@@ -1172,7 +1202,7 @@ impl TextModel for PackageModel {
     }
 
     fn token_history(&self) -> Option<TokenHistory> {
-        None
+        self.history
     }
 
     fn vision(&self) -> Option<&dyn Vision> {
@@ -1315,7 +1345,7 @@ mod tests {
             ("gdn", Context::overwrite(3 * GATED_DELTA)),
         ]);
         let backings = layout(
-            (&keys("kv", 4, 8), &Keys::new()),
+            (&keys("kv", 4, 8), &Keys::new(), &BTreeMap::new()),
             &gated_delta(3),
             &BTreeMap::new(),
             (&contexts, ROW),
@@ -1344,7 +1374,7 @@ mod tests {
             ("gdn", Context::overwrite(3 * GATED_DELTA + 1)),
         ]);
         let refusal = layout(
-            (&keys("kv", 4, 8), &Keys::new()),
+            (&keys("kv", 4, 8), &Keys::new(), &BTreeMap::new()),
             &gated_delta(3),
             &BTreeMap::new(),
             (&contexts, ROW),
@@ -1359,7 +1389,7 @@ mod tests {
             ("gdn", Context::overwrite(4096)),
         ]);
         let backings = layout(
-            (&keys("kv", 4, 8), &Keys::new()),
+            (&keys("kv", 4, 8), &Keys::new(), &BTreeMap::new()),
             &BTreeMap::new(),
             &BTreeMap::new(),
             (&contexts, ROW),
@@ -1389,7 +1419,7 @@ mod tests {
         ]);
         let rows = BTreeMap::from([("hidden".to_owned(), (vec![1, HIDDEN], DType::BF16))]);
         let backings = layout(
-            (&keys("kv", 4, 8), &keys("draft", 1, 8)),
+            (&keys("kv", 4, 8), &keys("draft", 1, 8), &BTreeMap::new()),
             &gated_delta(3),
             &rows,
             (&contexts, ROW),
@@ -1412,7 +1442,7 @@ mod tests {
             ("image", Context::append(ROW).content()),
         ]);
         let backings = layout(
-            (&keys("kv", 4, 8), &Keys::new()),
+            (&keys("kv", 4, 8), &Keys::new(), &BTreeMap::new()),
             &BTreeMap::new(),
             &BTreeMap::new(),
             (&contexts, ROW),
@@ -1429,7 +1459,7 @@ mod tests {
     #[test]
     fn a_declaration_the_base_lays_out_no_cache_for_refuses_the_model() {
         let refused = |contexts: Vec<(&str, Context)>, written: Keys| match layout(
-            (&written, &Keys::new()),
+            (&written, &Keys::new(), &BTreeMap::new()),
             &BTreeMap::new(),
             &BTreeMap::new(),
             (&named(contexts), ROW),

@@ -2312,6 +2312,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "deployment-qwen4-exp"
+version = "2.0.0"
+dependencies = [
+ "qwen4-exp",
+ "uniserve",
+]
+
+[[package]]
 name = "deployment-reclaim"
 version = "2.0.0"
 dependencies = [
@@ -5381,6 +5389,14 @@ name = "qwen36-mtp"
 version = "2.0.0"
 dependencies = [
  "qwen36",
+ "uniserve",
+]
+
+[[package]]
+name = "qwen4-exp"
+version = "2.0.0"
+dependencies = [
+ "serde",
  "uniserve",
 ]
 

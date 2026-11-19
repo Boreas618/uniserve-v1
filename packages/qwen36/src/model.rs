@@ -1,13 +1,14 @@
 //! The model: open, declare, next, forward.
 
 use qwen3_vl::{VisionConfig, VisionTower};
-use uniserve::nn::{Embedding, Head, Heads, Pipeline, RmsNorm, Rotary, sample};
+use uniserve::nn::{
+    Embedding, GatedDeltaNet, Head, Heads, Pipeline, RmsNorm, Rotary, SparseMoe, sample,
+};
 use uniserve::prelude::*;
 
 use crate::attention::GatedAttention;
 use crate::config::{Config, LayerType, TextConfig};
-use crate::gated_delta::GatedDeltaNet;
-use crate::moe::SparseMoe;
+use crate::moe::sparse_moe;
 
 /// What one request keeps on the device.
 #[derive(State)]
@@ -66,9 +67,11 @@ impl DecoderLayer {
                 .split(mesh.tensor)?,
                 eps,
             )?),
-            LayerType::LinearAttention => {
-                Mixer::Linear(GatedDeltaNet::new(config, weights.at("linear_attn"), mesh)?)
-            }
+            LayerType::LinearAttention => Mixer::Linear(GatedDeltaNet::new(
+                config.gated_delta(),
+                weights.at("linear_attn"),
+                mesh,
+            )?),
         };
 
         Ok(Self {
@@ -78,7 +81,7 @@ impl DecoderLayer {
                 weights.at("post_attention_layernorm"),
                 eps,
             )?,
-            mlp: SparseMoe::new(config, weights.at("mlp"), mesh, block)?,
+            mlp: sparse_moe(config, weights.at("mlp"), mesh, block)?,
             ordinal,
         })
     }

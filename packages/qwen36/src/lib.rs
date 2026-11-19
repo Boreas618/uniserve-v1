@@ -22,7 +22,6 @@
 
 pub mod attention;
 pub mod config;
-pub mod gated_delta;
 mod model;
 pub mod moe;
 

@@ -25,8 +25,8 @@ use crate::mesh::DeviceMesh;
 use crate::nn::Linear;
 use crate::ops::{
     ExpertExchange, ExpertExchangeArgs, GatherGemm, GatherGemmArgs, MoeSort, MoeSortArgs,
-    MoeUnpermute, MoeUnpermuteArgs, RouteGemm, RouteGemmArgs, TopkSoftmax, TopkSoftmaxArgs,
-    activation, call,
+    MoeUnpermute, MoeUnpermuteArgs, RouteGemm, RouteGemmArgs, SigmoidGatedAdd, SigmoidGatedAddArgs,
+    TopkSoftmax, TopkSoftmaxArgs, activation, call,
 };
 use crate::tensor::{DType, Tensor};
 
@@ -194,6 +194,41 @@ impl Moe {
         if self.reduces {
             collective::all_reduce(&mut routed)?;
         }
+        Ok(routed)
+    }
+}
+
+/// Routed experts with a shared expert beside them, gated per token (Qwen's
+/// `SparseMoeBlock`): `routed(x) + sigmoid(shared_expert_gate(x)) · shared_expert(x)`.
+pub struct SparseMoe {
+    experts: Moe,
+    shared_expert: crate::nn::Mlp,
+    /// `[1, hidden]`: one logit a token, the shared expert's gate.
+    shared_expert_gate: Linear,
+}
+
+impl SparseMoe {
+    /// The block of the routed `experts`, the `shared_expert` and its gate.
+    pub fn new(experts: Moe, shared_expert: crate::nn::Mlp, shared_expert_gate: Linear) -> Self {
+        Self {
+            experts,
+            shared_expert,
+            shared_expert_gate,
+        }
+    }
+
+    /// The block over `x`, `[tokens, hidden]`: `[tokens, hidden]` in `x`'s element type.
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let mut routed = self.experts.forward(x)?;
+
+        let update = self.shared_expert.forward(x)?;
+        let gate = self.shared_expert_gate.forward(x)?;
+        call::<SigmoidGatedAdd>(SigmoidGatedAddArgs {
+            update: &update,
+            gate: &gate,
+            target: &mut routed,
+        })?;
+
         Ok(routed)
     }
 }

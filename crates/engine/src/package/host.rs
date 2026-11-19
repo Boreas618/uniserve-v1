@@ -17,8 +17,10 @@ use std::sync::Weak;
 use nn::family::{ExpertOrder, ExpertShape, StateField, StateRows};
 use nn::functional::{self as f, Activation, StateAxes, WeightOrder};
 use nn::modules::{Precision, RotaryConfig, Spectrum};
+use nn::quantization::{Nvfp4Stack, Scheme};
 use nn::weights::{PartBlock, WeightLayout, WeightSource};
 use nn::{ExpertExchange, KvCache, RecurrentState, TokenBatch, WeightLoader};
+use ops::moe::grouped::{GatherGemmNvfp4, RouteGemmNvfp4, WEIGHT_SCALE_LAYOUT};
 use registry::{Argument, Handles, Host};
 use tensor::{DType, Device, Shape, Tensor};
 use uniserve::abi;
@@ -32,6 +34,7 @@ pub(crate) fn dtype(code: u32) -> Result<DType, String> {
         Some(uniserve::tensor::DType::F32) => Ok(DType::F32),
         Some(uniserve::tensor::DType::Fp8) => Ok(DType::F8E4M3),
         Some(uniserve::tensor::DType::I32) => Ok(DType::I32),
+        Some(uniserve::tensor::DType::I64) => Ok(DType::I64),
         Some(uniserve::tensor::DType::U32) => Ok(DType::U32),
         Some(uniserve::tensor::DType::U8) => Ok(DType::U8),
         None => Err(format!("no element type has the code {code}")),
@@ -46,6 +49,7 @@ pub(crate) fn code(dtype: DType) -> Result<u32, String> {
         DType::F32 => uniserve::tensor::DType::F32,
         DType::F8E4M3 => uniserve::tensor::DType::Fp8,
         DType::I32 => uniserve::tensor::DType::I32,
+        DType::I64 => uniserve::tensor::DType::I64,
         DType::U32 => uniserve::tensor::DType::U32,
         DType::U8 => uniserve::tensor::DType::U8,
         other => {
@@ -86,6 +90,11 @@ pub(crate) struct TensorHost {
     /// a new instance of its module, after a trap ended the one before, maps the same device
     /// memory and reads nothing again ([`TensorHost::reopened`]).
     opened: HashMap<String, Tensor>,
+    /// The packed expert stacks `open` read, by name, which a model opened again binds as well.
+    opened_stacks: HashMap<String, Nvfp4Stack>,
+    /// The packed expert stacks the package holds, by the handle of the stack's values: the
+    /// grouped products over such a handle run the stack's packed kernels.
+    packed: HashMap<u32, Nvfp4Stack>,
     /// Whether the call in progress is the model's `open`, in which the model's tensors are
     /// made: a computation there is one the load does once, never a launch.
     opening: bool,
@@ -163,6 +172,21 @@ pub(crate) fn selected_key(parts: &[uniserve::base::Part]) -> String {
 
 /// The keys each attention layer writes into a context, by the context's name and the layer's
 /// index in it: `[tokens, kv_heads, head_dim]` and their element type.
+/// What every `open` of a host read, for a host a model is opened again in: the tensors and the
+/// packed expert stacks, by name.
+pub(crate) type Read = (HashMap<String, Tensor>, HashMap<String, Nvfp4Stack>);
+
+/// A routed block's expert stacks as the base holds them.
+pub(crate) enum ExpertStacks {
+    /// `[held, 2 · intermediate, hidden]` and `[held, hidden, intermediate]`.
+    Dense(Tensor, Tensor),
+    /// The calibrated NVFP4 stacks in the routed products' arrangement.
+    Packed(Box<Nvfp4Stack>, Box<Nvfp4Stack>),
+}
+
+/// A tensor over extents alone: its extents and element type.
+pub(crate) type Shaped = (Vec<usize>, DType);
+
 pub(crate) type Keys = BTreeMap<String, BTreeMap<usize, (Vec<usize>, DType)>>;
 
 /// Where one overwritten context lies in the recurrent state a forward is lent: the handle of
@@ -178,10 +202,18 @@ pub(crate) struct Overwritten {
 /// The field a convolution's window is kept in, and the field a delta rule's matrices are.
 pub(crate) const WINDOW: &str = "conv";
 pub(crate) const MATRICES: &str = "recurrent";
+/// The fields a ring of raw index keys is kept in: the keys and their rotary coordinates.
+pub(crate) const RING_KEYS: &str = "index_ring";
+pub(crate) const RING_POSITIONS: &str = "index_ring_positions";
 
-/// The order the base lays a delta rule's matrices out in: a head's key axis, then its value
-/// axis.
-const AXES: StateAxes = StateAxes::KeyValue;
+/// The order of a delta rule's matrix axes a call states ([`uniserve::ops::axes`]).
+fn state_axes(code: u64) -> Result<StateAxes, String> {
+    match code as usize {
+        uniserve::ops::axes::KEY_VALUE => Ok(StateAxes::KeyValue),
+        uniserve::ops::axes::VALUE_KEY => Ok(StateAxes::ValueKey),
+        other => Err(format!("no order of a matrix's axes has the code {other}")),
+    }
+}
 
 /// The activation an `act_and_mul` or a `gather_gemm` names ([`uniserve::ops::activation`]).
 fn activation(code: u64) -> Result<Activation, String> {
@@ -235,6 +267,8 @@ impl TensorHost {
             root,
             loader: None,
             opened: HashMap::new(),
+            opened_stacks: HashMap::new(),
+            packed: HashMap::new(),
             opening: false,
             read: HashMap::new(),
             made: 0,
@@ -274,9 +308,10 @@ impl TensorHost {
     /// The host of a model opened again from the checkpoint at `root`, in a new instance of its
     /// module: it holds what the earlier host's `open` read (`opened`), so the new `open` needs
     /// no loader and binds the same device memory.
-    pub(crate) fn reopened(root: PathBuf, opened: HashMap<String, Tensor>) -> Self {
+    pub(crate) fn reopened(root: PathBuf, (opened, opened_stacks): Read) -> Self {
         Self {
             opened,
+            opened_stacks,
             opening: true,
             ..Self::new(root)
         }
@@ -284,8 +319,137 @@ impl TensorHost {
 
     /// What every `open` of this host read through the loader, by name, for the host a model is
     /// opened again in.
-    pub(crate) fn take_opened(&mut self) -> HashMap<String, Tensor> {
-        std::mem::take(&mut self.opened)
+    pub(crate) fn take_opened(&mut self) -> Read {
+        (
+            std::mem::take(&mut self.opened),
+            std::mem::take(&mut self.opened_stacks),
+        )
+    }
+
+    /// The stacks of the experts `window` of `experts` under the checkpoint module `list`, whose
+    /// up, gate and down projections are `projections`, as the base's grouped products read
+    /// them, read through the loader the first time: dense stacks, or packed NVFP4 stacks with
+    /// their scales when the checkpoint stores the experts so (`nn::modules::MoE`'s reading of
+    /// a block it holds whole, in the routed products' arrangement).
+    fn opened_experts(
+        &mut self,
+        list: &str,
+        [up, gate, down]: [&str; 3],
+        window: &[u32],
+        experts: u32,
+    ) -> Result<ExpertStacks, String> {
+        let names = (format!("{list}.up_gate"), format!("{list}.down"));
+        let key = |name: &str| format!("{name}/{window:?}");
+        if let (Some(up_gate), Some(down)) = (
+            self.opened_stacks.get(&key(&names.0)),
+            self.opened_stacks.get(&key(&names.1)),
+        ) {
+            return Ok(ExpertStacks::Packed(
+                Box::new(up_gate.clone()),
+                Box::new(down.clone()),
+            ));
+        }
+        if let (Some(up_gate), Some(down)) = (
+            self.opened.get(&key(&names.0)),
+            self.opened.get(&key(&names.1)),
+        ) {
+            return Ok(ExpertStacks::Dense(up_gate.clone(), down.clone()));
+        }
+
+        let loader = self.loader()?;
+        let fail = |error: nn::Error| format!("the experts of `{list}`: {error}");
+        let first = window.first().copied().unwrap_or(0);
+        let packed = loader.scheme(&format!("{list}.{first}.{up}.weight")) == Scheme::Nvfp4;
+
+        if packed {
+            let representation = loader.representation().names();
+            let stack = |name: &str, projections: &[&str], layout| {
+                loader
+                    .nvfp4_stack_share(
+                        name,
+                        list,
+                        projections,
+                        window,
+                        experts,
+                        representation,
+                        layout,
+                        true,
+                        None,
+                    )
+                    .map(|(stack, _)| stack)
+                    .map_err(fail)
+            };
+            let up_gate = stack(
+                &names.0,
+                &[up, gate],
+                (GatherGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
+            )?;
+            let down = stack(
+                &names.1,
+                &[down],
+                (RouteGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
+            )?;
+            self.opened_stacks.insert(key(&names.0), up_gate.clone());
+            self.opened_stacks.insert(key(&names.1), down.clone());
+            return Ok(ExpertStacks::Packed(Box::new(up_gate), Box::new(down)));
+        }
+
+        // Dense experts, one module an expert: each expert's up rows before its gate rows, and
+        // its down projection, as `nn::modules::MoE` reads a block of the module layout.
+        let checkpoint = loader.checkpoint();
+        let dims = |name: String| {
+            checkpoint
+                .tensor(&name)
+                .map(|stored| stored.shape.dims().to_vec())
+                .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))
+        };
+        let weight = |expert: u32, module: &str| format!("{list}.{expert}.{module}.weight");
+        let up_dims = dims(weight(first, up))?;
+        let down_dims = dims(weight(first, down))?;
+        let (&[intermediate, hidden], count) = (up_dims.as_slice(), window.len()) else {
+            return Err(format!(
+                "the experts of `{list}`: an up projection of {up_dims:?}"
+            ));
+        };
+        let up_gate_shape = Shape::from(vec![count, 2 * intermediate, hidden]);
+        let down_shape = Shape::from(vec![count, down_dims[0], down_dims[1]]);
+
+        let up_gate_source = WeightSource::Parts {
+            parts: window
+                .iter()
+                .flat_map(|&expert| [weight(expert, up), weight(expert, gate)])
+                .collect(),
+            shape: up_gate_shape.clone(),
+            block: None,
+        };
+        let down_source = WeightSource::Parts {
+            parts: window.iter().map(|&expert| weight(expert, down)).collect(),
+            shape: down_shape.clone(),
+            block: None,
+        };
+        let root = loader.root();
+        let up_gate = root
+            .load(
+                &names.0,
+                &up_gate_source,
+                WeightLayout::UP_GATE,
+                &up_gate_shape,
+                false,
+            )
+            .map_err(fail)?;
+        let down = root
+            .load(
+                &names.1,
+                &down_source,
+                WeightLayout::DOWN,
+                &down_shape,
+                false,
+            )
+            .map_err(fail)?;
+
+        self.opened.insert(key(&names.0), up_gate.clone());
+        self.opened.insert(key(&names.1), down.clone());
+        Ok(ExpertStacks::Dense(up_gate, down))
     }
 
     /// The tensor `open` read under `name`, read through the loader by `read` the first time.
@@ -1219,13 +1383,26 @@ impl TensorHost {
                     Argument::Output,
                 ],
             ) => {
-                let gated = f::gather_gemm(
-                    self.tensor(*hidden)?,
-                    self.tensor(*up_gate)?,
-                    self.tensor(*ids)?,
-                    self.tensor(*maps)?,
-                    activation(*code)?,
-                )
+                // A packed stack's products encode the rows they read: the stack's own kernels.
+                let gated = match self.packed.get(up_gate) {
+                    Some(stack) => {
+                        let top = self.tensor(*ids)?.dims().get(1).copied().unwrap_or(0);
+                        f::gather_gemm_nvfp4(
+                            self.tensor(*hidden)?,
+                            stack,
+                            self.tensor(*maps)?,
+                            activation(*code)?,
+                            top as u32,
+                        )
+                    }
+                    None => f::gather_gemm(
+                        self.tensor(*hidden)?,
+                        self.tensor(*up_gate)?,
+                        self.tensor(*ids)?,
+                        self.tensor(*maps)?,
+                        activation(*code)?,
+                    ),
+                }
                 .map_err(fail)?;
                 Ok(vec![self.tensors.adopt(Slot::Bound(gated))])
             }
@@ -1240,12 +1417,25 @@ impl TensorHost {
                     Argument::Output,
                 ],
             ) => {
-                let products = f::route_gemm(
-                    self.tensor(*gated)?,
-                    self.tensor(*down)?,
-                    self.tensor(*ids)?,
-                    self.tensor(*maps)?,
-                )
+                let products = match self.packed.get(down) {
+                    Some(stack) => {
+                        let routes = self.tensor(*ids)?.dims().to_vec();
+                        let (tokens, top) = (routes.first(), routes.get(1));
+                        f::route_gemm_nvfp4(
+                            self.tensor(*gated)?,
+                            stack,
+                            self.tensor(*maps)?,
+                            tokens.copied().unwrap_or(0),
+                            top.copied().unwrap_or(0) as u32,
+                        )
+                    }
+                    None => f::route_gemm(
+                        self.tensor(*gated)?,
+                        self.tensor(*down)?,
+                        self.tensor(*ids)?,
+                        self.tensor(*maps)?,
+                    ),
+                }
                 .map_err(fail)?;
                 Ok(vec![self.tensors.adopt(Slot::Bound(products))])
             }
@@ -1294,6 +1484,7 @@ impl TensorHost {
                     Argument::Read(x),
                     Argument::Read(weight),
                     Argument::Integer(silu),
+                    Argument::Integer(dilation),
                     Argument::Read(_past),
                     Argument::Write(present),
                     Argument::Integer(layer),
@@ -1304,7 +1495,7 @@ impl TensorHost {
                 let mixed = f::causal_conv1d(
                     self.tensor(*x)?,
                     self.tensor(*weight)?,
-                    1,
+                    *dilation as u32,
                     *silu != 0,
                     batch,
                     state,
@@ -1326,12 +1517,14 @@ impl TensorHost {
                     Argument::Read(b),
                     Argument::Read(a_log),
                     Argument::Read(dt_bias),
+                    Argument::Integer(order),
                     Argument::Read(_past),
                     Argument::Write(present),
                     Argument::Integer(layer),
                     Argument::Write(out),
                 ],
             ) => {
+                let axes = state_axes(*order)?;
                 let (batch, state, layer, field) = self.recurrent(*present, *layer, MATRICES)?;
                 let core = f::gated_delta_rule(
                     self.tensor(*query)?,
@@ -1341,7 +1534,7 @@ impl TensorHost {
                     self.tensor(*b)?,
                     self.tensor(*a_log)?,
                     self.tensor(*dt_bias)?,
-                    AXES,
+                    axes,
                     batch,
                     state,
                     layer,
@@ -1349,6 +1542,223 @@ impl TensorHost {
                 )
                 .map_err(fail)?;
                 self.bind(*out, core)?;
+                Ok(Vec::new())
+            }
+
+            (
+                "experts",
+                [
+                    Argument::Text(list),
+                    Argument::Text(projections),
+                    Argument::Integer(experts),
+                    Argument::Integer(first),
+                    Argument::Integer(held),
+                    Argument::Output,
+                    Argument::Output,
+                ],
+            ) => {
+                let projections: Vec<&str> = projections.split(',').collect();
+                let &[up, gate, down] = projections.as_slice() else {
+                    return Err(format!("{key}: projections `{projections:?}`"));
+                };
+                let window: Vec<u32> = (*first as u32..(*first + *held) as u32).collect();
+                let stacks =
+                    self.opened_experts(list, [up, gate, down], &window, *experts as u32)?;
+
+                match stacks {
+                    ExpertStacks::Dense(up_gate, down) => Ok(vec![
+                        self.tensors.adopt(Slot::Bound(up_gate)),
+                        self.tensors.adopt(Slot::Bound(down)),
+                    ]),
+                    ExpertStacks::Packed(up_gate, down) => {
+                        let gated = self.tensors.adopt(Slot::Bound(up_gate.values.clone()));
+                        let projected = self.tensors.adopt(Slot::Bound(down.values.clone()));
+                        self.packed.insert(gated, *up_gate);
+                        self.packed.insert(projected, *down);
+                        Ok(vec![gated, projected])
+                    }
+                }
+            }
+
+            (
+                "kv_write",
+                [
+                    Argument::Read(key_heads),
+                    Argument::Read(value),
+                    Argument::Read(_past),
+                    Argument::Write(_present),
+                    Argument::Integer(layer),
+                ],
+            ) => {
+                let (batch, cache) = self.step()?;
+                let cache = cache
+                    .first()
+                    .ok_or_else(|| "a forward lent no key/value cache".to_owned())?;
+                f::kv_write_(
+                    cache,
+                    *layer as usize,
+                    batch,
+                    self.tensor(*key_heads)?,
+                    self.tensor(*value)?,
+                )
+                .map_err(fail)?;
+                Ok(Vec::new())
+            }
+
+            (
+                "index_keys",
+                [
+                    Argument::Read(_past),
+                    Argument::Write(_present),
+                    Argument::Integer(layer),
+                    Argument::Integer(_width),
+                    Argument::Integer(_ratio),
+                    Argument::Output,
+                    Argument::Output,
+                    Argument::Output,
+                ],
+            ) => {
+                let (batch, cache) = self.step()?;
+                let cache = cache
+                    .first()
+                    .ok_or_else(|| "a forward lent no key/value cache".to_owned())?;
+                let keys = cache
+                    .layers
+                    .get(*layer as usize)
+                    .and_then(|planes| planes.index_keys.clone())
+                    .ok_or_else(|| format!("{key}: cache layer {layer} holds no index keys"))?;
+                let (tables, slots) = (cache.block_tables.clone(), batch.slot_mapping.clone());
+
+                Ok(vec![
+                    self.tensors.adopt(Slot::Bound(keys)),
+                    self.tensors.adopt(Slot::Bound(tables)),
+                    self.tensors.adopt(Slot::Bound(slots)),
+                ])
+            }
+
+            (
+                "index_scores",
+                [
+                    Argument::Read(query),
+                    Argument::Read(_past),
+                    Argument::Write(_present),
+                    Argument::Integer(layer),
+                    Argument::Read(entry),
+                    Argument::Read(visible),
+                    Argument::Output,
+                ],
+            ) => {
+                let (_, cache) = self.step()?;
+                let cache = cache
+                    .first()
+                    .ok_or_else(|| "a forward lent no key/value cache".to_owned())?;
+                let scores = f::index_scores(
+                    self.tensor(*query)?,
+                    cache,
+                    *layer as usize,
+                    self.tensor(*entry)?,
+                    self.tensor(*visible)?,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.tensors.adopt(Slot::Bound(scores))])
+            }
+
+            (
+                "indexed_attention",
+                [
+                    Argument::Read(query),
+                    Argument::Read(_past),
+                    Argument::Write(_present),
+                    Argument::Integer(layer),
+                    Argument::Read(entry),
+                    Argument::Read(selection),
+                    Argument::Float(scale),
+                    Argument::Output,
+                ],
+            ) => {
+                let (_, cache) = self.step()?;
+                let cache = cache
+                    .first()
+                    .ok_or_else(|| "a forward lent no key/value cache".to_owned())?;
+                let attended = f::indexed_attention(
+                    self.tensor(*query)?,
+                    cache,
+                    *layer as usize,
+                    self.tensor(*entry)?,
+                    self.tensor(*selection)?,
+                    *scale,
+                )
+                .map_err(fail)?;
+                Ok(vec![self.tensors.adopt(Slot::Bound(attended))])
+            }
+
+            (
+                "ring",
+                [
+                    Argument::Read(_past),
+                    Argument::Write(present),
+                    Argument::Integer(layer),
+                    ..,
+                    Argument::Output,
+                    Argument::Output,
+                ],
+            ) => {
+                let (_, state, layer, field) = self.recurrent(*present, *layer, RING_KEYS)?;
+                let fields = state
+                    .live
+                    .get(layer)
+                    .ok_or_else(|| format!("{key}: no recurrent layer {layer} is lent"))?;
+                let (Some(keys), Some(positions)) = (fields.get(field), fields.get(field + 1))
+                else {
+                    return Err(format!("{key}: recurrent layer {layer} holds no ring"));
+                };
+                let (keys, positions) = (keys.clone(), positions.clone());
+
+                Ok(vec![
+                    self.tensors.adopt(Slot::Bound(keys)),
+                    self.tensors.adopt(Slot::Bound(positions)),
+                ])
+            }
+
+            ("token_history", [Argument::Integer(_), Argument::Integer(_), Argument::Output]) => {
+                let (batch, _) = self.step()?;
+                let history = batch
+                    .token_history
+                    .clone()
+                    .ok_or_else(|| format!("{key}: the step lends no ids before its entries"))?;
+                Ok(vec![self.tensors.adopt(Slot::Bound(history))])
+            }
+
+            (
+                "top_k",
+                [
+                    Argument::Read(scores),
+                    Argument::Integer(k),
+                    Argument::Output,
+                    Argument::Output,
+                ],
+            ) => {
+                let (values, ids) = f::top_k(self.tensor(*scores)?, *k as u32).map_err(fail)?;
+                Ok(vec![
+                    self.tensors.adopt(Slot::Bound(values)),
+                    self.tensors.adopt(Slot::Bound(ids)),
+                ])
+            }
+
+            (
+                "index_put",
+                [
+                    Argument::Write(into),
+                    Argument::Read(at),
+                    Argument::Read(source),
+                ],
+            ) => {
+                f::place_rows_(
+                    self.tensor(*into)?,
+                    self.tensor(*at)?,
+                    self.tensor(*source)?,
+                )
+                .map_err(fail)?;
                 Ok(Vec::new())
             }
 
@@ -2002,6 +2412,11 @@ pub(crate) struct ShapeHost {
     pub(crate) states: BTreeMap<String, BTreeMap<usize, Vec<StateField>>>,
     /// The experts of each routed block the forward's top-k selected over.
     pub(crate) experts: BTreeSet<usize>,
+    /// The index keys each appended context's attention layers keep beside their keys and
+    /// values, `(width, ratio)`, by the context's name.
+    pub(crate) index_keys: BTreeMap<String, (usize, usize)>,
+    /// The ids before each entry the forward reads, `(width, fill)`.
+    pub(crate) history: Option<(usize, usize)>,
     /// What the forward's routed blocks state of their experts: the router's experts, each
     /// token's routes and an expert's intermediate width on the rank; `None` for a model that
     /// routes none.
@@ -2032,6 +2447,8 @@ impl ShapeHost {
             vocabulary: None,
             states: BTreeMap::new(),
             experts: BTreeSet::new(),
+            index_keys: BTreeMap::new(),
+            history: None,
             routed: None,
             exchanged: Vec::new(),
             sources: HashMap::new(),
@@ -2083,7 +2500,12 @@ impl ShapeHost {
     /// the handles of what earlier steps wrote and of what this one writes. The past of a
     /// context of rows is the rows the forward kept in it.
     pub(crate) fn lend_context(&mut self, name: &str) -> (u32, u32) {
-        let (shape, dtype) = self.rows.get(name).cloned().unwrap_or((vec![0], DType::U8));
+        // The past of another context is one entry's length or slot.
+        let (shape, dtype) = self
+            .rows
+            .get(name)
+            .cloned()
+            .unwrap_or((vec![1], DType::U32));
         let past = self.lend(&shape, dtype);
         let present = self.lend(&[0], DType::U8);
         self.contexts.push((present, name.to_owned()));
@@ -2138,6 +2560,175 @@ impl ShapeHost {
             .get(handle)
             .ok_or_else(|| format!("no tensor is named {handle}"))
     }
+
+    /// The extents and element types of what a kernel of the tensor library makes of
+    /// `arguments`, as its operation states them; `None` for another operator.
+    fn made(&self, operator: &str, arguments: &[Argument]) -> Result<Option<Vec<Shaped>>, String> {
+        use Argument::{Float, Integer, Output, Read, Text};
+        use uniserve::ops::binary::{EQ, GE, LT};
+
+        let compares = |function: &u64| matches!(*function as usize, GE | LT | EQ);
+        let one = |shaped: Shaped| Ok(Some(vec![shaped]));
+
+        match (operator, arguments) {
+            ("cast", [Read(x), Integer(code), Output]) => {
+                let (shape, _) = self.shaped(*x)?;
+                one((shape.clone(), dtype(*code as u32)?))
+            }
+            (
+                "contiguous" | "to_device" | "affine" | "exp" | "silu" | "unary" | "clamp",
+                [Read(x), ..],
+            ) => one(self.shaped(*x)?.clone()),
+            ("scalar", [Read(x), Integer(function), Float(_), Output]) => {
+                let (shape, element) = self.shaped(*x)?.clone();
+                let element = if compares(function) {
+                    DType::U8
+                } else {
+                    element
+                };
+                one((shape, element))
+            }
+            ("binary", [Read(lhs), Read(rhs), Integer(function), Output]) => {
+                let ((left, element), (right, _)) = (self.shaped(*lhs)?, self.shaped(*rhs)?);
+                let shape = broadcast(left, right)?;
+                let element = if compares(function) {
+                    DType::U8
+                } else {
+                    *element
+                };
+                one((shape, element))
+            }
+            (
+                "broadcast_add" | "broadcast_sub" | "broadcast_mul" | "broadcast_div",
+                [Read(lhs), Read(rhs), Output],
+            ) => {
+                let ((left, element), (right, _)) = (self.shaped(*lhs)?, self.shaped(*rhs)?);
+                one((broadcast(left, right)?, *element))
+            }
+            ("where_cond", [Read(mask), Read(on_true), Read(on_false), Output]) => {
+                let (shape, element) = self.shaped(*on_false)?;
+                let shape = broadcast(
+                    &broadcast(&self.shaped(*mask)?.0, shape)?,
+                    &self.shaped(*on_true)?.0,
+                )?;
+                one((shape, *element))
+            }
+            ("sum" | "mean", [Read(x), Integer(axis), Output]) => {
+                let (mut shape, element) = self.shaped(*x)?.clone();
+                if (*axis as usize) < shape.len() {
+                    shape.remove(*axis as usize);
+                }
+                one((shape, element))
+            }
+            ("take", [Read(x), Read(indices), Integer(axis), Output]) => {
+                let (mut shape, element) = self.shaped(*x)?.clone();
+                let count = self.shaped(*indices)?.0.iter().product();
+                if let Some(extent) = shape.get_mut(*axis as usize) {
+                    *extent = count;
+                }
+                one((shape, element))
+            }
+            ("concat", [Integer(axis), inputs @ .., Output]) => {
+                let mut joined: Option<Shaped> = None;
+                for input in inputs {
+                    let Read(handle) = input else {
+                        return Err("a concatenation of something other than tensors".to_owned());
+                    };
+                    let (shape, element) = self.shaped(*handle)?;
+                    match joined.as_mut() {
+                        None => joined = Some((shape.clone(), *element)),
+                        Some((total, _)) => {
+                            if let (Some(sum), Some(extent)) =
+                                (total.get_mut(*axis as usize), shape.get(*axis as usize))
+                            {
+                                *sum += extent;
+                            }
+                        }
+                    }
+                }
+                Ok(joined.map(|shaped| vec![shaped]))
+            }
+            ("view_as", [Read(x), Integer(code), Output]) => {
+                let (mut shape, element) = self.shaped(*x)?.clone();
+                let target = dtype(*code as u32)?;
+                let (from, to) = (
+                    element.size_in_bytes().unwrap_or(1),
+                    target.size_in_bytes().unwrap_or(1),
+                );
+                if let Some(last) = shape.last_mut() {
+                    *last = *last * from / to;
+                }
+                one((shape, target))
+            }
+            ("broadcast_as" | "zeros", [_, Text(extents), ..]) => {
+                let shape = extents
+                    .split(',')
+                    .filter(|extent| !extent.is_empty())
+                    .map(|extent| {
+                        extent
+                            .parse::<usize>()
+                            .map_err(|_| format!("{operator}: extents {extents}"))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let element = match arguments {
+                    [_, _, Integer(code), Output] => dtype(*code as u32)?,
+                    [Read(x), ..] => self.shaped(*x)?.1,
+                    _ => DType::F32,
+                };
+                one((shape, element))
+            }
+            ("transpose", [Read(x), Integer(first), Integer(second), Output]) => {
+                let (mut shape, element) = self.shaped(*x)?.clone();
+                shape.swap(*first as usize, *second as usize);
+                one((shape, element))
+            }
+            ("top_k", [Read(scores), Integer(k), Output, Output]) => {
+                let (shape, element) = self.shaped(*scores)?;
+                let rows = shape.first().copied().unwrap_or(1);
+                Ok(Some(vec![
+                    (vec![rows, *k as usize], *element),
+                    (vec![rows, *k as usize], DType::U32),
+                ]))
+            }
+            ("index_scores", [Read(query), ..]) => {
+                let tokens = self.shaped(*query)?.0.first().copied().unwrap_or(1);
+                one((vec![tokens, 1], DType::F32))
+            }
+            ("indexed_attention", [Read(query), ..]) => one(self.shaped(*query)?.clone()),
+            ("apply_rotary_emb", [Read(x), Read(_), Read(_), Output]) => {
+                let (shape, element) = self.shaped(*x)?.clone();
+                one((shape, element))
+            }
+            // The factors of each token's coordinates, `[tokens, pairs]` FP32 each.
+            ("rotary_factors", [Read(positions), Read(inv_freq), _, _, Output, Output]) => {
+                let tokens = self.shaped(*positions)?.0.last().copied().unwrap_or(1);
+                let pairs = self.shaped(*inv_freq)?.0.first().copied().unwrap_or(1);
+                let factors = (vec![tokens, pairs], DType::F32);
+                Ok(Some(vec![factors.clone(), factors]))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// The extents two operands of extents `left` and `right` broadcast to, NumPy's rule.
+fn broadcast(left: &[usize], right: &[usize]) -> Result<Vec<usize>, String> {
+    let rank = left.len().max(right.len());
+    let extent = |shape: &[usize], axis: usize| {
+        (axis + shape.len())
+            .checked_sub(rank)
+            .map_or(1, |index| shape[index])
+    };
+
+    (0..rank)
+        .map(|axis| match (extent(left, axis), extent(right, axis)) {
+            (a, b) if a == b || b == 1 => Ok(a),
+            (1, b) => Ok(b),
+            (a, b) => Err(format!(
+                "extents {left:?} and {right:?} do not broadcast ({a}, {b})"
+            )),
+        })
+        .collect()
 }
 
 impl Host for ShapeHost {
@@ -2237,6 +2828,11 @@ impl Host for ShapeHost {
         Ok(self.tensors.adopt((shape, dtype(element)?)))
     }
 
+    fn tensor_host(&mut self, shape: &[u64], element: u32, _bytes: &[u8]) -> Result<u32, String> {
+        let shape = shape.iter().map(|extent| *extent as usize).collect();
+        Ok(self.tensors.adopt((shape, dtype(element)?)))
+    }
+
     fn tensor_release(&mut self, tensor: u32) {
         self.tensors.release(tensor);
     }
@@ -2322,6 +2918,145 @@ impl Host for ShapeHost {
                     .insert(*layer as usize, shaped);
                 Ok(Vec::new())
             }
+            // Keys and values written apart from the attention that reads them.
+            (
+                "kv_write",
+                [
+                    Argument::Read(key),
+                    _,
+                    _,
+                    Argument::Write(present),
+                    Argument::Integer(layer),
+                ],
+            ) => {
+                let shaped = self.shaped(*key)?.clone();
+                let context = self.context(*present)?;
+                let keys = match self.drafting {
+                    true => &mut self.draft_keys,
+                    false => &mut self.keys,
+                };
+                keys.entry(context)
+                    .or_default()
+                    .insert(*layer as usize, shaped);
+                Ok(Vec::new())
+            }
+
+            // The index keys a context's attention layers keep: one key of `width` for every
+            // `ratio` positions. Over extents, a plane of one page of one group, one entry's
+            // table of one page, and one token's slot.
+            (
+                "index_keys",
+                [
+                    _,
+                    Argument::Write(present),
+                    _,
+                    Argument::Integer(width),
+                    Argument::Integer(ratio),
+                    ..,
+                ],
+            ) => {
+                let context = self.context(*present)?;
+                let (width, ratio) = (*width as usize, *ratio as usize);
+                self.index_keys.insert(context, (width, ratio));
+                let element = self
+                    .embedding
+                    .as_ref()
+                    .map_or(DType::BF16, |(_, element)| *element);
+
+                Ok(vec![
+                    self.tensors.adopt((vec![1, 1, width], element)),
+                    self.tensors.adopt((vec![1, 1], DType::U32)),
+                    self.tensors.adopt((vec![1], DType::I32)),
+                ])
+            }
+
+            // A ring of raw index keys and their rotary coordinates, `capacity` rows a slot,
+            // kept whole by groups of `group` rows.
+            (
+                "ring",
+                [
+                    _,
+                    Argument::Write(present),
+                    Argument::Integer(layer),
+                    Argument::Integer(capacity),
+                    Argument::Integer(group),
+                    Argument::Integer(width),
+                    Argument::Integer(code),
+                    Argument::Integer(axes),
+                    ..,
+                ],
+            ) => {
+                let (capacity, group) = (*capacity as usize, *group as usize);
+                let element = dtype(*code as u32)?;
+                let rows = StateRows::Ring { group };
+                for (name, dims, element) in [
+                    (RING_KEYS, vec![capacity, *width as usize], element),
+                    (RING_POSITIONS, vec![capacity, *axes as usize], DType::I32),
+                ] {
+                    let field = StateField {
+                        name,
+                        dtype: element,
+                        dims,
+                        stepwise: false,
+                        rows,
+                    };
+                    self.write_state(*present, *layer, field)?;
+                }
+
+                Ok(vec![
+                    self.tensors
+                        .adopt((vec![1, capacity, *width as usize], element)),
+                    self.tensors
+                        .adopt((vec![1, capacity, *axes as usize], DType::I32)),
+                ])
+            }
+
+            ("token_history", [Argument::Integer(width), Argument::Integer(fill), _]) => {
+                self.history = Some((*width as usize, *fill as usize));
+                Ok(vec![
+                    self.tensors.adopt((vec![1, *width as usize], DType::U32)),
+                ])
+            }
+
+            (
+                "experts",
+                [
+                    Argument::Text(list),
+                    Argument::Text(projections),
+                    _,
+                    Argument::Integer(first),
+                    Argument::Integer(held),
+                    ..,
+                ],
+            ) => {
+                // Each projection's stacks are its stored matrices, one an expert: dense
+                // `[rows, columns]`, or packed bytes of two codes `[rows, columns / 2]`.
+                let names: Vec<&str> = projections.split(',').collect();
+                let stored = |module: &str| {
+                    let name = format!("{list}.{first}.{module}.weight");
+                    self.checkpoint
+                        .tensor(&name)
+                        .map(|stored| (stored.shape.dims().to_vec(), stored.dtype))
+                        .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))
+                };
+                let (&[up, _, down], held) = (names.as_slice(), *held as usize) else {
+                    return Err(format!("{key}: projections `{projections}`"));
+                };
+                let ((up_dims, element), (down_dims, _)) = (stored(up)?, stored(down)?);
+                let (&[rows, columns], &[hidden, width]) =
+                    (up_dims.as_slice(), down_dims.as_slice())
+                else {
+                    return Err(format!(
+                        "{key}: projections of {up_dims:?} and {down_dims:?}"
+                    ));
+                };
+
+                Ok(vec![
+                    self.tensors.adopt((vec![held, 2 * rows, columns], element)),
+                    self.tensors.adopt((vec![held, hidden, width], element)),
+                ])
+            }
+
             ("vocab_unpad", [_, Argument::Integer(vocabulary), _, _]) => {
                 self.vocabulary = Some(*vocabulary as usize);
                 Ok(Vec::new())
@@ -2375,14 +3110,15 @@ impl Host for ShapeHost {
                 Ok(Vec::new())
             }
 
-            // The window of a convolution's last inputs: the inputs before a token, `[width −
-            // 1, channels]` in the inputs' type.
+            // The window of a convolution's last inputs: the inputs before a token, `[(width −
+            // 1) · dilation, channels]` in the inputs' type.
             (
                 "causal_conv1d",
                 [
                     Argument::Read(x),
                     Argument::Read(weight),
                     _,
+                    Argument::Integer(dilation),
                     _,
                     Argument::Write(present),
                     Argument::Integer(layer),
@@ -2397,7 +3133,7 @@ impl Host for ShapeHost {
                          and [channels, width] expected"
                     ));
                 };
-                let history = width.saturating_sub(1);
+                let history = width.saturating_sub(1) * *dilation as usize;
                 let field = StateField {
                     name: WINDOW,
                     dtype: element,
@@ -2416,7 +3152,12 @@ impl Host for ShapeHost {
                     Argument::Read(query),
                     _,
                     Argument::Read(value),
-                    ..,
+                    _,
+                    _,
+                    _,
+                    _,
+                    Argument::Integer(order),
+                    _,
                     Argument::Write(present),
                     Argument::Integer(layer),
                     _,
@@ -2432,7 +3173,7 @@ impl Host for ShapeHost {
                          dim] expected"
                     ));
                 };
-                let dims = match AXES {
+                let dims = match state_axes(*order)? {
                     StateAxes::KeyValue => vec![heads, key_dim, value_dim],
                     StateAxes::ValueKey => vec![heads, value_dim, key_dim],
                 };
@@ -2446,12 +3187,19 @@ impl Host for ShapeHost {
                 self.write_state(*present, *layer, field)?;
                 Ok(Vec::new())
             }
-            // Every other kernel writes tensors whose extents the package declared.
-            _ => Ok(arguments
-                .iter()
-                .filter(|argument| matches!(argument, Argument::Output))
-                .map(|_| 0)
-                .collect()),
+            // A kernel of the tensor library makes tensors of the extents its operation states;
+            // every other kernel writes tensors whose extents the package declared.
+            _ => match self.made(operator, arguments)? {
+                Some(made) => Ok(made
+                    .into_iter()
+                    .map(|shaped| self.tensors.adopt(shaped))
+                    .collect()),
+                None => Ok(arguments
+                    .iter()
+                    .filter(|argument| matches!(argument, Argument::Output))
+                    .map(|_| 0)
+                    .collect()),
+            },
         }
     }
 }

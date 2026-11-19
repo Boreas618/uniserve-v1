@@ -8,7 +8,7 @@
 use crate::Result;
 use crate::abi;
 use crate::compute::Arg;
-use crate::ops::{Contiguous, ContiguousArgs, Op, call};
+use crate::ops::{Affine, AffineArgs, Contiguous, ContiguousArgs, Op, call};
 use crate::tensor::{DType, Tensor};
 
 operator! {
@@ -121,6 +121,74 @@ operator! {
     /// `out = x` on the device `like` lies on: a host tensor's values moved, which a captured
     /// function records as an input copy and a replay writes again.
     ToDevice, ToDeviceArgs = "to_device" { x: read, like: read, out: output }
+}
+
+/// The functions of [`Unary`], by their code.
+pub mod unary {
+    /// `1 / (1 + exp(−x))`.
+    pub const SIGMOID: usize = 0;
+    /// `x · sigmoid(x)`.
+    pub const SILU: usize = 1;
+    /// `|x|`.
+    pub const ABS: usize = 2;
+    /// `√x`.
+    pub const SQRT: usize = 3;
+    /// `−1`, `0` or `1` by the sign of `x`.
+    pub const SIGN: usize = 4;
+}
+
+operator! {
+    /// `out = f(x)` elementwise for the function `function` of [`unary`], in `x`'s type.
+    Unary, UnaryArgs = "unary" { x: read, function: integer, out: output }
+}
+
+/// The functions of [`Binary`] and [`Scalar`], by their code. A comparison's result is U8, one
+/// where it holds; every other result is of the operands' type.
+pub mod binary {
+    pub const ADD: usize = 0;
+    pub const SUB: usize = 1;
+    pub const MUL: usize = 2;
+    pub const DIV: usize = 3;
+    pub const MAXIMUM: usize = 4;
+    pub const MINIMUM: usize = 5;
+    /// The remainder of a division truncated toward zero, of the dividend's sign.
+    pub const REMAINDER: usize = 6;
+    /// The bitwise exclusive or of integers.
+    pub const XOR: usize = 7;
+    /// `lhs ≥ rhs`.
+    pub const GE: usize = 8;
+    /// `lhs < rhs`.
+    pub const LT: usize = 9;
+    /// `lhs = rhs`.
+    pub const EQ: usize = 10;
+}
+
+operator! {
+    /// `out = f(lhs, rhs)` elementwise for the function `function` of [`binary`], the shapes
+    /// broadcast against each other.
+    Binary, BinaryArgs = "binary" { lhs: read, rhs: read, function: integer, out: output }
+}
+
+operator! {
+    /// `out = f(x, value)` elementwise for the function `function` of [`binary`], `value` taken
+    /// in `x`'s type.
+    Scalar, ScalarArgs = "scalar" { x: read, function: integer, value: float, out: output }
+}
+
+operator! {
+    /// `out = mean(x)` along `axis`, the axis removed.
+    Mean, MeanArgs = "mean" { x: read, axis: integer, out: output }
+}
+
+operator! {
+    /// `out = x`'s bytes read as elements of the type `dtype`, as a view: the last axis scaled by
+    /// the ratio of the two element widths.
+    ViewAs, ViewAsArgs = "view_as" {
+        x: read,
+        /// The element type's boundary code ([`abi::dtype_code`]).
+        dtype: integer,
+        out: output,
+    }
 }
 
 /// `out = x` broadcast to the extents `shape`, as a view (`Tensor.expand`).
@@ -541,6 +609,108 @@ impl Tensor {
                 out,
             })
         })
+    }
+
+    /// `f(self)` elementwise, for the function `function` of [`unary`].
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal.
+    pub fn unary(&self, function: usize) -> Result<Tensor> {
+        made(|out| {
+            call::<Unary>(UnaryArgs {
+                x: self,
+                function,
+                out,
+            })
+        })
+    }
+
+    /// `f(self, rhs)` elementwise, for the function `function` of [`binary`], the shapes
+    /// broadcast against each other.
+    ///
+    /// # Errors
+    ///
+    /// Shapes that do not broadcast, or operands of other element types.
+    pub fn binary(&self, rhs: &Tensor, function: usize) -> Result<Tensor> {
+        made(|out| {
+            call::<Binary>(BinaryArgs {
+                lhs: self,
+                rhs,
+                function,
+                out,
+            })
+        })
+    }
+
+    /// `f(self, value)` elementwise, for the function `function` of [`binary`].
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal.
+    pub fn scalar(&self, function: usize, value: f32) -> Result<Tensor> {
+        made(|out| {
+            call::<Scalar>(ScalarArgs {
+                x: self,
+                function,
+                value,
+                out,
+            })
+        })
+    }
+
+    /// The mean along `axis`, the axis removed.
+    ///
+    /// # Errors
+    ///
+    /// An axis past the tensor's.
+    pub fn mean(&self, axis: usize) -> Result<Tensor> {
+        made(|out| call::<Mean>(MeanArgs { x: self, axis, out }))
+    }
+
+    /// The tensor's bytes as elements of `dtype`, as a view.
+    ///
+    /// # Errors
+    ///
+    /// A last axis whose bytes are no whole number of `dtype`'s elements.
+    pub fn view_as(&self, dtype: DType) -> Result<Tensor> {
+        made(|out| {
+            call::<ViewAs>(ViewAsArgs {
+                x: self,
+                dtype: abi::dtype_code(dtype) as usize,
+                out,
+            })
+        })
+    }
+
+    /// `self · mul + add` elementwise.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal.
+    pub fn affine(&self, mul: f32, add: f32) -> Result<Tensor> {
+        made(|out| {
+            call::<Affine>(AffineArgs {
+                x: self,
+                mul,
+                add,
+                out,
+            })
+        })
+    }
+
+    /// `values` on the device this tensor lies on, of extents `shape`: a constant of an
+    /// expression, which crosses as an input copy.
+    ///
+    /// # Errors
+    ///
+    /// Another number of values than the shape holds.
+    pub fn constant<T: crate::tensor::Element>(
+        &self,
+        values: &[T],
+        shape: &[usize],
+    ) -> Result<Tensor> {
+        Tensor::host(values, shape)?.to_device(self)
     }
 
     /// The axes from `axis` on folded into one, as a view.

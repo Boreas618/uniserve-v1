@@ -4,6 +4,8 @@ use std::ops::Range;
 
 use serde::Deserialize;
 use uniserve::mesh::DeviceMesh;
+use uniserve::nn::GatedDeltaConfig;
+use uniserve::ops::axes;
 
 /// A Qwen3.6 checkpoint's configuration: Hugging Face's `Qwen3_5MoeConfig`, whose language
 /// model's fields are under `text_config`.
@@ -94,12 +96,19 @@ impl TextConfig {
             .count()
     }
 
-    /// The channels a gated delta network's short convolution mixes on a rank that holds
-    /// `parts` shares of the heads: its queries, keys and values.
-    pub fn conv_channels(&self, parts: usize) -> usize {
-        (2 * self.linear_num_key_heads * self.linear_key_head_dim
-            + self.linear_num_value_heads * self.linear_value_head_dim)
-            / parts
+    /// The gated delta networks' shape and numerics: SiLU-gated output norms, each value head's
+    /// matrix stored `[key_dim, value_dim]`.
+    pub fn gated_delta(&self) -> GatedDeltaConfig {
+        GatedDeltaConfig {
+            key_heads: self.linear_num_key_heads,
+            key_dim: self.linear_key_head_dim,
+            value_heads: self.linear_num_value_heads,
+            value_dim: self.linear_value_head_dim,
+            width: self.linear_conv_kernel_dim,
+            eps: self.rms_norm_eps,
+            sigmoid_gate: false,
+            axes: axes::KEY_VALUE,
+        }
     }
 
     /// The bytes one token's keys and values take over the attention layers among `layers` on
@@ -115,9 +124,9 @@ impl TextConfig {
         self.layers_of(layers, LayerType::FullAttention) * 2 * kv_heads * self.head_dim * element
     }
 
-    /// The bytes one request's state takes over the gated delta layers among `layers` on the rank `mesh`
-    /// places: each layer's window of the convolution's last inputs, in elements of `element`
-    /// bytes, and its FP32 matrices, one `key_dim × value_dim` a value head.
+    /// The bytes one request's state takes over the gated delta layers among `layers` on the
+    /// rank `mesh` places: each layer's window of the convolution's last inputs, in elements of
+    /// `element` bytes, and its FP32 matrices, one a value head.
     pub fn gated_delta_bytes(
         &self,
         layers: Range<usize>,
@@ -125,12 +134,8 @@ impl TextConfig {
         element: usize,
     ) -> usize {
         let parts = mesh.tensor.parts as usize;
-        let window = (self.linear_conv_kernel_dim - 1) * self.conv_channels(parts) * element;
-        let matrices = self.linear_num_value_heads / parts
-            * self.linear_key_head_dim
-            * self.linear_value_head_dim
-            * 4;
 
-        self.layers_of(layers, LayerType::LinearAttention) * (window + matrices)
+        self.layers_of(layers, LayerType::LinearAttention)
+            * self.gated_delta().layer_bytes(parts, element)
     }
 }
