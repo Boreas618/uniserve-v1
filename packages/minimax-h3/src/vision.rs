@@ -355,7 +355,8 @@ impl VisionTower {
         let head_dim = config.hidden / config.heads;
 
         Ok(Self {
-            patch_embed: linear(weights.at("patch_embed.proj"))?,
+            // A 3D convolution whose kernel is the patch, `[hidden, channels, time, 16, 16]`.
+            patch_embed: linear(weights.at("patch_embed.proj"))?.flattened()?,
             pos_embed: weights
                 .at("pos_embed")
                 .at("weight")

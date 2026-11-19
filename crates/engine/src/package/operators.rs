@@ -627,6 +627,13 @@ impl TensorHost {
 
             ("zeros", [Read(like), Text(shape), Integer(code), Output]) => (|| {
                 let shape = extents(key, shape)?;
+
+                // A table `open` makes is the model's, written in place after the load.
+                if self.opening() {
+                    let made = self.opened_table(&shape, element(*code)?)?;
+                    return Ok(vec![self.made(made)]);
+                }
+
                 let device = self.tensor(*like)?.device().clone();
                 let made = Tensor::zeros(Shape::from(shape), element(*code)?, &device)
                     .map_err(tensor_fail)?;

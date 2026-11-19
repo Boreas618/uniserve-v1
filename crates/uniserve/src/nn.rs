@@ -109,6 +109,16 @@ impl Linear {
         })
     }
 
+    /// The same map with its weight's axes after the first folded into its input features: a
+    /// convolution whose kernel spans each of its input patches whole, stored
+    /// `[out, channels, kernel...]`, is the linear map of the flattened patches.
+    pub fn flattened(self) -> Result<Self> {
+        Ok(Self {
+            weight: self.weight.flatten_from(1)?,
+            ..self
+        })
+    }
+
     /// The weight's element type.
     pub fn dtype(&self) -> DType {
         self.weight.dtype()
