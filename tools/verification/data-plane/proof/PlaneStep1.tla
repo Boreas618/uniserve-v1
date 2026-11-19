@@ -184,7 +184,7 @@ THEOREM StepCompute ==
                 /\ misread' = misread \cup
                               {[q |-> q, i |-> i, at |-> "prefill"] :
                                   i \in {j \in hit : ~Holds(at(j), Want(q, j, s))}}
-    BY DEF Compute
+    BY DEF Compute, Assignments
   <1> DEFINE new == {a[i] : i \in need}
              item(f) == CHOOSE i \in need : a[i] = f
              reused == {at(i) : i \in hit}
@@ -630,7 +630,7 @@ THEOREM StepReserve ==
                               IF i \in hit THEN "ok" ELSE IF i \in need THEN "wait" ELSE NONE]]
                 /\ via' = [via EXCEPT ![q] = [i \in Items |->
                               IF i \in hit THEN "hit" ELSE NONE]]
-    BY DEF Reserve
+    BY DEF Reserve, Assignments
   <1> DEFINE new == {a[i] : i \in need}
              reused == {at(i) : i \in hit}
   <1>3. /\ df' = [df EXCEPT ![q] = [i \in Items |->

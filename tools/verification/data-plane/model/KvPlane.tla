@@ -259,6 +259,11 @@ FreeSlots(n) == {h \in SlotsOf(n) : hkey[h] = NoKey /\ h \notin Held}
 (* Whether a gives each item of `need` its own page of `free`: the pages a *)
 (* step takes for the items it writes. The items outside `need` are not    *)
 (* read.                                                                    *)
+(* The assignments of a page to every item a step may take: the domain of  *)
+(* `Compute`'s and `Reserve`'s choice. A trace's check names the one its   *)
+(* run took (`scripts/trace.py`), which this set holds.                     *)
+Assignments == [Items -> Frames]
+
 \* @type: (Str -> Str, Set(Str), Set(Str)) => Bool;
 Distinct(a, need, free) ==
     /\ \A i \in need : a[i] \in free
@@ -324,7 +329,7 @@ Compute(q) ==
            hit == {i \in Full[q] : Cached(r, Key(s, Prefix[q][i])) # {}}
            need == ItemsOf(q) \ hit
            at(i) == CHOOSE f \in Cached(r, Key(s, Prefix[q][i])) : TRUE
-       IN \E a \in [Items -> Frames] :
+       IN \E a \in Assignments :
             /\ Distinct(a, need, FreeFrames(r))
             /\ LET new == {a[i] : i \in need}
                    item(f) == CHOOSE i \in need : a[i] = f
@@ -358,7 +363,7 @@ Reserve(q) ==
            hit == {i \in Full[q] : Cached(r, Key(s, Prefix[q][i])) # {}}
            need == ItemsOf(q) \ hit
            at(i) == CHOOSE f \in Cached(r, Key(s, Prefix[q][i])) : TRUE
-       IN \E a \in [Items -> Frames] :
+       IN \E a \in Assignments :
             /\ Distinct(a, need, FreeFrames(r))
             /\ LET new == {a[i] : i \in need}
                    reused == {at(i) : i \in hit}
