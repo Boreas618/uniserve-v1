@@ -20,7 +20,7 @@
 //   2. A prefix over the warps turns each warp's counts into where its slice
 //      starts inside each expert, which is what keeps the routes ascending.
 //   3. A scan over the experts gives every expert its first tile.
-//   4. Each warp walks its slice again and places its routes.
+//   4. Each warp traverses its slice again and places its routes.
 //
 // A larger batch needs more than one block, so the same steps are split over
 // three launches: `sort_count_kernel` counts each chunk, `sort_tiles_kernel` turns
@@ -30,7 +30,7 @@
 // scratch buffer, and a block overwrites that row only after reading it.
 //
 // So a route outside this rank's local window has an entry in neither permuted
-// map, and no reader walks one: the combine runs after the exchange, over the
+// map, and no reader traverses one: the combine runs after the exchange, over the
 // rows a rank was sent, and the GEMMs are bounded by `tile_to_limit`.
 
 #include <cstdint>
@@ -175,7 +175,7 @@ __device__ __forceinline__ void write_tiles(const uniserve_moe_sort_call& call,
           end_of_tile < end_of_rows ? end_of_tile : end_of_rows;
     }
     // The rows of the last tile past the live ones are padding: unread by the GEMMs, and -1 so a
-    // reader that walks the tile sees no route.
+    // reader that traverses the tile sees no route.
     for (int32_t row = count + lane; row < tiles * tile_tokens; row += 32) {
       call.permuted_to_expanded[first_row + row] = -1;
       call.permuted_to_token[first_row + row] = -1;

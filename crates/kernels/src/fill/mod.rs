@@ -57,7 +57,7 @@ impl Kernel<Fill> for FillTriton {
         constants.extend(strided::words(&[
             "elements", "d1", "d2", "d3", "d4", "d5", "t0", "t1", "t2", "t3", "t4", "t5",
         ]));
-        constants.extend(strided::walking(strided::rank(NAME, &destination)?));
+        constants.extend(strided::traversal(strided::rank(NAME, &destination)?));
         let module = compute::module(&FILL, &constants)?;
 
         let mut arguments = vec![Arg::Write(&destination), Arg::I64(elements as i64)];

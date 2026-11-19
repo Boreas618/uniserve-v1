@@ -159,7 +159,7 @@ impl Timeline {
         });
 
         // Remove every stored interval that overlaps or touches
-        // `[start, end)`, walking back from the last one starting at or
+        // `[start, end)`, searching back from the last one starting at or
         // before `end`, and store their union with it. Stored intervals are
         // disjoint, so only those overlap the merged interval.
         let (mut merged_start, mut merged_end, mut covered) = (start, end, 0);

@@ -12,11 +12,11 @@ with ``S`` the head's ``[key_dim, value_dim]`` state, stored as it is
 set). Row ``r``'s new tokens are ``offsets[r] .. offsets[r + 1]`` at absolute
 positions ``start .. end`` with ``end = seq_lens[r]``; a row starting at
 position zero begins from a zero state, any other from its slot's, and the slot
-keeps the state after the row's last token. When ``start < checkpoints[r] ≤ end`` names a position the walk stops at,
+keeps the state after the row's last token. When ``start < checkpoints[r] ≤ end`` names a position the traversal stops at,
 the state after the token at ``checkpoints[r] − 1`` also goes into the slot of the
 checkpoint buffer. A negative slot is a padding row: zero output, no state.
 
-A recurrent walk may also keep its **trail**: when ``trailing`` is set, the state after every
+The recurrent form may also keep its **trail**: when ``trailing`` is set, the state after every
 token ``t`` of the batch goes into row ``t`` of ``trail`` (``[tokens, value_heads, …]``, each
 head's matrix in the state's order), so a caller that learns afterwards how many of a row's
 tokens stand (a speculative verification) can take the slot's state after any of them. The
@@ -26,8 +26,8 @@ One program owns ``BLOCK`` value columns of one value head of one row, so the
 state it carries is ``key_dim × BLOCK`` FP32 and it never shares a state column
 with another program. Two forms:
 
-- ``CHUNK == 1`` walks the tokens one at a time (the decode step);
-- ``CHUNK > 1`` walks chunks aligned to absolute multiples of ``CHUNK`` (the
+- ``CHUNK == 1`` traverses the tokens one at a time (the decode step);
+- ``CHUNK > 1`` traverses chunks aligned to absolute multiples of ``CHUNK`` (the
   first one partial) and solves each in its WY representation, as FLA's
   ``chunk_gated_delta_rule`` and transformers' ``torch_chunk_gated_delta_rule``
   do: with ``Γ`` the chunk's cumulative log decay,
@@ -43,7 +43,7 @@ with another program. Two forms:
   ``derive`` checks against the 512 a multiprocessor has.
 
 Every intermediate and every sum is FP32, and the output rounds once. The
-recurrent walk multiplies in FP32; the chunked form multiplies on the tensor
+recurrent form multiplies in FP32; the chunked form multiplies on the tensor
 cores in three TF32 passes into one accumulator (``_product``), each product
 within ``3·2⁻²⁰`` of exact rather than FP32's ``2⁻²⁴``, which the operator's
 tolerance counts.
@@ -145,7 +145,7 @@ def _recurrent(
     KEY_DIM: tl.constexpr,  # noqa: N803
     VALUE_DIM: tl.constexpr,  # noqa: N803
 ):
-    """Walk ``count`` tokens one at a time from ``state``; answer the state after the last.
+    """Traverse ``count`` tokens one at a time from ``state``; answer the state after the last.
 
     ``within`` is the offset of each element of the program's ``[key_dim, BLOCK]`` tile in one
     head's stored matrix, the trail's as the slot's.
@@ -206,7 +206,7 @@ def _chunked(
     CHUNK: tl.constexpr,  # noqa: N803
     LEVELS: tl.constexpr,  # noqa: N803
 ):
-    """Walk the row's chunks from ``state``; answer the state after the last token."""
+    """Traverse the row's chunks from ``state``; answer the state after the last token."""
     keys = tl.arange(0, KEY_DIM)
     lanes = tl.arange(0, CHUNK)
     lower = lanes[:, None] >= lanes[None, :]

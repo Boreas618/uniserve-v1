@@ -19,7 +19,7 @@
 //! round differently. The fusion is worth it because the alternative is two launches and an
 //! intermediate the block would have to reserve.
 //!
-//! One program produces one element of the output: it walks the window for each head, so a program
+//! One program produces one element of the output: it traverses the window for each head, so a program
 //! reads a strided slice of the row. Rows are `[rows, heads, width]` contiguous.
 
 use crate::Op;

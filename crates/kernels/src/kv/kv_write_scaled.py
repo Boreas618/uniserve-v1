@@ -18,7 +18,7 @@ the cache has: a token whose page an earlier token of the launch writes returns
 at once (the test against the token before it settles every token of a run but
 its first, and the first of a run scans the slots before it a block at a time),
 and the owner finds the last token of its page by scanning the slots after it,
-so it walks only the tokens between its first and its last. The tokens of one
+so it visits only the tokens between its first and its last. The tokens of one
 page need not be consecutive, and the owner stores them in the launch's order,
 so a slot written twice holds the later row.
 """
@@ -80,7 +80,7 @@ def _kv_write_scaled_kernel(
     ``[pages, page, heads, head_dim]`` E4M3, ``scales`` and ``initialized`` the
     page's f32 scale and u8 flag at ``[pages, 1, 1, 1]``, and ``slots`` the flat
     ``page · page_size + offset`` of each token (``-1`` skips it). A row is
-    walked ``BLOCK`` columns at a time and the slots ``SCAN`` at a time.
+    traversed ``BLOCK`` columns at a time and the slots ``SCAN`` at a time.
     Grid: ``[max(tokens, 1), 1, 1]``, one program per token.
     """
     dependent_launch.prologue(PDL)
@@ -109,8 +109,8 @@ def _kv_write_scaled_kernel(
     if not owner:
         return
 
-    # The page's last token in the launch: the owner walks only the tokens up to
-    # it.
+    # The page's last token in the launch: the owner visits only the tokens
+    # up to it.
     last = token
     for scanned in range(token, tokens, SCAN):
         hits, index = _page_hits(
@@ -124,14 +124,14 @@ def _kv_write_scaled_kernel(
     # 1. The page's proposed scale: the maximum |v| over the values this launch
     # brings to it, floored so an all-zero write still has a scale to divide by.
     proposal = 0.0
-    for walked in range(token, last + 1):
-        other = tl.load(slots_ptr + walked).to(tl.int64)
+    for position in range(token, last + 1):
+        other = tl.load(slots_ptr + position).to(tl.int64)
         if (other >= 0) & (other // page == page_of):
             for start in range(0, row, BLOCK):
                 columns = start + tl.arange(0, BLOCK)
                 mask = columns < row
                 value = tl.load(
-                    source_ptr + walked * row + columns, mask=mask, other=0.0
+                    source_ptr + position * row + columns, mask=mask, other=0.0
                 ).to(tl.float32)
                 proposal = tl.maximum(proposal, tl.max(tl.abs(value), axis=0))
 
@@ -163,15 +163,15 @@ def _kv_write_scaled_kernel(
 
     # 4. The rows this launch brings, at the page's scale, in the launch's
     # order.
-    for walked in range(token, last + 1):
-        other = tl.load(slots_ptr + walked).to(tl.int64)
+    for position in range(token, last + 1):
+        other = tl.load(slots_ptr + position).to(tl.int64)
         if (other >= 0) & (other // page == page_of):
             offset = other % page
             for start in range(0, row, BLOCK):
                 columns = start + tl.arange(0, BLOCK)
                 mask = columns < row
                 value = tl.load(
-                    source_ptr + walked * row + columns, mask=mask, other=0.0
+                    source_ptr + position * row + columns, mask=mask, other=0.0
                 ).to(tl.float32)
                 tl.store(
                     cache_ptr + base + offset * row + columns,

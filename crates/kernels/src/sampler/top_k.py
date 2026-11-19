@@ -4,7 +4,7 @@ operator.
 One program per row leaves with the row's ``width`` largest logits in descending
 order and the vocabulary id of each, ties keeping the lower id first. Nothing the
 program is compiled to depends on the candidate count or on the vocabulary: the
-row is walked in ``TILE``-lane chunks, both counts are launch scalars, and the
+row is visited in ``TILE``-lane chunks, both counts are launch scalars, and the
 kept pairs are ordered by the passes rather than by a sort network of the kept
 count padded to a power of two. One module therefore serves any kept count up to
 the row's width.
@@ -80,7 +80,7 @@ def _top_k_kernel(
     ``[width]`` keys, ``[width]`` ids, ``[width]`` keys, ``[width]`` ids and then ``2 * BINS`` i32 -
     the descending base of each nibble and the count of it already placed. Grid: (rows,).
 
-    ``TILE`` is the only size compiled in: the row is walked in ``TILE``-lane chunks, and every
+    ``TILE`` is the only size compiled in: the row is visited in ``TILE``-lane chunks, and every
     buffer is addressed with the live width, so the module serves any vocabulary and any kept count.
     """
     dependent_launch.prologue(PDL)

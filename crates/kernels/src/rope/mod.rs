@@ -327,7 +327,7 @@ impl Kernel<QkNormRope> for QkNormRopeTriton {
         if narrowed {
             constants.push(("rotated", Value::of("u32")));
         }
-        // The turned pairs are walked in a power-of-two lane count: 96 turned channels are 48
+        // The turned pairs are traversed in a power-of-two lane count: 96 turned channels are 48
         // pairs in 64 lanes.
         constants.extend([
             ("Q_HEADS", q_heads.into()),
@@ -509,7 +509,7 @@ impl Kernel<RopeApply> for RopeApplyTriton {
         if narrowed {
             constants.push(("rotated", Value::of("u32")));
         }
-        // The turned pairs are walked in a power-of-two tile.
+        // The turned pairs are traversed in a power-of-two tile.
         constants.extend([
             ("ROTATED", rotated.into()),
             ("PAIRS", pairs.into()),

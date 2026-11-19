@@ -48,7 +48,7 @@ impl Kernel<Rows> for RowsTriton {
         args.source.require_shape(NAME, &[count, columns])?;
         args.source.require_row(NAME, dtype, columns)?;
         args.destination.require_row(NAME, dtype, columns)?;
-        // The destination is walked as a grid of rows: a non-unit last stride would make an element
+        // The destination is traversed as a grid of rows: a non-unit last stride would make an element
         // block read across two rows.
         if !args.destination.is_row_major() {
             return Err(Error::argument(

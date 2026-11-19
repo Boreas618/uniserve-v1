@@ -1,6 +1,6 @@
 //! The kernels of `ops::recurrent`'s operators: the short causal convolution, one Triton program a
 //! block of channels of a row, and the gated delta rule, one Triton program a block of value
-//! columns of one head of a row, in its recurrent walk or its chunked form.
+//! columns of one head of a row, in its recurrent form or its chunked form.
 //!
 //! Both programs keep one slot per request: a convolution of any dilation, with or without its
 //! SiLU, over a window that is its history, and a rule over states of key rows or of value rows. A
@@ -39,7 +39,7 @@ const GATED_DELTA_RULE: Source = Source::Triton {
 /// The most channels one `causal_conv1d` program covers.
 const CONV_BLOCK: u64 = 256;
 
-/// The tokens one `causal_conv1d` program walks at a time: a tile of rows for every tap's loads.
+/// The tokens one `causal_conv1d` program traverses at a time: a tile of rows for every tap's loads.
 const CONV_TOKENS: u64 = 16;
 
 /// The most value columns one `gated_delta_rule` program owns of a head's state. A chunk's
@@ -388,7 +388,7 @@ impl Kernel<GatedDeltaRule> for GatedDeltaRuleTriton {
             ));
         }
 
-        // A chunk of one is the recurrent walk; a chunk's tiles (its state, its keys, its
+        // A chunk of one is the recurrent form; a chunk's tiles (its state, its keys, its
         // triangular solve, whose doubling levels are log2 of the chunk) need the wider warp set.
         let chunk = match args.form {
             Form::Recurrent => 1,

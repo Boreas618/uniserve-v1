@@ -277,7 +277,7 @@ cudaError_t launch(Kernel kernel, int blocks, int threads, int shared, int clust
   return cudaLaunchKernelExC(&config, reinterpret_cast<const void*>(kernel), parameters);
 }
 
-/// The threads of a block of this file's own kernels, which walk their elements by the grid's
+/// The threads of a block of this file's own kernels, which traverse their elements by the grid's
 /// stride.
 constexpr int kStrideThreads = 256;
 

@@ -24,7 +24,7 @@ row's token ``t``, the state the slot would hold had the row ended at that token
 learns afterwards how many of the row's tokens stand (a speculative verification) can take the
 slot's state after any of them.
 
-One program owns ``BLOCK`` channels of one row and walks its tokens in tiles of
+One program owns ``BLOCK`` channels of one row and visits its tokens in tiles of
 ``TOKENS``; each output reads its ``K`` inputs straight from the row's inputs or
 the slot's state, so a program reads every state value it needs before it
 writes the row's new state. The taps and the sum are FP32 and the output rounds

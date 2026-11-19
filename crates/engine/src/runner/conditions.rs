@@ -376,7 +376,7 @@ mod tests {
     }
 
     /// Patch rows run over merge blocks: the four patches of a `2 x 2` block are consecutive rows,
-    /// and a block's rows come before the next block's. A row-major walk of the patches would give
+    /// and a block's rows come before the next block's. A row-major traversal of the patches would give
     /// every merged token the wrong four, which no shape refuses.
     #[test]
     fn patch_rows_run_over_merge_blocks_and_a_row_is_one_channel_major_tubelet() {

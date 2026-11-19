@@ -1,7 +1,7 @@
 """Normalized float raster to packed 8-bit RGB: the Triton program.
 
 One program converts ``BLOCK`` consecutive bytes of the output. The output is
-``[frames, rows, columns, channels]`` and the program walks it as one flat run, so
+``[frames, rows, columns, channels]`` and the program traverses it as one flat run, so
 the index arithmetic below is the only layout knowledge in the kernel: the channel
 is the innermost axis of both sides, the columns next, and the frames outermost. The
 four read-side and four write-side axes between them appear as the six strides the

@@ -129,7 +129,7 @@ extern "C" int32_t uniserve_launch(const uniserve_frame_moments_call* call, void
       call->groups <= 0) {
     return refuse(call, "frame_moments needs positive pixels, channels per group and groups");
   }
-  // A frame must span at least one channel's pixels of the group: the kernel walks a frame by
+  // A frame must span at least one channel's pixels of the group: the kernel traverses a frame by
   // `channels_per_group` steps of `stride_channel` and reads `pixels` of each, so a frame that is
   // shorter than one row would read past the tensor. It must *not* be required to hold the whole
   // group, which only a frame-major layout satisfies: a video tensor of [B, C, T, H, W] has

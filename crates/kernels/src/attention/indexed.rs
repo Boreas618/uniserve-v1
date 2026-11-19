@@ -2,7 +2,7 @@
 //!
 //! `index_scores` runs one program per block of a token's score row (`index_scores.py`), its
 //! products on a `[heads, width] × [width, block]` tile in FP32; `indexed_attention` one program
-//! per (query head, token) (`indexed_attention.py`), walking the token's selection twice: once
+//! per (query head, token) (`indexed_attention.py`), traversing the token's selection twice: once
 //! for the softmax's maximum and normaliser, once for the sum of the values weighted by the
 //! normalized probabilities rounded into the values' type.
 

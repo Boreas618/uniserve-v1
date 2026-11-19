@@ -7,7 +7,7 @@ prefix cache's block copy, first half: ``snapshot[row, :] = field[blocks[row],
 another buffer without a host read between the two launches.
 
 The address arithmetic is the reference's (``prefix_cache/_copy.py``): the
-trailing axes are unrolled at compile time, and one program walks one
+trailing axes are unrolled at compile time, and one program traverses one
 ``BLOCK``-element tile of the flattened block, so a field of any rank and any
 strides is one program shape. A negative index — the inactive pair's
 placeholder — and an index past the buffer write nothing, which is what keeps an

@@ -40,7 +40,7 @@ The pipelines and device functions they call are imported from the locked
 
 Both kernels are persistent and warp-specialized over the MoE sort's tile
 metadata: every tile of permuted (token, route) rows belongs to one expert, a
-scheduler warp walks the static persistent schedule and publishes each tile
+scheduler warp traverses the static persistent schedule and publishes each tile
 below ``num_non_exiting_tiles`` (expert, row limit) through a shared-memory
 pipeline, a TMA warp loads the expert's weight rows, the MMA warp accumulates
 in FP32 in tensor memory (two stages, so the next tile's MMA overlaps this

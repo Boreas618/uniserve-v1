@@ -83,9 +83,9 @@ const PAD_CHANNELS: u32 = 64;
 
 /// The columns and channels one `frame_pad` program covers.
 ///
-/// A unit-strided source with a contiguous output walks a whole output row at a time, up to
+/// A unit-strided source with a contiguous output traverses a whole output row at a time, up to
 /// [`ROW_PIXELS`]: one of the two axes the block covers is then contiguous in each operand. A
-/// channels-last source, a channels-last output, or any other pair walks fixed tiles of columns
+/// channels-last source, a channels-last output, or any other pair traverses fixed tiles of columns
 /// and channels, which coalesces in the layout the operands are stored in.
 fn pad_tiles(values: &Operand, out: &Operand) -> (u32, u32) {
     if values.last_stride() == 1 && out.is_row_major() {
@@ -250,7 +250,7 @@ impl Kernel<FramePad> for FramePadTriton {
 /// storage order is; the layout changes only where the next pixel is. Channel-first storage keeps a
 /// frame's pixels of one channel contiguous, so the step is `1`. Channels-last storage keeps a
 /// pixel's channels contiguous and moves a pixel by the channel count. Anything else is refused by
-/// name rather than walked at the wrong stride: the reduction would still produce two plausible
+/// name rather than traversed at the wrong stride: the reduction would still produce two plausible
 /// numbers. The batch axis is not constrained: the entry is told its step and never derives it.
 fn pixel_stride(values: &Operand) -> Result<i64> {
     let (channels, height, width) = (values.dim(1), values.dim(3), values.dim(4));
@@ -545,7 +545,7 @@ fn check_norm_pad(args: &FrameNormPadArgs) -> Result<Normalization> {
         ));
     }
     // The entry derives the store path from the output's strides; a frame in neither packed order
-    // is refused, not walked.
+    // is refused, not traversed.
     if !is_channels_last(&args.out) && !args.out.is_row_major() {
         return Err(Error::argument(
             NAME,
@@ -713,13 +713,13 @@ mod tests {
     }
 
     #[test]
-    fn a_channels_last_source_walks_tiles_rather_than_rows() {
-        // A channels-last source has no unit-strided columns, so the launch takes the tiled walk.
+    fn a_channels_last_source_traverses_tiles_rather_than_rows() {
+        // A channels-last source has no unit-strided columns, so the launch takes the tiled traversal.
         assert_eq!(
             pad_tiles(&channels_last(), &channel_first()),
             (PAD_PIXELS, PAD_CHANNELS)
         );
-        // A unit-strided source with a contiguous output keeps the whole-row walk: five columns
+        // A unit-strided source with a contiguous output keeps the whole-row traversal: five columns
         // padded to the next power of two, and the rest of the block's elements over the channels.
         assert_eq!(
             pad_tiles(&channel_first(), &channel_first()),

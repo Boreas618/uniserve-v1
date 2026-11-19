@@ -82,7 +82,7 @@ impl Kernel<Cast> for CastTriton {
         constants.extend(strided::words(&[
             "elements", "d1", "d2", "d3", "d4", "d5", "s0", "s1", "s2", "s3", "s4", "s5",
         ]));
-        constants.extend(strided::walking(strided::rank(NAME, &out)?));
+        constants.extend(strided::traversal(strided::rank(NAME, &out)?));
         let module = compute::module(&CAST, &constants)?;
 
         let mut arguments = vec![Arg::Read(&x), Arg::Write(&out), Arg::I64(elements as i64)];

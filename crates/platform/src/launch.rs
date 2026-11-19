@@ -160,7 +160,7 @@ impl Function {
     /// the code that loads it.
     ///
     /// The driver reports no count: it answers past the last parameter with
-    /// `CUDA_ERROR_INVALID_VALUE`, which ends the walk. A kernel with no
+    /// `CUDA_ERROR_INVALID_VALUE`, which ends the traversal. A kernel with no
     /// parameters answers with an empty list.
     pub fn parameters(&self) -> Result<Vec<ParamInfo>> {
         let _context = self.device.enter()?;

@@ -46,7 +46,7 @@ pub(crate) fn register(registry: &mut Registry) {
     registry.kernel::<Swiglu, _>(crate::PACKAGE, "", SwigluTriton);
 }
 
-/// The elements one program of a gated activation over a strided pair walks (`act_and_mul`,
+/// The elements one program of a gated activation over a strided pair traverses (`act_and_mul`,
 /// `value_first_swiglu`): wide enough that each lane moves a whole vector of a half-precision
 /// row, which is what this memory-bound step runs at.
 const PACKED_BLOCK: u64 = 4096;

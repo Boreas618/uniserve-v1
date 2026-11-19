@@ -169,7 +169,7 @@ use ops::allocator::ALIGNMENT;
 use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 
 /// One input tensor of the runner (module documentation), declared in the order the layout
-/// places them: [`Column::iter`] walks them in that order, and a column's discriminant is its
+/// places them: [`Column::iter`] traverses them in that order, and a column's discriminant is its
 /// place among them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, EnumCount, EnumIter)]
 pub(crate) enum Column {

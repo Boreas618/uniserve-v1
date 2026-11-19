@@ -33,7 +33,7 @@ const LOGITS_SHAPE: Source = triton!("logits_shape", "_logits_shape_kernel");
 /// `top_k`'s Triton program: one program selects one row's largest by radix passes over its keys.
 const TOP_K: Source = triton!("top_k", "_top_k_kernel");
 
-/// `argmax`'s Triton program: one program walks one row in tiles.
+/// `argmax`'s Triton program: one program traverses one row in tiles.
 const ARGMAX: Source = triton!("argmax", "_argmax_kernel");
 
 /// `log_softmax`'s Triton program: one program scores one row in three streaming passes.
@@ -60,7 +60,7 @@ const SAMPLING_FROM_LOGITS: Source = Source::Cuda {
     module: "build",
 };
 
-/// The most lanes a row program holds in registers in one step: a wider row is walked in more
+/// The most lanes a row program holds in registers in one step: a wider row is traversed in more
 /// steps, not in a wider tile. One program of `logits_shape` shapes this many columns, so a decode
 /// step's few rows are shaped by `ceil(vocabulary / LANES)` programs side by side.
 const LANES: u64 = 4096;
@@ -69,7 +69,7 @@ const LANES: u64 = 4096;
 /// lanes fit a block's registers at eight warps.
 const TOP_K_TILE: u64 = 2048;
 
-/// The tile `argmax` walks a row in: 1024 f32 values fill one program's registers comfortably,
+/// The tile `argmax` traverses a row in: 1024 f32 values fill one program's registers comfortably,
 /// and every load is masked, so a tile that divides no width wastes nothing.
 const ARGMAX_BLOCK: u64 = 1024;
 
@@ -305,7 +305,7 @@ impl Kernel<TopK> for TopKTriton {
 /// `sampling_from_logits` on its CUDA block.
 ///
 /// The block finds each filter's boundary by radix selection over the logits' order-preserving
-/// keys and draws in one more walk of the row in token order (the source states the passes).
+/// keys and draws in one more pass over the row in token order (the source states the passes).
 struct SamplingCuda;
 
 impl Kernel<SamplingFromLogits> for SamplingCuda {
@@ -481,7 +481,7 @@ impl Kernel<LogprobGather> for LogprobGatherTriton {
         args.ranks.require_shape(NAME, &[rows])?;
         typed(NAME, "ranks", &args.ranks, DType::I32)?;
 
-        // The rank's count walks the row in steps, so it costs the same registers at any width.
+        // The rank's count traverses the row in steps, so it costs the same registers at any width.
         let step = step(columns);
         let module = compute::module(
             &LOGPROB_GATHER,

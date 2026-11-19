@@ -544,7 +544,7 @@ fn find_mapping(root: &Path) -> Option<PathBuf> {
     {
         return Some(direct);
     }
-    let mut found: Vec<PathBuf> = walk(root)
+    let mut found: Vec<PathBuf> = files_below(root)
         .into_iter()
         .filter(|path| {
             path.file_name()
@@ -571,13 +571,13 @@ fn image_file(root: &Path, relative: &str) -> Option<PathBuf> {
         return Some(found);
     }
     let name = Path::new(relative).file_name()?;
-    walk(root)
+    files_below(root)
         .into_iter()
         .find(|path| path.file_name() == Some(name))
 }
 
 /// Every file below `root`, directories in name order.
-fn walk(root: &Path) -> Vec<PathBuf> {
+fn files_below(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {

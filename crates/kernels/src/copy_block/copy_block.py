@@ -96,7 +96,7 @@ def _copy_block_kernel(
         tl.store(out_ptr + (c0 * d0 + c1 * d1 + c2 * d2) + lanes, value, mask=inside)
         return
 
-    # A last axis at least one block wide is walked a row at a time: the three leading coordinates
+    # A last axis at least one block wide is traversed a row at a time: the three leading coordinates
     # are one scalar decomposition per program, where the general path below divides four times per
     # lane in 64 bits, which is what a copy of a wide block spends its time on.
     if e3 >= BLOCK:

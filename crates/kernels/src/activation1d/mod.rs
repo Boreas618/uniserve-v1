@@ -134,7 +134,7 @@ impl Kernel<Activation1d> for Activation1dTriton {
 
         // One block owns a block of a channel's samples: the upsampled signal between stages never
         // leaves the block, so no intermediate buffer exists to allocate, and the low-pass's sum
-        // order is fixed by the block's own walk.
+        // order is fixed by the block's own traversal.
         let mut arguments = vec![
             Arg::Read(&args.values),
             Arg::Read(&args.alpha),

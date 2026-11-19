@@ -1,9 +1,9 @@
-//! What the media kernels that walk a raster a row at a time share: the rule a strided view meets
+//! What the media kernels that traverse a raster a row at a time share: the rule a strided view meets
 //! and the outer strides its program takes as words.
 //!
 //! A decoder writes each tile into its own sub-region of one bigger raster, and reads the seam
 //! between two tiles as views inside it, so a raster operand is a strided block by construction.
-//! What a row-at-a-time walk needs of it, and no more: the innermost axis is unit-strided, so a row
+//! What a row-at-a-time traversal needs of it, and no more: the innermost axis is unit-strided, so a row
 //! is read or written contiguously and the inner loop vectorizes, and no two rows overlap, so each
 //! outer stride is at least the sweep of the axes inside it. A transposed view is refused: nobody
 //! synthesizes one, and allowing it would put a gather in the inner loop for no caller.

@@ -30,7 +30,7 @@ def _embedding_kernel(
 
     ``ids`` is ``[tokens]``, ``weight`` ``[rows, hidden]`` (this shard) and
     ``out`` ``[tokens, hidden]``. Grid: ``ceil(tokens / BLOCK)``; each program
-    walks its rows' ``TILE`` wide column blocks. A token outside
+    traverses its rows' ``TILE`` wide column blocks. A token outside
     ``[first, first + rows)`` writes zeros.
     """
     dependent_launch.prologue(PDL)

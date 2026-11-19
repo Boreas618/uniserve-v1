@@ -344,7 +344,7 @@ fn frame_norm_pad_matches_the_padded_activated_group_norm() {
 
 /// The causal pad in BF16 and FP32, replicated and reflected, from a channel-first and a
 /// channels-last source into a contiguous and a channels-last output, in both of the program's
-/// walks (whole rows, and tiles of columns and channels).
+/// traverses (whole rows, and tiles of columns and channels).
 #[test]
 fn frame_pad_is_the_causal_pad() {
     let Some(mut bench) = support::Bench::open() else {

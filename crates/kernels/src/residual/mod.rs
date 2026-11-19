@@ -21,7 +21,7 @@ use crate::triton::{extent, pointer};
 /// The widest row the normalizing programs reduce, in elements.
 const MAX_WIDTH: u64 = 32768;
 
-/// The elements one program of an elementwise blend walks.
+/// The elements one program of an elementwise blend traverses.
 const BLOCK: u64 = 1024;
 
 /// The source file of `name`, a Python module of this directory.
@@ -459,7 +459,7 @@ impl Kernel<SigmoidGatedAdd> for SigmoidGatedAddTriton {
             ));
         }
 
-        // One program walks one row's block of at most `BLOCK` elements.
+        // One program traverses one row's block of at most `BLOCK` elements.
         let block = row_tile(columns).min(BLOCK);
         let module = compute::module(
             &SIGMOID_GATED_ADD,

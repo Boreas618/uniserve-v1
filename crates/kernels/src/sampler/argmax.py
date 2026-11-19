@@ -4,7 +4,7 @@ One program reads one row and stores the index of its largest value, the lowest 
 row without a positive temperature selects this way.
 
 The width is compiled in but is not a program's vector length: a vocabulary (151936) is not a
-power of two, and ``tl.arange`` builds power-of-two ranges only. The row is walked in tiles of
+power of two, and ``tl.arange`` builds power-of-two ranges only. The row is traversed in tiles of
 ``BLOCK``, with the running answer kept across tiles -- a later tile replaces it only when its largest
 value is strictly greater, which is what keeps the lowest index among equals.
 """

@@ -8,7 +8,7 @@
 +  // With an odd num_blocks, each head's trailing m-tile is a pair of its own: the
 +  // absent partner selects no key block and reads no metadata.
 +  it.num_kv_blocks_mt[1] = it.mtile1 < num_blocks ? q2k_num[it.global_mtile1] : 0;
-   // Floor of 1: a pair whose rows are BOTH empty still walks one K-tile so no
+   // Floor of 1: a pair whose rows are BOTH empty still traverses one K-tile so no
    // mbarrier wait is left without its arrive (the load/MMA/softmax/correction
    // pipeline has a fixed per-iteration handshake); the per-tile counts mask
 @@ -763,8 +765,9 @@

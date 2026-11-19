@@ -16,7 +16,7 @@
 //! ```
 //!
 //! Every product and sum is FP32 and the result rounds once into the element type. Tokens past the
-//! grid are never read: the launch walks the *output*, so a token buffer with spare rows is not an
+//! grid are never read: the launch traverses the *output*, so a token buffer with spare rows is not an
 //! error but its spare rows are invisible.
 //!
 //! The channels, the token grid and the patch are launch words, so one compiled module serves every

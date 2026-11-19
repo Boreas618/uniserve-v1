@@ -116,7 +116,7 @@ use ops::allocator::ALIGNMENT;
 use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 
 /// One kept tensor, declared in the order the tensors lie in their memory: [`Entry::iter`]
-/// walks them in that order, and an entry's discriminant is its place among them. The first
+/// traverses them in that order, and an entry's discriminant is its place among them. The first
 /// twelve are the entries of a sampling forward's outputs in their order (`output`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, EnumCount, EnumIter)]
 pub(crate) enum Entry {

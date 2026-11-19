@@ -452,7 +452,7 @@ fn deployment_pids(roots: &[u32], services: Option<&Path>) -> Vec<u32> {
         }
     }
     // A process belongs to the deployment when a server is among its ancestors;
-    // the walk stops at the first known answer.
+    // the traversal stops at the first known answer.
     let mut known: std::collections::BTreeMap<u32, bool> =
         roots.iter().map(|root| (*root, true)).collect();
     for pid in parents.keys().copied().collect::<Vec<_>>() {

@@ -12,7 +12,7 @@ separately rounded intrinsic, so the result equals the tensor composition this
 kernel replaces bit for bit; a row with no adjustment selects its own logits
 unchanged, so it is shaped exactly as it would be without them.
 
-A ``block`` that is larger than a program can hold in registers is walked in
+A ``block`` that is larger than a program can hold in registers is traversed in
 ``STEP`` wide tiles, so one module serves a block whatever its
 size.
 

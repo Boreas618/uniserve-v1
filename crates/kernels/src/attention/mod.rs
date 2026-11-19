@@ -40,7 +40,7 @@ pub(crate) fn register(registry: &mut Registry) {
 /// Every attention program takes a row's stride and a head's stride as separate launch values, so
 /// an axis is named here by its distance from the last one — element last, head second to last,
 /// row third to last — and never by its index in a rank-2 view. Reading the head axis as the row
-/// axis states `head_dim` where the program expects `heads * head_dim`, which walks every head of
+/// axis states `head_dim` where the program expects `heads * head_dim`, which traverses every head of
 /// a row two bytes into the row and breaks the sixteen-byte vector loads the sm100 programs are
 /// compiled for.
 fn row_stride(view: &Operand) -> u64 {
@@ -64,14 +64,14 @@ fn axis_stride(view: &Operand, from_last: usize) -> u64 {
 /// The alignment every attention program states for its tensor operands, in bytes.
 ///
 /// The tensor-core programs move rows with sixteen-byte vector loads and 128-byte-swizzled TMA
-/// boxes (`gmemalign16`) and take `i64` strides, so an operand's base and every axis they walk
+/// boxes (`gmemalign16`) and take `i64` strides, so an operand's base and every axis they traverse
 /// must fall on a whole sixteen-byte unit.
 const ATTENTION_ALIGNMENT: u64 = 16;
 
 /// Refuses an operand the tensor-core programs cannot address.
 ///
 /// Their descriptors state a sixteen-byte-aligned tensor pointer and take the strides of the axes
-/// they walk, so every address they form must be a whole number of sixteen-byte units: the base,
+/// they traverse, so every address they form must be a whole number of sixteen-byte units: the base,
 /// and each stride of an axis that is not the vectorized last one. A view carved at an odd element
 /// offset faults inside the kernel with no word about which operand, so it is refused here, by
 /// name.
@@ -146,7 +146,7 @@ mod tests {
         assert_eq!(head_stride(&view), 128);
     }
 
-    /// A view whose base or whose walked stride is not a whole sixteen-byte unit is refused,
+    /// A view whose base or whose traversed stride is not a whole sixteen-byte unit is refused,
     /// naming the operand.
     #[test]
     fn a_misaligned_operand_is_refused_by_name() {

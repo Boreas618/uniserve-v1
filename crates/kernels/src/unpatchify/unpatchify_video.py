@@ -14,7 +14,7 @@ token (t, y, x), element c·pf·ph·pw + pt·ph·pw + ph_i·pw + pw_i
 with `affine`:  out = value · scale[c] + bias[c]
 ```
 
-The program walks the *output*: one lane writes one voxel, so a token's voxels are written by the
+The program traverses the *output*: one lane writes one voxel, so a token's voxels are written by the
 lanes that own them, no lane waits for another, and a token buffer with spare rows is never read.
 Every product and sum is FP32 and the store rounds once into the output's element type.
 

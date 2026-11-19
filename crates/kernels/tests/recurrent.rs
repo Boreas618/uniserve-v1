@@ -1,5 +1,5 @@
 //! The recurrent kernels on the device: the causal convolution, adjacent with its SiLU and dilated
-//! without it, and the gated delta rule, in its recurrent walk and its chunked form over states of
+//! without it, and the gated delta rule, in its recurrent form and its chunked form over states of
 //! key rows and of value rows, against the CPU's computation of the same functions over the same
 //! slots, checkpoints and trail.
 
@@ -233,7 +233,7 @@ fn rule(
 }
 
 #[test]
-fn the_rule_walks_a_decode_and_solves_a_prefill_as_the_cpu_does() {
+fn the_rule_steps_through_a_decode_and_solves_a_prefill_as_the_cpu_does() {
     let Some(mut bench) = support::Bench::open() else {
         return;
     };

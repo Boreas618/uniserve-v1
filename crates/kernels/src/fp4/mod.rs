@@ -49,7 +49,7 @@ const GEMM: Source = Source::CuteDsl {
     module: "build",
 };
 
-/// The elements one encode program walks a row in at most: the operators' block, whole
+/// The elements one encode program traverses a row in at most: the operators' block, whole
 /// sixteen-element scale blocks.
 const CHUNK: u32 = 1024;
 

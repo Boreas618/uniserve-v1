@@ -32,7 +32,7 @@ const PROGRAMS: [File; 1] = [File {
     text: include_str!("paged_attention.py"),
 }];
 
-/// The decode program: one program per (query row, query head) walks the row's pages with a
+/// The decode program: one program per (query row, query head) traverses the row's pages with a
 /// running maximum, normaliser and accumulator.
 const DECODE: Source = Source::Triton {
     files: &PROGRAMS,
@@ -540,7 +540,7 @@ fn prefill_tiles(q_heads: u64, kv_heads: u64, head_dim: u64) -> (u64, u64, u64) 
 /// `paged_attention` on this package's Triton programs: any cache whose element the programs
 /// widen to FP32 (E4M3 with one scale per page, BF16, F16, F32), causal and without a window.
 ///
-/// **Two programs of one module.** Decode walks one program per (query row, query head) along
+/// **Two programs of one module.** Decode runs one program per (query row, query head) along
 /// the row's page table; prefill runs one program per tile of a batch row's query tokens and one
 /// key-value head, places each row's queries at the end of its keys, masks each at its own key,
 /// and writes zero to the tokens past the last row's end.

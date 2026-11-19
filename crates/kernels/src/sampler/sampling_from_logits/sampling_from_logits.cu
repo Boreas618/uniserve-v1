@@ -14,7 +14,7 @@
 //
 // Their intersection is the shortest of the three prefixes, so the kept set is
 // named by one boundary: every key above `bound`, and the first `quota` tokens
-// by id whose key equals it. The draw walks the vocabulary in ascending token
+// by id whose key equals it. The draw traverses the vocabulary in ascending token
 // id and takes the first kept token whose cumulative mass exceeds
 // `draw * total`: the token an inverse CDF over the kept candidates in token
 // order selects.
@@ -574,7 +574,7 @@ __device__ void nucleus_boundary(Shared& shared, const float* values, int vocabu
 
 /// Draws over the row: the kept tokens' masses in segments of `kUnroll`
 /// chunks, the segment the draw's share of their total falls in, and the token
-/// in it, which one warp finds walking the segment in token order.
+/// in it, which one warp finds traversing the segment in token order.
 __device__ void draw_row(Shared& shared, const float* values, int vocabulary, float maximum,
                          u32 bound, u32 quota, float draw, int32_t* tokens, int32_t* valid,
                          int row) {

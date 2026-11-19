@@ -14,7 +14,7 @@ HEAD_DIM]`` planes; a negative entry names no position.
 
 The scores, the softmax and the sum are FP32. Each probability is rounded
 into the values' element type before it multiplies its value, as the
-operator states, and that needs the normalized probability: the program walks
+operator states, and that needs the normalized probability: the program visits
 the selection twice, once for the scores' maximum and normaliser and once for
 the weighted sum, reading the keys again. A row that names no position
 writes zeros.

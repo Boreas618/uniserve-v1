@@ -53,7 +53,7 @@ impl Kernel<PositionInterpolate> for PositionInterpolateTriton {
                 ),
             ));
         }
-        // The program walks the table and the destination as rows of `channels` elements: a row
+        // The program traverses the table and the destination as rows of `channels` elements: a row
         // that is not that wide would make the tap arithmetic address the wrong elements.
         for (name, view) in [("table", &args.table), ("output", &args.out)] {
             if !view.is_row_major() {

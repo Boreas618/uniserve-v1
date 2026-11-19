@@ -59,7 +59,7 @@ constexpr int butterfly(int top) {
   return width;
 }
 
-/// The scores a lane walks: the expert count in whole warps.
+/// The scores a lane traverses: the expert count in whole warps.
 constexpr int kIterations = (UNISERVE_EXPERTS + kWarp - 1) / kWarp;
 constexpr int kTop = butterfly(UNISERVE_TOP);
 
