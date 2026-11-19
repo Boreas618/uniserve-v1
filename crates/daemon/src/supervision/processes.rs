@@ -38,18 +38,18 @@ pub(crate) struct ProcessLink {
     /// Every supervised process that exited.
     pub(crate) exits: Receiver<Exit>,
     /// Every engine the service started for another asker than the updater.
-    pub(crate) started: Receiver<Started>,
+    pub(crate) started: Receiver<Start>,
     /// Commands to a connected peer and the reports it sends.
     pub(crate) commands: ProcessCommands,
 }
 
-/// An engine process the leader's service started for another asker than the updater: the
-/// daemon's engine control, which starts a deployment's first epoch, relaunches a lost engine
+/// The start of an engine process by the leader's service for another asker than the updater:
+/// the daemon's engine control, which starts a deployment's first epoch, relaunches a lost engine
 /// and starts a standby. The updater records it as it records the launches it starts itself, so
 /// every engine of the deployment is a row of the process table and its states are `process`
 /// events.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Started {
+pub(crate) struct Start {
     /// The node it runs on.
     pub(crate) host: String,
     /// The worker group and rank it is one process of.
@@ -571,7 +571,7 @@ impl Processes {
     /// control: from its row's `Starting` on, its reports and its exit write its row and its
     /// `process` events as those of a launch started here do. A launch [`Self::adopt`] named
     /// before the notice arrived only takes its process id.
-    fn started(&mut self, started: Started) {
+    fn started(&mut self, started: Start) {
         if let Some(launch) = self.launches.get_mut(&started.generation) {
             launch.pid.get_or_insert(started.pid);
             return;

@@ -179,16 +179,17 @@ impl Descriptors {
     }
 }
 
-/// The descriptors of a handoff the next image reads, each taken once.
-struct Taken(Vec<Option<OwnedFd>>);
-
-impl Taken {
-    fn take(&mut self, index: usize) -> anyhow::Result<OwnedFd> {
-        self.0
-            .get_mut(index)
-            .and_then(Option::take)
-            .with_context(|| format!("the handoff lacks its descriptor {index}"))
-    }
+/// Takes descriptor `index` of a handoff out of `taken`, the descriptors the next image reads,
+/// each of which it takes once.
+///
+/// # Errors
+///
+/// When the handoff has no descriptor `index`, or it was taken already.
+fn take(taken: &mut [Option<OwnedFd>], index: usize) -> anyhow::Result<OwnedFd> {
+    taken
+        .get_mut(index)
+        .and_then(Option::take)
+        .with_context(|| format!("the handoff lacks its descriptor {index}"))
 }
 
 /// The options a replica serves with in the next image: its configuration `printed` as the
@@ -563,20 +564,18 @@ pub async fn resume(descriptor: RawFd, shutdown: CancellationToken) -> anyhow::R
     drop(file);
     let handoff: Handoff = service::msgpack::decode(&encoded).context("decoding the handoff")?;
     // Every descriptor the handoff names is this image's from here, close-on-exec again.
-    let taken = Taken(
-        handoff
-            .descriptors
-            .iter()
-            .map(|&number| {
-                // SAFETY: the image before this one kept these descriptors open across the exec
-                // for this image, which owns each of them once.
-                let descriptor = unsafe { OwnedFd::from_raw_fd(number) };
-                // SAFETY: an `fcntl` on a descriptor this process owns.
-                unsafe { libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC) };
-                Some(descriptor)
-            })
-            .collect(),
-    );
+    let taken: Vec<Option<OwnedFd>> = handoff
+        .descriptors
+        .iter()
+        .map(|&number| {
+            // SAFETY: the image before this one kept these descriptors open across the exec
+            // for this image, which owns each of them once.
+            let descriptor = unsafe { OwnedFd::from_raw_fd(number) };
+            // SAFETY: an `fcntl` on a descriptor this process owns.
+            unsafe { libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC) };
+            Some(descriptor)
+        })
+        .collect();
     if let Some(reason) = handoff.refused.clone() {
         warn!(%reason, "the next image refused the handoff; this image goes on as it was");
         return Box::pin(go_on(handoff, taken, shutdown, Some(reason))).await;
@@ -586,7 +585,7 @@ pub async fn resume(descriptor: RawFd, shutdown: CancellationToken) -> anyhow::R
         // The previous image goes on with the same handoff and descriptors, told why.
         let previous = handoff
             .previous
-            .and_then(|at| taken.0.get(at).and_then(Option::as_ref))
+            .and_then(|at| taken.get(at).and_then(Option::as_ref))
             .map(OwnedFd::try_clone)
             .transpose()
             .context("duplicating the previous image's descriptor")?;
@@ -596,7 +595,7 @@ pub async fn resume(descriptor: RawFd, shutdown: CancellationToken) -> anyhow::R
         let mut handoff = handoff;
         handoff.refused = Some(format!("{reason:#}"));
         handoff.previous = None;
-        let descriptors = Descriptors(taken.0.into_iter().flatten().collect());
+        let descriptors = Descriptors(taken.into_iter().flatten().collect());
         return Err(execute(handoff, descriptors, &previous));
     }
     Box::pin(go_on(handoff, taken, shutdown, None)).await
@@ -658,7 +657,7 @@ async fn accepts(handoff: &Handoff) -> anyhow::Result<()> {
 /// `refused` is why the image this handoff was written for refused it, when it did.
 async fn go_on(
     handoff: Handoff,
-    mut taken: Taken,
+    mut taken: Vec<Option<OwnedFd>>,
     shutdown: CancellationToken,
     refused: Option<String>,
 ) -> anyhow::Result<()> {
@@ -692,7 +691,7 @@ async fn go_on(
     config.server_config.api_key = api_key;
     let stated = Stated::from_paths(stated);
     let previous = match previous {
-        Some(at) if refused.is_none() => Some(taken.take(at)?),
+        Some(at) if refused.is_none() => Some(take(&mut taken, at)?),
         _ => None,
     };
 
@@ -706,9 +705,9 @@ async fn go_on(
         resume_listener(command, &mut taken).context("resuming the command's socket")?,
         &deployment,
     )?;
-    let commanded = commanded.map(|at| taken.take(at)).transpose()?;
+    let commanded = commanded.map(|at| take(&mut taken, at)).transpose()?;
     let control = EngineControl::resume(
-        taken.take(requests.at)?,
+        take(&mut taken, requests.at)?,
         &requests.value,
         processes.clone(),
         config.leader_host(),
@@ -719,7 +718,7 @@ async fn go_on(
     // The next image processes requests with the processors the deployment's module registers,
     // which it builds from the same source, and so finds in the base's cache.
     let processors = crate::leader::processors(&config).await?;
-    let prepared = crate::leader::Leader::prepare(&processors, &config, &stated).await?;
+    let (model, _) = crate::leader::Leader::prepare(&processors, &config, &stated).await?;
 
     let replicas = replicas
         .into_iter()
@@ -729,7 +728,7 @@ async fn go_on(
                 .as_ref()
                 .map(|(at, unix, received)| {
                     service::Connection::resume(Handed {
-                        descriptor: taken.take(*at)?,
+                        descriptor: take(&mut taken, *at)?,
                         unix: *unix,
                         received: received.clone(),
                     })
@@ -741,7 +740,7 @@ async fn go_on(
         .collect::<anyhow::Result<Vec<_>>>()?;
     let service_fds = service_descriptors
         .into_iter()
-        .map(|at| taken.take(at))
+        .map(|at| take(&mut taken, at))
         .collect::<anyhow::Result<Vec<_>>>()?;
     // The process id of each engine this image adopts, which its `process` event states.
     let adopted_pids: std::collections::BTreeMap<u64, u32> = replicas
@@ -816,7 +815,7 @@ async fn go_on(
     let leader = Arc::new(
         Leader::finish(
             &config,
-            prepared,
+            model,
             Arc::clone(&control),
             client,
             served,
@@ -903,7 +902,7 @@ async fn go_on(
     ));
     for (record, artifact) in jobs {
         let media = match artifact {
-            Some((length, at)) => Some(proto::MappedMedia::map(taken.take(at)?, length)?),
+            Some((length, at)) => Some(proto::MappedMedia::map(take(&mut taken, at)?, length)?),
             None => None,
         };
         video_jobs.adopt(
@@ -915,7 +914,7 @@ async fn go_on(
     let mut records = Vec::with_capacity(streams.len());
     let mut sockets = Vec::with_capacity(streams.len());
     for stream in streams {
-        sockets.push(taken.take(stream.at)?);
+        sockets.push(take(&mut taken, stream.at)?);
         records.push(stream.value);
     }
     let mut sockets = sockets.into_iter();
@@ -932,7 +931,7 @@ async fn go_on(
     )?;
     let idle = idle
         .into_iter()
-        .map(|idle| Ok((taken.take(idle.at)?, idle.value)))
+        .map(|idle| Ok((take(&mut taken, idle.at)?, idle.value)))
         .collect::<anyhow::Result<Vec<_>>>()?;
     info!(
         pid = std::process::id(),
@@ -951,7 +950,7 @@ async fn go_on(
         ready,
         shutdown,
     };
-    let brought = crate::http::node::Brought {
+    let brought = crate::http::node::Deployment {
         config,
         stated,
         leader,
@@ -979,7 +978,7 @@ async fn go_on(
 /// The listener a handoff names, its descriptors taken from `taken`.
 fn resume_listener(
     indexed: Indexed<(ListenerHandoff, usize)>,
-    taken: &mut Taken,
+    taken: &mut [Option<OwnedFd>],
 ) -> anyhow::Result<Listener> {
     let Indexed {
         value: (handoff, count),
@@ -990,7 +989,7 @@ fn resume_listener(
         let index = next
             .next()
             .context("the listener's handoff lacks a descriptor")?;
-        taken.take(index)
+        take(taken, index)
     })
 }
 

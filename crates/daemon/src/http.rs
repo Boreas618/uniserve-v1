@@ -935,7 +935,7 @@ mod tests {
                 token.child_token(),
             ));
             let recorder = engine.recorder().clone();
-            let brought = node::Brought {
+            let brought = node::Deployment {
                 config: config.clone(),
                 stated: crate::config::Stated::default(),
                 leader: engine,

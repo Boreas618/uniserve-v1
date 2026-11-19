@@ -79,7 +79,7 @@ use proto::request::{
 
 use crate::api::events::Events;
 use crate::engine::client::{EventStream, StreamCancelCause, SubmitError};
-use crate::engine::hold::{Kept, RequestHold};
+use crate::engine::hold::{RequestHold, StateSeeds};
 
 /// Where a request goes next: the hold of a replica's engine and the scheduler
 /// of it the route names (`None` lets the engine choose).
@@ -190,7 +190,7 @@ pub(crate) use crate::api::events::Next as Step;
 fn continuation(
     record: &mut Request,
     migration: &Migration,
-    kept: Option<Kept>,
+    kept: Option<StateSeeds>,
     provenance: Option<CacheResume>,
     num_computed_tokens: u32,
 ) -> Request {
@@ -1189,7 +1189,7 @@ mod tests {
     async fn continuation(
         trajectory: Trajectory,
         migration: Event,
-        kept: Option<Kept>,
+        kept: Option<StateSeeds>,
     ) -> (Trajectory, Trajectory) {
         let hold = Arc::new(RequestHold::new());
         let (first, first_engine) = scripted_client(1, move |_| vec![migration.clone()]);
@@ -1235,7 +1235,7 @@ mod tests {
             }
         );
 
-        let kept = Kept {
+        let kept = StateSeeds {
             epoch: 1,
             prefix_seeds: None,
             latent_seed: Some(11),

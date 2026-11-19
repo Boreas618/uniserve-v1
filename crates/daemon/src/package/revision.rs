@@ -83,7 +83,7 @@ pub enum Outcome {
 /// One option a revision changed: its path, how its change took effect, and its value before and
 /// after, as its `config.toml` writes it (absent when the option is at its default).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Changed {
+pub struct Diff {
     pub path: String,
     pub effect: Effect,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -125,14 +125,7 @@ pub struct Record {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds: Option<f64>,
     /// The options it changed.
-    pub changes: Vec<Changed>,
-}
-
-/// A stored revision: its package and its record.
-#[derive(Debug, Clone)]
-pub struct Stored {
-    pub package: Package,
-    pub record: Record,
+    pub changes: Vec<Diff>,
 }
 
 /// A deployment's persistent state directory on this node.
@@ -325,14 +318,14 @@ impl Revisions {
     /// # Errors
     ///
     /// Fails when the revision is missing or does not read.
-    pub fn load(&self, number: u64) -> anyhow::Result<Stored> {
+    pub fn load(&self, number: u64) -> anyhow::Result<(Package, Record)> {
         let path = self.path(number);
         let record = self.record(number)?;
         let mut files = BTreeMap::new();
         super::collect(&path.join(SOURCE), &path.join(SOURCE), &mut files)?;
         let package = Package::from_files(files, record.source.clone())
             .with_context(|| format!("reading revision {number}'s package"))?;
-        Ok(Stored { package, record })
+        Ok((package, record))
     }
 
     /// Writes the next revision, `package` as `submitter` submitted it, with the `changes` it makes of
@@ -384,7 +377,7 @@ impl Revisions {
             seconds: None,
             changes: changes
                 .iter()
-                .map(|change| Changed {
+                .map(|change| Diff {
                     path: change.path.clone(),
                     effect: change.effect,
                     previous: previous_table
@@ -681,7 +674,7 @@ mod tests {
         assert_eq!(record.effect, Some(Effect::Step));
         assert_eq!(
             record.changes,
-            [Changed {
+            [Diff {
                 path: "scheduler_config.chunked_prefill_size".to_owned(),
                 effect: Effect::Step,
                 previous: None,
@@ -692,9 +685,9 @@ mod tests {
             .ended(two, Outcome::RolledBack, "refused".to_owned(), 0.1)
             .unwrap();
         assert_eq!(revisions.current().unwrap(), Some(1));
-        let stored = revisions.load(1).unwrap();
-        assert_eq!(stored.package, first);
-        assert_eq!(stored.record.result, Outcome::Converged);
+        let (package, record) = revisions.load(1).unwrap();
+        assert_eq!(package, first);
+        assert_eq!(record.result, Outcome::Converged);
     }
 
     /// A change that runs another `uniserve` executable records the daemon's exec as its effect

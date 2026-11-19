@@ -49,7 +49,7 @@ use crate::api::output::RequestOutputStream;
 use crate::api::processing::Processors;
 use crate::api::protocol::VideoGenerationRequest;
 use crate::config::{Config, Stated};
-use crate::engine::client::{EngineClient, EngineReport, EngineState, StatsSink, SubmitError};
+use crate::engine::client::{EngineClient, EngineState, Stats, StatsSink, SubmitError};
 use crate::engine::control::EngineControl;
 use crate::engine::hold::{HoldState, RequestHold};
 use crate::migration::{Migrator, Next, RequestEvents, Target};
@@ -245,7 +245,7 @@ pub(crate) struct EpochTarget {
     /// The target's model files as the leader processes requests with them, when they process
     /// requests otherwise than the served ones: the deployment's request processor is the
     /// target's from its switch on, and the previous one's again on a rollback.
-    pub(crate) processing: Option<Box<Prepared>>,
+    pub(crate) processing: Option<Box<LoadedModel>>,
 }
 
 /// The id of scheduler `scheduler` of engine `ordinal` among the deployment's replicas, which
@@ -269,7 +269,7 @@ pub(crate) fn stats_sink(
 ) -> StatsSink {
     let replica = replica as u32;
     Box::new(move |report| match report {
-        EngineReport::Scheduler {
+        Stats::Scheduler {
             epoch,
             scheduler,
             stats,
@@ -281,7 +281,7 @@ pub(crate) fn stats_sink(
             };
             recorder.scheduler(at, &stats);
         }
-        EngineReport::Memory(devices) => recorder.memory(replica, &devices),
+        Stats::Memory(devices) => recorder.memory(replica, &devices),
     })
 }
 
@@ -403,32 +403,6 @@ pub(crate) fn epoch_launches(
             args
         })
         .collect())
-}
-
-/// What a leader prepares before it has an engine (`Leader::prepare`).
-pub(crate) struct Prepared {
-    pub(crate) model_config: ModelConfig,
-    tokenizer: crate::api::tokenizer::DynTokenizer,
-    /// The checkpoint's family, bound or to bind.
-    binding: LoadedBinding,
-    /// The deployment's engine configuration, with the facts the model's files determine.
-    pub(crate) engine: proto::config::EngineConfig,
-}
-
-/// Where a submitted request is served: its replica, and the scheduler of that
-/// replica's engine, which a request the engine ended at submission names
-/// none of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Placement {
-    replica: u32,
-    scheduler: Option<u32>,
-}
-
-impl Placement {
-    /// Where a request served here was measured: its replica and its scheduler.
-    fn at(self) -> (u32, Option<u32>) {
-        (self.replica, self.scheduler)
-    }
 }
 
 impl Leader {
@@ -819,13 +793,13 @@ impl Leader {
         // The request side: the built-in processor's families, which the checkpoint resolves
         // among, and the processors the deployment's module registers.
         let processors = processors(config).await?;
-        let prepared = Self::prepare(&processors, config, stated).await?;
-        info!(parallel = ?prepared.engine.parallel, "starting the engine process");
+        let (model, engine_config) = Self::prepare(&processors, config, stated).await?;
+        info!(parallel = ?engine_config.parallel, "starting the engine process");
 
         // The deployment's first epoch takes the number of its first engine, and every replica
         // starts in it.
         let epoch = control.next_engine();
-        let launches = epoch_launches(&prepared.engine, epoch, revision)?;
+        let launches = epoch_launches(&engine_config, epoch, revision)?;
         // Each replica's statistics are kept for the longest span its updates read back.
         let span = crate::observe::span(&config.update_config);
         let clients =
@@ -850,7 +824,7 @@ impl Leader {
             .context("the engine configuration starts no replicas")?;
         let leader = Self::finish(
             config,
-            prepared,
+            model,
             Arc::clone(&control),
             client,
             served,
@@ -921,8 +895,9 @@ impl Leader {
         Ok(leader)
     }
 
-    /// What a leader prepares before it has an engine: the model's files
-    /// and the engine configuration of the engine that serves it, as
+    /// What a leader prepares before it has an engine: the model's files as
+    /// request processing loads them, and the deployment's engine
+    /// configuration with the facts those files determine, as
     /// [`Leader::start`] describes.
     ///
     /// # Errors
@@ -932,16 +907,11 @@ impl Leader {
         processors: &Arc<Processors>,
         config: &Config,
         stated: &Stated,
-    ) -> anyhow::Result<Prepared> {
+    ) -> anyhow::Result<(LoadedModel, proto::config::EngineConfig)> {
         // The process's one view of the Hugging Face Hub, from the standard environment, through
         // which every repository the deployment states is resolved.
         let hub = crate::api::model::assets::Hub::from_env()?;
-        let LoadedModel {
-            config: model_config,
-            tokenizer,
-            binding,
-            checkpoint,
-        } = ModelConfig::load(
+        let loaded = ModelConfig::load(
             &hub,
             &config.model_source()?,
             config.adapter_source()?.as_ref(),
@@ -954,20 +924,22 @@ impl Leader {
         .with_context(|| format!("failed to resolve model assets for `{}`", config.model()))?;
         // Options of another model family than the served one are refused
         // rather than ignored.
-        stated.refuse_foreign_options(&model_config.family)?;
+        stated.refuse_foreign_options(&loaded.config.family)?;
+        let model_config = &loaded.config;
+        let checkpoint = &loaded.checkpoint;
         let max_model_len = model_config.max_model_len;
 
         // The options state the scheduler and the rank layout; the loaded model
         // completes what it determines, a media pipeline's prompt length
         // included, which its deployment must state (`ModelConfig::from_pipeline`).
         let mut engine = config.engine_config()?;
-        let control_tokens = special_token_ids(&model_config);
+        let control_tokens = special_token_ids(model_config);
         let model = &mut engine.model;
         // The engines open the checkpoint where it was resolved: its directory, the release a
         // layered checkpoint continues, and the adapter's directory.
-        model.model = utf8(checkpoint.directory)?;
-        model.base = checkpoint.base.map(utf8).transpose()?;
-        model.lora_path = checkpoint.adapter.map(utf8).transpose()?;
+        model.model = utf8(checkpoint.directory.clone())?;
+        model.base = checkpoint.base.clone().map(utf8).transpose()?;
+        model.lora_path = checkpoint.adapter.clone().map(utf8).transpose()?;
         model.max_model_len = max_model_len;
         model.generation_limits = model_config.generation_limits();
         model.bos = control_tokens.bos;
@@ -987,15 +959,10 @@ impl Leader {
                 .get_or_insert(pipeline.default_max_seconds);
         }
 
-        Ok(Prepared {
-            model_config,
-            tokenizer,
-            binding,
-            engine,
-        })
+        Ok((loaded, engine))
     }
 
-    /// The leader of `prepared`'s model over the engine `client` serves,
+    /// The leader of `model` over the engine `client` serves,
     /// which `control` started (or adopted) with the arguments `served`, its
     /// statistics read through `observer` and recorded through `recorder`.
     ///
@@ -1010,7 +977,7 @@ impl Leader {
     )]
     pub(crate) fn finish(
         config: &Config,
-        prepared: Prepared,
+        model: LoadedModel,
         control: Arc<EngineControl>,
         client: EngineClient,
         served: proto::config::EngineArgs,
@@ -1018,7 +985,7 @@ impl Leader {
         updates: Arc<crate::updates::Updater>,
         recorder: Recorder,
     ) -> anyhow::Result<Self> {
-        let processor = Self::processor_of(config, prepared, client.info(), &served)?;
+        let processor = Self::processor_of(config, model, client.info(), &served)?;
         let engine = Self::new(
             vec![Arc::new(client)],
             processor,
@@ -1033,7 +1000,7 @@ impl Leader {
         Ok(engine)
     }
 
-    /// The request processor of `prepared`'s model files under `config`, bound to what the
+    /// The request processor of `model`'s files under `config`, bound to what the
     /// engine `info` describes started with the arguments `served`: the tokenizer, the chat
     /// renderer and the images it lowers, or the video service its denoiser declares, and the
     /// limits its workers report.
@@ -1043,16 +1010,16 @@ impl Leader {
     /// Fails when the model cannot be bound to the capabilities the engine's workers report.
     pub(crate) fn processor_of(
         config: &Config,
-        prepared: Prepared,
+        model: LoadedModel,
         info: &crate::engine::client::EngineInfo,
         served: &proto::config::EngineArgs,
     ) -> anyhow::Result<Processor> {
-        let Prepared {
-            model_config,
+        let LoadedModel {
+            config: model_config,
             tokenizer,
             binding,
-            engine: _,
-        } = prepared;
+            checkpoint: _,
+        } = model;
 
         // A video checkpoint serves what its placed denoiser declares in the worker handshake:
         // its family binds to the description, and its requests are processed through the
@@ -1181,7 +1148,7 @@ impl Leader {
         if processors.identity() == self.processor().processors().identity() {
             return Ok(());
         }
-        let prepared = Self::prepare(&processors, config, stated).await?;
+        let (model, _) = Self::prepare(&processors, config, stated).await?;
         let replica = Arc::clone(
             self.replicas()
                 .first()
@@ -1194,7 +1161,7 @@ impl Leader {
             .hold
             .client()
             .context("no engine serves the deployment")?;
-        let processor = Self::processor_of(config, prepared, client.info(), &served)?;
+        let processor = Self::processor_of(config, model, client.info(), &served)?;
         self.replicas.process_with(Arc::new(processor));
         info!(
             processors = processors.identity(),
@@ -1298,12 +1265,12 @@ impl Leader {
         .await?;
 
         let compile_us = elapsed_us(started);
-        let (events, placement) = self
+        let (events, served_at) = self
             .submit(request.into())
             .await
             .map_err(ServeError::from)?;
         let log = self.log_requests.then_some(request_id);
-        let stats = record::Request::new(self.recorder.clone(), placement.at(), started, log)
+        let stats = record::Request::new(self.recorder.clone(), served_at, started, log)
             .session(session)
             .traced(trace);
         // Dropping the events on a failure cancels the request in its engine.
@@ -1413,7 +1380,7 @@ impl Leader {
             )
             .await?;
         let prompt_tokens = request.prompt_token_ids.len();
-        let (events, placement) = self.submit(Request::Diffusion(Box::new(request))).await?;
+        let (events, served_at) = self.submit(Request::Diffusion(Box::new(request))).await?;
         let output = crate::api::output::media_output(
             request_id.clone(),
             started,
@@ -1423,7 +1390,7 @@ impl Leader {
         );
         Ok((
             processed,
-            self.stats(request_id, started, placement, output, trace),
+            self.stats(request_id, started, served_at, output, trace),
         ))
     }
 
@@ -1433,13 +1400,13 @@ impl Leader {
         &self,
         request_id: String,
         started: Instant,
-        placement: Placement,
+        served_at: (u32, Option<u32>),
         output: RequestOutputStream,
         trace: u64,
     ) -> RequestOutputStream {
         let log = self.log_requests.then_some(request_id);
         let request =
-            record::Request::new(self.recorder.clone(), placement.at(), started, log).traced(trace);
+            record::Request::new(self.recorder.clone(), served_at, started, log).traced(trace);
         Box::pin(Recorded::new(output, request))
     }
 
@@ -1447,8 +1414,9 @@ impl Leader {
     /// least loaded live scheduler; while no engine is ready, the request
     /// waits in the hold until one is.
     ///
-    /// Returns the request's event stream and where it is served. Dropping
-    /// the stream before its terminal event cancels the request.
+    /// Returns the request's event stream and where it is served: its replica, and the
+    /// scheduler of that replica's engine, which a request the engine ended at submission
+    /// names none of. Dropping the stream before its terminal event cancels the request.
     ///
     /// # Errors
     ///
@@ -1456,7 +1424,7 @@ impl Leader {
     pub(crate) async fn submit(
         &self,
         request: Request,
-    ) -> Result<(RequestEvents, Placement), SubmitError> {
+    ) -> Result<(RequestEvents, (u32, Option<u32>)), SubmitError> {
         use service::span::{Stage, enter};
 
         // The route, then the hand-over until the engine accepted.
@@ -1471,55 +1439,31 @@ impl Leader {
             .await?;
         drop(submit);
         // Its rows are the scheduler's replica's, by the id the `replica` label names it by.
-        let placement = Placement {
-            replica: scheduler.map_or(replica.ordinal as u32, |scheduler| {
-                replica_id(replica.ordinal, scheduler)
-            }),
-            scheduler,
-        };
-        Ok((events, placement))
+        let served = scheduler.map_or(replica.ordinal as u32, |scheduler| {
+            replica_id(replica.ordinal, scheduler)
+        });
+        Ok((events, (served, scheduler)))
     }
 }
 
-/// A scheduler of a serving replica, numbered across the deployment: scheduler `s` of replica
-/// `r` is the deployment's scheduler `r + s` (an engine of several schedulers is the
-/// deployment's one replica), the number the `replica` label and `kv_events_config` name it by.
-pub(crate) struct Numbered {
-    pub(crate) number: u32,
-    pub(crate) replica: Arc<Replica>,
-    pub(crate) scheduler: u32,
-    /// The configuration its engine serves with: its arguments', or the one its options
-    /// resolve to for an engine the daemon started with none.
-    pub(crate) engine: Option<proto::config::EngineConfig>,
-    /// What its engine reported it serves.
-    pub(crate) info: Option<crate::engine::client::EngineInfo>,
-}
-
 impl Leader {
-    /// Every scheduler of the replicas that serve, in the order of their numbers.
-    pub(crate) fn numbered(&self) -> Vec<Numbered> {
-        let mut numbered = Vec::new();
+    /// Every scheduler of the replicas that serve, as its replica and its index in the
+    /// replica's engine, in the order of the deployment's numbers of them: scheduler `s` of
+    /// replica `r` is the deployment's scheduler `r + s` ([`replica_id`]; an engine of several
+    /// schedulers is the deployment's one replica), the number `replicas.<id>` and
+    /// `kv_events_config` name it by.
+    pub(crate) fn schedulers(&self) -> Vec<(Arc<Replica>, u32)> {
+        let mut schedulers = Vec::new();
         for replica in self.replicas() {
             let Some(client) = replica.hold.client().filter(|_| replica.hold.is_serving()) else {
                 continue;
             };
-            let served = service::lock(&replica.served)
-                .as_ref()
-                .map(|args| args.engine_config.clone());
-            let engine = served.or_else(|| service::lock(&replica.config).engine_config().ok());
-            let info = client.info().clone();
-            for scheduler in 0..info.schedulers.max(1) {
-                numbered.push(Numbered {
-                    number: u32::try_from(replica.ordinal).unwrap_or(u32::MAX) + scheduler,
-                    replica: Arc::clone(&replica),
-                    scheduler,
-                    engine: engine.clone(),
-                    info: Some(info.clone()),
-                });
+            for scheduler in 0..client.info().schedulers.max(1) {
+                schedulers.push((Arc::clone(&replica), scheduler));
             }
         }
-        numbered.sort_by_key(|numbered| numbered.number);
-        numbered
+        schedulers.sort_by_key(|(replica, scheduler)| replica_id(replica.ordinal, *scheduler));
+        schedulers
     }
 
     /// Submits `request` routed as its submitter chose, without the deployment's schedule: its
@@ -1537,9 +1481,14 @@ impl Leader {
         prefill: u32,
         decode: u32,
     ) -> Result<RequestEvents, SubmitError> {
-        let serving = self.numbered();
-        let found = |number: u32| serving.iter().find(|numbered| numbered.number == number);
-        let (Some(at), Some(to)) = (found(prefill), found(decode)) else {
+        let serving = self.schedulers();
+        let found = |number: u32| {
+            serving
+                .iter()
+                .find(|(replica, scheduler)| replica_id(replica.ordinal, *scheduler) == number)
+        };
+        let (Some((at, at_scheduler)), Some((to, to_scheduler))) = (found(prefill), found(decode))
+        else {
             return Err(SubmitError::Unavailable(format!(
                 "no serving replica is scheduler {prefill} or {decode}"
             )));
@@ -1547,13 +1496,12 @@ impl Leader {
         // Two replicas hand the request off once its prompt is computed: the decode replica
         // continues it from the KV the prefill replica lends.
         let handoff = (prefill != decode).then(|| Next {
-            hold: Arc::clone(&to.replica.hold),
-            scheduler: Some(to.scheduler),
+            hold: Arc::clone(&to.hold),
+            scheduler: Some(*to_scheduler),
         });
         let (events, _) = at
-            .replica
             .migrator
-            .submit(request, Some(at.scheduler), handoff)
+            .submit(request, Some(*at_scheduler), handoff)
             .await?;
         Ok(events)
     }
@@ -1989,6 +1937,15 @@ pub(crate) struct Replica {
 }
 
 impl Replica {
+    /// The configuration its engine serves with: its arguments', or the one its options resolve
+    /// to for an engine the daemon started with none.
+    pub(crate) fn engine_config(&self) -> Option<proto::config::EngineConfig> {
+        let served = service::lock(&self.served)
+            .as_ref()
+            .map(|args| args.engine_config.clone());
+        served.or_else(|| service::lock(&self.config).engine_config().ok())
+    }
+
     pub(crate) fn new(
         options: &Config,
         client: Arc<EngineClient>,
@@ -2370,9 +2327,9 @@ impl Replica {
         // Model files that process requests otherwise serve with a request processor of their
         // own, bound to what the target's engines describe; one that does not bind ends the
         // update before its switch.
-        let target_processor = match processing.map(|prepared| {
-            Leader::processor_of(&config, *prepared, clients[0].info(), &targets[0].0)
-        }) {
+        let target_processor = match processing
+            .map(|model| Leader::processor_of(&config, *model, clients[0].info(), &targets[0].0))
+        {
             None => None,
             Some(Ok(processor)) => Some(Arc::new(processor)),
             Some(Err(error)) => {
@@ -2436,7 +2393,8 @@ impl Replica {
                 if let Some(client) = routed_client(clients, index) {
                     if keeps
                         && let Some(previous) = replica.hold.client()
-                        && let Some(kept) = crate::engine::hold::Kept::between(&previous, &client)
+                        && let Some(kept) =
+                            crate::engine::hold::StateSeeds::between(&previous, &client)
                     {
                         replica.hold.keep(kept);
                     }
@@ -3948,8 +3906,8 @@ mod tests {
             states.changed().await.expect("the client states its end");
         }
         assert!(engine.is_healthy());
-        let (mut stream, replica) = engine.submit(text_request()).await.unwrap();
-        assert_eq!(replica.replica, 1);
+        let (mut stream, (replica, _)) = engine.submit(text_request()).await.unwrap();
+        assert_eq!(replica, 1);
         let mut finished = false;
         while let Some(event) = stream.recv().await {
             if let Event::Finished { reason, .. } = event {

@@ -32,7 +32,7 @@ use tracing::info;
 use crate::config::{Config, Stated};
 use crate::epoch::{Change, Epoch};
 use crate::leader::{Leader, Replica, UpdateError};
-use crate::updates::change::Applied;
+use crate::updates::change::Convergence;
 use crate::updates::update::{EpochSwitch, Node, Update};
 
 /// The options that take effect at a step which the daemon applies itself, rather than the
@@ -285,7 +285,7 @@ impl Leader {
         force: bool,
         number: u64,
         revision: u64,
-    ) -> Result<Applied, UpdateError> {
+    ) -> Result<Convergence, UpdateError> {
         let _replacing = self
             .replicas
             .replacing
@@ -365,14 +365,16 @@ impl Leader {
         target: Config,
         stated: Stated,
         revision: u64,
-    ) -> Result<Applied, UpdateError> {
+    ) -> Result<Convergence, UpdateError> {
         let current = service::lock(&self.replicas()[0].config).clone();
         let mut changed = false;
         for replica in self.replicas() {
             match Box::pin(replica.apply(target.clone(), stated.clone(), revision)).await? {
-                applied @ (Applied::Daemon { .. } | Applied::Update(_)) => return Ok(applied),
-                Applied::InPlace => changed = true,
-                Applied::Unchanged => {}
+                applied @ (Convergence::Daemon { .. } | Convergence::Update(_)) => {
+                    return Ok(applied);
+                }
+                Convergence::InPlace => changed = true,
+                Convergence::Unchanged => {}
             }
         }
         if target.served_model_name() != current.served_model_name() {
@@ -382,9 +384,9 @@ impl Leader {
             self.hold_adapters(&target.adapters).await?;
         }
         Ok(if changed {
-            Applied::InPlace
+            Convergence::InPlace
         } else {
-            Applied::Unchanged
+            Convergence::Unchanged
         })
     }
 
@@ -394,9 +396,9 @@ impl Leader {
         &self,
         number: u64,
         next: Epoch,
-        serving: crate::epoch::Recorded,
+        serving: crate::epoch::EpochId,
         options: &crate::config::UpdateConfig,
-    ) -> Result<Applied, UpdateError> {
+    ) -> Result<Convergence, UpdateError> {
         let nodes = self.serving_nodes()?;
         if nodes.is_empty() {
             return Err(UpdateError::NoEngine);
@@ -454,7 +456,7 @@ impl Leader {
                     .await;
             });
         }
-        Ok(Applied::Update(Box::new(report)))
+        Ok(Convergence::Update(Box::new(report)))
     }
 
     /// The serving engines, one node each: the processes a generation update
@@ -485,10 +487,10 @@ impl Leader {
         number: u64,
         target: &Config,
         next: Epoch,
-        serving: crate::epoch::Recorded,
+        serving: crate::epoch::EpochId,
         options: &crate::config::UpdateConfig,
         revision: u64,
-    ) -> Result<Applied, UpdateError> {
+    ) -> Result<Convergence, UpdateError> {
         let refused = |error: anyhow::Error| UpdateError::Refused(format!("{error:#}"));
         let replicas = self.replicas();
         let control = replicas[0].control.get().ok_or(UpdateError::NoEngine)?;
@@ -527,14 +529,13 @@ impl Leader {
         // The target's engine configuration is resolved as a deployment's
         // start resolves it: the options state the scheduler and the rank
         // layout, and the model's files complete what they determine.
-        let prepared = Leader::prepare(
+        let (model, engine) = Leader::prepare(
             &processors,
             target,
             &crate::config::Stated::from_paths(Vec::new()),
         )
         .await
         .map_err(refused)?;
-        let engine = prepared.engine.clone();
         // Other model files may process requests otherwise than the served ones: another
         // tokenizer, chat template, generation defaults or model facts. The target then serves
         // with a request processor of its own from its switch on, and the requests the serving
@@ -657,7 +658,7 @@ impl Leader {
 
         #[expect(
             clippy::expect_used,
-            reason = "a `Recorded` epoch's record exists: no record is ever removed"
+            reason = "an `EpochId`'s record exists: no record is ever removed"
         )]
         let serving_record = epochs
             .get(serving.number())
@@ -698,7 +699,7 @@ impl Leader {
             config: Box::new(target.clone()),
             epoch: target_epoch,
             keep: options.in_flight == InFlight::Keep,
-            processing: reprocesses.then(|| Box::new(prepared)),
+            processing: reprocesses.then(|| Box::new(model)),
         };
         let (follower, updater, kept) = (
             Arc::clone(&replicas[0]),
@@ -710,7 +711,7 @@ impl Leader {
             // across its whole wait.
             Box::pin(follower.follow_epoch(&updater, number, &kept, epoch_target)).await;
         });
-        Ok(Applied::Update(Box::new(report)))
+        Ok(Convergence::Update(Box::new(report)))
     }
 
     /// Takes at a start what of `config` the daemon executes itself rather than the engines'
@@ -757,7 +758,7 @@ impl Replica {
         target: Config,
         stated: Stated,
         revision: u64,
-    ) -> Result<Applied, UpdateError> {
+    ) -> Result<Convergence, UpdateError> {
         let _replacing = self
             .replacing
             .try_lock()
@@ -766,14 +767,14 @@ impl Replica {
         let changes = proto::reload::changes(Some(&current), &target);
         if changes.is_empty() {
             *service::lock(&self.config) = target;
-            return Ok(Applied::Unchanged);
+            return Ok(Convergence::Unchanged);
         }
         // The daemon orchestrates what changes in its own options: an exec applies them
         // first, and the next image applies the rest of the change.
         if Effects::of(&changes).daemon {
             let mut next = current;
             next.take(&target, Effect::Daemon);
-            return Ok(Applied::Daemon {
+            return Ok(Convergence::Daemon {
                 config: Box::new(next),
             });
         }
@@ -789,10 +790,10 @@ impl Replica {
             .upgrade()
             .map(|replicas| Arc::clone(replicas.processor().processors()))
             .ok_or(UpdateError::NoEngine)?;
-        let prepared = Leader::prepare(&processors, &target, &stated)
+        let (_, engine) = Leader::prepare(&processors, &target, &stated)
             .await
             .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
-        let replicas = crate::leader::replica_configs(&prepared.engine)
+        let replicas = crate::leader::replica_configs(&engine)
             .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
         let mut target_engine = replicas.get(self.ordinal).cloned().ok_or_else(|| {
             UpdateError::Refused("the target changes the replica group".to_owned())
@@ -843,7 +844,7 @@ impl Replica {
         target_engine: EngineConfig,
         served: Option<proto::config::EngineArgs>,
         revision: u64,
-    ) -> Result<Applied, UpdateError> {
+    ) -> Result<Convergence, UpdateError> {
         // Every change an update moves was decided before this path.
         let unmoved: Vec<_> = changes
             .iter()
@@ -930,7 +931,7 @@ impl Replica {
             *service::lock(&self.served) = Some(args);
         }
         *service::lock(&self.config) = target;
-        Ok(Applied::InPlace)
+        Ok(Convergence::InPlace)
     }
 }
 
@@ -1184,7 +1185,7 @@ mod tests {
     }
 
     /// Applies `target` to `leader`.
-    async fn apply(leader: &Leader, target: Config) -> Result<Applied, UpdateError> {
+    async fn apply(leader: &Leader, target: Config) -> Result<Convergence, UpdateError> {
         let stated = crate::config::Stated::from_paths(Vec::new());
         Box::pin(leader.apply(target, stated, false, 2, 2)).await
     }
@@ -1202,7 +1203,7 @@ mod tests {
             "the serving engines run this image's build"
         );
         let applied = apply(&leader, current).await.unwrap();
-        assert_eq!(applied, Applied::Unchanged);
+        assert_eq!(applied, Convergence::Unchanged);
         assert!(leader.updates.in_flight().is_none(), "no update started");
 
         let fewer = changed(&leader, |config| {
@@ -1210,7 +1211,7 @@ mod tests {
         });
         let moved = apply(&leader, fewer).await;
         assert!(
-            !matches!(moved, Ok(Applied::Unchanged | Applied::InPlace)),
+            !matches!(moved, Ok(Convergence::Unchanged | Convergence::InPlace)),
             "a change of the slot count is an epoch: {moved:?}"
         );
     }
@@ -1234,7 +1235,7 @@ mod tests {
         );
         let applied = apply(&leader, current).await;
         assert!(
-            !matches!(applied, Ok(Applied::Unchanged | Applied::InPlace)),
+            !matches!(applied, Ok(Convergence::Unchanged | Convergence::InPlace)),
             "engines of another build are an epoch: {applied:?}"
         );
     }

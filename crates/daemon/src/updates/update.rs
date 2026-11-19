@@ -57,7 +57,7 @@ use proto::admin::{
 };
 use proto::process::{self, Report, Spawn, command, report};
 
-use crate::epoch::{Epoch, EpochRecord, Epochs, Recorded};
+use crate::epoch::{Epoch, EpochId, EpochRecord, Epochs};
 use crate::supervision::processes::{Event, Processes};
 
 /// One engine process the update commands: a serving engine (a scheduler
@@ -284,7 +284,7 @@ pub(crate) struct Update {
     form: Form,
     epochs: Arc<Epochs>,
     /// The epoch that serves when the update begins.
-    serving: Recorded,
+    serving: EpochId,
     /// The worker group every engine of the deployment is in.
     group: String,
     /// The engines that serve when the update begins.
@@ -324,7 +324,7 @@ impl Update {
         number: u64,
         target: Epoch,
         epochs: Arc<Epochs>,
-        serving: Recorded,
+        serving: EpochId,
         group: String,
         nodes: Vec<Node>,
         trial: Duration,
@@ -348,7 +348,7 @@ impl Update {
         number: u64,
         target: Epoch,
         epochs: Arc<Epochs>,
-        serving: Recorded,
+        serving: EpochId,
         group: String,
         nodes: Vec<Node>,
         switch: EpochSwitch,
@@ -383,7 +383,7 @@ impl Update {
         target: Epoch,
         form: Form,
         epochs: Arc<Epochs>,
-        serving: Recorded,
+        serving: EpochId,
         group: String,
         nodes: Vec<Node>,
         trial: Duration,
@@ -779,8 +779,8 @@ impl Update {
 
     /// The records of [`Self::previous_epochs`], which a generation update moves together; the
     /// serving epoch's when no engine states one the daemon records.
-    fn previous_records(&self) -> Vec<Recorded> {
-        let recorded: Vec<Recorded> = self
+    fn previous_records(&self) -> Vec<EpochId> {
+        let recorded: Vec<EpochId> = self
             .previous_epochs()
             .into_iter()
             .filter_map(|epoch| self.epochs.recorded(epoch))

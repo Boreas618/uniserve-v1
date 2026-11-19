@@ -68,8 +68,9 @@ impl StreamHandoff {
     }
 }
 
-/// A response the next image took over, which its HTTP server serves.
-pub(crate) struct Adopted {
+/// One response the next image took over, which its HTTP server serves: the handoff's record of
+/// it, resumed on this image's engine stream and socket.
+pub(crate) struct Takeover {
     /// The request's identity, as the deployment named it.
     pub(crate) request_id: String,
     /// When the previous image stopped the socket, as `CLOCK_MONOTONIC` nanoseconds.
@@ -98,7 +99,7 @@ pub(crate) fn adopt(
     jobs: &Arc<VideoJobs>,
     keep_alive: std::time::Duration,
     next: &mut impl FnMut() -> anyhow::Result<OwnedFd>,
-) -> anyhow::Result<Vec<Adopted>> {
+) -> anyhow::Result<Vec<Takeover>> {
     let states = records
         .iter()
         .map(read)
@@ -120,42 +121,33 @@ pub(crate) fn adopt(
     Ok(adopted)
 }
 
-/// One response's state as the handoff states it: the request's identity, its
-/// HTTP framing and its application.
-struct Read {
-    request_id: String,
-    http: handoff::Http,
-    application: handoff::stream::Application,
-}
-
-/// Reads `record`'s state.
+/// Reads `record`'s state: the response's HTTP framing and its application.
 ///
 /// # Errors
 ///
 /// A state that is no `uniserve.handoff.Stream`, or one that states no HTTP
 /// framing or no application.
-fn read(record: &StreamHandoff) -> anyhow::Result<Read> {
+fn read(record: &StreamHandoff) -> anyhow::Result<(handoff::Http, handoff::stream::Application)> {
     let state = handoff::Stream::decode(record.state.as_slice()).with_context(|| {
         format!(
             "reading the state of response {} of the handoff",
             record.request_id
         )
     })?;
-    Ok(Read {
-        http: state.http.with_context(|| {
+    Ok((
+        state.http.with_context(|| {
             format!(
                 "response {} of the handoff states no HTTP framing",
                 record.request_id
             )
         })?,
-        application: state.application.with_context(|| {
+        state.application.with_context(|| {
             format!(
                 "response {} of the handoff states no application",
                 record.request_id
             )
         })?,
-        request_id: state.request_id,
-    })
+    ))
 }
 
 /// Takes one response of the handoff over: its engine stream first, then its body
@@ -164,15 +156,11 @@ fn take_over(
     leader: &Arc<Leader>,
     jobs: &Arc<VideoJobs>,
     record: &StreamHandoff,
-    state: Read,
+    (http, application): (handoff::Http, handoff::stream::Application),
     keep_alive: std::time::Duration,
     next: &mut impl FnMut() -> anyhow::Result<OwnedFd>,
-) -> anyhow::Result<Adopted> {
-    let Read {
-        request_id,
-        http,
-        application,
-    } = state;
+) -> anyhow::Result<Takeover> {
+    let request_id = &record.request_id;
     let descriptor = next()?;
     let body = match application {
         handoff::stream::Application::ChatStream(chat) => {
@@ -188,7 +176,7 @@ fn take_over(
                     .as_ref()
                     .map_or(0, |assembly| assembly.started_unix_us),
             );
-            let stats = leader.stat_logger(&request_id, chat.engine_replica, started);
+            let stats = leader.stat_logger(request_id, chat.engine_replica, started);
             let run = crate::api::openai::run::GenerationRun::resume_stream(
                 &chat,
                 &leader.processor(),
@@ -212,7 +200,7 @@ fn take_over(
                     .as_ref()
                     .map_or(0, |assembly| assembly.started_unix_us),
             );
-            let stats = leader.stat_logger(&request_id, chat.engine_replica, started);
+            let stats = leader.stat_logger(request_id, chat.engine_replica, started);
             let run = crate::api::openai::run::GenerationRun::resume_collection(
                 &chat,
                 &leader.processor(),
@@ -247,7 +235,7 @@ fn take_over(
         frozen_at_ns = record.frozen_at_ns,
         "a response of the handoff is taken over"
     );
-    Ok(Adopted {
+    Ok(Takeover {
         request_id: record.request_id.clone(),
         frozen_at_ns: record.frozen_at_ns,
         http,

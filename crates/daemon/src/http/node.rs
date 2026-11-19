@@ -57,7 +57,7 @@ use crate::package::Package;
 use crate::package::revision::{KEPT, Outcome, Record, Revisions};
 use crate::status::{self, NodeState};
 use crate::supervision::{Daemon, Starting};
-use crate::updates::change::Applied;
+use crate::updates::change::Convergence;
 
 /// The submitter a revision records for the package a node started with.
 const START: &str = "start";
@@ -94,7 +94,7 @@ pub(crate) struct Routes {
 
 /// A deployment brought up and not yet served: what [`Node::serve`] serves, whether the node's
 /// own start made it ([`Node::start`]) or the process's previous image handed it over.
-pub(crate) struct Brought {
+pub(crate) struct Deployment {
     /// The deployment's configuration and the paths it stated.
     pub(crate) config: Config,
     pub(crate) stated: Stated,
@@ -102,7 +102,7 @@ pub(crate) struct Brought {
     pub(crate) jobs: Arc<VideoJobs>,
     /// The responses the previous image handed over, which the deployment goes on with; none
     /// for a deployment the node brought up.
-    pub(crate) adopted: Vec<crate::exec::streams::Adopted>,
+    pub(crate) adopted: Vec<crate::exec::streams::Takeover>,
     /// The connections the previous image handed over between two requests: each socket and
     /// the request bytes it read ahead.
     pub(crate) idle: Vec<(OwnedFd, Vec<u8>)>,
@@ -133,7 +133,7 @@ pub(crate) enum First {
         join: Option<(::service::Listener, ::service::Endpoint)>,
     },
     /// A deployment the process's previous image handed over.
-    Serving(Box<Brought>),
+    Serving(Box<Deployment>),
 }
 
 /// What a node is started with: its own options, its deployment's name and persistent state, its
@@ -187,12 +187,12 @@ pub(crate) struct Node {
 
 /// Why a change of the deployment did not converge, with the status its request is answered
 /// with.
-struct Refused {
+struct ChangeError {
     status: StatusCode,
     message: String,
 }
 
-impl Refused {
+impl ChangeError {
     fn new(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
             status,
@@ -237,7 +237,7 @@ impl Submission {
     }
 }
 
-impl IntoResponse for Refused {
+impl IntoResponse for ChangeError {
     fn into_response(self) -> Response {
         let body = serde_json::json!({ "error": { "message": self.message } });
         (self.status, Json(body)).into_response()
@@ -528,22 +528,21 @@ impl Node {
         let stored = current
             .map(|number| self.revisions.load(number))
             .transpose()?;
-        if let Some(stored) = &stored
-            && stored.package.same(&package)
+        if let Some((serving, record)) = &stored
+            && serving.same(&package)
         {
             info!(
-                revision = stored.record.revision,
+                revision = record.revision,
                 "the package is the current revision, which starts as its apply fixed it"
             );
-            self.revisions.started(stored.record.revision);
-            return match Box::pin(self.bring(&stored.package, stored.record.revision, join)).await?
-            {
+            self.revisions.started(record.revision);
+            return match Box::pin(self.bring(serving, record.revision, join)).await? {
                 Some(brought) => self.serve(brought, None).await,
                 None => Ok(()),
             };
         }
 
-        let previous = stored.as_ref().map(|stored| &stored.package);
+        let previous = stored.as_ref().map(|(previous, _)| previous);
         let changes =
             proto::reload::changes(previous.map(|previous| &previous.config), &package.config);
         let number = self
@@ -578,15 +577,15 @@ impl Node {
                     began.elapsed().as_secs_f64(),
                 )?;
                 self.observe_revision(number);
-                let Some(stored) = stored else {
+                let Some((serving, record)) = stored else {
                     return Err(error);
                 };
                 warn!(
-                    revision = stored.record.revision,
+                    revision = record.revision,
                     "the package did not come up ({error:#}); the current revision starts"
                 );
-                self.revisions.started(stored.record.revision);
-                match Box::pin(self.bring(&stored.package, stored.record.revision, None)).await? {
+                self.revisions.started(record.revision);
+                match Box::pin(self.bring(&serving, record.revision, None)).await? {
                     Some(brought) => self.serve(brought, None).await,
                     None => Ok(()),
                 }
@@ -610,7 +609,7 @@ impl Node {
         package: &Package,
         revision: u64,
         join: Option<(::service::Listener, ::service::Endpoint)>,
-    ) -> Result<Option<Brought>> {
+    ) -> Result<Option<Deployment>> {
         let config = package.config.clone();
         let stated = package.stated.clone();
         let name = config.served_model_name().to_owned();
@@ -652,7 +651,7 @@ impl Node {
         stated: Stated,
         revision: u64,
         join: Option<(::service::Listener, ::service::Endpoint)>,
-    ) -> Result<Option<Brought>> {
+    ) -> Result<Option<Deployment>> {
         let token = self.shutdown.clone();
         let identity = config.identity()?;
         let runtime =
@@ -717,7 +716,7 @@ impl Node {
             config.video_job_config.clone(),
             token.child_token(),
         ));
-        Ok(Some(Brought {
+        Ok(Some(Deployment {
             config,
             stated,
             leader,
@@ -746,7 +745,7 @@ impl Node {
     /// Serves the brought-up deployment until it ends: its routes take the node's requests and
     /// its readiness is the node's; an exec hands it to the process's next image. At its end it
     /// drains and comes down; the node then serves no deployment. A deployment handed over in
-    /// the middle of a change ends that change first ([`Brought::change`]). `routed` is told
+    /// the middle of a change ends that change first ([`Deployment::change`]). `routed` is told
     /// once the deployment's routes are the node's, before any of its work awaits.
     ///
     /// # Errors
@@ -754,10 +753,10 @@ impl Node {
     /// Fails when the deployment fails to come down.
     async fn serve(
         self: Arc<Self>,
-        brought: Brought,
+        brought: Deployment,
         routed: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<()> {
-        let Brought {
+        let Deployment {
             config,
             stated,
             leader,
@@ -913,17 +912,17 @@ impl Node {
         expected: Option<u64>,
         force: bool,
         submission: Option<&Submission>,
-    ) -> Result<Record, Refused> {
+    ) -> Result<Record, ChangeError> {
         let _turn = self.applying.lock().await;
         let routes = self.routes().ok_or_else(|| {
-            Refused::new(
+            ChangeError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the deployment does not serve: no change applies until it does",
             )
         })?;
-        let current = self.revisions.current().map_err(Refused::state)?;
+        let current = self.revisions.current().map_err(ChangeError::state)?;
         if expected.is_some_and(|expected| Some(expected) != current) {
-            return Err(Refused::new(
+            return Err(ChangeError::new(
                 StatusCode::PRECONDITION_FAILED,
                 format!(
                     "the deployment changed since revision {}: read it again",
@@ -934,25 +933,25 @@ impl Node {
         let stored = current
             .map(|number| self.revisions.load(number))
             .transpose()
-            .map_err(Refused::state)?;
+            .map_err(ChangeError::state)?;
         // The current package again changes nothing unless the serving engines run another
         // build than this daemon's image.
         let image = submission.and_then(Submission::other_image).cloned();
-        if let Some(stored) = &stored
-            && stored.package.same(&package)
+        if let Some((serving, record)) = &stored
+            && serving.same(&package)
             && image.is_none()
             && !routes.leader.runs_other_build()
         {
-            return Ok(stored.record.clone());
+            return Ok(record.clone());
         }
-        let previous = stored.as_ref().map(|stored| &stored.package);
+        let previous = stored.as_ref().map(|(previous, _)| previous);
         // The revision records what the change does to the deployment.
         let changes =
             proto::reload::changes(previous.map(|previous| &previous.config), &package.config);
         let number = self
             .revisions
             .begin(&package, submitter, previous, &changes, image.is_some())
-            .map_err(Refused::state)?;
+            .map_err(ChangeError::state)?;
         Box::pin(self.converge(&routes, number, package, force, submission, image)).await
     }
 
@@ -975,7 +974,7 @@ impl Node {
         force: bool,
         submission: Option<&Submission>,
         image: Option<PathBuf>,
-    ) -> Result<Record, Refused> {
+    ) -> Result<Record, ChangeError> {
         let began = Instant::now();
         // The update a change starts is numbered by its revision, which its `log` events of
         // source `update` are labelled by.
@@ -1007,7 +1006,7 @@ impl Node {
                     &package.config,
                     proto::reload::Effect::Daemon,
                 );
-                Ok(Applied::Daemon {
+                Ok(Convergence::Daemon {
                     config: Box::new(next),
                 })
             }
@@ -1025,12 +1024,12 @@ impl Node {
         };
         let held = submission.map(|submission| submission.held.clone());
         let ended = match applied {
-            Ok(Applied::Unchanged) => Ok(()),
-            Ok(Applied::InPlace) => match &held {
+            Ok(Convergence::Unchanged) => Ok(()),
+            Ok(Convergence::InPlace) => match &held {
                 Some(held) => Box::pin(self.hold(routes, &package, number, held)).await,
                 None => Ok(()),
             },
-            Ok(Applied::Update(_)) => {
+            Ok(Convergence::Update(_)) => {
                 // The update runs on by itself and commits at its trial's end, or rolls back;
                 // the end of the command that submitted it rolls it back.
                 loop {
@@ -1046,7 +1045,7 @@ impl Node {
                                     || "the update did not commit".to_owned(),
                                     |failure| format!("{}: {}", failure.kind, failure.reason),
                                 );
-                            break Err(Refused::new(StatusCode::CONFLICT, reason));
+                            break Err(ChangeError::new(StatusCode::CONFLICT, reason));
                         }
                         Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
                     }
@@ -1058,7 +1057,7 @@ impl Node {
                     };
                     tokio::select! {
                         changed = phases.changed() => if changed.is_err() {
-                            break Err(Refused::new(
+                            break Err(ChangeError::new(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "the updater ended before the update did",
                             ));
@@ -1068,14 +1067,14 @@ impl Node {
                                 proto::admin::FailureKind::Decision,
                                 INTERRUPTED.to_owned(),
                             ));
-                            break Err(Refused::new(StatusCode::CONFLICT, INTERRUPTED));
+                            break Err(ChangeError::new(StatusCode::CONFLICT, INTERRUPTED));
                         }
                     }
                 }
             }
             // The daemon's own options: the next image serves them and ends the change. An exec
             // that could not start leaves the deployment as it was.
-            Ok(Applied::Daemon { config }) => {
+            Ok(Convergence::Daemon { config }) => {
                 let image =
                     image.unwrap_or_else(|| PathBuf::from(crate::supervision::RUNNING_IMAGE));
                 let connection = submission
@@ -1119,13 +1118,13 @@ impl Node {
                 };
                 match executed {
                     Ok(never) => match never {},
-                    Err(error) => Err(Refused::new(
+                    Err(error) => Err(ChangeError::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("the daemon could not execute its next image: {error:#}"),
                     )),
                 }
             }
-            Err(error) => Err(Refused::new(
+            Err(error) => Err(ChangeError::new(
                 super::admin::update_status(&error),
                 format!("{:#}", anyhow::Error::from(error)),
             )),
@@ -1170,7 +1169,7 @@ impl Node {
                 seconds,
             ),
         };
-        recorded.map_err(Refused::state)?;
+        recorded.map_err(ChangeError::state)?;
         match &ended {
             Ok(()) => {
                 self.recorder.serve(number, leader.replicas().len());
@@ -1179,7 +1178,7 @@ impl Node {
             Err(_) => self.observe_revision(number),
         }
         ended?;
-        self.revisions.record(number).map_err(Refused::state)
+        self.revisions.record(number).map_err(ChangeError::state)
     }
 
     /// Holds options `package` took in place on trial while the command that submitted them
@@ -1192,18 +1191,18 @@ impl Node {
         package: &Package,
         number: u64,
         held: &CancellationToken,
-    ) -> Result<(), Refused> {
+    ) -> Result<(), ChangeError> {
         let trial = package.config.update_config.trial;
         tokio::select! {
             () = tokio::time::sleep(trial) => return Ok(()),
             () = held.cancelled() => {}
         }
-        let current = self.revisions.current().map_err(Refused::state)?;
+        let current = self.revisions.current().map_err(ChangeError::state)?;
         if let Some(current) = current {
-            let stored = self.revisions.load(current).map_err(Refused::state)?;
+            let (serving, _) = self.revisions.load(current).map_err(ChangeError::state)?;
             let restored = Box::pin(routes.leader.apply(
-                stored.package.config,
-                stored.package.stated,
+                serving.config,
+                serving.stated,
                 true,
                 number,
                 current,
@@ -1217,7 +1216,7 @@ impl Node {
                 );
             }
         }
-        Err(Refused::new(StatusCode::CONFLICT, INTERRUPTED))
+        Err(ChangeError::new(StatusCode::CONFLICT, INTERRUPTED))
     }
 
     /// The duplicates of the client listener, the admin socket and the command's socket, each
@@ -1276,7 +1275,7 @@ impl Node {
                 .ok()
         });
         let began = Instant::now();
-        let ended: Result<Record, Refused> = match refused {
+        let ended: Result<Record, ChangeError> = match refused {
             Some(reason) => {
                 let message = format!("the next image refused the deployment: {reason}");
                 let recorded = self
@@ -1287,9 +1286,9 @@ impl Node {
                         message.clone(),
                         began.elapsed().as_secs_f64(),
                     )
-                    .map_err(Refused::state);
+                    .map_err(ChangeError::state);
                 self.observe_revision(number);
-                recorded.and(Err(Refused::new(StatusCode::CONFLICT, message)))
+                recorded.and(Err(ChangeError::new(StatusCode::CONFLICT, message)))
             }
             None => {
                 let converged = self.converge_after_exec(number, force, command.as_ref());
@@ -1320,7 +1319,7 @@ impl Node {
             .current()
             .and_then(|current| current.context("the deployment has no current revision"))
             .and_then(|current| self.revisions.load(current));
-        let (Some(routes), Ok(current)) = (self.routes(), current) else {
+        let (Some(routes), Ok((current, _))) = (self.routes(), current) else {
             warn!("the previous image cannot be executed again: the deployment does not serve");
             return;
         };
@@ -1331,7 +1330,7 @@ impl Node {
         let executed = Box::pin(crate::exec::exec(
             &self,
             &routes,
-            Some(current.package.config),
+            Some(current.config),
             None,
             previous,
             None,
@@ -1351,9 +1350,9 @@ impl Node {
         number: u64,
         force: bool,
         command: Option<&super::command::Connection>,
-    ) -> Result<Record, Refused> {
+    ) -> Result<Record, ChangeError> {
         let routes = self.routes().ok_or_else(|| {
-            Refused::new(
+            ChangeError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the deployment does not serve",
             )
@@ -1371,13 +1370,13 @@ impl Node {
                     message.clone(),
                     began.elapsed().as_secs_f64(),
                 )
-                .map_err(Refused::state)?;
+                .map_err(ChangeError::state)?;
             self.observe_revision(number);
-            return Err(Refused::new(StatusCode::INTERNAL_SERVER_ERROR, message));
+            return Err(ChangeError::new(StatusCode::INTERNAL_SERVER_ERROR, message));
         }
         // The standby resolves its engine at the server of this image's settings.
         routes.leader.replicas()[0].start_standby();
-        let stored = self.revisions.load(number).map_err(Refused::state)?;
+        let (stored, _) = self.revisions.load(number).map_err(ChangeError::state)?;
         let held = command.map_or_else(CancellationToken::new, super::command::Connection::held);
         let submission = Submission {
             held: held.clone(),
@@ -1385,16 +1384,9 @@ impl Node {
             connection: None,
             executed: true,
         };
-        let trial = stored.package.config.update_config.trial;
-        let converged = Box::pin(self.converge(
-            &routes,
-            number,
-            stored.package,
-            force,
-            Some(&submission),
-            None,
-        ))
-        .await;
+        let trial = stored.config.update_config.trial;
+        let converged =
+            Box::pin(self.converge(&routes, number, stored, force, Some(&submission), None)).await;
         let record = converged?;
         // A change that needed no update of the engines is the exec alone: it is held on trial
         // while the command lives, as options taken in place are.
@@ -1405,9 +1397,9 @@ impl Node {
                     let seconds = began.elapsed().as_secs_f64();
                     self.revisions
                         .ended(number, Outcome::RolledBack, INTERRUPTED.to_owned(), seconds)
-                        .map_err(Refused::state)?;
+                        .map_err(ChangeError::state)?;
                     self.observe_revision(number);
-                    return Err(Refused::new(StatusCode::CONFLICT, INTERRUPTED));
+                    return Err(ChangeError::new(StatusCode::CONFLICT, INTERRUPTED));
                 }
             }
         }
@@ -1447,9 +1439,9 @@ impl Node {
                 .transpose()
         });
         let current = match stored {
-            Ok(Some(stored)) => Current {
-                revision: stored.record.revision,
-                package: stored.package,
+            Ok(Some((package, record))) => Current {
+                revision: record.revision,
+                package,
             },
             Ok(None) | Err(_) => {
                 if let Err(error) = &stored {
@@ -1516,12 +1508,11 @@ impl Node {
                 .map(|number| self.revisions.load(number))
                 .transpose()
                 .map_err(|error| format!("{error:#}"))?
-                .ok_or("the deployment has no revision to change")?;
-            let merged =
-                crate::controllers::merge(&output.input, &output.output, &stored.package.config)
-                    .map_err(|error| format!("the output does not merge: {error:#}"))?;
+                .ok_or("the deployment has no revision to change")?
+                .0;
+            let merged = crate::controllers::merge(&output.input, &output.output, &stored.config)
+                .map_err(|error| format!("the output does not merge: {error:#}"))?;
             let package = stored
-                .package
                 .with_config(merged)
                 .map_err(|error| format!("{error:#}"))?;
             // Refused by the validation a start runs, the output writes no revision.
@@ -1622,7 +1613,8 @@ async fn query(State(node): State<Arc<Node>>, request: Request) -> Response {
         let body = match axum::body::to_bytes(body, node.server.max_request_body).await {
             Ok(body) => body,
             Err(error) => {
-                return Refused::new(StatusCode::BAD_REQUEST, error.to_string()).into_response();
+                return ChangeError::new(StatusCode::BAD_REQUEST, error.to_string())
+                    .into_response();
             }
         };
         serde_urlencoded::from_bytes::<QueryParameters>(&body).map_err(|error| error.to_string())
@@ -1633,7 +1625,7 @@ async fn query(State(node): State<Arc<Node>>, request: Request) -> Response {
     let sql = match parameters {
         Ok(parameters) => parameters.q,
         Err(error) => {
-            return Refused::new(
+            return ChangeError::new(
                 StatusCode::BAD_REQUEST,
                 format!("`/admin/query` takes the statement as `q`: {error}"),
             )
@@ -1647,20 +1639,22 @@ async fn query(State(node): State<Arc<Node>>, request: Request) -> Response {
     match format {
         Format::Sse => match node.recorder.store().subscribe(&sql, after).await {
             Ok(stream) => (content, axum::body::Body::from_stream(stream)).into_response(),
-            Err(error) => Refused::new(StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+            Err(error) => {
+                ChangeError::new(StatusCode::BAD_REQUEST, error.to_string()).into_response()
+            }
         },
         Format::Json | Format::Ipc => {
             let encoded = match node.recorder.store().query(&sql).await {
                 Ok(rows) if format == Format::Json => rows.json(),
                 Ok(rows) => rows.ipc(),
                 Err(error) => {
-                    return Refused::new(StatusCode::BAD_REQUEST, error.to_string())
+                    return ChangeError::new(StatusCode::BAD_REQUEST, error.to_string())
                         .into_response();
                 }
             };
             match encoded {
                 Ok(bytes) => (content, bytes).into_response(),
-                Err(error) => Refused::state(anyhow::Error::new(error)).into_response(),
+                Err(error) => ChangeError::state(anyhow::Error::new(error)).into_response(),
             }
         }
     }
@@ -1669,7 +1663,7 @@ async fn query(State(node): State<Arc<Node>>, request: Request) -> Response {
 /// Serves the responses the process's previous image handed over: each connection writes the
 /// bytes the previous image did not write and goes on with the resumed body, through the
 /// deployment's client routes.
-fn adopt_streams(adopted: Vec<crate::exec::streams::Adopted>, server: &super::conn::Server) {
+fn adopt_streams(adopted: Vec<crate::exec::streams::Takeover>, server: &super::conn::Server) {
     for stream in adopted {
         let server = server.clone();
         tokio::spawn(async move {
@@ -1828,7 +1822,7 @@ mod tests {
             shutdown.child_token(),
         ));
         let recorder = leader.recorder().clone();
-        let brought = Brought {
+        let brought = Deployment {
             config: config.clone(),
             stated: package.stated.clone(),
             leader,

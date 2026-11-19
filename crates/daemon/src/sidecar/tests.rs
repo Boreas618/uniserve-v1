@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::openai::video_jobs::VideoJobs;
 use crate::http::Ready;
-use crate::http::node::{Brought, First, Start, run};
+use crate::http::node::{Deployment, First, Start, run};
 use crate::package::Package;
 use crate::package::revision::{KEPT, Revisions};
 
@@ -351,7 +351,7 @@ async fn node(
         shutdown.child_token(),
     ));
     let recorder = leader.recorder().clone();
-    let brought = Brought {
+    let brought = Deployment {
         config: config.clone(),
         stated: package.stated.clone(),
         leader,
