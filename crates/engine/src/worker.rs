@@ -970,6 +970,25 @@ impl Worker {
         })
     }
 
+    /// Those of `shapes` a batch may be formed against on this worker: the shapes every runner of
+    /// it serves ([`Runner::serves`]), each the deployment's runner returned from its warm-up. A
+    /// work thread's call, never the control thread's.
+    ///
+    /// # Errors
+    ///
+    /// The close of the queue.
+    pub(crate) fn served(
+        &self,
+        shapes: Vec<crate::batch::Shape>,
+    ) -> Result<Vec<crate::batch::Shape>> {
+        self.call("reading the shapes the runners serve", move |runners| {
+            Ok(shapes
+                .into_iter()
+                .filter(|shape| runners.iter().all(|runner| runner.serves(shape)))
+                .collect())
+        })
+    }
+
     /// Runs `operation` as a control operation ([`Worker::control`]), waits for it and returns
     /// its value. A work thread's call, never the control thread's.
     ///

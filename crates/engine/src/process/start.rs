@@ -77,7 +77,7 @@ use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::ranks::{
     Backing, FIRST_GENERATION, LoadedRank, Meeting, Place, Resolve, Resolved, bind, capacities,
-    group_numbers, keep_warm_slots, kept_regions, layout, load_ranks, open_ranks, spawn,
+    group_numbers, keep_warm_slots, kept_regions, layout, load_ranks, open_ranks, served, spawn,
 };
 use super::{epoch, operations};
 use crate::executor::{Executor, Shadow, WorkerExecutor};
@@ -324,6 +324,15 @@ impl Engine {
             // Scheduler `index` of replica `launch.replica` is the deployment's scheduler
             // `replica + index` (`EngineArgs::replica`).
             scheduler.number(launch.replica + u32::try_from(index).unwrap_or(u32::MAX));
+            // A text deployment's scheduler asks its model what each request computes next.
+            if capacities
+                .iter()
+                .all(|(_, capacity)| capacity.pipeline.is_none())
+            {
+                scheduler
+                    .serve_model(Path::new(&config.model.model))
+                    .with_context(|| format!("opening scheduler {index}'s model"))?;
+            }
             features |= scheduler.limits().features;
             max_running_requests = max_running_requests.min(scheduler.max_running_requests());
 
@@ -711,7 +720,8 @@ pub(crate) fn start(
     };
 
     let peers = binding.served_by_peers()?;
-    let capacities = capacities(&ranks, &open, (&peers, stated_by_peers))?;
+    let mut capacities = capacities(&ranks, &open, (&peers, stated_by_peers))?;
+    served(&mut capacities, (&ranks, &workers), &open)?;
 
     // The session's regions of each media group serve the slots it kept, as every rank of it
     // states them; the schedulers resize them so once the engine is promoted.
@@ -918,7 +928,8 @@ fn start_peer(
         Counters::start(&streams, true)
     };
 
-    let capacities = capacities(&ranks, &open, (&[], Vec::new()))?;
+    let mut capacities = capacities(&ranks, &open, (&[], Vec::new()))?;
+    served(&mut capacities, (&ranks, &workers), &open)?;
     let binding = weight_binding(launch, model_runner, &ranks, &workers, Vec::new())?;
     drop(ranks);
 

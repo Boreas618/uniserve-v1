@@ -654,6 +654,7 @@ impl PackageDenoiser {
             extra,
             generated: u64::from(steps.0),
             pending: u64::from(steps.1),
+            ..Record::default()
         }
     }
 }

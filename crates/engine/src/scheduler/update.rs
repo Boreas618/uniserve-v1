@@ -166,6 +166,7 @@ impl Scheduler {
             }
         };
         self.count_batch(&batch, &output);
+        self.measure_step(&batch, &output);
         self.close_run(&batch, &output);
 
         let mut faulted = Vec::new();

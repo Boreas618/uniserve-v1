@@ -236,6 +236,15 @@ pub trait Runner: Forward {
     /// The phases this runner serves, as the scheduler names them in a batch.
     fn phases(&self) -> &[Phase];
 
+    /// Whether a batch may be formed against `shape`, one of the shapes the runner states: a
+    /// shape the deployment's runner serves, which its `warm_up` returned
+    /// (`uniserve::runner::Runner::warm_up`). Every shape, by default, for a runner whose shapes
+    /// are the base's alone.
+    fn serves(&self, shape: &crate::batch::Shape) -> bool {
+        let _ = shape;
+        true
+    }
+
     /// The collective groups this runner communicates over, whose communicators its worker
     /// destroys once the runner, its capture instances and the graphs they captured are gone
     /// ([`Worker`](crate::worker::Worker)): its graphs' groups ([`Graphs::groups`]) by default.

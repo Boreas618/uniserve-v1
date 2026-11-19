@@ -1,8 +1,9 @@
 //! The schedule a scheduler calls (`specs/design.md` §4.4, `engine::scheduler::package`): the
 //! deployment's module covers the built-in one at `"schedule"`, a switch serves a generation's
-//! module from the next step and a rollback the one it replaced, and a schedule that traps or
-//! returns a value the interface refuses is the package's fault: the scheduler serves the kept or
-//! a fresh instance, and a fresh instance that faults again before it decides a step fails it.
+//! module from the next step and a rollback the one it replaced, and a schedule that traps is the
+//! package's fault: the scheduler serves the kept or a fresh instance, and a fresh instance that
+//! faults again before it decides a step fails it. A value the interface refuses is counted and
+//! forms nothing; on trial the kept schedule serves again.
 //!
 //! The deployment's module is `tests/deployment` (`Ranked`): requests by priority, faulting on
 //! the priorities its cases name.
@@ -143,20 +144,26 @@ fn a_trap_of_a_switched_schedule_serves_the_kept_one() {
     assert_eq!(rollback(&mut harness), Ok(()));
 }
 
-/// A value the interface refuses is the package's fault: with nothing kept a fresh instance of
-/// the serving module serves, and when that instance faults again before it decided a step the
-/// scheduler fails, naming the fault.
+/// A value the interface refuses forms nothing of the step it was returned for and leaves the
+/// serving instance whole: outside a trial it is counted (`schedule_refusals`) and the serving
+/// schedule is asked again at the next step, so a schedule that keeps returning it serves nothing
+/// and the scheduler keeps running, rolling nothing back.
 #[test]
-fn an_illegal_value_from_a_fresh_instance_again_fails_the_scheduler() {
+fn an_illegal_value_is_refused_and_the_serving_schedule_is_asked_again() {
     let mut harness = Deployment::tokens().schedule(ranked()).build();
     let mut excess = token(1, 6, 3);
     excess.priority = EXCESS;
-    harness.submit(excess);
-    harness.run_until(20, |harness| harness.failure().is_some());
+    let id = harness.submit(excess);
+    for _ in 0..20 {
+        harness.step();
+    }
 
-    let faults = rolled_back(&harness);
-    assert_eq!(faults.len(), 1, "{faults:?}");
-    assert!(faults[0].contains("7 tokens of request 1"), "{faults:?}");
-    let failure = harness.failure().expect("the scheduler fails");
-    assert!(failure.contains("the schedule faulted"), "{failure}");
+    // Each report counts the refusals of its interval.
+    harness.next_report();
+    let reports = harness.reports().into_iter();
+    let refused: u64 = reports.map(|report| report.schedule_refusals).sum();
+    assert!(refused > 1, "{refused} refusals");
+    assert!(rolled_back(&harness).is_empty());
+    assert_eq!(harness.failure(), None);
+    assert!(harness.tokens(id).is_empty());
 }

@@ -340,11 +340,24 @@ pub(crate) struct Record {
     pub(crate) extra: HashMap<String, String>,
     pub(crate) generated: u64,
     pub(crate) pending: u64,
+    pub(crate) prompt: u64,
 }
 
 /// The fields of a request record a package reads by number (`uniserve::base::RequestField`).
 const GENERATED: u32 = 3;
 const PENDING: u32 = 4;
+const PROMPT: u32 = 5;
+
+/// The field `field` of `record`, as a package reads it; zero for a field the record does not
+/// hold, or for no record.
+fn record_field(record: Option<&Record>, field: u32) -> u64 {
+    match field {
+        GENERATED => record.map_or(0, |record| record.generated),
+        PENDING => record.map_or(0, |record| record.pending),
+        PROMPT => record.map_or(0, |record| record.prompt),
+        _ => 0,
+    }
+}
 
 // SAFETY: the raw pointers are set only for the duration of one call made on the thread that
 // lent them (`lend_loader`, `lend_step`) and cleared when it returns (`end_lending`); between
@@ -2203,12 +2216,7 @@ impl Host for TensorHost {
     }
 
     fn request_field(&mut self, request: u64, field: u32) -> u64 {
-        let record = self.requests.get(request as usize);
-        match field {
-            GENERATED => record.map_or(0, |record| record.generated),
-            PENDING => record.map_or(0, |record| record.pending),
-            _ => 0,
-        }
+        record_field(self.requests.get(request as usize), field)
     }
 
     fn request_extra(&mut self, request: u64, name: &str) -> Option<String> {
@@ -2815,6 +2823,9 @@ pub(crate) struct ShapeHost {
     /// The contexts lent to the forward in progress: the handle of the half a package writes
     /// each through, and its name.
     contexts: Vec<(u32, String)>,
+    /// The record of the request whose `next` is asked ([`crate::package::Next`]), which the
+    /// call's view names as request 0.
+    pub(crate) record: Option<Record>,
 }
 
 impl ShapeHost {
@@ -2840,6 +2851,7 @@ impl ShapeHost {
             stacked: HashSet::new(),
             order: ExpertOrder::new(),
             contexts: Vec::new(),
+            record: None,
         }
     }
 
@@ -3120,6 +3132,20 @@ fn broadcast(left: &[usize], right: &[usize]) -> Result<Vec<usize>, String> {
 impl Host for ShapeHost {
     fn checkpoint_file(&mut self, _checkpoint: u32, name: &str) -> Result<Vec<u8>, String> {
         checkpoint_file(self.checkpoint.root(), name)
+    }
+
+    fn request_field(&mut self, request: u64, field: u32) -> u64 {
+        let record = self.record.as_ref().filter(|_| request == 0);
+        record_field(record, field)
+    }
+
+    fn request_extra(&mut self, request: u64, name: &str) -> Option<String> {
+        self.record
+            .as_ref()
+            .filter(|_| request == 0)?
+            .extra
+            .get(name)
+            .cloned()
     }
 
     fn checkpoint_tensor(

@@ -758,6 +758,9 @@ message SchedulerStats {
   // state, and the part of them their admissions found no block for.
   uint64 resumed_tokens = 33;
   uint64 recomputed_tokens = 34;
+  // The values the deployment's schedule returned in the interval that the
+  // interface refused (`specs/design.md` §4.4).
+  uint64 schedule_refusals = 35;
 }
 
 // One value a probe wrote: a counter's increase, a gauge's reading or a

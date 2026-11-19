@@ -411,6 +411,14 @@ pub struct Scheduler {
 
     /// The schedule every step calls (`package`).
     schedule: Schedule,
+    /// The step time measured at each shape the groups' runners serve, in microseconds: the
+    /// device time of the batches of that shape, smoothed over the last few
+    /// ([`Scheduler::measure_step`]); a schedule reads it in its budget's buckets.
+    step_times: HashMap<(String, u32, u32), u64>,
+    /// What the model said each request computes next (`Model::next`), with how far the request
+    /// had come when it was asked ([`Request::computed`]); a request is asked again once it came
+    /// further. Empty for a scheduler that asks no model ([`Scheduler::serve_model`]).
+    next: HashMap<RequestId, (request::Progress, Option<uniserve::model::Call>)>,
     executor: Box<dyn Executor>,
     output: Sender<Output>,
     /// While `update` applies a batch's output, the events it has produced, which leave together
@@ -600,6 +608,8 @@ impl Scheduler {
             unmapped: HashMap::new(),
             released: vec![false; layout.regions.len()],
             schedule,
+            step_times: HashMap::new(),
+            next: HashMap::new(),
             executor,
             output,
             outbox: None,

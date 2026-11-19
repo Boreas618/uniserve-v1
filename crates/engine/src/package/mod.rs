@@ -61,6 +61,7 @@ const MODEL: &str = "Model";
 /// The methods of the interface `Model` in their declaration order (`uniserve::register`).
 const OPEN: u32 = 0;
 const STATE: u32 = 1;
+const NEXT: u32 = 2;
 const FORWARD: u32 = 3;
 
 /// The requests a causal step lends its model's forward: none, its rows being in its tensors.
@@ -180,6 +181,88 @@ impl<H: Host> Implementation<H> {
             Self::Module(instance) => instance.ended(),
             Self::Builtin(_) => None,
         }
+    }
+}
+
+/// A model as the scheduler's thread asks it what each request computes next (`Model::next`,
+/// `specs/design.md` §4.3 step 2): the model registered for the checkpoint's architecture, the
+/// module's or a built-in package's, opened over the checkpoint's extents alone, so the thread
+/// holds no weight.
+pub(crate) struct Next {
+    instance: Implementation<ShapeHost>,
+    architecture: String,
+    /// The opened model's handle in the instance.
+    model: u64,
+}
+
+impl std::fmt::Debug for Next {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Next")
+            .field("architecture", &self.architecture)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a model's `next` reads of a request: its prompt's tokens, the tokens it generated and
+/// those the base has not computed yet (the rest of the prompt, or the token just sampled and
+/// the drafts that follow it), and the fields its client sent.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Waiting {
+    pub(crate) prompt: u32,
+    pub(crate) generated: u32,
+    pub(crate) uncomputed: u32,
+    pub(crate) extra: HashMap<String, String>,
+}
+
+impl Next {
+    /// The model `module` registers for the architecture of the checkpoint at `checkpoint`, or the
+    /// built-in package's for it, opened over the checkpoint's extents; `None` when neither
+    /// registers a model for it.
+    ///
+    /// # Errors
+    ///
+    /// A checkpoint whose headers do not read, a module whose instance fails, or an `open` that
+    /// fails.
+    pub(crate) fn open(module: Option<&Module>, checkpoint: &Path) -> nn::Result<Option<Self>> {
+        let opened = Arc::new(nn::Checkpoint::open(checkpoint)?);
+        let architecture = architecture(&opened)?;
+        let host = || ShapeHost::new(Arc::clone(&opened));
+        let Some(mut instance) = Implementation::of(module, &architecture, host)? else {
+            return Ok(None);
+        };
+
+        let model = instance
+            .call::<_, u64>(&architecture, OPEN, &(1u32, WHOLE))
+            .map_err(refused)?;
+        Ok(Some(Self {
+            instance,
+            architecture,
+            model,
+        }))
+    }
+
+    /// What the request `waiting` states computes next: the function and the tokens that wait
+    /// for it; `None` when the model ends the request.
+    ///
+    /// # Errors
+    ///
+    /// A `next` that traps or fails.
+    pub(crate) fn next(&mut self, waiting: Waiting) -> nn::Result<Option<uniserve::model::Call>> {
+        self.instance.host_mut().record = Some(Record {
+            extra: waiting.extra,
+            generated: u64::from(waiting.generated),
+            pending: u64::from(waiting.uncomputed),
+            prompt: u64::from(waiting.prompt),
+        });
+        // The view names the record as request 0 of the call.
+        let view = Request::new(RequestId(0), None);
+        let call = self
+            .instance
+            .call(&self.architecture, NEXT, &(self.model, view));
+        self.instance.host_mut().record = None;
+
+        call.map_err(refused)
     }
 }
 
