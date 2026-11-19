@@ -1,8 +1,8 @@
-# The targets the Build Server compiles modules for, by their names in the
-# module store, with the hardware facts of each one's architecture.
+# The targets the compile cache compiles modules for, by their names in its
+# keys, with the hardware facts of each one's architecture.
 #
-# This is the one description of those facts. The Build Server reads it when it
-# is compiled (`crates/build-server/src/target.rs`) to know the targets it may
+# This is the one description of those facts. The compile cache reads it when it
+# is compiled (`crates/compile/src/target.rs`) to know the targets it may
 # build for and the target a device of a compute capability is built for, and
 # hands a target's facts to every compilation in its request
 # (`uniserve_compile.request.Target`), so a package states what it

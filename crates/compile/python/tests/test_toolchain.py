@@ -1,7 +1,7 @@
-"""The toolchain description the Build Server reads once when it starts.
+"""The toolchain description the compile cache reads once per process.
 
-The Build Server runs ``uniserve-compile toolchain --json`` and parses
-the object it prints (``Report`` in ``crates/build-server/src/toolchain.rs``),
+The compile cache runs ``uniserve-compile toolchain --json`` and parses
+the object it prints (``Toolchain`` in ``crates/compile/src/environment.rs``),
 then hands the same object back to every compilation in its request; these
 tests state that contract from the program's side.
 """
@@ -16,7 +16,7 @@ import sys
 
 from uniserve_compile.toolchain import Toolchain
 
-#: The fields the Build Server's `Report` reads, each exactly once.
+#: The fields the compile cache's `Toolchain` reads, each exactly once.
 FIELDS = {
     "interpreter",
     "driver",
@@ -31,7 +31,7 @@ FIELDS = {
 
 
 def described() -> dict:
-    """The description the program prints, as the Build Server runs it."""
+    """The description the program prints, as the compile cache runs it."""
     printed = subprocess.run(
         [sys.executable, "-m", "uniserve_compile", "toolchain", "--json"],
         capture_output=True,
