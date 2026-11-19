@@ -484,15 +484,14 @@ impl Leader {
             }
         });
         for replica in self.replicas() {
-            replica.follow(
-                Arc::clone(&self.updates),
-                number,
-                options.clone(),
-                crate::leader::Following::Generation {
-                    config: Box::new(next.config.clone()),
-                    modules: next.modules.clone(),
-                },
-            );
+            let (follower, updater) = (Arc::clone(&replica), Arc::clone(&self.updates));
+            let (config, modules, kept) =
+                (next.config.clone(), next.modules.clone(), options.clone());
+            replica.follow(options, async move {
+                follower
+                    .follow_generation(&updater, number, &kept, config, modules)
+                    .await;
+            });
         }
         Ok(Applied::Update(Box::new(report)))
     }
@@ -733,20 +732,25 @@ impl Leader {
             options.trial,
         );
         let report = self.updates.apply(update)?;
-        replicas[0].follow(
+        let epoch_target = crate::leader::EpochTarget {
+            control: Arc::clone(control),
+            targets,
+            moved,
+            config: Box::new(target.clone()),
+            epoch: target_epoch,
+            keep: options.in_flight == InFlight::Keep,
+            processing: reprocesses.then(|| Box::new(prepared)),
+        };
+        let (follower, updater, kept) = (
+            Arc::clone(&replicas[0]),
             Arc::clone(&self.updates),
-            number,
             options.clone(),
-            crate::leader::Following::Epoch(crate::leader::EpochTarget {
-                control: Arc::clone(control),
-                targets,
-                moved,
-                config: Box::new(target.clone()),
-                epoch: target_epoch,
-                keep: options.in_flight == InFlight::Keep,
-                processing: reprocesses.then(|| Box::new(prepared)),
-            }),
         );
+        replicas[0].follow(options, async move {
+            // The epoch form's follower holds both epochs' launch arguments and configurations
+            // across its whole wait.
+            Box::pin(follower.follow_epoch(&updater, number, &kept, epoch_target)).await;
+        });
         Ok(Applied::Update(Box::new(report)))
     }
 

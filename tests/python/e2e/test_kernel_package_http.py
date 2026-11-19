@@ -145,7 +145,7 @@ def deployment() -> dict[str, Any]:
     }
 
 
-def add_kernels(server: Server, repository: Path, main: str) -> admin.Applied:
+def add_kernels(server: Server, repository: Path, main: str) -> admin.Result:
     """Run the deployment's command again with the kernel package among its
     dependencies and `main` as its registration, every option unchanged.
     """  # noqa: D205

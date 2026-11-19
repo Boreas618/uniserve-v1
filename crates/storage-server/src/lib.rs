@@ -72,7 +72,7 @@ use ::storage::protocol::{
 };
 pub use child::{Children, Program};
 pub use error::Error;
-pub use exec::{Frozen, Pending, Resumed};
+pub use exec::Handoff;
 use kv_storage::{KvStorage, Task};
 pub use serve::{Control, Rendering, Storage, list};
 use service::Connection;
@@ -259,9 +259,9 @@ pub struct Server {
     /// The executable the server runs its children from; `None` for a server that runs
     /// none.
     program: Option<Program>,
-    /// An exec of the process under way, which passes the server on once nothing is in
-    /// flight ([`exec`]).
-    exec: Option<exec::Pending>,
+    /// An exec of the process under way, with the settings the server serves with after it,
+    /// which passes the server on once nothing is in flight ([`exec`]).
+    exec: Option<::storage::Settings>,
     /// The sessions of engine epochs with the deployments' buffer pools,
     /// and the pools' thread.
     sessions: sessions::Sessions,
@@ -331,6 +331,24 @@ impl Server {
 
     /// The TCP endpoint other hosts reach the server at, as it is bound; `None` when it accepts
     /// local connections only.
+    /// The path the listening socket is bound to.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the socket's address cannot be read or names no path.
+    pub fn socket(&self) -> io::Result<std::path::PathBuf> {
+        self.listener
+            .local_addr()?
+            .as_pathname()
+            .map(std::path::Path::to_path_buf)
+            .ok_or_else(|| io::Error::other("the listening socket is bound to no path"))
+    }
+
+    /// What the server serves with.
+    pub fn settings(&self) -> &::storage::Settings {
+        &self.settings
+    }
+
     pub fn tcp_endpoint(&self) -> Option<service::Endpoint> {
         self.tcp
             .as_ref()
@@ -403,13 +421,13 @@ impl Server {
     }
 
     /// Serve until `control` asks the server to stop, or until an exec it asked for may pass
-    /// the server on: then returns the exec under way, which the caller completes
-    /// ([`Server::freeze`]). `control`'s wake descriptor wakes the loop when it asks either.
+    /// the server on: then returns the settings the exec under way serves with after it, with
+    /// which the caller completes it ([`Server::freeze`]). `control`'s wake descriptor wakes the loop when it asks either.
     ///
     /// # Errors
     ///
     /// Fails when the wait fails or the buffer pools' thread ended.
-    pub fn run(&mut self, control: &Control) -> io::Result<Option<exec::Pending>> {
+    pub fn run(&mut self, control: &Control) -> io::Result<Option<::storage::Settings>> {
         while !control.stopping() {
             if let Some(settings) = control.exec() {
                 self.begin_exec(settings);

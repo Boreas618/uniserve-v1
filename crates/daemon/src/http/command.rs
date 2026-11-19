@@ -13,7 +13,7 @@
 //!
 //! A change that takes the daemon's exec (`crate::exec`) keeps the socket and the command's
 //! connection open across it: the next image goes on reporting the change on the same
-//! connection ([`Following`]), and the command never notices the exec but by its phases.
+//! connection ([`Connection`]), and the command never notices the exec but by its phases.
 
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::PathBuf;
@@ -323,7 +323,7 @@ fn phase_name(phase: proto::admin::Phase) -> String {
 /// A command's connection the process's previous image handed over with the change it follows:
 /// this image reports the change's phases and its end on it, and the command's end before the
 /// change converged rolls the change back, as on the image it submitted the change to.
-pub(crate) struct Following {
+pub(crate) struct Connection {
     writer: Arc<tokio::sync::Mutex<tokio::net::unix::OwnedWriteHalf>>,
     /// Cancelled once the command's connection reads its end.
     held: CancellationToken,
@@ -331,7 +331,7 @@ pub(crate) struct Following {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-impl Following {
+impl Connection {
     /// Goes on with the command's connection at `descriptor`, reporting each phase `phases`
     /// states from now on.
     ///

@@ -30,7 +30,7 @@
 //! [`Decision::Adopt`] ends the connection without writing another byte, the
 //! next image owning the socket from then on. A connection between two
 //! requests once admissions closed hands its socket over with the bytes it
-//! read ahead ([`handoff::Idle`]), so every connection crosses an exec.
+//! read ahead (`handoff::Handoff::pause`), so every connection crosses an exec.
 //!
 //! While a request is served, the connection watches its client
 //! ([`Connection::closed`]): a client that closes or resets the connection
@@ -462,10 +462,7 @@ impl Connection {
     fn hand_over(self) -> anyhow::Result<()> {
         let descriptor = self.descriptor()?;
         let Self { state, buffer, .. } = self;
-        state.idle(handoff::Idle {
-            descriptor,
-            read_ahead: buffer.to_vec(),
-        });
+        state.idle((descriptor, buffer.to_vec()));
         Ok(())
     }
 
@@ -2416,14 +2413,14 @@ mod tests {
         )
         .await
         .expect("the connection crosses without an error");
-        let mut idle = paused.idle;
-        idle.extend(handoff.pause().await.idle);
+        let mut idle = paused.1;
+        idle.extend(handoff.pause().await.1);
         assert_eq!(idle.len(), 2, "both connections cross the exec");
 
         // The next image serves both connections from what they carried.
         for idle in idle {
             let server = server(app.clone());
-            tokio::spawn(async move { resume(idle.descriptor, idle.read_ahead, server).await });
+            tokio::spawn(async move { resume(idle.0, idle.1, server).await });
         }
         let (status, _) = client.read_head().await;
         assert_eq!(status, 200);
@@ -2601,7 +2598,7 @@ mod tests {
             .send(Bytes::from_static(b"data: a\n\n"))
             .unwrap();
 
-        let frozen = registry.pause().await.streams;
+        let frozen = registry.pause().await.0;
         assert_eq!(frozen.len(), 1, "the response in flight froze");
         let frozen = frozen.into_iter().next().expect("one frozen response");
         assert_eq!(frozen.request_id, "handoff-stream-1");
@@ -2636,7 +2633,7 @@ mod tests {
             .send(Bytes::from_static(b"data: a\n\n"))
             .unwrap();
 
-        let frozen = registry.pause().await.streams;
+        let frozen = registry.pause().await.0;
         assert_eq!(frozen.len(), 1);
         let frozen = frozen.into_iter().next().expect("one frozen response");
         // The next image's copy of the socket is this record's descriptor, and
@@ -2685,7 +2682,7 @@ mod tests {
             .send(Bytes::from_static(b"data: a\n\n"))
             .unwrap();
 
-        let frozen = registry.pause().await.streams;
+        let frozen = registry.pause().await.0;
         let frozen = frozen.into_iter().next().expect("one frozen response");
         // The descriptor the next image writes on is the same socket the
         // previous's connection holds.
@@ -2787,7 +2784,7 @@ mod tests {
             handing.client.fill().await;
         }
 
-        let frozen = registry.pause().await.streams;
+        let frozen = registry.pause().await.0;
         assert!(
             frozen.is_empty(),
             "a response that cannot be frozen is not handed over"
@@ -2832,7 +2829,7 @@ mod tests {
             assert!(handing.client.fill().await > 0, "the body's first bytes");
         }
 
-        let frozen = registry.pause().await.streams;
+        let frozen = registry.pause().await.0;
         assert_eq!(frozen.len(), 1, "the response in flight froze");
         let frozen = frozen.into_iter().next().expect("one frozen response");
         let http = frozen.state.http.as_ref().expect("the HTTP framing");

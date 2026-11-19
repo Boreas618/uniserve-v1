@@ -367,7 +367,10 @@ async fn node(
         idle: Vec::new(),
         daemon: None,
         token: shutdown.clone(),
-        then: None,
+        change: None,
+        refused: None,
+        commanded: None,
+        previous: None,
     };
     let start = Start {
         options: config,

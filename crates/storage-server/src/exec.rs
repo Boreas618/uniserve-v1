@@ -10,7 +10,7 @@
 //! while the tasks end; an engine's requests wait in its queue pairs meanwhile. Once nothing is
 //! in flight (no request waits, no shoot-down runs, neither the connector nor the Transfer
 //! Server runs a task, the buffer pools have no task outstanding, and every reply was written),
-//! the server stops both children and writes its state ([`Frozen`]): the listening sockets and
+//! the server stops both children and writes its state ([`Handoff`]): the listening sockets and
 //! their lock, the socket's path and the settings it serves with next, each client's connection
 //! and pidfd, each storage's descriptor and each queue pair's memfd and doorbells. The buffer
 //! pools travel as images, with the sessions, the parts of the host regions and where the units
@@ -35,6 +35,7 @@ use std::sync::Arc;
 use ::storage::protocol::{Access, Claim, Key, Location, Role, Scope, StorageRecord, VERSIONS};
 use ::storage::runtime;
 use serde::{Deserialize, Serialize};
+use service::host::SocketLock;
 use service::{Connection, Handed};
 
 use crate::buffer_pool::FORMATS;
@@ -46,33 +47,16 @@ use crate::transfers::Transfers;
 use crate::{ClientId, Deployment, Holder, Server, StorageEntry, TensorEntry};
 use ::storage::protocol::Retainer;
 
-/// An exec under way: the server passes itself on once nothing is in flight.
-pub struct Pending {
-    /// The settings the server serves with after the exec: the owner's, or this server's.
-    settings: ::storage::Settings,
-    /// Whether the exec is agreed on, as the device storage model's restart is once its
-    /// successor answered: at once, since the next image states its refusal by executing the
-    /// image the process ran before.
-    agreed: bool,
-}
-
-impl Pending {
-    /// Whether the exec is agreed on.
-    pub(crate) fn agreed(&self) -> bool {
-        self.agreed
-    }
-}
-
 /// The server's state as it crosses an exec, its descriptors travelling apart
-/// ([`Frozen::descriptors`], in the order [`Handoff`] names them).
-pub struct Frozen {
+/// ([`Handoff::descriptors`], in the order [`State`] names them).
+pub struct Handoff {
     /// The encoded [`Image`].
     pub state: Vec<u8>,
     /// Every descriptor the state names, in its order.
     pub descriptors: Vec<OwnedFd>,
 }
 
-impl Frozen {
+impl Handoff {
     /// Whether this build goes on with the server state `state` states: it speaks every version
     /// the state's connections and sessions agreed on and reads its pools' image; the reason it
     /// does not otherwise. Reads the state alone, changing nothing.
@@ -97,15 +81,15 @@ struct Image {
     runtime: Vec<u32>,
     /// The format of the buffer pools' images.
     format: u32,
-    handoff: Handoff,
+    handoff: State,
 }
 
 /// A server's state, its descriptors travelling apart: first the listener
 /// and its lock, then the TCP listener when there is one, then every pidfd
-/// of [`Handoff::pidfds`], every client's connection, every storage's
+/// of [`State::pidfds`], every client's connection, every storage's
 /// storage and every queue pair's memfd and doorbells.
 #[derive(Debug, Serialize, Deserialize)]
-struct Handoff {
+struct State {
     /// The path the listening socket is bound to.
     socket: PathBuf,
     /// What the server serves with.
@@ -244,17 +228,6 @@ impl Pidfds {
     }
 }
 
-/// A server that goes on after an exec, with what it serves on and with.
-pub struct Resumed {
-    pub server: Server,
-    /// The listening socket's lock, which the server holds from now on.
-    pub lock: OwnedFd,
-    /// The path the listening socket is bound to.
-    pub socket: PathBuf,
-    /// What the server serves with.
-    pub settings: ::storage::Settings,
-}
-
 impl Server {
     /// Starts the exec the process's owner asked for: the buffer pools start no work from now
     /// on, and their tasks end; the server passes itself on with `settings`, or its own when
@@ -268,19 +241,16 @@ impl Server {
         // agreement, which an exec's next image gives by reading the state.
         let settings = settings.unwrap_or_else(|| self.settings.clone());
         self.sessions.thread.send(|pools| pools.freeze());
-        self.exec = Some(Pending {
-            settings,
-            agreed: false,
-        });
+        // The exec is agreed on as soon as it is asked, as the model's restart is once its
+        // successor answered: the next image states a refusal by executing the image the process
+        // ran before.
+        self.exec = Some(settings);
         self.traced(|_| {
             serde_json::json!({
                 "kind": "request", "client": "exec", "role": "other", "request": "restart",
                 "outcome": "ok",
             })
         });
-        if let Some(pending) = &mut self.exec {
-            pending.agreed = true;
-        }
         self.traced(|_| serde_json::json!({ "kind": "restart_agreed" }));
         tracing::info!(
             "the storage server passes itself on to the next image once nothing is in flight"
@@ -344,7 +314,7 @@ impl Server {
     ///
     /// Fails when a descriptor cannot be duplicated or the state cannot be encoded; the
     /// server's state is gone either way.
-    pub fn freeze(mut self, pending: Pending, lock: OwnedFd) -> io::Result<Frozen> {
+    pub fn freeze(mut self, settings: ::storage::Settings, lock: OwnedFd) -> io::Result<Handoff> {
         self.traced(|_| serde_json::json!({ "kind": "handover", "successor": std::process::id() }));
         // The next image starts a connector and a Transfer Server of its own; the channels of
         // these end with them.
@@ -357,12 +327,7 @@ impl Server {
         let clients = &self.clients;
         self.quotas.keep_clients(|id| clients.contains_key(&id));
         let (protocol, runtime) = self.versions_in_use();
-        let socket = self
-            .listener
-            .local_addr()?
-            .as_pathname()
-            .map(std::path::Path::to_path_buf)
-            .ok_or_else(|| io::Error::other("the listening socket is bound to no path"))?;
+        let socket = self.socket()?;
         let mut pidfds = Pidfds::default();
         let mut clients = Vec::with_capacity(self.clients.len());
         let mut client_descriptors = Vec::with_capacity(self.clients.len());
@@ -441,7 +406,7 @@ impl Server {
         let tcp = self
             .tcp
             .take()
-            .filter(|_| pending.settings.server.tcp == self.settings.server.tcp);
+            .filter(|_| settings.server.tcp == self.settings.server.tcp);
         let mut descriptors: Vec<OwnedFd> = vec![OwnedFd::from(self.listener.try_clone()?), lock];
         if let Some((listener, _)) = &tcp {
             descriptors.push(OwnedFd::from(listener.try_clone()?));
@@ -452,9 +417,9 @@ impl Server {
         descriptors.extend(client_descriptors);
         descriptors.extend(storage_descriptors);
         descriptors.extend(queue_descriptors);
-        let handoff = Handoff {
+        let handoff = State {
             socket,
-            settings: pending.settings.clone(),
+            settings: settings.clone(),
             tcp: tcp.map(|(_, address)| address),
             pidfds: pidfds.descriptors.len(),
             clients,
@@ -482,30 +447,30 @@ impl Server {
             format: FORMATS.newest(),
             handoff,
         };
-        Ok(Frozen {
+        Ok(Handoff {
             state: ::storage::protocol::encode(&image)?,
             descriptors,
         })
     }
 
-    /// Goes on with the server `frozen` states, running its children from `program` with the
-    /// settings the state names.
+    /// Goes on with the server `handoff` states, running its children from `program` with the
+    /// settings the state names, holding the listening socket's lock the state carries.
     ///
     /// # Errors
     ///
     /// Fails when this build does not speak a version the state was written in, naming it, or
     /// the state does not read; the descriptors close with the error.
-    pub fn thaw(frozen: Frozen, program: Option<Program>) -> io::Result<Resumed> {
-        let image: Image = ::storage::protocol::decode(&frozen.state)?;
+    pub fn thaw(handoff: Handoff, program: Option<Program>) -> io::Result<(Self, SocketLock)> {
+        let image: Image = ::storage::protocol::decode(&handoff.state)?;
         speaks(&image.protocol, &image.runtime, image.format).map_err(io::Error::other)?;
-        Self::rebuild(image.handoff, frozen.descriptors, program)
+        Self::rebuild(image.handoff, handoff.descriptors, program)
     }
 
     fn rebuild(
-        handoff: Handoff,
+        handoff: State,
         descriptors: Vec<OwnedFd>,
         program: Option<Program>,
-    ) -> io::Result<Resumed> {
+    ) -> io::Result<(Self, SocketLock)> {
         let mut descriptors = descriptors.into_iter();
         let mut next = || {
             descriptors.next().ok_or_else(|| {
@@ -700,12 +665,7 @@ impl Server {
             tensors = server.tensors.len(),
             "the storage server goes on after the exec"
         );
-        Ok(Resumed {
-            server,
-            lock,
-            socket: handoff.socket,
-            settings: handoff.settings,
-        })
+        Ok((server, SocketLock::resume(lock, handoff.socket)))
     }
 }
 
@@ -726,10 +686,10 @@ mod tests {
     fn running(
         mut server: Server,
         control: Arc<Control>,
-    ) -> std::thread::JoinHandle<Option<(Server, Pending)>> {
+    ) -> std::thread::JoinHandle<Option<(Server, ::storage::Settings)>> {
         std::thread::spawn(move || {
-            let pending = server.run(&control).unwrap();
-            pending.map(|pending| (server, pending))
+            let settings = server.run(&control).unwrap();
+            settings.map(|settings| (server, settings))
         })
     }
 
@@ -871,7 +831,7 @@ mod tests {
         // reservation of a client the state does not carry, as the Transfer Server's that ends
         // with the exec, is not carried either.
         control.ask_exec(None);
-        let (mut server, pending) = thread.join().unwrap().unwrap();
+        let (mut server, settings) = thread.join().unwrap().unwrap();
         let child = server.next_client + 1;
         server.quotas.reserve(
             child,
@@ -881,12 +841,11 @@ mod tests {
             None,
             &[(Item::TransferContext, 200)],
         );
-        let frozen = server.freeze(pending, lock.hand_over()).unwrap();
-        let resumed = Server::thaw(frozen, None).unwrap();
-        assert_eq!(resumed.socket, path);
-        let _lock = service::host::SocketLock::resume(resumed.lock, path.clone());
+        let handoff = server.freeze(settings, lock.hand_over()).unwrap();
+        let (server, _lock) = Server::thaw(handoff, None).unwrap();
+        assert_eq!(server.socket().unwrap(), path);
         let control = Arc::new(Control::new().unwrap());
-        let thread = running(resumed.server, Arc::clone(&control));
+        let thread = running(server, Arc::clone(&control));
 
         // The same connections go on: the worker finds its tensor, the head
         // still holds the claim, and a new client reaches the socket.
@@ -1076,13 +1035,12 @@ mod tests {
 
         // The exec: the commit waits for batch 2 in the pool the state carries.
         control.ask_exec(None);
-        let (server, pending) = thread.join().unwrap().unwrap();
-        let frozen = server.freeze(pending, lock.hand_over()).unwrap();
-        let resumed = Server::thaw(frozen, None).unwrap();
-        assert_eq!(resumed.socket, path);
-        let _lock = service::host::SocketLock::resume(resumed.lock, path.clone());
+        let (server, settings) = thread.join().unwrap().unwrap();
+        let handoff = server.freeze(settings, lock.hand_over()).unwrap();
+        let (server, _lock) = Server::thaw(handoff, None).unwrap();
+        assert_eq!(server.socket().unwrap(), path);
         let control = Arc::new(Control::new().unwrap());
-        let thread = running(resumed.server, Arc::clone(&control));
+        let thread = running(server, Arc::clone(&control));
 
         // The workers complete batch 2 after the exec, and submit more.
         pair.register(completed).store(2, Ordering::Release);

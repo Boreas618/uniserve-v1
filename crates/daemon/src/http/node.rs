@@ -81,13 +81,13 @@ enum Serving {
 }
 
 /// A serving deployment: its client API's routes and what applies a change to it.
-struct Routes {
+pub(crate) struct Routes {
     client: Router,
-    leader: Arc<Leader>,
-    jobs: Arc<VideoJobs>,
+    pub(crate) leader: Arc<Leader>,
+    pub(crate) jobs: Arc<VideoJobs>,
     /// The daemon's service, which an exec hands over.
-    daemon: Arc<Mutex<Option<Daemon>>>,
-    stated: Stated,
+    pub(crate) daemon: Arc<Mutex<Option<Daemon>>>,
+    pub(crate) stated: Stated,
     /// The deployment's controllers, which the leader runs.
     controllers: Arc<Controllers>,
 }
@@ -112,13 +112,7 @@ pub(crate) struct Brought {
     /// The deployment's end: the node's stop.
     pub(crate) token: CancellationToken,
     /// The change the exec that handed the deployment over serves, which this image ends.
-    pub(crate) then: Option<Then>,
-}
-
-/// The change an exec serves, as the image that goes on after it ends it.
-pub(crate) struct Then {
-    /// Its revision, and whether its writer forced it.
-    pub(crate) then: crate::exec::Then,
+    pub(crate) change: Option<crate::exec::Change>,
     /// Why the image the exec executed refused the handoff, which this image, the one before it,
     /// went on after: the change ends rolled back.
     pub(crate) refused: Option<String>,
@@ -162,18 +156,22 @@ pub(crate) struct Start {
 /// The node's state.
 pub(crate) struct Node {
     server: ServerConfig,
-    deployment: String,
+    pub(crate) deployment: String,
     revisions: Arc<Revisions>,
     recorder: Recorder,
-    instance: PathBuf,
+    pub(crate) instance: PathBuf,
     ready: Mutex<Ready>,
     /// The connections and responses in flight an exec pauses and hands over, and the gate that
     /// admits requests until it does: the node's, since an exec hands the whole node over.
-    handoff: Arc<Handoff>,
+    pub(crate) handoff: Arc<Handoff>,
     /// The descriptors of the client listener, the admin socket and the command's socket, and
     /// what the next image needs of them, which an exec hands over; `None` once the node stopped
     /// accepting, so that no descriptor keeps a listener open past the node's end.
-    listeners: Mutex<Option<[HandedListener; 3]>>,
+    #[expect(
+        clippy::type_complexity,
+        reason = "each listener's handoff beside its descriptors, as an exec takes them"
+    )]
+    listeners: Mutex<Option<[(ListenerHandoff, Vec<OwnedFd>); 3]>>,
     /// Cancelled once the node ends: the node stops accepting connections.
     accepting: CancellationToken,
     /// Cancelled when the node ends.
@@ -209,9 +207,6 @@ impl Refused {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
     }
 }
-
-/// A listener's duplicate descriptors and what the next image of an exec needs of them.
-type HandedListener = (ListenerHandoff, Vec<OwnedFd>);
 
 /// What a run of `uniserve serve` submits beside its package: the trial lasts while its command
 /// lives, and the `uniserve` executable it runs, which is the slow path when it is not the
@@ -747,7 +742,10 @@ impl Node {
             idle: Vec::new(),
             daemon: Some(daemon),
             token,
-            then: None,
+            change: None,
+            refused: None,
+            commanded: None,
+            previous: None,
         }))
     }
 
@@ -764,7 +762,7 @@ impl Node {
     /// Serves the brought-up deployment until it ends: its routes take the node's requests and
     /// its readiness is the node's; an exec hands it to the process's next image. At its end it
     /// drains and comes down; the node then serves no deployment. A deployment handed over in
-    /// the middle of a change ends that change first ([`Brought::then`]).
+    /// the middle of a change ends that change first ([`Brought::change`]).
     ///
     /// # Errors
     ///
@@ -779,7 +777,10 @@ impl Node {
             idle,
             daemon,
             token,
-            then,
+            change,
+            refused,
+            commanded,
+            previous,
         } = brought;
         if let Some(trace) = self.trace(&config) {
             leader.updates.trace_to(trace);
@@ -857,9 +858,11 @@ impl Node {
                 }
             });
         }
-        if let Some(then) = then {
+        if let Some(change) = change {
             let node = Arc::clone(&self);
-            tokio::spawn(async move { Box::pin(node.resume(then)).await });
+            tokio::spawn(async move {
+                Box::pin(node.resume(change, refused, commanded, previous)).await;
+            });
         }
 
         token.cancelled().await;
@@ -1092,31 +1095,47 @@ impl Node {
             // The daemon's own options: the next image serves them and ends the change. An exec
             // that could not start leaves the deployment as it was.
             Ok(Applied::Daemon { config }) => {
-                let image = crate::exec::Image::Path(
-                    image.unwrap_or_else(|| PathBuf::from(crate::supervision::RUNNING_IMAGE)),
-                );
+                let image =
+                    image.unwrap_or_else(|| PathBuf::from(crate::supervision::RUNNING_IMAGE));
                 let connection = submission
                     .and_then(|submission| submission.connection.as_ref())
                     .map(OwnedFd::try_clone)
                     .transpose();
-                let executed =
-                    match connection {
-                        Ok(connection) => {
-                            Box::pin(self.exec(
-                                routes,
-                                Some(*config),
-                                Some(crate::exec::Then {
-                                    revision: number,
-                                    force,
-                                }),
-                                image,
-                                connection,
-                            ))
-                            .await
+                let executed = match connection {
+                    Ok(connection) => {
+                        // A forward exec keeps this process's own image open for the next
+                        // image, which executes it again on a refusal or a rollback.
+                        let images = std::fs::File::open(&image)
+                            .with_context(|| format!("opening the image {}", image.display()))
+                            .and_then(|image| {
+                                let own = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
+                                    .context("opening this daemon's own image")?;
+                                Ok((OwnedFd::from(image), OwnedFd::from(own)))
+                            });
+                        match images {
+                            Ok((image, own)) => {
+                                Box::pin(crate::exec::exec(
+                                    self,
+                                    routes,
+                                    Some(*config),
+                                    Some(crate::exec::Change {
+                                        revision: number,
+                                        force,
+                                    }),
+                                    image,
+                                    Some(own),
+                                    connection,
+                                ))
+                                .await
+                            }
+                            Err(error) => Err(error),
                         }
-                        Err(error) => Err(anyhow::Error::new(error)
-                            .context("duplicating the command's connection")),
-                    };
+                    }
+                    Err(error) => {
+                        Err(anyhow::Error::new(error)
+                            .context("duplicating the command's connection"))
+                    }
+                };
                 match executed {
                     Ok(never) => match never {},
                     Err(error) => Err(Refused::new(
@@ -1226,68 +1245,29 @@ impl Node {
         Err(Refused::new(StatusCode::CONFLICT, INTERRUPTED))
     }
 
-    /// Executes `image` with the deployment handed over ([`crate::exec::exec`]): the next image
-    /// serves with `config`, or the serving options when unset, and ends `then`, following it on
-    /// the command's connection `commanded`. A forward exec keeps this process's own image open
-    /// for the next image, which executes it again on a refusal or a rollback.
-    ///
-    /// Returns only when the exec could not start, before anything stopped.
+    /// The duplicates of the client listener, the admin socket and the command's socket, each
+    /// with what the next image of an exec needs of it.
     ///
     /// # Errors
     ///
-    /// Why the exec could not start.
-    async fn exec(
-        &self,
-        routes: &Routes,
-        config: Option<Config>,
-        then: Option<crate::exec::Then>,
-        image: crate::exec::Image,
-        commanded: Option<OwnedFd>,
-    ) -> anyhow::Result<std::convert::Infallible> {
-        let listeners = {
-            let held = service::lock(&self.listeners);
-            let held = held
-                .as_ref()
-                .context("the node stopped accepting before the exec")?;
-            let duplicate = |(handoff, fds): &(ListenerHandoff, Vec<OwnedFd>)| {
-                let fds = fds
-                    .iter()
-                    .map(OwnedFd::try_clone)
-                    .collect::<std::io::Result<Vec<_>>>()?;
-                Ok::<_, std::io::Error>((handoff.clone(), fds))
-            };
-            [
-                duplicate(&held[0])?,
-                duplicate(&held[1])?,
-                duplicate(&held[2])?,
-            ]
+    /// Fails when the node stopped accepting, or a descriptor cannot be duplicated.
+    pub(crate) fn listeners(&self) -> anyhow::Result<[(ListenerHandoff, Vec<OwnedFd>); 3]> {
+        let held = service::lock(&self.listeners);
+        let held = held
+            .as_ref()
+            .context("the node stopped accepting before the exec")?;
+        let duplicate = |(handoff, fds): &(ListenerHandoff, Vec<OwnedFd>)| {
+            let fds = fds
+                .iter()
+                .map(OwnedFd::try_clone)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            Ok::<_, std::io::Error>((handoff.clone(), fds))
         };
-        let previous = match &image {
-            crate::exec::Image::Path(_) => Some(OwnedFd::from(
-                std::fs::File::open(crate::supervision::RUNNING_IMAGE)
-                    .context("opening this daemon's own image")?,
-            )),
-            crate::exec::Image::Previous(_) => None,
-        };
-        let node = crate::exec::Node {
-            daemon: Arc::clone(&routes.daemon),
-            handoff: Arc::clone(&self.handoff),
-            listeners,
-            commanded,
-            instance: self.instance.clone(),
-            deployment: self.deployment.clone(),
-            stated: routes.stated.clone(),
-        };
-        crate::exec::exec(
-            node,
-            &routes.leader,
-            &routes.jobs,
-            config,
-            then,
-            image,
-            previous,
-        )
-        .await
+        Ok([
+            duplicate(&held[0])?,
+            duplicate(&held[1])?,
+            duplicate(&held[2])?,
+        ])
     }
 
     /// Ends the change the exec that handed the deployment to this image serves, following it
@@ -1303,20 +1283,20 @@ impl Node {
     /// - A change that converged commits: the previous image is released. One that did not
     ///   executes the previous image again with the current revision's options, which adopts the
     ///   earlier engines.
-    async fn resume(self: Arc<Self>, then: Then) {
-        let Then {
-            then:
-                crate::exec::Then {
-                    revision: number,
-                    force,
-                },
-            refused,
-            commanded,
-            previous,
-        } = then;
+    async fn resume(
+        self: Arc<Self>,
+        change: crate::exec::Change,
+        refused: Option<String>,
+        commanded: Option<OwnedFd>,
+        previous: Option<OwnedFd>,
+    ) {
+        let crate::exec::Change {
+            revision: number,
+            force,
+        } = change;
         let _turn = self.applying.lock().await;
         let mut command = commanded.and_then(|descriptor| {
-            super::command::Following::resume(descriptor, self.phases())
+            super::command::Connection::resume(descriptor, self.phases())
                 .inspect_err(|error| warn!("the command's connection does not go on: {error:#}"))
                 .ok()
         });
@@ -1373,11 +1353,13 @@ impl Node {
             revision = number,
             "the change rolled back: the daemon executes its previous image again"
         );
-        let executed = Box::pin(self.exec(
+        let executed = Box::pin(crate::exec::exec(
+            &self,
             &routes,
             Some(current.package.config),
             None,
-            crate::exec::Image::Previous(previous),
+            previous,
+            None,
             None,
         ))
         .await;
@@ -1393,7 +1375,7 @@ impl Node {
         &self,
         number: u64,
         force: bool,
-        command: Option<&super::command::Following>,
+        command: Option<&super::command::Connection>,
     ) -> Result<Record, Refused> {
         let routes = self.routes().ok_or_else(|| {
             Refused::new(
@@ -1421,7 +1403,7 @@ impl Node {
         // The standby resolves its engine at the server of this image's settings.
         routes.leader.replicas()[0].start_standby();
         let stored = self.revisions.load(number).map_err(Refused::state)?;
-        let held = command.map_or_else(CancellationToken::new, super::command::Following::held);
+        let held = command.map_or_else(CancellationToken::new, super::command::Connection::held);
         let submission = Submission {
             held: held.clone(),
             image: None,
@@ -1910,7 +1892,10 @@ mod tests {
             idle: Vec::new(),
             daemon: None,
             token: shutdown.clone(),
-            then: None,
+            change: None,
+            refused: None,
+            commanded: None,
+            previous: None,
         };
         let start = Start {
             options: config.clone(),

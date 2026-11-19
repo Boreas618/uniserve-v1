@@ -292,7 +292,7 @@ class Trial:
 
     update: dict[str, Any]
     epoch: int
-    answer: Future[admin.Applied]
+    answer: Future[admin.Result]
     after: int
     began: int
 

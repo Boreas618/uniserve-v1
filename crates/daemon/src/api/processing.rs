@@ -86,26 +86,16 @@ impl processing::Vocabulary for Vocabulary<'_> {
     }
 }
 
-/// The base's side of a processor's calls: a processor reads nothing of the base.
-struct Nothing;
-
-impl uniserve::host::Host for Nothing {}
-
-/// The deployment's module as its processors are called: one instance, called one call at a
-/// time, and what the module is built from.
-struct Deployed {
-    registry: Mutex<Registry<Nothing>>,
-    digest: String,
-}
-
 /// What a deployment's requests are processed with.
 pub struct Processors {
     /// The built-in processor's families, natively.
     families: &'static [processing::Family],
     /// Their declarations, which a checkpoint resolves by.
     declared: Vec<Family>,
-    /// The deployment's module, when it registers a processor.
-    module: Option<Deployed>,
+    /// The deployment's module, when it registers a processor: its instance, called one call at
+    /// a time, whose calls read nothing of the base (the host `()`), and the digest of what it is
+    /// built from.
+    module: Option<(Mutex<Registry<()>>, String)>,
 }
 
 impl std::fmt::Debug for Processors {
@@ -148,7 +138,7 @@ impl Processors {
     pub fn identity(&self) -> &str {
         self.module
             .as_ref()
-            .map_or(BUILTIN, |module| module.digest.as_str())
+            .map_or(BUILTIN, |(_, digest)| digest.as_str())
     }
 
     /// The families the built-in processor serves.
@@ -177,9 +167,9 @@ impl Processors {
 
     /// Whether the module registers a processor covering `architecture`.
     fn covers(&self, architecture: &str) -> bool {
-        self.module.as_ref().is_some_and(|module| {
-            service::lock(&module.registry).resolves(PROCESSOR, architecture)
-        })
+        self.module
+            .as_ref()
+            .is_some_and(|(registry, _)| service::lock(registry).resolves(PROCESSOR, architecture))
     }
 
     /// Binds `bind.family` to the checkpoint `bind` states, whose tokenizer is `tokenizer` and
@@ -234,33 +224,35 @@ impl Processors {
         method: u32,
         arguments: &A,
     ) -> Result<R, Error> {
-        let module = self
+        let (registry, _) = self
             .module
             .as_ref()
             .ok_or_else(|| Error::Module("the deployment registers no processor".to_owned()))?;
 
-        service::lock(&module.registry)
+        service::lock(registry)
             .call(PROCESSOR, architecture, method, arguments)
             .map_err(|error| Error::Module(error.to_string()))
     }
 }
 
-/// The instance of the module `package` builds, when its `main` registers a processor.
-fn load(package: &proto::config::Package) -> Result<Option<Deployed>, Error> {
+/// The instance of the module `package` builds and the digest it is built from, when its `main`
+/// registers a processor.
+#[expect(
+    clippy::type_complexity,
+    reason = "the instance beside the digest it is built from, as `Processors::module` keeps them"
+)]
+fn load(package: &proto::config::Package) -> Result<Option<(Mutex<Registry<()>>, String)>, Error> {
     let cache = service::cache_directory()
         .map_err(|error| Error::Module(format!("finding the user's cache directory: {error}")))?
         .join("packages");
     let module = Module::build(Path::new(&package.directory), &cache)
         .map_err(|error| Error::Module(error.to_string()))?;
-    let registry = Registry::new(&[], Some(&module), || Nothing, Budget::DAEMON)
+    let registry = Registry::new(&[], Some(&module), || (), Budget::DAEMON)
         .map_err(|error| Error::Module(error.to_string()))?;
     if registry.keys(PROCESSOR).is_empty() {
         return Ok(None);
     }
-    Ok(Some(Deployed {
-        registry: Mutex::new(registry),
-        digest: package.digest.clone(),
-    }))
+    Ok(Some((Mutex::new(registry), package.digest.clone())))
 }
 
 /// One family bound to one checkpoint, and the pool of its built-in processors.
@@ -325,7 +317,7 @@ impl Binding {
         let processor = match &self.architecture {
             Some(architecture) => Processor::Module {
                 architecture: architecture.clone(),
-                parsed: Parsed::default(),
+                parsed: Message::default(),
                 text: String::new(),
             },
             None => {
@@ -333,7 +325,8 @@ impl Binding {
                 let builtin = match idle {
                     Some(builtin) => builtin,
                     None => {
-                        let (builtin, facts) = self.processors.bound(&self.bind, &self.tokenizer)?;
+                        let (builtin, facts) =
+                            self.processors.bound(&self.bind, &self.tokenizer)?;
                         if facts != self.facts {
                             return Err(Error::Facts {
                                 family: self.bind.family.clone(),
@@ -363,13 +356,13 @@ impl Binding {
 /// What a module's processor returned of a completion so far: the message's reasoning, its
 /// content and its tool calls, each a name and its arguments.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-struct Parsed {
+struct Message {
     reasoning: String,
     content: String,
     calls: Vec<(String, String)>,
 }
 
-impl Parsed {
+impl Message {
     /// The message JSON a processor's `parse` returned.
     fn of(message: &[u8]) -> Result<Self, String> {
         #[derive(Deserialize)]
@@ -383,7 +376,7 @@ impl Parsed {
             function: Function,
         }
         #[derive(Deserialize)]
-        struct Message {
+        struct Json {
             #[serde(default)]
             content: Option<String>,
             #[serde(default)]
@@ -392,7 +385,7 @@ impl Parsed {
             tool_calls: Vec<Call>,
         }
 
-        let message: Message = serde_json::from_slice(message)
+        let message: Json = serde_json::from_slice(message)
             .map_err(|error| format!("the processor's parse is no message: {error}"))?;
         Ok(Self {
             reasoning: message.reasoning_content.unwrap_or_default(),
@@ -413,7 +406,7 @@ impl Parsed {
 /// # Errors
 ///
 /// A parse that changed what an earlier parse returned, which a stream cannot take back.
-fn gained(before: &Parsed, after: &Parsed) -> Result<Vec<Event>, String> {
+fn gained(before: &Message, after: &Message) -> Result<Vec<Event>, String> {
     let suffix = |field: &str, before: &str, after: &'_ str| -> Result<String, String> {
         after
             .strip_prefix(before)
@@ -463,15 +456,8 @@ enum Processor {
     Module {
         architecture: String,
         text: String,
-        parsed: Parsed,
+        parsed: Message,
     },
-}
-
-/// What a module processor's session saves: the text generated so far and its last parse.
-#[derive(Serialize, Deserialize)]
-struct Saved {
-    text: String,
-    parsed: Parsed,
 }
 
 /// One request's processor of its binding, a built-in one returned to the pool when the session
@@ -514,7 +500,9 @@ impl Session {
             parsed,
         } = self.processor()?
         else {
-            return Err(Error::Module("the session's processor is built in".to_owned()));
+            return Err(Error::Module(
+                "the session's processor is built in".to_owned(),
+            ));
         };
         text.push_str(more);
 
@@ -523,7 +511,7 @@ impl Session {
             PARSE,
             &(Completion::new(text.as_str(), finished),),
         )?;
-        let next = match Parsed::of(&message) {
+        let next = match Message::of(&message) {
             Ok(next) => next,
             Err(error) => return Ok(Err(error)),
         };
@@ -575,7 +563,7 @@ impl Session {
             Processor::Builtin(builtin) => builtin.open(open.clone()),
             Processor::Module { text, parsed, .. } => {
                 text.clear();
-                *parsed = Parsed::default();
+                *parsed = Message::default();
                 Ok(())
             }
         })
@@ -615,11 +603,10 @@ impl Session {
     pub fn save(&mut self) -> Result<Vec<u8>, Error> {
         Ok(match self.processor()? {
             Processor::Builtin(builtin) => builtin.save(),
-            Processor::Module { text, parsed, .. } => serde_json::to_vec(&Saved {
-                text: text.clone(),
-                parsed: parsed.clone(),
-            })
-            .unwrap_or_default(),
+            // A module processor's session saves the text generated so far and its last parse.
+            Processor::Module { text, parsed, .. } => {
+                serde_json::to_vec(&(text, parsed)).unwrap_or_default()
+            }
         })
     }
 
@@ -631,11 +618,10 @@ impl Session {
     pub fn restore(&mut self, state: &[u8]) -> Result<Result<(), String>, Error> {
         Ok(match self.processor()? {
             Processor::Builtin(builtin) => builtin.restore(state),
-            Processor::Module { text, parsed, .. } => match serde_json::from_slice::<Saved>(state)
-            {
-                Ok(saved) => {
-                    *text = saved.text;
-                    *parsed = saved.parsed;
+            Processor::Module { text, parsed, .. } => match serde_json::from_slice(state) {
+                Ok((saved_text, saved_parse)) => {
+                    *text = saved_text;
+                    *parsed = saved_parse;
                     Ok(())
                 }
                 Err(error) => Err(format!("the parser's state does not decode: {error}")),
@@ -689,8 +675,8 @@ impl Drop for Session {
 mod tests {
     use super::*;
 
-    fn parsed(reasoning: &str, content: &str, calls: &[(&str, &str)]) -> Parsed {
-        Parsed {
+    fn parsed(reasoning: &str, content: &str, calls: &[(&str, &str)]) -> Message {
+        Message {
             reasoning: reasoning.to_owned(),
             content: content.to_owned(),
             calls: calls
@@ -709,7 +695,7 @@ mod tests {
         let third = parsed("think", "Hi", &[("get", "{\"a\": 1}")]);
 
         assert_eq!(
-            gained(&Parsed::default(), &first).unwrap(),
+            gained(&Message::default(), &first).unwrap(),
             [Event::Reasoning("thin".to_owned())]
         );
         assert_eq!(
@@ -744,9 +730,9 @@ mod tests {
         let message = br#"{"content": "Hi", "tool_calls": [{"type": "function",
             "function": {"name": "get", "arguments": "{}"}}]}"#;
         assert_eq!(
-            Parsed::of(message).unwrap(),
+            Message::of(message).unwrap(),
             parsed("", "Hi", &[("get", "{}")])
         );
-        assert!(Parsed::of(b"[1]").is_err());
+        assert!(Message::of(b"[1]").is_err());
     }
 }

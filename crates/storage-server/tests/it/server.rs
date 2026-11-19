@@ -17,7 +17,7 @@ use ::storage::{
     Access, Claim, Claimant, Client, Error, Key, Location, Mode, Role, Scope, StorageRecord,
     TensorRecord,
 };
-use storage_server::{Children, Control, Frozen, Program, Server};
+use storage_server::{Children, Control, Handoff, Program, Server};
 
 /// The helper executable a test's server runs its children from, logging warnings and errors
 /// alone beside the test's output.
@@ -50,7 +50,7 @@ pub(crate) struct Running {
     /// The loopback address other hosts' heads connect to.
     pub(crate) tcp: String,
     control: Arc<Control>,
-    thread: Option<std::thread::JoinHandle<Option<Frozen>>>,
+    thread: Option<std::thread::JoinHandle<Option<Handoff>>>,
     _directory: tempfile::TempDir,
 }
 
@@ -190,11 +190,11 @@ impl Running {
     fn serve(
         control: Arc<Control>,
         make: impl FnOnce() -> (Server, service::host::SocketLock) + Send + 'static,
-    ) -> std::thread::JoinHandle<Option<Frozen>> {
+    ) -> std::thread::JoinHandle<Option<Handoff>> {
         std::thread::spawn(move || {
             let (mut server, lock) = make();
-            let pending = server.run(&control).unwrap();
-            pending.map(|pending| server.freeze(pending, lock.hand_over()).unwrap())
+            let settings = server.run(&control).unwrap();
+            settings.map(|settings| server.freeze(settings, lock.hand_over()).unwrap())
         })
     }
 
@@ -204,7 +204,7 @@ impl Running {
     /// `program`.
     pub(crate) fn exec(&mut self, program: Option<Program>) {
         self.control.ask_exec(None);
-        let frozen = self
+        let handoff = self
             .thread
             .take()
             .unwrap()
@@ -213,9 +213,7 @@ impl Running {
             .expect("the server stopped instead of passing itself on");
         self.control = Arc::new(Control::new().unwrap());
         self.thread = Some(Self::serve(Arc::clone(&self.control), move || {
-            let resumed = Server::thaw(frozen, program).unwrap();
-            let lock = service::host::SocketLock::resume(resumed.lock, resumed.socket);
-            (resumed.server, lock)
+            Server::thaw(handoff, program).unwrap()
         }));
     }
 }

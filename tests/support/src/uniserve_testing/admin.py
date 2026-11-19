@@ -138,7 +138,7 @@ def current(server: Server, revision: int | None = None) -> Revision:
     return Revision(packages.read(source), number)
 
 
-class Applied(NamedTuple):
+class Result(NamedTuple):
     """How a run of ``uniserve serve`` that updates a deployment ended: its
     exit status, the revision's record it printed, or the reason the change
     was refused, and everything it printed.
@@ -161,7 +161,7 @@ def run(
     *,
     timeout_s: float | None = None,
     interrupt_after_s: float | None = None,
-) -> Applied:
+) -> Result:
     """Run ``uniserve serve`` again on `server`'s package directory, as the
     operator updates the deployment: once it ends, or once `interrupt_after_s`
     passed, when it is interrupted (``SIGINT``), which rolls the change back.
@@ -192,7 +192,7 @@ def run(
             number = int(matched.group(1))
             stored = state_directory(server) / "revisions" / str(number)
             record = tomllib.loads((stored / "revision.toml").read_text())
-    return Applied(process.returncode, record, refused, output)
+    return Result(process.returncode, record, refused, output)
 
 
 def apply(
@@ -200,7 +200,7 @@ def apply(
     config: Config,
     *,
     interrupt_after_s: float | None = None,
-) -> Applied:
+) -> Result:
     """Write the package of `config` into `server`'s package directory and
     run the command again: the deployment's next package, which replaces
     its options whole (what it does not state takes its default). With
@@ -217,7 +217,7 @@ def change(
     *,
     removed: Iterable[str] = (),
     interrupt_after_s: float | None = None,
-) -> Applied:
+) -> Result:
     """Apply `changes` over the deployment's current options: the options
     :func:`current` reads less the options `removed` names (dotted paths,
     such as ``moe_config.expert_order``, which then take their defaults)
@@ -234,7 +234,7 @@ def change(
 @contextmanager
 def changing(
     server: Server, changes: Config, *, interrupt_after_s: float | None = None
-) -> Iterator[Future[Applied]]:
+) -> Iterator[Future[Result]]:
     """:func:`change` on a thread of its own while the block runs: the
     future of its end, which arrives once the change converged or ended,
     so the case acts on the deployment while it changes (a stream across a
@@ -252,7 +252,7 @@ def changing(
             applied.exception()
 
 
-def revision(applied: Applied) -> dict[str, Any]:
+def revision(applied: Result) -> dict[str, Any]:
     """The revision record of a change the deployment converged to: the
     command ended normally with the record.
     """  # noqa: D205

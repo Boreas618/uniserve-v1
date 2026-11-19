@@ -23,7 +23,7 @@ use service::{Endpoint, Endpoints, State};
 
 use crate::Server;
 use crate::child::{Children, Program};
-use crate::exec::Frozen;
+use crate::exec::Handoff;
 use crate::transfer::storage_name;
 
 /// What the owner of a server's thread asks of its loop, and the descriptor that wakes it to
@@ -92,7 +92,7 @@ impl Control {
 /// The storage server of a deployment on this node, serving on a thread of this process.
 pub struct Storage {
     control: Arc<Control>,
-    thread: Option<std::thread::JoinHandle<std::io::Result<Option<Frozen>>>>,
+    thread: Option<std::thread::JoinHandle<std::io::Result<Option<Handoff>>>>,
     record: ::storage::Readiness,
 }
 
@@ -140,23 +140,22 @@ impl Storage {
         Self::run(server, lock, record)
     }
 
-    /// Goes on with the server the process's previous image passed on in `frozen`, running its
+    /// Goes on with the server the process's previous image passed on in `handoff`, running its
     /// children from `program`.
     ///
     /// # Errors
     ///
     /// Fails when this build does not read the state ([`Server::thaw`]) or the record cannot be
     /// published.
-    pub fn resume(frozen: Frozen, program: Program) -> anyhow::Result<Self> {
-        let resumed = Server::thaw(frozen, Some(program))
+    pub fn resume(handoff: Handoff, program: Program) -> anyhow::Result<Self> {
+        let (mut server, lock) = Server::thaw(handoff, Some(program))
             .context("going on with the storage server the previous image passed on")?;
-        let mut server = resumed.server;
-        let lock = SocketLock::resume(resumed.lock, resumed.socket.clone());
-        let record = readiness(&resumed.socket, server.tcp_endpoint(), &resumed.settings);
+        let socket = server.socket()?;
+        let record = readiness(&socket, server.tcp_endpoint(), server.settings());
         lock.publish(&record)
             .context("publishing the readiness record")?;
         server.set_readiness(record.clone());
-        tracing::info!(socket = %resumed.socket.display(), "the storage server goes on after the exec");
+        tracing::info!(socket = %socket.display(), "the storage server goes on after the exec");
         Self::run(server, lock, record)
     }
 
@@ -171,7 +170,7 @@ impl Storage {
         let thread = std::thread::Builder::new()
             .name("storage".to_owned())
             .spawn(move || match server.run(&serving) {
-                Ok(Some(pending)) => server.freeze(pending, lock.hand_over()).map(Some),
+                Ok(Some(settings)) => server.freeze(settings, lock.hand_over()).map(Some),
                 Ok(None) => {
                     // The socket and the record go before the connections close, so a client
                     // that sees its connection close finds no server owning the socket.
@@ -206,7 +205,7 @@ impl Storage {
     /// # Errors
     ///
     /// Fails when the server's thread failed, or ended before it passed itself on.
-    pub fn freeze(mut self, settings: Option<::storage::Settings>) -> anyhow::Result<Frozen> {
+    pub fn freeze(mut self, settings: Option<::storage::Settings>) -> anyhow::Result<Handoff> {
         self.control.ask_exec(settings);
         let thread = self
             .thread

@@ -62,7 +62,7 @@ pub(crate) struct ClaimHolder {
 
 /// A node's storage server and claim as they cross the daemon's exec: the server's state, the
 /// claim's state and the endpoint its engines were told. The descriptors travel beside it: the
-/// claiming connection's first, then the server's ([`storage_server::Frozen::descriptors`]).
+/// claiming connection's first, then the server's ([`storage_server::Handoff::descriptors`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Handoff {
     runtime: service::RuntimeDirectory,
@@ -70,7 +70,7 @@ pub(crate) struct Handoff {
     remote_pages: bool,
     settings: storage::Settings,
     claim: Option<(storage::ClaimHandoff, String)>,
-    /// The storage server's state ([`storage_server::Frozen::state`]) and how many descriptors
+    /// The storage server's state ([`storage_server::Handoff::state`]) and how many descriptors
     /// it names, once the node started one.
     storage: Option<(Vec<u8>, usize)>,
 }
@@ -495,10 +495,10 @@ impl ClaimHolder {
         };
         let storage = match self.storage.take() {
             Some(storage) => {
-                let frozen = storage.freeze(Some(self.settings.clone()))?;
-                let count = frozen.descriptors.len();
-                descriptors.extend(frozen.descriptors);
-                Some((frozen.state, count))
+                let handoff = storage.freeze(Some(self.settings.clone()))?;
+                let count = handoff.descriptors.len();
+                descriptors.extend(handoff.descriptors);
+                Some((handoff.state, count))
             }
             None => None,
         };
@@ -548,19 +548,19 @@ impl ClaimHolder {
             None => None,
         };
         if let Some((state, count)) = handoff.storage {
-            let frozen = storage_server::Frozen {
+            let handoff = storage_server::Handoff {
                 state,
                 descriptors: descriptors.by_ref().take(count).collect(),
             };
             anyhow::ensure!(
-                frozen.descriptors.len() == count,
+                handoff.descriptors.len() == count,
                 "the storage server's handoff lacks descriptors"
             );
             let mut prefix = service::logging::arguments();
             prefix.push(storage::SERVICE.to_owned());
             let program = storage_server::Program::running(prefix)
                 .context("opening this daemon's image for the storage server's children")?;
-            holder.storage = Some(storage_server::Storage::resume(frozen, program)?);
+            holder.storage = Some(storage_server::Storage::resume(handoff, program)?);
         }
         holder.claim = claim;
         Ok(holder)

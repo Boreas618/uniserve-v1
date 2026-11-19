@@ -170,7 +170,7 @@ def compose(
     repository: Path,
     *names: str,
     extra: dict[str, Path] | None = None,
-) -> admin.Applied:
+) -> admin.Result:
     """Run the deployment's command again with the packages `names` and the
     crates `extra` as its dependencies, each registered by its `main`, every
     option unchanged.

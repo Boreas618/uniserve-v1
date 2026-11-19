@@ -291,6 +291,10 @@ pub trait Host: Send + 'static {
     }
 }
 
+/// The base's side of a caller that reads nothing of the base, such as the daemon's calls of a
+/// processor's `render` and `parse`: every function answers that it is absent.
+impl Host for () {}
+
 /// The native transport: a built-in package's calls to the base, on the thread the base called
 /// it on.
 #[cfg(not(target_arch = "wasm32"))]

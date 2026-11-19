@@ -336,11 +336,8 @@ impl Server {
                 "connected": self.transfers.client.is_some(),
             },
             "tasks": self.trace_tasks(),
-            "restart": match &self.exec {
-                None => "none",
-                Some(pending) if pending.agreed() => "agreed",
-                Some(_) => "pending",
-            },
+            // An exec is agreed on as soon as it is asked (`exec::begin_exec`).
+            "restart": if self.exec.is_some() { "agreed" } else { "none" },
         })
     }
 }

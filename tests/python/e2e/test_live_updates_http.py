@@ -289,7 +289,7 @@ def _change_epoch(server: Server, changes: Config) -> dict:
     return update
 
 
-def _restarted(applied: admin.Applied) -> dict:
+def _restarted(applied: admin.Result) -> dict:
     """The record of a change whose daemon options a hot restart applies:
     the command follows the change into the successor, which converges the
     rest, and ends with the converged record.
@@ -1296,7 +1296,7 @@ def _fail_the_target(server: Server, after: int) -> dict:
     ).fields
 
 
-def _rolled_back(applied: admin.Applied) -> None:
+def _rolled_back(applied: admin.Result) -> None:
     """The end of a change its trial rolled back: the command failed, with
     the reason, and no revision converged.
     """  # noqa: D205
