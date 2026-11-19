@@ -159,18 +159,19 @@ impl TextConfig {
             .next_multiple_of(self.indexer_compress_ratio)
     }
 
-    /// The bytes one position takes over every attention layer, activations of `element`
-    /// bytes: its keys and values, and its share of an index key.
-    pub fn attention_bytes(&self, element: usize) -> usize {
+    /// The bytes one position takes over every attention layer on a rank that holds `kv_heads`
+    /// key/value heads, activations of `element` bytes: its keys and values, and its share of an
+    /// index key, which every rank keeps.
+    pub fn attention_bytes(&self, kv_heads: usize, element: usize) -> usize {
         let index = self.indexer_head_dim * element / self.indexer_compress_ratio;
 
-        self.layers_of(LayerType::FullAttention)
-            * (2 * self.num_key_value_heads * self.head_dim * element + index)
+        self.layers_of(LayerType::FullAttention) * (2 * kv_heads * self.head_dim * element + index)
     }
 
-    /// The bytes one request's state takes over every gated delta layer.
-    pub fn gated_delta_bytes(&self, element: usize) -> usize {
-        self.layers_of(LayerType::LinearAttention) * self.gated_delta().layer_bytes(1, element)
+    /// The bytes one request's state takes over every gated delta layer on a rank of a tensor
+    /// split of `parts`.
+    pub fn gated_delta_bytes(&self, parts: usize, element: usize) -> usize {
+        self.layers_of(LayerType::LinearAttention) * self.gated_delta().layer_bytes(parts, element)
     }
 
     /// The bytes one request's PLE convolution windows take: the last `(taps − 1) · n` inputs

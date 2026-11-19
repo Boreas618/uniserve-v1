@@ -1,8 +1,9 @@
 //! The model packages against the native families they replace, on the meta backend over the
 //! released checkpoints' headers: `packages/qwen3` against `models::qwen3::family::FAMILY`
 //! (Qwen3-32B and Qwen3-30B-A3B), `packages/qwen36` against `HYBRID_FAMILY`, its vision tower
-//! (`packages/qwen3-vl`) against the native `VisionTower`, and the drafter of
-//! `packages/qwen36-mtp` against the native `Mtp`.
+//! (`packages/qwen3-vl`) against the native `VisionTower`, the drafter of `packages/qwen36-mtp`
+//! against the native `Mtp`, and `packages/qwen4-exp` against `models::qwen4_exp::family::FAMILY`
+//! (Qwen3.8 Flash Next in NVFP4).
 //!
 //! A package (registered by its root crate under `tests/deployments`) is built for wasm32 and
 //! loaded as a rank loads a deployment's model; the native family is loaded from the same
@@ -161,8 +162,15 @@ fn recorded_step(
 }
 
 /// `launches` without the clearing of the arrival counters, which it asserts happens once,
-/// before the first paged attention.
+/// before the first paged attention. A step of no paged attention (an indexed attention's) is
+/// compared whole.
 fn model_launches(what: &str, launches: Vec<Launch>) -> Vec<Launch> {
+    if !launches
+        .iter()
+        .any(|(operator, _)| *operator == "paged_attention")
+    {
+        return launches;
+    }
     let cleared: Vec<usize> = launches
         .iter()
         .enumerate()
@@ -250,10 +258,11 @@ fn assert_steps_agree(native: &dyn TextModel, package: &dyn TextModel) {
 
 /// The rows of an expert group's exchange over `ranks` ranks for a model of `hidden` columns in
 /// `dtype` routing `top` experts a token, as execution lends them to a bucket of `tokens` tokens
-/// (`runner::causal_lm::experts::Regions::exchange`): each rank may send every token.
+/// (`runner::causal_lm::experts::Regions::exchange`): each rank may send every token. The
+/// exchange of encoded experts runs in one launch, as a rank creates its transport for them.
 fn exchange(
     ranks: u32,
-    (hidden, top, dtype): (usize, usize, DType),
+    (hidden, top, dtype, encoded): (usize, usize, DType, bool),
     tokens: usize,
 ) -> ExpertExchange {
     let rank_rows = tokens as u32;
@@ -272,7 +281,7 @@ fn exchange(
         live: meta(1, DType::U32),
         packed: meta((tokens, hidden / 2), DType::U8),
         packed_scales: meta((tokens, hidden / 16), DType::F8E4M3),
-        fused: false,
+        fused: encoded,
         source_only: false,
     }
 }
@@ -300,9 +309,14 @@ fn assert_rank_agrees(
         "{what}"
     );
     assert_eq!(package.experts(), native.experts(), "{what}");
-    let routes = native
-        .experts()
-        .map(|shape| (native.hidden() as usize, shape.top as usize, native.dtype()));
+    let routes = native.experts().map(|shape| {
+        (
+            native.hidden() as usize,
+            shape.top as usize,
+            native.dtype(),
+            shape.encoded,
+        )
+    });
 
     // A selection that chooses a token for each row and launches nothing: the runner's sampler
     // is the same on both sides.
@@ -930,6 +944,22 @@ fn laid_out(shapes: &[nn::family::StateShape]) -> Vec<(u32, Vec<LaidField>)> {
             (shape.layers, fields)
         })
         .collect()
+}
+
+/// Every rank of every split of Qwen3.8 Flash Next launches through its package what the native
+/// family launches at the same place: the tensor splits of 2 and 4 (key/value heads replicated
+/// at 4), the tensor group holding whole experts, and the expert group exchanging its NVFP4
+/// experts' routes in one launch; the pipeline and sequence splits are refused by both.
+#[test]
+#[ignore = "reads the Hugging Face release RadixArk/Qwen3.8-Flash-Next-NVFP4 and builds a package \
+            for wasm32"]
+fn the_qwen4_exp_package_launches_what_the_native_family_launches_on_every_rank_of_a_split() {
+    assert_splits_agree(
+        QWEN3_8_FLASH_NEXT_NVFP4,
+        models::qwen4_exp::family::FAMILY,
+        "qwen4-exp",
+        SPLITS,
+    );
 }
 
 /// The Qwen3.8 Flash Next package's forward launches, bucket for bucket, the kernels the native

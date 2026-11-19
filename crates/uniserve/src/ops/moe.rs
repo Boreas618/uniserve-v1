@@ -371,11 +371,18 @@ impl Op for SigmoidGatedAdd {
 
 /// The stacks of a routed block's experts that a rank holds, read from the checkpoint module
 /// `list` that holds one module an expert (`<list>.<e>.<up>.weight` and so on for the up, gate
-/// and down projections `projections` names), in the representation the checkpoint stores them in and the grouped
-/// products read: for dense experts `up_gate`, `[held, 2 · intermediate, hidden]`, each expert's
-/// up rows before its gate rows, and `down`, `[held, hidden, intermediate]`; for NVFP4 experts the
-/// calibrated packed stacks the base keeps with their scales, whose element type (U8) keys the
-/// products' packed kernels.
+/// and down projections `projections` names), in the representation the checkpoint stores them
+/// in and the grouped products read: for dense experts `up_gate`, `[held, 2 · width, hidden]`,
+/// each expert's up rows before its gate rows, and `down`, `[held, hidden, width]`; for NVFP4
+/// experts the calibrated packed stacks the base keeps with their scales, whose element type (U8)
+/// keys the products' packed kernels, a block of each expert's width padded with zeros to the
+/// width the packed products compute over, and laid out for the expert exchange's one launch
+/// when the rank's mesh exchanges its routes.
+///
+/// The stacks hold the slots `first .. first + held` of the routed block `block`, each slot the
+/// expert the deployment's order places there (`moe_config.expert_order`), the checkpoint's own
+/// order for a block it does not name, and of each expert the columns `first_column ..
+/// first_column + columns` of its intermediate width.
 pub struct Experts;
 
 pub struct ExpertsArgs<'a> {
@@ -385,9 +392,15 @@ pub struct ExpertsArgs<'a> {
     pub projections: &'a str,
     /// The block's experts.
     pub experts: usize,
-    /// The first expert this rank holds, and how many it holds.
+    /// The routed block's name, which the deployment's order names its slots by (empty for a
+    /// block outside the decoder stack, which keeps the checkpoint's order).
+    pub block: &'a str,
+    /// The first slot this rank holds, and how many it holds.
     pub first: usize,
     pub held: usize,
+    /// The first column of each expert's intermediate width this rank holds, and how many.
+    pub first_column: usize,
+    pub columns: usize,
     pub up_gate: &'a mut Tensor,
     pub down: &'a mut Tensor,
 }
@@ -401,8 +414,11 @@ impl Op for Experts {
             Arg::Text(arguments.list),
             Arg::Text(arguments.projections),
             Arg::Integer(arguments.experts),
+            Arg::Text(arguments.block),
             Arg::Integer(arguments.first),
             Arg::Integer(arguments.held),
+            Arg::Integer(arguments.first_column),
+            Arg::Integer(arguments.columns),
             Arg::Output(arguments.up_gate),
             Arg::Output(arguments.down),
         ]

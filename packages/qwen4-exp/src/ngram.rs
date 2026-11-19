@@ -32,6 +32,10 @@
 //! with `gemma(x; w) = x · rsqrt(mean(x²) + eps) · (1 + w)`. Every named value is rounded once
 //! into the activations' type, and so are the products `kn · qn` before they are summed, the
 //! sum, `d`, the square root and `silu(conv)`.
+//!
+//! Over a tensor split a rank holds `parts / ranks` consecutive shards of the table, so every
+//! table row is on one rank: each rank reads the rows it holds, zeros the others, and the group
+//! sums the ranks' rows. Everything else is replicated.
 
 use uniserve::nn::Linear;
 use uniserve::ops::{CausalConv1d, CausalConv1dArgs, binary, unary};
@@ -62,8 +66,13 @@ pub struct NgramEmbedding {
     ngram_heads_vocab_sizes: Tensor,
     /// `[heads]` I64: the first table row of each head's partition.
     ngram_heads_offsets: Tensor,
-    /// `[rows, head_dim]` E4M3: the table, its shards read as one tensor.
+    /// `[rows, head_dim]` E4M3: this rank's rows of the table, whole shards of the checkpoint
+    /// read as one tensor.
     ngram_embedding: Tensor,
+    /// The first table row this rank holds.
+    first: i64,
+    /// Whether the table is split over a tensor group, whose ranks sum their rows.
+    sharded: bool,
     /// `[1]` in the activations' type: the table's one scale.
     weight_scale: Tensor,
     /// `[256]` in the scale's type: the value of each E4M3 byte.
@@ -76,15 +85,27 @@ pub struct NgramEmbedding {
 }
 
 impl NgramEmbedding {
-    /// The embedding at `weights` (`<layer>.ple.ple_embedding`): the three hash tables, the
-    /// table's shards `ngram_embedding.shard_<i>.weight` read as one tensor, and its
-    /// `weight_scale`.
-    pub fn new(config: &TextConfig, weights: Weights<'_>) -> Result<Self> {
+    /// The embedding at `weights` (`<layer>.ple.ple_embedding`), at `split`'s rank of the
+    /// tensor group: the three hash tables, the shards `ngram_embedding.shard_<i>.weight` the
+    /// rank holds read as one tensor, and the table's `weight_scale`.
+    ///
+    /// # Errors
+    ///
+    /// A split that does not divide the shards, or a tensor the checkpoint lacks.
+    pub fn new(config: &TextConfig, weights: Weights<'_>, split: Split) -> Result<Self> {
         let (_, head_dim) = config.ngram_heads();
         let table = weights.at("ngram_embedding");
+        let (parts, ranks) = (config.split_ngram_parts, split.parts as usize);
+        if !parts.is_multiple_of(ranks) {
+            return Err(Error::new(format!(
+                "a tensor split of {ranks} does not hold whole shards of {parts}"
+            )));
+        }
 
-        // The shards in order, fused into the table.
-        let shards: Vec<_> = (0..config.split_ngram_parts)
+        // The rank's shards in order, fused into its rows of the table.
+        let held = parts / ranks;
+        let first_part = split.index as usize * held;
+        let shards: Vec<_> = (first_part..first_part + held)
             .map(|part| table.at(format!("shard_{part}")).at("weight"))
             .collect();
         let parts: Vec<_> = shards
@@ -92,6 +113,7 @@ impl NgramEmbedding {
             .map(|shard| (shard.clone(), &[][..]))
             .collect();
         let ngram_embedding = Weights::concat(&parts)?;
+        let shard_rows = ngram_embedding.len() / held;
 
         let weight_scale = table.at("weight_scale").tensor(Parallel::None)?;
         // Every byte's value in the scale's type: each is exact in BF16, whose bits are an
@@ -120,6 +142,8 @@ impl NgramEmbedding {
                 .tensor(Parallel::None)?,
             ngram_heads_offsets: weights.at("ngram_heads_offsets").tensor(Parallel::None)?,
             ngram_embedding,
+            first: (first_part * shard_rows) as i64,
+            sharded: ranks > 1,
             weight_scale,
             values,
             eos: i64::from(config.eos_token_id),
@@ -174,7 +198,7 @@ impl NgramEmbedding {
     }
 
     /// The embedding of `context` ([`Self::ids`]): `[tokens, heads · head_dim]` in the
-    /// activations' type, the head rows side by side.
+    /// activations' type, the head rows side by side, summed over the tensor group.
     pub fn forward(&self, context: &Tensor) -> Result<Tensor> {
         use binary::{GE, LT, MAXIMUM, MINIMUM, MUL, SUB};
 
@@ -183,15 +207,14 @@ impl NgramEmbedding {
         let rows = self.ngram_embedding.len() as i64;
         let dtype = self.weight_scale.dtype();
 
-        // The table's rows the ids name, clamped to the table: the ranks of a group sharding the
-        // table read the rows they hold, and a rank holding it whole holds every row.
+        // The rows of this rank's table the ids name, clamped to it: a row another rank holds
+        // reads the nearest row this rank holds, and is zeroed.
         let local = ids
             .reshape(&[tokens * heads])?
-            .binary(&int(0, &ids)?, SUB)?;
+            .binary(&int(self.first, &ids)?, SUB)?;
         let owned = local
             .scalar(GE, 0.0)?
             .binary(&local.binary(&int(rows, &local)?, LT)?, MUL)?;
-        drop(owned);
         let index = local
             .scalar(MAXIMUM, 0.0)?
             .binary(&int(rows - 1, &local)?, MINIMUM)?
@@ -208,11 +231,23 @@ impl NgramEmbedding {
             .take(&bytes.reshape(&[tokens * heads * self.head_dim])?, 0)?
             .reshape(&[tokens * heads, self.head_dim])?;
 
-        values
+        let scaled = values
             .to_dtype(DType::F32)?
             .binary(&self.weight_scale.to_dtype(DType::F32)?, MUL)?
-            .to_dtype(dtype)?
-            .reshape(&[tokens, heads * self.head_dim])
+            .to_dtype(dtype)?;
+        if !self.sharded {
+            return scaled.reshape(&[tokens, heads * self.head_dim]);
+        }
+
+        let shape = [tokens * heads, self.head_dim];
+        let mut held = owned
+            .reshape(&[tokens * heads, 1])?
+            .broadcast_as(&shape)?
+            .where_cond(&scaled, &scaled.zeros_on(&shape, dtype)?)?
+            .reshape(&[tokens, heads * self.head_dim])?
+            .contiguous()?;
+        collective::all_reduce(&mut held)?;
+        Ok(held)
     }
 }
 
@@ -237,9 +272,10 @@ pub struct PleLayer {
 }
 
 impl PleLayer {
-    /// The layer at `weights` (`<layer>.ple`): its `ple_embedding`, `key_proj` and
-    /// `value_proj`, the three norms and the depthwise `conv1d.weight` of `[C · H, 1, taps]`.
-    pub fn new(config: &TextConfig, weights: Weights<'_>) -> Result<Self> {
+    /// The layer at `weights` (`<layer>.ple`), at `split`'s rank of the tensor group: its
+    /// `ple_embedding`, `key_proj` and `value_proj`, the three norms and the depthwise
+    /// `conv1d.weight` of `[C · H, 1, taps]`. Everything but the table is replicated.
+    pub fn new(config: &TextConfig, weights: Weights<'_>, split: Split) -> Result<Self> {
         let (hidden, streams) = (config.hidden_size, config.hc_count);
         let width = hidden * streams;
         let gain = |module: &str| weights.at(module).at("weight").tensor(Parallel::None);
@@ -254,7 +290,7 @@ impl PleLayer {
             .reshape(&[width, config.ple_conv_kernel_size])?;
 
         Ok(Self {
-            ple_embedding: NgramEmbedding::new(config, weights.at("ple_embedding"))?,
+            ple_embedding: NgramEmbedding::new(config, weights.at("ple_embedding"), split)?,
             key_proj: Linear::from_weight(key_proj, Parallel::None),
             norm_key: gain("norm_key")?,
             norm_query: gain("norm_query")?,

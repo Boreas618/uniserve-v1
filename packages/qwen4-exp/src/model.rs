@@ -65,7 +65,7 @@ impl DecoderLayer {
 
         let mixer = match kind {
             LayerType::FullAttention => {
-                Mixer::Attention(Attention::new(config, weights.at("self_attn"))?)
+                Mixer::Attention(Attention::new(config, weights.at("self_attn"), mesh)?)
             }
             LayerType::LinearAttention => Mixer::Linear(GatedDeltaNet::new(
                 config.gated_delta(),
@@ -74,7 +74,7 @@ impl DecoderLayer {
             )?),
         };
         let ple = match ple {
-            Some(id) => Some((PleLayer::new(config, weights.at("ple"))?, id)),
+            Some(id) => Some((PleLayer::new(config, weights.at("ple"), mesh.tensor)?, id)),
             None => None,
         };
 
@@ -177,19 +177,36 @@ impl DecoderLayer {
     }
 }
 
-/// A layer's routed experts and its shared expert at `weights` (`<layer>.mlp`): the experts
-/// one module an expert, the shared expert's gate and up projections apart.
+/// A layer's routed experts and its shared expert at `weights` (`<layer>.mlp`), at the rank
+/// `mesh` places: the experts one module an expert, the shared expert's gate and up projections
+/// apart.
+///
+/// The rank holds the expert axis's window of the block's slots ([`DeviceMesh::experts`]), each
+/// slot the expert the deployment's order places there, and its block of each expert's width
+/// ([`DeviceMesh::expert_tensor`]); the shared expert is split as a dense layer is, over the
+/// whole tensor group.
 fn sparse_moe(
     config: &TextConfig,
     weights: Weights<'_>,
     mesh: &DeviceMesh,
     block: String,
 ) -> Result<SparseMoe> {
-    let experts = config.num_experts;
+    let (experts, intermediate) = (config.num_experts, config.moe_intermediate_size);
+    let width = mesh.expert_tensor();
+    if !experts.is_multiple_of(mesh.experts.parts as usize)
+        || !intermediate.is_multiple_of(width.parts as usize)
+    {
+        return Err(Error::new(format!(
+            "{experts} experts of {intermediate} columns over {} expert and {} tensor ranks",
+            mesh.experts.parts, width.parts
+        )));
+    }
+
     let stacks = weights.at("experts").experts(
         ["up_proj", "gate_proj", "down_proj"],
-        experts,
+        (experts, &block),
         mesh.experts.range(experts),
+        width.range(intermediate),
     )?;
     let routing = Routing {
         experts,
@@ -197,6 +214,10 @@ fn sparse_moe(
         // The router's weights are the softmax over the selected logits.
         renormalize: true,
         block,
+    };
+    let shared = match mesh.tensor.parts {
+        1 => Parallel::None,
+        _ => Parallel::Column(mesh.tensor),
     };
 
     Ok(SparseMoe::new(
@@ -206,7 +227,7 @@ fn sparse_moe(
             routing,
             mesh,
         ),
-        Mlp::new(weights.at("shared_expert"), Parallel::None)?,
+        Mlp::new(weights.at("shared_expert"), shared)?,
         Linear::new(weights.at("shared_expert_gate"), Parallel::None)?,
     ))
 }
@@ -340,7 +361,10 @@ impl Model for Qwen4Exp {
         }
 
         // The layers are split over tensor and expert ranks alone: the hyper-connected streams
-        // and the recurrent scans read every row of a request on one stage.
+        // and the recurrent scans read every row of a request on one stage. Over a tensor split
+        // a rank holds its share of the vocabulary, of the attention and gated delta heads, of
+        // the shared expert and of the n-gram table; the hyper-connections and the indexers are
+        // replicated.
         if mesh.pipeline.parts > 1 || mesh.sequence.parts > 1 {
             return Err(Error::new(format!(
                 "a pipeline split over {} stages or a sequence split over {} members: the layers \
@@ -369,9 +393,16 @@ impl Model for Qwen4Exp {
                 layer
             })
             .collect::<Result<Vec<_>>>()?;
-        let embed_tokens = Embedding::new(weights.at("embed_tokens"))?;
+        let embed_tokens =
+            Embedding::vocab_parallel(weights.at("embed_tokens"), text.vocab_size, mesh.tensor)?;
         let element = embed_tokens.dtype().size();
         let rope = &text.rope_parameters;
+        // The key/value heads a rank holds: its share, or the one head its consecutive ranks
+        // share when the split exceeds them. The gated delta layers' state is the rank's share
+        // of their heads; the PLE windows and the rings are every rank's whole.
+        let kv_heads =
+            text.num_key_value_heads / mesh.tensor.over(text.num_key_value_heads)?.parts as usize;
+        let parts = mesh.tensor.parts as usize;
 
         Ok(Self {
             hyper_connection_mixer: HyperConnection::new(
@@ -380,11 +411,15 @@ impl Model for Qwen4Exp {
                 text.rms_norm_eps,
                 false,
             )?,
-            lm_head: Head::new(checkpoint.weights().at("lm_head"), text.vocab_size)?,
+            lm_head: Head::vocab_parallel(
+                checkpoint.weights().at("lm_head"),
+                text.vocab_size,
+                mesh.tensor,
+            )?,
             rotary: Rotary::interleaved(rope.rope_theta, text.rotary_dim(), &rope.mrope_section)?,
             bytes: [
-                text.attention_bytes(element),
-                text.gated_delta_bytes(element),
+                text.attention_bytes(kv_heads, element),
+                text.gated_delta_bytes(parts, element),
                 text.ple_bytes(element),
                 text.ring_bytes(element),
             ],

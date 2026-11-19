@@ -126,20 +126,23 @@ impl Weights<'_> {
     }
 
     /// The stacks of a routed block's experts held at this position, which holds one module an
-    /// expert: the experts `held` of `experts`, their up, gate and down projections named
-    /// `projections`. The base reads them in the representation the checkpoint stores them in,
-    /// and the grouped products read them as they are ([`crate::ops::Experts`]): dense experts
-    /// as `[held, 2 · intermediate, hidden]`, each expert's up rows before its gate rows, and
-    /// `[held, hidden, intermediate]`.
+    /// expert whose up, gate and down projections `projections` names: the slots `slots` of the
+    /// block `block` of `experts` experts, each the expert the deployment's order places there,
+    /// and of each expert the columns `columns` of its intermediate width. The base reads them
+    /// in the representation the checkpoint stores them in, and the grouped products read them
+    /// as they are ([`crate::ops::Experts`]): dense experts as `[held, 2 · width, hidden]`, each
+    /// expert's up rows before its gate rows, and `[held, hidden, width]`.
     ///
     /// # Errors
     ///
-    /// A projection the checkpoint lacks, or experts of other extents than the first's.
+    /// A projection the checkpoint lacks, experts of other extents than the first's, or a block
+    /// of the width the base's products of the stored representation do not compute over.
     pub fn experts(
         &self,
         projections: [&str; 3],
-        experts: usize,
-        held: Range<usize>,
+        (experts, block): (usize, &str),
+        slots: Range<usize>,
+        columns: Range<usize>,
     ) -> Result<(Tensor, Tensor)> {
         let (mut up_gate, mut down) = (Tensor::unbound(), Tensor::unbound());
 
@@ -147,8 +150,11 @@ impl Weights<'_> {
             list: &self.path,
             projections: &projections.join(","),
             experts,
-            first: held.start,
-            held: held.len(),
+            block,
+            first: slots.start,
+            held: slots.len(),
+            first_column: columns.start,
+            columns: columns.len(),
             up_gate: &mut up_gate,
             down: &mut down,
         })?;
