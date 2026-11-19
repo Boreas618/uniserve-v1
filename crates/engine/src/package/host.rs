@@ -2410,7 +2410,22 @@ impl Host for TensorHost {
         Ok(())
     }
 
+    /// The candidate's outputs are what its kernel left at the written handles: a kernel of the
+    /// base binds tensors of its own there, whose bytes the comparison takes into the shadow
+    /// outputs before the handles name the call's own tensors again.
     fn restore(&mut self, written: &[u32]) -> Result<(), String> {
+        if let Some((comparison, stream)) = ops::comparison::current() {
+            let left = written
+                .iter()
+                .map(|&handle| {
+                    self.tensor(handle)
+                        .and_then(|tensor| ops::operand(tensor).map_err(|error| error.to_string()))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            ops::comparison::lock(&comparison)
+                .candidate(&left, &stream)
+                .map_err(|error| error.to_string())?;
+        }
         for (handle, tensor) in std::mem::take(&mut self.lent) {
             debug_assert!(written.contains(&handle));
             self.bind(handle, tensor)?;

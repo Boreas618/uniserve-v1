@@ -140,6 +140,41 @@ impl Comparison {
             .collect())
     }
 
+    /// Takes `written`, the tensors the candidate left at the call's written handles once it ran
+    /// on `stream`, in the order [`Comparison::lend`] was given them, as the candidate's outputs:
+    /// a kernel that binds a tensor of its own to a handle rather than writing the shadow output
+    /// lent there (a kernel of the base computes its outputs as new tensors) has that tensor's
+    /// bytes copied into the shadow output, so the comparison reads what the candidate computed.
+    ///
+    /// # Errors
+    ///
+    /// Tensors other than the outputs in number, size or element type, or a copy the driver
+    /// refuses.
+    pub fn candidate(&mut self, written: &[Operand], stream: &Stream) -> Result<()> {
+        if written.len() != self.outputs.len() {
+            return Err(refused(format!(
+                "the candidate left {} tensors where it was lent {}",
+                written.len(),
+                self.outputs.len()
+            )));
+        }
+        for (left, (_, output)) in written.iter().zip(&self.outputs) {
+            if left.ptr == output.ptr {
+                continue;
+            }
+            let bytes = output.byte_len()?;
+            if !left.is_row_major() || left.byte_len()? != bytes || left.dtype != output.dtype {
+                return Err(refused(
+                    "the candidate's output is not row-major, or differs from its shadow output in \
+                     size or element type"
+                        .to_owned(),
+                ));
+            }
+            copy(stream, output.ptr, left.ptr, bytes)?;
+        }
+        Ok(())
+    }
+
     /// Compares the shadow outputs the last [`Comparison::lend`] gave with `written`, the tensors
     /// the reference wrote on `stream` in the same order, and records the call at `key`, whose
     /// reference ran in `reference` (the serving module, or the base). The reference may have
