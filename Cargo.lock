@@ -2501,6 +2501,7 @@ dependencies = [
  "clap",
  "compile",
  "crossbeam-channel",
+ "graph-runner",
  "half",
  "indexmap 2.14.0",
  "kernels",
@@ -3088,6 +3089,13 @@ name = "glob"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
+
+[[package]]
+name = "graph-runner"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+]
 
 [[package]]
 name = "h2"

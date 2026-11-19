@@ -12,7 +12,7 @@ use crate::model::Call;
 use crate::options::Options;
 use crate::probe::{Function, Span};
 use crate::request::Request;
-use crate::schedule::{Group, Queue};
+use crate::schedule::{Bucket, Group, Queue};
 use crate::stats::Series;
 use crate::tensor::{DType, Tensor};
 use crate::time::{Duration, Instant};
@@ -81,7 +81,7 @@ mod imports {
         pub(super) fn broadcast(tensor: u32, root: u32) -> i64;
 
         pub(super) fn execute(call: *const u8, len: usize, batch: u32) -> i32;
-        pub(super) fn capture(call: *const u8, len: usize) -> i64;
+        pub(super) fn capture(bucket: *const u8, len: usize) -> i64;
         pub(super) fn replay(graph: u32, batch: u32) -> i32;
 
         pub(super) fn request_field(request: u64, field: u32) -> u64;
@@ -682,27 +682,26 @@ pub fn broadcast(tensor: &Tensor, root: usize) -> Result<Tensor> {
 
 /// Runs the function `call` names on the batch `batch`, now.
 pub fn execute(call: &Call, batch: u32) -> Result<()> {
+    let message = crate::abi::encode(call)?;
+
     #[cfg(target_arch = "wasm32")]
     {
-        let message = crate::abi::encode(call)?;
-
         // SAFETY: the message outlives the call.
         status(unsafe { imports::execute(message.as_ptr(), message.len(), batch) })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (call, batch);
-        Err(outside("execute"))
+        native::with("execute", |host| host.execute(&message, batch))?.map_err(Error::new)
     }
 }
 
-/// Runs the function `call` names once and records it as a graph.
-pub fn capture(call: &Call) -> Result<Graph> {
+/// Runs the function at the shape of `bucket` once on every rank and records it as a graph.
+pub fn capture(bucket: &Bucket) -> Result<Graph> {
+    let message = crate::abi::encode(bucket)?;
+
     #[cfg(target_arch = "wasm32")]
     {
-        let message = crate::abi::encode(call)?;
-
         // SAFETY: the message outlives the call.
         let id = handle(unsafe { imports::capture(message.as_ptr(), message.len()) })?;
         Ok(Graph { id })
@@ -710,8 +709,8 @@ pub fn capture(call: &Call) -> Result<Graph> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = call;
-        Err(outside("capture"))
+        let id = native::with("capture", |host| host.capture(&message))?.map_err(Error::new)?;
+        Ok(Graph { id })
     }
 }
 
@@ -725,8 +724,7 @@ pub fn replay(graph: &Graph, batch: u32) -> Result<()> {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (graph, batch);
-        Err(outside("replay"))
+        native::with("replay", |host| host.replay(graph.id, batch))?.map_err(Error::new)
     }
 }
 

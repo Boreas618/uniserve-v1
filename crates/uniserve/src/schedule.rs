@@ -117,12 +117,17 @@ impl Bucket {
         }
     }
 
-    /// The smallest of `buckets` that holds `call`; `None` when none is that large.
-    pub fn fit(buckets: &[Self], call: &Call) -> Option<Self> {
+    /// The smallest of `buckets` that holds `call` over `requests` requests: of the call's
+    /// function, with at least its tokens and its requests; `None` when none is that large.
+    pub fn fit(buckets: &[Self], call: &Call, requests: u32) -> Option<Self> {
         buckets
             .iter()
-            .filter(|bucket| bucket.function == call.name() && bucket.tokens >= call.tokens())
-            .min_by_key(|bucket| bucket.tokens)
+            .filter(|bucket| {
+                bucket.function == call.name()
+                    && bucket.tokens >= call.tokens()
+                    && bucket.requests >= requests
+            })
+            .min_by_key(|bucket| (bucket.tokens, bucket.requests))
             .cloned()
     }
 }
@@ -317,5 +322,42 @@ impl Block {
     /// The positions the block holds.
     pub fn positions(&self) -> u32 {
         self.positions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bucket(function: &'static str, tokens: u32, requests: u32) -> Bucket {
+        Bucket {
+            function: function.into(),
+            tokens,
+            requests,
+            micros: 0,
+        }
+    }
+
+    #[test]
+    fn a_call_fits_the_smallest_bucket_of_its_function_that_holds_its_tokens_and_requests() {
+        let buckets = [
+            bucket("decode", 1, 1),
+            bucket("decode", 8, 8),
+            bucket("decode", 32, 32),
+            bucket("prefill", 512, 4),
+            bucket("prefill", 2048, 4),
+        ];
+
+        // Five decoding requests take the decode bucket of eight rows.
+        let fit = Bucket::fit(&buckets, &Call::new("decode", 5), 5);
+        assert_eq!(fit, Some(bucket("decode", 8, 8)));
+
+        // A prompt of five tokens is a prefill, which no decode bucket holds.
+        let fit = Bucket::fit(&buckets, &Call::new("prefill", 5), 1);
+        assert_eq!(fit, Some(bucket("prefill", 512, 4)));
+
+        // More requests than any bucket of the function holds fit none.
+        assert_eq!(Bucket::fit(&buckets, &Call::new("prefill", 600), 5), None);
+        assert_eq!(Bucket::fit(&buckets, &Call::new("decode", 33), 33), None);
     }
 }

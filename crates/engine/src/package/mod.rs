@@ -93,6 +93,12 @@ pub(crate) fn replaces(prepared: &Arc<dyn TextModel>, serving: &Arc<dyn TextMode
     lock(&prepared.instance).0.host_mut().replaced = replaced;
 }
 
+/// The deployment's module `model` was opened in, which the rank's runner is resolved in too
+/// (`crate::runner::policy`); `None` for a model of the engine's own.
+pub(crate) fn module_of(model: &Arc<dyn TextModel>) -> Option<Module> {
+    package(&**model).map(|model| model.module.clone())
+}
+
 /// `model` as the model of a deployment module it is; `None` for a model of the engine's own.
 fn package(model: &dyn TextModel) -> Option<&PackageModel> {
     let model: &dyn std::any::Any = model;

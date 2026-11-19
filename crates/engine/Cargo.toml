@@ -60,6 +60,7 @@ registry.workspace = true
 step-probes.workspace = true
 # The built-in schedule every scheduler's registry starts from.
 arrival.workspace = true
+graph-runner.workspace = true
 # The KV program's keys and tiers, which the buffer pool's session names blocks by.
 scheduling.workspace = true
 serde = { workspace = true, features = ["rc"] }

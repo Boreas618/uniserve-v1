@@ -1,0 +1,323 @@
+"""The runner as a package (``specs/design.md`` §4.5, §14.2 stage 7).
+
+How a step executes is the runner registered at the key ``runner``: the
+built-in package ``graph-runner`` captures every shape the base prepared and
+replays the smallest that holds a step; a deployment covers it with a runner
+of its own. Capture and replay are the base's mechanism, which the runner
+calls (``capture``, ``replay``, ``execute``).
+
+Qwen3-32B (``Qwen3ForCausalLM``, BF16) serves on one GPU as the model package
+``packages/qwen3`` with the buckets of stage 1's reference: prefills of up to
+512 and 2048 tokens, decodes of 1, 8 and 32 rows.
+
+- **A runner that executes every step computes the graphs' logits.** One
+  deployment is served by the built-in runner and one whose ``main`` also
+  registers ``EagerRunner``, which captures nothing. Six prompts, each alone,
+  greedily, with the twenty most likely tokens at every generated and every
+  prompt position, are responded bit for bit alike by both: each step runs
+  the same kernels at the same prepared shape, replayed or launched now. The
+  built-in runner's deployment replays graphs (``uniserve_graph_replays_total``
+  grows) and the eager one replays none.
+- **A runner is replaced at a step boundary under load.** While a closed loop
+  of greedy requests runs on the built-in runner, the deployment's ``main``
+  is changed to register ``EagerRunner`` and the command is run again: the
+  next module's runner warms up beside the serving one, the switch is at a
+  step boundary, and from then on the steps execute rather than replay. No
+  request fails, every response of a prompt holds to its first one by vLLM's
+  near-tie rule, and the update commits once it stood its trial.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from uniserve_testing import admin, chat
+from uniserve_testing.assets import CHECKPOINTS
+from uniserve_testing.deployments import Deployments
+from uniserve_testing.servers import Server
+
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.gpu,
+    pytest.mark.gpus(1),
+    pytest.mark.model("qwen3-dense"),
+]
+
+#: The deployments' served model name.
+SERVED_MODEL = "qwen3-runner"
+
+#: The options of every deployment of the module: the prepared shapes,
+#: prefills of up to 512 and 2048 tokens and decodes of 1, 8 and 32 rows.
+OPTIONS: dict[str, Any] = {
+    "model": CHECKPOINTS["qwen3-dense"].model,
+    "served_model_name": SERVED_MODEL,
+    "max_model_len": 4096,
+    "cuda_graph_config": {
+        "prefill_token_sizes": [512, 2048],
+        "decode_batch_sizes": [1, 8, 32],
+    },
+}
+
+#: The `main` of a deployment served by the built-in runner.
+GRAPHS = "fn main() {\n    qwen3::register();\n}\n"
+
+#: The `main` of a deployment whose runner executes every step.
+EAGER = (
+    "fn main() {\n"
+    "    qwen3::register();\n"
+    "\n"
+    "    // Every step executes now: no shape is captured.\n"
+    "    uniserve::register::runner(uniserve::runner::EagerRunner);\n"
+    "}\n"
+)
+
+#: The prompts the comparison responds, short ones and two of many records,
+#: which prefill in the larger bucket.
+PROMPTS = (
+    "Name the planets of the solar system in order from the sun.",
+    "Write a haiku about a lighthouse in winter.",
+    "Explain in two sentences why the sky is blue.",
+    "List the first ten prime numbers, separated by commas.",
+    chat.long_prompt(12),
+    chat.long_prompt(40),
+)
+
+#: The tokens each compared response generates, and the candidates it reports
+#: at each generated and each prompt position.
+MAX_TOKENS = 32
+TOP = 20
+
+#: The fields of a response that name its response rather than compute it.
+UNCOMPARED = ("id", "created")
+
+#: The replays the engine counts, summed over its label sets.
+REPLAYS = "uniserve_graph_replays_total"
+
+#: One sample line of ``/metrics``.
+SAMPLE = re.compile(
+    r"^(?P<name>[a-zA-Z_:][\w:]*)(?P<labels>\{.*\})? (?P<value>\S+)$"
+)
+
+#: How a replacement stands its trial: a quarter of a minute, after which it
+#: commits by itself.
+UPDATES = {"update_config": {"trial": "15s"}}
+
+#: The prompts of the closed loop, one request in flight each.
+LOOP_PROMPTS = (
+    "Explain what a KV cache is in two sentences.",
+    "Name three prime numbers above one hundred.",
+    "Write one sentence about the sea.",
+    "What is 17 times 23?",
+    "Give a synonym for 'quick'.",
+    "Summarize the plot of a story about a lighthouse.",
+    "Translate 'good morning' into French.",
+    "List two uses of a thermometer.",
+)
+
+#: The tokens each request of the closed loop generates, and the candidates
+#: the near-tie rule reads at each.
+LOOP_TOKENS = 48
+LOOP_TOP = 5
+
+
+def dependencies(repository: Path) -> dict[str, Any]:
+    """The ``[dependencies]`` of a deployment of the interface crate and the
+    Qwen3 package.
+    """  # noqa: D205
+    return {
+        "uniserve": {"path": str(repository / "crates" / "uniserve")},
+        "qwen3": {"path": str(repository / "packages" / "qwen3")},
+    }
+
+
+def scored(base_url: str, prompt: str) -> str:
+    """The response to `prompt`, greedy, with the logprobs of every generated
+    and every prompt position, as the server sent it.
+    """  # noqa: D205
+    response = httpx.post(
+        f"{base_url}/v1/chat/completions",
+        json=chat.body(
+            SERVED_MODEL,
+            prompt,
+            MAX_TOKENS,
+            **chat.GREEDY,
+            **chat.NO_THINKING,
+            logprobs=True,
+            top_logprobs=TOP,
+            prompt_logprobs=TOP,
+            return_tokens_as_token_ids=True,
+        ),
+        timeout=chat.COMPLETION_S,
+    )
+    response.raise_for_status()
+    return response.text.strip()
+
+
+def computed(response: str) -> dict[str, Any]:
+    """What a response computed: everything it states but the fields that
+    name the response.
+    """  # noqa: D205
+    fields = json.loads(response)
+    for field in UNCOMPARED:
+        fields.pop(field, None)
+    return fields
+
+
+def replays(server: Server) -> float:
+    """The graphs the deployment's engines replayed so far, over every label
+    set of :data:`REPLAYS`; zero before the first replay is counted.
+    """  # noqa: D205
+    response = httpx.get(f"{server.base_url}/metrics", timeout=30.0)
+    response.raise_for_status()
+    found = 0.0
+    for line in response.text.splitlines():
+        match = SAMPLE.match(line)
+        if match is not None and match["name"] == REPLAYS:
+            found += float(match["value"])
+    return found
+
+
+def test_a_runner_that_executes_every_step_computes_the_graphs_logits(
+    deployments: Deployments, repository: Path
+) -> None:
+    responses: dict[str, list[str]] = {}
+    replayed: dict[str, float] = {}
+    for name, main in (("graphs", GRAPHS), ("eager", EAGER)):
+        with deployments.serve(
+            OPTIONS,
+            name=name,
+            dependencies=dependencies(repository),
+            main=main,
+        ) as server:
+            responses[name] = [
+                scored(server.base_url, prompt) for prompt in PROMPTS
+            ]
+            replayed[name] = replays(server)
+
+    for name, written in responses.items():
+        (deployments.directory / f"{name}.jsonl").write_text(
+            "".join(f"{response}\n" for response in written)
+        )
+    (deployments.directory / "replays.json").write_text(json.dumps(replayed))
+
+    # The built-in runner replays its graphs; a runner that executes every step
+    # replays none.
+    assert replayed["graphs"] >= len(PROMPTS) * MAX_TOKENS // 2, replayed
+    assert replayed["eager"] == 0, replayed
+    for prompt, expected, actual in zip(
+        PROMPTS, responses["graphs"], responses["eager"], strict=True
+    ):
+        assert computed(actual) == computed(expected), prompt[:60]
+
+
+class Traffic:
+    """A closed loop of greedy requests, one per prompt, that records every
+    response's ranked tokens and every failure as it happens.
+    """  # noqa: D205
+
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url
+        self.failures: list[str] = []
+        #: Each prompt's responses, in the order they completed.
+        self.responses: dict[str, list[list[tuple[str, set[str]]]]] = {
+            prompt: [] for prompt in LOOP_PROMPTS
+        }
+        self.completed = 0
+        self._progress = threading.Condition()
+        self._stop = threading.Event()
+        self._threads = [
+            threading.Thread(target=self._loop, args=(prompt,), daemon=True)
+            for prompt in LOOP_PROMPTS
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def served(self, count: int) -> None:
+        """Wait until the loop completed `count` requests, or one failed."""
+        with self._progress:
+            self._progress.wait_for(
+                lambda: self.completed >= count or bool(self.failures)
+            )
+
+    def _loop(self, prompt: str) -> None:
+        while not self._stop.is_set():
+            try:
+                response = chat.complete(
+                    self.base_url,
+                    chat.body(
+                        SERVED_MODEL,
+                        prompt,
+                        LOOP_TOKENS,
+                        **chat.GREEDY,
+                        **chat.NO_THINKING,
+                        logprobs=True,
+                        top_logprobs=LOOP_TOP,
+                    ),
+                )
+            except httpx.HTTPError as error:
+                with self._progress:
+                    self.failures.append(f"{prompt!r}: {error!r}")
+                    self._progress.notify_all()
+                return
+            with self._progress:
+                self.responses[prompt].append(chat.ranked_tokens(response))
+                self.completed += 1
+                self._progress.notify_all()
+
+    def stop(self) -> None:
+        """End the loop once every request in flight responded."""
+        self._stop.set()
+        for thread in self._threads:
+            thread.join()
+
+
+def test_a_runner_is_replaced_at_a_step_boundary_under_load(
+    deployments: Deployments, repository: Path
+) -> None:
+    with deployments.serve(
+        {**OPTIONS, **UPDATES},
+        name="replaced",
+        dependencies=dependencies(repository),
+        main=GRAPHS,
+    ) as server:
+        traffic = Traffic(server.base_url)
+        try:
+            traffic.served(len(LOOP_PROMPTS))
+            before = replays(server)
+
+            # The next package: the same crate, its `main` registering a runner
+            # that executes every step.
+            assert server.package is not None
+            (server.package / "src" / "main.rs").write_text(EAGER)
+            record = admin.revision(admin.change(server, {}))
+
+            # Requests keep completing on the eager runner after the commit,
+            # and no step replays a graph any more. The engines report their
+            # counts about once a second.
+            time.sleep(3)
+            switched = replays(server)
+            completed = traffic.completed
+            traffic.served(completed + 2 * len(LOOP_PROMPTS))
+            after = replays(server)
+        finally:
+            traffic.stop()
+
+    (deployments.directory / "replays.json").write_text(
+        json.dumps({"before": before, "switched": switched, "after": after})
+    )
+    assert not traffic.failures, traffic.failures
+    assert record["effect"] == "generation", record
+    assert before > 0, before
+    assert after == switched, (switched, after)
+    for prompt, responses in traffic.responses.items():
+        for index, response in enumerate(responses[1:], start=1):
+            chat.assert_logprobs_close(
+                responses[0], response, f"{prompt!r} {index}"
+            )

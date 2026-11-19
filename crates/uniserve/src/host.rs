@@ -248,6 +248,27 @@ pub trait Host: Send + 'static {
         Err(self.absent("broadcast"))
     }
 
+    /// Captures, on every rank of the runner's group, the model's function at the shape of the
+    /// bucket `bucket` encodes (`crate::schedule::Bucket`): the handle of the graph a replay
+    /// names. A shape the base did not prepare is refused.
+    fn capture(&mut self, bucket: &[u8]) -> Result<u32, String> {
+        let _ = bucket;
+        Err(self.absent("capture"))
+    }
+
+    /// Replays the graph `graph` on the batch `batch` of the step being run.
+    fn replay(&mut self, graph: u32, batch: u32) -> Result<(), String> {
+        let _ = (graph, batch);
+        Err(self.absent("replay"))
+    }
+
+    /// Executes the function the call `call` encodes (`crate::model::Call`) on the batch
+    /// `batch` of the step being run, every kernel launched now.
+    fn execute(&mut self, call: &[u8], batch: u32) -> Result<(), String> {
+        let _ = (call, batch);
+        Err(self.absent("execute"))
+    }
+
     /// The field `field` of the record of request `request` (`crate::base::RequestField`).
     fn request_field(&mut self, request: u64, field: u32) -> u64 {
         let _ = (request, field);

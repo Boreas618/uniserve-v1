@@ -879,6 +879,36 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
         },
     )?;
 
+    // A runner's calls: the base captures and replays its graphs and executes its steps.
+    linker.func_wrap(
+        M,
+        "capture",
+        |mut caller: Caller<'_, State<H>>, bucket: u32, len: u32| {
+            let bucket = read(&mut caller, bucket, len)?;
+            let result = caller.data_mut().host.capture(&bucket);
+            Ok(handle(&mut caller, result))
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        "replay",
+        |mut caller: Caller<'_, State<H>>, graph: u32, batch: u32| {
+            let result = caller.data_mut().host.replay(graph, batch);
+            status(&mut caller, result)
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        "execute",
+        |mut caller: Caller<'_, State<H>>, call: u32, len: u32, batch: u32| {
+            let call = read(&mut caller, call, len)?;
+            let result = caller.data_mut().host.execute(&call, batch);
+            Ok(status(&mut caller, result))
+        },
+    )?;
+
     linker.func_wrap(
         M,
         "copy",
