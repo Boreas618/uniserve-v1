@@ -742,9 +742,12 @@ async fn go_on(
 
     let listener_resumed = resume_listener(listener, &mut taken)
         .context("resuming the client listener")?;
-    let admin = crate::http::admin::Listener::resume(resume_listener(admin, &mut taken)?, &instance);
+    let admin = crate::http::admin::Listener::resume(
+        resume_listener(admin, &mut taken).context("resuming the admin socket")?,
+        &instance,
+    );
     let command = crate::http::command::Listener::resume(
-        resume_listener(command, &mut taken)?,
+        resume_listener(command, &mut taken).context("resuming the command's socket")?,
         &deployment,
     )?;
     let commanded = commanded.map(|at| taken.take(at)).transpose()?;
