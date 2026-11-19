@@ -150,6 +150,7 @@ impl Forward for TinyRunner {
             max_kv_len: self.bound.get(),
             draft_lens: None,
             rope_positions: None,
+            image_rows: None,
             live_tokens: None,
         };
         batch.check()?;

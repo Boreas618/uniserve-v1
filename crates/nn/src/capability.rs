@@ -75,6 +75,10 @@ pub struct TokenBatch {
     /// rows of an image ([`Vision`]); `None` when every row is text, whose coordinate on every
     /// axis is its entry of `positions`.
     pub rope_positions: Option<Tensor>,
+    /// The image rows of a prefill, lent to a model that computes its step whole
+    /// ([`CausalLm::step`]), which places them itself: execution places them in the embeddings
+    /// of every other model. `None` for a batch that holds no image rows.
+    pub image_rows: Option<ImageRows>,
     /// `[1]` U32: the token rows of this batch that are live, when execution states them.
     ///
     /// A captured bucket is wider than the batch that fills it. A module that partitions work by
@@ -93,6 +97,17 @@ pub struct TokenBatch {
     /// execution reads from the request's token ids as it reads positions. It is an input,
     /// not state: nothing is kept, checkpointed or committed for it.
     pub token_history: Option<Tensor>,
+}
+
+/// The image rows of a prefill ([`TokenBatch::image_rows`]): the features each image row takes
+/// in place of its placeholder token's embedding.
+#[derive(Clone, Debug)]
+pub struct ImageRows {
+    /// `[tokens, hidden]` in the model's activation type: at an image row, the row of the encoder
+    /// output its block holds ([`Vision::encode_image`]); at any other row, nothing to read.
+    pub features: Tensor,
+    /// `[tokens, 1]` U8: one at an image row, zero at a text row.
+    pub marks: Tensor,
 }
 
 impl TokenBatch {
@@ -1602,6 +1617,7 @@ mod tests {
             max_kv_len: 4_096,
             draft_lens: None,
             rope_positions: None,
+            image_rows: None,
             live_tokens: None,
             token_ids: None,
             token_history: None,

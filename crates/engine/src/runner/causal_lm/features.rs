@@ -14,7 +14,8 @@
 //! ```
 //!
 //! An image row's position is the logical position its block starts at, so the coordinates
-//! move there. The buffer lies at fixed addresses, so a captured prefill reads the images of
+//! move there. A model that computes its step whole is lent the buffer's features and marks of
+//! the batch's tokens instead (`nn::ImageRows`), and places them as `embedded` above. The buffer lies at fixed addresses, so a captured prefill reads the images of
 //! whatever batch it replays for:
 //!
 //! | Buffer | Type and extent |
@@ -29,6 +30,7 @@
 use std::sync::Arc;
 
 use crate::batch::{Batch, Rows, VisionRows};
+use nn::ImageRows;
 use nn::family::TextModel;
 use platform::Stream;
 use tensor::{DType, Tensor};
@@ -291,6 +293,16 @@ impl Features {
             .broadcast_as(embedded.shape())?;
 
         Ok(marks.where_cond(&self.features.narrow(0, 0, tokens)?, embedded)?)
+    }
+
+    /// The image rows of a prefill of `tokens` tokens, as a model that computes its step whole
+    /// is lent them: the buffer's features and marks of those tokens, which it places itself as
+    /// [`Features::merge`] places them.
+    pub(super) fn rows(&self, tokens: usize) -> Result<ImageRows> {
+        Ok(ImageRows {
+            features: self.features.narrow(0, 0, tokens)?,
+            marks: self.marks.narrow(0, 0, tokens)?,
+        })
     }
 
     /// The `[axes, tokens]` I32 rotary coordinates of a prefill of `tokens` tokens at

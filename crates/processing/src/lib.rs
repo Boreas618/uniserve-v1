@@ -54,7 +54,7 @@ mod vocabulary;
 pub use canvas::{CanvasError, CanvasRule, CoverCrop, cover_crop};
 pub use family::{FAMILIES, Family, Registry, RegistryError, ResolveError, RootFile};
 pub use frames::{ClipSpan, FrameClips, requested_frames};
-pub use image::{ImageBlock, ImageFamily, ImageProcessor};
+pub use image::{ImageBlock, ImageFamily, ImagePatches, ImageProcessor};
 pub use media::{
     AudioMetadata, FrameRate, ImageMetadata, MediaMetadata, VideoMetadata, resampled_len,
 };

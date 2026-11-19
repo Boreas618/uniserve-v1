@@ -16,9 +16,9 @@
 
 use processing::{
     BasePin, ChatCheckpoint, ChatProfile, ChatTemplate, ConditionInput, Family, ImageBlock,
-    ImageFamily, ImageProcessor, InputError, Length, MediaMetadata, ReasoningFormat, RootFile,
-    Serving, ToolCallFormat, VideoBinding, VideoFamily, VideoInput, VideoProcessor, VideoSpec,
-    Vocabulary,
+    ImageFamily, ImagePatches, ImageProcessor, InputError, Length, MediaMetadata, ReasoningFormat,
+    RootFile, Serving, ToolCallFormat, VideoBinding, VideoFamily, VideoInput, VideoProcessor,
+    VideoSpec, Vocabulary,
 };
 use scheduling::processing::video::{Canvas, ConditionMedia, ConditionRole, ImageFit};
 
@@ -136,6 +136,32 @@ impl ImageProcessor for TestImages {
             tokens: (width / 32) * (height / 32),
             positions: (width / 32).max(height / 32),
         })
+    }
+
+    /// Sixteen-pixel patches, two a merged token's side.
+    fn grid(&self, width: u32, height: u32) -> Result<[u32; 3], String> {
+        Ok([1, height / 32 * 2, width / 32 * 2])
+    }
+
+    fn patches(&self) -> ImagePatches {
+        ImagePatches {
+            side: 16,
+            temporal: 2,
+            merge: 2,
+            channels: 3,
+            mean: [0.5; 3],
+            std: [0.5; 3],
+        }
+    }
+
+    fn max_tokens(&self) -> u32 {
+        u32::MAX
+    }
+
+    /// The block's merged tokens in raster order, one axis.
+    fn coordinates(&self, grid: [u32; 3]) -> Result<Vec<Vec<i32>>, String> {
+        let [time, height, width] = grid;
+        Ok(vec![(0..(time * height * width / 4) as i32).collect()])
     }
 }
 

@@ -59,6 +59,17 @@ operator! {
 }
 
 operator! {
+    /// `out = mask ? on_true : on_false` elementwise (PyTorch's `where`), the U8 `mask` broadcast
+    /// to the shape of the other two.
+    WhereCond, WhereCondArgs = "where_cond" {
+        mask: read,
+        on_true: read,
+        on_false: read,
+        out: output,
+    }
+}
+
+operator! {
     /// `out = lhs - rhs`, the shapes broadcast against each other.
     BroadcastSub, BroadcastSubArgs = "broadcast_sub" { lhs: read, rhs: read, out: output }
 }
@@ -378,6 +389,23 @@ impl Tensor {
             call::<BroadcastDiv>(BroadcastDivArgs {
                 lhs: self,
                 rhs,
+                out,
+            })
+        })
+    }
+
+    /// `on_true` where `self`, a U8 mask broadcast to their shape, is set, and `on_false`
+    /// elsewhere (PyTorch's `torch.where(mask, on_true, on_false)`).
+    ///
+    /// # Errors
+    ///
+    /// A mask that does not broadcast, or two values of other shapes or element types.
+    pub fn where_cond(&self, on_true: &Tensor, on_false: &Tensor) -> Result<Tensor> {
+        made(|out| {
+            call::<WhereCond>(WhereCondArgs {
+                mask: self,
+                on_true,
+                on_false,
                 out,
             })
         })

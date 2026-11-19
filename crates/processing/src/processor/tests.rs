@@ -10,7 +10,7 @@ use serde_json::{Map, json};
 use super::*;
 use crate::chat::CHATML_TEMPLATE;
 use crate::minimax_h3::{ConditionPacking, DenoiserInfo, ReferenceLimits, ServedCanvas, VideoTask};
-use crate::qwen_vl::ProcessorConfig;
+use crate::qwen_vl::ImageRules;
 use crate::testing::{Characters, chat};
 
 /// The id of `<think>`, of `</think>` and of `<|im_end|>` in [`Characters::chat`].
@@ -325,7 +325,7 @@ fn image_parts_become_blocks_where_the_template_writes_their_placeholder() {
         request.images = vec![size];
         let prompt = program.render(request.clone()).unwrap();
 
-        let rule = ProcessorConfig::parse(VISION_PROCESSOR, VISION_PROCESSOR).unwrap();
+        let rule = ImageRules::parse(VISION_PROCESSOR, VISION_PROCESSOR).unwrap();
         let block = rule.block(size.width, size.height).unwrap();
         assert_eq!(
             prompt.segments,

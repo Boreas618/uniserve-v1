@@ -14,6 +14,15 @@
 //!
 //! A step is the model's own forward, whole: token ids in, each row's token out, the base's
 //! `sample` kernel being the runner's selection ([`nn::CausalLm::step`]).
+//!
+//! A model that declares a context keyed by content takes images: the context is its encoder's
+//! output, which the base lays out as the rank's encoder outputs, keyed by the image's digest
+//! and kept on the device and in the host encoder pool (`crate::runner::vision`). The rank sizes
+//! an image and lays its pixels out by the image processor the checkpoint's family binds to its
+//! processor files, the rules request processing sized the image's block by
+//! ([`processing::ImageProcessor`]), and the model's function `encode` computes the rows
+//! ([`PackageModel::encode`]). A prefill lends the context as the rows its image tokens take and
+//! their marks, with each token's rotary coordinates as its positions (`uniserve::context`).
 
 mod compute;
 mod host;
@@ -24,20 +33,25 @@ pub(crate) mod video;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use nn::family::{
     CacheShape, ExpertShape, StateField, StateRows, StateShape, TextModel, TokenHistory,
 };
-use nn::{CausalLm, ExpertExchange, KvCache, RecurrentState, TokenBatch, WeightLoader};
+use nn::{
+    CausalLm, ExpertExchange, KvCache, PatchFormat, PixelNorm, RecurrentState, TokenBatch, Vision,
+    WeightLoader,
+};
+use processing::ImageProcessor;
 use registry::{Budget, Instance, Module};
 use service::lock;
 use tensor::{DType, Tensor};
 use uniserve::context::Context;
 use uniserve::mesh::{DeviceMesh, Split};
 use uniserve::model::Outputs;
+use uniserve::request::{Request, RequestId};
 
-use host::{Keys, Overwritten, Select, ShapeHost, TensorHost};
+use host::{Keys, Overwritten, Record, Select, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
 const MODEL: &str = "Model";
@@ -48,7 +62,14 @@ const STATE: u32 = 1;
 const FORWARD: u32 = 3;
 
 /// The requests a causal step lends its model's forward: none, its rows being in its tensors.
-const NO_REQUESTS: &[uniserve::request::Request] = &[];
+const NO_REQUESTS: &[Request] = &[];
+
+/// The function of a model that computes an image's rows of its context keyed by content.
+const ENCODE: &str = "encode";
+
+/// The field of an encode's request record that states the image's patch grid,
+/// `"time,rows,columns"`.
+const GRID: &str = "grid";
 
 /// A rank that holds every part of every tensor.
 const WHOLE: DeviceMesh = DeviceMesh {
@@ -173,14 +194,13 @@ pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BT
 }
 
 /// The model `module` registers for `architecture`, opened on this rank over `loader`'s
-/// weights.
+/// weights; `family` is the checkpoint's family as request processing serves it, whose image
+/// processor sizes the images of a model that declares a context keyed by content.
 ///
 /// The model is first opened over extents alone, whose forward of one token states what the
 /// base lays out before it computes: each attention layer's keys and values, the hidden width,
 /// the element type and the vocabulary ([`ShapeHost`]). The base lays out one appended context
 /// of every layer's keys and values.
-///
-/// # Errors
 ///
 /// The model serves in an instance of a probed copy of the module when the deployment's probes
 /// attach to some of its functions, `bracketed`, in the order the copy numbers them: each call of
@@ -190,11 +210,12 @@ pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BT
 /// # Errors
 ///
 /// A module that registers no model for the architecture, an instance that fails, a split of
-/// the model (a package's model is served whole on one rank), or a forward that states another
-/// cache than that context.
+/// the model (a package's model is served whole on one rank), a forward that states another
+/// cache than that context, or a context keyed by content of a checkpoint whose family binds no
+/// image processor to it.
 pub(crate) fn load(
     module: &Module,
-    architecture: &str,
+    (architecture, family): (&str, &processing::Family),
     checkpoint: &nn::Checkpoint,
     loader: &WeightLoader<'_>,
     bracketed: &[String],
@@ -216,9 +237,18 @@ pub(crate) fn load(
         (&host.keys, &host.draft_keys),
         &host.states,
         &host.rows,
-        &contexts,
+        (&contexts, row_bytes(&table, dtype)?),
     )?;
     let experts = host.experts.clone();
+
+    // A model that encodes images sizes and lays them out by its family's image processor.
+    let encodes = backings
+        .iter()
+        .any(|(_, backing)| *backing == Backing::Content);
+    let images = match encodes {
+        true => Some(Images::bind(family, checkpoint, dtype)?),
+        false => None,
+    };
 
     let served = match bracketed.is_empty() {
         true => module.clone(),
@@ -265,7 +295,8 @@ pub(crate) fn load(
         })
         .collect();
 
-    Ok(Arc::new(PackageModel {
+    // The rules encode through the model that holds them.
+    Ok(Arc::new_cyclic(|this| PackageModel {
         instance: Mutex::new((instance, model)),
         retired: Mutex::new(Vec::new()),
         module: served,
@@ -279,7 +310,98 @@ pub(crate) fn load(
         draft,
         states,
         backings,
+        images: images.map(|rules| Images {
+            model: Weak::clone(this),
+            ..rules
+        }),
     }))
+}
+
+/// The bytes of one row of the model's width, the embedding table `table` (`[vocabulary,
+/// hidden]`) of `dtype` elements: what a position of its encoder's output holds.
+fn row_bytes(table: &[usize], dtype: DType) -> nn::Result<usize> {
+    let element = dtype
+        .size_in_bytes()
+        .ok_or_else(|| refused("its embeddings are of an element type of no whole bytes"))?;
+    Ok(table.get(1).copied().unwrap_or(0) * element)
+}
+
+/// The image processor of a model that encodes images: how the rank sizes an image, lays its
+/// pixels out and places its rows ([`processing::ImageProcessor`]), and the rotary axes of a
+/// row's coordinates.
+struct Images {
+    processor: Box<dyn ImageProcessor>,
+    /// The rotary axes of a row's coordinates.
+    axes: u32,
+    /// The processor's patch rows, in the model's activation type.
+    format: PatchFormat,
+    /// The model whose `encode` computes an image's rows, which holds these rules.
+    model: Weak<PackageModel>,
+}
+
+impl Images {
+    /// The image processor `family` binds to `checkpoint`'s processor files, as request
+    /// processing binds it to size the images' blocks. The worker binds it with no option: a
+    /// deployment's processor options are request processing's.
+    ///
+    /// # Errors
+    ///
+    /// A family that takes no images, processor files the checkpoint lacks or the family
+    /// refuses.
+    fn bind(
+        family: &processing::Family,
+        checkpoint: &nn::Checkpoint,
+        dtype: DType,
+    ) -> nn::Result<Self> {
+        let processing::Serving::Chat(processing::ChatProfile {
+            images: Some(images),
+            ..
+        }) = family.serving
+        else {
+            return Err(refused(format!(
+                "it encodes images, and the family {} takes none",
+                family.id
+            )));
+        };
+        let files = images
+            .processor_files()
+            .iter()
+            .map(|name| {
+                let path = checkpoint.root().join(name);
+                std::fs::read_to_string(&path).map_err(|source| nn::Error::Io { path, source })
+            })
+            .collect::<nn::Result<Vec<_>>>()?;
+        let processor = images
+            .bind(&files, &serde_json::Map::new())
+            .map_err(|problem| nn::Error::Checkpoint {
+                path: checkpoint.root().to_path_buf(),
+                problem,
+            })?;
+
+        // The axes of the smallest block's coordinates: one merge block of one frame.
+        let patches = processor.patches();
+        let axes = processor
+            .coordinates([1, patches.merge, patches.merge])
+            .map_err(refused)?
+            .len() as u32;
+        let format = PatchFormat {
+            side: patches.side,
+            temporal: patches.temporal,
+            merge: patches.merge,
+            channels: patches.channels,
+            norm: PixelNorm {
+                mean: patches.mean,
+                std: patches.std,
+            },
+            dtype,
+        };
+        Ok(Self {
+            processor,
+            axes,
+            format,
+            model: Weak::new(),
+        })
+    }
 }
 
 /// Opens the model in `instance`, over extents, and runs its forward of one token and its draft
@@ -308,11 +430,15 @@ fn forward_one_token(
             host.lend(&[1], DType::U32),
             host.lend(&[1], DType::F32),
         ];
+        // A token holds no row of a context keyed by content, which is lent neither half.
         let lent: Vec<(String, u32, u32)> = contexts
             .iter()
-            .map(|(name, _)| {
-                let (past, present) = host.lend_context(name);
-                (name.clone(), past, present)
+            .map(|(name, context)| match context.keyed_by_content() {
+                true => (name.clone(), 0, 0),
+                false => {
+                    let (past, present) = host.lend_context(name);
+                    (name.clone(), past, present)
+                }
             })
             .collect();
         let computed: Result<Outputs, _> = instance.call(
@@ -350,6 +476,10 @@ enum Backing {
     /// A recurrent state a request keeps, its runs of layers, written in place by every step,
     /// whose snapshots the base keeps at block boundaries as checkpoints.
     State(Vec<StateShape>),
+    /// The encoder outputs of a request's images: rows of the model's width, which the model's
+    /// `encode` writes and a prefill places at the image's tokens. The rank keeps them as its
+    /// encoder outputs, keyed by the image's digest.
+    Content,
 }
 
 /// What the base lays out for the contexts a model declares (`specs/design.md` §6.2), in the
@@ -369,13 +499,15 @@ enum Backing {
 ///   wrote (a convolution's window, a delta rule's matrices), in runs of layers of the same
 ///   fields; together they are the context's declared bytes. A context the forward wrote
 ///   through no such operator is one field of its bytes.
+/// - An appended context keyed by content is the encoder outputs of the request's images, one
+///   row of the model's width, `row` bytes, a position; a model has at most one.
 ///
-/// A window or a keying by content has no layout for a package yet, and refuses the model.
+/// A window has no layout for a package yet, and refuses the model.
 fn layout(
     (keys, draft_keys): (&Keys, &Keys),
     recorded: &BTreeMap<String, BTreeMap<usize, Vec<StateField>>>,
     rows: &BTreeMap<String, (Vec<usize>, DType)>,
-    contexts: &[(String, Context)],
+    (contexts, row): (&[(String, Context)], usize),
 ) -> nn::Result<Vec<(String, Backing)>> {
     let mut backings: Vec<(String, Backing)> = Vec::with_capacity(contexts.len());
     for (name, context) in contexts {
@@ -385,14 +517,23 @@ fn layout(
                  by name"
             )));
         }
-        if context.kept().is_some() || context.keyed_by_content() {
+        if context.kept().is_some() {
             return Err(refused(format!(
-                "its context `{name}` declares a window or a keying by content, which the base \
-                 lays out for no package yet"
+                "its context `{name}` declares a window, which the base lays out for no package \
+                 yet"
             )));
         }
         let bytes = context.bytes();
-        let backing = if !context.appends() {
+        let backing = if context.keyed_by_content() {
+            if !context.appends() || bytes != row {
+                return Err(refused(format!(
+                    "its context `{name}` keyed by content holds {bytes} bytes a position: the \
+                     base keeps an encoder's output as appended rows of the model's width, {row} \
+                     bytes"
+                )));
+            }
+            Backing::Content
+        } else if !context.appends() {
             Backing::State(overwritten(name, bytes, recorded.get(name))?)
         } else if let Some(layers) = keys.get(name) {
             Backing::Pages(pages(name, bytes, layers)?)
@@ -415,6 +556,17 @@ fn layout(
             )));
         };
         backings.push((name.clone(), backing));
+    }
+
+    let encoders = backings
+        .iter()
+        .filter(|(_, backing)| *backing == Backing::Content)
+        .count();
+    if encoders > 1 {
+        return Err(refused(format!(
+            "it declares {encoders} contexts keyed by content: the base keeps one encoder's \
+             outputs"
+        )));
     }
 
     let caches = backings
@@ -564,6 +716,9 @@ struct PackageModel {
     states: Vec<StateShape>,
     /// What backs each context the model declares, by name, in its order.
     backings: Vec<(String, Backing)>,
+    /// The image processor of a model that encodes images (one that declares a context keyed by
+    /// content); `None` for a model that takes none.
+    images: Option<Images>,
 }
 
 /// What one call of the model's function computes over: the batch, its token ids, the rows
@@ -591,8 +746,17 @@ impl PackageModel {
         over: Over<'_>,
         select: &mut Select<'_>,
     ) -> nn::Result<(Tensor, Tensor)> {
+        self.guarded(|model, loaded| model.attempt(loaded, function, over, select))
+    }
+
+    /// `attempt` in the serving instance, run once more in a new one when it trapped having
+    /// launched no kernel ([`PackageModel::call`]).
+    fn guarded<T>(
+        &self,
+        mut attempt: impl FnMut(&Self, &mut (Instance<TensorHost>, u64)) -> nn::Result<T>,
+    ) -> nn::Result<T> {
         let mut loaded = lock(&self.instance);
-        let first = self.attempt(&mut loaded, function, over, select);
+        let first = attempt(self, &mut loaded);
         let (instance, _) = &*loaded;
         let Some(trap) = instance.ended().map(str::to_owned) else {
             return first;
@@ -608,7 +772,56 @@ impl PackageModel {
         if launched > 0 {
             return first;
         }
-        self.attempt(&mut loaded, function, over, select)
+        attempt(self, &mut loaded)
+    }
+
+    /// The model's `encode` of one image of `grid`: its patch rows `pixels` in, its rows written
+    /// into `out`, the encoder output the rank keeps for the image. The context keyed by content
+    /// is lent as those two halves, every other context as neither, and the grid in the record
+    /// of the call's one request ([`GRID`]).
+    fn encode(&self, grid: [u32; 3], pixels: &Tensor, out: &Tensor) -> nn::Result<()> {
+        self.guarded(|model, loaded| {
+            let (instance, handle) = (&mut loaded.0, loaded.1);
+            let host = instance.host_mut();
+            host.launched = 0;
+
+            let contexts: Vec<(String, u32, u32)> = model
+                .backings
+                .iter()
+                .map(|(name, backing)| match backing {
+                    Backing::Content => (
+                        name.clone(),
+                        host.lend(pixels.clone()),
+                        host.lend(out.clone()),
+                    ),
+                    _ => (name.clone(), 0, 0),
+                })
+                .collect();
+            let [time, rows, columns] = grid;
+            host.lend_requests(vec![Record {
+                extra: HashMap::from([(GRID.to_owned(), format!("{time},{rows},{columns}"))]),
+                ..Record::default()
+            }]);
+            let requests = [Request::new(RequestId(0), None)];
+
+            let computed: Result<Outputs, _> = instance.call(
+                MODEL,
+                &model.architecture,
+                FORWARD,
+                &(handle, ENCODE, 0u32, [0u32; 5], contexts, &requests[..]),
+            );
+            let host = instance.host_mut();
+            // The base holds whatever the function returned, and releases it.
+            let ended = computed.map_err(refused).and_then(|outputs| {
+                let returned = outputs.chosen().into_iter().chain(outputs.last_hidden());
+                for tensor in returned.chain(outputs.outputs().map(|(_, tensor)| tensor)) {
+                    host.take(tensor.handle()).map_err(refused)?;
+                }
+                Ok(())
+            });
+            host.end_lending();
+            ended
+        })
     }
 
     /// Loads the model's package again in a new instance after a trap ended the serving one,
@@ -640,9 +853,11 @@ impl PackageModel {
     ) -> nn::Result<(Tensor, Tensor)> {
         let (instance, model) = (&mut loaded.0, loaded.1);
         let host = instance.host_mut();
+        // A prefill with image rows states each token's rotary coordinates as its positions.
+        let positions = batch.rope_positions.as_ref().unwrap_or(&batch.positions);
         let inputs = [
             host.lend(ids.clone()),
-            host.lend(batch.positions.clone()),
+            host.lend(positions.clone()),
             host.lend(batch.query_offsets.clone()),
             host.lend(logits.clone()),
             host.lend(sampling.clone()),
@@ -654,7 +869,8 @@ impl PackageModel {
         // slots and the live state they index, written in place, whose snapshots the base keeps
         // and restores around the step; a context of rows is the rows a draft continues from,
         // and what a forward keeps in it is the step's last hidden states, which the runner
-        // keeps.
+        // keeps; a context keyed by content is a prefill's image rows and their marks, and
+        // neither half for a step without them.
         let mut first = 0;
         let mut overwritten = Vec::new();
         let mut kept = None;
@@ -662,6 +878,17 @@ impl PackageModel {
         for (name, backing) in &self.backings {
             let inert = || (batch.seq_lens.clone(), batch.slot_mapping.clone());
             let (past, present) = match backing {
+                Backing::Content => {
+                    let lent = match &batch.image_rows {
+                        Some(rows) => (
+                            host.lend(rows.features.clone()),
+                            host.lend(rows.marks.clone()),
+                        ),
+                        None => (0, 0),
+                    };
+                    contexts.push((name.clone(), lent.0, lent.1));
+                    continue;
+                }
                 Backing::Pages(_) | Backing::DraftPages(_) => inert(),
                 Backing::Rows => match rows {
                     Some(rows) => (rows.clone(), rows.clone()),
@@ -860,6 +1087,82 @@ impl TextModel for PackageModel {
     fn token_history(&self) -> Option<TokenHistory> {
         None
     }
+
+    fn vision(&self) -> Option<&dyn Vision> {
+        self.images.as_ref().map(|rules| rules as &dyn Vision)
+    }
+}
+
+/// The images of a model that encodes images, as the rank sizes and places them: the family's
+/// image processor's rules, and the model's `encode` ([`PackageModel::encode`]).
+impl Vision for Images {
+    fn image_grid(&self, height: u32, width: u32) -> nn::Result<[u32; 3]> {
+        self.processor.grid(width, height).map_err(refused)
+    }
+
+    fn patch_format(&self) -> PatchFormat {
+        self.format
+    }
+
+    fn image_rows(&self, grid: [u32; 3]) -> nn::Result<u32> {
+        if grid[0] != 1 {
+            return Err(refused(format!(
+                "an image is one time step, not the grid {grid:?}"
+            )));
+        }
+        let coordinates = self.processor.coordinates(grid).map_err(refused)?;
+
+        Ok(coordinates.first().map_or(0, Vec::len) as u32)
+    }
+
+    fn max_image_rows(&self) -> u32 {
+        self.processor.max_tokens()
+    }
+
+    /// One time step, its sides the most nearly equal whole merge blocks that make `rows` rows.
+    fn bucket_grid(&self, rows: u32) -> nn::Result<[u32; 3]> {
+        let merge = self.format.merge;
+        let short = (1..=rows.isqrt())
+            .rev()
+            .find(|side| rows.is_multiple_of(*side));
+        match short {
+            Some(short) => Ok([1, short * merge, rows / short * merge]),
+            None => Err(refused(format!("no image grid encodes to {rows} rows"))),
+        }
+    }
+
+    fn position_axes(&self) -> u32 {
+        self.axes
+    }
+
+    fn image_positions(&self, grid: [u32; 3], start: u32) -> nn::Result<Tensor> {
+        let start = i32::try_from(start)
+            .map_err(|_| refused(format!("an image block at position {start}")))?;
+        let axes = self.processor.coordinates(grid).map_err(refused)?;
+        let rows = axes.first().map_or(0, Vec::len);
+        let values: Vec<i32> = axes.iter().flatten().map(|value| value + start).collect();
+
+        Ok(Tensor::from_vec(
+            values,
+            (axes.len(), rows),
+            &tensor::Device::Cpu,
+        )?)
+    }
+
+    fn encode_image(&self, grid: [u32; 3], pixels: &Tensor, out: &Tensor) -> nn::Result<()> {
+        let model = self
+            .model
+            .upgrade()
+            .ok_or_else(|| refused("an image is encoded after its model was released"))?;
+        let rows = self.image_rows(grid)? as usize;
+        if out.dims() != [rows, model.hidden as usize] {
+            return Err(refused(format!(
+                "an image of {rows} rows written into {:?}",
+                out.dims()
+            )));
+        }
+        model.encode(grid, pixels, out)
+    }
 }
 
 #[cfg(test)]
@@ -877,6 +1180,9 @@ mod tests {
 
     /// The bytes a position of the attention layers' keys and values takes.
     const KV: usize = 4 * 2 * 8 * 128 * 2;
+
+    /// The bytes of one row of the model's width: 2048 BF16 elements.
+    const ROW: usize = 2048 * 2;
 
     /// What a forward of one token writes of a gated delta network's state in each of `layers`
     /// layers: a window of three inputs of 64 BF16 channels, and four FP32 matrices of 16 × 16.
@@ -925,7 +1231,7 @@ mod tests {
             (&keys("kv", 4, 8), &Keys::new()),
             &gated_delta(3),
             &BTreeMap::new(),
-            &contexts,
+            (&contexts, ROW),
         )
         .unwrap();
 
@@ -954,7 +1260,7 @@ mod tests {
             (&keys("kv", 4, 8), &Keys::new()),
             &gated_delta(3),
             &BTreeMap::new(),
-            &contexts,
+            (&contexts, ROW),
         )
         .err()
         .map(|error| error.to_string())
@@ -969,7 +1275,7 @@ mod tests {
             (&keys("kv", 4, 8), &Keys::new()),
             &BTreeMap::new(),
             &BTreeMap::new(),
-            &contexts,
+            (&contexts, ROW),
         )
         .unwrap();
         let [_, (_, Backing::State(runs))] = &backings[..] else {
@@ -999,7 +1305,7 @@ mod tests {
             (&keys("kv", 4, 8), &keys("draft", 1, 8)),
             &gated_delta(3),
             &rows,
-            &contexts,
+            (&contexts, ROW),
         )
         .unwrap();
 
@@ -1010,16 +1316,36 @@ mod tests {
         assert!(matches!(kinds[3], Backing::DraftPages(cache) if cache.layers == 1));
     }
 
+    /// A model that takes images declares its encoder's output, appended rows of its width keyed
+    /// by content, beside its cache: the base keeps it as the rank's encoder outputs.
+    #[test]
+    fn a_context_keyed_by_content_is_the_encoder_outputs() {
+        let contexts = named(vec![
+            ("kv", Context::append(KV)),
+            ("image", Context::append(ROW).content()),
+        ]);
+        let backings = layout(
+            (&keys("kv", 4, 8), &Keys::new()),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            (&contexts, ROW),
+        )
+        .unwrap();
+
+        assert!(matches!(backings[0].1, Backing::Pages(_)));
+        assert_eq!(backings[1], ("image".to_owned(), Backing::Content));
+    }
+
     /// An appended context whose bytes are not what the layers write, a second one the forward
-    /// writes, one nothing writes, a window and a keying by content refuse the model, each
-    /// naming why.
+    /// writes, one nothing writes, a window, and a context keyed by content that is not rows of
+    /// the model's width or is a second one refuse the model, each naming why.
     #[test]
     fn a_declaration_the_base_lays_out_no_cache_for_refuses_the_model() {
         let refused = |contexts: Vec<(&str, Context)>, written: Keys| match layout(
             (&written, &Keys::new()),
             &BTreeMap::new(),
             &BTreeMap::new(),
-            &named(contexts),
+            (&named(contexts), ROW),
         ) {
             Ok(_) => panic!("the declaration was laid out"),
             Err(error) => error.to_string(),
@@ -1054,10 +1380,34 @@ mod tests {
         );
         assert!(
             refused(
-                vec![("kv", Context::append(KV).content())],
+                vec![
+                    ("kv", Context::append(KV)),
+                    ("image", Context::append(ROW + 2).content())
+                ],
                 keys("kv", 4, 8)
             )
-            .contains("content")
+            .contains("rows of the model's width")
+        );
+        assert!(
+            refused(
+                vec![
+                    ("kv", Context::append(KV)),
+                    ("image", Context::overwrite(ROW).content())
+                ],
+                keys("kv", 4, 8)
+            )
+            .contains("rows of the model's width")
+        );
+        assert!(
+            refused(
+                vec![
+                    ("kv", Context::append(KV)),
+                    ("image", Context::append(ROW).content()),
+                    ("audio", Context::append(ROW).content())
+                ],
+                keys("kv", 4, 8)
+            )
+            .contains("one encoder's outputs")
         );
     }
 }

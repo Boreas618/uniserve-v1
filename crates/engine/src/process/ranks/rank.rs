@@ -822,7 +822,7 @@ impl ModelRunner {
                 let loader = nn::WeightLoader::new(&opened, weights, None);
                 return Ok(crate::package::load(
                     &module,
-                    &architecture,
+                    (&architecture, &self.family.request),
                     &opened,
                     &loader,
                     &crate::probes::module_functions(Some(package)),
