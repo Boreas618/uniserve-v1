@@ -248,6 +248,14 @@ fn frame(file: &mut impl Write, kind: u8, body: &[u8]) -> io::Result<u64> {
     Ok(5 + u64::from(length))
 }
 
+/// The directory this host's traces are recorded in under `directory`, the one a deployment
+/// names (`storage_config.buffer_pool_trace`): a directory per host, by its name, so that the
+/// Storage Servers of a deployment's several hosts record into one shared directory apart.
+pub fn host_directory(directory: &Path) -> PathBuf {
+    let host = crate::host_name().unwrap_or_else(|_| "host".to_owned());
+    directory.join(host)
+}
+
 /// The files of the trace of `deployment` in `directory`: its inputs, and
 /// the completions beside them. A character of the deployment's name that a
 /// file name may not hold safely is `_` there.
@@ -282,15 +290,17 @@ pub(crate) struct Trace {
 }
 
 impl Trace {
-    /// Starts the trace of `pool`, the pool of `deployment`, in `directory`:
+    /// Starts the trace of `pool`, the pool of `deployment`, in this host's directory under
+    /// `directory` ([`host_directory`]):
     /// its files are appended to, and it begins with the pool's image.
     ///
     /// # Errors
     ///
     /// Fails when a file cannot be opened or written.
     pub(crate) fn start(directory: &Path, deployment: &str, pool: &BufferPool) -> io::Result<Self> {
-        std::fs::create_dir_all(directory)?;
-        let (inputs, completions) = files(directory, deployment);
+        let directory = host_directory(directory);
+        std::fs::create_dir_all(&directory)?;
+        let (inputs, completions) = files(&directory, deployment);
         let open = |path: &Path| OpenOptions::new().create(true).append(true).open(path);
         let inputs = open(&inputs)?;
         let position = inputs.metadata()?.len();
