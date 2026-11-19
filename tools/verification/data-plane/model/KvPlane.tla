@@ -353,19 +353,23 @@ Compute(q) ==
     /\ UNCHANGED <<lease, tiers, known, env, phase, rp, rd, ps, ds, df, via, fill, flight>>
 
 (* The decode reserves a page for every item its device cache does not     *)
-(* hold under the item's key, and pins the ones it holds. A reserved page   *)
-(* holds whatever it held before until the handoff fills it.               *)
+(* hold under the item's key, and for each it holds either pins the cached  *)
+(* page or reserves a page of its own: the code imports every lent page     *)
+(* (`Kv::handoff_requests`), one its cache holds into a private page whose  *)
+(* commit leaves the cached page the key's (R4) and which is freed at the   *)
+(* request's end, a copy wasted and no fault. A reserved page holds         *)
+(* whatever it held before until the handoff fills it.                      *)
 Reserve(q) ==
     /\ phase[q] = "routed"
     /\ \A i \in Items : fill[q][i] = NONE
     /\ LET r == rd[q]
            s == ds[q]
-           hit == {i \in Full[q] : Cached(r, Key(s, Prefix[q][i])) # {}}
-           need == ItemsOf(q) \ hit
+           held == {i \in Full[q] : Cached(r, Key(s, Prefix[q][i])) # {}}
            at(i) == CHOOSE f \in Cached(r, Key(s, Prefix[q][i])) : TRUE
-       IN \E a \in Assignments :
-            /\ Distinct(a, need, FreeFrames(r))
-            /\ LET new == {a[i] : i \in need}
+       IN \E hit \in SUBSET held, a \in Assignments :
+            /\ Distinct(a, ItemsOf(q) \ hit, FreeFrames(r))
+            /\ LET need == ItemsOf(q) \ hit
+                   new == {a[i] : i \in need}
                    reused == {at(i) : i \in hit}
                IN /\ df' = [df EXCEPT ![q] = [i \in Items |->
                                 IF i \in hit THEN at(i) ELSE IF i \in need THEN a[i] ELSE NONE]]
