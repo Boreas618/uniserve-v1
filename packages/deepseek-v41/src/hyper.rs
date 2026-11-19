@@ -1,27 +1,32 @@
 //! Hyper-connections: a token carries `hc` streams of the hidden width between blocks, which
-//! each block reads through a learned weighted sum and writes back through a learned spread
-//! (`Block.hc_pre`, `Block.hc_post` and `ParallelHead.hc_head` of the reference).
+//! each sublayer reads through a learned weighted sum and writes back through a learned spread
+//! (`Block.hc_mixes`, `hc_pre` and `hc_post` of the reference).
 //!
 //! ```text
 //! mixes        = (flatten(h) · fnᵀ) · rsqrt(mean(flatten(h)²) + eps)       FP32
 //! pre, post    = sigmoid(mixes · scale + base) + eps,  2 · sigmoid(·)
 //! comb         = sinkhorn(softmax(mixes · scale + base))                    hc × hc
-//! x            = Σ_i pre_i · h_i;   block output f
+//! x            = Σ_i pre'_i · h_i;   sublayer output f
 //! h'_j         = post_j · f + Σ_i comb[i, j] · h_i
 //! ```
+//!
+//! A sublayer's `pre'` is the one the previous sublayer's connection computed: attention reads
+//! the streams with the previous block's feed-forward `pre`, the feed-forward part with its
+//! attention's, and the first attention reads the first stream. The head reads the streams with
+//! the last feed-forward `pre`.
 
 use uniserve::prelude::*;
 
 use crate::kernels::{
-    HcExpand, HcExpandArgs, HcHead, HcHeadArgs, HcMix, HcMixArgs, HcPost, HcPostArgs, HcReduce,
-    HcReduceArgs, HcWeights, HcWeightsArgs,
+    HcExpand, HcExpandArgs, HcMix, HcMixArgs, HcPost, HcPostArgs, HcReduce, HcReduceArgs,
+    HcWeights, HcWeightsArgs,
 };
 
 /// The weights of one hyper-connection: its mixing projection, scales and biases.
 pub struct Connection {
     /// `[mixes, hc · hidden]` FP32.
     weight: Tensor,
-    /// `[3]`, or `[1]` for the head's.
+    /// `[3]`.
     scale: Tensor,
     /// `[mixes]`.
     base: Tensor,
@@ -29,7 +34,7 @@ pub struct Connection {
 
 impl Connection {
     /// The connection whose tensors are `<prefix>_fn`, `<prefix>_scale` and `<prefix>_base`
-    /// at `weights` (`hc_attn`, `hc_ffn` of a block, `hc_head` of the model).
+    /// at `weights` (`hc_attn`, `hc_ffn` of a block).
     pub fn new(weights: &Weights<'_>, prefix: &str) -> Result<Self> {
         let tensor = |suffix: &str| {
             weights
@@ -43,23 +48,10 @@ impl Connection {
             base: tensor("base")?,
         })
     }
-
-    /// The mixes of `h` `[tokens, hc, hidden]`: `[tokens, mixes]` FP32.
-    fn mixes(&self, h: &Tensor, eps: f32) -> Result<Tensor> {
-        let mut mixes = Tensor::temporary(&[h.len(), self.weight.len()], DType::F32);
-
-        call::<HcMix>(HcMixArgs {
-            x: h,
-            weight: &self.weight,
-            eps,
-            out: &mut mixes,
-        })?;
-        Ok(mixes)
-    }
 }
 
-/// What a block's read of the streams leaves for its write: each token's `pre`, `post` and
-/// `comb`, FP32 `[tokens, (2 + hc) · hc]`.
+/// A connection's weights for a token's streams: `pre`, `post` and `comb`, FP32 `[tokens, (2 +
+/// hc) · hc]`.
 pub struct Spread {
     weights: Tensor,
 }
@@ -84,11 +76,16 @@ impl Streams {
         Ok(h)
     }
 
-    /// A block's input from the streams `h` `[tokens, hc, hidden]` through `connection`: `[tokens,
-    /// hidden]` BF16, and the spread its output is written back with.
-    pub fn read(&self, connection: &Connection, h: &Tensor) -> Result<(Tensor, Spread)> {
-        let tokens = h.len();
-        let mixes = connection.mixes(h, self.norm_eps)?;
+    /// The weights `connection` computes from the streams `h` `[tokens, hc, hidden]`.
+    pub fn spread(&self, connection: &Connection, h: &Tensor) -> Result<Spread> {
+        let mut mixes = Tensor::temporary(&[h.len(), connection.weight.len()], DType::F32);
+        call::<HcMix>(HcMixArgs {
+            x: h,
+            weight: &connection.weight,
+            eps: self.norm_eps,
+            out: &mut mixes,
+        })?;
+
         let mut weights = mixes.like();
         call::<HcWeights>(HcWeightsArgs {
             mixes: &mixes,
@@ -98,20 +95,26 @@ impl Streams {
             eps: self.eps,
             out: &mut weights,
         })?;
-        drop(mixes);
-
-        let mut x = Tensor::temporary(&[tokens, h.width()], h.dtype());
-        call::<HcReduce>(HcReduceArgs {
-            weights: &weights,
-            x: h,
-            out: &mut x,
-        })?;
-        Ok((x, Spread { weights }))
+        Ok(Spread { weights })
     }
 
-    /// The streams after a block whose output is `f` `[tokens, hidden]`, from the streams `h`
-    /// it read.
-    pub fn write(&self, f: &Tensor, h: &Tensor, spread: Spread) -> Result<Tensor> {
+    /// A sublayer's input from the streams `h` `[tokens, hc, hidden]`, weighted by `pre`'s
+    /// `pre`, or the first stream for none: `[tokens, hidden]` BF16.
+    pub fn read(&self, h: &Tensor, pre: Option<&Spread>) -> Result<Tensor> {
+        let mut x = Tensor::temporary(&[h.len(), h.width()], h.dtype());
+
+        call::<HcReduce>(HcReduceArgs {
+            weights: pre.map_or(h, |spread| &spread.weights),
+            x: h,
+            first: usize::from(pre.is_none()),
+            out: &mut x,
+        })?;
+        Ok(x)
+    }
+
+    /// The streams after a sublayer whose output is `f` `[tokens, hidden]`, from the streams `h`
+    /// it read and the spread its connection computed from them.
+    pub fn write(&self, f: &Tensor, h: &Tensor, spread: &Spread) -> Result<Tensor> {
         let mut out = h.like();
 
         call::<HcPost>(HcPostArgs {
@@ -121,22 +124,5 @@ impl Streams {
             out: &mut out,
         })?;
         Ok(out)
-    }
-
-    /// The head's reduction of the streams `h` `[rows, hc, hidden]` through `connection`:
-    /// `[rows, hidden]` BF16.
-    pub fn head(&self, connection: &Connection, h: &Tensor) -> Result<Tensor> {
-        let mixes = connection.mixes(h, self.norm_eps)?;
-        let mut x = Tensor::temporary(&[h.len(), h.width()], h.dtype());
-
-        call::<HcHead>(HcHeadArgs {
-            mixes: &mixes,
-            scale: &connection.scale,
-            base: &connection.base,
-            x: h,
-            eps: self.eps,
-            out: &mut x,
-        })?;
-        Ok(x)
     }
 }
