@@ -89,12 +89,14 @@ message Http {
 // A chat completion streamed as server-sent events, stopped at an event
 // boundary.
 message ChatStream {
-  // The request as this process submitted it, with the tokens it generated
-  // (`uniserve.request.GenerationRequest`), for its record; the successor
-  // does not submit it again. It takes the engine's own event stream for the
-  // request over from `engine_consumed` (`uniserve.request.Command.Takeover`),
-  // so the request keeps generating in the engine that serves it and no token
-  // is computed twice.
+  // The request's record (`uniserve.request.Request`): the request as this
+  // process submitted it, with the tokens it committed, its seed and the
+  // position its contexts reached (`CacheResume.num_computed_tokens`). The
+  // successor keeps it and does not submit it again: it takes the engine's own
+  // event stream for the request over from `consumed_events`
+  // (`uniserve.request.Command.Takeover`), so the request keeps generating in
+  // the engine that serves it and no token is computed twice, and it migrates
+  // the request from the record when that engine ends it.
   bytes request = 1;
   // How input processing lowered the request into the response, which the
   // successor reconstructs instead of lowering the request again: a later
@@ -148,8 +150,7 @@ message Acknowledgement {
 
 // One chat completion answered as a single JSON body.
 message ChatResponse {
-  // The request as submitted, as `ChatStream.request`: its record, not a
-  // submission the successor repeats.
+  // The request's record, as `ChatStream.request`.
   bytes request = 1;
   // How input processing lowered the request, as `ChatStream.lowering`.
   Lowering lowering = 2;

@@ -245,6 +245,7 @@ impl Request {
                     request.cache.resume = Some(CacheResume {
                         epoch,
                         request_id: request.request_id.0,
+                        num_computed_tokens: 0,
                     });
                 }
                 context(request)
@@ -308,6 +309,15 @@ impl Request {
             proto::request::Request::Generation(request) => request.is_migrated(),
             proto::request::Request::Diffusion(video) => video.trajectory.denoised_steps > 0,
         }
+    }
+
+    /// The positions a continuation's contexts reached before it came here, as the daemon's
+    /// record of it states them (`CacheResume::num_computed_tokens`): what its admission expects
+    /// to find in the buffer pool by key. Zero for a request that brought none.
+    pub(crate) fn recorded_position(&self) -> u32 {
+        self.generation()
+            .and_then(|request| request.cache.resume)
+            .map_or(0, |resume| resume.num_computed_tokens)
     }
 
     /// The tokens a token request generated, those a resumed request brought included: what its
@@ -1154,7 +1164,8 @@ mod tests {
             resume,
             Some(CacheResume {
                 epoch: 3,
-                request_id: 7
+                request_id: 7,
+                num_computed_tokens: 0,
             })
         );
 
@@ -1162,6 +1173,7 @@ mod tests {
         let carried = CacheResume {
             epoch: 1,
             request_id: 5,
+            num_computed_tokens: 0,
         };
         named.cache.resume = Some(carried);
         let request = Request::new(named.into(), 3, Instant::now(), WINDOW, 0);

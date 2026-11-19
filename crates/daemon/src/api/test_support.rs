@@ -238,7 +238,7 @@ impl crate::api::events::Events for ChannelEvents {
         None
     }
 
-    fn submitted(&self) -> Option<Vec<u8>> {
+    fn record(&self) -> Option<Vec<u8>> {
         None
     }
 }

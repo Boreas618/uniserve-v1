@@ -78,8 +78,10 @@ pub trait Events: Send {
     /// decoder decision.
     fn acknowledgement(&self) -> Option<proto::handoff::Acknowledgement>;
 
-    /// The request as submitted, encoded as JSON for a handoff's record.
-    fn submitted(&self) -> Option<Vec<u8>>;
+    /// The request's record (`uniserve.request.Request`): the request with the tokens it
+    /// committed, its seed and the position its contexts reached, which crosses an exec with
+    /// its response; `None` for a request that keeps none.
+    fn record(&self) -> Option<Vec<u8>>;
 }
 
 /// The recorder of one request's statistics, folded from its public outputs.

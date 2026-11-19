@@ -261,6 +261,9 @@ impl DecodeStream {
                     events.push(start);
                 }
             }
+            // A step's committed position is the request's record's (`crate::migration`),
+            // which reads it before the consumer does; nothing of it is output.
+            Event::Commit { .. } => {}
             // Generated logprobs, when requested, defer decoding until the
             // matching TokenLogprobs event validates the token identity.
             Event::TextToken { id, .. } => {

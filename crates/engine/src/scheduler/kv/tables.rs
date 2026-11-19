@@ -1259,11 +1259,11 @@ impl Kv {
 
     /// Whether the admission of `request`, whose hit `cache` expects to be `expected` tokens,
     /// waits for `cache` to learn the blocks its previous life committed (SD §4.4 "The hit",
-    /// §4.5): a resumed token request that reads the cache, of which `cache` expects less than
-    /// that life computed (every token but its last), waits until a `List` asked after it
-    /// arrived has been answered; and with it, whether the caller is to ask that `List` now: none
-    /// asked since it arrived is on its way, and none asked before is, whose answer comes first,
-    /// since one is outstanding at a time.
+    /// §4.5): a continuation that reads the cache, of which `cache` expects less than that life
+    /// computed (the position its record states, or every token but its last when the record
+    /// states none), waits until a `List` asked after it arrived has been answered; and with it,
+    /// whether the caller is to ask that `List` now: none asked since it arrived is on its way,
+    /// and none asked before is, whose answer comes first, since one is outstanding at a time.
     pub(crate) fn awaits_listing(
         &self,
         request: &Request,
@@ -1271,10 +1271,15 @@ impl Kv {
         groups: &[WorkerGroup],
         budget: &Budget,
     ) -> (bool, bool) {
-        let computed = request.num_prompt_tokens.saturating_sub(1);
+        let recorded = request.recorded_position();
+        let computed = match recorded {
+            0 => request.num_prompt_tokens.saturating_sub(1),
+            // The record states the position: at most every token but the last is found.
+            recorded => recorded.min(request.num_prompt_tokens.saturating_sub(1)),
+        };
         let token = request.generation().is_some();
-        let short =
-            token && request.resumes() && reads(request, groups, budget) && expected < computed;
+        let continues = request.resumes() || recorded > 0;
+        let short = token && continues && reads(request, groups, budget) && expected < computed;
         if !short || self.lists_answered > request.listing {
             return (false, false);
         }

@@ -157,6 +157,12 @@ pub struct SchedulerStats {
     pub failed_imports: u64,
     /// The blocks the interval's imports filled.
     pub imported_blocks: u64,
+    /// The positions the records of the continuations admitted in the interval state their
+    /// previous lives reached (`CacheResume::num_computed_tokens`).
+    pub resumed_tokens: u64,
+    /// The part of `resumed_tokens` the continuations' admissions found no block for, which they
+    /// compute again.
+    pub recomputed_tokens: u64,
     /// Running requests the scheduler preempted in the interval because a request's next call
     /// found no room: each ended as migratable (`Migratable { cause: Drain }`, a video request
     /// with its trajectory stored) for the daemon to resubmit, whether its policy named it or it

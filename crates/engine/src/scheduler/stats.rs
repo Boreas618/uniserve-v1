@@ -227,6 +227,12 @@ impl Scheduler {
         let hits = u64::from(request.num_cached_tokens);
         let host = u64::from(request.num_host_tokens).min(hits);
 
+        // A continuation's record states the positions its previous life reached; what of them
+        // the hit did not find is computed again here.
+        let recorded = u64::from(request.recorded_position());
+        add(&mut stats.resumed_tokens, recorded);
+        add(&mut stats.recomputed_tokens, recorded.saturating_sub(hits));
+
         let prefix = &mut stats.prefix_cache_stats;
         add(
             &mut prefix.base.queries,
@@ -734,6 +740,47 @@ mod tests {
         assert_eq!(prefix.base.queries, 299);
         assert_eq!(prefix.base.hits, 256);
         assert_eq!(prefix.host_hits, 192);
+    }
+
+    /// A continuation's admission counts the positions its record states its previous life
+    /// reached, and those of them its hit did not find, which it computes again; a request
+    /// whose record states none counts neither.
+    #[test]
+    fn a_continuations_admission_counts_what_it_computes_again_of_its_record() {
+        let (mut bench, outputs) = scheduler();
+        bench.attach(&[]);
+        let scheduler = &mut bench.scheduler;
+        let start = scheduler.published;
+        let id = RequestId(1);
+
+        // Its previous life reached position 290; the buffer pool holds 288 of them.
+        let request = scheduler.requests.get_mut(&id).unwrap();
+        request.num_prompt_tokens = 291;
+        request.num_cached_tokens = 288;
+        if let proto::request::Request::Generation(input) = &mut request.input {
+            input.cache.resume = Some(proto::request::CacheResume {
+                epoch: 1,
+                request_id: 4,
+                num_computed_tokens: 290,
+            });
+        }
+        let arrival = request.arrival;
+        scheduler.count_admitted(id, arrival);
+        scheduler.publish_stats(start + Duration::from_secs(1));
+
+        let [report] = reports(&outputs).try_into().unwrap();
+        assert_eq!(report.resumed_tokens, 290);
+        assert_eq!(report.recomputed_tokens, 2);
+
+        let request = scheduler.requests.get_mut(&id).unwrap();
+        if let proto::request::Request::Generation(input) = &mut request.input {
+            input.cache.resume = None;
+        }
+        let start = scheduler.published;
+        scheduler.count_admitted(id, arrival);
+        scheduler.publish_stats(start + Duration::from_secs(1));
+        let [report] = reports(&outputs).try_into().unwrap();
+        assert_eq!((report.resumed_tokens, report.recomputed_tokens), (0, 0));
     }
 
     #[test]

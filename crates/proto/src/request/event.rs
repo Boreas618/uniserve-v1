@@ -71,6 +71,14 @@ pub enum Event {
         /// less than the prompt's length, whose last token is computed.
         cached_tokens: usize,
     },
+    /// A step committed positions of the request's prompt and published no token: the position
+    /// its contexts reached, which the daemon keeps in the request's record (`specs/design.md`
+    /// §2.2). A step that publishes tokens states its position by them: every position of the
+    /// request's tokens but the last.
+    Commit {
+        /// The positions the request's contexts hold after the step.
+        num_computed_tokens: u32,
+    },
     /// Publishes one generated text token.
     TextToken {
         /// Vocabulary token identity.

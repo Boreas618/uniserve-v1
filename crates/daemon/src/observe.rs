@@ -66,11 +66,6 @@ impl Observer {
         kept.retention = kept.retention.max(span);
     }
 
-    /// How long a report is kept after it arrived.
-    pub(crate) fn retention(&self) -> Duration {
-        service::lock(&self.kept).retention
-    }
-
     /// The records as they arrive: the receiver changes with every one.
     pub(crate) fn records(&self) -> watch::Receiver<u64> {
         self.records.subscribe()
