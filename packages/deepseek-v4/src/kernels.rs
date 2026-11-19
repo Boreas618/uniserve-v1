@@ -2,17 +2,10 @@
 //! (`deepseek_v4.py`): the block-scaled products, the routed experts, the hyper-connections and
 //! the attention over a request's overwritten state.
 //!
-//! Each operator is declared here with its kernel, and the model calls it with [`run`]. A
-//! start's generation holds no kernel a module registers for an operator of its own (`generation
-//! 1 holds no kernel of <operator>`); it holds the module's kernel of the base's `add_rms_norm`.
-//! So [`run`] makes each call one call of `add_rms_norm`, shown the operator's first read
-//! tensor and its written one, whose kernel this package registers ([`register`]) and which
-//! launches the operator's kernel on the call's own arguments.
-
-use std::cell::Cell;
+//! Each operator is declared here with its kernel, registered by [`register`].
 
 use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
-use uniserve::ops::{AddRmsNorm, AddRmsNormArgs, Kernel, Op, call};
+use uniserve::ops::{Kernel, Op};
 use uniserve::tensor::{DType, Tensor};
 use uniserve::{Error, Result, register};
 
@@ -1266,116 +1259,25 @@ impl Kernel<Commit> for CommitKernel {
     }
 }
 
-/// An operator of this package: its kernel.
-pub trait Program: Op + Sized {
-    fn kernel() -> impl Kernel<Self>;
-}
-
-thread_local! {
-    /// The launch of the call [`run`] is making, which the `add_rms_norm` kernel performs.
-    static PENDING: Cell<Option<*mut dyn FnMut() -> Result<()>>> = const { Cell::new(None) };
-}
-
-/// Calls the operator `O` on `arguments` through one call of the base's `add_rms_norm`, which
-/// the base resolves to this package's kernel of it ([`Entry`]): the call shows the base the
-/// operator's first read tensor (`x`, `weight`) and its last written one (`residual`), and the
-/// kernel launches `O`'s kernel on `arguments`.
-///
-/// # Errors
-///
-/// An operator with no read or no written tensor, or its kernel's failure.
-pub fn run<O: Program>(mut arguments: O::Args<'_>) -> Result<()> {
-    let (mut read, mut written): (Option<*const Tensor>, Option<*mut Tensor>) = (None, None);
-    for argument in O::arguments(&mut arguments) {
-        match argument {
-            Arg::Read(tensor) if read.is_none() => read = Some(tensor),
-            Arg::Write(tensor) => written = Some(tensor),
-            _ => {}
-        }
-    }
-    let (Some(read), Some(written)) = (read, written) else {
-        return Err(Error::new(format!(
-            "`{}` reads or writes no tensor",
-            O::NAME
-        )));
-    };
-
-    let kernel = O::kernel();
-    let mut pending = Some(arguments);
-    let mut launch = || match pending.take() {
-        Some(arguments) => kernel.launch(arguments),
-        None => Err(Error::new("a call launched twice")),
-    };
-    let launch: *mut (dyn FnMut() -> Result<()> + '_) = &mut launch;
-    // SAFETY: the launch borrows `arguments`' tensors, which outlive the call below; the
-    // `add_rms_norm` kernel takes and runs it within that call, on this thread, and it is
-    // cleared before this function returns.
-    let launch: *mut (dyn FnMut() -> Result<()> + 'static) = unsafe { std::mem::transmute(launch) };
-    PENDING.with(|slot| slot.set(Some(launch)));
-
-    // SAFETY: `read` and `written` point into `arguments`, alive until `launch` ran; the base
-    // reads the call's tensors by their handles, and the kernel writes them through `launch`.
-    let (read, written) = unsafe { (&*read, &mut *written) };
-    let mut spare = Tensor::temporary(&[1], DType::U8);
-    let result = call::<AddRmsNorm>(AddRmsNormArgs {
-        x: read,
-        residual: written,
-        weight: read,
-        eps: 0.0,
-        centred: false,
-        out: &mut spare,
-    });
-    PENDING.with(|slot| slot.set(None));
-    result
-}
-
-/// The package's kernel of `add_rms_norm`: the launch of the operator call [`run`] makes.
-struct Entry;
-
-impl Kernel<AddRmsNorm> for Entry {
-    fn launch(&self, _: AddRmsNormArgs<'_>) -> Result<()> {
-        let launch = PENDING.with(Cell::take).ok_or_else(|| {
-            Error::new("add_rms_norm is this package's entry: no call of it is pending")
-        })?;
-        // SAFETY: set by `run` for the call in progress on this thread.
-        unsafe { (*launch)() }
-    }
-}
-
-macro_rules! programs {
-    ($($op:ident => $kernel:ident),* $(,)?) => {
-        $(impl Program for $op {
-            fn kernel() -> impl Kernel<Self> {
-                $kernel
-            }
-        })*
-    };
-}
-
-programs! {
-    BlockLinear => BlockLinearKernel,
-    Swiglu => SwigluKernel,
-    Route => RouteKernel,
-    Align => AlignKernel,
-    ExpertUp => ExpertUpKernel,
-    ExpertDown => ExpertDownKernel,
-    Combine => CombineKernel,
-    AddRound => AddRoundKernel,
-    HcMix => HcMixKernel,
-    HcWeights => HcWeightsKernel,
-    HcReduce => HcReduceKernel,
-    HcPost => HcPostKernel,
-    HcHead => HcHeadKernel,
-    HcExpand => HcExpandKernel,
-    RopeHeads => RopeHeadsKernel,
-    KeyPrepare => KeyPrepareKernel,
-    Compress => CompressKernel,
-    Attend => AttendKernel,
-    Commit => CommitKernel,
-}
-
-/// Registers the package's kernel of `add_rms_norm`, through which every operator of the
-/// package runs.
+/// Registers each operator's kernel, which the model calls with the interface's `call`.
 pub fn register() {
-    register::kernel::<AddRmsNorm>("", Entry);
+    register::kernel::<BlockLinear>("", BlockLinearKernel);
+    register::kernel::<Swiglu>("", SwigluKernel);
+    register::kernel::<Route>("", RouteKernel);
+    register::kernel::<Align>("", AlignKernel);
+    register::kernel::<ExpertUp>("", ExpertUpKernel);
+    register::kernel::<ExpertDown>("", ExpertDownKernel);
+    register::kernel::<Combine>("", CombineKernel);
+    register::kernel::<AddRound>("", AddRoundKernel);
+    register::kernel::<HcMix>("", HcMixKernel);
+    register::kernel::<HcWeights>("", HcWeightsKernel);
+    register::kernel::<HcReduce>("", HcReduceKernel);
+    register::kernel::<HcPost>("", HcPostKernel);
+    register::kernel::<HcHead>("", HcHeadKernel);
+    register::kernel::<HcExpand>("", HcExpandKernel);
+    register::kernel::<RopeHeads>("", RopeHeadsKernel);
+    register::kernel::<KeyPrepare>("", KeyPrepareKernel);
+    register::kernel::<Compress>("", CompressKernel);
+    register::kernel::<Attend>("", AttendKernel);
+    register::kernel::<Commit>("", CommitKernel);
 }
