@@ -1,0 +1,17 @@
+[package]
+name = "latency"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Three probes of the request path: time to first token and inter-token latency, the queue's length each step, and the device time of every kernel."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base's side of the probes, which the unit tests close spans through.
+registry.workspace = true
+
+[lints]
+workspace = true

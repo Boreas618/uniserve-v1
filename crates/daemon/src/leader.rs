@@ -3942,23 +3942,38 @@ mod tests {
         rows(engine, &sql).await[0]["total"].as_f64().unwrap()
     }
 
-    /// The observations histogram `name` holds at scheduler `scheduler` of the test's one engine,
-    /// the replica of the same id: their count and sum.
-    async fn observed(engine: &Leader, name: &str, scheduler: u32) -> (u64, f64) {
-        let sql = format!(
-            "SELECT histogram FROM stats WHERE name = '{name}' \
-             AND labels['replica'] = '{scheduler}' AND labels['scheduler'] = '{scheduler}'"
-        );
-        rows(engine, &sql)
-            .await
-            .iter()
-            .fold((0, 0.0), |(count, sum), row| {
-                let histogram = &row["histogram"];
-                (
-                    count + histogram["count"].as_u64().unwrap(),
-                    sum + histogram["sum"].as_f64().unwrap(),
-                )
-            })
+    /// The observations of the probes' histogram `name`, their count and sum, once the probe
+    /// thread wrote at least `at_least` of them; the probes write on a thread of their own, so
+    /// a reader waits for them, up to five seconds.
+    async fn probed(engine: &Leader, name: &str, at_least: u64) -> (u64, f64) {
+        let sql = format!("SELECT histogram FROM stats WHERE name = '{name}'");
+        let read = || async {
+            rows(engine, &sql)
+                .await
+                .iter()
+                .fold((0, 0.0), |(count, sum), row| {
+                    let histogram = &row["histogram"];
+                    (
+                        count + histogram["count"].as_u64().unwrap(),
+                        sum + histogram["sum"].as_f64().unwrap(),
+                    )
+                })
+        };
+        for _ in 0..500 {
+            let observed = read().await;
+            if observed.0 >= at_least {
+                return observed;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        read().await
+    }
+
+    /// The total of the probes' counter `name`, as the probe thread wrote it so far.
+    async fn probed_total(engine: &Leader, name: &str) -> f64 {
+        let sql =
+            format!("SELECT coalesce(sum(value), 0) AS total FROM stats WHERE name = '{name}'");
+        rows(engine, &sql).await[0]["total"].as_f64().unwrap()
     }
 
     /// How many requests of scheduler `scheduler` of replica 0 ended as `outcome`.
@@ -4171,16 +4186,17 @@ mod tests {
 
             let (status, document) = pending.await.unwrap();
             assert_eq!(status, axum::http::StatusCode::OK, "{document}");
-            let (_, seconds) = observed(&engine, "uniserve_e2e_request_latency_seconds", 0).await;
+            let (_, seconds) = probed(&engine, "e2e_request_latency_seconds", 1).await;
             assert!(seconds >= wait.as_secs_f64(), "{seconds} s");
             engine.shutdown().await.unwrap();
         });
     }
 
-    /// A completed request is recorded once in the observation store under the scheduler that
-    /// served it: the token counters and token histograms carry the counts of its usage report,
-    /// its finish reason is counted, each latency histogram whose input it carries holds one
-    /// observation, and one `request` event states its lengths.
+    /// A completed request is recorded once in the observation store: its finish reason is
+    /// counted under the scheduler that served it, the request probes' token counters and token
+    /// histograms carry the counts of its usage report, each of its latencies is one observation,
+    /// every later write of its tokens one inter-token latency, and one `request` event states
+    /// its lengths.
     #[tokio::test]
     async fn completed_request_is_recorded_in_the_store() {
         let engine = Arc::new(letter_engine("request-metrics-model", ending));
@@ -4193,24 +4209,23 @@ mod tests {
         let prompt_tokens = &document["usage"]["prompt_tokens"];
 
         assert_eq!(outcomes(&engine, 0, "length").await, 1.0);
+        for histogram in [
+            "request_prompt_tokens",
+            "request_generation_tokens",
+            "e2e_request_latency_seconds",
+            "request_queue_time_seconds",
+            "request_inference_time_seconds",
+            "time_to_first_token_seconds",
+        ] {
+            assert_eq!(probed(&engine, histogram, 1).await.0, 1, "{histogram}");
+        }
+        assert_eq!(probed(&engine, "inter_token_latency_seconds", 2).await.0, 2);
         assert_eq!(
-            total(&engine, "uniserve_prompt_tokens_total", 0, "").await,
+            probed_total(&engine, "prompt_tokens_total").await,
             prompt_tokens.as_f64().unwrap()
         );
-        assert_eq!(
-            total(&engine, "uniserve_generation_tokens_total", 0, "").await,
-            3.0
-        );
-        for histogram in [
-            "uniserve_request_prompt_tokens",
-            "uniserve_request_generation_tokens",
-            "uniserve_e2e_request_latency_seconds",
-            "uniserve_request_queue_time_seconds",
-            "uniserve_ttft_seconds",
-            "uniserve_tpot_seconds",
-        ] {
-            assert_eq!(observed(&engine, histogram, 0).await.0, 1, "{histogram}");
-        }
+        assert_eq!(probed_total(&engine, "generation_tokens_total").await, 3.0);
+        assert_eq!(probed_total(&engine, "request_success_total").await, 1.0);
         let events = rows(
             &engine,
             "SELECT fields FROM events WHERE kind = 'request' AND labels['scheduler'] = '0'",
@@ -4333,22 +4348,11 @@ mod tests {
         while outcomes(&engine, 0, "abort").await < 1.0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(
-            observed(&engine, "uniserve_e2e_request_latency_seconds", 0)
-                .await
-                .0,
-            1
-        );
-        assert_eq!(
-            total(&engine, "uniserve_generation_tokens_total", 0, "").await,
-            0.0
-        );
-        assert_eq!(
-            observed(&engine, "uniserve_request_generation_tokens", 0)
-                .await
-                .0,
-            0
-        );
+        // The request's first token was written; an abandoned request never ends with nothing
+        // pending, so the request probes count no end of it.
+        assert_eq!(probed(&engine, "time_to_first_token_seconds", 1).await.0, 1);
+        assert_eq!(probed_total(&engine, "generation_tokens_total").await, 0.0);
+        assert_eq!(probed(&engine, "request_generation_tokens", 0).await.0, 0);
         engine.shutdown().await.unwrap();
     }
 

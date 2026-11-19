@@ -401,6 +401,15 @@ pub trait Runner: Forward {
     /// entry for, or a writable one for, where the batch writes.
     fn prepare_inputs(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Bucket>;
 
+    /// The tokens a step chose among `outputs`, a forward's outputs in the order this runner
+    /// fixes ([`Forward::forward`]): what an update's two sides are judged by when a probe
+    /// attaches to `Model::forward` (`crate::probes`). `None` for a runner whose step chooses
+    /// no token.
+    fn chosen(&self, outputs: &[Tensor]) -> Option<Tensor> {
+        let _ = outputs;
+        None
+    }
+
     /// As [`Runner::prepare_inputs`], for a shadow batch of the generation being prepared: the
     /// inputs of a paired forward ([`Graphs::shadow`]), which must write no state a serving
     /// request reads, so the runner redirects what the forward writes to scratch memory.

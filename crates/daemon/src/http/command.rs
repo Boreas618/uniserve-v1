@@ -50,6 +50,12 @@ pub enum Report {
     /// The change's update entered `phase` (`preparing`, `switching`, `trial`, `committed`,
     /// `rolled_back`, `abandoned`).
     Phase { phase: String },
+    /// One line a second from the switch on: what the probes measured in the second before
+    /// (`specs/design.md` §9), each metric's reading.
+    Metrics { line: String },
+    /// Before the end, once the change switched: each probe metric before and after the switch,
+    /// side by side.
+    Comparison { lines: Vec<String> },
     /// How the change ended: its revision's record, or why it was refused before a revision
     /// was written.
     Ended {
@@ -221,10 +227,19 @@ async fn answer(stream: UnixStream, node: Arc<super::node::Node>) {
                 let _ = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut rest).await;
                 watched.cancel();
             });
+            // The daemon's probes of the package the change serves attach at its switch, and
+            // those of the package that serves again at a rollback.
+            let target = crate::package::Package::read(&address)
+                .ok()
+                .and_then(|package| package.config.package);
+            let serving = node.serving_package();
             let submitted = node.submit(address, image, held.clone(), connection);
             tokio::pin!(submitted);
             let mut phases = node.phases();
             let mut last = None;
+            // When the change switched, from which on the probes' metrics are reported.
+            let mut switched: Option<(std::time::Instant, i64)> = None;
+            let mut second = tokio::time::interval(std::time::Duration::from_secs(1));
             let ended = loop {
                 let changed = async {
                     match phases.as_mut() {
@@ -234,6 +249,13 @@ async fn answer(stream: UnixStream, node: Arc<super::node::Node>) {
                 };
                 tokio::select! {
                     ended = &mut submitted => break ended,
+                    _ = second.tick() => {
+                        if switched.is_some()
+                            && let Some(line) = node.probe_line(std::time::Duration::from_secs(1))
+                        {
+                            let _ = write(&mut writer, &Report::Metrics { line }).await;
+                        }
+                    }
                     alive = changed => {
                         if !alive {
                             phases = None;
@@ -245,6 +267,13 @@ async fn answer(stream: UnixStream, node: Arc<super::node::Node>) {
                             .map(|(_, phase)| phase);
                         if let Some(phase) = phase && last != Some(phase) {
                             last = Some(phase);
+                            if phase == proto::admin::Phase::Switching && switched.is_none() {
+                                switched = Some((std::time::Instant::now(), now_nanos()));
+                                node.load_probes(target.as_ref());
+                            }
+                            if phase == proto::admin::Phase::RolledBack {
+                                node.load_probes(serving.as_ref());
+                            }
                             let report = Report::Phase { phase: phase_name(phase) };
                             let _ = write(&mut writer, &report).await;
                         }
@@ -252,6 +281,13 @@ async fn answer(stream: UnixStream, node: Arc<super::node::Node>) {
                 }
             };
             watcher.abort();
+            // The comparison reads as long before the switch as the change lived after it.
+            if let Some((at, nanos)) = switched {
+                let lines = node.probe_comparison(nanos, at.elapsed() * 2);
+                if !lines.is_empty() {
+                    let _ = write(&mut writer, &Report::Comparison { lines }).await;
+                }
+            }
             match ended {
                 Ok(record) => Report::Ended {
                     record: Some(Box::new(record)),
@@ -265,6 +301,15 @@ async fn answer(stream: UnixStream, node: Arc<super::node::Node>) {
         }
     };
     let _ = write(&mut writer, &ended).await;
+}
+
+/// Nanoseconds since the UNIX epoch now.
+fn now_nanos() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
+        })
 }
 
 /// The name of an update's phase as a report states it.

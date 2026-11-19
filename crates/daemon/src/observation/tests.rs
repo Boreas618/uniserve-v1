@@ -530,12 +530,15 @@ fn writes_keep_names_and_instruments_consistent() {
     let (store, _) = store(Retention::default());
     let none = Labels::new();
 
+    // A probe's metric is named by its package; a name of a recording rule's colon, or one
+    // starting with a digit, is no metric's.
+    assert!(store.add("requests_total", &none, 1, 1.0).is_ok());
     assert!(matches!(
-        store.add("requests_total", &none, 1, 1.0),
+        store.add("uniserve:requests_total", &none, 1, 1.0),
         Err(Error::Name(_))
     ));
     assert!(matches!(
-        store.add("uniserve:requests_total", &none, 1, 1.0),
+        store.add("9_requests_total", &none, 1, 1.0),
         Err(Error::Name(_))
     ));
     assert!(matches!(

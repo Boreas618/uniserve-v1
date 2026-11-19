@@ -4,8 +4,8 @@
 //! Chunked prefill computes a long prompt a chunk a step, in the steps of the other requests'
 //! decodes: a larger chunk shortens the time to first token (TTFT) and lengthens the time per
 //! output token (TPOT) of the requests that decode in the same steps. Every period the controller
-//! reads the deployment's p99 TPOT and TTFT over the last `window`
-//! (`uniserve_tpot_seconds`, `uniserve_ttft_seconds`):
+//! reads the deployment's p99 TPOT and TTFT over the last `window`, which the base's request
+//! probes write (`inter_token_latency_seconds`, `time_to_first_token_seconds`):
 //!
 //! - while TPOT is over its target, the chunk halves, down to `low`;
 //! - while TPOT is not and TTFT is, the chunk doubles, up to `high` and never past the step's
@@ -22,11 +22,12 @@ use uniserve::register;
 use uniserve::stats::stats;
 use uniserve::time::{Duration, secs};
 
-/// The series of each finished request's time per output token, in seconds.
-pub const TPOT: &str = "uniserve_tpot_seconds";
+/// The series of each write of a request's tokens after its first since the write before it,
+/// in seconds.
+pub const TPOT: &str = "inter_token_latency_seconds";
 
 /// The series of each request's time to first token, in seconds.
-pub const TTFT: &str = "uniserve_ttft_seconds";
+pub const TTFT: &str = "time_to_first_token_seconds";
 
 /// The targets and the range of the chunk: the package's parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]

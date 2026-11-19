@@ -338,7 +338,10 @@ pub(crate) fn router(
             middleware::track_http_metrics(recorder.clone(), request, next)
         }));
 
-    let mut authenticated = Router::new().route("/version", get(version)).merge(api);
+    let mut authenticated = Router::new()
+        .route("/version", get(version))
+        .route("/metrics", get(metrics).with_state(engine.recorder().clone()))
+        .merge(api);
     if let Some(key) = &server.api_key {
         let key: Arc<str> = Arc::from(key.as_str());
         authenticated = authenticated.layer(from_fn(move |request: Request, next: Next| {
@@ -370,6 +373,19 @@ async fn health(State(engine): State<Arc<Leader>>) -> StatusCode {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     }
+}
+
+/// The deployment's time series in Prometheus' text exposition format: every metric of its
+/// observation store, the base's and the probes' (`observation::prometheus`).
+async fn metrics(State(recorder): State<crate::observation::record::Recorder>) -> Response {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        crate::observation::prometheus::exposition(recorder.store()),
+    )
+        .into_response()
 }
 
 /// Returns the UniServe distribution version, the Cargo workspace version
@@ -645,8 +661,12 @@ mod tests {
             ),
             ..scheduling::processing::Bind::default()
         };
-        let binding = crate::api::test_support::program()
-            .bind(doubled, crate::api::test_support::configured_tokenizer())
+        let binding = crate::api::test_support::processors()
+            .bind(
+                doubled,
+                crate::api::test_support::configured_tokenizer(),
+                None,
+            )
             .unwrap();
         let repeating = crate::api::input::Processor::new(
             crate::test_support::test_model(crate::test_support::CHAT),
