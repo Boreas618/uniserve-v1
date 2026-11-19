@@ -277,9 +277,14 @@ pub(crate) fn kernels_of(
             continue;
         }
 
-        let kernel = generation.kernel(operator, key)?;
-        if !held.iter().any(|existing| Arc::ptr_eq(existing, kernel)) {
-            held.push(Arc::clone(kernel));
+        let images = generation.images(operator, key);
+        if images.is_empty() && !generation.registry().covers(operator) {
+            generation.kernel(operator, key)?;
+        }
+        for image in images {
+            if !held.iter().any(|existing| Arc::ptr_eq(existing, &image)) {
+                held.push(image);
+            }
         }
     }
     Ok(held)
