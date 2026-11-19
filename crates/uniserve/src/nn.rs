@@ -269,6 +269,104 @@ impl RmsNorm {
     }
 }
 
+/// A rank's place in a pipeline of the decoder stack (pipeline parallelism, GPipe's and
+/// Megatron's): each stage holds an equal share of the layers in order, takes the rows the
+/// stages before it left, and hands its own to the stages after it; every stage ends a forward
+/// with the last stage's normalized rows, so each computes the head over them.
+///
+/// A handoff is the two tensors a layer boundary of the whole stack carries, the layer's output
+/// and the residual stream, broadcast from the stage that computed them; every stage takes part
+/// in every handoff, in stage order, so the stages call one sequence of collectives.
+pub struct Pipeline {
+    split: Split,
+}
+
+impl Pipeline {
+    /// The pipeline whose stage this rank is under `split`; a whole split is no pipeline.
+    pub fn new(split: Split) -> Self {
+        Self { split }
+    }
+
+    /// The layers this stage holds of a stack of `layers`: its equal share of them, in order.
+    /// `attends` states which layers keep keys and values, of which every stage holds as many,
+    /// so every stage lays out the same cache.
+    ///
+    /// # Errors
+    ///
+    /// A stack the stages do not share evenly, or whose attention layers they do not.
+    pub fn layers(
+        &self,
+        layers: usize,
+        attends: impl Fn(usize) -> bool,
+    ) -> Result<std::ops::Range<usize>> {
+        let stages = self.split.parts.max(1) as usize;
+        let share = layers / stages;
+        let attention = |stage: usize| {
+            (stage * share..(stage + 1) * share)
+                .filter(|layer| attends(*layer))
+                .count()
+        };
+        if !layers.is_multiple_of(stages)
+            || share == 0
+            || (1..stages).any(|stage| attention(stage) != attention(0))
+        {
+            return Err(crate::Error::new(format!(
+                "a pipeline of {stages} stages over {layers} decoder layers: every stage holds as \
+                 many layers, and as many attention layers, as every other"
+            )));
+        }
+        let first = self.split.index as usize * share;
+        Ok(first..first + share)
+    }
+
+    /// The rows this stage's layers start from, `(hidden, residual)`: the batch's embeddings
+    /// `hidden`, which open the residual stream, on the first stage; on every later stage the
+    /// rows of the stage before it, taken from the handoffs of every earlier stage in order.
+    pub fn input(&self, hidden: Tensor) -> Result<(Tensor, Option<Tensor>)> {
+        let mut input = (hidden, None);
+        for root in 0..self.split.index as usize {
+            let (output, stream) = Self::handoff(root, (&input.0, &input.0))?;
+            input = (output, Some(stream));
+        }
+        Ok(input)
+    }
+
+    /// The model's rows once this stage's layers left `hidden` and `residual`: the stage hands
+    /// them to the later stages and takes part in their handoffs; the last stage adds them and
+    /// normalizes by `norm`, and every stage of a pipeline ends with the last stage's rows,
+    /// which it broadcasts.
+    pub fn output(&self, hidden: Tensor, mut residual: Tensor, norm: &RmsNorm) -> Result<Tensor> {
+        let (stage, last) = (
+            self.split.index as usize,
+            self.split.parts.max(1) as usize - 1,
+        );
+        if stage < last {
+            for root in stage..last {
+                Self::handoff(root, (&hidden, &residual))?;
+            }
+
+            // The rows every stage ends with are the last stage's; this stage's only state their
+            // shape and element type.
+            return collective::broadcast(&hidden, last);
+        }
+
+        let normalized = norm.add(&hidden, &mut residual)?;
+        match last {
+            0 => Ok(normalized),
+            _ => collective::broadcast(&normalized, last),
+        }
+    }
+
+    /// The handoff of stage `root`: the layer output and the residual stream `rows` it left,
+    /// which every stage takes from it; on every other stage `rows` state their shape alone.
+    fn handoff(root: usize, (output, stream): (&Tensor, &Tensor)) -> Result<(Tensor, Tensor)> {
+        Ok((
+            collective::broadcast(output, root)?,
+            collective::broadcast(stream, root)?,
+        ))
+    }
+}
+
 /// A rotary position embedding: its inverse frequencies, and the factor tables of a batch.
 pub struct Rotary {
     inv_freq: Tensor,

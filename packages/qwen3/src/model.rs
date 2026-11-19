@@ -1,7 +1,7 @@
 //! The model: open, declare, next, forward.
 
 use uniserve::nn::{
-    Attention, Embedding, Head, Heads, Linear, Mlp, Moe, RmsNorm, Rotary, Routing, sample,
+    Attention, Embedding, Head, Heads, Linear, Mlp, Moe, Pipeline, RmsNorm, Rotary, Routing, sample,
 };
 use uniserve::prelude::*;
 
@@ -141,7 +141,9 @@ fn experts(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, layer: usiz
 /// Qwen3 on one rank.
 pub struct Qwen3 {
     embed_tokens: Embedding,
+    /// The decoder layers of this rank's pipeline stage, in order.
     layers: Vec<DecoderLayer>,
+    pipeline: Pipeline,
     norm: RmsNorm,
     lm_head: Head,
     rotary: Rotary,
@@ -155,7 +157,11 @@ impl Model for Qwen3 {
         let config: Config = checkpoint.config()?;
         let weights = checkpoint.weights().at("model");
 
-        let layers = (0..config.num_hidden_layers)
+        // Every layer attends: a stage of a pipeline holds its share of them.
+        let pipeline = Pipeline::new(mesh.pipeline);
+        let held = pipeline.layers(config.num_hidden_layers, |_| true)?;
+        let layers = held
+            .clone()
             .map(|index| DecoderLayer::new(&config, weights.at("layers").at(index), mesh, index))
             .collect::<Result<Vec<_>>>()?;
         let embed_tokens =
@@ -172,9 +178,10 @@ impl Model for Qwen3 {
             lm_head: Head::vocab_parallel(head, config.vocab_size, mesh.tensor)?,
             norm: RmsNorm::new(weights.at("norm"), config.rms_norm_eps)?,
             rotary: Rotary::new(config.rope_theta, config.head_dim)?,
-            kv_bytes: config.kv_bytes(kv_heads, embed_tokens.dtype().size()),
+            kv_bytes: config.kv_bytes(held.len(), kv_heads, embed_tokens.dtype().size()),
             embed_tokens,
             layers,
+            pipeline,
         })
     }
 
@@ -193,10 +200,11 @@ impl Model for Qwen3 {
     }
 
     fn forward(&self, batch: &mut Batch<Qwen3State>) -> Result<Outputs> {
-        // The first layer normalizes the embeddings alone, which open the residual stream;
-        // every later norm adds the previous layer's output into the stream first.
-        let mut hidden = self.embed_tokens.forward(batch.ids)?;
-        let mut residual: Option<Tensor> = None;
+        // The first layer of the stack normalizes the embeddings alone, which open the residual
+        // stream; every later norm adds the previous layer's output into the stream first. A
+        // later stage of a pipeline starts from the rows the stage before it left.
+        let embedded = self.embed_tokens.forward(batch.ids)?;
+        let (mut hidden, mut residual) = self.pipeline.input(embedded)?;
 
         // Every layer turns its queries and keys by the factors of the batch's positions.
         let (cos, sin) = self.rotary.forward(batch.positions)?;
@@ -225,9 +233,8 @@ impl Model for Qwen3 {
             hidden = layer.mlp.forward(&normalized)?;
         }
 
-        let mut stream = residual.ok_or_else(|| Error::new("a decoder stack of no layers"))?;
-        let normalized = self.norm.add(&hidden, &mut stream)?;
-        drop((hidden, stream));
+        let stream = residual.ok_or_else(|| Error::new("a decoder stack of no layers"))?;
+        let normalized = self.pipeline.output(hidden, stream, &self.norm)?;
 
         let logits = self.lm_head.forward(&normalized, batch.logits)?;
         let tokens = sample(&logits, batch.sampling)?;

@@ -49,9 +49,9 @@ impl Config {
             && (layer + 1).is_multiple_of(self.decoder_sparse_step.max(1))
     }
 
-    /// The bytes one token's keys and values take over every layer on a rank that holds
+    /// The bytes one token's keys and values take over `layers` layers on a rank that holds
     /// `kv_heads` of the heads, in an element of `element` bytes.
-    pub fn kv_bytes(&self, kv_heads: usize, element: usize) -> usize {
-        self.num_hidden_layers * 2 * kv_heads * self.head_dim * element
+    pub fn kv_bytes(&self, layers: usize, kv_heads: usize, element: usize) -> usize {
+        layers * 2 * kv_heads * self.head_dim * element
     }
 }

@@ -861,6 +861,15 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
 
     linker.func_wrap(
         M,
+        "broadcast",
+        |mut caller: Caller<'_, State<H>>, tensor: u32, root: u32| {
+            let result = caller.data_mut().host.broadcast(tensor, root);
+            Ok(handle(&mut caller, result))
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
         "all_to_all",
         |mut caller: Caller<'_, State<H>>, send: u32, receive: u32| {
             let result = caller.data_mut().host.all_to_all(send, receive);

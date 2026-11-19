@@ -1398,6 +1398,18 @@ impl Host for TensorHost {
         nn::collective::all_to_all(&send, &receive).map_err(|error| format!("all_to_all: {error}"))
     }
 
+    /// Rank `root`'s tensor on every rank of the forward's group: the collective of the
+    /// rank's context over a contiguous copy of `tensor`.
+    fn broadcast(&mut self, tensor: u32, root: u32) -> Result<u32, String> {
+        let x = self
+            .tensor(tensor)?
+            .contiguous()
+            .map_err(|error| format!("broadcast: {error}"))?;
+        let out =
+            nn::collective::broadcast(&x, root).map_err(|error| format!("broadcast: {error}"))?;
+        Ok(self.tensors.adopt(Slot::Bound(out)))
+    }
+
     fn expert_order(&mut self, block: &str) -> Vec<u32> {
         self.order.get(block).cloned().unwrap_or_default()
     }
@@ -2075,6 +2087,11 @@ impl Host for ShapeHost {
     fn all_to_all(&mut self, send: u32, receive: u32) -> Result<(), String> {
         self.shaped(send)?;
         self.shaped(receive).map(drop)
+    }
+
+    fn broadcast(&mut self, tensor: u32, _root: u32) -> Result<u32, String> {
+        let shaped = self.shaped(tensor)?.clone();
+        Ok(self.tensors.adopt(shaped))
     }
 
     /// A copy into a context's present half keeps the rows copied there: the hidden rows a

@@ -1,7 +1,7 @@
 //! The model: open, declare, next, forward.
 
 use qwen3_vl::{VisionConfig, VisionTower};
-use uniserve::nn::{Embedding, Head, Heads, RmsNorm, Rotary, sample};
+use uniserve::nn::{Embedding, Head, Heads, Pipeline, RmsNorm, Rotary, sample};
 use uniserve::prelude::*;
 
 use crate::attention::GatedAttention;
@@ -129,7 +129,9 @@ impl DecoderLayer {
 /// Qwen3.6 on one rank: its language model and its vision tower.
 pub struct Qwen36 {
     embed_tokens: Embedding,
+    /// The decoder layers of this rank's pipeline stage, in order.
     layers: Vec<DecoderLayer>,
+    pipeline: Pipeline,
     norm: RmsNorm,
     lm_head: Head,
     /// The rotation of a step whose every token sits at one position on every axis: the
@@ -172,8 +174,8 @@ impl Qwen36 {
         rope: (&Tensor, &Tensor),
         state: &mut Qwen36State,
     ) -> Result<Tensor> {
-        let mut hidden = hidden;
-        let mut residual: Option<Tensor> = None;
+        // A later stage of a pipeline starts from the rows the stage before it left.
+        let (mut hidden, mut residual) = self.pipeline.input(hidden)?;
 
         for layer in &self.layers {
             let context = match layer.is_linear() {
@@ -183,9 +185,8 @@ impl Qwen36 {
             hidden = layer.forward(hidden, &mut residual, rope, context)?;
         }
 
-        let mut stream = residual.ok_or_else(|| Error::new("a decoder stack of no layers"))?;
-        let normalized = self.norm.add(&hidden, &mut stream)?;
-        Ok(normalized)
+        let stream = residual.ok_or_else(|| Error::new("a decoder stack of no layers"))?;
+        self.pipeline.output(hidden, stream, &self.norm)
     }
 }
 
@@ -204,14 +205,18 @@ impl Model for Qwen36 {
             )));
         }
 
-        // A layer's ordinal counts the layers of its own kind before it: its layer of the
-        // context its mixer reads.
+        // A stage of a pipeline holds its share of the layers, as many attention layers as every
+        // other. A layer's ordinal counts the stage's layers of its own kind before it: its
+        // layer of the context its mixer reads.
+        let pipeline = Pipeline::new(mesh.pipeline);
+        let held = pipeline.layers(text.num_hidden_layers, |layer| {
+            text.layer_types[layer] == LayerType::FullAttention
+        })?;
         let mut ordinals = [0usize; 2];
-        let layers = text
-            .layer_types
+        let layers = text.layer_types[held.clone()]
             .iter()
-            .enumerate()
-            .map(|(index, &kind)| {
+            .zip(held.clone())
+            .map(|(&kind, index)| {
                 let ordinal = &mut ordinals[kind as usize];
                 let layer = DecoderLayer::new(
                     text,
@@ -246,11 +251,12 @@ impl Model for Qwen36 {
             rotary: Rotary::new(rope.rope_theta, text.rotary_dim())?,
             mrope: Rotary::interleaved(rope.rope_theta, text.rotary_dim(), &rope.mrope_section)?,
             visual,
-            kv_bytes: text.attention_bytes(mesh, element),
-            gdn_bytes: text.gated_delta_bytes(mesh, element),
+            kv_bytes: text.attention_bytes(held.clone(), mesh, element),
+            gdn_bytes: text.gated_delta_bytes(held, mesh, element),
             image_bytes,
             embed_tokens,
             layers,
+            pipeline,
         })
     }
 
