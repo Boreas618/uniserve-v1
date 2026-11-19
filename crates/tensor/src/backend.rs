@@ -20,7 +20,7 @@
 use crate::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvTranspose2D};
 use crate::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
 use crate::scalar::Scalar;
-use crate::{CpuStorage, DType, DeviceLocation, Layout, Result, Shape};
+use crate::{CpuStorage, DType, DeviceLocation, Error, Layout, Result, Shape};
 use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -54,6 +54,71 @@ pub trait BackendDevice: Debug + Send + Sync + 'static {
 
     /// Blocks until every operation issued on the device has completed.
     fn synchronize(&self) -> Result<()>;
+
+    /// Records the device work `forward` issues on the calling thread instead of performing it,
+    /// for [`BackendDevice::replay`] to perform again: what a runner captures once per shape. The
+    /// recording is made replayable by [`Recording::instantiate`].
+    ///
+    /// The work is recorded as the thread issues it; work other threads issue meanwhile is
+    /// neither recorded nor disturbed. A device that records no work refuses, by default.
+    ///
+    /// # Errors
+    ///
+    /// When `forward` fails, the thread records already, or the device refuses the recording;
+    /// the thread then issues work as before.
+    fn capture(&self, forward: &mut dyn FnMut() -> Result<()>) -> Result<Box<dyn Recording>> {
+        let _ = forward;
+        Err(Error::Msg(format!(
+            "the {:?} device records no work",
+            self.location()
+        )))
+    }
+
+    /// Performs the work `recording` holds again, issued on the calling thread after the work it
+    /// issued before. A device that records no work refuses, by default.
+    ///
+    /// # Errors
+    ///
+    /// A recording another device made, one not instantiated, or a launch the device refuses.
+    fn replay(&self, recording: &dyn Recording) -> Result<()> {
+        let _ = recording;
+        Err(Error::Msg(format!(
+            "the {:?} device replays no work",
+            self.location()
+        )))
+    }
+
+    /// Performs the device work `forward` issues now: what a runner does with a shape it does not
+    /// replay.
+    ///
+    /// # Errors
+    ///
+    /// What `forward` fails with.
+    fn execute(&self, forward: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        forward()
+    }
+}
+
+/// Device work [`BackendDevice::capture`] recorded, which [`BackendDevice::replay`] performs again.
+pub trait Recording: Debug + Send + Sync + 'static {
+    /// The recording as [`Any`], for the device that made it to downcast to its own type.
+    fn as_any(&self) -> &dyn Any;
+
+    /// Makes the recording replayable: what a replay performs. Called once after the capture,
+    /// and again when what the recorded work addresses was mapped anew or the way the device
+    /// traces it changed, which a replay of the earlier preparation would not follow.
+    ///
+    /// # Errors
+    ///
+    /// When the device refuses; the recording then stays as it was.
+    fn instantiate(&mut self) -> Result<()>;
+
+    /// The kernel launches one replay performs.
+    fn launches(&self) -> u64;
+
+    /// The stretches of the recording between two pieces of host work it runs, which a replay
+    /// performs in turn: one more than the host work.
+    fn segments(&self) -> usize;
 }
 
 /// The elements of a tensor on a [`BackendDevice`], and the primitives tensor operations are

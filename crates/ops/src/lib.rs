@@ -78,6 +78,7 @@ pub mod allocator;
 pub mod attention;
 pub mod block_copy;
 pub mod breaks;
+mod capture;
 pub mod cast;
 pub mod channel_affine;
 pub mod collective;
