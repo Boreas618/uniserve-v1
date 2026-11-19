@@ -11,9 +11,7 @@ they serve. They share:
   wakes its waiters at each frame, so a case acts a number of tokens into a
   response without polling it, and :func:`numbers`, a count's numbers;
 - :func:`wait_for_end`, :func:`running` and :func:`terminate`, which
-  follow a process through a pidfd (a hot restart's successor daemon, an
-  engine the daemon supervises), and :func:`successors`, which ends the
-  daemons hot restarts started;
+  follow a process through a pidfd (an engine the daemon supervises);
 - :func:`listing`, what a Storage Server holds;
 - :func:`ballast`, a process that holds a GPU's free storage
   (:mod:`uniserve_testing.updates.ballast`).
@@ -277,24 +275,6 @@ def terminate(pid: int) -> None:
         pass
     finally:
         os.close(descriptor)
-
-
-@contextmanager
-def successors() -> Iterator[list[int]]:
-    """The daemons hot restarts start in place of a case's daemon, each ended
-    when the block ends: the caller appends each successor's process id once
-    it serves (:func:`uniserve_testing.admin.daemon_pid`).
-
-    A successor outlives the daemon that started it (a change of the
-    daemon's own options restarts it), so stopping the launched server does
-    not end it.
-    """  # noqa: D205
-    started: list[int] = []
-    try:
-        yield started
-    finally:
-        for pid in reversed(started):
-            terminate(pid)
 
 
 @contextmanager
