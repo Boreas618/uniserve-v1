@@ -49,7 +49,7 @@ use super::{Ready, middleware, router, video_body_limit};
 use crate::api::openai::ApiError;
 use crate::api::openai::video_jobs::VideoJobs;
 use crate::config::{Config, ServerConfig, Stated};
-use crate::controllers::{Controllers, Current, Output};
+use crate::controllers::{Controllers, Output};
 use crate::leader::Leader;
 use crate::observation::record::Recorder;
 use crate::observation::{Format, Kind};
@@ -459,7 +459,7 @@ impl Node {
     /// The root package of the revision that serves, whose module the daemon's probes load.
     pub(crate) fn serving_package(&self) -> Option<proto::config::Package> {
         self.routes()
-            .and_then(|routes| routes.controllers.current().package.config.package.clone())
+            .and_then(|routes| routes.controllers.current().config.package.clone())
     }
 
     /// Loads the daemon's probes from `package`'s module.
@@ -1143,7 +1143,7 @@ impl Node {
             Ok(()) => {
                 // A change of the module may register other processors: new requests take them.
                 let previous = routes.controllers.current();
-                if previous.package.config.package != package.config.package
+                if previous.config.package != package.config.package
                     && let Err(error) = leader.reprocess(&package.config, &package.stated).await
                 {
                     warn!("the deployment's processors are not reloaded: {error:#}");
@@ -1153,13 +1153,7 @@ impl Node {
                 if let Some(probes) = self.recorder.probes() {
                     probes.load(package.config.package.as_ref());
                 }
-                routes
-                    .controllers
-                    .replace(Current {
-                        revision: number,
-                        package: package.clone(),
-                    })
-                    .await;
+                routes.controllers.replace(package.clone()).await;
                 self.revisions.converged(number, seconds, KEPT)
             }
             Err(refused) => {
@@ -1398,28 +1392,18 @@ impl Node {
                 .transpose()
         });
         let current = match stored {
-            Ok(Some((package, record))) => Current {
-                revision: record.revision,
-                package,
-            },
+            Ok(Some((package, _))) => package,
             Ok(None) | Err(_) => {
                 if let Err(error) = &stored {
                     warn!("the current revision does not read, so no controller runs: {error:#}");
                 }
-                let package = Package::of(&self.deployment, crate::config::Config::default())
-                    .unwrap_or_else(|_| unreachable!("the default configuration prints"));
-                Current {
-                    revision: 0,
-                    package,
-                }
+                Package::of(&self.deployment, crate::config::Config::default())
+                    .unwrap_or_else(|_| unreachable!("the default configuration prints"))
             }
         };
         let controllers = Arc::new(Controllers::new(
             self.recorder.store().clone(),
-            Current {
-                revision: current.revision,
-                package: current.package.clone(),
-            },
+            current.clone(),
             outputs,
         ));
         tokio::spawn(Arc::clone(&self).start_controllers(Arc::clone(&controllers), current));
@@ -1429,11 +1413,11 @@ impl Node {
 
     /// Starts the controllers `current`'s module registers. It holds the turn of a change, so a
     /// change that arrives meanwhile replaces them after they started.
-    async fn start_controllers(self: Arc<Self>, controllers: Arc<Controllers>, current: Current) {
+    async fn start_controllers(self: Arc<Self>, controllers: Arc<Controllers>, current: Package) {
         let _turn = self.applying.lock().await;
         // The probes of the package that serves attach from its start on.
         if let Some(probes) = self.recorder.probes() {
-            probes.load(current.package.config.package.as_ref());
+            probes.load(current.config.package.as_ref());
         }
         controllers.replace(current).await;
     }
