@@ -643,6 +643,12 @@ impl Linear {
         self.activation
     }
 
+    /// This projection's partial sum on this rank, unreduced: what a caller that reduces a
+    /// row-parallel product's output itself computes with it.
+    pub fn local(self) -> Self {
+        Self { reduce: 1, ..self }
+    }
+
     /// `x · weightᵀ + bias`, `[..., n]` in `x`'s element type, reduced over the forward's group
     /// when the projection is row-parallel.
     ///

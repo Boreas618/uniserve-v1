@@ -745,6 +745,27 @@ fn the_qwen3_package_launches_what_the_native_family_launches_for_qwen3_moe() {
     assert_steps_agree(&*native, &*package);
 }
 
+/// Qwen3-30B-A3B exported in NVFP4 by NVIDIA.
+const QWEN3_30B_A3B_NVFP4: Release = Release {
+    repository: "nvidia/Qwen3-30B-A3B-NVFP4",
+    revision: "2538ded2a4edb247b4d2b4a8ba24e44bd4c017c3",
+};
+
+/// The Qwen3 package's forward of Qwen3-30B-A3B in NVFP4 launches the kernels the native family
+/// launches, in the same order.
+#[test]
+#[ignore = "reads the Hugging Face release nvidia/Qwen3-30B-A3B-NVFP4 and builds a package for wasm32"]
+fn the_qwen3_package_launches_what_the_native_family_launches_for_qwen3_moe_nvfp4() {
+    let (native, package) = models(
+        QWEN3_30B_A3B_NVFP4,
+        models::qwen3::family::FAMILY,
+        "qwen3",
+        &TextPlacement::WHOLE,
+    );
+    assert!(native.experts().is_some_and(|experts| experts.encoded));
+    assert_steps_agree(&*native, &*package);
+}
+
 /// The Qwen3 package's forward of the dense Qwen3-32B launches the kernels the native family
 /// launches, in the same order.
 #[test]
