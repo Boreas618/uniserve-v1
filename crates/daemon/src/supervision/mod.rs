@@ -12,8 +12,8 @@
 //! engines on its process socket, replies to their requests for its own node
 //! and forwards the others to the member that owns the node (`service`).
 //!
-//! A hot restart hands a running daemon's service to its successor
-//! ([`Daemon::hand_over`], [`Daemon::resume`]): the successor goes on with
+//! An exec hands a running daemon's service to the next image
+//! ([`Daemon::hand_over`], [`Daemon::resume`]): the next image goes on with
 //! its sockets, connections, processes and claims.
 
 mod claims;
@@ -387,8 +387,8 @@ impl Starting {
     }
 }
 
-/// How the service thread ended: stopped (`None`), or stopped for a hot
-/// restart with what it served and its descriptors.
+/// How the service thread ended: stopped (`None`), or stopped for an exec
+/// with what it served and its descriptors.
 type Served = anyhow::Result<Option<(ServiceHandoff, Vec<OwnedFd>)>>;
 
 impl Daemon {
@@ -469,11 +469,11 @@ impl Daemon {
         }
     }
 
-    /// Goes on with the service a predecessor handed over in a hot restart
+    /// Goes on with the service the previous image handed over in an exec
     /// ([`Daemon::hand_over`]), on host `host`; `address` is the leader's process socket, `None`
     /// on a member. The service starts the node's processes at the deployment's Build Server
-    /// with `build_server`, the settings of the daemon that resumes it, from then on: a hot
-    /// restart may change them, and the settings the predecessor served with are no longer the
+    /// with `build_server`, the settings of the image that resumes it, from then on: an exec may
+    /// change them, and the settings the previous image served with are no longer the
     /// deployment's.
     ///
     /// # Errors
@@ -519,9 +519,9 @@ impl Daemon {
     }
 
     /// Stops the service between two rounds and returns everything it
-    /// serves, for a successor to go on with ([`Daemon::resume`]): its
+    /// serves, for the next image to go on with ([`Daemon::resume`]): its
     /// processes and connections outlive this daemon, and the process
-    /// socket's file stays for the successor.
+    /// socket's file stays for the next image.
     ///
     /// # Errors
     ///
@@ -869,7 +869,7 @@ mod tests {
         }
     }
 
-    /// A leader's service handed over goes on with what it served: the successor answers a
+    /// A leader's service handed over goes on with what it served: the next image answers a
     /// request on a connection the first service accepted, holds the socket the first one
     /// reserved, and ends it with the group's stop.
     #[test]
@@ -937,7 +937,7 @@ mod tests {
         // The daemon that handed over ends nothing and leaves its socket.
         drop(daemon);
         assert_eq!(socket.exists(), !network);
-        let mut successor = Daemon::resume(
+        let mut next = Daemon::resume(
             "localhost".to_owned(),
             Some(address),
             build_server::command::Settings::default(),
@@ -952,7 +952,7 @@ mod tests {
             "{nodes:?}"
         );
         std::net::TcpStream::connect(&reserved.address)
-            .expect("the successor holds the reserved socket");
+            .expect("the next image holds the reserved socket");
         let stopped = ask(
             &mut client,
             3,
@@ -962,7 +962,7 @@ mod tests {
             }),
         );
         assert!(stopped.error.is_empty(), "{}", stopped.error);
-        // The group's stop closed the reservation the successor adopted: a launch that inherits
+        // The group's stop closed the reservation the next image adopted: a launch that inherits
         // it is refused before anything starts.
         let refused = ask(
             &mut client,
@@ -975,14 +975,14 @@ mod tests {
             }),
         );
         assert!(refused.error.contains("no reservation"), "{refused:?}");
-        successor.stop().unwrap();
+        next.stop().unwrap();
     }
 
-    /// The service a hot restart's successor resumes starts the node's processes at the
-    /// deployment's Build Server with the successor's settings, not with the settings its
-    /// predecessor served with: once the deployment's Build Server serves with the successor's
+    /// The service the daemon's next image resumes starts the node's processes at the
+    /// deployment's Build Server with the next image's settings, not with the settings its
+    /// previous served with: once the deployment's Build Server serves with the next image's
     /// settings, the service prepares an epoch's modules there and leaves that server serving
-    /// as it is, rather than replacing it with one of the predecessor's settings.
+    /// as it is, rather than replacing it with one of the previous image's settings.
     #[test]
     fn a_resumed_service_keeps_the_build_server_of_its_daemons_settings() {
         use crate::test_support::build_server::BuildServerStandIn;
@@ -1032,7 +1032,7 @@ mod tests {
 
         let (handoff, descriptors) = daemon.hand_over().unwrap();
         drop(daemon);
-        let mut successor = Daemon::resume(
+        let mut next = Daemon::resume(
             "localhost".to_owned(),
             Some(address),
             settings(5),
@@ -1074,6 +1074,6 @@ mod tests {
             server.serves_as_started(),
             "the resumed service replaced the Build Server of its daemon's settings"
         );
-        successor.stop().unwrap();
+        next.stop().unwrap();
     }
 }

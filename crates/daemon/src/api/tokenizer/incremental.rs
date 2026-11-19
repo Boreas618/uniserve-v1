@@ -5,7 +5,7 @@
 //! a UTF-8 character split across tokens appears once its last byte arrives; until then the
 //! decode ends in U+FFFD and the stream emits nothing. The stream's state is held here rather
 //! than in `fastokens::DecodeStream`, which keeps it private, so a stream can be handed to a
-//! successor process ([`IncrementalDecoder::state`]). Emitted text accumulates in `output`, where
+//! next process ([`IncrementalDecoder::state`]). Emitted text accumulates in `output`, where
 //! the serving output stages match stop strings, and `next_chunk` streams it while withholding a
 //! trailing `min_bytes_to_buffer` bytes so a matched stop string can still be truncated by
 //! `flush`.
@@ -28,7 +28,7 @@ const REPLACEMENT: char = '\u{FFFD}';
 pub struct IncrementalDecoder {
     /// The tokenizer the stream decodes with; owned, so a decoder (and the
     /// stream state it carries) outlives the borrow of whoever started it and
-    /// can cross to a successor process.
+    /// can cross to the next image process.
     tokenizer: Arc<HuggingFaceTokenizer>,
     skip_special_tokens: bool,
     min_bytes_to_buffer: usize,

@@ -13,17 +13,15 @@
 //!   its own executable, prints the update's phases and its revision as the daemon reports them,
 //!   and ends with the change: normally once it converged, which commits it, with a failure
 //!   status when it was refused or rolled back. While it runs the change is on trial;
-//!   interrupting it rolls the change back.
+//!   interrupting it rolls the change back. A change that takes the daemon's exec goes on on the
+//!   same connection: the daemon's next image reports the rest of it.
 //!
-//! A daemon started as the successor of one a hot restart replaces (`--predecessor FD`) first
-//! takes the deployment over from the handoff socket at that descriptor
-//! (`daemon::restart::take_over`).
+//! A daemon that executes its next image runs it as `serve --exec FD` (`daemon::exec`), which
+//! goes on with the deployment the handoff at that descriptor states.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use daemon::http::command::{Report, Submit};
@@ -33,16 +31,13 @@ use daemon::package::revision::{Outcome, Record};
 use crate::cli::{LogLevels, ServeArgs};
 use service::logging;
 
-/// How long an update waits for a hot restart's successor to bind the command's socket again.
-const SUCCESSOR: Duration = Duration::from_secs(600);
-
 /// Runs the `serve` command with `args`, logging under `log`.
 pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
-    if let Some(descriptor) = args.predecessor {
+    if let Some(descriptor) = args.exec {
         logging::init("Daemon", &log.serving(), logging::Output::Stdout);
         let runtime = crate::runtime()?;
         runtime.block_on(async move {
-            daemon::restart::take_over(descriptor, crate::shutdown_signal()).await
+            Box::pin(daemon::exec::resume(descriptor, crate::shutdown_signal())).await
         })?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -52,7 +47,7 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
     let package = Package::read(&address)?;
     let socket = daemon::http::command::socket(&package.name)?;
     if let Ok(stream) = UnixStream::connect(&socket) {
-        return update(stream, &socket, &package);
+        return update(stream, &package);
     }
 
     logging::init("Daemon", &log.serving(), logging::Output::Stdout);
@@ -79,7 +74,7 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
 
 /// Submits `package` to the daemon at `stream` as the deployment's next package and follows the
 /// change to its end: success when it converged.
-fn update(stream: UnixStream, socket: &Path, package: &Package) -> Result<ExitCode> {
+fn update(stream: UnixStream, package: &Package) -> Result<ExitCode> {
     let image = std::env::current_exe().context("finding this command's executable")?;
     let submit = Submit::Package {
         address: package.source.address.clone(),
@@ -91,31 +86,7 @@ fn update(stream: UnixStream, socket: &Path, package: &Package) -> Result<ExitCo
         package.source.address,
         &package.source.digest[..package.source.digest.len().min(12)]
     );
-    let mut ended = exchange(stream, &submit)?;
-    // A hot restart's successor converges the rest of a change whose daemon options it took: it
-    // binds the same socket, and the command asks it for the revision's end.
-    let deadline = Instant::now() + SUCCESSOR;
-    while let Some(record) = &ended
-        && record.result == Outcome::Converging
-    {
-        let revision = record.revision;
-        println!("uniserve: revision {revision} continues in the daemon's successor");
-        let stream = loop {
-            match UnixStream::connect(socket) {
-                Ok(stream) => break stream,
-                Err(error) if Instant::now() < deadline => {
-                    let _ = error;
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("reaching the successor at {}", socket.display())
-                    });
-                }
-            }
-        };
-        ended = exchange(stream, &Submit::Revision { revision })?;
-    }
+    let ended = exchange(stream, &submit)?;
     Ok(match ended {
         Some(record) if record.result == Outcome::Converged => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,

@@ -1,12 +1,11 @@
 //! Servers bind their listeners when they start, accept port 0, and report what they bound in
-//! their readiness record on the descriptor their caller passes (`--ready-fd`); a host service
-//! answers `status` and `stop` over its socket.
+//! their readiness record on the descriptor their caller passes (`--ready-fd`).
 
 use std::io::BufRead as _;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use service::{Endpoint, Readiness, ReadyReader, State};
@@ -27,12 +26,30 @@ fn pipe() -> (OwnedFd, OwnedFd) {
     unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) }
 }
 
-/// A policy package in `directory` whose `config.toml` is `text`; returns its directory.
+/// A package in `directory` named `model` whose options are `text` (TOML, as a package states
+/// them under `[package.metadata.uniserve]`); returns its directory.
 fn package(directory: &Path, text: &str) -> std::path::PathBuf {
     let package = directory.join("model");
-    std::fs::create_dir_all(&package).unwrap();
-    std::fs::write(package.join("config.toml"), text).unwrap();
+    std::fs::create_dir_all(package.join("src")).unwrap();
+    std::fs::write(package.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(package.join("Cargo.toml"), manifest(text)).unwrap();
     package
+}
+
+/// The `Cargo.toml` of a package named `model` whose options are `text`: its tables become
+/// tables of `[package.metadata.uniserve]`.
+pub(crate) fn manifest(text: &str) -> String {
+    let options: String = text
+        .lines()
+        .map(|line| match line.strip_prefix('[') {
+            Some(table) => format!("[package.metadata.uniserve.{table}\n"),
+            None => format!("{line}\n"),
+        })
+        .collect();
+    format!(
+        "[package]\nname = \"model\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n\
+         [package.metadata.uniserve]\n{options}\n[workspace]\n"
+    )
 }
 
 /// `uniserve ARGUMENTS --ready-fd 3`, the readiness pipe's write end at descriptor 3, under the
@@ -64,75 +81,9 @@ fn spawn_ready(runtime: &Path, arguments: &[&str], stdout: Stdio) -> (Child, Rea
     (child, ReadyReader::new(reader))
 }
 
-/// `uniserve ARGUMENTS` under the runtime directory `runtime`, run to its end.
-fn run(runtime: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_uniserve"))
-        .args(arguments)
-        .env("XDG_RUNTIME_DIR", runtime)
-        .output()
-        .unwrap()
-}
-
 /// A TCP endpoint's port, which a listener bound on port 0 states as the one it took.
 fn bound_port(endpoint: Option<&Endpoint>) -> u16 {
     endpoint.and_then(Endpoint::port).expect("a TCP endpoint")
-}
-
-/// A Storage Server whose settings ask for TCP port 0 reports the socket and the TCP endpoint it
-/// bound once it serves; `status` answers the same record over its socket, and `stop` returns
-/// once the server ended, leaving no server owning the socket.
-#[test]
-fn a_storage_server_reports_what_it_bound_and_stops_on_request() {
-    let runtime = tempfile::tempdir().unwrap();
-    let socket = runtime.path().join("storage-server.sock");
-    let settings = runtime.path().join("storage-server.toml");
-    std::fs::write(&settings, "[server]\ntcp = \"127.0.0.1:0\"\n").unwrap();
-    let socket_text = socket.to_str().unwrap();
-
-    let (mut server, mut ready) = spawn_ready(
-        runtime.path(),
-        &[
-            "storage-server",
-            "serve",
-            "--socket",
-            socket_text,
-            "--settings",
-            settings.to_str().unwrap(),
-        ],
-        Stdio::inherit(),
-    );
-    let record: Readiness<serde_json::Value> = ready.wait(State::Serving, START).unwrap();
-    assert_eq!(record.pid, server.id());
-    assert_eq!(record.endpoints.storage, Some(Endpoint::unix(&socket)));
-    assert_ne!(bound_port(record.endpoints.peer.as_ref()), 0);
-    assert_eq!(record.settings["server"]["tcp"], "127.0.0.1:0");
-
-    let status = run(
-        runtime.path(),
-        &["storage-server", "status", "--socket", socket_text],
-    );
-    assert!(status.status.success(), "{status:?}");
-    let answered: Readiness<serde_json::Value> = Readiness::parse(
-        String::from_utf8(status.stdout)
-            .unwrap()
-            .trim_end()
-            .as_bytes(),
-    )
-    .unwrap();
-    assert_eq!(answered, record);
-
-    let stopped = run(
-        runtime.path(),
-        &["storage-server", "stop", "--socket", socket_text],
-    );
-    assert!(stopped.status.success(), "{stopped:?}");
-    assert!(server.wait().unwrap().success());
-    assert!(!socket.exists());
-    assert!(
-        service::host::running::<serde_json::Value>(&socket)
-            .unwrap()
-            .is_none()
-    );
 }
 
 /// A daemon whose package asks for port 0 binds its client listener and its admin sockets, in

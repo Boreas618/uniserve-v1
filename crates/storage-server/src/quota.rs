@@ -207,8 +207,8 @@ impl Quotas {
         }
     }
 
-    /// Ends the reservations of every process but those `kept` names: a restart in place's
-    /// handover ends its children's with their connections, and none is kept for a relaunch.
+    /// Ends the reservations of every process but those `kept` names: an exec's handover ends
+    /// the children's with their connections, and none is kept for a relaunch.
     pub(crate) fn keep_clients(&mut self, kept: impl Fn(ClientId) -> bool) {
         self.reservations.retain(|id, _| kept(*id));
     }

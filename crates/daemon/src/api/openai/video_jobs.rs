@@ -4,7 +4,7 @@
 //! `openai::videos`. It holds each job's public record, its generated
 //! artifact once complete, and the cancellation token of its detached
 //! generation task, and it tracks those tasks so server shutdown can wait for
-//! them. Server shutdown cancels every job; a hot restart hands them over (below).
+//! them. Server shutdown cancels every job; an exec hands them over (below).
 //! Synchronous video requests do not use it.
 //!
 //! The operator's `video_job_config` states the two policies of the store,
@@ -15,10 +15,10 @@
 //!   are shared-memory mappings, so this is the storage the store may hold.
 //! - `retention`, after which a completed or failed job's record is deleted.
 //!
-//! A hot restart hands the store's records and artifacts to the successor
+//! An exec hands the store's records and artifacts to the next image
 //! daemon ([`VideoJobs::hand_over`]): the jobs still generating finish on
 //! this daemon, which relays each later change of their records, and their
-//! artifacts, to the successor ([`VideoJobs::adopt`]).
+//! artifacts, to the next image ([`VideoJobs::adopt`]).
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -222,7 +222,7 @@ impl AsRef<[u8]> for RetainedMedia {
     }
 }
 
-/// Where a daemon a hot restart replaced sends each change of a job it
+/// Where a daemon an exec replaced sends each change of a job it
 /// still generates: the record, and the artifact once it completed.
 pub type Relay = Box<dyn Fn(&VideoJob, Option<&Arc<RetainedMedia>>) + Send + Sync>;
 
@@ -230,7 +230,7 @@ pub type Relay = Box<dyn Fn(&VideoJob, Option<&Arc<RetainedMedia>>) + Send + Syn
 pub struct VideoJobs {
     /// Jobs keyed by public job ID.
     entries: Mutex<BTreeMap<String, RetainedJob>>,
-    /// Set once the store was handed to a successor ([`Self::hand_over`]).
+    /// Set once the store was handed to the next image ([`Self::hand_over`]).
     relay: Mutex<Option<Relay>>,
     /// One permit per retained artifact byte, up to the configured budget.
     bytes: Arc<Semaphore>,
@@ -408,7 +408,7 @@ impl VideoJobs {
         self.expire(id.to_owned(), job.cancellation.clone());
     }
 
-    /// Every record and artifact, for the successor of a hot restart to go
+    /// Every record and artifact, for the next image of an exec to go
     /// on with ([`Self::adopt`]); each later change of a job, which this
     /// store's generation tasks still make, goes to `relay`.
     pub fn hand_over(&self, relay: Relay) -> Vec<(VideoJob, Option<Arc<RetainedMedia>>)> {
@@ -420,7 +420,7 @@ impl VideoJobs {
             .collect()
     }
 
-    /// Sends a job's change to the successor, once the store was handed
+    /// Sends a job's change to the next image, once the store was handed
     /// over.
     fn relay(&self, record: &VideoJob, media: Option<&Arc<RetainedMedia>>) {
         if let Some(relay) = ::service::lock(&self.relay).as_ref() {
@@ -428,7 +428,7 @@ impl VideoJobs {
         }
     }
 
-    /// Takes a job a daemon a hot restart replaced holds, or a change of it: its record, and
+    /// Takes a job a daemon an exec replaced holds, or a change of it: its record, and
     /// its artifact once it completed, which then counts against this store's byte budget. An
     /// artifact the budget cannot hold fails the job here with `artifact_capacity_exceeded`, as a
     /// generation of this store's would. A completed or failed job expires after the retention, as

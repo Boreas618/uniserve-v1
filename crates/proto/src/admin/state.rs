@@ -21,8 +21,6 @@ pub enum ServingState {
     Failed,
     /// An engine is being replaced, and requests wait for the next.
     Holding,
-    /// The successor daemon of a hot restart serves the requests.
-    HandedOver,
     /// No engine will serve.
     Closed,
 }
@@ -38,7 +36,6 @@ impl ServingState {
             Self::Stopped => "stopped",
             Self::Failed => "failed",
             Self::Holding => "holding",
-            Self::HandedOver => "handed_over",
             Self::Closed => "closed",
         }
     }

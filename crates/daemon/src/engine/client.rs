@@ -291,7 +291,7 @@ pub struct EngineClient {
     reader: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// The daemon connection the engine's process lives under, which reports
     /// its exit; `None` for an engine whose process this client did not
-    /// start, or once handed to a successor daemon ([`Self::take_control`]).
+    /// start, or once handed to a daemon's next image ([`Self::take_control`]).
     control: Mutex<Option<Connection>>,
     /// Set once the client let go of the engine without shutting it down
     /// ([`Self::detach`]).
@@ -406,7 +406,7 @@ impl EngineClient {
     }
 
     /// The versions of the engine interface this engine and its peers speak: what a hot
-    /// restart's successor must speak to go on with them.
+    /// exec's next image must speak to go on with them.
     pub fn interfaces(&self) -> impl Iterator<Item = u32> + '_ {
         std::iter::once(self)
             .chain(&self.peers)
@@ -542,7 +542,7 @@ impl EngineClient {
 
     /// Takes the event stream of the request the engine knows as `engine`
     /// over from the connection that consumed it, going on after the
-    /// `consumed` events that response took: a hot restart's successor
+    /// `consumed` events that response took: the daemon's next image
     /// attaches to a request the engine kept running, which is neither
     /// cancelled nor submitted again. This connection gives the request an
     /// identity of its own, which the stream's events and commands carry.
@@ -1140,16 +1140,14 @@ impl EngineClient {
             }));
     }
 
-    /// Commands the engine to connect to the daemon whose request socket is
-    /// `requests` beside this one (a hot restart's successor), which it then
-    /// serves as well.
+    /// Commands the engine to dial the request socket `requests` again, which it then serves as
+    /// well: the socket an exec of the daemon keeps listening for its next image.
     ///
-    /// The command is the handover's second step: the successor has no
-    /// front on this engine until it arrives, so whether the engine was told is
-    /// the difference between a handover that is waiting and one that can never
-    /// finish. Everywhere else a refused frame is the reader's to report, and at
-    /// a handover the reader may already be gone — so the write states its own
-    /// result, at the level a handover's failure deserves.
+    /// The next image has no front on this engine until the dial arrives, so whether the engine
+    /// was told is the difference between an exec whose engines go on and one whose engines are
+    /// never adopted. Everywhere else a refused frame is the reader's to report, and at an exec
+    /// the reader may already be gone — so the write states its own result, at the level an
+    /// exec's failure deserves.
     pub fn attach(&self, requests: &str) {
         let command = to_engine::Kind::Engine(wire::EngineCommand {
             kind: Some(wire::engine_command::Kind::Attach(wire::Attach {
@@ -1160,27 +1158,28 @@ impl EngineClient {
             Ok(()) => tracing::info!(
                 engine = ?self.engine,
                 daemon = requests,
-                "asked the engine to dial the successor daemon's request socket"
+                "asked the engine to dial the request socket again"
             ),
             Err(error) => tracing::warn!(
                 engine = ?self.engine,
                 daemon = requests,
                 %error,
-                "the engine was not asked to dial the successor daemon: the request connection \
-                 refused the command, so the successor waits for a front that will not come"
+                "the engine was not asked to dial the request socket again: the request \
+                 connection refused the command, so the next image waits for a front that will \
+                 not come"
             ),
         }
     }
 
-    /// The daemon connection the engine's process lives under, for a
-    /// successor daemon to keep; this client reports no exit afterwards.
+    /// The daemon connection the engine's process lives under, for the daemon's next image to
+    /// keep across an exec; this client reports no exit afterwards.
     pub fn take_control(&self) -> Option<Connection> {
         lock(&self.control).take()
     }
 
-    /// Closes the connection without shutting the engine down, as the daemon
-    /// a hot restart replaced does once its requests ended: the engine goes
-    /// on serving its other daemons. Waits until the reader ended.
+    /// Closes the connection without shutting the engine down, as a client of an engine whose
+    /// process another connection supervises does when it is dropped. Waits until the reader
+    /// ended.
     pub fn detach(&self) {
         self.detached.store(true, Ordering::Release);
         lock(&self.shared.writer).shutdown();
@@ -1487,7 +1486,7 @@ impl EventStream {
         self.id
     }
 
-    /// The engine's own identity of the request, which a successor takes its
+    /// The engine's own identity of the request, which the next image takes its
     /// stream over by; `None` for a request the engine did not admit.
     pub fn engine_id(&self) -> Option<RequestId> {
         self.engine
@@ -1500,7 +1499,7 @@ impl EventStream {
 
     /// Where the request's stop-string acknowledgements stand, for a request
     /// whose tokens await the decoder: the text tokens received and those
-    /// acknowledged as completing no stop string, which a successor that takes
+    /// acknowledged as completing no stop string, which the next image that takes
     /// the stream over goes on from ([`EngineClient::take_over`]). `None` for a
     /// request without stop strings.
     pub fn acknowledgement(&self) -> Option<proto::handoff::Acknowledgement> {
@@ -1752,7 +1751,7 @@ mod tests {
         );
     }
 
-    /// A successor takes a request's stream over by the engine's identity of the request, and
+    /// The next image takes a request's stream over by the engine's identity of the request, and
     /// gives it an identity among this connection's own requests, which the replayed events
     /// carry here; a submitted request learns the engine's identity from its acceptance.
     #[tokio::test]
@@ -1812,11 +1811,11 @@ mod tests {
     }
 
     /// A request with stop strings is held in the engine at a bounded number of tokens its
-    /// consumer has not acknowledged. A successor that takes its stream over goes on
-    /// acknowledging where its predecessor stood: it states the predecessor's acknowledged
-    /// count on its own connection at once, since the predecessor's last acknowledgement may
+    /// consumer has not acknowledged. The next image that takes its stream over goes on
+    /// acknowledging where the previous image stood: it states the previous image's acknowledged
+    /// count on its own connection at once, since the previous image's last acknowledgement may
     /// reach the engine after the takeover, and counts the tokens it receives on from the
-    /// predecessor's, so its decoder's next acknowledgement covers every token the engine
+    /// previous image's, so its decoder's next acknowledgement covers every token the engine
     /// generated for the request.
     #[tokio::test]
     async fn a_takeover_goes_on_acknowledging_a_request_with_stop_strings() {
@@ -1829,20 +1828,20 @@ mod tests {
         };
         stopped.stop_strings = vec!["stop".to_owned()];
 
-        // The predecessor's decoder passes the three tokens it received, then hands the stream
+        // The previous image's decoder passes the three tokens it received, then hands the stream
         // over at its position.
-        let (mut predecessor, _) = client
+        let (mut previous, _) = client
             .submit(Request::Generation(stopped), None)
             .await
             .unwrap();
         for _ in 0..3 {
             assert!(matches!(
-                predecessor.recv().await,
+                previous.recv().await,
                 Some(Event::TextToken { .. })
             ));
         }
-        predecessor.acknowledge_consumed_prefix();
-        let acknowledgement = predecessor.acknowledgement();
+        previous.acknowledge_consumed_prefix();
+        let acknowledgement = previous.acknowledgement();
         assert_eq!(
             acknowledgement,
             Some(proto::handoff::Acknowledgement {
@@ -1850,24 +1849,24 @@ mod tests {
                 acknowledged_tokens: 3,
             })
         );
-        predecessor.hand_over();
-        let engine_id = predecessor.engine_id().unwrap();
-        let consumed = predecessor.consumed();
+        previous.hand_over();
+        let engine_id = previous.engine_id().unwrap();
+        let consumed = previous.consumed();
 
-        let mut successor = client
+        let mut next = client
             .take_over(engine_id, consumed, acknowledgement.as_ref())
             .unwrap();
-        // Before its decoder passes a token of its own, the engine reads the predecessor's
-        // acknowledgement under the successor's identity.
-        assert_eq!(next_acknowledged(&engine, successor.id()), 3);
+        // Before its decoder passes a token of its own, the engine reads the previous image's
+        // acknowledgement under the next image's identity.
+        assert_eq!(next_acknowledged(&engine, next.id()), 3);
         for _ in 0..2 {
             assert!(matches!(
-                successor.recv().await,
+                next.recv().await,
                 Some(Event::TextToken { .. })
             ));
         }
-        successor.acknowledge_consumed_prefix();
-        assert_eq!(next_acknowledged(&engine, successor.id()), 5);
+        next.acknowledge_consumed_prefix();
+        assert_eq!(next_acknowledged(&engine, next.id()), 5);
     }
 
     /// An engine's report of what it serves leaves out none of what the request interface

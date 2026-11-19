@@ -18,8 +18,8 @@
 //! descriptor the last option of its command line names
 //! (`proto::LIFELINE_OPTION`). The engine exits once it reads the pipe's end,
 //! which the kernel delivers when the last write end closed, however the
-//! daemon ended. A hot restart hands the processes,
-//! and the write end with them, to the successor daemon
+//! daemon ended. An exec hands the processes,
+//! and the write end with them, to the daemon's next image
 //! (`Supervisor::hand_over`), which supervises them from then on through
 //! their pidfds (`Supervisor::adopt`): the pipe stays open across it, so no
 //! process ends. Each process's exit reason file goes with it.
@@ -597,12 +597,12 @@ impl Supervisor {
             .collect()
     }
 
-    /// Hands every process and reservation to this daemon's successor in a
-    /// hot restart, which goes on with them ([`Supervisor::adopt`]): their
+    /// Hands every process and reservation to this daemon's next in a
+    /// exec, which goes on with them ([`Supervisor::adopt`]): their
     /// keys, and a pidfd for each process followed by each reservation's
     /// socket, then the lifeline's read and write ends, then the exit reason file of each process
     /// that has one, in the processes' order, and last the GPU registration's, in `descriptors`.
-    /// A successor that predates the exit reason files takes the descriptors it knows by their
+    /// The next image that predates the exit reason files takes the descriptors it knows by their
     /// places from both ends and drops these.
     /// This daemon supervises nothing afterwards.
     ///
@@ -640,7 +640,7 @@ impl Supervisor {
         descriptors.extend(reasons);
         let (gpus, registration) = self.gpus.hand_over()?;
         descriptors.push(registration);
-        // The successor supervises them now, through their pidfds, and cannot reap them: this
+        // The next image supervises them now, through their pidfds, and cannot reap them: this
         // process is their parent.
         reap(
             self.children
@@ -666,7 +666,7 @@ impl Supervisor {
         ))
     }
 
-    /// Goes on with the processes and reservations a predecessor handed over
+    /// Goes on with the processes and reservations the previous image handed over
     /// ([`Supervisor::hand_over`]), with their descriptors in its order.
     ///
     /// # Errors
@@ -692,7 +692,7 @@ impl Supervisor {
                 )
             })
         };
-        // The engines the successor starts run its own image, of the build it runs.
+        // The engines the next image starts run its own image, of the build it runs.
         let mut supervisor = Self::new(
             host,
             handoff.runtime,
@@ -736,8 +736,8 @@ impl Supervisor {
             );
         }
         // The lifeline is the processes': a supervised process ends when every write
-        // end of the pipe closes, so a successor that did not take these would let the
-        // engine die the moment the predecessor exits.
+        // end of the pipe closes, so the next image that did not take these would let the
+        // engine die the moment the previous image exits.
         tracing::info!(
             processes = supervisor.children.len(),
             "a supervisor adopted the processes the previous daemon supervised, with their \
@@ -757,7 +757,7 @@ impl Drop for Supervisor {
     }
 }
 
-/// The processes a daemon hands its successor (`Supervisor::hand_over`).
+/// The processes a daemon hands the next image (`Supervisor::hand_over`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ProcessesHandoff {
     pub(crate) runtime: ::service::RuntimeDirectory,
@@ -765,7 +765,7 @@ pub(crate) struct ProcessesHandoff {
     /// The deployment's GPU claims, whose registration descriptor is the handoff's last.
     pub(crate) gpus: super::gpus::Handoff,
     /// The settings the node's processes start at the deployment's Build Server with: the
-    /// predecessor's, which the daemon that resumes the service replaces with its own
+    /// previous's, which the daemon that resumes the service replaces with its own
     /// (`Daemon::resume`).
     pub(crate) build_server: Option<build_server::command::Settings>,
     pub(crate) processes: Vec<ProcessHandoff>,
@@ -784,7 +784,7 @@ pub(crate) struct ProcessHandoff {
     pub(crate) generation: u64,
     pub(crate) pid: u32,
     /// Whether its exit reason file is among the handoff's descriptors: absent from a
-    /// predecessor that predates the files, whose processes state no reason.
+    /// previous that predates the files, whose processes state no reason.
     #[serde(default)]
     pub(crate) reason: bool,
 }
@@ -871,7 +871,7 @@ pub(crate) struct Child {
     /// another process from then on, so it is never waited on again.
     exited: Option<Exited>,
     /// The exit reason file the process inherited (`service::exit_reason`): none for one a
-    /// predecessor that predates the files spawned.
+    /// previous that predates the files spawned.
     reason: Option<OwnedFd>,
 }
 
@@ -887,8 +887,8 @@ enum Process {
 }
 
 /// Reaps each of `children`, processes this daemon spawned, with their pidfds, once it exits,
-/// on a thread of its own, for as long as this process lives: children a hot restart handed
-/// over, which the successor supervises through their pidfds but cannot reap, since only a
+/// on a thread of its own, for as long as this process lives: children an exec handed
+/// over, which the next image supervises through their pidfds but cannot reap, since only a
 /// parent can. One left unreaped stays a zombie of this process until it exits. The thread holds
 /// nothing but the children and ends once each is reaped, or with the process, which it never
 /// holds up.
@@ -992,7 +992,7 @@ impl Child {
     }
 
     /// A pidfd of the process, which names it whatever process later takes
-    /// its id, for a successor daemon to adopt it with.
+    /// its id, for a daemon's next image to adopt it with.
     fn pidfd(&self) -> std::io::Result<OwnedFd> {
         match &self.process {
             Process::Spawned { pidfd, .. } | Process::Adopted { pidfd, .. } => pidfd.try_clone(),
@@ -1117,8 +1117,8 @@ mod tests {
         parent != Some(std::process::id())
     }
 
-    /// A process this daemon spawned and handed over to a successor is reaped by this daemon once
-    /// it exits: the successor supervises it through its pidfd but cannot reap it, and one left
+    /// A process this daemon spawned and handed over to the next image is reaped by this daemon once
+    /// it exits: the next image supervises it through its pidfd but cannot reap it, and one left
     /// unreaped would stay a zombie of this process for as long as it lives.
     #[test]
     fn a_process_handed_over_is_reaped_once_it_exits() {

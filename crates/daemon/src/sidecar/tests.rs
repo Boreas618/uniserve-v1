@@ -362,6 +362,7 @@ async fn node(
         leader,
         jobs,
         adopted: Vec::new(),
+        idle: Vec::new(),
         daemon: None,
         token: shutdown.clone(),
         then: None,
@@ -375,10 +376,13 @@ async fn node(
         instance,
         shutdown: shutdown.clone(),
     };
+    let command =
+        crate::http::command::Listener::bind(&crate::test_support::unique_deployment()).unwrap();
     tokio::spawn(run(
         start,
         listener,
         admin,
+        command,
         First::Serving(Box::new(brought)),
     ));
     (revisions, shutdown, state)

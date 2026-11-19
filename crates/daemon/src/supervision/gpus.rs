@@ -15,8 +15,8 @@
 //! would not do: a child that any thread of the process forks holds a duplicate of every
 //! descriptor of the process until its exec closes them, and the open file description and its
 //! locks last until the last duplicate closes. The kernel releases the locks when the process
-//! ends, however it ends, so a claim never outlives its daemon's process. A hot restart hands
-//! the file's descriptor to the daemon's successor, which goes on holding the claims
+//! ends, however it ends, so a claim never outlives its daemon's process. An exec hands
+//! the file's descriptor to the daemon's next image, which goes on holding the claims
 //! ([`Gpus::hand_over`], [`Gpus::adopt`]) and releases them at its own stop.
 //!
 //! A GPU is named by its ordinal among the node's GPUs: the CUDA ordinal a launch states, read
@@ -66,7 +66,7 @@ pub(crate) struct Held {
     pub(crate) holder: String,
 }
 
-/// What a hot restart hands the successor of the claims: the GPUs held. The file's descriptor
+/// What an exec hands the next image of the claims: the GPUs held. The file's descriptor
 /// travels beside it.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Handoff {
@@ -150,8 +150,8 @@ impl Gpus {
         Ok(String::from_utf8_lossy(named).into_owned())
     }
 
-    /// The claims for a successor to go on holding ([`Gpus::adopt`]), and the file's descriptor,
-    /// whose open file description holds the locks. The claims are the successor's from here on:
+    /// The claims for the next image to go on holding ([`Gpus::adopt`]), and the file's descriptor,
+    /// whose open file description holds the locks. The claims are the next image's from here on:
     /// this daemon holds none of them, so its drop leaves them held.
     ///
     /// # Errors
@@ -168,7 +168,7 @@ impl Gpus {
         ))
     }
 
-    /// Goes on with the claims a predecessor handed over, held by the open file description of
+    /// Goes on with the claims the previous image handed over, held by the open file description of
     /// `descriptor`, which this daemon's drop releases.
     pub(crate) fn adopt(handoff: Handoff, descriptor: OwnedFd) -> Self {
         Self {
@@ -389,23 +389,23 @@ mod tests {
         claimed.expect("the dropped claim of GPU 0 ended");
     }
 
-    /// A hot restart's successor holds the claims of the descriptor it was handed: the claims
-    /// outlive the predecessor, and end with the successor.
+    /// The next image of an exec holds the claims of the descriptor it was handed: the claims
+    /// outlive the previous image, and end with the next image.
     #[test]
     fn a_successor_goes_on_with_the_claims() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
-        let mut predecessor = Gpus::open(&path, "first").unwrap();
-        predecessor.claim(&[0]).unwrap();
-        let (handoff, descriptor) = predecessor.hand_over().unwrap();
-        drop(predecessor);
-        let successor = Gpus::adopt(handoff, descriptor);
-        assert_eq!(successor.held(), &BTreeSet::from([0]));
+        let mut previous = Gpus::open(&path, "first").unwrap();
+        previous.claim(&[0]).unwrap();
+        let (handoff, descriptor) = previous.hand_over().unwrap();
+        drop(previous);
+        let next = Gpus::adopt(handoff, descriptor);
+        assert_eq!(next.held(), &BTreeSet::from([0]));
 
         let mut other = Gpus::open(&path, "second").unwrap();
         assert!(other.claim(&[0]).is_err());
 
-        drop(successor);
+        drop(next);
         other.claim(&[0]).unwrap();
     }
 

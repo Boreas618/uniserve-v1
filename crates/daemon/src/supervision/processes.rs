@@ -221,7 +221,7 @@ impl Processes {
         let mut processes = self.epochs.processes();
         let mut found = false;
         // The version of the engine interface: the greeting's, or the row's of an engine this
-        // updater adopted, which a hot restart's successor states from the engine's attachment.
+        // updater adopted, which the daemon's next image states from the engine's attachment.
         let mut interface = launch.interface;
         for process in &mut processes {
             let ours = process.group == launch.group

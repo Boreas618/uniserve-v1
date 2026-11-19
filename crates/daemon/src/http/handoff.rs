@@ -1,45 +1,35 @@
-//! The responses in flight of one daemon, and how a hot restart freezes them.
+//! The connections and responses in flight of one daemon, and how an exec of the daemon's
+//! process stops them so its next image goes on with each.
 //!
-//! Every response the daemon produces itself — a chat completion streamed as
-//! server-sent events, one answered as a JSON body, a video artifact streamed
-//! from retained media — registers here while it is written. A restart asks
-//! the registry to pause them: each response stops at its next event boundary,
-//! reports the state a successor continues from together with a descriptor of
-//! its socket, and then writes nothing until the restart tells it whether the
-//! successor adopted it.
+//! Every connection the daemon serves registers here for its life ([`Handoff::connection`]), and
+//! every response whose body the daemon produces itself — a chat completion streamed as
+//! server-sent events, one answered as a JSON body, a video artifact streamed from retained
+//! media — registers while it is written ([`Handoff::register`]). An exec asks the registry to
+//! pause ([`Handoff::pause`]): admissions close, each response stops at its next event boundary
+//! and reports the state the next image continues from together with a descriptor of its socket,
+//! and each connection between two requests reports its socket with the request bytes it read
+//! ahead ([`Idle`]) and leaves it to the next image. The pause ends once no connection is in the
+//! middle of a request that has no response registered yet (its head read, its handler running)
+//! and every registered response answered: so every connection crosses the exec, at a request
+//! boundary or at a response's event boundary.
 //!
-//! The registry is the daemon's, not the connection's: a response registers
-//! when its body starts and leaves the registry when it ends, so the restart
-//! sees exactly the responses that are in flight. A response whose state
-//! cannot be frozen at its boundary reports so, and its connection ends it
-//! rather than keeping it here (see [`crate::http::stream`]).
+//! A response registers when its handler attaches its body, not when its request is admitted: a
+//! handler that generates before it responds (the synchronous video route) has no body to hand
+//! over while it runs, and the pause waits for it to respond. A response that registers while
+//! the pause runs is asked to pause too.
 //!
-//! A response registers when its handler attaches its body, not when its
-//! request is admitted: a handler that generates before it responds (the
-//! synchronous video route) has no body to hand over while it runs, and the
-//! pause must not wait for its generation. Such a request, admitted before the
-//! pause closed admissions, is written by this daemon, as is any response
-//! whose body registers after the pause's round ended.
-//!
-//! A pause closes the daemon's admissions when it starts: from then on the
-//! deployment's new requests belong to the successor, and a connection ends at
-//! its next request boundary instead of starting a response this process
-//! cannot hand over (design §7.5.1 step 1). A response that registers while the
-//! pause's round runs is asked to pause too, so the restart never hands over a
-//! connection whose next response is already being written.
-//!
-//! The round asks a response by arming its report and then raising its pause
-//! request, so a response that sees the request always has a round to report
-//! to; a response is asked at most once, since after its first pause the
-//! restart owns its decision. Every report is answered: a frozen response is
-//! decided by the restart, and one the restart drops undecided resumes here
-//! ([`FrozenStream`]).
+//! The round asks a response by arming its report and then raising its pause request, so a
+//! response that sees the request always has a round to report to; a response is asked at most
+//! once. Every report is answered: a frozen response is decided by the exec, and one dropped
+//! undecided resumes here ([`FrozenStream`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use proto::handoff;
 
@@ -48,67 +38,75 @@ pub(crate) use proto::handoff::Http;
 
 /// The current time on `CLOCK_MONOTONIC`, in nanoseconds.
 ///
-/// The predecessor records when it stopped a response's socket and the
-/// successor records when it first writes there; both processes of a node
-/// read the same clock, so the difference is the response's pause.
+/// The daemon records when it stopped a response's socket and its next image
+/// records when it first writes there; the clock counts on across the exec,
+/// so the difference is the response's pause.
 pub(crate) fn now_ns() -> u64 {
     let time = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     // `CLOCK_MONOTONIC` counts from the boot, so both fields are non-negative.
     time.tv_sec.unsigned_abs() * 1_000_000_000 + time.tv_nsec.unsigned_abs()
 }
 
-/// What a restart decides about one frozen response.
+/// What an exec decides about one frozen response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decision {
-    /// The successor did not take the response over; write it here.
+    /// No exec took the response over; write it here.
     Resume,
-    /// The successor owns the response. This process ends its consumption
-    /// of the request's engine stream without cancelling it (the engine's
-    /// next consumer takes the stream over, design §7.5.1 step 4), drops the
-    /// socket, and never writes on it again.
+    /// The next image owns the response. This image ends its consumption of
+    /// the request's engine stream without cancelling it (the next image takes
+    /// the stream over), and never writes on the socket again.
     Adopt,
 }
 
 /// Whether this daemon admits new requests, as its connections read it.
 ///
-/// A hot restart closes admissions when its pause starts: from then on the
-/// deployment's new requests belong to the successor (design §7.5.1 step 1),
-/// and a connection that would send one ends at that boundary instead of being
-/// served by a process that is leaving. A response already in flight is
-/// unaffected — it is what the pause is for.
-///
-/// It reopens when a handoff gives the deployment back ([`Handoff::release`]):
-/// a successor that gives up leaves this daemon serving, and then it must
-/// admit again. An atomic rather than a `CancellationToken`, because a
-/// cancellation is final and this state is not.
+/// An exec closes admissions when its pause starts, for good: the deployment's next request is
+/// the next image's, and a connection that reaches a request boundary hands itself over there
+/// ([`Idle`]) instead of starting a request this image would serve. A response already in flight
+/// is unaffected — it is what the pause is for.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Admissions(Arc<AtomicBool>);
+pub(crate) struct Admissions(CancellationToken);
 
 impl Admissions {
     /// Whether a request may be admitted now.
     pub(crate) fn open(&self) -> bool {
-        !self.0.load(Ordering::Acquire)
+        !self.0.is_cancelled()
     }
 
-    /// Stops admitting: the deployment's next request is the successor's.
+    /// Stops admitting: the deployment's next request is the next image's.
     pub(crate) fn close(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.cancel();
     }
 
-    /// Admits again, after a pause that handed nothing over.
-    fn reopen(&self) {
-        self.0.store(false, Ordering::Release);
+    /// Resolves once admissions closed.
+    pub(crate) async fn closed(&self) {
+        self.0.cancelled().await;
     }
 }
 
-/// One response in flight, frozen at an event boundary: everything a
-/// successor needs of it besides the state and the socket, and the channel
-/// the restart's decision reaches it by.
+/// A connection that crossed an exec between two requests: its socket, and the request bytes it
+/// read and had not parsed, which the next image reads as its own.
+#[derive(Debug)]
+pub(crate) struct Idle {
+    pub(crate) descriptor: OwnedFd,
+    pub(crate) read_ahead: Vec<u8>,
+}
+
+/// What a pause stopped: every response frozen at its event boundary, and every connection
+/// between two requests.
+#[derive(Debug, Default)]
+pub(crate) struct Paused {
+    pub(crate) streams: Vec<FrozenStream>,
+    pub(crate) idle: Vec<Idle>,
+}
+
+/// One response in flight, frozen at an event boundary: everything the next
+/// image needs of it besides the state and the socket, and the channel the
+/// exec's decision reaches it by.
 ///
 /// A frozen response is decided once ([`FrozenStream::decide`]); one dropped
-/// undecided — the successor gave up, or the takeover failed before it named
-/// the responses it took — resumes here, so the response that waits for its
-/// decision always receives one.
+/// undecided resumes here, so the response that waits for its decision always
+/// receives one.
 #[derive(Debug)]
 pub(crate) struct FrozenStream {
     /// The request's identity as the deployment named it, which the pause
@@ -116,13 +114,13 @@ pub(crate) struct FrozenStream {
     pub(crate) request_id: String,
     /// When this daemon stopped the response's socket, on `CLOCK_MONOTONIC`.
     pub(crate) frozen_at_ns: u64,
-    /// The state a successor continues from, with the HTTP framing the
+    /// The state the next image continues from, with the HTTP framing the
     /// connection filled in.
     pub(crate) state: handoff::Stream,
     /// A descriptor of the response's socket: the same socket object the
     /// kernel holds the connection's bytes in.
     pub(crate) descriptor: std::os::fd::OwnedFd,
-    /// Where the restart's decision is delivered, once the response reported
+    /// Where the exec's decision is delivered, once the response reported
     /// itself ([`Registration::report`]).
     decision: Option<oneshot::Sender<Decision>>,
 }
@@ -144,7 +142,7 @@ impl FrozenStream {
         }
     }
 
-    /// Delivers the restart's decision to the response. A response whose
+    /// Delivers the exec's decision to the response. A response whose
     /// connection already ended takes none, and needs none.
     pub(crate) fn decide(mut self, decision: Decision) {
         if let Some(decided) = self.decision.take() {
@@ -154,7 +152,7 @@ impl FrozenStream {
 }
 
 impl Drop for FrozenStream {
-    /// A frozen response nobody decided resumes here: the handoff gave it back.
+    /// A frozen response nobody decided resumes here.
     fn drop(&mut self) {
         if let Some(decided) = self.decision.take() {
             let _ = decided.send(Decision::Resume);
@@ -165,13 +163,13 @@ impl Drop for FrozenStream {
 /// What a response reports to the round that asked it.
 #[derive(Debug)]
 enum Report {
-    /// It froze at its boundary: the successor may take it over.
+    /// It froze at its boundary: the next image may take it over.
     Frozen(Box<FrozenStream>),
     /// Its state cannot be frozen at its boundary; its connection ends it.
     Unhandable,
 }
 
-/// The responses in flight of one daemon.
+/// The connections and responses in flight of one daemon.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Handoff {
     inner: Arc<Inner>,
@@ -180,12 +178,23 @@ pub(crate) struct Handoff {
 #[derive(Debug, Default)]
 struct Inner {
     next: AtomicU64,
-    /// Whether new requests are admitted; closed for the whole handover.
+    /// Whether new requests are admitted; closed once a pause starts.
     admitting: Admissions,
     /// The responses in flight, weakly: the connection owns its registration,
     /// and the registry must not keep one alive — a response that ended has to
     /// reach `Drop` for the pause to see it go.
     streaming: Mutex<BTreeMap<u64, std::sync::Weak<Registration>>>,
+    /// The connections that have neither handed themselves over nor a response the pause asks,
+    /// and the connections handed over between two requests.
+    connections: Mutex<Connections>,
+    /// Notified when a connection hands itself over, ends, or writes a response the pause asks.
+    changed: Notify,
+}
+
+#[derive(Debug, Default)]
+struct Connections {
+    busy: usize,
+    idle: Vec<Idle>,
 }
 
 impl Handoff {
@@ -194,12 +203,22 @@ impl Handoff {
         Self::default()
     }
 
+    /// Registers one connection for its life, from its accept: until it hands itself over at a
+    /// request boundary or writes a response the pause asks, the pause waits for it.
+    pub(crate) fn connection(&self) -> ConnectionState {
+        service::lock(&self.inner.connections).busy += 1;
+        ConnectionState {
+            inner: Arc::clone(&self.inner),
+            busy: true,
+        }
+    }
+
     /// Registers one response that is about to write a body this daemon can
     /// hand over.
     ///
     /// The registration leaves the registry when it is dropped, which is when
-    /// the response ended on this daemon. A response registered while a round
-    /// runs is asked by that round; one registered after it is not asked.
+    /// the response ended on this daemon. A response registered while a pause
+    /// runs is asked by it.
     pub(crate) fn register(&self) -> Arc<Registration> {
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (request, requested) = watch::channel(false);
@@ -215,46 +234,46 @@ impl Handoff {
         registration
     }
 
-    /// Asks every response in flight to stop at its next event boundary and
-    /// returns the frozen ones, with their sockets.
+    /// Closes admissions, asks every response in flight to stop at its next event boundary, and
+    /// returns once every connection reached a boundary: the frozen responses with their
+    /// sockets, and the connections between two requests.
     ///
-    /// Responses that end before they freeze are not returned, and neither
-    /// are responses that cannot be handed over: the connection ends such a
-    /// one rather than keeping it. Responses that register while the round
-    /// runs are asked too, so the set is the responses in flight when the last
-    /// of them stops; the round ends when the registry is stable, and closing
-    /// admissions first is what bounds it.
-    pub(crate) async fn pause(&self) -> Vec<FrozenStream> {
-        // Design §7.5.1 step 1: the successor takes the deployment's listener,
-        // so this daemon takes no new request from here on. Closing before the
-        // round is also what keeps the round conclusive — a connection cannot
-        // start a request that would register after it.
+    /// Responses that end before they freeze are not returned, and neither are responses that
+    /// cannot be handed over: the connection ends such a one rather than keeping it. A
+    /// connection in the middle of a request is waited for: its handler responds, and its
+    /// response either registers (and is asked) or is written before the connection reaches its
+    /// next request boundary.
+    pub(crate) async fn pause(&self) -> Paused {
+        // No connection starts a request from here on: each hands itself over at its next
+        // request boundary.
         self.inner.admitting.close();
         let mut seen = BTreeSet::new();
-        let mut frozen = Vec::new();
+        let mut streams = Vec::new();
         loop {
+            let changed = self.inner.changed.notified();
+            tokio::pin!(changed);
+            // Registered before the check, so a connection that leaves the middle of its request
+            // after the check wakes this wait.
+            changed.as_mut().enable();
             let fresh: Vec<Arc<Registration>> = {
                 let streaming = service::lock(&self.inner.streaming);
-                let fresh: Vec<_> = streaming
+                streaming
                     .values()
                     .filter_map(std::sync::Weak::upgrade)
                     .filter(|registration| !seen.contains(&registration.id))
-                    .collect();
-                if fresh.is_empty() {
-                    // Every response in flight has answered, and the lock is
-                    // held while the round ends, so a response registers either
-                    // before this check, and is asked, or after the round, and
-                    // is written here.
-                    release_all(&streaming);
-                    return frozen;
-                }
-                fresh
+                    .collect()
             };
+            if fresh.is_empty() {
+                if service::lock(&self.inner.connections).busy == 0 {
+                    let idle = std::mem::take(&mut service::lock(&self.inner.connections).idle);
+                    return Paused { streams, idle };
+                }
+                changed.await;
+                continue;
+            }
             for registration in fresh {
                 seen.insert(registration.id);
                 let Some(answered) = registration.ask() else {
-                    // An earlier round asked it, and the restart owns its
-                    // decision since.
                     continue;
                 };
                 // This loop's own reference goes before the wait: a response
@@ -263,18 +282,10 @@ impl Handoff {
                 drop(registration);
                 // A response that ended before it froze dropped its report.
                 if let Ok(Report::Frozen(stream)) = answered.await {
-                    frozen.push(*stream);
+                    streams.push(*stream);
                 }
             }
         }
-    }
-
-    /// Gives the deployment back to this daemon: the pause ended without a
-    /// handover, so the responses in flight go on being written here and new
-    /// requests are admitted again.
-    pub(crate) fn release(&self) {
-        release_all(&service::lock(&self.inner.streaming));
-        self.inner.admitting.reopen();
     }
 
     /// Whether new requests are admitted, for the connections that serve them.
@@ -283,12 +294,46 @@ impl Handoff {
     }
 }
 
-/// Lowers the pause request of every registration in `streaming`: a response
-/// that starts from here on is written here, and the ones a round asked stop
-/// watching for a boundary.
-fn release_all(streaming: &BTreeMap<u64, std::sync::Weak<Registration>>) {
-    for registration in streaming.values().filter_map(std::sync::Weak::upgrade) {
-        registration.request.send_replace(false);
+/// Where one connection is, as the pause reads it.
+#[derive(Debug)]
+pub(crate) struct ConnectionState {
+    inner: Arc<Inner>,
+    /// Whether the pause waits for the connection: it neither handed itself over nor writes a
+    /// response the pause asks.
+    busy: bool,
+}
+
+impl ConnectionState {
+    /// The connection serves its next request: the pause waits until it hands itself over or
+    /// responds.
+    pub(crate) fn busy(&mut self) {
+        if !self.busy {
+            self.busy = true;
+            service::lock(&self.inner.connections).busy += 1;
+        }
+    }
+
+    /// The connection writes a response whose registration the pause asks instead, or ended.
+    pub(crate) fn settled(&mut self) {
+        if self.busy {
+            self.busy = false;
+            service::lock(&self.inner.connections).busy -= 1;
+            self.inner.changed.notify_waiters();
+        }
+    }
+
+    /// Hands the connection over at a request boundary: its socket and the request bytes it
+    /// read ahead travel to the next image.
+    pub(crate) fn idle(mut self, idle: Idle) {
+        self.settled();
+        service::lock(&self.inner.connections).idle.push(idle);
+        self.inner.changed.notify_waiters();
+    }
+}
+
+impl Drop for ConnectionState {
+    fn drop(&mut self) {
+        self.settled();
     }
 }
 
@@ -310,8 +355,7 @@ pub(crate) struct Registration {
 
 impl Registration {
     /// Watches for this response being asked to pause, for a connection that
-    /// waits for the next body frame: `changed()` resolves on every request
-    /// and on the restart releasing the responses.
+    /// waits for the next body frame: `changed()` resolves on the request.
     pub(crate) fn watch(&self) -> watch::Receiver<bool> {
         self.requested.clone()
     }
@@ -341,7 +385,7 @@ impl Registration {
         report
     }
 
-    /// Reports the response frozen and waits for the restart's decision.
+    /// Reports the response frozen and waits for the exec's decision.
     ///
     /// The connection calls this once, after it saw the pause request. The
     /// socket is not written and the request's engine stream is not read until
@@ -384,7 +428,7 @@ impl Drop for Registration {
 mod tests {
     use std::sync::Arc;
 
-    use super::{Decision, FrozenStream, Handoff, Registration};
+    use super::{Decision, FrozenStream, Handoff, Idle, Registration};
 
     /// A frozen response's minimal state: a socket descriptor is all the
     /// pause needs of it beyond the state the connection filled in.
@@ -424,7 +468,7 @@ mod tests {
         // The other response's connection ends before it can freeze.
         drop(ended);
 
-        let paused = handoff.pause().await;
+        let paused = handoff.pause().await.streams;
         assert_eq!(
             paused.len(),
             1,
@@ -432,7 +476,7 @@ mod tests {
         );
         assert_eq!(paused[0].request_id, "kept");
 
-        // The restart's decision reaches the response that froze.
+        // The exec's decision reaches the response that froze.
         paused
             .into_iter()
             .next()
@@ -441,7 +485,7 @@ mod tests {
         assert_eq!(freezing.await.expect("the freeze task"), Decision::Adopt);
     }
 
-    /// A frozen response the restart drops without a decision resumes here.
+    /// A frozen response the exec drops without a decision resumes here.
     #[tokio::test]
     async fn a_frozen_response_dropped_undecided_resumes() {
         let handoff = Handoff::new();
@@ -453,60 +497,36 @@ mod tests {
                 kept.report(frozen("kept")).await
             }
         });
-        drop(handoff.pause().await);
+        drop(handoff.pause().await.streams);
         assert_eq!(freezing.await.expect("the freeze task"), Decision::Resume);
     }
 
-    /// A response that registers after the pause's round ended is written
-    /// here: no round will read what it reports, so it is not asked to pause.
+    /// A pause closes admissions for good, and waits for a connection until it reaches a request
+    /// boundary and hands itself over there.
     #[tokio::test]
-    async fn a_response_that_registers_after_the_pause_is_written_here() {
+    async fn a_pause_waits_for_a_request_in_flight_and_takes_its_connection() {
         let handoff = Handoff::new();
-        let paused = handoff.pause().await;
-        assert!(paused.is_empty(), "no response was in flight");
-        assert!(
-            !handoff.admissions().open(),
-            "the daemon takes no new request while it hands the deployment over"
-        );
-
-        let late = handoff.register();
-        assert!(
-            !*late.watch().borrow(),
-            "the finished round asks nothing to pause"
-        );
-    }
-
-    /// A pause that hands nothing over gives the deployment back: this daemon
-    /// admits again, and the next handover pauses and hands over the responses
-    /// in flight then — a daemon hands a deployment over more than once.
-    #[tokio::test]
-    async fn a_released_pause_admits_again_and_the_next_one_hands_over() {
-        let handoff = Handoff::new();
-        assert!(handoff.pause().await.is_empty());
-        handoff.release();
-        assert!(handoff.admissions().open(), "the daemon admits again");
-
-        let kept = handoff.register();
-        let freezing = tokio::spawn({
-            let kept = Arc::clone(&kept);
-            async move {
-                asked(&kept).await;
-                kept.report(frozen("kept")).await
-            }
+        let connection = handoff.connection();
+        let pausing = tokio::spawn({
+            let handoff = handoff.clone();
+            async move { handoff.pause().await }
         });
-        let paused = handoff.pause().await;
-        assert!(
-            !handoff.admissions().open(),
-            "the second handover took the new requests"
-        );
-        assert_eq!(paused.len(), 1, "the response in flight is handed over");
-        assert_eq!(paused[0].request_id, "kept");
-        paused
-            .into_iter()
-            .next()
-            .expect("the frozen response")
-            .decide(Decision::Resume);
-        assert_eq!(freezing.await.expect("the freeze task"), Decision::Resume);
+        tokio::task::yield_now().await;
+        assert!(!handoff.admissions().open(), "the pause closed admissions");
+        assert!(!pausing.is_finished(), "the request in flight holds the pause");
+
+        // The request is answered and the connection reaches its boundary with a request's
+        // first bytes read ahead.
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        connection.idle(Idle {
+            descriptor: socket.into(),
+            read_ahead: b"GET /health".to_vec(),
+        });
+        let paused = pausing.await.expect("the pause task");
+        assert!(paused.streams.is_empty());
+        assert_eq!(paused.idle.len(), 1);
+        assert_eq!(paused.idle[0].read_ahead, b"GET /health");
+        assert!(!handoff.admissions().open(), "admissions stay closed");
     }
 
     /// A pause hands over a response that registers while it is pausing, so
@@ -514,8 +534,7 @@ mod tests {
     ///
     /// One response holds the pause open until the test says so, so a
     /// registration that happens while the pause runs is a registration into a
-    /// pause that has not concluded — the condition §7.5.1 step 4 names for an
-    /// idle keep-alive connection that starts a request during the handover.
+    /// pause that has not concluded.
     #[tokio::test]
     async fn a_response_that_registers_during_the_pause_is_handed_over_too() {
         let handoff = Handoff::new();
@@ -544,7 +563,7 @@ mod tests {
         });
         go_on.send(()).expect("the pause goes on");
 
-        let paused = pausing.await.expect("the pause task");
+        let paused = pausing.await.expect("the pause task").streams;
         assert!(
             paused.iter().any(|stream| stream.request_id == "late"),
             "the response registered during the pause is handed over"

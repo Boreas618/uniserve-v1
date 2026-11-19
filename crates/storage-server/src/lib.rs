@@ -1,5 +1,6 @@
-//! The Storage Server: storage whose contents outlive the head and the
-//! workers.
+//! The storage server: the deployment's storage on one node, served by a thread of the node's
+//! state-holding process (the daemon, `specs/design.md` §11), whose contents outlive every
+//! engine process.
 //!
 //! The server holds descriptors of physical allocations (CUDA VMM
 //! allocations through their POSIX file descriptor handles, and host
@@ -23,8 +24,9 @@
 //! own, which sleeps on the queue pairs' doorbells; the main loop opens and closes the
 //! sessions and runs the pools' tasks on the children.
 //!
-//! [`command`] is the `uniserve storage-server` command: [`serve`] runs a
-//! server, and [`list`] is the operator's listing of a running one.
+//! [`Storage`] runs the server on its thread of the state-holding process, and passes it across
+//! the process's `exec` ([`exec`]). [`command`] is the `uniserve storage-server` command, the
+//! operator's commands against a running server: [`list`] is its listing.
 //!
 //! One thread serves every client with `poll(2)`. Requests get their responses in
 //! order on their connection. A request that must wait for a previous
@@ -37,6 +39,7 @@ mod child;
 pub mod command;
 mod directory;
 mod error;
+mod exec;
 mod handoff;
 mod kv_storage;
 mod memory;
@@ -44,7 +47,6 @@ pub mod mooncake;
 mod moves;
 mod programs;
 mod quota;
-mod restart;
 mod serve;
 mod sessions;
 mod shoot;
@@ -71,8 +73,8 @@ use ::storage::protocol::{
 pub use child::{Children, Program};
 pub use error::Error;
 use kv_storage::{KvStorage, Task};
-pub use restart::Resumed;
-pub use serve::{Rendering, ServeOptions, Start, list, serve};
+pub use exec::{Frozen, Pending, Resumed};
+pub use serve::{Control, Rendering, Storage, list};
 use service::Connection;
 use shoot::ShootDowns;
 
@@ -242,7 +244,8 @@ pub struct Server {
     copies: HashMap<Key, Vec<Location>>,
     deployments: HashMap<String, Deployment>,
     shootdowns: ShootDowns,
-    /// What the server serves with, which a restart in place's successor serves with too.
+    /// What the server serves with, which it goes on serving with across an exec unless the
+    /// exec names other settings.
     settings: ::storage::Settings,
     /// The GPUs' quotas: what the processes reserve and the quotas
     /// the epochs state ([`quota`]).
@@ -256,18 +259,15 @@ pub struct Server {
     /// The executable the server runs its children from; `None` for a server that runs
     /// none.
     program: Option<Program>,
-    /// A restart in place under way, which passes the server over once nothing is
-    /// in flight.
-    restart: Option<restart::Pending>,
+    /// An exec of the process under way, which passes the server on once nothing is in
+    /// flight ([`exec`]).
+    exec: Option<exec::Pending>,
     /// The sessions of engine epochs with the deployments' buffer pools,
     /// and the pools' thread.
     sessions: sessions::Sessions,
     /// The readiness record the server published, which [`Request::Status`] answers; `None`
     /// until the server serves.
     readiness: Option<::storage::Readiness>,
-    /// The operator whose [`Request::Stop`] stops the server: the loop ends once its response
-    /// is written.
-    stopping: Option<ClientId>,
     /// The deployments' KV programs ([`programs`]).
     programs: programs::Programs,
     /// The cluster directory: this node's reports, and on the leader's node every node's
@@ -309,10 +309,9 @@ impl Server {
             program,
             moves: moves::Moves::default(),
             events: Vec::new(),
-            restart: None,
+            exec: None,
             sessions: sessions::Sessions::new(&settings.server)?,
             readiness: None,
-            stopping: None,
             programs: programs::Programs::default(),
             directory: directory::Directory::new(host_name()?, &settings)?,
             trace: trace::Trace::open(settings.server.server_trace.as_deref()),
@@ -325,7 +324,7 @@ impl Server {
     }
 
     /// The readiness record the server published, which a [`Request::Status`] answers from now
-    /// on, and which a restart in place's successor is given the settings of.
+    /// on.
     pub fn set_readiness(&mut self, readiness: ::storage::Readiness) {
         self.readiness = Some(readiness);
     }
@@ -357,8 +356,8 @@ impl Server {
     ) -> Result<Handling, (ErrorKind, String)> {
         if self.settings.server.restarts(settings) {
             return Err(invalid(
-                "the settings differ in one a running server cannot take: a restart in place \
-                 serves with them",
+                "the settings differ in one a running server cannot take: the state-holding \
+                 process serves with them once it executed its image again",
             ));
         }
         self.sessions.configure(settings);
@@ -403,31 +402,22 @@ impl Server {
         Ok(service::Endpoint::tcp(address))
     }
 
-    /// Serve until `stop` reads true. `stop` is checked after every wake;
-    /// `wake` is a descriptor whose readability wakes the loop (a signal
-    /// pipe), drained when it fires. Returns once `stop` holds, or with the
-    /// restart under way once nothing is in flight and its successor speaks
-    /// every version in use, which the caller then completes
-    /// ([`Server::handoff`]); a restart whose successor does not is given up,
-    /// and the server goes on.
-    pub fn run(
-        &mut self,
-        wake: BorrowedFd<'_>,
-        stop: &dyn Fn() -> bool,
-    ) -> io::Result<Option<restart::Pending>> {
-        while !stop() && self.stopping.is_none() {
-            self.turn(wake)?;
-            if self.ready_to_hand_over()? {
-                return Ok(self.restart.take());
+    /// Serve until `control` asks the server to stop, or until an exec it asked for may pass
+    /// the server on: then returns the exec under way, which the caller completes
+    /// ([`Server::freeze`]). `control`'s wake descriptor wakes the loop when it asks either.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the wait fails or the buffer pools' thread ended.
+    pub fn run(&mut self, control: &Control) -> io::Result<Option<exec::Pending>> {
+        while !control.stopping() {
+            if let Some(settings) = control.exec() {
+                self.begin_exec(settings);
             }
-        }
-        // The operator that stopped the server reads its response before the server's end
-        // closes its connection.
-        if let Some(operator) = self.stopping
-            && let Some(client) = self.clients.get_mut(&operator)
-            && let Err(error) = client.connection.flush()
-        {
-            tracing::warn!(%error, "the stopping operator did not take its response");
+            if self.ready_to_hand_over()? {
+                return Ok(self.exec.take());
+            }
+            self.turn(control.wake())?;
         }
         Ok(None)
     }
@@ -458,12 +448,6 @@ impl Server {
         for pidfd in &pidfds {
             fds.push(PollFd::new(pidfd.as_ref(), PollFlags::IN));
         }
-        // A restart's handoff socket and its successor's pidfd, whose answer or end the loop reads.
-        let restart = self.restart_descriptors().map(|descriptors| {
-            let at = fds.len();
-            fds.extend(descriptors.map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN)));
-            at
-        });
         for process in [&self.kv_storage.process, &self.transfers.process] {
             if let Some(pidfd) = process.pidfd() {
                 fds.push(PollFd::new(pidfd, PollFlags::IN));
@@ -495,8 +479,6 @@ impl Server {
             drain(wake);
         }
         let accept_tcp = tcp.is_some() && !fds[3].revents().is_empty();
-        let restart_ready =
-            restart.is_some_and(|at| fds[at..at + 2].iter().any(|fd| !fd.revents().is_empty()));
         let ready: Vec<ClientId> = ids
             .iter()
             .zip(&fds[first..first + ids.len()])
@@ -513,9 +495,6 @@ impl Server {
         }
         for id in ready {
             self.read(id);
-        }
-        if restart_ready {
-            self.read_restart();
         }
         let running: Vec<Arc<OwnedFd>> = self.shootdowns.running_pidfds();
         if self.shootdowns.advance() {
@@ -913,11 +892,6 @@ impl Server {
                 )),
                 None => Err(resource(io::Error::other("the server does not serve yet"))),
             },
-            (Request::Stop, Role::Operator) => {
-                tracing::info!("stopping at an operator's request");
-                self.stopping = Some(id);
-                Ok(Handling::Response(Response::Stopping, Vec::new()))
-            }
             (Request::Claim { .. }, Role::Head { .. }) if client.pidfd.is_none() => Err(invalid(
                 "a deployment is claimed at its host's server, not from another host",
             )),
@@ -1023,20 +997,6 @@ impl Server {
                 },
                 Role::Head { deployment, .. },
             ) => self.pages_for(id, &deployment, (region, *part), pages, *upload),
-            (
-                Request::Restart {
-                    arguments,
-                    settings,
-                },
-                Role::Operator,
-            ) => self
-                .begin_restart(
-                    descriptors.into_iter().next(),
-                    arguments,
-                    settings.as_deref().cloned(),
-                )
-                .map(|pid| Handling::Response(Response::Restarting { pid }, Vec::new()))
-                .map_err(resource),
             (Request::Configure { settings }, Role::Operator) => self.configure(settings),
             (
                 Request::Claim {

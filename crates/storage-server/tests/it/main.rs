@@ -1,14 +1,14 @@
-//! The Storage Server's integration tests, through its client.
+//! The storage server's integration tests, through its client.
 
 #![cfg(test)]
 
 mod claim;
 mod directory;
+mod exec;
 mod handoff;
 mod hosts;
 mod programs;
 mod remote;
-mod restart;
 mod server;
 mod sessions;
 mod trace;

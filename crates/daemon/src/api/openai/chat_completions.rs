@@ -57,8 +57,8 @@ use crate::http::served::Served;
 /// The chat completions route.
 ///
 /// Every response's body is attached to the daemon's connection
-/// ([`Served::attach`]), so a hot restart freezes it at an engine event
-/// boundary and the successor goes on writing it.
+/// ([`Served::attach`]), so an exec freezes it at an engine event
+/// boundary and the next image goes on writing it.
 pub(crate) fn router(served: Arc<Served>) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
@@ -134,7 +134,7 @@ async fn chat_completions(
     let mut response = builder
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    // The response registers before it writes a frame, so a hot restart
+    // The response registers before it writes a frame, so an exec
     // pauses it at its next engine event boundary.
     match served.attach(&mut response, session, opening, request_id) {
         Ok(()) => response,
@@ -267,9 +267,9 @@ pub fn chat_response(
 /// One non-streaming chat response, collected from the request's outputs.
 ///
 /// The closed content blocks and tool calls carry the complete message, so
-/// the deltas inside them are skipped. A hot restart hands this stage over
-/// too (`handoff.ChatCollection`, design §7.5.1 step 3): the successor goes on
-/// collecting from where the predecessor stopped and writes the one body the
+/// the deltas inside them are skipped. An exec hands this stage over
+/// too (`handoff.ChatCollection`, design §7.5.1 step 3): the next image goes on
+/// collecting from where the previous image stopped and writes the one body the
 /// response has.
 #[derive(Default)]
 pub struct ChatCollector {
@@ -353,7 +353,7 @@ impl ChatCollector {
     }
 
     /// The collector's state, for the process that goes on collecting after a
-    /// hot restart (design §7.5.1 step 3).
+    /// exec (design §7.5.1 step 3).
     pub fn state(&self) -> handoff::ChatCollection {
         handoff::ChatCollection {
             blocks: self.blocks.clone(),
@@ -392,8 +392,8 @@ impl ChatCollector {
 /// update that touches hidden reasoning is dropped along with the reasoning
 /// text.
 ///
-/// A hot restart hands this stage over too (`handoff.ChatChunks`): the
-/// successor writes the same chunk sequence, including the chunk an update
+/// An exec hands this stage over too (`handoff.ChatChunks`): the
+/// next writes the same chunk sequence, including the chunk an update
 /// had buffered when the response stopped.
 pub struct ChatStreamEmitter {
     /// The response's OpenAI fields; every chunk repeats its `created`.
@@ -649,7 +649,7 @@ impl ChatStreamEmitter {
     }
 
     /// The stage's state, for the process that goes on writing the response
-    /// after a hot restart.
+    /// after an exec.
     ///
     /// A response freezes at an engine event boundary, and the buffered chunk
     /// only ever holds the deltas of one decoded update, whose metadata
@@ -1259,7 +1259,7 @@ mod tests {
         let expected = chunks_of(&expected);
 
         // The same response handed over at every position: where the stage can
-        // state itself, the successor writes exactly the rest of the same
+        // state itself, the next image writes exactly the rest of the same
         // chunks; where it cannot, it says so instead of losing one.
         let mut handable = 0;
         for split in 1..outputs.len() {

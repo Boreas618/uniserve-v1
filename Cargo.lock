@@ -1419,6 +1419,7 @@ dependencies = [
  "service",
  "sha2",
  "storage",
+ "storage-server",
  "tempfile",
  "testkit",
  "thiserror 2.0.18",

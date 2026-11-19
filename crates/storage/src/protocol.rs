@@ -164,12 +164,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::runtime::{Open, Opened};
 
-/// The versions of the protocol this build's clients and its Storage Server
+/// The versions of the protocol this build's clients and its storage server
 /// speak. Each process that talks to the server agrees on its version at its
-/// own `Hello`, independently of the other interfaces it speaks; a successor
-/// of a server's hot restart goes on with every connection only when it speaks
-/// each connection's agreed version.
-pub const VERSIONS: service::Versions = service::Versions::one(33);
+/// own `Hello`, independently of the other interfaces it speaks; the image a
+/// state-holding process executes next goes on with every connection only when
+/// it speaks each connection's agreed version. Version 34 has no operator's
+/// `Restart` and `Stop`: the server is a thread of the state-holding process,
+/// which passes it across its `exec` and ends it with itself; a client of
+/// version 33 never sends either but an operator's command.
+pub const VERSIONS: service::Versions = service::Versions::new(33, 34);
 
 /// How long a server of another host may take to answer a request it answers from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission or cancellation, a connector's
@@ -1324,27 +1327,14 @@ pub enum Request {
     Release { keys: Vec<Key> },
     /// Every tensor, storage and claim the server holds.
     List,
-    /// Pass the server to a successor server that runs the executable whose descriptor travels
-    /// with the request (the build of the operator's command), which goes on with every
-    /// connection, the listening sockets, the tensors' storage and the buffer pools once no
-    /// request, shoot-down, connector task or transfer is in flight (a hot restart); the server
-    /// then exits. `arguments` select the executable's `storage-server` command: its global
-    /// options and the command's path, which the successor's own arguments follow. The successor
-    /// serves with `settings`, or with this server's when unset: it binds the listener for other
-    /// hosts the settings state when it is not this server's, starts its children with them, and
-    /// starts the buffer pools' trace they name from the pools' images. Responded with the
-    /// successor's process id once it started.
-    Restart {
-        arguments: Vec<String>,
-        settings: Option<Box<crate::settings::Settings>>,
-    },
     /// Serve with `settings` from now on, every one of which the running server takes
     /// (`ServerSettings::restarts` holds of none): the host reserve at the next admission, the
     /// deadlines at the next task's start, the Transfer Server's chunk and progress period at its
     /// next chunk, the waits before a child starts again and the shoot-down's deadline when they
-    /// next begin. Refused, changing nothing, when a setting differs that needs a new process
-    /// ([`Request::Restart`]). Responded with [`Response::Configured`]; the server's readiness
-    /// record states the settings from then on. An operator's request.
+    /// next begin. Refused, changing nothing, when a setting differs that the server takes only
+    /// across an exec of the state-holding process (`ServerSettings::restarts`). Responded with
+    /// [`Response::Configured`]; the server's readiness record states the settings from then on.
+    /// An operator's request.
     Configure {
         settings: crate::settings::ServerSettings,
     },
@@ -1352,10 +1342,6 @@ pub enum Request {
     /// hosts connect to when it accepts them) and the settings it serves with. Responded with
     /// [`Response::Status`].
     Status,
-    /// Stop the server, as SIGTERM does: it responds with [`Response::Stopping`], stops serving,
-    /// ends its children and closes every connection, the operator's last, so the operator's
-    /// client sees its connection close once the server ended. An operator's request.
-    Stop,
     /// The connector ran task `task` of an [`Event::Upload`] or an
     /// [`Event::Download`]: one result per page of the task.
     Finished { task: u64, results: Vec<bool> },
@@ -1840,14 +1826,8 @@ pub enum Response {
     Listing(Listing),
     /// The server serves with the settings of a [`Request::Configure`].
     Configured,
-    /// The successor of a [`Request::Restart`] started.
-    Restarting {
-        pid: u32,
-    },
     /// What a [`Request::Status`] asks.
     Status(Box<crate::settings::Readiness>),
-    /// The server stops ([`Request::Stop`]).
-    Stopping,
     Finished,
     /// What a [`Request::Quota`] or a [`Request::Usage`] names.
     Usage(Usage),

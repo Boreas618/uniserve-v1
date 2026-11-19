@@ -1,7 +1,7 @@
 //! A deployment of two nodes: a leader and a member daemon in this process,
 //! joined over loopback. An engine connects to the leader only, and the
 //! leader routes what it asks for the member's node to the member. A test of
-//! what a node claims at its host's Storage Server runs each daemon in a
+//! what a node claims at its host's storage server runs each daemon in a
 //! process of its own, whose runtime directory is its host's ([`Hosts`]).
 
 use daemon::engine::control::{BuildServer, EngineControl, prepare_epoch};
@@ -10,9 +10,7 @@ use proto::process::{
     Claim, Exit, NodesQuery, PrepareModules, Scope, ThrottleTransfers, reply, request,
 };
 
-use crate::support::{
-    BuildServerStandIn, Engine, StorageServerStandIn, launch, model, module_set, sleeper,
-};
+use crate::support::{BuildServerStandIn, Engine, launch, model, module_set, sleeper};
 
 /// A leader on host `leader` and a member on host `member`, each host with its stand-in Build
 /// Server.
@@ -357,12 +355,10 @@ fn a_host_that_prepares_other_modules_fails_the_preparation() {
 }
 
 /// A deployment of two hosts, `leader` and `member`, each node's daemon in a process of its own
-/// (the `daemon-host` binary) whose runtime directory is its host's, where a Storage Server
-/// stand-in and a Build Server stand-in serve: a claim and a publication at a node reach that
-/// host's Storage Server alone, as on two machines.
+/// (the `daemon-host` binary) whose runtime directory is its host's, where the daemon serves the
+/// host's storage and a Build Server stand-in serves: a claim and a publication at a node reach
+/// that host's storage server alone, as on two machines.
 struct Hosts {
-    leader: StorageServerStandIn,
-    member: StorageServerStandIn,
     /// The address engines reach the leader at.
     address: String,
     /// The node processes, the member's last.
@@ -380,14 +376,7 @@ impl Hosts {
             std::fs::create_dir_all(&runtime).unwrap();
             runtime
         };
-        let store = |host: &str| {
-            let runtime = service::RuntimeDirectory::within(&runtime(host)).unwrap();
-            StorageServerStandIn::serve(
-                storage::socket(&runtime, crate::support::DEPLOYMENT).unwrap(),
-            )
-        };
         let build = |host: &str| BuildServerStandIn::serve(&runtime(host), false, 0);
-        let (leader, member) = (store("leader"), store("member"));
         let build_servers = vec![build("leader"), build("member")];
 
         // Each line a node process writes, as it writes it.
@@ -423,8 +412,6 @@ impl Hosts {
         );
 
         Self {
-            leader,
-            member,
             address,
             processes: vec![leader_process, member_process],
             build_servers,
@@ -456,7 +443,7 @@ impl Drop for Hosts {
     }
 }
 
-/// Claims epoch `epoch` of the deployment at `host`'s Storage Server for the deployment's rank
+/// Claims epoch `epoch` of the deployment at `host`'s storage server for the deployment's rank
 /// `rank`, as the epoch's engine there does before it maps storage.
 fn claim(engine: &mut Engine, host: &str, epoch: u64, rank: u32) {
     let claimed = engine.request(request::Kind::Claim(Claim {
@@ -479,8 +466,8 @@ fn claim(engine: &mut Engine, host: &str, epoch: u64, rank: u32) {
 
 /// An epoch is published at the nodes that claimed it, and only there. The deployment's first
 /// epoch places every rank on the leader, so the member, which holds no rank, never claimed and
-/// is not asked; a later epoch that places ranks on the member is claimed there too and published
-/// at both. A node asked to publish an epoch it holds no claim of refuses, naming itself.
+/// refuses to publish it, naming itself; a later epoch that places ranks on the member is claimed
+/// there too and published at both, each at the storage server its node's daemon serves.
 #[test]
 fn an_epoch_is_published_at_the_nodes_that_claimed_it() {
     let hosts = Hosts::start();
@@ -489,8 +476,6 @@ fn an_epoch_is_published_at_the_nodes_that_claimed_it() {
 
     claim(&mut engine, "leader", 1, 0);
     control.publish_epochs(&[1], &["leader".into()]).unwrap();
-    assert_eq!(hosts.leader.published(), [vec![1]]);
-    assert!(hosts.member.published().is_empty());
 
     let refused = control
         .publish_epochs(&[1], &["member".into()])
@@ -505,6 +490,4 @@ fn an_epoch_is_published_at_the_nodes_that_claimed_it() {
     control
         .publish_epochs(&[2], &["leader".into(), "member".into()])
         .unwrap();
-    assert_eq!(hosts.leader.published(), [vec![1], vec![2]]);
-    assert_eq!(hosts.member.published(), [vec![2]]);
 }

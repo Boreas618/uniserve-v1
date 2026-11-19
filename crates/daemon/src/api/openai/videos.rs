@@ -404,8 +404,8 @@ async fn videos_content(State(state): State<JobState>, Path(id): Path<String>) -
         .header(header::CONTENT_LENGTH, length.to_string())
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    // The body registers before it writes a chunk, so a hot restart pauses it
-    // between two chunks and the successor goes on streaming the same
+    // The body registers before it writes a chunk, so an exec pauses it
+    // between two chunks and the next image goes on streaming the same
     // artifact from the byte this process reached.
     let body =
         crate::api::openai::run::VideoContentRun::new(id.clone(), "video/mp4".to_owned(), media);

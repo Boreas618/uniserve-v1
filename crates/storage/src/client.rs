@@ -665,54 +665,11 @@ impl Client {
         }
     }
 
-    /// See [`Request::Stop`]: stops the server and waits until it ended, which it states by
-    /// closing this connection last; `timeout` bounds the wait.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the server refuses the stop, or has not ended within `timeout`.
-    pub fn stop(mut self, timeout: Duration) -> Result<()> {
-        match self.request(&Request::Stop, &[])?.0 {
-            Response::Stopping => {}
-            other => return Err(unexpected("stop", &other)),
-        }
-        // Nothing more is asked: the server's close of this connection is its end.
-        match self.connection.recv::<ServerMessage>(timeout) {
-            Ok(None) => Err(Error::Protocol(format!(
-                "the server did not end within {timeout:?} of its stop"
-            ))),
-            Ok(Some(_)) => Err(Error::Protocol(
-                "the server sent a message after its stop".to_owned(),
-            )),
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(()),
-            Err(error) => Err(error.into()),
-        }
-    }
-
     /// See [`Request::List`].
     pub fn list(&mut self) -> Result<Listing> {
         match self.request(&Request::List, &[])?.0 {
             Response::Listing(listing) => Ok(listing),
             other => Err(unexpected("list", &other)),
-        }
-    }
-
-    /// See [`Request::Restart`]: the successor runs `image`, the descriptor of an executable
-    /// opened for reading, whose `storage-server` command `arguments` select, and serves with
-    /// `settings`, or with this server's when `None`. Returns the successor's process id.
-    pub fn restart(
-        &mut self,
-        image: BorrowedFd<'_>,
-        arguments: Vec<String>,
-        settings: Option<crate::settings::Settings>,
-    ) -> Result<u32> {
-        let request = Request::Restart {
-            arguments,
-            settings: settings.map(Box::new),
-        };
-        match self.request(&request, &[image])?.0 {
-            Response::Restarting { pid } => Ok(pid),
-            other => Err(unexpected("restart", &other)),
         }
     }
 
@@ -1028,9 +985,9 @@ pub struct ClaimClient {
     claimed: BTreeMap<(u64, Claimant), Vec<Scope>>,
 }
 
-/// A [`ClaimClient`]'s state as it crosses to the daemon's successor in a
-/// restart in place; the claiming connection's descriptor travels beside it,
-/// so the Storage Server sees the same head throughout.
+/// A [`ClaimClient`]'s state as it crosses an exec of the daemon's process; the
+/// claiming connection's descriptor travels beside it, so the storage server
+/// sees the same head throughout.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimHandoff {
     pub deployment: String,

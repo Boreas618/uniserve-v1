@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# The persistent process of one node: process supervision, the node's
-# Storage Server claim and the process interface between nodes and engines;
+# The state-holding process of one node: process supervision, the node's storage
+# server and its claim, and the process interface between nodes and engines;
 # on the leader, the HTTP server and its connections, the API server (`api`:
 # the OpenAI-compatible routes, input processing, output processing,
 # tokenizers and the wire protocol), the served model over the engine
@@ -80,6 +80,9 @@ sha2.workspace = true
 # The Storage Server's claim and protocol; content digests of media, in the key chain the cache
 # stores pages under.
 storage.workspace = true
+# The deployment's storage server, which the daemon serves on a thread of its own: the node's
+# blocks by file descriptor, the buffer pool, claims and quotas (`supervision::claims`).
+storage-server.workspace = true
 thiserror.workspace = true
 thiserror-ext.workspace = true
 tokio.workspace = true

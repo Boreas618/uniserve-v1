@@ -1,25 +1,26 @@
-//! The deployment's claim at its Storage Server on this node.
+//! The deployment's storage server on this node, and the deployment's claim at it.
 //!
-//! Every deployment runs one Storage Server on each of its nodes, which holds nothing but the
-//! deployment's storage (`storage::socket`). An engine asks every node's daemon to claim the
-//! deployment before a worker starts there (`Claim`): the daemon starts the deployment's Storage
-//! Server when the node has none, claims the scopes the engine's epoch places on the node, and
-//! holds the claim's client (`storage::ClaimClient`) for as long as it runs. The claim therefore
-//! outlives every engine and every epoch: an engine that succeeds another claims the scopes of
-//! its own epoch under the same claim, and its workers hold the same token as the running epoch's,
-//! so neither epoch's storage is touched by the other's claim. Each claim is made for its
-//! claimant ([`storage::Claimant`]): the engine that asked, by its number, or the updater on its
-//! epoch's behalf, so one engine's claim never ends the retention of another's storage. A claim
-//! names the epochs whose storage on the node ends (`retire`): the epoch a commit superseded, or
-//! the epoch a rollback discarded.
+//! The daemon, the node's state-holding process, serves the deployment's storage itself: its
+//! storage server runs on a thread of this process ([`storage_server::Storage`]), listens on the
+//! deployment's storage socket (`storage::socket`), holds every block by file descriptor and
+//! creates no CUDA context. It starts when the node first needs it, with the settings the
+//! deployment states, and ends with the daemon, which releases what it held.
 //!
-//! The Storage Server serves with the settings the deployment states (`storage_config` and its
-//! Mooncake connector), and the daemon keeps it serving with them ([`ClaimHolder::configure`]):
-//! a server of the deployment that serves with other settings, one an earlier daemon started or
-//! one the deployment's settings changed under, takes the settings it reads when it acts at once
-//! (`storage::Client::configure`), and is replaced by a restart in place that serves with the
-//! settings otherwise (`storage::Client::restart`), which goes on with every connection, tensor
-//! and buffer pool, so the epochs it serves keep their storage.
+//! An engine asks every node's daemon to claim the deployment before a worker starts there
+//! (`Claim`): the daemon claims the scopes the engine's epoch places on the node and holds the
+//! claim's client (`storage::ClaimClient`) for as long as it runs. The claim therefore outlives
+//! every engine and every epoch: an engine that succeeds another claims the scopes of its own
+//! epoch under the same claim, and its workers hold the same token as the running epoch's, so
+//! neither epoch's storage is touched by the other's claim. Each claim is made for its claimant
+//! ([`storage::Claimant`]): the engine that asked, by its number, or the updater on its epoch's
+//! behalf, so one engine's claim never ends the retention of another's storage. A claim names
+//! the epochs whose storage on the node ends (`retire`): the epoch a commit superseded, or the
+//! epoch a rollback discarded.
+//!
+//! A change of the storage settings that the running server reads when it acts is taken at once
+//! (`storage::Client::configure`); one it takes only at its start is taken across the daemon's
+//! `exec` ([`ClaimHolder::handoff`]): the server passes itself on with the new settings, and the
+//! daemon's next image goes on with every connection, tensor and buffer pool under them.
 //!
 //! A previous epoch kept in host storage on trial (`KeepWeights` with
 //! `to_host`) has its weights moved there by the server's Transfer Server
@@ -28,16 +29,16 @@
 //! the epochs it retires released their storage: an epoch started again at a
 //! rollback claims, and its workers then map its weights where they were.
 
-use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
 
 use anyhow::Context as _;
 use proto::process::{Claim, Claimed, WeightsKept};
 
-/// The deployment's claim at its Storage Server on this node, and the settings that server
-/// serves with.
+/// The deployment's storage server on this node, the settings it serves with, and the
+/// deployment's claim at it.
 pub(crate) struct ClaimHolder {
-    /// The node's runtime directory, where the deployment's Storage Server keeps its socket.
+    /// The node's runtime directory, where the deployment's storage server keeps its socket.
     runtime: service::RuntimeDirectory,
     /// The deployment this node's daemon serves, whose Storage Server it claims.
     deployment: String,
@@ -47,17 +48,21 @@ pub(crate) struct ClaimHolder {
     remote_pages: bool,
     /// This node's address other nodes reach, which names that listener.
     address: Option<std::net::IpAddr>,
-    /// The settings of the deployment's Storage Server (`storage_config` and its Mooncake
+    /// The settings of the deployment's storage server (`storage_config` and its Mooncake
     /// connector, `kv_cache_config.mooncake`), which a claim that states none of its own takes
-    /// ([`Self::settings`]).
+    /// ([`Self::settings`]): the ones the server serves with, or, when they differ in a setting
+    /// it takes only at its start, the ones it serves with after the daemon's next exec.
     settings: storage::Settings,
+    /// The storage server, once the node needed it.
+    storage: Option<storage_server::Storage>,
     /// The claim, with the `host:port` other nodes reach the server at (empty when they
     /// cannot), as its engines are told; `None` until an engine claimed the node.
     claim: Option<(storage::ClaimClient, String)>,
 }
 
-/// A node's claim as it crosses to the daemon's successor in a restart in place: its state and
-/// the endpoint its engines were told. The claiming connection's descriptor travels beside it.
+/// A node's storage server and claim as they cross the daemon's exec: the server's state, the
+/// claim's state and the endpoint its engines were told. The descriptors travel beside it: the
+/// claiming connection's first, then the server's ([`storage_server::Frozen::descriptors`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Handoff {
     runtime: service::RuntimeDirectory,
@@ -65,12 +70,10 @@ pub(crate) struct Handoff {
     remote_pages: bool,
     settings: storage::Settings,
     claim: Option<(storage::ClaimHandoff, String)>,
+    /// The storage server's state ([`storage_server::Frozen::state`]) and how many descriptors
+    /// it names, once the node started one.
+    storage: Option<(Vec<u8>, usize)>,
 }
-
-/// How long a restart in place of the deployment's Storage Server may take: the server hands
-/// itself over once nothing is in flight, which an engine's copies and the connector's tasks
-/// end within their deadlines.
-const RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl ClaimHolder {
     pub(crate) fn new(
@@ -86,82 +89,60 @@ impl ClaimHolder {
             remote_pages,
             address,
             settings,
+            storage: None,
             claim: None,
         }
     }
 
-    /// The settings of the deployment's Storage Server, which the leader gives every claim that
-    /// states none, so that the Storage Server each node starts for it serves with them.
+    /// The settings of the deployment's storage server, which the leader gives every claim that
+    /// states none, so that the storage server each node starts for it serves with them.
     pub(crate) fn settings(&self) -> &storage::Settings {
         &self.settings
     }
 
-    /// The socket of the deployment's Storage Server on this node.
+    /// The socket of the deployment's storage server on this node.
     fn socket(&self) -> anyhow::Result<PathBuf> {
         storage::socket(&self.runtime, &self.deployment).with_context(|| {
             format!(
-                "finding the Storage Server socket of deployment {}",
+                "finding the storage socket of deployment {}",
                 self.deployment
             )
         })
     }
 
-    /// Has the deployment's Storage Server on this node serve with `settings` from now on, and
-    /// returns its readiness record: a server is started with them when none serves, a server
-    /// that serves with others takes them at once when it can, and is restarted in place with
-    /// them otherwise ([`storage::Settings::restarts`]).
+    /// Starts the deployment's storage server on this node with [`Self::settings`] when it has
+    /// none yet, and returns its readiness record.
     ///
     /// # Errors
     ///
-    /// Fails when the server cannot be started, reached, configured or restarted.
-    fn serve(&self, settings: &storage::Settings) -> anyhow::Result<storage::Readiness> {
+    /// Fails when the server cannot be started: its socket is another process's, or it cannot
+    /// be bound.
+    fn serve(&mut self) -> anyhow::Result<storage::Readiness> {
+        if let Some(storage) = &self.storage {
+            return Ok(storage.record().clone());
+        }
         let socket = self.socket()?;
-        let document = settings
-            .document()
-            .context("writing the Storage Server's settings")?;
-        let record: storage::Readiness = service::host::start(
-            Path::new(crate::supervision::RUNNING_IMAGE),
-            storage::SERVICE,
-            &socket,
-            &["--settings".to_owned(), "-".to_owned()],
-            Some(document.as_bytes()),
-        )
-        .with_context(|| format!("starting the Storage Server of {}", self.deployment))?;
-        if record.settings == *settings {
-            return Ok(record);
-        }
-
-        let mut operator = storage::Client::connect(&socket, storage::Role::Operator)
-            .with_context(|| format!("connecting to the Storage Server at {}", socket.display()))?;
-        if record.settings.restarts(settings) {
-            tracing::info!(
-                deployment = %self.deployment,
-                pid = record.pid,
-                "the deployment's Storage Server is restarted in place with new settings"
-            );
-            restart(&mut operator, record.pid, settings)?;
-        } else {
-            operator
-                .configure(settings.server.clone())
-                .context("changing the Storage Server's settings")?;
-            tracing::info!(
-                deployment = %self.deployment,
-                pid = record.pid,
-                "the deployment's Storage Server serves with new settings"
-            );
-        }
-        service::host::running(&socket)?.with_context(|| {
-            format!(
-                "the Storage Server of {} ended once its settings changed",
-                self.deployment
-            )
-        })
+        let mut prefix = service::logging::arguments();
+        prefix.push(storage::SERVICE.to_owned());
+        let program = storage_server::Program::running(prefix)
+            .context("opening this daemon's image for the storage server's children")?;
+        let storage = storage_server::Storage::serve(&socket, self.settings.clone(), program)
+            .with_context(|| format!("starting the storage server of {}", self.deployment))?;
+        tracing::info!(
+            deployment = %self.deployment,
+            socket = %socket.display(),
+            "the daemon serves the deployment's storage"
+        );
+        let record = storage.record().clone();
+        self.storage = Some(storage);
+        Ok(record)
     }
 
-    /// Has the Storage Server of `deployment` serve with `settings` from now on, as the
-    /// deployment states them anew: a server that serves takes them ([`Self::serve`]), and one this node
-    /// starts later starts with them. The endpoint other nodes are told of moves with the
-    /// server's listener.
+    /// Has the storage server of `deployment` serve with `settings` from now on, as the
+    /// deployment states them anew: a server that serves takes every setting it reads when it
+    /// acts at once; settings it takes only at its start are its settings after the daemon's
+    /// next exec, which passes it on with them ([`Self::handoff`]); a server this node starts
+    /// later starts with them.
     ///
     /// # Errors
     ///
@@ -178,15 +159,24 @@ impl ClaimHolder {
             self.deployment
         );
         self.settings = settings;
-        let socket = self.socket()?;
-        if self.claim.is_none() && service::host::running::<storage::Settings>(&socket)?.is_none() {
+        let Some(storage) = &self.storage else {
+            return Ok(());
+        };
+        let serving = &storage.record().settings;
+        if serving.restarts(&self.settings) {
+            tracing::info!(
+                deployment = %self.deployment,
+                "the storage server takes its new settings across the daemon's next exec"
+            );
             return Ok(());
         }
-        let record = self.serve(&self.settings)?;
-        let tcp = self.tcp(&record);
-        if let Some((_, told)) = &mut self.claim {
-            *told = tcp;
-        }
+        let socket = self.socket()?;
+        let mut operator = storage::Client::connect(&socket, storage::Role::Operator)
+            .with_context(|| format!("connecting to the storage server at {}", socket.display()))?;
+        operator
+            .configure(self.settings.server.clone())
+            .context("changing the storage server's settings")?;
+        tracing::info!(deployment = %self.deployment, "the storage server serves with new settings");
         Ok(())
     }
 
@@ -224,15 +214,10 @@ impl ClaimHolder {
             }),
             None => None,
         };
-        let socket = self.socket()?;
-        let serving =
-            self.claim.is_some() || service::host::running::<storage::Settings>(&socket)?.is_some();
-        if program.is_none() && !serving {
+        if program.is_none() && self.storage.is_none() {
             return Ok(None);
         }
-        if !serving {
-            self.serve(&self.settings)?;
-        }
+        self.serve()?;
 
         let started = match &mut self.claim {
             Some((client, _)) => client.program(program),
@@ -258,13 +243,8 @@ impl ClaimHolder {
         );
         let records = match &mut self.claim {
             Some((client, _)) => client.program_records(),
-            None => {
-                let socket = self.socket()?;
-                if service::host::running::<storage::Settings>(&socket)?.is_none() {
-                    return Ok(Vec::new());
-                }
-                self.head()?.program_records()
-            }
+            None if self.storage.is_none() => return Ok(Vec::new()),
+            None => self.head()?.program_records(),
         };
         records
             .with_context(|| format!("reading the KV program records of deployment {deployment}"))
@@ -288,13 +268,8 @@ impl ClaimHolder {
         );
         let spans = match &mut self.claim {
             Some((client, _)) => client.spans(since),
-            None => {
-                let socket = self.socket()?;
-                if service::host::running::<storage::Settings>(&socket)?.is_none() {
-                    return Ok(Vec::new());
-                }
-                self.head()?.spans(since)
-            }
+            None if self.storage.is_none() => return Ok(Vec::new()),
+            None => self.head()?.spans(since),
         };
         spans.with_context(|| format!("reading the Storage Server's spans of {deployment}"))
     }
@@ -319,12 +294,8 @@ impl ClaimHolder {
     /// # Errors
     ///
     /// Fails when the server cannot be started or its readiness record read.
-    pub(crate) fn endpoint(&self) -> anyhow::Result<Option<String>> {
-        let socket = self.socket()?;
-        let record = match service::host::running::<storage::Settings>(&socket)? {
-            Some(record) => record,
-            None => self.serve(&self.settings)?,
-        };
+    pub(crate) fn endpoint(&mut self) -> anyhow::Result<Option<String>> {
+        let record = self.serve()?;
         let tcp = self.tcp(&record);
         Ok((!tcp.is_empty()).then_some(tcp))
     }
@@ -376,7 +347,7 @@ impl ClaimHolder {
                     .map_err(anyhow::Error::msg)
                     .context("reading the claim's Storage Server settings")?;
             }
-            let record = self.serve(&self.settings)?;
+            let record = self.serve()?;
             let client =
                 storage::ClaimClient::connect(&socket, &claim.deployment).with_context(|| {
                     format!("connecting to the storage server at {}", socket.display())
@@ -422,9 +393,8 @@ impl ClaimHolder {
         })
     }
 
-    /// The version of the Storage Server protocol the claim's connection agreed on at its hello,
-    /// once an engine claimed the node: a hot restart's successor goes on with the connection in
-    /// it.
+    /// The version of the storage protocol the claim's connection agreed on at its hello, once
+    /// an engine claimed the node: the daemon's next image goes on with the connection in it.
     pub(crate) fn version(&self) -> Option<u32> {
         self.claim.as_ref().map(|(client, _)| client.version())
     }
@@ -574,13 +544,15 @@ impl ClaimHolder {
             .with_context(|| format!("reading the quotas of deployment {deployment}"))
     }
 
-    /// Hands the claim to this daemon's successor ([`ClaimHolder::adopt`]): its state, and the
-    /// claiming connection's descriptor in the second value. This daemon holds no claim
-    /// afterwards.
+    /// Passes the storage server and the claim on across the daemon's exec
+    /// ([`ClaimHolder::adopt`]): their state, and the descriptors in the second value, the
+    /// claiming connection's first. The server passes itself on once nothing is in flight, with
+    /// [`Self::settings`]. This daemon holds neither afterwards.
     ///
     /// # Errors
     ///
-    /// Fails when the claiming connection has unread messages.
+    /// Fails when the claiming connection has unread messages, or the server cannot pass
+    /// itself on.
     pub(crate) fn handoff(&mut self) -> anyhow::Result<(Handoff, Vec<OwnedFd>)> {
         let mut descriptors = Vec::new();
         let claim = match self.claim.take() {
@@ -591,23 +563,44 @@ impl ClaimHolder {
             }
             None => None,
         };
+        let storage = match self.storage.take() {
+            Some(storage) => {
+                let frozen = storage.freeze(Some(self.settings.clone()))?;
+                let count = frozen.descriptors.len();
+                descriptors.extend(frozen.descriptors);
+                Some((frozen.state, count))
+            }
+            None => None,
+        };
         let handoff = Handoff {
             runtime: self.runtime.clone(),
             deployment: self.deployment.clone(),
             remote_pages: self.remote_pages,
             settings: self.settings.clone(),
             claim,
+            storage,
         };
         Ok((handoff, descriptors))
     }
 
-    /// Goes on with the claim a predecessor handed over, with its connection's descriptor;
-    /// `address` is this node's.
+    /// The storage server's state `handoff` carries, once the node started one.
+    pub(crate) fn storage_state(handoff: &Handoff) -> Option<&[u8]> {
+        handoff.storage.as_ref().map(|(state, _)| state.as_slice())
+    }
+
+    /// Goes on with the storage server and the claim the daemon's previous image passed on,
+    /// with their descriptors; `address` is this node's.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the descriptors are not the handoff's, this build does not read the server's
+    /// state, or the claim's connection cannot be resumed.
     pub(crate) fn adopt(
         address: Option<std::net::IpAddr>,
         handoff: Handoff,
         descriptors: Vec<OwnedFd>,
-    ) -> storage::Result<Self> {
+    ) -> anyhow::Result<Self> {
+        let mut descriptors = descriptors.into_iter();
         let mut holder = Self::new(
             handoff.runtime,
             handoff.deployment,
@@ -615,63 +608,33 @@ impl ClaimHolder {
             address,
             handoff.settings,
         );
-        if let (Some((claim, tcp)), Some(descriptor)) =
-            (handoff.claim, descriptors.into_iter().next())
-        {
-            holder.claim = Some((storage::ClaimClient::resume(claim, descriptor)?, tcp));
+        let claim = match handoff.claim {
+            Some((claim, tcp)) => {
+                let descriptor = descriptors
+                    .next()
+                    .context("the claim's handoff lacks its connection")?;
+                Some((storage::ClaimClient::resume(claim, descriptor)?, tcp))
+            }
+            None => None,
+        };
+        if let Some((state, count)) = handoff.storage {
+            let frozen = storage_server::Frozen {
+                state,
+                descriptors: descriptors.by_ref().take(count).collect(),
+            };
+            anyhow::ensure!(
+                frozen.descriptors.len() == count,
+                "the storage server's handoff lacks descriptors"
+            );
+            let mut prefix = service::logging::arguments();
+            prefix.push(storage::SERVICE.to_owned());
+            let program = storage_server::Program::running(prefix)
+                .context("opening this daemon's image for the storage server's children")?;
+            holder.storage = Some(storage_server::Storage::resume(frozen, program)?);
         }
+        holder.claim = claim;
         Ok(holder)
     }
-}
-
-/// Restarts the Storage Server of process `predecessor`, reached by `operator`, in place with
-/// `settings`, from the running build's image, and returns once the successor serves: the
-/// predecessor exits once it handed itself over. A successor that gives the restart up ends
-/// first, and the predecessor goes on serving with its settings.
-///
-/// # Errors
-///
-/// Fails when the image cannot be opened, the server refuses the restart, the successor gives
-/// it up, or the handover does not end within [`RESTART_TIMEOUT`].
-fn restart(
-    operator: &mut storage::Client,
-    predecessor: u32,
-    settings: &storage::Settings,
-) -> anyhow::Result<()> {
-    let image = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
-        .context("opening the running build's image")?;
-    let mut arguments = service::logging::arguments();
-    arguments.push(storage::SERVICE.to_owned());
-    let successor = operator
-        .restart(image.as_fd(), arguments, Some(settings.clone()))
-        .context("restarting the Storage Server in place")?;
-    let pidfd = |pid: u32| -> anyhow::Result<OwnedFd> {
-        let pid = rustix::process::Pid::from_raw(pid as i32)
-            .with_context(|| format!("{pid} names no process"))?;
-        Ok(rustix::process::pidfd_open(
-            pid,
-            rustix::process::PidfdFlags::empty(),
-        )?)
-    };
-    let (predecessor, successor) = (pidfd(predecessor)?, pidfd(successor)?);
-    let mut descriptors = [predecessor.as_raw_fd(), successor.as_raw_fd()].map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    // Whichever process ends first decides the restart: the predecessor once it handed over,
-    // the successor once it gave up.
-    service::wait_ready(&mut descriptors, Some(RESTART_TIMEOUT))?;
-    anyhow::ensure!(
-        descriptors.iter().any(|descriptor| descriptor.revents != 0),
-        "the Storage Server did not hand itself over within {RESTART_TIMEOUT:?}"
-    );
-    anyhow::ensure!(
-        descriptors[0].revents != 0,
-        "the Storage Server's successor gave the restart up; the server serves with its \
-         earlier settings (its log tells why)"
-    );
-    Ok(())
 }
 
 /// Returns `epoch`'s weights that an offload left in host storage to the

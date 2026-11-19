@@ -27,7 +27,7 @@ pub(crate) struct Listener {
 
 impl Listener {
     /// Binds the admin socket `admin.sock` in the daemon's instance directory `instance`, with
-    /// mode `0600`, taking its path over from whoever holds it (a hot restart's predecessor).
+    /// mode `0600`, taking its path over from whoever holds it.
     ///
     /// # Errors
     ///
@@ -39,6 +39,26 @@ impl Listener {
         let listener = super::listener::Listener::bind_over(&path, ADMIN_MODE)
             .with_context(|| format!("binding the admin socket {}", path.display()))?;
         Ok(Self { listener, path })
+    }
+
+    /// Goes on with the admin socket of the instance directory `instance` the process's previous
+    /// image handed over.
+    pub(crate) fn resume(listener: super::listener::Listener, instance: &std::path::Path) -> Self {
+        Self {
+            listener,
+            path: instance.join("admin.sock"),
+        }
+    }
+
+    /// Duplicates of the listening socket and what the next image needs of it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the socket cannot be duplicated.
+    pub(crate) fn hand_over(
+        &mut self,
+    ) -> std::io::Result<(super::listener::ListenerHandoff, Vec<std::os::fd::OwnedFd>)> {
+        self.listener.hand_over()
     }
 
     /// The socket's endpoint, as the readiness record states it.

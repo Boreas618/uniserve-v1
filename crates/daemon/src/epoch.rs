@@ -10,8 +10,8 @@
 //! with the build configuration unchanged and only the kernel or policy
 //! modules different, the serving engines take them as a generation; with a
 //! different build configuration or engines of another build, a new epoch is started
-//! beside the serving one; a change of the daemon's own options is a hot
-//! restart. Nothing about a change is declared by the change itself. The
+//! beside the serving one; a change of the daemon's own options is an exec
+//! of the daemon. Nothing about a change is declared by the change itself. The
 //! update that moves the deployment is `crate::updates::update::Update`; this
 //! module holds the records it writes.
 
@@ -251,7 +251,7 @@ impl Epochs {
         proto::reload::changes(previous.as_ref(), &self.kept(next))
     }
 
-    /// Records `adopted`, a process a hot restart's successor took over: the
+    /// Records `adopted`, a process the daemon's next image took over: the
     /// row its daemon's service already lists for the same launch (group, rank
     /// and launch generation) takes the epoch, build and state it serves under
     /// and keeps the pid the service read; a row is added when none lists it.
@@ -653,9 +653,9 @@ mod tests {
         assert!(epochs.processes().is_empty());
     }
 
-    /// A process a hot restart's successor adopted is one row: the row the
-    /// successor's service lists for it takes the epoch it serves, with the
-    /// pid the service read.
+    /// A process the daemon's next image adopted is one row: the row its
+    /// service lists for it takes the epoch it serves, with the pid the
+    /// service read.
     #[test]
     fn an_adopted_process_is_one_row_of_the_table() {
         let table = std::sync::Arc::new(Mutex::new(vec![ManagedProcess {
@@ -942,8 +942,8 @@ mod tests {
                 Change::Host,
                 "{what} is the daemon's own option"
             );
-            // The hot restart's successor serves the daemon's options the change states, so
-            // the change it applies again restarts nothing.
+            // The daemon's next image serves the daemon's options the change states, so the
+            // change it applies again executes nothing.
             let mut successor = base.config.clone();
             proto::reload::Reload::take(
                 &mut successor,

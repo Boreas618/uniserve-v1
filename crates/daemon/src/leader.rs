@@ -780,10 +780,9 @@ impl Leader {
 
     /// Ends every replica's parked standby.
     ///
-    /// A daemon that hands the deployment to a successor calls this before the
-    /// handoff: the successor numbers and starts its own standbys, and a parked
-    /// process of the old daemon would otherwise keep a second engine's memory
-    /// on the device for a deployment that never knew it was there.
+    /// An exec calls this before it hands the deployment over: the next image numbers and
+    /// starts its own standbys, and a parked process would otherwise keep a second engine's
+    /// memory on the device across the exec.
     pub(crate) async fn end_standbys(&self) {
         for replica in self.replicas() {
             replica.end_standby().await;
@@ -795,15 +794,6 @@ impl Leader {
         self.close_requests();
         for replica in self.replicas() {
             replica.shutdown().await?;
-        }
-        Ok(())
-    }
-
-    /// Releases every adopted engine connection after a daemon handoff.
-    pub async fn detach(&self) -> anyhow::Result<()> {
-        self.close_requests();
-        for replica in self.replicas() {
-            replica.detach().await?;
         }
         Ok(())
     }
@@ -833,13 +823,11 @@ impl Leader {
     }
 
     pub(crate) fn engine_handoff(&self) -> anyhow::Result<Vec<EngineHandoff>> {
-        // A handover passes the serving engine, its epoch and the
-        // configuration to the successor, not the update in flight: an
-        // update does not cross a daemon handover, so the handover waits for
-        // it to end.
+        // An exec passes the serving engine, its epoch and the configuration to the next image,
+        // not the update in flight: an update does not cross an exec.
         if let Some((number, phase)) = self.updates.in_flight() {
             anyhow::bail!(
-                "update {number} is {}: a daemon handover waits until the update ends",
+                "update {number} is {}: the daemon's exec waits until the update ends",
                 phase.name()
             );
         }
@@ -877,11 +865,6 @@ impl Leader {
         self.replicas()
             .iter()
             .all(|replica| replica.hold().is_paused())
-    }
-
-    /// Whether the deployment's storage is released once it comes down (`retire`).
-    pub(crate) fn retires(&self) -> bool {
-        service::lock(&self.replicas()[0].config).retire
     }
 
     /// The LoRA adapter named `name` the workers hold, which a request
@@ -1005,8 +988,8 @@ impl Leader {
 
     /// The settings of the deployment's Build Server on the leader's node: the `build_config`
     /// of the daemon options the deployment serves with, which every replica's configuration
-    /// carries. A package's other settings take effect only through the hot restart its change
-    /// is, whose successor serves with them.
+    /// carries. A package's other settings take effect only through the exec its change takes,
+    /// whose next image serves with them.
     pub(crate) fn build_settings(&self) -> build_server::command::Settings {
         service::lock(&self.replicas()[0].config)
             .build_config
@@ -1469,7 +1452,7 @@ impl Leader {
             .log_stats
             .then(|| StatsLogger::start(recorder.clone(), logging.stats_interval));
         // Each replica's options name the checkpoint as the package states it, `model` or
-        // `model_dir` alone: a hot restart hands them to a successor, which validates them as a
+        // `model_dir` alone: an exec hands them to the next image, which validates them as a
         // start validates a package.
         let replica_options = Config {
             served_model_name: Some(served_model_name.clone()),
@@ -1571,7 +1554,7 @@ impl Leader {
     ///
     /// The caller drives the body one engine event at a time
     /// (`openai::run::GenerationRun`), so the response can stop at an engine
-    /// event boundary and go on in a successor.
+    /// event boundary and go on in the daemon's next image.
     ///
     /// The request's `image_url` parts are fetched only for a model that
     /// accepts image input; for any other model, input processing refuses them
@@ -1963,7 +1946,7 @@ impl Leader {
     }
 }
 
-/// A leader's engine as a hot restart hands it over (`Leader::engine_handoff`).
+/// A leader's engine as an exec hands it over (`Leader::engine_handoff`).
 pub(crate) struct EngineHandoff {
     pub(crate) client: Arc<EngineClient>,
     pub(crate) engine: u64,
@@ -2306,10 +2289,6 @@ pub(crate) struct Replica {
     /// both start a process, since a second engine of the same scope is a
     /// whole copy of its device storage.
     standby_starting: tokio::sync::Mutex<()>,
-    /// Whether this daemon handed the engine to a successor: the
-    /// successor owns its life then, and a watch that sees its client go away
-    /// must not relaunch it.
-    pub(crate) handoff_sent: AtomicBool,
     /// Whether an epoch update owns this replica's engines: from the moment its target serves
     /// until the update ended and the hold names the epoch that serves on. An engine lost
     /// meanwhile is the update's to judge, not the watcher's to relaunch.
@@ -2361,7 +2340,6 @@ impl Replica {
             standby: std::sync::Mutex::new(None),
             domain: std::sync::Mutex::new(None),
             standby_starting: tokio::sync::Mutex::new(()),
-            handoff_sent: AtomicBool::new(false),
             following: AtomicBool::new(false),
         });
         hold.serve(client);
@@ -2539,7 +2517,7 @@ impl Replica {
                 Some(Phase::Committed) => {
                     // The configuration and the module set are what the next
                     // apply compares with, what a relaunch and a standby
-                    // start from and what a successor daemon takes over.
+                    // start from and what the daemon's next image takes over.
                     let target = config.engine_config();
                     *service::lock(&self.config) = config;
                     if let Some(args) = service::lock(&self.served).as_mut() {
@@ -3677,8 +3655,8 @@ impl Replica {
     /// Ends the parked standby this replica keeps, if it has one.
     ///
     /// A standby is a process of its own: ending it here means nothing of this
-    /// replica's stays on the device after the daemon is gone, and a successor
-    /// daemon starts its own instead of adopting a process it never numbered.
+    /// replica's stays on the device after the daemon is gone, and the daemon's next
+    /// image starts its own instead of adopting a process it never numbered.
     /// Dropping the client closes the control connection, which the standby's
     /// engine treats as the end of the process.
     pub(crate) async fn end_standby(&self) {
@@ -3706,28 +3684,9 @@ impl Replica {
             .context("engine shutdown did not complete")
     }
 
-    /// Lets go of the engine without shutting it down, as the daemon a hot
-    /// restart replaced does once its requests ended: the successor serves
-    /// the engine from then on.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the client's close does not complete.
-    pub(crate) async fn detach(&self) -> anyhow::Result<()> {
-        let hold = self.hold();
-        let client = hold.client();
-        hold.close("the daemon handed the deployment to its successor");
-        let Some(client) = client else {
-            return Ok(());
-        };
-        tokio::task::spawn_blocking(move || client.detach())
-            .await
-            .context("the engine connection's close did not complete")
-    }
-
-    /// What a hot restart hands the successor of this leader's engine: its
-    /// client, its identity and the next engine identity, the arguments it
-    /// serves with and the options they were resolved from.
+    /// What an exec hands the next image of this leader's engine: its client, its identity and
+    /// the next engine identity, the arguments it serves with and the options they were
+    /// resolved from.
     ///
     /// # Errors
     ///
@@ -3765,8 +3724,8 @@ impl Replica {
         })
     }
 
-    /// Takes over the pause and sleep of the leader a hot
-    /// restart replaced (`EngineHandoff`).
+    /// Takes over the pause and sleep of the leader the process's previous image ran
+    /// (`EngineHandoff`).
     pub(crate) fn adopt_pause(&self, paused: bool, asleep: bool, sleep_paused: bool) {
         if paused {
             self.hold().pause();
@@ -3789,7 +3748,6 @@ impl Replica {
                 EngineState::Failed(reason) => (ServingState::Failed, Some(reason)),
             },
             HoldState::Holding => (ServingState::Holding, None),
-            HoldState::HandedOver => (ServingState::HandedOver, None),
             HoldState::Closed(reason) => (ServingState::Closed, Some(reason)),
         };
         // The epoch a replica without an engine last executed is the one its served arguments
@@ -3953,20 +3911,6 @@ pub(crate) async fn watch_engine(replica: Arc<Replica>, mut client: std::sync::W
             return;
         };
         let reason = lost(states, &replica).await;
-        // A handover moves the engine, its client and the responses in flight to the
-        // successor: this daemon's watch sees that client go away by design, and a
-        // relaunch here would start a second engine for a deployment another daemon
-        // serves.
-        if replica
-            .handoff_sent
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            tracing::info!(
-                %reason,
-                "this daemon handed its engine over; the successor owns it, so it is not relaunched here"
-            );
-            return;
-        }
         let _replacing = replica.replacing.lock().await;
         let Some(lost_client) = client.upgrade() else {
             return;

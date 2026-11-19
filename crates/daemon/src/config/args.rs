@@ -38,7 +38,7 @@ impl Stated {
         Self(paths)
     }
 
-    /// The stated paths, as a hot restart hands them to the successor.
+    /// The stated paths, as an exec hands them to the next image.
     pub fn paths(&self) -> Vec<String> {
         self.0.iter().cloned().collect()
     }

@@ -111,8 +111,8 @@ impl Ready {
         }
     }
 
-    /// Adds the endpoints of the Storage Server of `deployment` on this node, as the server
-    /// published them, once a claim started it.
+    /// Adds the endpoints of the storage server of `deployment` on this node, as the server
+    /// published them, once the node started it.
     pub(crate) fn add_storage(&mut self, deployment: &str) {
         let running = service::RuntimeDirectory::of_user()
             .and_then(|runtime| storage::socket(&runtime, deployment))
@@ -123,7 +123,7 @@ impl Ready {
                 self.endpoints.peer = record.endpoints.peer;
             }
             Ok(None) => {}
-            Err(error) => warn!(%error, "the deployment's Storage Server's record is unreadable"),
+            Err(error) => warn!(%error, "the deployment's storage server's record is unreadable"),
         }
     }
 }
@@ -187,6 +187,8 @@ pub async fn serve(
         .await
         .context("failed to bind the daemon's listener")?;
     let admin = admin::Listener::bind(instance.path())?;
+    // The deployment's next packages arrive on the command's socket of its name.
+    let command = command::Listener::bind(&deployment)?;
     let join = identity.join.as_ref().map(Daemon::bind_join).transpose()?;
     {
         let endpoints = ready.endpoints();
@@ -216,7 +218,7 @@ pub async fn serve(
         package: Box::new(package),
         join,
     };
-    node::run(start, listener, admin, first).await.map(drop)
+    node::run(start, listener, admin, command, first).await
 }
 
 /// Runs a node other than the leader: its daemon joins the leader's and supervises this node's
@@ -258,26 +260,8 @@ async fn member(
         .context("the daemon's service did not complete")?
 }
 
-/// How long the Storage Server of a deployment that is retired may take to stop: it ends its
-/// children and closes its connections.
-const STORAGE_SERVER_STOP: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Releases `deployment`'s weights and caches on this node: its Storage Server, whose claim
-/// this daemon held until it stopped, holds nothing but the deployment's, so it stops, and its
-/// storage is released with it.
-pub(crate) fn retire_deployment(deployment: &str) -> Result<()> {
-    let runtime =
-        service::RuntimeDirectory::of_user().context("finding the user's runtime directory")?;
-    let socket = storage::socket(&runtime, deployment)
-        .with_context(|| format!("finding the Storage Server socket of {deployment}"))?;
-    service::host::stop(&socket, STORAGE_SERVER_STOP)
-        .with_context(|| format!("stopping the Storage Server of {deployment}"))?;
-    info!(deployment, "released the deployment's storage");
-    Ok(())
-}
-
 /// Assembles the router of the tasks `engine` serves, whose handoffable responses register with
-/// `handoff`, the node's registry of the responses a hot restart hands over.
+/// `handoff`, the node's registry of the responses an exec hands over.
 ///
 /// Every engine serves the operational route `/health`, which takes no API key
 /// and is not recorded, and `/version`, which takes the key but is not
@@ -1037,6 +1021,7 @@ mod tests {
                 leader: engine,
                 jobs,
                 adopted: Vec::new(),
+                idle: Vec::new(),
                 daemon: None,
                 token,
                 then: None,
@@ -1054,14 +1039,15 @@ mod tests {
                 ready,
                 shutdown,
             };
+            let command = command::Listener::bind(&crate::test_support::unique_deployment())?;
             node::run(
                 start,
                 listener,
                 admin,
+                command,
                 node::First::Serving(Box::new(brought)),
             )
             .await
-            .map(drop)
         })
     }
 

@@ -164,7 +164,6 @@ impl Config {
             paused: Every,
             asleep: Every,
             flush: Every,
-            retire: Every,
             adapters: Of(Kind::Chat),
         });
         let scheduler = classified!(SchedulerConfig, "scheduler_config.", {
@@ -322,9 +321,9 @@ pub struct Config {
     pub package: Option<proto::config::Package>,
     /// The deployment's Build Server on each node (`build_config`): the settings the node's
     /// daemon starts it with, which prepares the epochs' modules (§5.1, §6.3) in the
-    /// deployment's own directories. The daemon reads it alone: a change of it is a hot restart,
-    /// whose successor replaces the Build Server, which serves with other settings, once the
-    /// handover committed; a restart it gives up leaves the server as it was.
+    /// deployment's own directories. The daemon reads it alone: a change of it is an exec,
+    /// whose next image replaces the Build Server, which serves with other settings, once it
+    /// went on with the deployment; an image that refuses the exec leaves the server as it was.
     #[reload(daemon)]
     pub build_config: build_server::command::Settings,
     /// Concurrently resident requests, clamped to what the workers hold.
@@ -465,11 +464,6 @@ pub struct Config {
     /// the pages they hold.
     #[reload(step)]
     pub flush: u64,
-    /// Whether the deployment's storage (its weights and caches) is released at its Storage
-    /// Servers once it comes down at its stop signal; otherwise it stays retained for a start
-    /// of the same deployment. Read when the deployment comes down.
-    #[reload(step)]
-    pub retire: bool,
     /// The LoRA adapters the workers hold (`[adapters]`), each the directory of an adapter
     /// under the name a request states as its model to compute with it. A change loads the
     /// adapters it adds into free slots of the workers' adapter pool and unloads the ones it
@@ -533,7 +527,6 @@ impl Default for Config {
             paused: false,
             asleep: false,
             flush: 0,
-            retire: false,
             adapters: std::collections::BTreeMap::new(),
         }
     }
@@ -699,7 +692,7 @@ pub struct UpdateConfig {
     /// roll back; these thresholds, which have no default, add the rest.
     pub rollback: RollbackConfig,
     /// How much longer than before the change a serving scheduler's step
-    /// may take while the successor prepares, as a fraction (`0.1` for
+    /// may take while the next image prepares, as a fraction (`0.1` for
     /// 10%), past which the leader halves the byte budgets of the links the
     /// change's transfers use, and restores them once the steps are back
     /// within it. Steps are compared within their batch-size range. Like the
@@ -1212,8 +1205,8 @@ impl Config {
     }
 
     /// The leader's request socket, which its engine processes connect back
-    /// to: this process's own, in the daemon's instance directory `instance`. A hot restart's
-    /// successor serves in its predecessor's instance beside it, so each daemon process names
+    /// to: this process's own, in the daemon's instance directory `instance`. An exec's
+    /// next serves in the previous image's instance beside it, so each daemon process names
     /// its own.
     pub fn request_socket(&self, instance: &Path) -> PathBuf {
         instance.join(format!("requests.{}.sock", std::process::id()))
@@ -1268,15 +1261,15 @@ impl Config {
 }
 
 /// How a change of `storage_config` from `previous` to `next` takes effect: at the next step when
-/// the running Storage Servers take every changed setting (`storage::ServerSettings::restarts`),
-/// otherwise by replacing them, which a start always does.
+/// the running storage servers take every changed setting (`storage::ServerSettings::restarts`),
+/// otherwise across an exec of the daemons that serve them, which a start always is.
 fn storage_effect(
     previous: Option<&storage::ServerSettings>,
     next: &storage::ServerSettings,
 ) -> proto::reload::Effect {
     match previous {
         Some(previous) if !previous.restarts(next) => proto::reload::Effect::Step,
-        _ => proto::reload::Effect::Storage,
+        _ => proto::reload::Effect::Daemon,
     }
 }
 

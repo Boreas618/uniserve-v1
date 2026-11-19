@@ -26,7 +26,7 @@ type Result<T> = std::result::Result<T, OutputError>;
 pub(super) struct StreamClock {
     started: Instant,
     /// When `started` was, in microseconds since the UNIX epoch: the origin a
-    /// successor's clock continues from.
+    /// next's clock continues from.
     started_unix_us: u64,
     compile_us: u64,
     queue_us: Option<u64>,
@@ -56,7 +56,7 @@ impl StreamClock {
         }
     }
 
-    /// The clock's timings in a state the successor continues from.
+    /// The clock's timings in a state the next image continues from.
     pub(super) fn state(&self, assembly: &mut proto::handoff::Assembly) {
         assembly.queue_us = self.queue_us;
         assembly.first_visible_output_us = self.first_visible_output_us;
@@ -96,7 +96,7 @@ fn unix_us() -> u64 {
 }
 
 /// The instant a response started, from the wall-clock origin a handed state
-/// carries: the successor's timings continue the predecessor's.
+/// carries: the next image's timings continue the previous image's.
 pub fn started_instant(started_unix_us: u64) -> Instant {
     let elapsed = unix_us().saturating_sub(started_unix_us);
     Instant::now() - Duration::from_micros(elapsed)

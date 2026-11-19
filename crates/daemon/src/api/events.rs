@@ -65,16 +65,16 @@ pub trait Events: Send {
     fn hand_over(&mut self);
 
     /// The request's identity in the engine that serves it, which a
-    /// successor takes its event stream over by; `None` once the request
+    /// next takes its event stream over by; `None` once the request
     /// ended or was handed over.
     fn engine_request_id(&self) -> Option<RequestId>;
 
     /// The engine events consumed in all, and the public tokens they carried:
-    /// the position a successor takes the stream over from.
+    /// the position the next image takes the stream over from.
     fn progress(&self) -> (u64, u64);
 
     /// Where the request's stop-string acknowledgements stand on the stream a
-    /// successor takes over: `None` for a request whose tokens await no
+    /// next takes over: `None` for a request whose tokens await no
     /// decoder decision.
     fn acknowledgement(&self) -> Option<proto::handoff::Acknowledgement>;
 
@@ -97,7 +97,7 @@ pub trait Stats: Send {
     /// Counts a request the client abandoned.
     fn abandoned(&mut self);
 
-    /// Leaves the request to the successor that took its response over: the daemon that ends a
+    /// Leaves the request to the next image that took its response over: the daemon that ends a
     /// request counts it, so this process records nothing of it.
     fn handed_over(&mut self);
 }

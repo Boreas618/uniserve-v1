@@ -1,6 +1,6 @@
 //! The state of the API's routes: the served model, and this daemon's
-//! connections, which write every response body and hand it to a successor
-//! on a hot restart.
+//! connections, which write every response body and hand it to the next image
+//! on an exec.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use crate::http::handoff::Handoff;
 use crate::http::stream::{HandedBody, ResponseStream, attach};
 use crate::leader::Leader;
 
-/// The leader, with the registry a hot restart pauses its responses through.
+/// The leader, with the registry an exec pauses its responses through.
 pub(crate) struct Served {
     /// The served model, which the routes submit requests to.
     pub(crate) leader: Arc<Leader>,
@@ -41,8 +41,8 @@ impl Served {
     }
 
     /// Makes `session` the body of `response`, opened as `opening`: this
-    /// daemon's connection writes its frames, and a hot restart can hand it
-    /// to a successor, which names the response `request_id`.
+    /// daemon's connection writes its frames, and an exec can hand it
+    /// to the next image, which names the response `request_id`.
     ///
     /// The body's length is the `Content-Length` the route declared on
     /// `response`, which moves to the body: the connection states it in the
@@ -71,7 +71,7 @@ impl Served {
                     })
             })
             .transpose()?;
-        // The response registers before it writes a frame, so a hot restart
+        // The response registers before it writes a frame, so an exec
         // pauses it at its next engine event boundary.
         let registration = self.handoff.register();
         let stream = match opening {
