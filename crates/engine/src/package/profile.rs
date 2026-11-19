@@ -82,6 +82,16 @@ fn step(
     batch: &nn::TokenBatch,
     forward: impl FnOnce(&Tensor, &[KvCache], &RecurrentState) -> nn::Result<()>,
 ) -> Vec<Launch> {
+    recorded_step(model, batch, forward).launches
+}
+
+/// One step of `model` over `batch` as [`step`] records it, with everything the recording
+/// states.
+fn recorded_step(
+    model: &dyn TextModel,
+    batch: &nn::TokenBatch,
+    forward: impl FnOnce(&Tensor, &[KvCache], &RecurrentState) -> nn::Result<()>,
+) -> nn_testing::Recording {
     let (rows, tokens) = (batch.rows(), batch.tokens());
     let row_pages = (batch.max_kv_len / PAGE_TOKENS) as usize;
 
@@ -116,7 +126,7 @@ fn step(
         forward(&meta(tokens, DType::U32), &[cache], &state)
     });
     stepped.unwrap_or_else(|error| panic!("a {:?} step: {error}", batch.phase));
-    recording.launches
+    recording
 }
 
 /// `launches` without the clearing of the arrival counters, which it asserts happens once,
@@ -539,5 +549,53 @@ fn the_qwen36_mtp_package_drafts_what_the_native_drafter_drafts() {
             tokens / rows,
             actual.len()
         );
+    }
+}
+
+/// A kernel package's calls name the modules they reach, as the built-in package's do: every
+/// `add_rms_norm` call of Qwen3-32B's forward, which `packages/chunked-rms-norm` computes in the
+/// deployment `tests/deployments/qwen3-chunked-norm`, is recorded under its path with the key of
+/// the module its source compiles to, which is what a generation compiles and loads.
+#[test]
+#[ignore = "reads the Hugging Face release Qwen/Qwen3-32B and builds a package for wasm32"]
+fn a_kernel_package_s_calls_name_the_modules_they_reach() {
+    let (_, package) = models(
+        QWEN3_32B,
+        models::qwen3::family::FAMILY,
+        "qwen3-chunked-norm",
+        &TextPlacement::WHOLE,
+    );
+    let (rows, tokens) = (8, 8);
+    let decode = batch(Phase::Decode, rows, tokens, 1);
+    let choose = |logits: &Tensor| Ok(meta(logits.dims()[0], DType::U32));
+
+    let recording = recorded_step(&*package, &decode, |ids, cache, state| {
+        let sampling = meta((rows, 4), DType::F32);
+        let mut select = choose;
+        package
+            .step(
+                &decode,
+                (ids, &decode.logits_rows, &sampling),
+                (cache, Some(state)),
+                &mut select,
+            )
+            .expect("a package computes its step whole")
+            .map(drop)
+    });
+
+    // 64 layers: one residual-add normalization after each attention, one before every layer
+    // but the first, and the final one.
+    let norms: Vec<&String> = recording
+        .compilations
+        .iter()
+        .filter(|(operator, _)| *operator == "add_rms_norm")
+        .map(|(_, compilation)| compilation)
+        .collect();
+    assert_eq!(norms.len(), 128, "{:?}", recording.compilations);
+    for compilation in norms {
+        let words: Vec<&str> = compilation.split(' ').collect();
+        assert_eq!(words[0], "add_rms_norm", "{compilation}");
+        assert_eq!(words.len(), 2, "one module per call: {compilation}");
+        compile::Key::parse(words[1]).unwrap_or_else(|_| panic!("a module key: {compilation}"));
     }
 }
