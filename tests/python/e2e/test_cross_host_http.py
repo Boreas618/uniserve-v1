@@ -21,7 +21,8 @@ deployment's package lists both hosts by their host names, this host first
 second host's daemon at its join port, and the second host's daemon serves
 the same package there and joins it (``Deployments.follower``). The case
 needs one free GPU on each host: the leased one here and the first of the
-second host, which runs no other main process of the user.
+second host, whose deployment's daemon is told apart from other processes of
+the user there by the runtime directory it serves under.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ import httpx
 import pytest
 from uniserve_testing import admin, chat
 from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.deployments import Deployments, two_hosts
+from uniserve_testing.deployments import Deployments, Follower, two_hosts
 from uniserve_testing.packages import merged
 from uniserve_testing.remote import RemoteHost
 
@@ -68,14 +69,28 @@ STANDBY_S = 1800.0
 KILL_GAP_S = 1800.0
 
 
-def _kill_serving_peer(host: RemoteHost) -> None:
+def _kill_serving_peer(host: RemoteHost, follower: Follower) -> None:
     """Kill the second host's serving main process: the oldest main process
-    of the user there, since the standby beside it started after it served.
+    the deployment's daemon there started, since the standby beside it
+    started after it served.
 
     The leader's admin API lists its own node's processes alone, so the
-    process is named by its command line on the second host.
+    process is named by its command line on the second host, among the
+    children of the daemon that serves the package under `follower`'s
+    runtime directory: other processes of the user there are not the case's.
     """  # noqa: D205
-    host.run("pkill", "-KILL", "--oldest", "--full", ENGINE_COMMAND)
+    daemon = host.run(
+        "pgrep", "--oldest", "--full", f"serve {follower.runtime}/"
+    ).split()[0]
+    host.run(
+        "pkill",
+        "-KILL",
+        "--oldest",
+        "--parent",
+        daemon,
+        "--full",
+        ENGINE_COMMAND,
+    )
 
 
 def test_a_group_over_two_hosts_promotes_its_standby_when_a_hosts_rank_is_lost(
@@ -106,7 +121,7 @@ def test_a_group_over_two_hosts_promotes_its_standby_when_a_hosts_rank_is_lost(
     usage = None
     with (
         deployments.serve(config, serving=False) as server,
-        deployments.follower(peer_host, server, killed=True),
+        deployments.follower(peer_host, server, killed=True) as follower,
     ):
         # The standby epoch over both hosts parked with its graphs: the
         # leader states its launch generations once it parked.
@@ -131,7 +146,7 @@ def test_a_group_over_two_hosts_promotes_its_standby_when_a_hosts_rank_is_lost(
                 streamed.extend(tokens)
                 usage = line_usage or usage
                 if not killed and len(streamed) >= EARLY_TOKENS:
-                    _kill_serving_peer(peer_host)
+                    _kill_serving_peer(peer_host, follower)
                     killed = True
         response = chat.complete(
             server.base_url, COUNT, server.scaled(chat.COMPLETION_S)

@@ -424,9 +424,9 @@ class Deployments:
         when stated), which this waits for before the block begins. Each
         host resolves the other's name (``docs/testing.md``, Two hosts).
 
-        The second host serves the leader's package, in a package directory
-        of the same name, so the deployment is the same
-        on both hosts. Its daemon runs on `devices` of the host (all of its
+        The second host serves a copy of the leader's package, in a package
+        directory of the same name, so the deployment is the same on both
+        hosts. Its daemon runs on `devices` of the host (all of its
         GPUs without them) under a runtime directory of its own there,
         which also holds its state directory. A deployment that names a
         transfer calibration names it on every host it serves on, so with
@@ -445,15 +445,16 @@ class Deployments:
         assert leader.package is not None, "the leader serves no package"
         with ExitStack() as owned:
             runtime = owned.enter_context(host.runtime_directory())
-            config = packages.read(leader.package)
+            # The second host serves a copy of the leader's package: its
+            # options, its dependencies and its sources, from which that
+            # host's engines build the deployment's module.
             package = f"{runtime}/{leader.package.name}"
-            host.run("mkdir", "-p", package)
-            host.write(
-                f"{package}/{packages.MANIFEST}",
-                packages.manifest(leader.package.name, config),
-            )
-            host.run("mkdir", "-p", f"{package}/src")
-            host.write(f"{package}/src/main.rs", packages.EMPTY_MAIN)
+            for path in sorted(leader.package.rglob("*")):
+                relative = path.relative_to(leader.package)
+                if not path.is_file() or "target" in relative.parts:
+                    continue
+                host.run("mkdir", "-p", f"{package}/{relative.parent}")
+                host.write(f"{package}/{relative}", path.read_text())
             declared = {
                 "XDG_RUNTIME_DIR": runtime,
                 "XDG_STATE_HOME": f"{runtime}/state",

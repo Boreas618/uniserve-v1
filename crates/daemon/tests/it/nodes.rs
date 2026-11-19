@@ -39,6 +39,8 @@ impl Deployment {
             join_timeout: daemon::JOIN_TIMEOUT,
             storage: storage::Settings::default(),
             image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
+        package: None,
+            package: None,
         };
 
         // The leader's start returns once every member joined, and a
