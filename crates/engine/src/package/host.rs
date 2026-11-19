@@ -111,7 +111,14 @@ pub(crate) struct TensorHost {
     /// The tensors a compared call writes, held while the candidate writes their twins through
     /// the same handles (`Host::lend`).
     lent: Vec<(u32, Tensor)>,
+    /// The present half of the context of rows lent to the call in progress, and the tensor a
+    /// copy kept in it ([`TensorHost::lend_rows`]).
+    rows: Option<(u32, Option<u32>)>,
 }
+
+/// The keys each attention layer writes into a context, by the context's name and the layer's
+/// index in it: `[tokens, kv_heads, head_dim]` and their element type.
+pub(crate) type Keys = BTreeMap<String, BTreeMap<usize, (Vec<usize>, DType)>>;
 
 /// Where one overwritten context lies in the recurrent state a forward is lent: the handle of
 /// the half the package writes it through, the first of the state's layers that are its own,
@@ -188,6 +195,7 @@ impl TensorHost {
             overwritten: Vec::new(),
             modules: Vec::new(),
             lent: Vec::new(),
+            rows: None,
         }
     }
 
@@ -328,6 +336,7 @@ impl TensorHost {
         self.requests.clear();
         self.state = None;
         self.overwritten.clear();
+        self.rows = None;
         self.tensors.end_call();
     }
 
@@ -360,6 +369,17 @@ impl TensorHost {
             (Some(batch), Some(cache)) => Ok(unsafe { (&*batch, &*cache) }),
             _ => Err("no batch is lent outside a forward".to_owned()),
         }
+    }
+
+    /// Lends the present half `present` of a context of rows to the call in progress, until
+    /// [`TensorHost::end_lending`]: a copy into it keeps the rows the next draft reads.
+    pub(crate) fn lend_rows(&mut self, present: Option<u32>) {
+        self.rows = present.map(|present| (present, None));
+    }
+
+    /// What a copy kept in the context of rows during the call in progress.
+    pub(crate) fn kept_rows(&self) -> Option<u32> {
+        self.rows.and_then(|(_, kept)| kept)
     }
 
     /// The recurrent state lent to the forward in progress, and the layer `layer` and field
@@ -723,6 +743,22 @@ impl TensorHost {
                 Ok(Vec::new())
             }
 
+            (
+                "cat",
+                [
+                    Argument::Read(left),
+                    Argument::Read(right),
+                    Argument::Write(out),
+                ],
+            ) => {
+                let left = self.tensor(*left)?;
+                let axis = left.rank().saturating_sub(1);
+                let joined = Tensor::cat(&[left, self.tensor(*right)?], axis)
+                    .map_err(|error| format!("{key}: {error}"))?;
+                self.bind(*out, joined)?;
+                Ok(Vec::new())
+            }
+
             ("contiguous", [Argument::Read(x), Argument::Output]) => {
                 let laid = self
                     .tensor(*x)?
@@ -1032,6 +1068,23 @@ impl Host for TensorHost {
             .extra
             .get(name)
             .cloned()
+    }
+
+    /// A copy into the context of rows lent to the call keeps the copied rows there for the
+    /// next draft: the runner keeps the step's hidden states, which the forward returns, so the
+    /// copy records which rows it named and moves nothing ([`PackageModel`] checks that they
+    /// are the returned ones).
+    fn copy(&mut self, to: u32, from: u32) -> Result<(), String> {
+        self.tensor(from)?;
+        match &mut self.rows {
+            Some((present, kept)) if *present == to => {
+                *kept = Some(from);
+                Ok(())
+            }
+            _ => Err(format!(
+                "tensor {to} is no context of rows a copy keeps rows in"
+            )),
+        }
     }
 
     fn checkpoint_select(
@@ -1408,9 +1461,16 @@ fn selected(
 pub(crate) struct ShapeHost {
     tensors: Handles<(Vec<usize>, DType)>,
     checkpoint: nn::Checkpoint,
-    /// Each attention layer's keys, `[tokens, kv_heads, head_dim]` and their element type, by
-    /// the layer's index in its context.
-    pub(crate) keys: BTreeMap<usize, (Vec<usize>, DType)>,
+    /// Each attention layer's keys the model's forward writes, `[tokens, kv_heads, head_dim]`
+    /// and their element type, by the context's name and the layer's index in it.
+    pub(crate) keys: Keys,
+    /// The same of the draft function's attention layers ([`ShapeHost::draft`]).
+    pub(crate) draft_keys: Keys,
+    /// Whether the call in progress is the draft function's.
+    drafting: bool,
+    /// The rows the forward copies into a context, `[tokens, width]` and their element type,
+    /// by the context's name: the hidden rows a drafter reads.
+    pub(crate) rows: BTreeMap<String, (Vec<usize>, DType)>,
     /// The embedding table's `[vocabulary, hidden]` and element type.
     pub(crate) embedding: Option<(Vec<usize>, DType)>,
     /// The vocabulary the logits span.
@@ -1432,7 +1492,10 @@ impl ShapeHost {
         Self {
             tensors: Handles::new(),
             checkpoint,
-            keys: BTreeMap::new(),
+            keys: Keys::new(),
+            draft_keys: Keys::new(),
+            drafting: false,
+            rows: BTreeMap::new(),
             embedding: None,
             vocabulary: None,
             states: BTreeMap::new(),
@@ -1442,23 +1505,35 @@ impl ShapeHost {
     }
 
     /// Lends the halves of a context named `name` for the call in progress: `(past, present)`,
-    /// the handles of what earlier steps wrote and of what this one writes.
+    /// the handles of what earlier steps wrote and of what this one writes. The past of a
+    /// context of rows is the rows the forward kept in it.
     pub(crate) fn lend_context(&mut self, name: &str) -> (u32, u32) {
-        let past = self.lend(&[0], DType::U8);
+        let (shape, dtype) = self.rows.get(name).cloned().unwrap_or((vec![0], DType::U8));
+        let past = self.lend(&shape, dtype);
         let present = self.lend(&[0], DType::U8);
         self.contexts.push((present, name.to_owned()));
         (past, present)
     }
 
-    /// Records `field` of layer `layer` of the overwritten context the package writes through
-    /// `present`.
-    fn write_state(&mut self, present: u32, layer: u64, field: StateField) -> Result<(), String> {
-        let name = self
-            .contexts
+    /// States whether the calls that follow are the draft function's, whose attention layers'
+    /// keys are recorded apart ([`ShapeHost::draft_keys`]).
+    pub(crate) fn draft(&mut self, drafting: bool) {
+        self.drafting = drafting;
+    }
+
+    /// The name of the context the package writes through `present`.
+    fn context(&self, present: u32) -> Result<String, String> {
+        self.contexts
             .iter()
             .find(|(handle, _)| *handle == present)
             .map(|(_, name)| name.clone())
-            .ok_or_else(|| format!("tensor {present} is the half of no context"))?;
+            .ok_or_else(|| format!("tensor {present} is the half of no context"))
+    }
+
+    /// Records `field` of layer `layer` of the overwritten context the package writes through
+    /// `present`.
+    fn write_state(&mut self, present: u32, layer: u64, field: StateField) -> Result<(), String> {
+        let name = self.context(present)?;
         let fields = self
             .states
             .entry(name)
@@ -1509,6 +1584,15 @@ impl Host for ShapeHost {
         let shaped = (stored.shape.dims().to_vec(), stored.dtype);
 
         Ok(self.tensors.adopt(shaped))
+    }
+
+    /// A copy into a context's present half keeps the rows copied there: the hidden rows a
+    /// drafter reads.
+    fn copy(&mut self, to: u32, from: u32) -> Result<(), String> {
+        let context = self.context(to)?;
+        let rows = self.shaped(from)?.clone();
+        self.rows.insert(context, rows);
+        Ok(())
     }
 
     fn checkpoint_select(
@@ -1609,13 +1693,20 @@ impl Host for ShapeHost {
                     Argument::Read(key),
                     _,
                     _,
-                    _,
+                    Argument::Write(present),
                     Argument::Integer(layer),
                     ..,
                 ],
             ) => {
                 let shaped = self.shaped(*key)?.clone();
-                self.keys.insert(*layer as usize, shaped);
+                let context = self.context(*present)?;
+                let keys = match self.drafting {
+                    true => &mut self.draft_keys,
+                    false => &mut self.keys,
+                };
+                keys.entry(context)
+                    .or_default()
+                    .insert(*layer as usize, shaped);
                 Ok(Vec::new())
             }
             ("vocab_unpad", [_, Argument::Integer(vocabulary), _]) => {

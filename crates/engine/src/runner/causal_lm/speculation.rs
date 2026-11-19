@@ -992,6 +992,11 @@ pub(crate) fn fill_drafter(
     };
     let empty = (0, Vec::new(), Vec::new());
 
+    // A drafter that computes its steps whole names each chained step's rows by their own
+    // index.
+    let token_rows: Vec<u32> = (0..bucket_tokens as u32).collect();
+    layout.put(block, Column::TokenRows, &token_rows)?;
+
     // ---- The entries: one per token whose next token the step knows ----
 
     let mut next_ids = vec![0_u32; bucket_tokens];
@@ -1259,45 +1264,90 @@ impl CausalLmRunner {
             None => None,
         };
 
-        let hidden = {
-            let embedded = self.model.embed_input_ids(&ids)?;
-            self.model
-                .forward(&batch, &cache, state.as_ref(), None, &embedded)?
-        };
-
         // ---- The selection of the token after every token ----
 
-        let logits = self.model.compute_logits(&hidden)?;
         let parameters = self.column(Column::Parameters, (tokens, PARAMETER_COLUMNS as usize))?;
         let adjustments = self.column(Column::Adjustments, (tokens, 2))?;
         let bans = self.slots.bans().narrow(0, 0, tokens)?;
         let extras = self.column(Column::Extras, (tokens, drafts))?;
-
-        let (chosen, valid) = if bucket.variant.greedy() {
-            let chosen = speculation.verifier.greedy(
-                &logits,
-                &slots,
-                &parameters,
-                &adjustments,
-                &bans,
-                Some(&extras),
-            )?;
-            (chosen, None)
-        } else {
-            let (chosen, valid) = speculation.verifier.forward(
-                &logits,
-                &slots,
-                &parameters,
-                &self.column(Column::Draws, tokens)?,
-                &adjustments,
-                &bans,
-                Some(&extras),
-            )?;
-            (chosen, Some(valid))
+        let draws = match bucket.variant.greedy() {
+            true => None,
+            false => Some(self.column(Column::Draws, tokens)?),
         };
 
-        let scores = speculation.verifier.score(&logits, &chosen)?;
-        drop(logits);
+        // The selection of every token from its logits keeps what it chose, its validity and
+        // the chosen tokens' scores.
+        let choose = |logits: &Tensor| -> Result<(Tensor, Option<Tensor>, Vec<Tensor>)> {
+            let (chosen, valid) = match &draws {
+                None => {
+                    let chosen = speculation.verifier.greedy(
+                        logits,
+                        &slots,
+                        &parameters,
+                        &adjustments,
+                        &bans,
+                        Some(&extras),
+                    )?;
+                    (chosen, None)
+                }
+                Some(draws) => {
+                    let (chosen, valid) = speculation.verifier.forward(
+                        logits,
+                        &slots,
+                        &parameters,
+                        draws,
+                        &adjustments,
+                        &bans,
+                        Some(&extras),
+                    )?;
+                    (chosen, Some(valid))
+                }
+            };
+            let scores = speculation.verifier.score(logits, &chosen)?;
+            Ok((chosen, valid, scores))
+        };
+
+        // A model that computes its step whole chooses every token in its own forward, through
+        // the selection; any other runs its layers and its head here.
+        let mut selection = None;
+        let mut failure = None;
+        let mut select = |logits: &Tensor| -> nn::Result<Tensor> {
+            match choose(logits) {
+                Ok((chosen, valid, scores)) => {
+                    selection = Some((chosen.clone(), valid, scores));
+                    Ok(chosen)
+                }
+                Err(error) => {
+                    let refusal = nn::Error::Unsupported(format!("selecting tokens: {error}"));
+                    failure = Some(error);
+                    Err(refusal)
+                }
+            }
+        };
+        let stepped = self.model.step(
+            &batch,
+            (&ids, &batch.logits_rows, &parameters),
+            (&cache, state.as_ref()),
+            &mut select,
+        );
+        let hidden = match stepped {
+            Some(stepped) => stepped.map(|(hidden, _)| hidden),
+            None => {
+                let embedded = self.model.embed_input_ids(&ids)?;
+                let hidden = self
+                    .model
+                    .forward(&batch, &cache, state.as_ref(), None, &embedded)?;
+                let logits = self.model.compute_logits(&hidden)?;
+                select(&logits).map(|_| hidden)
+            }
+        };
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let hidden = hidden?;
+        let (chosen, valid, scores) = selection.ok_or_else(|| {
+            Error::Invariant(format!("bucket {bucket}'s verification chose no tokens"))
+        })?;
 
         // ---- The acceptance, and the recurrent state after the accepted prefix ----
 
@@ -1502,11 +1552,37 @@ impl CausalLmRunner {
             Ok(drafter.forward(batch, &cache, state.as_ref(), embedded, hidden)?)
         };
 
-        let drafted = {
-            let embedded = self.model.embed_input_ids(&next)?;
-            let hidden = kept.tensor(Entry::Hidden).narrow(0, 0, tokens)?;
+        // One draft step over `batch`: each entry's id after it in `ids`, the rows it continues
+        // from in `hidden`; the drafter's rows that propose (`rows` of its output, or every row)
+        // and their proposals. A drafter that computes its step whole embeds, projects and
+        // chooses in its own forward, the selection being the argmax; any other runs its forward
+        // here and the model's head projects its own read of the rows.
+        let token_rows = self.column(Column::TokenRows, tokens)?;
+        let draft = |batch: &TokenBatch,
+                     ids: &Tensor,
+                     hidden: &Tensor,
+                     rows: Option<&Tensor>|
+         -> Result<(Tensor, Tensor)> {
+            let proposing = match rows {
+                Some(rows) => rows.clone(),
+                None => token_rows.narrow(0, 0, batch.rows())?,
+            };
+            let mut argmax = |logits: &Tensor| functional::argmax(logits);
+            let stepped = drafter.step(batch, (ids, hidden, &proposing), &cache, &mut argmax);
+            if let Some(stepped) = stepped {
+                let (out, proposals) = stepped?;
+                return Ok((out.index_select(&proposing, 0)?, proposals));
+            }
 
-            run(&batch, &embedded, &hidden)?
+            let embedded = self.model.embed_input_ids(ids)?;
+            let out = run(batch, &embedded, hidden)?;
+            let current = match rows {
+                Some(rows) => out.index_select(rows, 0)?,
+                None => out,
+            };
+            // The model's head projects the drafter's own read of its rows.
+            let logits = self.model.compute_logits(&drafter.logits_rows(&current)?)?;
+            Ok((current, functional::argmax(&logits)?))
         };
 
         // ---- The proposals: the first from each row's last entry, then the chained steps ----
@@ -1516,6 +1592,12 @@ impl CausalLmRunner {
             .index_select(&self.column(Column::ProposalRows, rows)?, 0)?;
         let ahead_positions = ahead.view(DType::I32)?;
         let last = self.column(Column::LastEntries, rows)?.add(&ahead)?;
+
+        let (mut current, first) = {
+            let hidden = kept.tensor(Entry::Hidden).narrow(0, 0, tokens)?;
+
+            draft(&batch, &next, &hidden, Some(&last))?
+        };
 
         let slots = self
             .column(Column::ChainSlots, (rows, 3 * drafts))?
@@ -1528,42 +1610,39 @@ impl CausalLmRunner {
                 .narrow(0, 0, rows)?)
         };
 
-        let mut current = drafted.index_select(&last, 0)?;
         let mut proposals: Vec<Tensor> = Vec::with_capacity(drafts);
+        if drafts > 0 {
+            proposals.push(first);
+        }
 
-        for step in 0..drafts {
-            if let Some(previous) = proposals.last() {
-                let lens = step_column(Column::ChainLens, step)?.add(&ahead)?;
-                let index = step_column(Column::ChainIndex, step)?.add(&ahead)?;
+        for step in 1..drafts {
+            let previous = &proposals[step - 1];
+            let lens = step_column(Column::ChainLens, step)?.add(&ahead)?;
+            let index = step_column(Column::ChainIndex, step)?.add(&ahead)?;
 
-                let batch = TokenBatch {
-                    token_ids: None,
-                    token_history: None,
-                    positions: step_column(Column::ChainPositions, step)?.add(&ahead_positions)?,
-                    slot_mapping: slots.index_select(&index, 0)?,
-                    seq_lens: lens.clone(),
-                    query_offsets: self.column(Column::ChainOffsets, rows + 1)?,
-                    logits_rows: lens,
-                    phase: Phase::Decode,
-                    page_size: speculation.pool.page,
-                    num_tokens: bucket.rows,
-                    max_kv_len: self.config.max_kv_len,
-                    draft_lens: None,
-                    rope_positions: None,
-                    live_tokens: Some(self.column(Column::LiveRows, 1)?),
-                };
+            let batch = TokenBatch {
+                token_ids: None,
+                token_history: None,
+                positions: step_column(Column::ChainPositions, step)?.add(&ahead_positions)?,
+                slot_mapping: slots.index_select(&index, 0)?,
+                seq_lens: lens.clone(),
+                query_offsets: self.column(Column::ChainOffsets, rows + 1)?,
+                logits_rows: lens,
+                phase: Phase::Decode,
+                page_size: speculation.pool.page,
+                num_tokens: bucket.rows,
+                max_kv_len: self.config.max_kv_len,
+                draft_lens: None,
+                rope_positions: None,
+                live_tokens: Some(self.column(Column::LiveRows, 1)?),
+            };
 
-                // A row whose step before proposed no token embeds one all the same: its
-                // proposals end there, where the completion reads them.
-                let embedded = self
-                    .model
-                    .embed_input_ids(&previous.minimum(&cap.narrow(0, 0, rows)?)?)?;
-                current = run(&batch, &embedded, &current)?;
-            }
-
-            // The model's head projects the drafter's own read of its rows.
-            let logits = self.model.compute_logits(&drafter.logits_rows(&current)?)?;
-            proposals.push(functional::argmax(&logits)?);
+            // A row whose step before proposed no token embeds one all the same: its
+            // proposals end there, where the completion reads them.
+            let ids = previous.minimum(&cap.narrow(0, 0, rows)?)?;
+            let (rows_out, proposed) = draft(&batch, &ids, &current, None)?;
+            current = rows_out;
+            proposals.push(proposed);
         }
         Ok(proposals)
     }

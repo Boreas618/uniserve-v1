@@ -1395,17 +1395,18 @@ pub trait CausalLm {
     /// through [`Self::embed_input_ids`], [`Self::forward`] and [`Self::compute_logits`]: the
     /// batch's token ids `ids` in, the last hidden states and each logits row's chosen token
     /// out. The model chooses its tokens with `sample`, which execution supplies over `sampling`,
-    /// the batch's sampling parameters, and the rows of [`TokenBatch::logits_rows`]; `state` is
-    /// the recurrent state of a model that keeps one ([`crate::family::TextModel::state_layers`]).
-    /// `None` for a model of the three methods.
+    /// the batch's sampling parameters, and the logits of the hidden rows `logits` names: the
+    /// rows of [`TokenBatch::logits_rows`], or every token of a prefill that scores its prompt.
+    /// `state` is the recurrent state of a model that keeps one
+    /// ([`crate::family::TextModel::state_layers`]). `None` for a model of the three methods.
     fn step(
         &self,
         batch: &TokenBatch,
-        (ids, sampling): (&Tensor, &Tensor),
+        (ids, logits, sampling): (&Tensor, &Tensor, &Tensor),
         (cache, state): (&[KvCache], Option<&RecurrentState>),
         sample: &mut dyn FnMut(&Tensor) -> Result<Tensor>,
     ) -> Option<Result<(Tensor, Tensor)>> {
-        let _ = (batch, ids, sampling, cache, state, sample);
+        let _ = (batch, ids, logits, sampling, cache, state, sample);
         None
     }
 
@@ -1494,6 +1495,23 @@ pub trait Drafter: Send + Sync {
     /// Rows a module refuses.
     fn logits_rows(&self, hidden: &Tensor) -> Result<Tensor> {
         Ok(hidden.clone())
+    }
+
+    /// One draft step computed whole by the drafter's own forward, for a drafter that does not
+    /// compute through [`Self::forward`] and the model's head: `ids`, the token after each entry
+    /// of `batch`, and `hidden`, the rows each entry continues from, in; the drafter's own rows
+    /// and the chosen token of each of its rows `logits` names out. The drafter embeds the ids
+    /// and projects with the model's head itself, and chooses its tokens with `select`, which
+    /// execution supplies over their logits. `None` for a drafter of [`Self::forward`].
+    fn step(
+        &self,
+        batch: &TokenBatch,
+        (ids, hidden, logits): (&Tensor, &Tensor, &Tensor),
+        cache: &KvCache,
+        select: &mut dyn FnMut(&Tensor) -> Result<Tensor>,
+    ) -> Option<Result<(Tensor, Tensor)>> {
+        let _ = (batch, ids, hidden, logits, cache, select);
+        None
     }
 }
 

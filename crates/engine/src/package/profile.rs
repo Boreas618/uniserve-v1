@@ -181,7 +181,12 @@ fn the_qwen36_package_launches_what_the_native_family_launches() {
         let actual = step(&*package, &batch, |ids, cache, state| {
             let sampling = meta((rows, 4), DType::F32);
             let mut select = choose;
-            let stepped = package.step(&batch, (ids, &sampling), (cache, Some(state)), &mut select);
+            let stepped = package.step(
+                &batch,
+                (ids, &batch.logits_rows, &sampling),
+                (cache, Some(state)),
+                &mut select,
+            );
             stepped
                 .expect("a package computes its step whole")
                 .map(drop)
@@ -204,6 +209,134 @@ fn the_qwen36_package_launches_what_the_native_family_launches() {
         );
         println!(
             "{phase:?} {rows}x{}: {} launches agree",
+            tokens / rows,
+            actual.len()
+        );
+    }
+}
+
+/// The drafts a speculating deployment of the drafter test verifies a step.
+const DRAFTS: u32 = 3;
+
+/// One draft step over `batch`, recorded: its cache is a meta draft cache of `shape` in
+/// `dtype`, and `draft` computes the step over the batch's ids and the rows it continues from.
+fn draft_step(
+    (shape, dtype): (nn::family::CacheShape, DType),
+    hidden: usize,
+    batch: &nn::TokenBatch,
+    draft: impl FnOnce(&Tensor, &Tensor, &KvCache) -> nn::Result<()>,
+) -> Vec<Launch> {
+    let (rows, tokens) = (batch.rows(), batch.tokens());
+    let row_pages = (batch.max_kv_len / PAGE_TOKENS) as usize;
+
+    let (drafted, recording) = record(&[], || {
+        let cache = KvCache::allocate(
+            shape,
+            dtype,
+            rows * row_pages,
+            PAGE_TOKENS,
+            meta((rows, row_pages), DType::U32),
+            meta(WORKSPACE_BYTES, DType::U8),
+            |shape, dtype| Ok(meta(shape, dtype)),
+        )?;
+        draft(
+            &meta(tokens, DType::U32),
+            &meta((tokens, hidden), dtype),
+            &cache,
+        )
+    });
+    drafted.unwrap_or_else(|error| panic!("a draft of {tokens} entries: {error}"));
+    recording.launches
+}
+
+/// The drafter package's draft function launches, bucket for bucket, the kernels the native
+/// family's drafter launches with the model's embedding and head, in the same order, over the
+/// rows the drafter continues from; its contexts are laid out as the native family's draft cache
+/// and, for a deployment that drafts, as its recurrent state, whose verifications keep the state
+/// after each token in the trail.
+#[test]
+#[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
+fn the_qwen36_mtp_package_drafts_what_the_native_drafter_drafts() {
+    let checkpoint = QWEN3_6_35B_A3B.checkpoint();
+    let store = MetaWeights::new();
+
+    let mut loader = WeightLoader::new(&checkpoint, &store, None);
+    let placement = TextPlacement {
+        drafter: true,
+        draft_tokens: DRAFTS,
+        ..TextPlacement::WHOLE
+    };
+    let native = text::load(
+        &[models::qwen3::family::HYBRID_FAMILY],
+        &checkpoint,
+        &mut loader,
+        &placement,
+    )
+    .unwrap_or_else(|error| panic!("the native family: {error}"));
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/deployments/qwen36-mtp");
+    let deployment = proto::config::Package {
+        directory: root.to_string_lossy().into_owned(),
+        digest: String::new(),
+    };
+    let module = super::module(&deployment).unwrap_or_else(|error| panic!("the package: {error}"));
+    let architecture = super::architecture(&checkpoint).expect("the checkpoint's architecture");
+    let loader = WeightLoader::new(&checkpoint, &store, None);
+    let package: Arc<dyn TextModel> = super::load(&module, &architecture, &checkpoint, &loader)
+        .unwrap_or_else(|error| panic!("the package's model: {error}"));
+
+    assert_eq!(package.cache(), native.cache());
+    assert_eq!(package.state_layers(), native.state_layers());
+    let (native_drafter, drafter) = (
+        native.drafter().expect("the native family's drafter"),
+        package.drafter().expect("the package's drafter"),
+    );
+    assert_eq!(drafter.cache(), native_drafter.cache());
+    assert!(drafter.state_layers().is_empty());
+
+    let hidden = native.hidden() as usize;
+    let shape = (native_drafter.cache(), native.dtype());
+    for (rows, tokens) in [(8_usize, 8_usize), (2, 512)] {
+        let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize);
+        let batch = batch(Phase::Prefill, rows, tokens, row_pages);
+
+        // The runner's draft: the drafter's rows over the entries' embeddings, the rows that
+        // propose gathered, the model's head over them and their argmax.
+        let expected = draft_step(shape, hidden, &batch, |ids, rows_from, cache| {
+            let embedded = native.embed_input_ids(ids)?;
+            let out = native_drafter.forward(&batch, cache, None, &embedded, rows_from)?;
+            let current = out.index_select(&batch.logits_rows, 0)?;
+            let logits = native.compute_logits(&native_drafter.logits_rows(&current)?)?;
+            nn::functional::argmax(&logits).map(drop)
+        });
+        let actual = draft_step(shape, hidden, &batch, |ids, rows_from, cache| {
+            let mut argmax = |logits: &Tensor| nn::functional::argmax(logits);
+            let stepped = drafter.step(
+                &batch,
+                (ids, rows_from, &batch.logits_rows),
+                cache,
+                &mut argmax,
+            );
+            stepped.expect("a package drafts whole").map(drop)
+        });
+
+        let expected = model_launches("the native drafter", expected);
+        let actual = model_launches("the package's drafter", actual);
+        let first = expected
+            .iter()
+            .zip(&actual)
+            .position(|(native, package)| native != package);
+        assert!(
+            first.is_none() && expected.len() == actual.len(),
+            "a draft of {rows} rows of {tokens} entries: {} launches against {}, the first \
+             difference at {first:?}: {:?} against {:?}",
+            expected.len(),
+            actual.len(),
+            first.and_then(|index| expected.get(index)),
+            first.and_then(|index| actual.get(index)),
+        );
+        println!(
+            "draft {rows}x{}: {} launches agree",
             tokens / rows,
             actual.len()
         );
