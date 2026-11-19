@@ -3,20 +3,25 @@
 ``specs/design.md`` §8.4 and §14.2, stage 3.
 
 Qwen3-32B, a dense Qwen3, serves on one GPU as the model package
-``packages/qwen3`` that the root crate ``tests/deployments/qwen3`` registers.
-While a closed loop of greedy requests runs, the deployment applies the root
-crate ``tests/deployments/qwen3-trap``, whose model is the same package
-wrapped so that an instance of its module panics in its first forward of a
-decode batch of eight rows after its first four forwards, before it launches
-anything. The update's kernel generation opens the model in the new module
-and captures its graphs; the capture's forward traps once, the base loads the
-package again in a new instance over the tensors the first one read, runs
-the forward again there, captures the rest and switches at a step boundary.
+``packages/qwen3``: the deployment is a crate that depends on the interface
+crate and on the package, and whose ``main`` registers it. While a closed
+loop of greedy requests runs, the deployment is updated to the same crate
+with the ``main`` of ``tests/deployments/qwen3-trap``, whose model is the
+same package wrapped so that an instance of its module panics in its first
+forward of a decode batch of eight rows after its first four forwards,
+before it launches anything. The update's kernel generation opens the model
+in the new module and captures its graphs; the capture's forward traps once,
+the base loads the package again in a new instance over the tensors the first
+one read, runs the forward again there, captures the rest and switches at a
+step boundary.
 
 The requests' contexts are the base's, so the trap costs them nothing: no
 request fails, every answer of a prompt before, across and after the switch
-is the same greedy answer, the update commits, and the deployment's log
-states exactly one trap of the model package and its loading again.
+holds to its first greedy answer by the near-tie rule, the update commits,
+and the deployment's log states the traps of the model package and its
+loading again: each instance traps once, at the first decode bucket of
+eight rows its capture reaches after four forwards, and the instance loaded
+again goes on.
 """
 
 from __future__ import annotations
@@ -53,16 +58,17 @@ PROMPTS = [
 RELOADED = "the model package trapped and was loaded again"
 
 
-def deployment(package: Path) -> dict[str, Any]:
-    """The options of the dense Qwen3 deployment served by `package`."""
-    return {
-        "model": CHECKPOINTS["qwen3-dense"].model,
-        "served_model_name": NAME,
-        "max_model_len": 4096,
-        "max_running_requests": 16,
-        "update_config": {"trial": "15s"},
-        "package": str(package),
-    }
+#: The options of the dense Qwen3 deployment.
+OPTIONS: dict[str, Any] = {
+    "model": CHECKPOINTS["qwen3-dense"].model,
+    "served_model_name": NAME,
+    "max_model_len": 4096,
+    "max_running_requests": 16,
+    "update_config": {"trial": "15s"},
+}
+
+#: The `main` of a deployment that serves the package.
+MAIN = "fn main() {\n    qwen3::register();\n}\n"
 
 
 class Traffic:
@@ -73,7 +79,9 @@ class Traffic:
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url
         self.failures: list[str] = []
-        self.answers: dict[str, list[str]] = {prompt: [] for prompt in PROMPTS}
+        self.answers: dict[str, list[list[tuple[str, set[str]]]]] = {
+            prompt: [] for prompt in PROMPTS
+        }
         self.completed = 0
         self._progress = threading.Condition()
         self._stop = threading.Event()
@@ -96,7 +104,14 @@ class Traffic:
             try:
                 answer = chat.complete(
                     self.base_url,
-                    chat.body(NAME, prompt, MAX_TOKENS, temperature=0.0),
+                    chat.body(
+                        NAME,
+                        prompt,
+                        MAX_TOKENS,
+                        **chat.GREEDY,
+                        logprobs=True,
+                        top_logprobs=5,
+                    ),
                 )
             except httpx.HTTPError as error:
                 with self._progress:
@@ -104,7 +119,7 @@ class Traffic:
                     self._progress.notify_all()
                 return
             with self._progress:
-                self.answers[prompt].append(chat.content(answer))
+                self.answers[prompt].append(chat.ranked_tokens(answer))
                 self.completed += 1
                 self._progress.notify_all()
 
@@ -118,16 +133,24 @@ class Traffic:
 def test_a_trapped_package_is_loaded_again_and_its_requests_go_on(
     deployments: Deployments, repository: Path
 ) -> None:
-    crates = repository / "tests" / "deployments"
-    with deployments.serve(deployment(crates / "qwen3")) as server:
+    dependencies = {
+        "uniserve": {"path": str(repository / "crates" / "uniserve")},
+        "qwen3": {"path": str(repository / "packages" / "qwen3")},
+    }
+    trapping = repository / "tests" / "deployments" / "qwen3-trap" / "src"
+
+    with deployments.serve(
+        OPTIONS, name=NAME, dependencies=dependencies, main=MAIN
+    ) as server:
         traffic = Traffic(server.base_url)
         try:
             traffic.served(len(PROMPTS))
             before = traffic.completed
-            response = admin.change(
-                server, {"package": str(crates / "qwen3-trap")}
-            )
-            record = admin.revision(response)
+            # The next package: the same crate, its `main` the trapping
+            # model's.
+            main = deployments.directory / NAME / "src" / "main.rs"
+            main.write_text((trapping / "main.rs").read_text())
+            record = admin.revision(admin.change(server, {}))
             traffic.served(traffic.completed + len(PROMPTS))
         finally:
             traffic.stop()
@@ -136,6 +159,13 @@ def test_a_trapped_package_is_loaded_again_and_its_requests_go_on(
     assert not traffic.failures, traffic.failures
     assert record["effect"] == "generation", record
     assert traffic.completed > before + len(PROMPTS)
+    # Every answer of a prompt, before, across and after the switch, is the
+    # first one's greedy answer up to the near-tie rule: the batches a closed
+    # loop forms differ in rows, and decode buckets of other rows reduce in
+    # another order.
     for prompt, answers in traffic.answers.items():
-        assert len(set(answers)) == 1, (prompt, answers)
-    assert log.count(RELOADED) == 1, log.count(RELOADED)
+        for index, answer in enumerate(answers[1:], start=1):
+            chat.assert_logprobs_close(
+                answers[0], answer, f"{prompt!r} {index}"
+            )
+    assert log.count(RELOADED) >= 1, log.count(RELOADED)

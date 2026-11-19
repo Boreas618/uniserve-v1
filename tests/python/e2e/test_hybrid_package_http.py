@@ -1,0 +1,489 @@
+"""The hybrid Qwen3.6 model served as a package in place of the native family.
+
+``specs/design.md`` §6.2 and §14.2, stage 3.
+
+Qwen3.6-35B-A3B serves as the model package ``packages/qwen36``: the
+deployment is a crate that depends on the interface crate and on the
+package, and whose ``main`` registers it, so the engines build its module
+and serve the package's model for the checkpoint's architecture. A request
+keeps the package's two contexts, ``Qwen36State { kv: append, gdn:
+overwrite }``: the attention layers' keys and values in pages, and the gated
+delta layers' state, which the base lays out as the layers the package's
+forward writes and keeps snapshots of at block boundaries.
+
+- The package's greedy answers, and the most likely tokens it ranks at every
+  prompt position (``prompt_logprobs``, which a prefill that scores its prompt
+  computes in the package's own forward), are held to the native family's on
+  the same GPU and the same buckets by vLLM's near-tie rule. Both deployments'
+  answers are written to the case's directory (``answers.json``).
+- While a closed loop of greedy requests runs, the deployment is updated to
+  a crate whose model is the same package wrapped so that an instance of its
+  module panics (``tests/deployments/qwen36-trap``): the base loads the
+  package again at each trap, the update commits, no request fails, and
+  every answer of a prompt holds to its first by the near-tie rule.
+- With speculative decoding, the package of the model and its
+  multi-token-prediction drafter (``packages/qwen36-mtp``) verifies the
+  drafts its own draft function proposes, and its greedy answers are held to
+  the native family's speculating deployment's.
+- Served as a prefill replica and a decode replica, each request is handed
+  off with its pages and the gated delta state's snapshot at the prompt's
+  last block boundary, so the decode replica computes fewer than a block of
+  each prompt; the answers are held to an undivided deployment's.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from uniserve_testing import admin, chat, client
+from uniserve_testing.assets import CHECKPOINTS
+from uniserve_testing.deployments import Deployments
+from uniserve_testing.packages import merged
+from uniserve_testing.servers import Server
+
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.gpu,
+    pytest.mark.model("qwen3.6"),
+]
+
+SERVED_MODEL = "qwen3.6-package"
+MAX_TOKENS = 48
+
+# The options of every deployment of the module: each captures the same
+# graphs, so the package and the native family compute every request in the
+# same buckets.
+OPTIONS: dict[str, Any] = {
+    "model": CHECKPOINTS["qwen3.6"].model,
+    "served_model_name": SERVED_MODEL,
+    "cuda_graph_config": {
+        "prefill_token_sizes": [1024],
+        "decode_batch_sizes": [1, 2, 4, 8],
+    },
+}
+
+# Short prompts and prompts of several blocks, whose last block is partial.
+PROMPTS = (
+    "Name the planets of the solar system in order from the sun.",
+    "Explain in two sentences why the sky is blue.",
+    chat.long_prompt(12),
+    chat.long_prompt(25),
+    chat.long_prompt(40),
+)
+
+# The `main` of a deployment that serves the package, and of one that serves
+# it with its drafter.
+MAIN = "fn main() {\n    qwen36::register();\n}\n"
+MTP_MAIN = "fn main() {\n    qwen36_mtp::register();\n}\n"
+
+# A deployment that speculates: three drafts a verification at most.
+SPECULATIVE = {"speculative_config": {"num_draft_tokens": 3}}
+
+# The verifications that carried drafts, and the drafts they accepted.
+VERIFICATIONS = "uniserve_spec_verify_rows_total"
+ACCEPTED = "uniserve_spec_verify_accepted_tokens_total"
+
+# The tokens of a block of the KV cache and of the recurrent state's
+# snapshots (`kv_cache_config.block_size`).
+BLOCK = 64
+
+# The lines the engine writes when a rank serves the deployment's model
+# package, and when the package trapped and was loaded again
+# (`crates/engine/src/package/mod.rs`).
+SERVED = "the deployment's model package serves the checkpoint's architecture"
+RELOADED = "the model package trapped and was loaded again"
+
+# The decode replica's import counters.
+IMPORTS = "uniserve_request_imports_total"
+FAILED_IMPORTS = "uniserve_request_import_failures_total"
+
+# How long the scheduler's report may take to count the imports of the
+# requests a case answered, in seconds: thirty report periods.
+REPORTED_S = 30
+
+Ranked = list[list[tuple[str, set[str]]]]
+
+
+def _dependencies(repository: Path, package: str) -> dict[str, Any]:
+    """The ``[dependencies]`` of a deployment of the interface crate and the
+    package `package` of the tree's ``packages`` directory.
+    """  # noqa: D205
+    return {
+        "uniserve": {"path": str(repository / "crates" / "uniserve")},
+        package: {"path": str(repository / "packages" / package)},
+    }
+
+
+def _ranked(base_url: str, prompts: tuple[str, ...] = PROMPTS) -> Ranked:
+    """Each prompt's greedy tokens with the tokens ranked beside them."""
+    return [
+        chat.ranked_tokens(
+            chat.complete(
+                base_url,
+                chat.body(
+                    SERVED_MODEL,
+                    prompt,
+                    MAX_TOKENS,
+                    **chat.GREEDY,
+                    **chat.NO_THINKING,
+                    logprobs=True,
+                    top_logprobs=5,
+                ),
+            )
+        )
+        for prompt in prompts
+    ]
+
+
+# The prompt the scoring case scores, and the tokens ranked at each position.
+SCORED_PROMPT = PROMPTS[2]
+SCORED_TOP = 5
+
+
+def _scored(base_url: str) -> dict[str, Any]:
+    """The answer to :data:`SCORED_PROMPT` with the most likely tokens at
+    every prompt position and every generated one.
+    """  # noqa: D205
+    return chat.complete(
+        base_url,
+        chat.body(
+            SERVED_MODEL,
+            SCORED_PROMPT,
+            MAX_TOKENS,
+            **chat.GREEDY,
+            **chat.NO_THINKING,
+            logprobs=True,
+            top_logprobs=SCORED_TOP,
+            prompt_logprobs=SCORED_TOP,
+        ),
+    )
+
+
+def _prompt_ranked(answer: dict[str, Any]) -> list[tuple[str, set[str]]]:
+    """Each scored prompt position's most likely token with the tokens
+    ranked beside it: a position states its token's and its most likely
+    tokens' log-probabilities by token.
+    """  # noqa: D205
+    ranked = []
+    for position in answer["prompt_logprobs"]:
+        if not position:
+            continue
+        likeliest = max(position, key=position.__getitem__)
+        ranked.append((likeliest, set(position)))
+    return ranked
+
+
+def _assert_close(expected: Ranked, actual: Ranked) -> None:
+    pairs = zip(expected, actual, strict=True)
+    for index, (reference, answer) in enumerate(pairs):
+        chat.assert_logprobs_close(reference, answer, f"prompt {index}")
+
+
+def test_the_hybrid_package_answers_as_the_native_family(
+    deployments: Deployments, repository: Path
+):
+    with deployments.serve(OPTIONS, name="native") as server:
+        native = _ranked(server.base_url)
+        native_scored = _scored(server.base_url)
+
+    with deployments.serve(
+        OPTIONS,
+        name="package",
+        dependencies=_dependencies(repository, "qwen36"),
+        main=MAIN,
+    ) as server:
+        answers = _ranked(server.base_url)
+        scored = _scored(server.base_url)
+        log = Path(server.log_path).read_text(errors="replace")
+
+    (deployments.directory / "answers.json").write_text(
+        json.dumps(
+            {
+                "native": {"answers": native, "scored": native_scored},
+                "package": {"answers": answers, "scored": scored},
+            },
+            default=sorted,
+            indent=1,
+        )
+    )
+    # The rank served the package's model, built from the crate.
+    assert SERVED in log
+    _assert_close(native, answers)
+    chat.assert_logprobs_close(
+        _prompt_ranked(native_scored), _prompt_ranked(scored), "the prompt"
+    )
+    chat.assert_logprobs_close(
+        chat.ranked_tokens(native_scored),
+        chat.ranked_tokens(scored),
+        "the scored answer",
+    )
+
+
+def _accepted(server: Server) -> float:
+    """The drafts the deployment's verifications accepted, once a report
+    counts a verification that carried drafts.
+
+    The scheduler reports its statistics once a report period, and no event
+    announces a report, so the case reads the observation store until one
+    states a verification.
+    """  # noqa: D205
+    server.wait_until(
+        lambda: admin.counter(server, VERIFICATIONS) > 0,
+        REPORTED_S,
+        "no verification that carried drafts was reported",
+    )
+    return admin.counter(server, ACCEPTED)
+
+
+def test_the_hybrid_package_drafts_as_the_native_family(
+    deployments: Deployments, repository: Path
+):
+    options = merged(OPTIONS, SPECULATIVE)
+    prompts = PROMPTS[:3]
+    with deployments.serve(options, name="native-mtp") as server:
+        native = _ranked(server.base_url, prompts)
+        native_accepted = _accepted(server)
+
+    with deployments.serve(
+        options,
+        name="package-mtp",
+        dependencies=_dependencies(repository, "qwen36-mtp"),
+        main=MTP_MAIN,
+    ) as server:
+        answers = _ranked(server.base_url, prompts)
+        accepted = _accepted(server)
+        log = Path(server.log_path).read_text(errors="replace")
+
+    (deployments.directory / "answers.json").write_text(
+        json.dumps(
+            {
+                "native": {"answers": native, "accepted": native_accepted},
+                "package": {"answers": answers, "accepted": accepted},
+            },
+            default=sorted,
+            indent=1,
+        )
+    )
+    assert SERVED in log
+    _assert_close(native, answers)
+    # The package's drafter proposed drafts its verifications accepted.
+    assert accepted > 0, (accepted, native_accepted)
+
+
+class Traffic:
+    """A closed loop of greedy requests, one per prompt, that records every
+    answer and every failure as it happens.
+    """  # noqa: D205
+
+    def __init__(self, base_url: str, prompts: tuple[str, ...]) -> None:
+        self.base_url = base_url
+        self.failures: list[str] = []
+        self.answers: dict[str, list[list[tuple[str, set[str]]]]] = {
+            prompt: [] for prompt in prompts
+        }
+        self.completed = 0
+        self._progress = threading.Condition()
+        self._stop = threading.Event()
+        self._threads = [
+            threading.Thread(target=self._loop, args=(prompt,), daemon=True)
+            for prompt in prompts
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def served(self, count: int) -> None:
+        """Wait until the loop completed `count` requests, or one failed."""
+        with self._progress:
+            self._progress.wait_for(
+                lambda: self.completed >= count or bool(self.failures)
+            )
+
+    def _loop(self, prompt: str) -> None:
+        while not self._stop.is_set():
+            try:
+                answer = chat.complete(
+                    self.base_url,
+                    chat.body(
+                        SERVED_MODEL,
+                        prompt,
+                        MAX_TOKENS,
+                        **chat.GREEDY,
+                        **chat.NO_THINKING,
+                        logprobs=True,
+                        top_logprobs=5,
+                    ),
+                )
+            except httpx.HTTPError as error:
+                with self._progress:
+                    self.failures.append(f"{prompt!r}: {error!r}")
+                    self._progress.notify_all()
+                return
+            with self._progress:
+                self.answers[prompt].append(chat.ranked_tokens(answer))
+                self.completed += 1
+                self._progress.notify_all()
+
+    def stop(self) -> None:
+        """End the loop once every request in flight answered."""
+        self._stop.set()
+        for thread in self._threads:
+            thread.join()
+
+
+def test_a_trapped_hybrid_package_is_loaded_again_and_its_requests_go_on(
+    deployments: Deployments, repository: Path
+):
+    name = "package-trap"
+    trapping = repository / "tests" / "deployments" / "qwen36-trap" / "src"
+    options = merged(OPTIONS, {"update_config": {"trial": "15s"}})
+    # Eight prompts, so that decode batches of eight rows run.
+    prompts = PROMPTS[:2] + tuple(
+        f"Give one fact about the number {number}." for number in range(6)
+    )
+
+    with deployments.serve(
+        options,
+        name=name,
+        dependencies=_dependencies(repository, "qwen36"),
+        main=MAIN,
+    ) as server:
+        traffic = Traffic(server.base_url, prompts)
+        try:
+            traffic.served(len(prompts))
+            before = traffic.completed
+            # The next package: the same crate, its `main` the trapping
+            # model's.
+            main = deployments.directory / name / "src" / "main.rs"
+            main.write_text((trapping / "main.rs").read_text())
+            record = admin.revision(admin.change(server, {}))
+            traffic.served(traffic.completed + len(prompts))
+        finally:
+            traffic.stop()
+        log = Path(server.log_path).read_text(errors="replace")
+
+    assert not traffic.failures, traffic.failures
+    assert record["effect"] == "generation", record
+    assert traffic.completed > before + len(prompts)
+    # Every answer of a prompt, before, across and after the switch, is the
+    # first one's greedy answer up to the near-tie rule: the batches a closed
+    # loop forms differ in rows, and decode buckets of other rows reduce in
+    # another order.
+    for prompt, answers in traffic.answers.items():
+        for index, answer in enumerate(answers[1:], start=1):
+            chat.assert_logprobs_close(
+                answers[0], answer, f"{prompt!r} {index}"
+            )
+    assert log.count(RELOADED) >= 1, log.count(RELOADED)
+
+
+def _split() -> dict[str, Any]:
+    """Two replicas of one GPU each: a prefill replica on the first GPU and
+    a decode replica on the second.
+    """  # noqa: D205
+    layout = client.layout(
+        [
+            {
+                "id": "model-0",
+                "ranks": ["cuda:0"],
+                "queue_depth": 2,
+                "blocks": {"model": {}},
+            },
+            {
+                "id": "model-1",
+                "ranks": ["cuda:1"],
+                "queue_depth": 2,
+                "blocks": {"model": {}},
+            },
+        ],
+    )
+    return merged(
+        layout,
+        {
+            "data_parallel_size": 2,
+            "replicas": {"0": {"role": "prefill"}, "1": {"role": "decode"}},
+        },
+    )
+
+
+def _failed_imports(server: Server, requests: int) -> float:
+    """The imports the decode replica answered as failed, once a report counts
+    at least `requests` imports and states nothing running or waiting.
+    """  # noqa: D205
+
+    def reported() -> bool:
+        imported = admin.counter(server, IMPORTS) + admin.counter(
+            server, FAILED_IMPORTS
+        )
+        busy = sum(
+            sample.value
+            for name in (
+                "uniserve_scheduler_running_requests",
+                "uniserve_scheduler_waiting_requests",
+            )
+            for sample in admin.gauge(server, name)
+        )
+        return imported >= requests and busy == 0
+
+    server.wait_until(
+        reported, REPORTED_S, "the requests' imports were not reported"
+    )
+    return admin.counter(server, FAILED_IMPORTS)
+
+
+@pytest.mark.gpus(2)
+def test_a_hybrid_package_is_handed_off_without_computing_its_prompt(
+    deployments: Deployments, repository: Path
+):
+    prompts = PROMPTS[2:]
+    dependencies = _dependencies(repository, "qwen36")
+    with deployments.serve(
+        OPTIONS,
+        name="package-undivided",
+        dependencies=dependencies,
+        main=MAIN,
+    ) as server:
+        reference = _ranked(server.base_url, prompts)
+
+    with deployments.serve(
+        merged(OPTIONS, _split()),
+        name="package-split",
+        calibration=deployments.calibration(),
+        dependencies=dependencies,
+        main=MAIN,
+    ) as server:
+        decoded = _ranked(server.base_url, prompts)
+        failed = _failed_imports(server, len(prompts))
+        # The decode replica's admissions: the prompt tokens each queried,
+        # all but its last, and those its import held.
+        queried = admin.counter(
+            server, "uniserve_prefix_cache_queried_tokens_total", replica="1"
+        )
+        held = admin.counter(
+            server, "uniserve_prefix_cache_hit_tokens_total", replica="1"
+        )
+
+    (deployments.directory / "handoff.json").write_text(
+        json.dumps(
+            {
+                "undivided": reference,
+                "split": decoded,
+                "failed_imports": failed,
+                "queried_tokens": queried,
+                "held_tokens": held,
+            },
+            default=sorted,
+            indent=1,
+        )
+    )
+    assert failed == 0
+    _assert_close(reference, decoded)
+    # Each request computed on the decode replica only the tokens past its
+    # prompt's last block boundary, fewer than a block, and its first token.
+    computed = queried - held
+    assert held > 0
+    assert computed < BLOCK * len(prompts), (queried, held)
