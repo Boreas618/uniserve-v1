@@ -354,9 +354,13 @@ async fn measure(
     )?;
 
     // One client, an unbounded pool: the only client-side limit on requests in
-    // flight is the load's max_concurrency.
+    // flight is the load's max_concurrency. An idle connection is dropped after
+    // 2 s, before the servers measured close theirs (uvicorn's keep-alive of 5 s
+    // in vLLM and SGLang): a request sent on a connection the server is closing
+    // meets a reset that no server caused.
     let client = reqwest::Client::builder()
         .pool_max_idle_per_host(usize::MAX)
+        .pool_idle_timeout(Duration::from_secs(2))
         .build()?;
     let clock = Clock::new();
     let (warmup_records, priming_records, measured_records) = {
