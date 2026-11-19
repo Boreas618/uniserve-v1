@@ -1312,12 +1312,15 @@ impl Host for TensorHost {
     fn module(&mut self, message: &[u8]) -> Result<u32, String> {
         let module = super::compute::module(message)?;
         // A kernel asks for its module at every launch; one handle per key keeps the list to the
-        // modules the package compiles.
+        // modules the package compiles. The module answered now replaces the one held: an
+        // instance that ran a meta forward (a profile run) holds a module of no image, which a
+        // launching context then answers with the one its generation loaded.
         if let Some(held) = self
             .modules
             .iter()
             .position(|held| held.key() == module.key())
         {
+            self.modules[held] = module;
             return Ok(held as u32);
         }
         self.modules.push(module);

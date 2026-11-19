@@ -2228,6 +2228,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "deployment-qwen3-chunked-norm"
+version = "2.0.0"
+dependencies = [
+ "chunked-rms-norm",
+ "qwen3",
+ "uniserve",
+]
+
+[[package]]
 name = "deployment-qwen3-trap"
 version = "2.0.0"
 dependencies = [
