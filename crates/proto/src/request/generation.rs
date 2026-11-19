@@ -564,7 +564,7 @@ impl GenerationRequest {
             validate_image_encoders(&image.encoders, image.num_positions)?;
             // A feature-injected image is a block of a context prefill whose
             // later tokens follow it in the same call, so its cache length must
-            // be known when the call is planned.
+            // be known when the call is prepared.
             if image.injects_features()
                 && image
                     .encoders

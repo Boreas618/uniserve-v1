@@ -35,15 +35,15 @@
 //! ## The shadow region's bound
 //!
 //! A paired forward computes every call of a function an update changes twice: the candidate
-//! into twins carved from the runner's shadow region (`ops::comparison`), the reference into the
+//! into shadow outputs carved from the runner's shadow region (`ops::comparison`), the reference into the
 //! real tensors. Each call is compared as soon as both sides ran it: its pairs are copied to
 //! page-locked host memory right behind the reference, before any later launch writes over the
 //! real tensors, and compared there (`Graphs::compare`). The region therefore holds one call's
-//! twins at a time: the tensors the call writes (`ops::Args::written`), each from an
+//! shadow outputs at a time: the tensors the call writes (`ops::Args::written`), each from an
 //! `ops::allocator::ALIGNMENT` boundary.
 //!
 //! The figure is the profile run's: each call of a recorded launch table states the bytes its
-//! twins take (`ops::call`, `ops::Context::record_launches`), the request
+//! shadow outputs take (`ops::call`, `ops::Context::record_launches`), the request
 //! slots' state a commit writes and the outputs a speculating runner keeps included, and
 //! `Graphs::shadow_peak` takes the largest over every profiled forward. A paired forward
 //! computes over other pages than the profiled one: its cache writes write the scratch page
@@ -91,9 +91,9 @@ use storage::{Item, Quota, Scope};
 use crate::parallel::HostGroup;
 use crate::worker::{Error, Result};
 
-/// `bytes` as a device pool maps them: whole allocation granules of `granularity` bytes, and
-/// at least one, since a mapping of no bytes still takes a granule.
-pub(crate) fn granules(bytes: u64, granularity: u64) -> u64 {
+/// `bytes` as a device pool maps them: multiples of the allocation granularity `granularity`, and
+/// at least one, since a mapping of no bytes still takes one allocation granularity.
+pub(crate) fn allocation_bytes(bytes: u64, granularity: u64) -> u64 {
     bytes.max(1).next_multiple_of(granularity.max(1))
 }
 
@@ -262,7 +262,7 @@ pub(crate) fn held_elsewhere(quota: &Quota, epoch: u64) -> u64 {
 /// `shadows` are the runners' shadow regions (the module documentation states their bound),
 /// zero for a runner that is never shadowed; `snapshots` is the bytes of the state snapshots
 /// a model with recurrent state copies units through, zero without one. Every mapping takes
-/// whole granules of `granularity` bytes.
+/// multiples of the allocation granularity `granularity`.
 pub(crate) fn pool_bytes(
     granularity: u64,
     regions: &[u64],
@@ -271,14 +271,14 @@ pub(crate) fn pool_bytes(
 ) -> (u64, u64) {
     let graph = regions
         .iter()
-        .map(|bytes| granules(*bytes, granularity))
+        .map(|bytes| allocation_bytes(*bytes, granularity))
         .sum();
 
     let scratch = shadows
         .iter()
         .chain(std::iter::once(&snapshots))
         .filter(|bytes| **bytes > 0)
-        .map(|bytes| granules(*bytes, granularity))
+        .map(|bytes| allocation_bytes(*bytes, granularity))
         .sum();
 
     (graph, scratch)
@@ -516,7 +516,7 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     /// The allocation granularity of the devices the tests divide.
-    const GRANULE: u64 = 2 * MIB;
+    const GRANULARITY: u64 = 2 * MIB;
 
     fn scope(rank: u32) -> Scope {
         Scope {
@@ -600,24 +600,27 @@ mod tests {
     }
 
     #[test]
-    fn a_pool_maps_every_region_in_whole_granules() {
-        // Two runners' regions, of one byte past a granule and of three granules exactly; one
-        // runner is shadowed, and the model keeps half a granule of state snapshots.
+    fn a_pool_maps_every_region_in_multiples_of_the_granularity() {
+        // Two runners' regions, of one byte past one allocation granularity and of three times the allocation granularity exactly; one
+        // runner is shadowed, and the model keeps half an allocation granularity of state snapshots.
         let (graph, scratch) = pool_bytes(
-            GRANULE,
-            &[GRANULE + 1, 3 * GRANULE],
-            &[GRANULE / 4, 0],
-            GRANULE / 2,
+            GRANULARITY,
+            &[GRANULARITY + 1, 3 * GRANULARITY],
+            &[GRANULARITY / 4, 0],
+            GRANULARITY / 2,
         );
 
-        assert_eq!(graph, 2 * GRANULE + 3 * GRANULE);
+        assert_eq!(graph, 2 * GRANULARITY + 3 * GRANULARITY);
         // The shadow region and the snapshots are one mapping each; the runner that is never
         // shadowed maps nothing.
-        assert_eq!(scratch, 2 * GRANULE);
+        assert_eq!(scratch, 2 * GRANULARITY);
 
         // A rank whose model keeps no state and whose runners are never shadowed maps no
         // scratch.
-        assert_eq!(pool_bytes(GRANULE, &[GRANULE], &[0], 0), (GRANULE, 0));
+        assert_eq!(
+            pool_bytes(GRANULARITY, &[GRANULARITY], &[0], 0),
+            (GRANULARITY, 0)
+        );
     }
 
     /// Once warm, a process is reserved beside what its GPU's quota holds: the excess is what the
@@ -683,7 +686,7 @@ mod tests {
 
         // The second epoch's regions come out of that, never out of the whole limit: its
         // weights are reserved already, so it takes its pools and gives the cache the rest.
-        let (graph, scratch) = pool_bytes(GRANULE, &[4 * GIB], &[GIB], 0);
+        let (graph, scratch) = pool_bytes(GRANULARITY, &[4 * GIB], &[GIB], 0);
         let rest = remainder(
             unreserved,
             &[

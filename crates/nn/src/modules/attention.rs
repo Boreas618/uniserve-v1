@@ -115,7 +115,7 @@ pub struct AttentionConfig {
     /// An inclusive history window, which only the causal mask reads.
     pub window: Option<u32>,
     /// The longest key reduction the deployment serves. A dense forward's key bound stays
-    /// under it; a paged forward states it in its descriptor, so a deployment that serves
+    /// under it; a paged forward states it in its kernel's key, so a deployment that serves
     /// longer sequences loads another module.
     pub max_kv_len: u32,
     /// The Ulysses sequence split the attention exchanges its rows over, and this rank's place

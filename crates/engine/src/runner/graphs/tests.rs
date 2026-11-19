@@ -17,7 +17,7 @@ use tensor::{DType, Device, Tensor};
 
 use storage::runtime::GroupId;
 
-use super::{Graphs, Plan, Prepared};
+use super::{Graphs, Prepared};
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
 use crate::runner::{Forward, Runner};
@@ -290,23 +290,23 @@ pub(crate) fn warm(runner: &dyn Runner, bucket: &Bucket) -> Result<()> {
 /// What the worker's capture thread does for `runner`'s buckets of generation `kernels` beside
 /// `serving` (`None` at warm-up): each is examined over a capture instance of the runner's
 /// forward, captured when it needs it, and installed in the runner's graphs. Returns each
-/// bucket's plan.
+/// bucket's examination: whether it was captured, and whether a rehearsal preceded the capture.
 fn captured_beside(
     runner: &TinyRunner,
     buckets: &[Bucket],
     serving: Option<&Generation>,
     kernels: &Arc<Generation>,
-) -> Vec<Plan> {
+) -> Vec<(bool, bool)> {
     let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
 
-    let mut plans = Vec::new();
+    let mut examined = Vec::new();
     for bucket in buckets {
         let held = serving.and_then(|_| runner.graphs.launch_table(bucket));
-        let plan = instance
+        let (capture, rehearse) = instance
             .graphs()
             .examine(&*instance, bucket, held.as_deref(), serving, kernels)
             .unwrap();
-        let graph = plan.capture.then(|| {
+        let graph = capture.then(|| {
             instance
                 .graphs()
                 .capture(&*instance, bucket, kernels)
@@ -317,9 +317,9 @@ fn captured_beside(
             .graphs
             .install(bucket, kernels.number(), graph)
             .unwrap();
-        plans.push(plan);
+        examined.push((capture, rehearse));
     }
-    plans
+    examined
 }
 
 /// A runner serving generation 1 with both buckets captured, and that generation.
@@ -338,15 +338,15 @@ fn captured() -> (TinyRunner, Arc<Generation>) {
 
 /// Prepares `next` on `runner` and captures each of its buckets beside the serving graphs, the
 /// way a worker and its capture thread do; returns the buckets in the order they were examined
-/// and each one's plan.
+/// and each one's examination.
 fn prepared(
     runner: &TinyRunner,
     serving: &Generation,
     next: &Arc<Generation>,
-) -> (Vec<Bucket>, Vec<Plan>) {
+) -> (Vec<Bucket>, Vec<(bool, bool)>) {
     let buckets = runner.graphs.prepare(runner, Arc::clone(next)).unwrap();
-    let plans = captured_beside(runner, &buckets, Some(serving), next);
-    (buckets, plans)
+    let examined = captured_beside(runner, &buckets, Some(serving), next);
+    (buckets, examined)
 }
 
 /// The generation of the graph a step of `bucket` stamped with kernel generation `stamp`
@@ -507,9 +507,9 @@ impl Runner for Writes {
 }
 
 #[test]
-fn a_forward_s_shadow_region_holds_its_largest_call_s_twins() {
+fn a_forward_s_shadow_region_holds_its_largest_call_s_shadow_outputs() {
     // Four rows' fill writes 8192 bytes and each of their normalizations 512: the region holds
-    // the fill's twin, in the bucket of four rows, not everything the forward writes.
+    // the fill's shadow output, in the bucket of four rows, not everything the forward writes.
     let writes = Writes::new(2);
     writes.graphs.profile_run(&writes).unwrap();
     assert_eq!(writes.graphs.shadow_peak(0), 8192);
@@ -671,9 +671,13 @@ fn a_changed_kernel_is_captured_again_beside_the_serving_graph_and_rehearsed_fir
 
     // Both buckets launch the normalization, whose kernel is another: each is captured again,
     // and rehearsed first, since the new kernel is a native entry nothing has used.
-    let (buckets, plans) = prepared(&runner, &serving, &next);
+    let (buckets, examined) = prepared(&runner, &serving, &next);
     assert_eq!(buckets.len(), 2);
-    assert!(plans.iter().all(|plan| plan.capture && plan.rehearse));
+    assert!(
+        examined
+            .iter()
+            .all(|&(capture, rehearse)| capture && rehearse)
+    );
 
     // The serving generation serves whole until the switch, and the replaced graphs stay
     // beside the new ones until the commit.
@@ -699,8 +703,12 @@ fn a_generation_that_changes_no_launched_kernel_keeps_every_graph() {
             .with_modules([(unlaunched, unlaunched_kernel())]),
     );
 
-    let (_, plans) = prepared(&runner, &serving, &next);
-    assert!(plans.iter().all(|plan| !plan.capture && !plan.rehearse));
+    let (_, examined) = prepared(&runner, &serving, &next);
+    assert!(
+        examined
+            .iter()
+            .all(|&(capture, rehearse)| !capture && !rehearse)
+    );
     runner.graphs.switch(2).unwrap();
     assert_eq!(runner.graphs.generation(), 2);
 
@@ -723,8 +731,12 @@ fn a_changed_launch_table_is_captured_again() {
     // The forward itself launches differently for the new generation, under the same kernels:
     // its native kernels run at shapes no serving graph ran, so the bucket is rehearsed first.
     runner.model.deep.store(true, Ordering::Relaxed);
-    let (_, plans) = prepared(&runner, &serving, &next);
-    assert!(plans.iter().all(|plan| plan.capture && plan.rehearse));
+    let (_, examined) = prepared(&runner, &serving, &next);
+    assert!(
+        examined
+            .iter()
+            .all(|&(capture, rehearse)| capture && rehearse)
+    );
 
     // The serving graph is untouched until the switch, and the new one serves after it.
     let before = runner.graphs.launch_table(&bucket).unwrap();

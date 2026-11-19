@@ -8,7 +8,7 @@
  * video's clip to RGB24, and inspect an encoded file. Rust declares only these
  * functions, so the crate follows FFmpeg's ABI without mirroring its structs.
  *
- * The encode contract:
+ * What the encoder guarantees:
  *
  * - Each encoder is the one its `UsvEncoder` names, opened from the encoder's
  *   own option defaults (`avcodec_alloc_context3` with the encoder applies
@@ -1161,10 +1161,10 @@ int usv_mux_append(UsvMuxer *muxer, const uint8_t *unit, size_t size,
     }
     /* Every unit of one request is encoded at the request's resolution; a unit of
      * another raster would either misalign the rows or change the stream's
-     * geometry mid-container, so it fails the request here. */
-    AVCodecParameters *geometry = input->streams[index]->codecpar;
-    int width = geometry->width;
-    int height = geometry->height;
+     * resolution mid-container, so it fails the request here. */
+    AVCodecParameters *parameters = input->streams[index]->codecpar;
+    int width = parameters->width;
+    int height = parameters->height;
     int expected_width = muxer->video->codecpar->width;
     int expected_height = muxer->video->codecpar->height;
     if (width != expected_width || height != expected_height) {

@@ -14,7 +14,7 @@ selects no key block, reads no metadata of the next head and writes no
 normalizer row past the query rows. The change is owed upstream; until
 FastVideo carries it, the patch is this source's.
 
-The kernel reads the geometry, the strides and the selection from the call, so
+The kernel reads the shape, the strides and the selection from the call, so
 the constants decide only what a compilation cannot vary: the sparse block
 (``block``, 64 or 128), a compile-time constant of the kernel (`VSA_BLK128`).
 

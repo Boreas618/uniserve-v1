@@ -941,23 +941,23 @@ impl TensorHost {
                     Read(x),
                     Read(weight),
                     Read(bias),
-                    Text(geometry),
+                    Text(config),
                     Integer(groups),
                     Integer(precision),
                     Output,
                 ],
             ) => (|| {
-                let axes = geometry
+                let axes = config
                     .split(';')
                     .map(|axes| {
                         let values = extents(key, axes)?;
                         <[usize; 3]>::try_from(values)
                             .map(|values| values.map(|value| value as u32))
-                            .map_err(|_| format!("{key}: geometry {geometry}"))
+                            .map_err(|_| format!("{key}: convolution config {config}"))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let &[stride, padding, dilation] = axes.as_slice() else {
-                    return Err(format!("{key}: geometry {geometry}"));
+                    return Err(format!("{key}: convolution config {config}"));
                 };
                 let bias = match *bias {
                     0 => None,

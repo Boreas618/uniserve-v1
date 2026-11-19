@@ -185,12 +185,12 @@ mod tests {
             [RootFile::Config, RootFile::ModularIndex]
         );
 
-        let twin = Family {
-            id: "twin",
+        let duplicate = Family {
+            id: "duplicate",
             ..VIDEO
         };
         assert_eq!(
-            Registry::new([CHAT, VIDEO, twin]).unwrap_err(),
+            Registry::new([CHAT, VIDEO, duplicate]).unwrap_err(),
             RegistryError("VideoModularPipeline")
         );
     }

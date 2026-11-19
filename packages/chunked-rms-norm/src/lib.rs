@@ -22,13 +22,13 @@ const SOURCE: Source = Source::Triton {
 };
 
 /// `add_rms_norm`, one program a row, the row traversed in chunks.
-pub struct Chunked {
+pub struct ChunkedAddRmsNorm {
     /// The elements one program holds of a row at a time: a power of two, as a Triton block's
     /// extent is.
     pub chunk: usize,
 }
 
-/// Registers [`Chunked`] for every call of `add_rms_norm`, traversing a row in chunks of `chunk`
+/// Registers [`ChunkedAddRmsNorm`] for every call of `add_rms_norm`, traversing a row in chunks of `chunk`
 /// elements.
 ///
 /// # Panics
@@ -39,7 +39,7 @@ pub fn register(chunk: usize) {
         chunk.is_power_of_two(),
         "add_rms_norm traverses a row in chunks of a power of two elements, not {chunk}"
     );
-    register::kernel::<AddRmsNorm>("", Chunked { chunk });
+    register::kernel::<AddRmsNorm>("", ChunkedAddRmsNorm { chunk });
 }
 
 /// Triton's name of a pointer to elements of `dtype`. Every operand is a tensor the base
@@ -62,7 +62,7 @@ fn pointer(dtype: DType) -> Result<Value> {
     })
 }
 
-impl Kernel<AddRmsNorm> for Chunked {
+impl Kernel<AddRmsNorm> for ChunkedAddRmsNorm {
     fn launch(&self, arguments: AddRmsNormArgs<'_>) -> Result<()> {
         let AddRmsNormArgs {
             x,

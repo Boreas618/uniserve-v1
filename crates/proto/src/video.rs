@@ -29,7 +29,7 @@ pub use scheduling::processing::video::{
 };
 pub use wire::ConditionsError;
 
-/// One condition of a video request, as its model planned it.
+/// One condition of a video request, as its model prepared it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Condition {
     /// Keyframe anchor or reference.

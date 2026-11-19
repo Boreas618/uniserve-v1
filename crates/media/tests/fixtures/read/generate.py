@@ -13,7 +13,7 @@
 This is a code generator, not a test: it writes small condition media (PNG,
 JPEG with an EXIF orientation, WAV tracks, two tiny H.264 reference videos) and
 the outputs the readers must produce, computed by the libraries whose
-contracts the readers implement:
+behaviour the readers implement:
 
 - images: Pillow's decode with its EXIF orientation applied
   (`ImageOps.exif_transpose`), RGB conversion, LANCZOS resize and crop;

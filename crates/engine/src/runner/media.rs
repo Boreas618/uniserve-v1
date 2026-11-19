@@ -1314,7 +1314,7 @@ fn condition_bytes<'a>(
 /// bytes of each product a read writes, as [`extents`] states them. `sources` are the request's
 /// condition media, in condition order.
 ///
-/// `crates/media` decodes the bytes into RGB frames and stereo PCM at their planned extents;
+/// `crates/media` decodes the bytes into RGB frames and stereo PCM at their prepared extents;
 /// the model's format then lays them out. A reference video's frames past its encoded prefix are
 /// the vision tower's alone, which is why the reader hands them back.
 fn read_conditions(

@@ -510,7 +510,7 @@ const TOKEN_SAMPLING_CONTROLS: &[&str] = &[
     "ignore_eos",
 ];
 
-/// Image geometry, denoising, guidance and output count.
+/// Image resolution, denoising, guidance and output count.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Image {

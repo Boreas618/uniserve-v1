@@ -19,3 +19,6 @@ A documented option, metric, wire or API name that changed is listed here beside
 | `service::Handed` | `service::SocketHandoff` | the service library's API |
 | `platform::Budget::book` | `platform::Budget::reserve` | the platform library's API |
 | `storage::protocol::ANSWER` | `storage::protocol::RESPONSE` | the Storage Server protocol's API (how long another host's server may take to respond) |
+| `uniserve::ops::Conv3dArgs::geometry` | `uniserve::ops::Conv3dArgs::config` | the interface crate's `conv3d` operator (`crates/uniserve/src/ops/functional.rs`) |
+| `chunked_rms_norm::Chunked` | `chunked_rms_norm::ChunkedAddRmsNorm` | the kernel package `packages/chunked-rms-norm` |
+| `engine::runner::graphs::Plan` | `Graphs::examine` returns `(capture, rehearse)` | the engine's API |

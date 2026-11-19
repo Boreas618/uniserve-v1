@@ -1,6 +1,6 @@
 //! The condition readers' refusals of transforms and products the media
 //! cannot satisfy. They read media made here (a PNG, a PCM WAV and an MP4 this
-//! crate encodes); the readers' agreement with the libraries whose contracts
+//! crate encodes); the readers' agreement with the libraries whose behaviour
 //! they implement is tested against checked-in fixtures in `tests/read.rs`.
 
 use std::io::Write as _;

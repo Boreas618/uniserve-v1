@@ -6,7 +6,7 @@ combine). trtllm-gen's kernels ship as cubins plus a generated header carrying
 their table (the `trtllm-gen-fmha` and `trtllm-gen-bmm` pins of
 :mod:`uniserve_compile.fetch`). A package compiles the launch code it
 needs with its own C entry into ``module.so``, and a package launching
-trtllm-gen kernels publishes the cubins its descriptor can select beside the
+trtllm-gen kernels publishes the cubins its constants can select beside the
 module, under :data:`CUBINS`, and reads them through the cubin loader of the
 kernel packages' shared sources (``uniserve_trtllm/cubins.h`` of
 ``uniserve_kernels``), from the directory the loader hands its load entry.
@@ -110,7 +110,7 @@ FLASHINFER_TYPES: Mapping[str, cuda.Definition] = {
 #: The batched-GEMM library's FlashInfer export: its kernels are loaded from
 #: cubins through ``getCubin`` rather than linked in. The library's
 #: `KernelParamsSetup` -- the function that turns an options record into the
-#: pointers and launch geometry a cubin takes -- is inside
+#: pointers and launch shape a cubin takes -- is inside
 #: ``#ifdef TLLM_ENABLE_CUDA``, so a build that leaves that macro off sees an
 #: empty namespace and fails on the runner's own call into it.
 BATCHED_GEMM: Mapping[str, cuda.Definition] = {
@@ -229,7 +229,7 @@ def build(
 
     The entry unit ``unit`` is the source's file that defines its C entry. Every unit reads the
     launch code's definitions and ``definitions``; the entry unit also reads
-    ``entry_definitions``, the descriptor's values it is compiled for. The
+    ``entry_definitions``, the constants it is compiled for. The
     include path is what every native compile gets (:func:`cuda.includes`:
     the kernel library's directory, which holds the generated ABI headers
     and the shared C++ sources), ``includes`` (a staged library's headers)
@@ -728,8 +728,8 @@ def artifact_includes(artifact: pathlib.Path) -> list[pathlib.Path]:
     return [artifact / "filtered/include", artifact, artifact / "include"]
 
 
-def geometry(fields: dict[str, Any]) -> dict[str, cuda.Definition]:
-    """The descriptor's own values, as the entry's compile-time definitions."""
+def shape_definitions(fields: dict[str, Any]) -> dict[str, cuda.Definition]:
+    """The module's constants, as the entry's compile-time definitions."""
     rows, columns = fields["tile"]
     cluster_m, cluster_n = fields["cluster"]
     return {
@@ -750,7 +750,7 @@ def build_routed_gemm(
     selected: Mapping[str, Any],
     entry_definitions: Mapping[str, cuda.Definition] | None = None,
 ) -> None:
-    """Compiles one descriptor of a routed NVFP4 batched-GEMM package.
+    """Compiles one module of a routed NVFP4 batched-GEMM package.
 
     This is the package's whole compilation: it writes ``module.so`` with its
     cubins into the request's output directory.
@@ -760,11 +760,11 @@ def build_routed_gemm(
     1. stage the `trtllm-gen-bmm` library's headers (:func:`headers`: its
        table and export headers), each verified against the pin;
     2. select the kernels (:func:`select`) by the options ``selected``
-       states and the descriptor's MMA tile and
+       states and the constants' MMA tile and
        cluster, on the target's architecture families;
     3. publish the selected cubins under :data:`CUBINS` (:func:`publish`) and
        write a filtered table into the compile's include path, so the
-       runner's configuration list is exactly this descriptor's tactics: a
+       runner's configuration list is exactly this module's tactics: a
        cubin that is not published cannot be selected;
     4. compile the entry unit and :data:`ROUTED_GEMM` and link ``module.so``
        (:func:`build`).
@@ -788,7 +788,7 @@ def build_routed_gemm(
             name: resolve(value, enums)
             for name, value in selected.items()
         }
-        # The MMA tile and the cluster are the descriptor's own.
+        # The MMA tile and the cluster are the module's constants.
         rows, columns = request.field("tile")
         cluster_m, cluster_n = request.field("cluster")
         options.update(
@@ -802,7 +802,7 @@ def build_routed_gemm(
         )
         publish(request, library, kernels, scratch)
 
-        # The compile reads a table of this descriptor's tactics and nothing
+        # The compile reads a table of this module's tactics and nothing
         # else. The staged files are links into the cache of pins, which every
         # other build shares and which is content-addressed by the library's
         # own hash, so a write through them would corrupt it. The filtered
@@ -820,7 +820,7 @@ def build_routed_gemm(
             unit,
             includes=artifact_includes(scratch),
             entry_definitions={
-                **geometry(request.fields),
+                **shape_definitions(request.fields),
                 **(entry_definitions or {}),
             },
         )

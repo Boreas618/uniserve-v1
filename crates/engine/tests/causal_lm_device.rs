@@ -485,10 +485,10 @@ impl Bench {
         let capture = runner.capturer(runner.graphs().beside()?)?;
         let rehearsal = runner.capturer(runner.graphs().rehearsal()?)?;
         for bucket in runner.buckets() {
-            let plan = capture
+            let (_, rehearse) = capture
                 .graphs()
                 .examine(&*capture, &bucket, None, None, &serving)?;
-            if plan.rehearse {
+            if rehearse {
                 rehearsal
                     .graphs()
                     .rehearse(&*rehearsal, &bucket, &serving)?;
@@ -584,10 +584,10 @@ impl Bench {
         let capture = self.runner.reshaped_capturer(graphs.beside()?)?;
         let rehearsal = self.runner.reshaped_capturer(graphs.rehearsal()?)?;
         for bucket in capture.buckets() {
-            let plan = capture
+            let (_, rehearse) = capture
                 .graphs()
                 .examine(&*capture, &bucket, None, None, &next)?;
-            if plan.rehearse {
+            if rehearse {
                 rehearsal.graphs().rehearse(&*rehearsal, &bucket, &next)?;
             }
             let graph = capture.graphs().capture(&*capture, &bucket, &next)?;

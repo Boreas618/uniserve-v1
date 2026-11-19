@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The entry of a routed, block-scaled NVFP4 product of trtllm-gen's batched-GEMM library: the
-// operator's call, checked against the geometry the module was compiled for, passed to the
+// operator's call, checked against the shape the module was compiled for, passed to the
 // library's runner.
 //
 // What the entry owns: the checks that turn a misplaced operand into a message (the compiled
-// geometry, the operand dtypes, the scratch floor), the per-call tactic choice, and the device word
+// shape, the operand dtypes, the scratch floor), the per-call tactic choice, and the device word
 // the GEMM bounds its M by -- the padded route count. What it does not own: any arithmetic. The
-// product is the library's, and everything the call states is either its geometry or an operand.
+// product is the library's, and everything the call states is either its shape or an operand.
 //
 // The routed products (`gather_gemm_nvfp4`'s first matrix, `route_gemm_nvfp4`'s second) differ
 // only in their runner, the rows the runner sizes its tactics by, what the call's counts must
@@ -16,7 +16,7 @@
 // `Product` (`using Runner`, `runner()`, `rows(call)`, `counts(call)`, `run(...)`) and defines its
 // C entry as `uniserve::trtllm::routed::entry<Product>(call, stream)`.
 //
-// The build states the geometry as definitions (`uniserve_compile.trtllm.geometry`).
+// The build states the shape as definitions (`uniserve_compile.trtllm.shape_definitions`).
 
 #pragma once
 
@@ -34,7 +34,7 @@
 #include <uniserve_trtllm/cubins.h>
 
 #ifndef UNISERVE_HIDDEN
-#error "UNISERVE_HIDDEN is not defined; the build states the descriptor's geometry"
+#error "UNISERVE_HIDDEN is not defined; the build states the module's shape"
 #endif
 #ifndef UNISERVE_INTERMEDIATE
 #error "UNISERVE_INTERMEDIATE is not defined"
@@ -67,7 +67,7 @@ constexpr int32_t kHidden = UNISERVE_HIDDEN;
 constexpr int32_t kIntermediate = UNISERVE_INTERMEDIATE;
 constexpr int32_t kExperts = UNISERVE_EXPERTS;
 constexpr int32_t kTop = UNISERVE_TOP;
-// The MMA tactic the module's cubins were selected for: the descriptor's tile and cluster.
+// The MMA tactic the module's cubins were selected for: the module's constant tile and cluster.
 constexpr int32_t kTileTokens = UNISERVE_TILE_TOKENS;
 constexpr int32_t kTileColumns = UNISERVE_TILE_COLUMNS;
 constexpr int32_t kClusterRows = UNISERVE_CLUSTER_ROWS;
@@ -75,7 +75,7 @@ constexpr int32_t kClusterColumns = UNISERVE_CLUSTER_COLUMNS;
 
 // The weights' block scales: the module serves the library's variants whose *weight* scales are
 // the plain `[experts, rows, columns/16]` table. The 8x4-tiled variants are a different shard
-// layout and a different descriptor, and a module built for one may not read the other.
+// layout and other constants, and a module built for one may not read the other.
 constexpr batchedGemm::gemm::MatrixLayout kWeightLayout = batchedGemm::gemm::MatrixLayout::MajorK;
 
 // The problem a call states, as the runner takes it.
@@ -94,7 +94,7 @@ int refuse(Call* call, char const* message) {
   return 1;
 }
 
-// Whether the call's geometry is the one the module was compiled for, and its counts are what the
+// Whether the call's shape is the one the module was compiled for, and its counts are what the
 // product needs. The tactic is compiled in: the tiles, the cluster, the operand types and the
 // epilogue belong to the cubins the module published, so a call of another shape would be read by
 // a kernel addressing rows and columns it does not have.
@@ -110,9 +110,9 @@ bool compiled_for(Call const* call) {
   return Product::counts(call);
 }
 
-// The message for a refused geometry.
+// The message for a refused shape.
 template <typename Call>
-int refuse_geometry(Call* call) {
+int refuse_shape(Call* call) {
   char message[512];
   std::snprintf(message, sizeof(message),
                 "this module is compiled for hidden %d, intermediate %d, experts %d, top up to %d "
@@ -134,9 +134,9 @@ int launch(Call* call, void* stream) {
     return refuse(call, "the product's output is compiled as bf16 and this module is the bf16 one");
   }
   if (!compiled_for<Product>(call)) {
-    return refuse_geometry(call);
+    return refuse_shape(call);
   }
-  // The tile and cluster the descriptor states are the ones the published cubins carry; a call of
+  // The tile and cluster the module's constants state are the ones the published cubins carry; a call of
   // another tactic belongs to another module, and this is the refusal that says so rather than a
   // launch into a shape mismatch.
   if (call->tile_m != kTileTokens || call->tile_n != kTileColumns ||

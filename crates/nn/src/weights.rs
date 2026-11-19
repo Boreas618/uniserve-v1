@@ -73,7 +73,7 @@ impl WeightLayout {
     pub const NVFP4_VALUES: Self = Self("nvfp4_values");
 
     /// The same values with their rows in [`ValueLayout::Shuffled`], an arrangement a product's
-    /// descriptor declares.
+    /// kernel declares.
     ///
     /// [`ValueLayout::Shuffled`]: ops::fp4::ValueLayout::Shuffled
     pub const NVFP4_VALUES_SHUFFLED: Self = Self("nvfp4_values_shuffled");
@@ -92,7 +92,7 @@ impl WeightLayout {
     /// `[rows, columns / 16]`.
     pub const NVFP4_SCALES_LINEAR: Self = Self("nvfp4_scales_linear");
 
-    /// The same scales in [`ScaleLayout::Swizzled128X4`], a layout a product's descriptor
+    /// The same scales in [`ScaleLayout::Swizzled128X4`], a layout a product's kernel
     /// declares.
     ///
     /// [`ScaleLayout::Swizzled128X4`]: ops::fp4::ScaleLayout::Swizzled128X4

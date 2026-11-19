@@ -26,10 +26,10 @@
 //!   one run; [`BufferMemory::lend`] lends the bytes of the block an entry of the tables names as
 //!   a tensor, and [`BufferMemory::address`] states where a run's bytes lie for a copy. A media
 //!   rank's buffer is mapped in one part per request slot, back to back, each the units one
-//!   request's products take in whole allocation granules ([`BufferMemory::slot_units`]).
+//!   request's products take in multiples of the allocation granularity ([`BufferMemory::slot_units`]).
 //! - **The trajectory rows.** The live state of a media request in its slot: one row per slot of
 //!   the slot region, each the bytes of the largest trajectory the rank holds, starting on a
-//!   [`UNIT_BYTES`] boundary, and on a device a part of whole granules of its own. Slot `s`
+//!   [`UNIT_BYTES`] boundary, and on a device a part of multiples of the allocation granularity of its own. Slot `s`
 //!   (slots count from one) owns row `s - 1`, the run `(slot region, s, 1)` names it, and
 //!   [`BufferMemory::trajectory`] lends from it. A trajectory is laid out from its row's first
 //!   byte, so a smaller one is a prefix of the row.
@@ -187,7 +187,7 @@ pub(crate) struct BufferMemory {
     /// The bytes of one slot's trajectory; 0 for a rank that holds none.
     trajectory: u64,
     /// The bytes from one row's first byte to the next's: the trajectory's, rounded up to a
-    /// whole unit, and on a device to whole allocation granules, each row being a part of its
+    /// whole unit, and on a device to multiples of the allocation granularity, each row being a part of its
     /// own.
     row: u64,
     /// The parts of host regions the rank reaches: its own, and those of the other ranks of its
@@ -241,17 +241,17 @@ fn stored(request: RequestId, (block, host): (u64, u64), load: bool) -> Result<u
 }
 
 impl BufferMemory {
-    /// The device bytes the media memory of a rank takes, in allocations of whole granules of
-    /// `granule` bytes: a product buffer of `units` units and the rows of `slots` slots for
+    /// The device bytes the media memory of a rank takes, in allocations of multiples of the allocation granularity of
+    /// `granularity` bytes: a product buffer of `units` units and the rows of `slots` slots for
     /// trajectories of `trajectory` bytes, each row a part of its own. The rows, and a text rank's
     /// encoder outputs, are the device's resident pool's, which is reserved with them when the
     /// device's `GraphPool` opens; a media rank's product buffer is storage the Storage Server
     /// retains.
-    pub(crate) fn device_bytes(units: u32, slots: u32, trajectory: u64, granule: u64) -> u64 {
+    pub(crate) fn device_bytes(units: u32, slots: u32, trajectory: u64, granularity: u64) -> u64 {
         let rows = row_bytes(trajectory)
             .map(|row| match row {
                 0 => 0,
-                row => division::granules(row, granule.max(UNIT_BYTES)),
+                row => division::allocation_bytes(row, granularity.max(UNIT_BYTES)),
             })
             .and_then(|row| row.checked_mul(u64::from(slots)))
             .unwrap_or(u64::MAX);
@@ -260,13 +260,13 @@ impl BufferMemory {
     }
 
     /// The units of a product buffer a slot's part takes for `units` units of the products one
-    /// request holds, on a device whose allocations are whole granules of `granule` bytes: whole
-    /// granules of them, so the parts of a buffer split per slot lie back to back at the units
-    /// the region numbers ([`BufferMemory::open`]). `granule` is [`UNIT_BYTES`] for memory that
+    /// request holds, on a device whose allocations are multiples of the allocation granularity `granularity`: whole
+    /// multiples of the allocation granularity of them, so the parts of a buffer split per slot lie back to back at the units
+    /// the region numbers ([`BufferMemory::open`]). `granularity` is [`UNIT_BYTES`] for memory that
     /// holds no device, whose parts are its units.
-    pub(crate) fn slot_units(units: u64, granule: u64) -> u64 {
-        let granule = granule.max(UNIT_BYTES);
-        (units.max(1) * UNIT_BYTES).next_multiple_of(granule) / UNIT_BYTES
+    pub(crate) fn slot_units(units: u64, granularity: u64) -> u64 {
+        let granularity = granularity.max(UNIT_BYTES);
+        (units.max(1) * UNIT_BYTES).next_multiple_of(granularity) / UNIT_BYTES
     }
 
     /// The media memory of rank index `rank`, holding no device: `products` is the product
@@ -332,15 +332,15 @@ impl BufferMemory {
     /// trajectory row by its request's latent preparation or by a `Restore`.
     ///
     /// The product buffer is mapped in `parts` parts back to back: one, or one per slot, each the
-    /// buffer's units over its slots, which must be whole allocation granules
+    /// buffer's units over its slots, which must be multiples of the allocation granularity
     /// ([`BufferMemory::slot_units`]) for the parts to lie at the units the region numbers. Each
-    /// trajectory row is a part of its own, of whole granules. A memory of a part per slot gives
+    /// trajectory row is a part of its own, of multiples of the allocation granularity. A memory of a part per slot gives
     /// the storages of the slots it does not keep back ([`BufferMemory::give_back`]).
     ///
     /// # Errors
     ///
     /// As [`BufferMemory::meta`]; a product buffer that does not split into `parts` parts of
-    /// whole granules, or a retained one of another number of parts or too short; and when the
+    /// multiples of the allocation granularity, or a retained one of another number of parts or too short; and when the
     /// resident pool cannot hold the memory.
     pub(crate) fn open(
         allocator: &mut Allocator,
@@ -392,7 +392,7 @@ impl BufferMemory {
         if parts > 1 && buffer.iter().any(|held| held.len() as u64 != part) {
             return Err(Error::Invalid(format!(
                 "a product buffer of {} units in {parts} parts of {part} bytes is not whole \
-                 allocation granules of the device",
+                 multiples of the allocation granularity of the device",
                 products.1
             )));
         }

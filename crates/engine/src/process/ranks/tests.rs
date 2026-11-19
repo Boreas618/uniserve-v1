@@ -1551,13 +1551,13 @@ fn qwen3_30b() -> PathBuf {
 }
 
 /// The bytes of one GB200, whose quota at a fraction of 0.70 is the 138528423936 bytes E1's
-/// deployment is refused or admitted against, and the granule its exportable allocations take.
+/// deployment is refused or admitted against, and the allocation granularity its exportable allocations take.
 const GB200_BYTES: u64 = 197_897_748_480;
-const GB200_GRANULE: u64 = 2 << 20;
+const GB200_GRANULARITY: u64 = 2 << 20;
 
 /// What the Storage Server measured of E1's deployment on that GPU as it admitted the rank
 /// (`artifacts/buffer-pool/pf1/measure/failed/branch-416dd3b7d-serve.log`, its reservations): the
-/// checkpoint's weights as the server retains them, granule-packed, and the warm process beside
+/// checkpoint's weights as the server retains them, packed to the allocation granularity, and the warm process beside
 /// its pools and the server's storages, measured after its warm-up, its request slots' storages
 /// and its cache's tables included.
 const RETAINED_WEIGHTS: u64 = 61_066_969_088;
@@ -1609,10 +1609,10 @@ fn the_e1_deployment_starts_within_its_gpu_s_quota_at_a_fraction_of_0_70() {
     let text = rank.text().unwrap();
     let layout = std::sync::Arc::clone(service::lock(&text.cache).layout());
 
-    // The server retains the checkpoint's tensors, packed into whole granules.
+    // The server retains the checkpoint's tensors, packed into multiples of the allocation granularity.
     let checkpoint = checkpoint_bytes(&qwen3_30b());
     assert!(
-        checkpoint <= RETAINED_WEIGHTS && RETAINED_WEIGHTS - checkpoint < 64 * GB200_GRANULE,
+        checkpoint <= RETAINED_WEIGHTS && RETAINED_WEIGHTS - checkpoint < 64 * GB200_GRANULARITY,
         "the checkpoint's {checkpoint} bytes against the {RETAINED_WEIGHTS} retained"
     );
 
@@ -1622,16 +1622,16 @@ fn the_e1_deployment_starts_within_its_gpu_s_quota_at_a_fraction_of_0_70() {
     assert_eq!(text.config.scratch_pages, 256 + 128);
 
     // The pools as the device maps them: the graph pool the runner's region, and the scratch pool
-    // the shadow region beside the scratch page set, each in whole granules.
+    // the shadow region beside the scratch page set, each in multiples of the allocation granularity.
     let peaks = text.peaks;
     let scratch_set = crate::process::ranks::rank::memory::scratch_bytes(
         &text.config,
         service::lock(&text.cache).config(),
-        GB200_GRANULE,
+        GB200_GRANULARITY,
     );
     let shadow = peaks.shadow;
     let (graph, scratch) = crate::memory::division::pool_bytes(
-        GB200_GRANULE,
+        GB200_GRANULARITY,
         &[peaks.graph],
         &[peaks.shadow + scratch_set],
         layout.state_bytes(),
@@ -1655,7 +1655,7 @@ fn the_e1_deployment_starts_within_its_gpu_s_quota_at_a_fraction_of_0_70() {
         .model_runner
         .divide_unreserved(
             (unreserved, unreserved),
-            GB200_GRANULE,
+            GB200_GRANULARITY,
             &host,
             text.model.as_ref(),
             &layout,
@@ -1669,14 +1669,17 @@ fn the_e1_deployment_starts_within_its_gpu_s_quota_at_a_fraction_of_0_70() {
 
     // The start creates the stated capacity whole before its warm-up: the quota holds it beside
     // the warm process the reservations below count.
-    let (_, segment) =
-        crate::memory::cache::segments::segment_layout(units, layout.plane_bytes, GB200_GRANULE)
-            .unwrap();
+    let (_, segment) = crate::memory::cache::segments::segment_layout(
+        units,
+        layout.plane_bytes,
+        GB200_GRANULARITY,
+    )
+    .unwrap();
     assert_eq!(first, units);
 
-    // A segment is one granule of each column's allocation: 32 units of the 64 KiB pages of four
+    // A segment is one allocation granularity of each column's allocation: 32 units of the 64 KiB pages of four
     // heads of 128 BF16 elements, so a region holds what the quota holds to within 32 units.
-    assert_eq!(u64::from(segment) * layout.plane_bytes, GB200_GRANULE);
+    assert_eq!(u64::from(segment) * layout.plane_bytes, GB200_GRANULARITY);
 
     // Every reservation the Storage Server admits the rank with, and what the quota leaves. The
     // warm process holds the request slots' storages, which are counted a second time here, as

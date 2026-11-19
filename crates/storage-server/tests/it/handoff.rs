@@ -66,7 +66,7 @@ mod device {
         (offset, heads): (u32, u32),
     ) -> DeviceRank {
         let mut client = rank(socket, group, number, claim);
-        // A retained allocation is a whole number of the device's granules; the units lie at its
+        // A retained allocation is a whole number of the device's multiples of the allocation granularity; the units lie at its
         // start.
         let granularity = DeviceAllocation::granularity(gpu).unwrap();
         let bytes = (kv_bytes(heads) as usize).div_ceil(granularity) * granularity;

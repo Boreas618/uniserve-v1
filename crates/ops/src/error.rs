@@ -2,7 +2,7 @@
 //! tensors, can fail with.
 //!
 //! An operator never falls back and never ignores a mismatch: a kernel whose module does not match
-//! the descriptor, an argument whose shape contradicts it, a shadow region that is too small and a
+//! the call, an argument whose shape contradicts it, a shadow region that is too small and a
 //! native entry that reports an error are all failures of the launch, and the caller (the runner)
 //! turns that into a failed prepare or a failed batch.
 //!
@@ -129,7 +129,7 @@ pub enum Error {
     Launch {
         /// The operator's name ([`crate::Op::NAME`]).
         operator: &'static str,
-        /// The descriptor's key: the text the kernel is stored under.
+        /// The call's key: the path its kernel is resolved at.
         key: String,
         /// Why the call was refused.
         source: Box<Error>,

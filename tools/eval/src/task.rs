@@ -2,7 +2,7 @@
 //! and how its records are judged.
 //!
 //! A task maps a row ([`Example`]) to an HTTP request ([`TaskRequest`]) and
-//! validates the run's records against the task's observable contract. The
+//! validates the run's records against the task's observable specification. The
 //! profile loader consults a task's rules (its endpoints, its streaming default,
 //! whether it takes image settings, a question or an image count, what a video
 //! point must state) before a point exists.

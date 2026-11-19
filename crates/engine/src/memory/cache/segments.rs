@@ -3,11 +3,11 @@
 //! Each value plane, and each state plane of a cache that keeps recurrent state, is made of
 //! segments along the units, each column's part of a segment one allocation, mapped back to back
 //! so the plane keeps its layout and addresses. A segment is the fewest units whose part of a
-//! plane's column is whole allocation granules ([`segment_units`]): 32 units of 64 KiB planes on
-//! a device of 2 MiB granules. Each column's part of a plane is its own allocation at its own
+//! plane's column is multiples of the allocation granularity ([`segment_units`]): 32 units of 64 KiB planes on
+//! a device of a 2 MiB allocation granularity. Each column's part of a plane is its own allocation at its own
 //! address, so this is the finest step in which the planes' memory can exist, and every creation,
 //! release and creation again of memory is in whole segments: a region holds what its GPU's quota
-//! holds to within one granule of each of its allocations, at a start, a grow, a wake and a
+//! holds to within one allocation granularity of each of its allocations, at a start, a grow, a wake and a
 //! release alike.
 //!
 //! The segments are the memory of the cache's buffer pool region: the epoch that creates the
@@ -31,10 +31,10 @@ pub struct PlaneSegment {
 }
 
 /// The units of one segment of a cache whose planes take `plane_bytes` per unit on a device of
-/// allocation granules of `granularity` bytes: the fewest units whose part of a plane's column
-/// fills whole granules, `granularity / gcd(plane_bytes, granularity)`. One granule a column
-/// when the plane's bytes divide the granule, as a plane of a power of two bytes does. `None` for
-/// planes or granules of no bytes.
+/// multiples of the allocation granularity `granularity`: the fewest units whose part of a plane's column
+/// fills multiples of the allocation granularity, `granularity / gcd(plane_bytes, granularity)`. One granularity a column
+/// when the plane's bytes divide the allocation granularity, as a plane of a power of two bytes does. `None` for
+/// planes or multiples of the allocation granularity of no bytes.
 pub(crate) fn segment_units(plane_bytes: u64, granularity: u64) -> Option<u32> {
     if plane_bytes == 0 || granularity == 0 {
         return None;
@@ -152,31 +152,31 @@ pub(crate) fn units(segments: &[PlaneSegment]) -> u32 {
 mod tests {
     use super::*;
 
-    /// A plane of a thirty-second of a granule fills a granule every thirty-two units: a segment
+    /// A plane of a thirty-second of one allocation granularity fills one allocation granularity every thirty-two units: a segment
     /// is 32 units, and a cache fitted to the storage loses fewer than 32 of what it holds, one
-    /// granule of each column's allocation.
+    /// granularity of each column's allocation.
     #[test]
-    fn a_cache_rounds_to_whole_segments_of_one_granule_a_column() {
-        let (plane, granule) = (1 << 16, 1 << 21);
-        assert_eq!(segment_units(plane, granule), Some(32));
+    fn a_cache_rounds_to_whole_segments_of_the_granularity_a_column() {
+        let (plane, granularity) = (1 << 16, 1 << 21);
+        assert_eq!(segment_units(plane, granularity), Some(32));
 
         // Fitted to the storage, a cache rounds down by fewer units than a segment; fitted to a
         // capacity, up by as few.
-        assert_eq!(segmented_units(11_007, plane, granule), 10_976);
-        assert_eq!(segmented_units(11_008, plane, granule), 11_008);
-        assert_eq!(segmented_units_above(10_977, plane, granule), 11_008);
-        assert_eq!(segmented_units_above(7, plane, granule), 32);
-        assert_eq!(segment_layout(11_008, plane, granule), Some((344, 32)));
+        assert_eq!(segmented_units(11_007, plane, granularity), 10_976);
+        assert_eq!(segmented_units(11_008, plane, granularity), 11_008);
+        assert_eq!(segmented_units_above(10_977, plane, granularity), 11_008);
+        assert_eq!(segmented_units_above(7, plane, granularity), 32);
+        assert_eq!(segment_layout(11_008, plane, granularity), Some((344, 32)));
 
         // Too few units for one segment, or a cache that is not whole segments, does not split.
-        assert_eq!(segmented_units(7, plane, granule), 7);
-        assert_eq!(segment_layout(7, plane, granule), None);
-        assert_eq!(segment_layout(11_007, plane, granule), None);
+        assert_eq!(segmented_units(7, plane, granularity), 7);
+        assert_eq!(segment_layout(7, plane, granularity), None);
+        assert_eq!(segment_layout(11_007, plane, granularity), None);
 
-        // A plane whose bytes do not divide the granule (72 KiB against 2 MiB) fills whole
-        // granules every 256 units, nine granules of a column.
-        assert_eq!(segment_units(72 << 10, granule), Some(256));
-        assert_eq!(segment_layout(1024, 72 << 10, granule), Some((4, 256)));
+        // A plane whose bytes do not divide the allocation granularity (72 KiB against 2 MiB) fills multiples of the
+        // allocation granularity every 256 units, nine times the allocation granularity of a column.
+        assert_eq!(segment_units(72 << 10, granularity), Some(256));
+        assert_eq!(segment_layout(1024, 72 << 10, granularity), Some((4, 256)));
     }
 
     /// An epoch's own segments are equal and numbered from zero, and created where missing.

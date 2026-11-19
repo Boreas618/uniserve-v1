@@ -10,7 +10,7 @@
 //! is whatever this module is called.
 //!
 //! On a device whose memory splits ([`super::segments`]) the storage is made of the state
-//! region's own segments, each the fewest units whose bytes are whole allocation granules, keyed
+//! region's own segments, each the fewest units whose bytes are multiples of the allocation granularity, keyed
 //! by the region's segment table as the KV planes' segments are by theirs: two epochs of one
 //! layout address the same checkpoints, the last segments are given back
 //! ([`StateUnits::release_segments`]) and created again at their addresses

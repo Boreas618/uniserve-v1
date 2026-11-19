@@ -648,7 +648,7 @@ block_sparse_attention_kernel(CUTE_GRID_CONSTANT Params const params) {
 // Host launch.
 // --------------------------------------------------------------------------
 
-// Device pointers and geometry of one call. Strides are in elements; channels
+// Device pointers and shape of one call. Strides are in elements; channels
 // are contiguous.
 struct Arguments {
   Element const* q;

@@ -91,7 +91,7 @@ impl AudioVaeConfig {
     }
 }
 
-/// A one-dimensional convolution and its geometry.
+/// A one-dimensional convolution and its config.
 struct Convolution {
     weight: Tensor,
     bias: Option<Tensor>,
@@ -117,10 +117,10 @@ impl Convolution {
         })
     }
 
-    fn biased(weights: &Weights<'_>, geometry: (usize, usize, usize)) -> Result<Self> {
+    fn biased(weights: &Weights<'_>, config: (usize, usize, usize)) -> Result<Self> {
         Ok(Self {
             bias: Some(weights.at("bias").tensor(Parallel::None)?),
-            ..Self::new(weights, geometry)?
+            ..Self::new(weights, config)?
         })
     }
 

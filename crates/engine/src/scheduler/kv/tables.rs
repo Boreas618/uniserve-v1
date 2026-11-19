@@ -759,7 +759,7 @@ pub(crate) fn ahead(request: &Request, step: &Step) -> Vec<(u8, u32, u32, u32)> 
     let drafts = step.config.draft_tokens;
     let state = state_shape(request, groups).map(|(class, block, _)| (class, block));
     let budget = step.budget.tokens;
-    // A refill is planned only for a request placed for one: no group of a model that keeps a
+    // A refill is prepared only for a request placed for one: no group of a model that keeps a
     // recurrent state serves a refill, and a request split across prefill and decode groups never
     // refills (SD §3.5 `place`). The checkpoint a refill that never runs keeps would hold the
     // state table's place ahead, and the checkpoint the decode's next kept boundary needs would

@@ -131,7 +131,7 @@ CUmemAllocationProp window_prop(int64_t device) {
   return prop;
 }
 
-/// The bytes of one rank's window on `device`: whole recommended allocation granules of its
+/// The bytes of one rank's window on `device`: whole recommended multiples of the allocation granularity of its
 /// storage, which are also the alignment of the addresses the windows are mapped at.
 CUresult window_bytes(int64_t device, size_t* window, size_t* granularity) {
   const CUmemAllocationProp prop = window_prop(device);

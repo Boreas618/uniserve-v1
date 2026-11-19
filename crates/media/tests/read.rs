@@ -1,4 +1,4 @@
-//! The condition readers against the outputs of the libraries whose contracts
+//! The condition readers against the outputs of the libraries whose behaviour
 //! they implement.
 //!
 //! The fixtures under `fixtures/read/` were written by its `generate.py` with

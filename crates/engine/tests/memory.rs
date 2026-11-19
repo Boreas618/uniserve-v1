@@ -419,7 +419,7 @@ fn two_epochs_of_one_region_address_the_same_flags_and_scales() {
     let target =
         StorageClient::connect_rank(&launch(&server, claim, next, false), GROUP, 0, 2).unwrap();
 
-    // An FP8 cache whose planes split into segments of whole granules.
+    // An FP8 cache whose planes split into segments of multiples of the allocation granularity.
     let layout = Arc::new(
         CacheLayout::dense(64, 2, 2, 256, PrefixCacheDtype::Float8E4m3Fn)
             .validated()

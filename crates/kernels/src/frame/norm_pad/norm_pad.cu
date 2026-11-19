@@ -244,7 +244,7 @@ extern "C" int32_t uniserve_launch(const uniserve_frame_norm_pad_call* call, voi
       return refuse(call, "frame_norm_pad addresses frames, rows and columns with 32-bit indices");
     }
   }
-  // The storage's flag is the descriptor's, and the operator's strides are its consequence:
+  // The storage's flag is the module's constant, and the operator's strides are its consequence:
   // channels-last stores the columns fastest, so a channel's stride is the column count, and
   // channel-first stores the columns of one channel contiguously, so the channel stride is the
   // frame's whole extent.

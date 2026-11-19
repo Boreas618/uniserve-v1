@@ -282,7 +282,7 @@ pub struct DiffusionRequest {
     /// The conditioner's presentation (condition labels, vision placeholders
     /// and the prompt), tokenized.
     pub prompt_token_ids: Vec<u32>,
-    /// The request's conditions as its model planned them
+    /// The request's conditions as its model prepared them
     /// (`crate::video::Conditions`, encoded as `VideoConditions`), which the workers decode.
     pub conditioning: Vec<u8>,
     /// The sizes of each condition, in request order; empty for a task

@@ -66,7 +66,7 @@ pub struct TokenBatch {
     pub page_size: u32,
     /// Query tokens packed into this batch, including the padding a bucket appends.
     pub num_tokens: u32,
-    /// The bound on keys any row of this batch reads: the attention descriptor's reduction
+    /// The bound on keys any row of this batch reads: the attention kernel's reduction
     /// length.
     pub max_kv_len: u32,
     /// `[rows]` U32 drafted-token counts, when the batch verifies speculative drafts.
@@ -1563,7 +1563,7 @@ pub trait Vision {
     fn max_image_rows(&self) -> u32;
 
     /// The patch grid execution captures an encode of `rows` rows over: of the grids whose
-    /// block takes `rows` rows ([`Vision::image_rows`]), the one the tower's own geometry makes
+    /// block takes `rows` rows ([`Vision::image_rows`]), the one the tower's own patch shape makes
     /// of them.
     ///
     /// # Errors

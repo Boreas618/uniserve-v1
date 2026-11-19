@@ -41,7 +41,7 @@ use service::lock;
 use crate::batch::BatchOutput;
 use crate::runner::Forward;
 use crate::runner::buckets::Bucket;
-use crate::runner::graphs::{Graph, Plan};
+use crate::runner::graphs::Graph;
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState};
 use crate::worker::queue::Queue;
 use crate::worker::{Error, Job, Result};
@@ -237,7 +237,7 @@ fn capture_bucket(
     let generation = work.kernels.number();
     let began = Instant::now();
 
-    let plan: Plan = capture.graphs().examine(
+    let (captured, rehearsed_first) = capture.graphs().examine(
         capture,
         bucket,
         held.as_deref(),
@@ -245,12 +245,12 @@ fn capture_bucket(
         &work.kernels,
     )?;
     let examined = began.elapsed();
-    if !plan.capture && !work.recapture {
+    if !captured && !work.recapture {
         return Ok(None);
     }
 
     let began = Instant::now();
-    if plan.rehearse {
+    if rehearsed_first {
         rehearsal
             .graphs()
             .rehearse(rehearsal, bucket, &work.kernels)?;

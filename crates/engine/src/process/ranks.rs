@@ -726,7 +726,7 @@ fn load_rank(
             room,
         } => (storage, kernels, room),
         Backing::Meta { .. } => {
-            // The meta device allocates nothing, so each unit is a whole granule of it: its cache
+            // The meta device allocates nothing, so each unit is one allocation granularity of it: its cache
             // is the fewest units it serves with, each unit a segment, and its state region the
             // fewest checkpoints.
             let units = crate::memory::cache::segments::segmented_units_above(
@@ -777,9 +777,9 @@ fn load_rank(
     let model = model_runner
         .load_text(store.as_ref(), &experts)
         .context("loading the epoch's model")?;
-    let weights = store
-        .finish()
-        .context("publishing the granules of the epoch's packed weights")?;
+    let weights = store.finish().context(
+        "publishing the multiples of the allocation granularity of the epoch's packed weights",
+    )?;
 
     // Steps 11-15: the division of the GPU's quota into the pools, the expert transport of a union
     // member as its package states it, the request slots and the cache's units; on a rank that
@@ -1029,7 +1029,7 @@ fn load_video_rank(
     let modules = resolve(device, &keys).context("resolving the rank's kernels")?;
     let kernels =
         Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
-    video.granule = granularity(device)?;
+    video.granularity = granularity(device)?;
 
     // Step 10: the weights, retained at the Storage Server and mapped on the device.
     let store =
@@ -1037,9 +1037,9 @@ fn load_video_rank(
     video.model = model_runner
         .load_video(store.as_ref())
         .context("loading the epoch's pipeline")?;
-    let weights = store
-        .finish()
-        .context("publishing the granules of the epoch's packed weights")?;
+    let weights = store.finish().context(
+        "publishing the multiples of the allocation granularity of the epoch's packed weights",
+    )?;
 
     tracing::info!(
         rank = model_runner.rank(),
@@ -1784,7 +1784,7 @@ pub fn text_layout(
 ///   engine's own, of [`UNIT_BYTES`] units, lying in the memory of its host's process
 ///   ([`media_memory`]), holding the blocks of every request slot of each product kind the rank
 ///   backs or receives ([`held_kinds`]) at the largest size the denoising group states, a slot's
-///   units whole granules of the devices ([`slot_units`]); then the region of its slot rows, a
+///   units multiples of the allocation granularity of the devices ([`slot_units`]); then the region of its slot rows, a
 ///   unit the trajectory row of each of its denoising ranks.
 /// - **Classes.** One per product of the pipeline, in its order, sized per request:
 ///   the conditioning with its host copies in the host encoder region and the digests its encoding
@@ -1933,9 +1933,9 @@ fn media_layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> {
         let group = &groups[index];
         let slots = slots_of(index)?;
         for (position, rank) in group.ranks.iter().enumerate() {
-            // The deployment's devices take allocations of the denoising rank's granules.
+            // The deployment's devices take allocations of the denoising rank's multiples of the allocation granularity.
             let held = held_kinds(&places, (index, position));
-            let per_slot = slot_units(&request_units, &held, sizing.granule);
+            let per_slot = slot_units(&request_units, &held, sizing.granularity);
             let units = buffer_units(per_slot, slots)?;
 
             let name = products_region(session_engine(launch), firsts[index] + position);
@@ -2132,13 +2132,13 @@ fn request_units(pipeline: &nn::pipeline::Pipeline, sizing: &VideoRank) -> Vec<u
 /// The units of a rank's product buffer that one request slot's part takes, for a rank that
 /// holds the blocks of the product kinds `held` ([`held_kinds`], indices into the pipeline's
 /// products): the units one request's blocks take of each
-/// ([`request_units`], `request_units` in that order), in whole allocation granules of `granule`
+/// ([`request_units`], `request_units` in that order), in multiples of the allocation granularity `granularity`
 /// bytes (`BufferMemory::slot_units`); 0 for a rank that holds no kind.
-fn slot_units(request_units: &[u64], held: &[usize], granule: u64) -> u64 {
+fn slot_units(request_units: &[u64], held: &[usize], granularity: u64) -> u64 {
     let request: u64 = held.iter().map(|kind| request_units[*kind]).sum();
     match request {
         0 => 0,
-        request => BufferMemory::slot_units(request, granule),
+        request => BufferMemory::slot_units(request, granularity),
     }
 }
 
@@ -2165,7 +2165,7 @@ pub(crate) fn buffer_units(slot_units: u64, slots: u32) -> Result<u32> {
 /// slots. A rank's slot holds what one request holds on it: its trajectory row
 /// (`DenoiserRunner::row_bytes`) on a denoising rank, and on any rank the blocks one request
 /// takes of each product kind it backs or receives, at the largest sizes the denoising rank states
-/// ([`request_units`]), in whole granules of its device ([`slot_units`], which this states of
+/// ([`request_units`]), in multiples of the allocation granularity of its device ([`slot_units`], which this states of
 /// every rank): its media memory of that many slots (`BufferMemory::device_bytes`).
 ///
 /// A rank whose group holds fewer slots than the deployment runs states them of its group and
@@ -2214,14 +2214,14 @@ pub(crate) fn fit_media_slots(
         .collect::<Result<Vec<usize>>>()?;
 
     // Each rank's part of its product buffer per slot: the units one request's products take of
-    // the kinds it backs or receives, in whole granules of its device.
+    // the kinds it backs or receives, in multiples of the allocation granularity of its device.
     for (rank, &index) in ranks.iter_mut().zip(&indices) {
         let position = rank.model_runner.position()?;
         let Loaded::Video(video) = &mut rank.loaded else {
             bail!("rank {} is a text rank", rank.model_runner.rank());
         };
         let held = held_kinds(&places, (index, position));
-        video.slot_units = slot_units(&request_units, &held, video.granule);
+        video.slot_units = slot_units(&request_units, &held, video.granularity);
     }
 
     // Per group, the fewest slots any of its ranks here holds.
@@ -2237,7 +2237,7 @@ pub(crate) fn fit_media_slots(
                 video.product_units(slots)?,
                 slots,
                 video.row,
-                video.granule,
+                video.granularity,
             ))
         };
         let slots = division::request_slots(stated, left, storage)
@@ -2470,7 +2470,7 @@ pub(crate) fn kept_regions(
         for position in 0..group.ranks.len() {
             let name = products_region(session_engine(launch), firsts[index] + position);
             let held = held_kinds(&places, (index, position));
-            let per_slot = slot_units(&request_units, &held, sizing.granule);
+            let per_slot = slot_units(&request_units, &held, sizing.granularity);
             kept.push((region_of(&name)?, buffer_units(per_slot, capacity.slots)?));
         }
     }
@@ -2768,15 +2768,15 @@ fn open_rank(
     let images = model_runner.image_rows(rank.model.as_ref());
 
     // Step 16: the segments of the region the table states, mapped, and the rest, created as
-    // far as the quota held them at the division. A segment's every part is whole granules of
+    // far as the quota held them at the division. A segment's every part is multiples of the allocation granularity of
     // the device's allocations; the meta device allocates nothing, and each unit is a whole
-    // granule of it. A standby maps its epoch's table and commits nothing until it is promoted.
+    // granularity of it. A standby maps its epoch's table and commits nothing until it is promoted.
     // A rank that replaces a process of its scope and epoch (a relaunch) maps the segments its
     // predecessor left, which the table states, and creates none past them: its start needs no
     // storage its epoch does not hold already, and it creates what its quota holds past them once
     // warm (`epoch::create_fitting`), when its warm process has taken over its predecessor's
     // reservation. One whose table states no segment creates as a first start does. The state
-    // region's segments alike, a unit of the meta device's being a whole granule of a
+    // region's segments alike, a unit of the meta device's being one allocation granularity of a
     // checkpoint's bytes.
     let epoch = model_runner.launch().epoch;
     let standing_by = standby(model_runner.launch());
@@ -3347,9 +3347,9 @@ fn open_media_memory(
     let graphs: Vec<u64> = video.peaks.iter().map(|(_, peaks)| peaks.graph).collect();
     let shadows: Vec<u64> = video.peaks.iter().map(|(_, peaks)| peaks.shadow).collect();
     let pools = division::pool_bytes(granularity, &graphs, &shadows, 0);
-    let media = BufferMemory::device_bytes(units, slots, video.row, video.granule);
+    let media = BufferMemory::device_bytes(units, slots, video.row, video.granularity);
     model_runner.media_division(client, device, pools, media, video.buffers)?;
-    let resident = BufferMemory::device_bytes(0, slots, video.row, video.granule);
+    let resident = BufferMemory::device_bytes(0, slots, video.row, video.granularity);
     let regions: Vec<(RunnerId, u64)> = video
         .peaks
         .iter()
@@ -3367,8 +3367,8 @@ fn open_media_memory(
     )?;
 
     // The product buffer, which the Storage Server retains so that a crossing reaches it: a part
-    // per slot of whole granules, or for a rank that holds no product kind one unit in a part
-    // of one granule; addressed by every device the process serves by peer access.
+    // per slot of multiples of the allocation granularity, or for a rank that holds no product kind one unit in a part
+    // of one allocation granularity; addressed by every device the process serves by peer access.
     let parts = video.product_parts(slots);
     let part_units = products.1 / parts.max(1);
     let length = (u64::from(part_units) * UNIT_BYTES).next_multiple_of(granularity.max(1));

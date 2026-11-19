@@ -122,7 +122,7 @@ fn matrix(owner: &'static str, name: &str, x: &Tensor) -> Result<(usize, usize)>
     }
 }
 
-/// `extent` as a descriptor states it.
+/// `extent` as a kernel's key states it.
 fn extent(owner: &'static str, name: &str, extent: usize) -> Result<u32> {
     u32::try_from(extent).map_err(|_| {
         Error::shape(

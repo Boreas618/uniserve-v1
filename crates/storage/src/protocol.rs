@@ -956,7 +956,7 @@ pub struct Link {
 /// makes when its scheduler steps slow down while transfers run.
 ///
 /// A link's budget is a share of its bandwidth, whole at first. The policy is part of this
-/// interface, so the Transfer Server that applies it and every client that plans around it read
+/// interface, so the Transfer Server that applies it and every client that prepares around it read
 /// one definition: a halving divides the share by two down to [`Throttle::FLOOR`], and a
 /// restoration grows it back by [`Throttle::RESTORE_PER_SECOND`] of the bandwidth per second
 /// until it is whole, so a head's once-a-second statistics see each step of the recovery.

@@ -116,18 +116,6 @@ type Copies = Vec<(u64, u64, u64)>;
 /// this rank's place in it.
 type Axes = Vec<(Option<Arc<Group>>, u64, u64)>;
 
-/// What a generation needs of one bucket, as the capture thread found it ([`Graphs::examine`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Plan {
-    /// Whether the bucket is captured under the generation's kernels: its launch table changed,
-    /// or a kernel it launches did. A bucket that is not keeps the graph it serves from.
-    pub capture: bool,
-    /// Whether a capture of the bucket is preceded by a rehearsal ([`Graphs::rehearse`]): it
-    /// launches a native kernel the serving generation does not hold, whose first use a capture
-    /// cannot record.
-    pub rehearse: bool,
-}
-
 /// What one capture cost, as the capture thread measured it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Costs {
@@ -1108,13 +1096,14 @@ impl Graphs {
     /// Examines `bucket` for generation `next` beside `serving`, the generation whose graph of
     /// the bucket has the launch table `held` (`None` for a bucket with no graph yet, at
     /// warm-up, which `serving` is then `None` for): a profile run of the forward, which also
-    /// states its launches for the capture's check.
+    /// states its launches for the capture's check. Returns whether the bucket is captured under
+    /// `next`'s kernels and whether a rehearsal ([`Graphs::rehearse`]) precedes the capture.
     ///
     /// The bucket is captured when it has no graph, its launch table changed, a launch's kernel
     /// is another in `next`, or `next` places other probe points. It is rehearsed first
     /// when it launches a native kernel whose first use at the bucket's shapes a capture cannot
     /// record: one `serving` does not hold under the same key, and any native kernel of a bucket
-    /// with no graph yet or whose launch table changed, since a native entry builds its plan
+    /// with no graph yet or whose launch table changed, since a native entry chooses its algorithm
     /// (a cuBLASLt matmul's, with its workspace) for each shape at that shape's first run, and a
     /// generation's new bucket, such as one a catalog adds, runs shapes no serving bucket ran.
     ///
@@ -1130,7 +1119,7 @@ impl Graphs {
         held: Option<&[(&'static str, String, String)]>,
         serving: Option<&Generation>,
         next: &Generation,
-    ) -> Result<Plan> {
+    ) -> Result<(bool, bool)> {
         let profiled = self.profile(runner, bucket)?;
 
         // A generation must hold a kernel for every launch of the bucket that it launches: on a
@@ -1185,7 +1174,7 @@ impl Graphs {
                             }))
                 })
             });
-        Ok(Plan { capture, rehearse })
+        Ok((capture, rehearse))
     }
 
     /// Rehearses `bucket` under `kernels`: its forward runs eagerly once over idle inputs

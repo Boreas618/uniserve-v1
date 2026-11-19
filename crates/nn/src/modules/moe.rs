@@ -587,7 +587,7 @@ impl MoE {
         }
 
         // The block scales are the checkpoint's own one-byte type, which each product's
-        // descriptor states; the tensor scales are one packed table per projection, and a
+        // kernel states; the tensor scales are one packed table per projection, and a
         // table of another shape would dequantize one projection with another's scale.
         for (name, stack, projections) in [("up/gate", up_gate, 2), ("down", down, 1)] {
             if !matches!(stack.scales.dtype(), DType::U8 | DType::F8E4M3) {

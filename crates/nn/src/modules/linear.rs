@@ -55,7 +55,7 @@ const FILE_SCALE_LAYOUT: ScaleLayout = ScaleLayout::Linear;
 /// of their retained keys. Its text is part of every stored key of such a constant.
 const PRODUCER: &str = "nn::Linear";
 
-/// The arrangement the packed product reads the weight's block scales in, as its descriptor
+/// The arrangement the packed product reads the weight's block scales in, as its kernel
 /// declares it.
 const PRODUCT_SCALE_LAYOUT: ScaleLayout = Nvfp4Gemm::SCALE_LAYOUT;
 

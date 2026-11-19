@@ -239,7 +239,7 @@ impl Operand {
     /// stride, as every row-wise operator here reads it.
     ///
     /// A refusal names the view it refused: the operator alone does not say *which* of its operands
-    /// disagrees with the descriptor, and an operator with several same-typed operands (a residual, an
+    /// disagrees with the call's key, and an operator with several same-typed operands (a residual, an
     /// activation's two halves, a projection's input and output) leaves the reader to guess.
     pub fn require_row(&self, operator: &'static str, dtype: DType, last: u64) -> Result<()> {
         if self.dtype != dtype {

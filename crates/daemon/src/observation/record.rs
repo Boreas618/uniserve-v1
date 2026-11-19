@@ -224,7 +224,7 @@ impl Recorder {
         ] {
             self.set(name, &labels, revision, value);
         }
-        // The KV cache's pages by tier, which a routing or a planning program weighs a
+        // The KV cache's pages by tier, which a schedule weighs a
         // replica's room by.
         for (tier, pages) in [("device", stats.device_pages), ("host", stats.host_pages)] {
             let mut labels = labels.clone();
