@@ -39,7 +39,6 @@ lint: fmt clippy
     {{ uv_run }} ruff check tests
     {{ uv_run }} ruff format --check tests
 
-# The kernel checks run on Triton's interpreter.
 [doc("Fast Python tests (CPU only); arguments go to pytest")]
 test-python-fast *pytest:
     {{ uv_run }} pytest -m "unit and not gpu" "$@"

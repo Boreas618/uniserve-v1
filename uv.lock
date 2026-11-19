@@ -10,7 +10,6 @@ resolution-markers = [
 [manifest]
 members = [
     "uniserve",
-    "uniserve-kernels",
     "uniserve-testing",
 ]
 overrides = [
@@ -916,7 +915,7 @@ test = [
     { name = "safetensors" },
     { name = "torch" },
     { name = "transformers" },
-    { name = "uniserve-testing", extra = ["kernels"] },
+    { name = "uniserve-testing" },
 ]
 
 [package.metadata]
@@ -933,14 +932,9 @@ requires-dist = [
     { name = "safetensors", marker = "extra == 'test'" },
     { name = "torch", marker = "extra == 'test'", specifier = ">=2.13,<2.14" },
     { name = "transformers", marker = "extra == 'test'", specifier = ">=4.57.1" },
-    { name = "uniserve-testing", extras = ["kernels"], marker = "extra == 'test'", editable = "tests/support" },
+    { name = "uniserve-testing", marker = "extra == 'test'", editable = "tests/support" },
 ]
 provides-extras = ["test", "dev", "gpu"]
-
-[[package]]
-name = "uniserve-kernels"
-version = "2.0.0"
-source = { editable = "crates/kernels/python" }
 
 [[package]]
 name = "uniserve-testing"
@@ -958,26 +952,15 @@ dependencies = [
     { name = "transformers" },
 ]
 
-[package.optional-dependencies]
-kernels = [
-    { name = "numpy" },
-    { name = "torch" },
-    { name = "uniserve-kernels" },
-]
-
 [package.metadata]
 requires-dist = [
     { name = "av", specifier = ">=14" },
     { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "numpy" },
-    { name = "numpy", marker = "extra == 'kernels'" },
     { name = "nvidia-ml-py" },
     { name = "pillow", specifier = ">=10.4" },
     { name = "pytest", specifier = ">=8.1" },
     { name = "tomli-w" },
-    { name = "torch", marker = "extra == 'kernels'" },
     { name = "transformers" },
-    { name = "uniserve-kernels", marker = "extra == 'kernels'", editable = "crates/kernels/python" },
 ]
-provides-extras = ["kernels"]

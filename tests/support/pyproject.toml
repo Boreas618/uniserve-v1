@@ -27,16 +27,6 @@ dependencies = [
     "transformers",
 ]
 
-[project.optional-dependencies]
-# What the kernel checks' helpers (`uniserve_testing.kernels`) import: the
-# tensors they launch on, the kernel library whose generated ABI headers
-# they read as package resources, and the numerical references.
-kernels = [
-    "numpy",
-    "torch",
-    "uniserve-kernels",
-]
-
 [project.entry-points.pytest11]
 uniserve = "uniserve_testing.plugin"
 

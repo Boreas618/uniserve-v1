@@ -31,9 +31,8 @@ test = [
     # The GPU recipe runs the e2e cases on parallel workers, each case on the
     # GPUs it leases (tests/python/e2e/conftest.py).
     "pytest-xdist>=3.6",
-    # The tests' pytest plugin and shared helpers (`tests/support`), with
-    # what the kernel checks' helpers import.
-    "uniserve-testing[kernels]",
+    # The tests' pytest plugin and shared helpers (`tests/support`).
+    "uniserve-testing",
     # The HTTP tests compare served tensors, and tokenize with the
     # tokenizer of the checkpoint they serve.
     "safetensors",
@@ -55,14 +54,13 @@ gpu = [
 ]
 
 [tool.uv.sources]
-uniserve-kernels = { workspace = true }
 uniserve-testing = { workspace = true }
 
 # The Python packages the repository holds, locked with the root project. The
 # Build Server's environment is a project of its own with its own lock, which
 # holds the compilers apart from the development tools.
 [tool.uv.workspace]
-members = ["crates/kernels/python", "tests/support"]
+members = ["tests/support"]
 exclude = ["crates/build-server/python"]
 
 [tool.uv]

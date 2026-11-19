@@ -9,8 +9,6 @@ selects is pytest's marker expression alone (``pyproject.toml``'s
 
 Options:
 
-- ``--kernel-device {interpreter,cuda}``: where the kernel checks
-  (``tests/python/kernels``) run.
 - ``--e2e-devices``: the GPUs an end-to-end run may lease, as device indices;
   every GPU the driver reports by default (:mod:`uniserve_testing.devices`).
 - ``--uniserve``: the executable every UniServe process of the run starts
@@ -30,9 +28,7 @@ With pytest-xdist, ``-n auto`` starts one worker per GPU the run may lease
 
 from __future__ import annotations
 
-import os
 import shutil
-import sys
 import sysconfig
 import tomllib
 from pathlib import Path
@@ -46,15 +42,6 @@ from uniserve_testing.remote import RemoteHost
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     """Declare the options of UniServe's tests (module documentation)."""
-    kernels = parser.getgroup("uniserve kernels")
-    kernels.addoption(
-        "--kernel-device",
-        choices=("interpreter", "cuda"),
-        default="interpreter",
-        help="run the kernel checks on Triton's interpreter, which needs no "
-        "device (the default), or compiled for and launched on a CUDA device",
-    )
-
     e2e = parser.getgroup("uniserve end-to-end")
     e2e.addoption(
         "--e2e-devices",
@@ -105,44 +92,6 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def _device_indices(text: str) -> tuple[int, ...]:
     """The device indices of ``--e2e-devices``."""
     return tuple(int(index) for index in text.split(",") if index.strip())
-
-
-def interpreting(config: pytest.Config) -> bool:
-    """Whether the session runs the kernels on Triton's interpreter."""
-    return config.getoption("kernel_device") == "interpreter"
-
-
-#: Triton's setting of its mode, which ``triton.knobs.runtime.interpret``
-#: reads when Triton is imported and its language library is decorated.
-TRITON_MODE = "TRITON_INTERPRET"
-
-
-def pytest_configure(config: pytest.Config) -> None:
-    """Fix Triton's mode for the session (``--kernel-device``) before Triton
-    is first imported.
-
-    Triton fixes a function's mode when ``@triton.jit`` decorates it, and
-    decorates its own language library when it is first imported, so the
-    mode is one per process and must be chosen before any test module of
-    the session, whichever directory it lies in, imports Triton (a test
-    module that imports torch or transformers may). This hook runs when
-    pytest loads the plugin, before collection. The choice is Triton's own
-    setting, the only one it reads before it decorates its language
-    library; a process a test starts runs with the declared environment of
-    :func:`uniserve_testing.servers.environment`, which does not carry it.
-
-    Raises:
-        pytest.UsageError: When Triton was imported earlier in another mode.
-    """  # noqa: D205
-    triton = sys.modules.get("triton")
-    if triton is not None:
-        if triton.knobs.runtime.interpret != interpreting(config):
-            raise pytest.UsageError(
-                "Triton was imported in the other mode before the session "
-                "chose its own (--kernel-device)"
-            )
-        return
-    os.environ[TRITON_MODE] = "1" if interpreting(config) else "0"
 
 
 #: The program the root project installs into its environment's scripts

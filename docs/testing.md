@@ -12,7 +12,6 @@ The plugin's options:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--kernel-device {interpreter,cuda}` | `interpreter` | Where the kernel checks run |
 | `--e2e-devices` | every GPU NVML reports | The GPUs the end-to-end cases may lease, as comma-separated device indices; a case that needs more is skipped |
 | `--uniserve PATH` | the environment's `uniserve` | The executable every UniServe process of the run starts from: a wrapper that runs `uniserve` under a tool, such as the sanitizer suite's |
 | `--serve-config FILE` | none | A TOML file of options every test deployment's `config.toml` states over its own |
@@ -20,20 +19,9 @@ The plugin's options:
 | `--peer-host` | none | The second host of a two-host case, as an ssh destination ([Two hosts](#two-hosts)) |
 | `--mooncake-master HOST:PORT` | none | A running Mooncake master, the remote store of the cases that keep host blocks in one; they are skipped without it |
 
-## Kernel package checks
+## Kernel checks
 
-The numerical checks of the kernel packages under `crates/ops/kernels` live in `tests/python/kernels/<family>/`. A check is a pytest module, `test_<op>.py`, whose test functions launch a package's kernel in the test process the way its operator launches it and hold the result to a reference within the operator's bound, one test per case; `tests/python/kernels/conftest.py` states the fixtures and conventions every family shares, and the families' shared reference arithmetic and call mirrors are modules of `uniserve_testing.kernels`.
-
-Where the kernels run is one choice per session, `--kernel-device`:
-
-```text
-pytest tests/python/kernels -m "unit and not gpu"   # Triton's interpreter, no device: part of just test-python-fast
-pytest tests/python/kernels --kernel-device cuda    # compiled for and launched on the host's CUDA device
-```
-
-The interpreter is the default. A test marked `gpu` needs a device (a libdevice call, a dependent launch, a built native module, a device's own rounding) and is skipped with that reason on the interpreter; a test without the mark runs in both modes, on host tensors for the interpreter and on the device otherwise. In the `cuda` mode a host without a CUDA device skips every check.
-
-The kernels of the built-in kernel package (`crates/kernels`) are checked on the device by its Rust checks (`cargo test -p kernels`, `crates/kernels/tests/`): each runs a forward on device tensors, compiles every module the forward names through the compile cache with the repository's compile environment, and holds the result to a reference computed on the host (a formula in `f64`, the element's integer arithmetic, or the CPU's computation of the same `nn` function); a host without a CUDA device skips them, naming the reason. A `gpu` check of a native or cubin module of a package under `crates/ops/kernels` loads the module a Build Server of the session builds.
+The kernels of the built-in kernel package (`crates/kernels`) are checked on the device by its Rust checks, `crates/kernels/tests/*.rs`, run by `cargo test -p kernels -- --ignored` on a host with a GPU: each runs a forward on device tensors, compiles every module the forward names through the compile cache with the repository's compile environment (`crates/compile/python`), and holds the result to a reference computed on the host (a formula in `f64`, the element's integer arithmetic, or the CPU's computation of the same `nn` function). The C ABI headers the native kernels compile against (`crates/kernels/python/src/uniserve_kernels/include/`) are compared with their generator's output by `cargo test -p kernels headers`, which needs no GPU; `UPDATE_EXPECT=1` writes the new output.
 
 ## GPU end-to-end tests
 
