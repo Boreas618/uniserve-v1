@@ -204,13 +204,18 @@ impl Listener {
                 vec![listener.as_fd().try_clone_to_owned()?],
             )),
             Self::Unix { listener, owner } => {
-                let path = listener
-                    .local_addr()?
-                    .as_pathname()
-                    .map(Path::to_path_buf)
-                    .ok_or_else(|| {
-                        std::io::Error::new(ErrorKind::InvalidInput, "an unnamed Unix socket")
-                    })?;
+                // A socket bound beside its path and renamed onto it names the path it was bound
+                // at; the path it serves at is its file's.
+                let path = match owner {
+                    Some(Owner::Renamed { _file: file }) => file.path.clone(),
+                    _ => listener
+                        .local_addr()?
+                        .as_pathname()
+                        .map(Path::to_path_buf)
+                        .ok_or_else(|| {
+                            std::io::Error::new(ErrorKind::InvalidInput, "an unnamed Unix socket")
+                        })?,
+                };
                 let mut descriptors = vec![listener.as_fd().try_clone_to_owned()?];
                 let renamed = match owner {
                     Some(Owner::Lock(LockedSocket(lock))) => {
@@ -241,7 +246,8 @@ impl Listener {
             Some(path) if handoff.renamed => {
                 let listener = std::os::unix::net::UnixListener::from(socket);
                 listener.set_nonblocking(true)?;
-                let metadata = std::fs::symlink_metadata(&path)?;
+                let metadata = std::fs::symlink_metadata(&path)
+                    .map_err(|error| anyhow::anyhow!("reading the socket {}: {error}", path.display()))?;
                 Ok(Self::Unix {
                     listener: UnixListener::from_std(listener)?,
                     owner: Some(Owner::Renamed {
@@ -392,6 +398,27 @@ mod tests {
             .expect_err("a regular file must not be replaced");
         assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
         assert_eq!(std::fs::read(&file).unwrap(), b"not a socket");
+    }
+
+    /// A socket bound beside its path and renamed onto it crosses the exec at the path it
+    /// serves at, and the next image accepts the connections that path reaches.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_renamed_socket_crosses_the_exec_at_its_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin.sock");
+        let mut previous = Listener::bind_over(&path, 0o600).unwrap();
+        let (handoff, descriptors) = previous.hand_over().unwrap();
+        let _previous = std::mem::ManuallyDrop::new(previous);
+        let mut descriptors = descriptors.into_iter();
+        let next = Listener::resume(handoff, &mut || {
+            descriptors
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("a descriptor"))
+        })
+        .unwrap();
+        std::os::unix::net::UnixStream::connect(&path).unwrap();
+        drop(next);
+        assert!(!path.exists(), "the next image's drop removes the file it serves at");
     }
 
     /// A handed-over Unix listener keeps its ownership in the next image: the
