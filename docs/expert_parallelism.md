@@ -5,18 +5,26 @@ Mixture-of-experts models can shard their routed experts across GPUs. UniServe s
 ## Schedulers sharing their experts
 
 ```toml
-# qwen3-moe/config.toml
+# qwen3-moe/Cargo.toml
+[package]
+name = "qwen3-moe"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.uniserve]
 model = "Qwen/Qwen3-30B-A3B"
 served_model_name = "qwen3-moe"
 data_parallel_size = 2
 
-[moe_config]
+[package.metadata.uniserve.moe_config]
 expert_parallel = true
 ```
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 uniserve serve qwen3-moe
 ```
+
+The packages below state their options the same way, under `[package.metadata.uniserve]` of the crate's `Cargo.toml` ([Configuration](configuration.md#package)); each block shows that table's options.
 
 Every scheduler keeps its own KV cache and attention, and its worker holds `1 / N` of each layer's routed experts. The schedulers run every expert layer together: before each forward, their workers agree over a host connection on which scheduler's batch runs and on the step's per-scheduler token capacity, and every other worker joins the step without tokens of its own, so its experts serve the tokens routed to them. A worker that is idle keeps joining. Schedulers sharing their experts each run one one-rank worker group.
 

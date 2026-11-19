@@ -33,22 +33,28 @@ server() {
     "$name" "$(words "$@")" "$environment"
 }
 
-# package NAME MODEL SERVED LAYOUT [OPTION...]: write the policy package of the server NAME, the
-# directory artifacts/minimax_h3/packages/NAME, whose name names the deployment, and print its path:
-# a config.toml of the checkpoint directory MODEL served under the name SERVED on this host's port
-# 18083, each OPTION as one TOML line of it (`max_running_requests = 2`,
-# `video_config.max_seconds = 15`), and the [[worker_groups]] tables of the package
-# configs/minimax_h3/LAYOUT.
+# package NAME MODEL SERVED LAYOUT [OPTION...]: write the package of the server NAME, a copy of the
+# crate configs/minimax_h3/LAYOUT at artifacts/minimax_h3/packages/NAME, and print its path: its
+# `[package] name` is NAME, which names the deployment, and its `[package.metadata.uniserve]` serves
+# the checkpoint directory MODEL under the name SERVED on this host's port 18083, with each OPTION
+# as one TOML line of it (`max_running_requests = 2`, `video_config.max_seconds = 15`) beside the
+# layout's own options and its worker groups.
 package() {
-  local package=$PWD/artifacts/minimax_h3/packages/$1 model=$2 served=$3 layout=$4
+  local package=$PWD/artifacts/minimax_h3/packages/$1 name=$1 model=$2 served=$3
+  local layout=$PWD/configs/minimax_h3/$4 options
   shift 4
-  mkdir -p "$package"
-  {
+  options=$(
     printf 'model_dir = "%s"\nserved_model_name = "%s"\n' "$model" "$served"
     printf 'admin_config = { host = "127.0.0.1", port = 18083 }\n'
     printf '%s\n' "$@"
-    sed -n '/^\[\[worker_groups\]\]/,$p' "$PWD/configs/minimax_h3/$layout/config.toml"
-  } > "$package/config.toml"
+  )
+  rm -rf "$package" && mkdir -p "${package%/*}" && cp -r "$layout" "$package"
+  OPTIONS=$options awk -v name="$name" '
+    /^name = / { print "name = \"" name "\""; next }
+    /^(model|served_model_name) = / { next }
+    { print }
+    /^\[package\.metadata\.uniserve\]$/ { print ENVIRON["OPTIONS"] }
+  ' "$layout/Cargo.toml" > "$package/Cargo.toml"
   printf '%s' "$package"
 }
 
@@ -99,7 +105,7 @@ suite() {
 }
 ```
 
-`plan` prints the points a selection resolves to, with every server command and environment as it will run; `run` measures them into `<output root>/<point>`, and `--reuse-deployment` keeps one server for consecutive points of the same server. A two-host server's package lists both hosts (`TWO_HOST`, the leader first) and places ranks on the second as its layout does; for each server the run starts, start `uniserve serve` with a copy of the same package on the second host, its `build_config` its own host's, as in [Two hosts](minimax_h3.md#two-hosts).
+`plan` prints the points a selection resolves to, with every server command and environment as it will run; `run` measures them into `<output root>/<point>`, and `--reuse-deployment` keeps one server for consecutive points of the same server. A two-host server's package lists both hosts, the leader first, and places ranks on the second, as the crate of its layout does (`hosts` in the `-two-host` crates); for each server the run starts, start `uniserve serve` with a copy of the same package on the second host, its `build_config` its own host's, as in [Two hosts](minimax_h3.md#two-hosts).
 
 ## FastH3 post
 
@@ -116,12 +122,12 @@ Every FastH3 deployment states `max_model_len = 16384`, `video_config.max_second
 ```bash
 BF16=/workspace/models/FastVideo-FastH3-8-Step-V2
 NVFP4=/workspace/models/FastVideo-FastH3-8-Step-V2-NVFP4
-TWO_HOST=('hosts = ["rank-1", "rank-2"]')
 FASTH3=('max_model_len = 16384' 'video_config.max_seconds = 15' 'dtype = "bfloat16"')
 
-# fasth3 CONFIGURATION PRECISION LATENCY THROUGHPUT CONCURRENCIES: the servers and points of one
-# configuration and precision (bf16, nvfp4), its LATENCY and THROUGHPUT servers named, and the suite
-# of its latency point and its throughput points at each of CONCURRENCIES.
+# fasth3 CONFIGURATION PRECISION LATENCY_SERVER THROUGHPUT_SERVER CONCURRENCIES: the servers and
+# points of one configuration and precision (bf16, nvfp4), its latency and throughput servers named
+# LATENCY_SERVER and THROUGHPUT_SERVER, and the suite of its latency point and its throughput
+# points at each of CONCURRENCIES.
 fasth3() {
   local configuration=$1 precision=$2 latency=$3 throughput=$4 concurrencies=$5 points= c
   local name=$configuration-$precision
@@ -143,8 +149,8 @@ for precision in bf16 nvfp4; do
     fasth3 gb200-4 $precision gb200-4-$precision gb200-4-$precision "1 2 4 8"
   } > artifacts/minimax_h3/fasth3-gb200-4-$precision.toml
   {
-    uniserve gb200-8-$precision-latency $model FastH3 ulysses8-two-host 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.70' "${TWO_HOST[@]}" "${quality[@]}"
-    uniserve gb200-8-$precision-throughput $model FastH3 fasth3-ulysses4x2-two-host 'max_running_requests = 4' "${FASTH3[@]}" 'mem_fraction_static = 0.70' "${TWO_HOST[@]}" "${quality[@]}"
+    uniserve gb200-8-$precision-latency $model FastH3 ulysses8-two-host 'max_running_requests = 2' "${FASTH3[@]}" 'mem_fraction_static = 0.70' "${quality[@]}"
+    uniserve gb200-8-$precision-throughput $model FastH3 fasth3-ulysses4x2-two-host 'max_running_requests = 4' "${FASTH3[@]}" 'mem_fraction_static = 0.70' "${quality[@]}"
     fasth3 gb200-8 $precision gb200-8-$precision-latency gb200-8-$precision-throughput "1 2 4 8 16"
   } > artifacts/minimax_h3/fasth3-gb200-8-$precision.toml
   {
@@ -326,7 +332,7 @@ OMNIREF=/workspace/models/FastVideo-FastH3-Omni-8-Step-V1
   uniserve gb200-8-omniref-refs $OMNIREF MiniMax-H3 ulysses8-reference-two-host 'max_running_requests = 2' \
     'max_model_len = 24576' 'video_config.text_capacities = [4096, 7168, 8192, 9216, 10240, 12288, 15360]' \
     'video_config.max_seconds = 15' 'video_config.max_condition_rows = 56192' \
-    "media_config.directory = \"$INPUTS\"" 'mem_fraction_static = 0.70' 'dtype = "bfloat16"' "${TWO_HOST[@]}" \
+    "media_config.directory = \"$INPUTS\"" 'mem_fraction_static = 0.70' 'dtype = "bfloat16"' \
     'quantization.mode = "quality"'
   points=
   for seconds in 5 10 15; do

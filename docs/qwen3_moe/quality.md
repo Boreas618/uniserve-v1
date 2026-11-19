@@ -67,7 +67,7 @@ The BF16 and NVFP4 cells name no attention backend, so each implementation selec
 
 Both sides run the evaluator of this checkout, `tools/eval`; only the server each run starts differs. The reference side is a **second checkout of the baseline tree**, `git worktree add "$HOME/gsm8k-reference" f1de185a2` with its own `uv sync`, so the two implementations never share an environment: the daemon resolves its other processes through `$VIRTUAL_ENV/bin/uniserve`, so each server runs with its own tree's environment. The candidate side installs its root package's release binary into this checkout's environment, and `cmp` proves the installed copy is the build; `--help` does not.
 
-A cell's point is written at use from the cell's values in [Checkpoint and cells](#checkpoint-and-cells); `cell` below writes it for one side, the server command naming that side's executable and environment. Both sides serve the same options, one policy package per cell and side: the candidate serves the package's directory, and the reference tree, whose `serve` reads its options from a configuration file, the package's `config.toml` (`--config`):
+A cell's point is written at use from the cell's values in [Checkpoint and cells](#checkpoint-and-cells); `cell` below writes it for one side, the server command naming that side's executable and environment. Both sides serve the same options, one directory per cell and side: the candidate serves a package, a crate whose `Cargo.toml` names the cell and states the options under `[package.metadata.uniserve]`, and the reference tree, whose `serve` reads its options from a configuration file (`--config`), the same options as a TOML file of their own, `options.toml`:
 
 ```bash
 cargo build --release -p eval        # target/release/uniserve-eval
@@ -76,12 +76,12 @@ GSM8K=                               # a local copy of the test split, or empty 
 
 # cell NAME CHECKPOINT PRECISION KV_DTYPE SIDE [ATTENTION]: the profile of one cell's run on SIDE
 # (reference or candidate), on the server of that side's tree, with the attention provider ATTENTION
-# when it is given. Its policy package is artifacts/qwen3_moe/packages/SIDE/NAME.
+# when it is given. Its directory is artifacts/qwen3_moe/packages/SIDE/NAME: the candidate's package
+# NAME, or the reference's options.toml.
 cell() {
-  local package=$PWD/artifacts/qwen3_moe/packages/$5/$1 tree=$PWD attention= command
+  local directory=$PWD/artifacts/qwen3_moe/packages/$5/$1 tree=$PWD attention= options command
   [ -n "${6:-}" ] && attention="attention_backend = \"$6\""
-  mkdir -p "$package"
-  cat > "$package/config.toml" <<EOF
+  options=$(cat <<EOF
 model_dir = "$2"
 served_model_name = "Qwen3-30B-A3B"
 tensor_parallel_size = 1
@@ -93,10 +93,18 @@ admin_config = { host = "127.0.0.1", port = 18081 }
 scheduler_config = { chunked_prefill_size = 16384 }
 kv_cache_config = { max_tokens = 65536, block_size = 64, dtype = "$4" }
 EOF
-  command="\"$tree/.venv/bin/uniserve\", \"serve\", \"$package\""
+)
+  mkdir -p "$directory"
   if [ "$5" = reference ]; then
     tree=$REFERENCE
-    command="\"$tree/.venv/bin/uniserve\", \"serve\", \"--config\", \"$package/config.toml\""
+    printf '%s\n' "$options" > "$directory/options.toml"
+    command="\"$tree/.venv/bin/uniserve\", \"serve\", \"--config\", \"$directory/options.toml\""
+  else
+    mkdir -p "$directory/src"
+    printf 'fn main() {}\n' > "$directory/src/main.rs"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2024"\npublish = false\n\n[package.metadata.uniserve]\n%s\n\n[workspace]\n' \
+      "$1" "$options" > "$directory/Cargo.toml"
+    command="\"$tree/.venv/bin/uniserve\", \"serve\", \"$directory\""
   fi
   cat <<EOF
 [servers.$1]
