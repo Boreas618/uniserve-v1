@@ -123,10 +123,15 @@ formulas = ["Finality", "Released"]
 assumptions = ["E1", "M1", "S6"]
 violated_by = ["ReserveFirst", "UnleasedHold"]
 status = "checked"
-configurations = ["MC_Finality", "MC_FinalityReshard", "MC_FinalityHybrid", "MC_FinalityReuse", "MC_FinalityStale", "MC_FinalitySwitch", "MC_FinalityRoom"]
-not_proved = """A proof ranks each request's progress through every other request's and the \
-environment's steps by ENABLED over the whole model; the design configurations are not searched \
-for it, since liveness checking admits no symmetry."""
+configurations = ["MC_Handoff", "MC_Reshard", "MC_Hybrid", "MC_Stale", "MC_FinalityReuse", "MC_FinalitySwitch", "MC_FinalityRoom"]
+not_proved = """Checked with no symmetry, which liveness checking does not admit: in the design \
+configurations MC_Handoff, MC_Reshard, MC_Hybrid and MC_Stale on their own constants under FairSpec \
+(tlc.sh with LIVE), and for MC_Reuse and MC_Switch, which without their symmetry of up to 72 \
+permutations would have billions and tens of billions of states, in a configuration of the features \
+of each (MC_FinalityReuse, MC_FinalitySwitch); room across replicas in MC_FinalityRoom (log.md \
+entries 21, 25, 26 and 33). Not proved: a proof ranks each request's progress through every other \
+request's and the environment's steps by ENABLED over the whole model, which TLAPS's support for \
+ENABLED does not reach at KvPlane's size."""
 
 [[property]]
 id = "D9"

@@ -4,7 +4,11 @@
 # the states of a complete search.
 #   tlc.sh CONFIG [-- extra TLC arguments]
 # With HAZARDS=Name the hazard of that name is switched on. With ONLY="Inv..."
-# the configuration's invariants are replaced by TypeOK and the ones named.
+# the configuration's invariants are replaced by TypeOK and the ones named. With
+# LIVE=1 the configuration is searched for D8 (`Finality`, `Released`) under
+# `FairSpec` on its own constants, with no symmetry (TLC may miss a violation of
+# a temporal property under symmetry) and the liveness check once the states
+# are found.
 # The full output and TLC's states are kept in $TLC_LOGS (default:
 # artifacts/verification/data-plane under the repository, on the shared disk).
 set -u
@@ -15,7 +19,17 @@ logs=${TLC_LOGS:-$(cd "$here/../../.." && pwd)/artifacts/verification/data-plane
 # The configurations run from configs/; the modules they extend lie in model/,
 # properties/ and proof/, which TLC searches as its library.
 cd "$here/configs"
-cfg="$here/configs/$config.cfg"; name="$config"
+cfg="$here/configs/$config.cfg"; name="$config"; spec="$config.tla"; live=()
+if [ -n "${LIVE:-}" ]; then
+    # A module that adds D8's fairness and formulas to the configuration's own.
+    name="${config}Live"; spec="$logs/$name.tla"; live=(-lncheck final)
+    printf -- '---- MODULE %s ----\nEXTENDS %s, PlaneFinality\n====\n' "$name" "$config" > "$spec"
+    awk '/^SPECIFICATION/ { print "SPECIFICATION FairSpec"; next }
+         /^SYMMETRY/ { next }
+         /^PROPERTIES/ { print; print "    Finality Released"; skip = 1; next }
+         skip && /^    / { next } { skip = 0; print }' "$cfg" > "$logs/$name.cfg"
+    cfg="$logs/$name.cfg"
+fi
 if [ -n "${HAZARDS:-}" ]; then
     name="$name-$HAZARDS"; sed "s/Hazards = {}/Hazards = {\"$HAZARDS\"}/" "$cfg" > "$logs/$name.cfg"; cfg="$logs/$name.cfg"
 fi
@@ -30,8 +44,8 @@ log="$logs/$name.log"
 # fairness keeps them on a local disk ($TLC_STATES), not on a network file system.
 states=${TLC_STATES:-$logs}; mkdir -p "$states"
 "$T"/jdk-21.0.13+9/bin/java -XX:+UseParallelGC -Xmx${TLC_HEAP:-32g} \
-    -DTLA-Library="$here/model:$here/properties:$here/proof" -cp "$T/tla2tools.jar" tlc2.TLC \
-    -workers ${TLC_WORKERS:-32} -noGenerateSpecTE -metadir "$states/states-$name" -config "$cfg" "$@" "$config.tla" > "$log" 2>&1
+    -DTLA-Library="$here/configs:$here/model:$here/properties:$here/proof" -cp "$T/tla2tools.jar" tlc2.TLC \
+    -workers ${TLC_WORKERS:-32} -noGenerateSpecTE -metadir "$states/states-$name" -config "$cfg" "${live[@]}" "$@" "$spec" > "$log" 2>&1
 status=$?
 # The states directory is only TLC's working store: removed once the run ends.
 rm -rf "$states/states-$name"

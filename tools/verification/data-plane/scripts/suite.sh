@@ -2,7 +2,8 @@
 # The suite of the data plane's model: every configuration of the design
 # completes with no violation of PlaneSafety, ConfigUntouched or the proof's
 # inductive invariant IndInv, every hazard violates the property stated for it,
-# every witness of reachability is violated, D8 holds in the finality
+# every witness of reachability is violated, D8 holds in the design
+# configurations its liveness check reaches and in the finality
 # configurations, and it fails across two replicas of one page each without
 # either guard that gives a request's pages room there (ReserveFirst,
 # UnleasedHold).
@@ -105,8 +106,14 @@ for part in $parts; do
                 done
             done <<< "$witnesses" ;;
         finality)
-            for config in MC_Finality MC_FinalityReshard MC_FinalityHybrid MC_FinalityStale \
-                          MC_FinalityReuse MC_FinalitySwitch MC_FinalityRoom; do
+            # D8 in each design configuration whose states without symmetry TLC's
+            # liveness check reaches, and in a configuration of the features of each
+            # of the two it does not (MC_Reuse, MC_Switch: up to 72 times their states).
+            for entry in MC_Handoff:8 MC_Reshard:8 MC_Hybrid:16 MC_Stale:48; do
+                config=${entry%:*}; workers=${entry#*:}
+                TLC_WORKERS=$workers TLC_HEAP=$((workers * 4))g LIVE=1 run "$config FairSpec" "$config" none &
+            done
+            for config in MC_FinalityReuse MC_FinalitySwitch MC_FinalityRoom; do
                 TLC_WORKERS=8 TLC_HEAP=64g run "$config" "$config" none &
             done
             for hazard in ReserveFirst UnleasedHold; do
