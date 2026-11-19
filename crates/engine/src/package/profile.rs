@@ -167,8 +167,14 @@ fn models(
     let module = super::module(&deployment).unwrap_or_else(|error| panic!("the package: {error}"));
     let architecture = super::architecture(&checkpoint).expect("the checkpoint's architecture");
     let loader = WeightLoader::new(&checkpoint, &store, None);
-    let package = super::load(&module, &architecture, &checkpoint, &loader, &[])
-        .unwrap_or_else(|error| panic!("the package's model: {error}"));
+    let package = super::load(
+        &module,
+        (&architecture, &family.request),
+        &checkpoint,
+        &loader,
+        &[],
+    )
+    .unwrap_or_else(|error| panic!("the package's model: {error}"));
 
     (native, package)
 }

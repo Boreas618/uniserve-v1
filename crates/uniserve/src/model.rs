@@ -104,7 +104,10 @@ impl Call {
 pub struct Batch<'step, S = ()> {
     /// The token ids of the step, every request's after the previous one's.
     pub ids: &'step Tensor,
-    /// The position of each token in its request.
+    /// The position of each token in its request, `[tokens]`; or, for a step lent the rows of a
+    /// context keyed by content whose rows take a position on several rotary axes (an image's
+    /// rows: time, row and column), each token's coordinates, `[axes, tokens]`: a token the
+    /// context holds no row at takes its position on every axis.
     pub positions: &'step Tensor,
     /// Where each request's tokens begin in `ids`, with the total after the last.
     pub offsets: &'step Tensor,

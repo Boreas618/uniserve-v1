@@ -564,6 +564,7 @@ impl Forward for EncoderRunner {
             max_kv_len: bucket.tokens,
             draft_lens: None,
             rope_positions: None,
+            image_rows: None,
             live_tokens: None,
             token_ids: None,
             token_history: None,

@@ -15,6 +15,19 @@
 //! | | Yes: [`Context::overwrite`] | The context is private; a copy is published at page boundaries |
 //! | What does a position depend on? | Every input up to it: the default | The key is the digest of the input prefix |
 //! | | The input of the call that wrote it: [`Context::content`] | The key is the digest of that input |
+//!
+//! ## A context keyed by content
+//!
+//! An encoder's output is a context of [`Context::content`]: an image's encoding is a function of
+//! the image alone, which the base keys by the image's digest and shares between requests. One
+//! call writes it and the request's steps read it, and each is lent the halves of what it does:
+//!
+//! | Call | `past` | `present` |
+//! | --- | --- | --- |
+//! | The call that writes it (`encode`) | Its input: an image's patch rows, `[patches, width]` | Its rows: `[rows, bytes / element]` in the element type the model computes them in |
+//! | A step that reads it | The rows it holds at the step's tokens, `[tokens, width]`; any row at a token it does not hold | One U8 flag a token, `[tokens, 1]`: set where the context holds the token's position |
+//!
+//! A step whose tokens can hold no row of it (a decode) is lent neither half: both are unbound.
 
 use serde::{Deserialize, Serialize};
 

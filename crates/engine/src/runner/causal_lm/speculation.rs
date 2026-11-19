@@ -1231,6 +1231,7 @@ impl CausalLmRunner {
             max_kv_len: self.config.max_kv_len,
             draft_lens: None,
             rope_positions: None,
+            image_rows: None,
             live_tokens: Some(self.column(Column::LiveTokens, 1)?),
         };
         batch.check()?;
@@ -1520,6 +1521,7 @@ impl CausalLmRunner {
             max_kv_len: self.config.max_kv_len,
             draft_lens: None,
             rope_positions: None,
+            image_rows: None,
             live_tokens: Some(self.column(Column::LiveTokens, 1)?),
         };
         batch.check()?;
@@ -1634,6 +1636,7 @@ impl CausalLmRunner {
                 max_kv_len: self.config.max_kv_len,
                 draft_lens: None,
                 rope_positions: None,
+                image_rows: None,
                 live_tokens: Some(self.column(Column::LiveRows, 1)?),
             };
 

@@ -2048,6 +2048,10 @@ impl Forward for CausalLmRunner {
                 Some(features) => Some(features.rope(&positions, tokens)?),
                 None => None,
             },
+            image_rows: match images {
+                Some(features) => Some(features.rows(tokens)?),
+                None => None,
+            },
             positions,
             slot_mapping: self.column(Column::SlotMapping, tokens)?,
             seq_lens: self.column(Column::SeqLens, rows)?,
@@ -2177,21 +2181,16 @@ impl Forward for CausalLmRunner {
         };
 
         // A model that computes its step whole chooses its rows' tokens in its own forward,
-        // through the selection; any other runs its layers and its head here.
-        let stepped = images
-            .is_none()
-            .then(|| {
-                in_step.set(true);
-                let stepped = self.model.step(
-                    &batch,
-                    (&ids, &logits_rows, &parameters),
-                    (&cache, state.as_ref()),
-                    &mut select,
-                );
-                in_step.set(false);
-                stepped
-            })
-            .flatten();
+        // through the selection, and places a prefill's image rows itself; any other runs its
+        // layers and its head here, over embeddings with the image rows placed.
+        in_step.set(true);
+        let stepped = self.model.step(
+            &batch,
+            (&ids, &logits_rows, &parameters),
+            (&cache, state.as_ref()),
+            &mut select,
+        );
+        in_step.set(false);
         let hidden = match stepped {
             Some(stepped) => stepped.map(|(hidden, _)| hidden),
             None => {

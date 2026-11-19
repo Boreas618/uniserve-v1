@@ -166,6 +166,7 @@ fn token_batch(columns: [Tensor; 5], rows: usize, bound: u32) -> TokenBatch {
         max_kv_len: bound,
         draft_lens: None,
         rope_positions: None,
+        image_rows: None,
         live_tokens: None,
     }
 }

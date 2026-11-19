@@ -20,7 +20,7 @@
 
 use crate::family::{Family, RootFile};
 use crate::image::{ImageFamily, ImageProcessor};
-use crate::qwen_vl::ProcessorConfig;
+use crate::qwen_vl::{ImageRules, ProcessorConfig};
 use crate::serving::{
     ChatCheckpoint, ChatProfile, ChatTemplate, ReasoningFormat, Serving, ToolCallFormat,
 };
@@ -122,7 +122,7 @@ impl ImageFamily for Images {
             return Err(format!("{} processor files, two expected", files.len()));
         };
 
-        let processor = ProcessorConfig::parse(image, video)?;
+        let processor = ImageRules::parse(image, video)?;
         Ok(Box::new(processor))
     }
 }

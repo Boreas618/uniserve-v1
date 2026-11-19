@@ -87,6 +87,7 @@ fn batch(phase: Phase, page_size: u32, on_meta: bool) -> TokenBatch {
         max_kv_len: 4096,
         draft_lens: None,
         rope_positions: None,
+        image_rows: None,
         live_tokens: None,
         token_ids: None,
         token_history: None,

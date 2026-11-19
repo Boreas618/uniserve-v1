@@ -4,19 +4,22 @@
 //! - [`ProcessorConfig`] is the checkpoint's image and video processor configuration, with the
 //!   `smart_resize` of each ([`ProcessorConfig::image_grid`], [`ProcessorConfig::video_grid`]) and
 //!   the tokens one temporal block of a grid presents ([`ProcessorConfig::block_tokens`]);
+//! - [`ImageRules`] is the image processor bound to a checkpoint: the configuration and the pixel
+//!   normalization its image processor states, as request processing and the worker read them;
 //! - [`sample_frames`] samples a clip at the video processor's 2 fps and labels its blocks;
-//! - [`position_span`] is how far an image block advances the rotary position of the text after it.
+//! - [`position_span`] is how far an image block advances the rotary position of the text after
+//!   it, and [`block_coordinates`] the rotary coordinates of the block's own rows.
 //!
 //! The arithmetic follows transformers' `Qwen2VLImageProcessor` and `Qwen3VLVideoProcessor`
 //! operation for operation, in `f64` where they compute in Python floats, so that every rounding
-//! lands on the same side. How the sized pixels become the tower's patch rows is the model's
-//! (`qwen3::vision::patch_format`).
+//! lands on the same side. The patch rows are the processor's `pixel_values`: each patch
+//! channel-major, the patches of a merge block together ([`ImagePatches`]).
 
 use scheduling::processing::video::VisionGrid;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::image::{ImageBlock, ImageProcessor};
+use crate::image::{ImageBlock, ImagePatches, ImageProcessor};
 
 /// The rate the video processor samples a clip at, in frames per second.
 pub const SAMPLE_FPS: f64 = 2.0;
@@ -229,7 +232,69 @@ impl ProcessorConfig {
     }
 }
 
-impl ImageProcessor for ProcessorConfig {
+/// The normalization transformers' `Qwen2VLImageProcessor` applies when its configuration states
+/// none: OpenAI CLIP's per-channel means and standard deviations.
+const CLIP_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
+const CLIP_STD: [f32; 3] = [0.268_629_54, 0.261_302_6, 0.275_777_1];
+
+/// The rotary axes of an image block's coordinates: time, row and column (Qwen3-VL's M-RoPE).
+const AXES: usize = 3;
+
+/// The image processor of a Qwen-VL checkpoint: its patch sizes and pixel budgets, and the
+/// normalization its image processor states (`image_mean`, `image_std`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageRules {
+    /// The image and video processors' patch sizes and budgets.
+    pub config: ProcessorConfig,
+    /// The per-channel means and standard deviations an image's pixels are normalized by.
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+}
+
+impl ImageRules {
+    /// Parses the image processor config and the video processor config, given as their texts in
+    /// [`ProcessorConfig::FILES`]' order.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProcessorConfig::parse`], and a normalization that is not three numbers a field or
+    /// whose deviations are not positive.
+    pub fn parse(image: &str, video: &str) -> Result<Self, String> {
+        let config = ProcessorConfig::parse(image, video)?;
+        let file = ProcessorConfig::FILES[0];
+        let image: Value =
+            serde_json::from_str(image).map_err(|error| format!("{file}: {error}"))?;
+
+        // A field the configuration does not state is the processor class's default.
+        let channels = |key: &str, default: [f32; 3]| -> Result<[f32; 3], String> {
+            let Some(values) = image.get(key) else {
+                return Ok(default);
+            };
+            let values: Vec<f32> = values
+                .as_array()
+                .filter(|values| values.len() == 3)
+                .and_then(|values| {
+                    values
+                        .iter()
+                        .map(|value| value.as_f64().map(|value| value as f32))
+                        .collect()
+                })
+                .ok_or_else(|| format!("{file}: `{key}` must be three numbers"))?;
+            Ok([values[0], values[1], values[2]])
+        };
+        let (mean, std) = (
+            channels("image_mean", CLIP_MEAN)?,
+            channels("image_std", CLIP_STD)?,
+        );
+        if std.iter().any(|value| *value <= 0.0) {
+            return Err(format!("{file}: `image_std` must be positive, got {std:?}"));
+        }
+
+        Ok(Self { config, mean, std })
+    }
+}
+
+impl ImageProcessor for ImageRules {
     fn placeholder(&self) -> &str {
         IMAGE_PAD
     }
@@ -242,13 +307,86 @@ impl ImageProcessor for ProcessorConfig {
     /// it advances by ([`position_span`]).
     fn block(&self, width: u32, height: u32) -> Result<ImageBlock, String> {
         let grid = self
+            .config
             .image_grid(height, width)
             .map_err(|error| error.to_string())?;
         Ok(ImageBlock {
-            tokens: grid.t * self.block_tokens(grid),
-            positions: position_span(grid, self.merge_size),
+            tokens: grid.t * self.config.block_tokens(grid),
+            positions: position_span(grid, self.config.merge_size),
         })
     }
+
+    fn grid(&self, width: u32, height: u32) -> Result<[u32; 3], String> {
+        let grid = self
+            .config
+            .image_grid(height, width)
+            .map_err(|error| error.to_string())?;
+        Ok([grid.t, grid.h, grid.w])
+    }
+
+    /// Three channels, each patch `temporal_patch_size` frames of `patch_size²` pixels.
+    fn patches(&self) -> ImagePatches {
+        ImagePatches {
+            side: self.config.patch_size,
+            temporal: self.config.temporal_patch_size,
+            merge: self.config.merge_size,
+            channels: 3,
+            mean: self.mean,
+            std: self.std,
+        }
+    }
+
+    /// A resized image's area is at most the image budget, in whole merged tokens.
+    fn max_tokens(&self) -> u32 {
+        let token = u64::from(self.config.factor()).pow(2).max(1);
+
+        u32::try_from(self.config.image_max_pixels / token).unwrap_or(u32::MAX)
+    }
+
+    fn coordinates(&self, grid: [u32; 3]) -> Result<Vec<Vec<i32>>, String> {
+        block_coordinates(grid, self.config.merge_size)
+    }
+}
+
+/// The rotary coordinates of the merged rows of a vision block of `grid` (patches, `[time,
+/// height, width]`) starting at position 0: `[time, row, column]` axis-major, the rows in raster
+/// order, time slowest. The merged row at `(i, j, k)` takes `(i, j, k)`, as Qwen3-VL's
+/// `get_vision_position_ids` places it (`modeling_qwen3_vl.py:918-924`).
+///
+/// # Errors
+///
+/// A grid that is not whole `merge × merge` blocks of at least one time step.
+pub fn block_coordinates(grid: [u32; 3], merge: u32) -> Result<Vec<Vec<i32>>, String> {
+    let [time, height, width] = grid;
+    if merge == 0
+        || time == 0
+        || height == 0
+        || width == 0
+        || !height.is_multiple_of(merge)
+        || !width.is_multiple_of(merge)
+    {
+        return Err(format!(
+            "the vision grid {grid:?} is not whole {merge}x{merge} merge blocks"
+        ));
+    }
+    let (rows, columns) = (height / merge, width / merge);
+    if i32::try_from(time.max(rows).max(columns)).is_err() {
+        return Err(format!(
+            "the vision grid {grid:?} spans more positions than an i32"
+        ));
+    }
+
+    let mut axes = vec![Vec::new(); AXES];
+    for t in 0..time as i32 {
+        for row in 0..rows as i32 {
+            for column in 0..columns as i32 {
+                axes[0].push(t);
+                axes[1].push(row);
+                axes[2].push(column);
+            }
+        }
+    }
+    Ok(axes)
 }
 
 /// The positions one vision block of `grid` (patches, whole `merge` blocks) advances the text
@@ -403,12 +541,58 @@ mod tests {
         ));
     }
 
+    /// The released processor bound with the normalization the release states.
+    fn rules() -> ImageRules {
+        ImageRules::parse(
+            r#"{"patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+                "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+                "size": {"shortest_edge": 65536, "longest_edge": 16777216}}"#,
+            r#"{"patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+                "size": {"shortest_edge": 4096, "longest_edge": 25165824}}"#,
+        )
+        .expect("the released processor")
+    }
+
     #[test]
     fn an_image_block_takes_its_merged_rows_and_spans_its_longer_side() {
-        let block = processor().block(1344, 768).expect("a keyframe");
+        let block = rules().block(1344, 768).expect("a keyframe");
         assert_eq!(block.tokens, 24 * 42);
         assert_eq!(block.positions, 42);
-        assert!(processor().block(201, 1).is_err());
+        assert!(rules().block(201, 1).is_err());
+    }
+
+    /// The worker sizes an image to the grid of its block, lays it out by the stated
+    /// normalization, and places the block's merged rows in raster order from position 0, each
+    /// axis its own index; the largest block fills the image budget.
+    #[test]
+    fn an_image_block_is_encoded_from_its_grid_at_raster_coordinates() {
+        let rules = rules();
+        assert_eq!(rules.grid(672, 448), Ok([1, 28, 42]));
+
+        let patches = rules.patches();
+        assert_eq!((patches.side, patches.temporal, patches.merge), (16, 2, 2));
+        assert_eq!((patches.mean, patches.std), ([0.5; 3], [0.5; 3]));
+        assert_eq!(rules.max_tokens(), 16_777_216 / (32 * 32));
+
+        let axes = rules.coordinates([1, 4, 6]).expect("whole merge blocks");
+        assert_eq!(axes[0], vec![0; 6]);
+        assert_eq!(axes[1], vec![0, 0, 0, 1, 1, 1]);
+        assert_eq!(axes[2], vec![0, 1, 2, 0, 1, 2]);
+        assert!(rules.coordinates([1, 3, 6]).is_err());
+    }
+
+    /// A configuration that states no normalization is normalized as transformers' processor
+    /// class normalizes it, and one whose deviation is not positive is refused.
+    #[test]
+    fn an_unstated_normalization_is_the_processor_class_default() {
+        let video = r#"{"patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+            "size": {"shortest_edge": 1, "longest_edge": 2}}"#;
+        let rules = ImageRules::parse(video, video).expect("a processor");
+        assert_eq!((rules.mean, rules.std), (CLIP_MEAN, CLIP_STD));
+
+        let refused = r#"{"patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+            "image_std": [0.5, 0.0, 0.5], "size": {"shortest_edge": 1, "longest_edge": 2}}"#;
+        assert!(ImageRules::parse(refused, video).is_err());
     }
 
     #[test]

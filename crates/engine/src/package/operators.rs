@@ -227,6 +227,16 @@ impl TensorHost {
                 Ok(vec![self.made(made)])
             })(),
 
+            ("where_cond", [Read(mask), Read(on_true), Read(on_false), Output]) => (|| {
+                let (on_true, on_false) = (self.tensor(*on_true)?, self.tensor(*on_false)?);
+                let made = self
+                    .tensor(*mask)?
+                    .broadcast_as(on_false.shape())
+                    .and_then(|mask| mask.where_cond(on_true, on_false))
+                    .map_err(tensor_fail)?;
+                Ok(vec![self.made(made)])
+            })(),
+
             ("matmul", [Read(lhs), Read(rhs), Output]) => (|| {
                 let made = self
                     .tensor(*lhs)?
