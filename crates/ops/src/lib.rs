@@ -150,7 +150,7 @@ pub use operand::Operand;
 pub use ops_derive::Args;
 pub use primitives::GENERIC_OPERATORS;
 pub use profiler::Profiler;
-pub use registry::{Args, Kernel, Op, Registry, begin_call, call, end_call};
+pub use registry::{Args, Kernel, Op, PACKAGE, Registry, begin_call, call, end_call};
 pub use storage::{empty, external, meta_tensor, operand, retained};
 pub use tolerance::Tolerance;
 pub use twins::{Twin, Twins};

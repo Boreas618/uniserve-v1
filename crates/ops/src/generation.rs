@@ -116,10 +116,13 @@ impl Generation {
 
     /// Whether every module the launch entry `key` of `operator` names is loaded in this
     /// generation: the entry of a call ([`crate::call`]) is the path it resolved to, its kernel's
-    /// identity and the key of every module its launch reached. An operator the registry does not
-    /// cover has no kernel here.
+    /// identity and the key of every module its launch reached. A kernel of the deployment's
+    /// module (identity [`crate::PACKAGE`]) is the module's, registered at any path of any
+    /// operator, the operators the module itself declares among them, so its entry is held once
+    /// its modules are; a kernel of any other identity is held only where this generation's
+    /// registry covers the operator.
     pub fn contains(&self, operator: &'static str, key: &str) -> bool {
-        self.registry.covers(operator)
+        self.resolves(operator, key)
             && key
                 .split(' ')
                 .skip(2)
@@ -129,7 +132,7 @@ impl Generation {
     /// The loaded images a launch of `operator` with the launch entry `key` runs: the modules
     /// the entry names that this generation loaded, in the entry's order.
     pub fn images(&self, operator: &'static str, key: &str) -> Vec<Arc<Image>> {
-        if !self.registry.covers(operator) {
+        if !self.resolves(operator, key) {
             return Vec::new();
         }
         key.split(' ')
@@ -137,6 +140,13 @@ impl Generation {
             .filter_map(|word| Key::parse(word).ok())
             .filter_map(|key| self.modules.get(&key).cloned())
             .collect()
+    }
+
+    /// Whether a call of `operator` with the launch entry `key` resolves to a kernel here: a
+    /// kernel of the deployment's module, which its own instance resolves, or one this
+    /// generation's registry covers.
+    fn resolves(&self, operator: &str, key: &str) -> bool {
+        key.split(' ').nth(1) == Some(crate::PACKAGE) || self.registry.covers(operator)
     }
 
     /// The generation numbered `number` with this one's registry, build and modules: what an
@@ -158,5 +168,32 @@ impl std::fmt::Debug for Generation {
             .field("number", &self.number)
             .field("modules", &self.modules.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::Generation;
+    use crate::registry::Registry;
+
+    /// A kernel the deployment's module registers is held by a generation whose registry covers
+    /// none of its operator, an operator the module declares itself, once the modules its launch
+    /// reached are loaded; an entry of another identity is not.
+    #[test]
+    fn a_generation_holds_the_kernels_of_the_deployment_module() {
+        let generation = Generation::new(1).with_registry(Arc::new(Registry::new()));
+        let unloaded = "a".repeat(64);
+
+        assert!(generation.contains("hc_expand", "hc_expand package"));
+        assert!(generation.contains("range_marker", "range_marker/attention package"));
+        assert!(!generation.contains("hc_expand", &format!("hc_expand package {unloaded}")));
+        assert!(!generation.contains("hc_expand", "hc_expand built-in"));
+        assert!(
+            generation
+                .images("hc_expand", "hc_expand package")
+                .is_empty()
+        );
     }
 }
