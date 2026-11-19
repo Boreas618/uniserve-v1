@@ -897,8 +897,10 @@ impl crate::api::events::Stats for Request {
     fn observe(&mut self, output: &RequestOutput) {
         let at = nanos_of(SystemTime::now());
         match output {
-            RequestOutput::Accepted(prompt) => {
-                self.responses.prompt = u32::try_from(prompt.token_ids.len()).unwrap_or(u32::MAX);
+            RequestOutput::Accepted {
+                prompt_token_ids, ..
+            } => {
+                self.responses.prompt = u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX);
             }
             RequestOutput::Scheduled { scheduled_at, .. } => {
                 self.responses.admitted_at = (scheduled_at * 1e9) as u64;

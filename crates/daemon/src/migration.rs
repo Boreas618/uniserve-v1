@@ -70,15 +70,14 @@
 //! video request the identity that keys its stored trajectories
 //! (`Trajectory::id`) when it is first submitted.
 
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
 use proto::request::{
-    CacheResume, Event, GenerationRequest, Lend, MigrationCause, RejectionKind,
-    Request, RequestId, Trajectory,
+    CacheResume, Event, GenerationRequest, Lend, MigrationCause, RejectionKind, Request, RequestId,
 };
 
 use crate::api::events::Events;
@@ -262,13 +261,24 @@ fn continuation(
             );
         }
         Request::Diffusion(request) => {
-            if let Some(stored) = &migration.stored {
-                stored.name_in(&mut request.trajectory, kept);
+            // The stored steps are named in the trajectory, keyed by what the engine that stored
+            // them computes: the next engine reads them when it computes the same, or when an
+            // epoch change keeps the state the request reached (`kept`), whatever its parallel
+            // configuration, from where the layout says the pages lie. A migration that stored
+            // none leaves the trajectory the request named before, which is the same at that
+            // step whenever it is read.
+            if migration.denoised_steps > 0 {
+                let trajectory = &mut request.trajectory;
+                trajectory.denoised_steps = migration.denoised_steps;
+                trajectory.state_seed = kept.and_then(|kept| kept.latent_seed);
+                trajectory
+                    .stored_layout
+                    .clone_from(&migration.stored_layout);
             }
             tracing::info!(
                 ?cause,
                 denoised_steps = request.trajectory.denoised_steps,
-                stored = migration.stored.is_some(),
+                stored = migration.denoised_steps > 0,
                 "a video request migrated to the engine that serves next"
             );
         }
@@ -279,7 +289,11 @@ fn continuation(
 /// States in a token request's record the private pages its previous life computed, by
 /// `provenance` unless an earlier life named them already, and the position its contexts
 /// reached, `num_computed_tokens`, which never goes back.
-fn reach(request: &mut GenerationRequest, provenance: Option<CacheResume>, num_computed_tokens: u32) {
+fn reach(
+    request: &mut GenerationRequest,
+    provenance: Option<CacheResume>,
+    num_computed_tokens: u32,
+) {
     if request.cache.resume.is_none() {
         request.cache.resume = provenance;
     }
@@ -288,61 +302,21 @@ fn reach(request: &mut GenerationRequest, provenance: Option<CacheResume>, num_c
     }
 }
 
-/// The steps of a video request's trajectory an engine stored when it ended
-/// the request at a step boundary, and its record of where they lie.
-struct Stored {
-    steps: NonZeroU32,
-    /// Where the engine put the stored trajectory's pages and how each
-    /// stored rank laid its part out (`Trajectory::stored_layout`); opaque to
-    /// the daemon.
-    layout: Vec<u8>,
-}
-
-impl Stored {
-    /// Names these steps in `trajectory`, keyed by what the engine that
-    /// stored them computes: the next engine reads them when it computes the
-    /// same, or when an epoch change keeps the state the request reached
-    /// (`kept`), whatever its parallel configuration, from where the record
-    /// says the pages lie.
-    fn name_in(&self, trajectory: &mut Trajectory, kept: Option<Kept>) {
-        trajectory.denoised_steps = self.steps.get();
-        trajectory.state_seed = kept.and_then(|kept| kept.latent_seed);
-        trajectory.stored_layout.clone_from(&self.layout);
-    }
-}
-
 /// Why a request left its engine, and what the engine stored of it
 /// (`Event::Migratable`).
 struct Migration {
     cause: MigrationCause,
-    /// The trajectory steps a video request's engine stored; `None` when it
-    /// stored none, and the request names the trajectory it named before,
-    /// which is the same at that step whenever it is read.
-    stored: Option<Stored>,
+    /// How many steps of a video request's trajectory its engine stored when
+    /// it ended the request at a step boundary; zero when it stored none, as
+    /// the request interface states none.
+    denoised_steps: u32,
+    /// Where the engine put the stored trajectory's pages and how each stored
+    /// rank laid its part out (`Trajectory::stored_layout`); opaque to the
+    /// daemon.
+    stored_layout: Vec<u8>,
     /// The KV a prefill replica lent at a handoff, which the continuation
     /// imports.
     lend: Option<Lend>,
-}
-
-impl Migration {
-    /// The migration an `Event::Migratable` states: its cause, the steps it
-    /// stored (none at zero, as the request interface states none) and the
-    /// KV it lent.
-    fn of(
-        cause: MigrationCause,
-        denoised_steps: u32,
-        stored_layout: Vec<u8>,
-        lend: Option<Lend>,
-    ) -> Self {
-        Self {
-            cause,
-            stored: NonZeroU32::new(denoised_steps).map(|steps| Stored {
-                steps,
-                layout: stored_layout,
-            }),
-            lend,
-        }
-    }
 }
 
 /// What the next `recv` or `migrate_pending` carries out.
@@ -485,12 +459,12 @@ impl RequestEvents {
                 stored_layout,
                 lend,
             } => {
-                self.pending = Some(Pending::Migration(Migration::of(
+                self.pending = Some(Pending::Migration(Migration {
                     cause,
                     denoised_steps,
                     stored_layout,
                     lend,
-                )));
+                }));
                 None
             }
             Event::Rejected {
@@ -838,7 +812,11 @@ impl Events for RequestEvents {
         // (`uniserve.request.Request`), stating the private pages and the position reached.
         let mut record = self.request.clone()?;
         if let Request::Generation(request) = &mut record {
-            reach(request, self.stream.cache_resume(), self.num_computed_tokens);
+            reach(
+                request,
+                self.stream.cache_resume(),
+                self.num_computed_tokens,
+            );
         }
         Some(prost::Message::encode_to_vec(&record.to_wire()))
     }
@@ -851,6 +829,7 @@ mod tests {
     use proto::handoff::TextDecode;
     use proto::request::{
         DiffusionRequest, DiffusionSamplingParams, PositionLogprobs, SamplingParams, TokenLogprob,
+        Trajectory,
     };
 
     use super::*;
@@ -1131,7 +1110,9 @@ mod tests {
         assert_eq!(continued.sampling.n_prompt_logprobs, 2);
         assert!(continued.sampling.return_prompt_logprobs);
         let started = decoded.iter().find_map(|event| match event {
-            DecodedTextEvent::Start { prompt, .. } => prompt.logprobs.as_ref(),
+            DecodedTextEvent::Start {
+                prompt_logprobs, ..
+            } => prompt_logprobs.as_ref(),
             _ => None,
         });
         assert_eq!(
@@ -1449,7 +1430,9 @@ mod tests {
             }
         }
         assert!(
-            !read.iter().any(|event| matches!(event, Event::Commit { .. })),
+            !read
+                .iter()
+                .any(|event| matches!(event, Event::Commit { .. })),
             "{read:?}"
         );
         let tokens: Vec<u32> = read
@@ -1594,11 +1577,9 @@ mod tests {
     }
 
     /// Routes every request to one hold, or to none.
-    struct Fixed(Option<Arc<RequestHold>>);
-
-    impl Reroute for Fixed {
+    impl Reroute for Option<Arc<RequestHold>> {
         fn reroute(&self, _: &Request) -> Option<Target> {
-            let hold = self.0.clone()?;
+            let hold = self.clone()?;
             Some(Target {
                 first: Next {
                     hold,
@@ -1620,7 +1601,7 @@ mod tests {
     impl Reroute for Late {
         fn reroute(&self, request: &Request) -> Option<Target> {
             let asked = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            (asked >= self.after).then(|| Fixed(Some(Arc::clone(&self.hold))).reroute(request))?
+            (asked >= self.after).then(|| Some(Arc::clone(&self.hold)).reroute(request))?
         }
     }
 
@@ -1688,7 +1669,7 @@ mod tests {
         };
         let served = Arc::new(RequestHold::new());
         served.serve(client());
-        let routes: Arc<dyn Reroute> = Arc::new(Fixed(Some(served)));
+        let routes: Arc<dyn Reroute> = Arc::new(Some(served));
         let hold = Arc::new(RequestHold::new());
         hold.serve(refusing());
         let migrator = Migrator::new(Arc::clone(&hold), 0, Some(Arc::downgrade(&routes)));
@@ -1714,7 +1695,7 @@ mod tests {
             "{ended:?}"
         );
 
-        let nowhere: Arc<dyn Reroute> = Arc::new(Fixed(None));
+        let nowhere: Arc<dyn Reroute> = Arc::new(None::<Arc<RequestHold>>);
         let migrator = Migrator::new(Arc::clone(&hold), 0, Some(Arc::downgrade(&nowhere)));
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(request(2))), None, None)

@@ -13,15 +13,6 @@ use proto::handoff::ToolCall;
 use proto::handoff::assistant_block::Block;
 use proto::handoff::{DecodedLogprobs, DecodedPromptLogprobs};
 
-/// The prompt the engine generates from.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PromptInfo {
-    /// Prompt token IDs submitted to the engine.
-    pub token_ids: Arc<[u32]>,
-    /// Per-position prompt log-probabilities, when requested.
-    pub logprobs: Option<DecodedPromptLogprobs>,
-}
-
 /// The name a finished request is reported under, in vLLM's vocabulary:
 /// `stop` for an end-of-sequence token, a stop token or string, or the end of
 /// the model's own output; `length` for the generation-length limit; `abort`
@@ -77,8 +68,13 @@ pub struct RequestUsage {
 /// tool-call events, then its `TokenDelta`.
 #[derive(Debug, Clone)]
 pub enum RequestOutput {
-    /// The engine admitted the request and began it: its prompt.
-    Accepted(PromptInfo),
+    /// The engine admitted the request and began it.
+    Accepted {
+        /// Prompt token IDs submitted to the engine.
+        prompt_token_ids: Arc<[u32]>,
+        /// Per-position prompt log-probabilities, when requested.
+        prompt_logprobs: Option<DecodedPromptLogprobs>,
+    },
     /// The engine scheduled the request for model execution.
     Scheduled {
         /// Engine wall-clock time, in UNIX seconds, at which the request

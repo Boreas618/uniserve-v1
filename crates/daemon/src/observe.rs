@@ -6,7 +6,8 @@
 //! arrives, never at an interval of its own. The span a report covers is the time since its
 //! scheduler's previous report, as the reports arrive, so no report period is assumed.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use proto::admin::Rates;
@@ -27,20 +28,16 @@ pub(crate) struct Sample {
     pub(crate) tokens: u64,
 }
 
-/// What the observer keeps between records.
-struct Kept {
-    samples: VecDeque<Sample>,
-    /// Each epoch's schedulers' latest report, where the next one's interval begins.
-    latest: BTreeMap<(u64, u32), Instant>,
-    /// How long a sample is kept after it arrived.
-    retention: Duration,
-}
-
 /// The schedulers' statistics of every epoch of one replica, kept for the longest span a reader
 /// reads back ([`Observer::retain`]), from which a trial reads the previous epoch's baseline and
 /// its own rates, and the transfers' control their step times.
 pub(crate) struct Observer {
-    kept: std::sync::Mutex<Kept>,
+    /// The reports of the last retention, in the order of their stamps. A scheduler's latest
+    /// report of an epoch is where its next one's interval begins.
+    samples: std::sync::Mutex<VecDeque<Sample>>,
+    /// How long a sample is kept after it arrived, in nanoseconds; it only grows
+    /// ([`Self::retain`]).
+    retention_ns: AtomicU64,
     /// Counts the records, which every reader waits on to decide as each one arrives.
     records: watch::Sender<u64>,
 }
@@ -49,11 +46,8 @@ impl Observer {
     /// An observer that keeps each report for `retention` after it arrived.
     pub(crate) fn new(retention: Duration) -> Self {
         Self {
-            kept: std::sync::Mutex::new(Kept {
-                samples: VecDeque::new(),
-                latest: BTreeMap::new(),
-                retention,
-            }),
+            samples: std::sync::Mutex::new(VecDeque::new()),
+            retention_ns: AtomicU64::new(nanoseconds(retention)),
             records: watch::Sender::new(0),
         }
     }
@@ -61,8 +55,8 @@ impl Observer {
     /// Keeps reports for `span` at least from now on: a reader that reads back further than the
     /// observer kept reads what it kept.
     pub(crate) fn retain(&self, span: Duration) {
-        let mut kept = service::lock(&self.kept);
-        kept.retention = kept.retention.max(span);
+        self.retention_ns
+            .fetch_max(nanoseconds(span), Ordering::Relaxed);
     }
 
     /// The records as they arrive: the receiver changes with every one.
@@ -77,10 +71,16 @@ impl Observer {
             // stamps and a reader that reads up to an instant it took before locking misses none
             // it will not read next time: a stamp taken before the lock could fall before that
             // instant while the sample is pushed after the reader's pass.
-            let mut kept = service::lock(&self.kept);
+            let mut samples = service::lock(&self.samples);
             let now = Instant::now();
-            let since = kept.latest.insert((epoch, scheduler), now);
-            kept.samples.push_back(Sample {
+            // Every sample stays as long as its scheduler's latest one would, so the latest
+            // sample of this scheduler and epoch that is kept is its previous report.
+            let since = samples
+                .iter()
+                .rev()
+                .find(|sample| sample.epoch == epoch && sample.scheduler == scheduler)
+                .map(|sample| sample.at);
+            samples.push_back(Sample {
                 at: now,
                 since,
                 epoch,
@@ -89,16 +89,13 @@ impl Observer {
                 batches: stats.batch_count,
                 tokens: stats.batch_tokens,
             });
-            let retention = kept.retention;
-            while kept
-                .samples
+            let retention = Duration::from_nanos(self.retention_ns.load(Ordering::Relaxed));
+            while samples
                 .front()
                 .is_some_and(|sample| now.duration_since(sample.at) > retention)
             {
-                kept.samples.pop_front();
+                samples.pop_front();
             }
-            kept.latest
-                .retain(|_, latest| now.duration_since(*latest) <= retention);
         }
         self.records.send_modify(|records| *records += 1);
     }
@@ -151,14 +148,18 @@ impl Observer {
         until: Instant,
         mut visit: impl FnMut(&Sample),
     ) {
-        for sample in service::lock(&self.kept)
-            .samples
+        for sample in service::lock(&self.samples)
             .iter()
             .filter(|sample| sample.epoch == epoch && sample.at >= from && sample.at < until)
         {
             visit(sample);
         }
     }
+}
+
+/// `span` in whole nanoseconds, saturating at `u64::MAX` (some 584 years).
+fn nanoseconds(span: Duration) -> u64 {
+    u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// The span an observer keeps for a deployment whose updates `options` configure: the longest a

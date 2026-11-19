@@ -25,7 +25,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::api::openai::{ApiError, RequestId, Trace};
-use crate::http::stream::HandedBody;
+use crate::http::stream::ResponseBody;
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
@@ -128,7 +128,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 /// service and then, for a response answered as one document (a non-streaming
 /// chat completion), the wait for that document: such a response returns from
 /// its handler with its head held while it generates, and the connection sends
-/// the head once the document exists (`HandedBody::bound_head`). A handler
+/// the head once the document exists (`ResponseBody::bound_head`). A handler
 /// that generates before it responds, such as `/v1/videos/sync`, is bounded
 /// through generation by the first part. The response body is not covered: a
 /// streamed chat completion and a video content download are bounded only
@@ -139,7 +139,7 @@ pub(crate) async fn enforce_timeout(timeout: Duration, request: Request, next: N
     let deadline = tokio::time::Instant::now() + timeout;
     match tokio::time::timeout_at(deadline, next.run(request)).await {
         Ok(response) => {
-            if let Some(body) = response.extensions().get::<HandedBody>() {
+            if let Some(body) = response.extensions().get::<ResponseBody>() {
                 body.bound_head(deadline, timed_out(timeout));
             }
             response

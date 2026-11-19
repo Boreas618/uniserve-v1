@@ -204,12 +204,14 @@ impl Handoff {
     ///
     /// The registration leaves the registry when it is dropped, which is when
     /// the response ended on this daemon. A response registered while a pause
-    /// runs is asked by it.
-    pub(crate) fn register(&self) -> Arc<Registration> {
+    /// runs is asked by it. `request_id` is the request's identity as the
+    /// deployment named it, which the frozen response reports.
+    pub(crate) fn register(&self, request_id: String) -> Arc<Registration> {
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (request, requested) = watch::channel(false);
         let registration = Arc::new(Registration {
             id,
+            request_id,
             request,
             requested,
             registrations: Arc::downgrade(&self.inner),
@@ -328,6 +330,8 @@ impl Drop for ConnectionState {
 #[derive(Debug)]
 pub(crate) struct Registration {
     id: u64,
+    /// The request's identity as the deployment named it.
+    pub(crate) request_id: String,
     /// Tells the response to pause at its next event boundary.
     request: watch::Sender<bool>,
     requested: watch::Receiver<bool>,
@@ -442,8 +446,8 @@ mod tests {
     #[tokio::test]
     async fn a_response_that_ends_before_it_freezes_does_not_hold_the_pause() {
         let handoff = Handoff::new();
-        let kept = handoff.register();
-        let ended = handoff.register();
+        let kept = handoff.register("kept".to_owned());
+        let ended = handoff.register("ended".to_owned());
         let freezing = tokio::spawn({
             let kept = Arc::clone(&kept);
             async move {
@@ -476,7 +480,7 @@ mod tests {
     #[tokio::test]
     async fn a_frozen_response_dropped_undecided_resumes() {
         let handoff = Handoff::new();
-        let kept = handoff.register();
+        let kept = handoff.register("kept".to_owned());
         let freezing = tokio::spawn({
             let kept = Arc::clone(&kept);
             async move {
@@ -525,7 +529,7 @@ mod tests {
     #[tokio::test]
     async fn a_response_that_registers_during_the_pause_is_handed_over_too() {
         let handoff = Handoff::new();
-        let held = handoff.register();
+        let held = handoff.register("held".to_owned());
         let (round_runs, running) = tokio::sync::oneshot::channel();
         let (go_on, released) = tokio::sync::oneshot::channel();
         let freezing = tokio::spawn({
@@ -543,7 +547,7 @@ mod tests {
         });
         running.await.expect("the round asked the held response");
 
-        let late = handoff.register();
+        let late = handoff.register("late".to_owned());
         let waiting = tokio::spawn(async move {
             asked(&late).await;
             late.report(frozen("late")).await
