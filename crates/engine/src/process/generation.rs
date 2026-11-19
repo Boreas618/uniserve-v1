@@ -24,7 +24,7 @@
 //! - **Trial**: [`commit`] releases the kept generation after its last batch; [`rollback`] serves
 //!   the kept generation again from one boundary.
 //!
-//! A generation of other graph options (`proto::config::GraphOptions`: the bucket catalog, the
+//! A generation of other graph options (`proto::config::GraphOptions`: the buckets, the
 //! candidates, the drafts) shapes the runners otherwise: [`kernels`] measures every runner's
 //! shape under them (`Worker::measure`), compiles and loads the modules their buckets launch
 //! beside the serving ones, makes the room their graphs and storage take beside what serves, maps
@@ -68,7 +68,7 @@ pub(crate) type Shapes = Vec<Vec<Option<Measured>>>;
 
 /// A generation's graph options where they differ from the serving ones: as the daemon states
 /// them, which every peer's process is told with what it measures, and as this process's runners
-/// take them, of the deployment's catalog bounds (`crate::process::shapes::runner_options`).
+/// take them, of the deployment's buckets bounds (`crate::process::shapes::runner_options`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Options {
     pub(crate) stated: proto::config::GraphOptions,

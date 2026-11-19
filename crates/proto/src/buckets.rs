@@ -1,4 +1,4 @@
-//! The graph catalog a deployment captures, and the bounds it puts on a batch.
+//! The graph buckets a deployment captures, and the bounds it puts on a batch.
 //!
 //! A deployment that serves captured graphs states which shapes it captured
 //! (`cuda_graph_config`). Those shapes bound the batch the engine admits — a
@@ -7,7 +7,7 @@
 //! this one function for them, so the deployment, the graphs it captured and
 //! the policy it runs cannot drift apart.
 
-/// The bounds a captured graph catalog puts on a batch.
+/// The bounds a captured graph buckets put on a batch.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Tiers {
     /// The largest decode batch, in rows.
@@ -17,13 +17,13 @@ pub struct Tiers {
     pub tokens: Option<u32>,
 }
 
-/// The bounds the captured graph catalog states.
+/// The bounds the captured graph buckets state.
 ///
 /// `rows` counts only the decode batch sizes: a prefill graph's token count
 /// says nothing about how many requests a decode step may hold. `tokens` is the
 /// largest of either list, because a decode bucket's token cost is its rows.
-/// Both are `None` when the deployment states no catalog, in which case the
-/// worker's own catalog bounds the batch and there is no stated figure to
+/// Both are `None` when the deployment states no buckets, in which case the
+/// worker's own buckets bound the batch and there is no stated figure to
 /// hold a policy's limits against.
 #[must_use]
 pub fn largest_tier(decode_batch_sizes: &[u32], prefill_token_sizes: &[u32]) -> Tiers {
@@ -56,7 +56,7 @@ mod tests {
                 rows: Some(8),
                 tokens: Some(8),
             },
-            "a decode-only catalog bounds the batch by its largest batch of rows"
+            "a decode-only buckets bound the batch by its largest batch of rows"
         );
         assert_eq!(
             largest_tier(&[], &[512]),

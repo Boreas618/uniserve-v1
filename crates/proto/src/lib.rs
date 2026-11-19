@@ -30,7 +30,7 @@
 extern crate self as proto;
 
 pub mod admin;
-pub mod catalog;
+pub mod buckets;
 pub mod config;
 pub mod histogram;
 pub mod media;

@@ -1064,10 +1064,10 @@ fn a_generation_of_other_buckets_serves_them_whole_from_its_switch_on() -> TestR
     let refused = bench.runner.execute(&prompt(2, &long), &tables());
     assert!(refused.is_err(), "{:?}", refused.map(|output| output.calls));
 
-    // The catalog of decodes of one and eight rows and prefills of up to sixteen tokens
+    // The buckets of decodes of one and eight rows and prefills of up to sixteen tokens
     // computes in a region of its own when the runner's cannot hold its peak.
-    let catalog = options(&[1, 8], &[8, 16], 2, 0);
-    bench.reshape(2, &catalog)?;
+    let graph_buckets = options(&[1, 8], &[8, 16], 2, 0);
+    bench.reshape(2, &graph_buckets)?;
     assert!(bench.runner.switch_shape(2)?);
     let decodes = |rows: u32| {
         bench

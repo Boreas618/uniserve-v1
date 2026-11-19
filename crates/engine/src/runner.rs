@@ -173,13 +173,13 @@ pub trait Forward: Send {
 }
 
 /// The options a kernel generation captures a causal runner's graphs for: the deployment's
-/// bucket catalog (`cuda_graph_config`, with the bounds of the deployment's batches), the
+/// the buckets (`cuda_graph_config`, with the bounds of the deployment's batches), the
 /// candidates a scored row reports (`max_logprobs`) and the drafts a verification holds at most
 /// (`speculative_config.num_draft_tokens`). A runner's shape follows from them
 /// ([`Runner::reshape`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraphOptions {
-    /// The catalog of a rank outside an expert union, before the drafts make its decode buckets
+    /// The buckets of a rank outside an expert union, before the drafts make its decode buckets
     /// verifications (`Buckets::for_batch`).
     pub buckets: buckets::Buckets,
     /// The most likely tokens a scored row reports beside its own.

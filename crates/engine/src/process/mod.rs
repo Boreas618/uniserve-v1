@@ -1067,7 +1067,7 @@ impl MainProcess {
     ///
     /// # Errors
     ///
-    /// Options of a catalog of a size of zero or one the deployment's bounds refuse
+    /// Options of a bucket size of zero or one the deployment's bounds refuse
     /// (`shapes::runner_options`), or an engine that has not started.
     fn shaped(
         &self,

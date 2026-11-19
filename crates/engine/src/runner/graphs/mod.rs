@@ -1105,7 +1105,7 @@ impl Graphs {
     /// record: one `serving` does not hold under the same key, and any native kernel of a bucket
     /// with no graph yet or whose launch table changed, since a native entry chooses its algorithm
     /// (a cuBLASLt matmul's, with its workspace) for each shape at that shape's first run, and a
-    /// generation's new bucket, such as one a catalog adds, runs shapes no serving bucket ran.
+    /// generation's new bucket, such as one an update adds, runs shapes no serving bucket ran.
     ///
     /// # Errors
     ///

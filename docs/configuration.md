@@ -311,7 +311,7 @@ The Transfer Server copies by its host's calibration, which `uniserve storage-se
 
 **Destination, per field:** `max_queued_requests`, `chunked_prefill_size`, `max_batch` and `max_num_batched_tokens` are the limits each scheduler obeys and the budget it hands the deployment's schedule ([Schedule](#schedule)), bounded by the build config's limits, which a change applies at each scheduler's next step within the batch the running processes were started for; `starvation_timeout` and `prefetch_min_tokens` take effect at each scheduler's next step; `schedule_fuel` is what every call into the deployment's schedule runs within, from the next generation on.
 
-**Read at:** the options are the schedulers' limits (`proto::config::SchedulerConfig::of`), where the captured decode graphs' rows and the deployment's running requests bound `max_batch`; a `max_num_batched_tokens` above the catalog is refused at load rather than clamped.
+**Read at:** the options are the schedulers' limits (`proto::config::SchedulerConfig::of`), where the captured decode graphs' rows and the deployment's running requests bound `max_batch`; a `max_num_batched_tokens` above the buckets is refused at load rather than clamped.
 
 
 | Option | Default | Meaning |
@@ -413,13 +413,13 @@ Each entry is the median over the point's reports of the step time over its run'
 
 ### `cuda_graph_config`
 
-**Destination: kernel generation.** A change of the buckets is a kernel generation (`generation`): every serving engine measures each runner's shape under the new catalog (its input layout, its region's peak, its ban masks, a speculating runner's kept rows, the kernels its buckets launch), compiles through the compile cache and loads the modules its launch tables name that the serving generation lacks, and captures every bucket of the shape in the background beside the serving graphs, in the runner's region or, when the shape's peak exceeds it, in a region of its own. Once every rank captured every bucket the engines switch to the new graphs whole at one batch boundary, with the schedulers' capacities, ceilings, step budget and graph tiers; the replaced graphs and their storage stay until the commit and serve again after a rollback. When a GPU cannot hold both sets of graphs and storage, its KV cache demotes the pages it gives up to the host tier and gives back tail segments until the update ends, and a validation of the change (`validate`) states the bytes and the units. A catalog whose buckets serve other phases (one with no decode size, for example) is refused at the preparation, and so is a size a deployment's bounds refuse. The buckets are no part of the layout that names the device KV regions (`EngineConfig::layout`).
+**Destination: kernel generation.** A change of the buckets is a kernel generation (`generation`): every serving engine measures each runner's shape under the new buckets (its input layout, its region's peak, its ban masks, a speculating runner's kept rows, the kernels its buckets launch), compiles through the compile cache and loads the modules its launch tables name that the serving generation lacks, and captures every bucket of the shape in the background beside the serving graphs, in the runner's region or, when the shape's peak exceeds it, in a region of its own. Once every rank captured every bucket the engines switch to the new graphs whole at one batch boundary, with the schedulers' capacities, ceilings, step budget and graph tiers; the replaced graphs and their storage stay until the commit and serve again after a rollback. When a GPU cannot hold both sets of graphs and storage, its KV cache demotes the pages it gives up to the host tier and gives back tail segments until the update ends, and a validation of the change (`validate`) states the bytes and the units. Buckets whose buckets serve other phases (one with no decode size, for example) is refused at the preparation, and so is a size a deployment's bounds refuse. The buckets are no part of the layout that names the device KV regions (`EngineConfig::layout`).
 
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `decode_batch_sizes` | Worker catalog | Decode batch sizes captured, strictly increasing; the largest decode batch the worker admits is captured besides them |
-| `prefill_token_sizes` | Worker catalog | Prefill token counts captured, strictly increasing; the batch token bound is captured besides them, for every row bucket up to the largest batch the worker admits |
+| `decode_batch_sizes` | Worker buckets | Decode batch sizes captured, strictly increasing; the largest decode batch the worker admits is captured besides them |
+| `prefill_token_sizes` | Worker buckets | Prefill token counts captured, strictly increasing; the batch token bound is captured besides them, for every row bucket up to the largest batch the worker admits |
 
 ### `worker_config`
 

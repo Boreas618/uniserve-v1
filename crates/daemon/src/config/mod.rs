@@ -871,7 +871,7 @@ impl Config {
                 "invalid `worker_config.{name}`: it must be positive"
             );
         }
-        // A token bound the deployment states above its own graph catalog is
+        // A token bound the deployment states above its own graph buckets is
         // refused here, by the option, before any weight loads: the engine
         // admits no batch larger than its largest captured bucket, so a step
         // could never use what the bound states. A stated value is never
@@ -930,7 +930,7 @@ impl Config {
         // requests a decode step may hold.
         if let Some(ceiling) = tiers.rows {
             let batch = u32::try_from(self.scheduler_config.max_batch.get()).unwrap_or(u32::MAX);
-            // A batch the deployment leaves unstated follows the catalog (a step's budget takes
+            // A batch the deployment leaves unstated follows the buckets (a step's budget takes
             // the smaller of the two), so only a stated batch can be outside it.
             anyhow::ensure!(
                 batch <= ceiling || !stated.contains("scheduler_config.max_batch"),

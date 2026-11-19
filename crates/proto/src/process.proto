@@ -548,18 +548,18 @@ message Prepare {
   optional GraphOptions graphs = 5;
 }
 
-// The options a generation's CUDA graphs are captured for: the bucket catalog
+// The options a generation's CUDA graphs are captured for: the buckets
 // (`cuda_graph_config`), the candidates a scored row reports
 // (`max_logprobs`), the drafts a verification holds at most
 // (`speculative_config.num_draft_tokens`) and the deployment's package.
 message GraphOptions {
   reserved 7;
   reserved "graph_pc_sampling";
-  // The decode batch sizes, when `decode_stated`; the worker's catalog
+  // The decode batch sizes, when `decode_stated`; the worker's buckets
   // otherwise.
   repeated uint32 decode_batch_sizes = 1;
   bool decode_stated = 2;
-  // The prefill token counts, when `prefill_stated`; the worker's catalog
+  // The prefill token counts, when `prefill_stated`; the worker's buckets
   // otherwise.
   repeated uint32 prefill_token_sizes = 3;
   bool prefill_stated = 4;
