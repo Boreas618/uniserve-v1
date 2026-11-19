@@ -23,6 +23,14 @@ rule and written to the case's directory (``answers.json``,
 A greedy answer that lists the planets names the first of them, and one that
 explains the colour of the sky names its scattering: the recorded answers
 are the model's, not those of a forward that computes something else.
+
+On two GPUs the same comparison runs in each parallel shape of two ranks the
+native family serves the checkpoint in (:data:`SPLITS`): a tensor split, in
+which each rank holds its share of the vocabulary, of the attention and
+gated delta heads, of the shared expert, of the n-gram table's shards and of
+every expert's intermediate width, and an expert union of two one-rank
+schedulers, whose ranks each hold half of every layer's NVFP4 experts and
+exchange each token's routes in one launch.
 """
 
 from __future__ import annotations
@@ -148,14 +156,18 @@ def _text(ranked: Ranked) -> str:
     return "".join(token for token, _ in ranked)
 
 
-def test_the_qwen4_exp_package_answers_as_the_native_family(
-    deployments: Deployments, repository: Path
-):
-    with deployments.serve(options(), name="native") as server:
+def _compare(
+    deployments: Deployments, repository: Path, served: dict[str, Any]
+) -> None:
+    """Serves ``served`` through the native family and then through the
+    package, records both answers in the case's directory and holds the
+    package's to the native family's by the near-tie rule.
+    """  # noqa: D205
+    with deployments.serve(served, name="native") as server:
         native, native_scored = answers(server.base_url)
 
     with deployments.serve(
-        options(),
+        served,
         name="package",
         dependencies=_dependencies(repository),
         main=MAIN,
@@ -178,9 +190,12 @@ def test_the_qwen4_exp_package_answers_as_the_native_family(
     assert "Mercury" in _text(native[0]), _text(native[0])
     assert "scatter" in _text(native[1]).lower(), _text(native[1])
 
-    # The rank served the package's model, built from the crate, and its
+    # Every rank served the package's model, built from the crate, and its
     # answers and prompt scores are the native family's up to a near tie.
-    assert SERVED in log
+    ranks = served.get("tensor_parallel_size", 1) * served.get(
+        "data_parallel_size", 1
+    )
+    assert log.count(SERVED) >= ranks, log.count(SERVED)
     for index, (expected, actual) in enumerate(
         zip(native, package, strict=True)
     ):
@@ -193,3 +208,28 @@ def test_the_qwen4_exp_package_answers_as_the_native_family(
         chat.ranked_tokens(scored),
         "the scored answer",
     )
+
+
+def test_the_qwen4_exp_package_answers_as_the_native_family(
+    deployments: Deployments, repository: Path
+):
+    _compare(deployments, repository, options())
+
+
+# The parallel shapes of two GPUs the native family serves the checkpoint in,
+# as deployment options.
+SPLITS = {
+    "tensor": {"tensor_parallel_size": 2},
+    "experts": {
+        "data_parallel_size": 2,
+        "moe_config": {"expert_parallel": True},
+    },
+}
+
+
+@pytest.mark.gpus(2)
+@pytest.mark.parametrize("split", sorted(SPLITS, reverse=True))
+def test_the_qwen4_exp_package_answers_as_the_native_family_in_a_split(
+    deployments: Deployments, repository: Path, split: str
+):
+    _compare(deployments, repository, {**options(), **SPLITS[split]})

@@ -10,17 +10,19 @@
 //!   model's forward states of the keys and values it writes, its hidden width, its element
 //!   type and its vocabulary.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Weak;
 
 use nn::family::{ExpertOrder, ExpertShape, StateField, StateRows};
 use nn::functional::{self as f, Activation, StateAxes, WeightOrder};
 use nn::modules::{Precision, RotaryConfig, Spectrum};
-use nn::quantization::{Nvfp4Stack, Scheme};
+use nn::quantization::{Nvfp4Share, Nvfp4Stack, Scheme};
 use nn::weights::{PartBlock, WeightLayout, WeightSource};
 use nn::{ExpertExchange, KvCache, RecurrentState, TokenBatch, WeightLoader};
-use ops::moe::grouped::{GatherGemmNvfp4, RouteGemmNvfp4, WEIGHT_SCALE_LAYOUT};
+use ops::moe::ExpertExchange as ExchangeOp;
+use ops::moe::grouped::{GatherGemmNvfp4, RouteGemmNvfp4, WEIGHT_SCALE_LAYOUT, packed_width};
 use registry::{Argument, Handles, Host};
 use tensor::{DType, Device, Shape, Tensor};
 use uniserve::abi;
@@ -104,6 +106,9 @@ pub(crate) struct TensorHost {
     /// The packed expert stacks the package holds, by the handle of the stack's values: the
     /// grouped products over such a handle run the stack's packed kernels.
     packed: HashMap<u32, Nvfp4Stack>,
+    /// The tables the expert exchange's one launch reads beside packed stacks laid out for it,
+    /// by the handle of the stacked first projection's values.
+    fused: HashMap<u32, FusedTables>,
     /// Whether the call in progress is the model's `open`, in which the model's tensors are
     /// made: a computation there is one the load does once, never a launch.
     opening: bool,
@@ -189,8 +194,76 @@ pub(crate) type Read = (HashMap<String, Tensor>, HashMap<String, Nvfp4Stack>);
 pub(crate) enum ExpertStacks {
     /// `[held, 2 · intermediate, hidden]` and `[held, hidden, intermediate]`.
     Dense(Tensor, Tensor),
-    /// The calibrated NVFP4 stacks in the routed products' arrangement.
-    Packed(Box<Nvfp4Stack>, Box<Nvfp4Stack>),
+    /// The calibrated NVFP4 stacks in the routed products' arrangement, and in the expert
+    /// exchange's one launch's arrangement with its three `[held]` FP32 tables
+    /// ([`FusedTables`]) when the rank's mesh exchanges the block's routes.
+    Packed(Box<Nvfp4Stack>, Box<Nvfp4Stack>, Option<FusedTables>),
+}
+
+/// The three `[held]` FP32 tables the expert exchange's one launch multiplies NVFP4 experts by
+/// (`nn::functional::expert_exchange_fused`): the first product's dequantization (each expert's
+/// up/gate tensor scale times its rows' activation scale), the second product's, and the global
+/// scale the gated rows are encoded with.
+pub(crate) type FusedTables = [Tensor; 3];
+
+/// The experts the slots `first .. first + held` of the routed block `block` hold, in slot
+/// order: the deployment's `order` of the block, or the checkpoint's own order for a block it
+/// does not name.
+fn held_experts(order: &ExpertOrder, block: &str, first: usize, held: usize) -> Vec<u32> {
+    match order.get(block) {
+        Some(order) if !order.is_empty() => order.iter().skip(first).take(held).copied().collect(),
+        _ => (first as u32..(first + held) as u32).collect(),
+    }
+}
+
+/// The packed experts `gated`, `projected` of a routed layer over an expert group's `exchange`
+/// in its one launch (`nn::modules::MoE`'s fused exchange): the routes of `x`'s tokens (`ids`,
+/// `weights`) travel to the ranks that hold their experts, which multiply them in with the
+/// stacks' `tables`, and each token's sum comes back: `[tokens, hidden]`. `live_tokens` is the
+/// batch's count of live rows; a rank with no tokens of its own sends none.
+fn exchange_fused(
+    (x, ids, weights): (&Tensor, &Tensor, &Tensor),
+    (gated, projected, tables): (&Nvfp4Stack, &Nvfp4Stack, &FusedTables),
+    experts: u32,
+    live_tokens: Option<&Tensor>,
+    exchange: &ExpertExchange,
+) -> nn::Result<Tensor> {
+    if !exchange.fused {
+        return Err(nn::Error::Unsupported(
+            "packed experts run in the exchange's one launch, and the exchange lent is of \
+             two launches"
+                .to_owned(),
+        ));
+    }
+    let [up_gate_alpha, down_alpha, gated_scale] = tables;
+
+    f::expert_exchange_fused(
+        x,
+        ids,
+        weights,
+        live_tokens,
+        exchange,
+        gated,
+        projected,
+        [up_gate_alpha, down_alpha, gated_scale],
+        experts,
+    )
+}
+
+/// The name `open` keeps the stack `stack` (`up_gate` or `down`) of the experts `window` under
+/// the checkpoint module `list` under, read at the `columns` of each expert's width: the key a
+/// joined step finds the stack by.
+pub(crate) fn stack_key(list: &str, stack: &str, window: &[u32], columns: &Range<u32>) -> String {
+    format!("{list}.{stack}/{window:?}/{columns:?}")
+}
+
+/// The tables of [`FusedTables`], in their order.
+const FUSED_TABLES: [&str; 3] = ["up_gate_alpha", "down_alpha", "gated_scale"];
+
+/// The name `open` keeps the table `table` of the exchange's launch under, beside the stacked
+/// first projection kept as `up_gate` ([`stack_key`]).
+fn fused_key(up_gate: &str, table: &str) -> String {
+    format!("{up_gate}.{table}")
 }
 
 /// A tensor over extents alone: its extents and element type.
@@ -278,6 +351,7 @@ impl TensorHost {
             opened: HashMap::new(),
             opened_stacks: HashMap::new(),
             packed: HashMap::new(),
+            fused: HashMap::new(),
             opening: false,
             read: HashMap::new(),
             made: 0,
@@ -336,31 +410,52 @@ impl TensorHost {
     }
 
     /// The stacks of the experts `window` of `experts` under the checkpoint module `list`, whose
-    /// up, gate and down projections are `projections`, as the base's grouped products read
-    /// them, read through the loader the first time: dense stacks, or packed NVFP4 stacks with
-    /// their scales when the checkpoint stores the experts so (`nn::modules::MoE`'s reading of
-    /// a block it holds whole, in the routed products' arrangement).
+    /// up, gate and down projections are `projections`, at the `columns` of each expert's
+    /// intermediate width, as the base's grouped products read them, read through the loader
+    /// the first time: dense stacks, or packed NVFP4 stacks with their scales, a block of the
+    /// width padded with zeros to whole tiles of the packed products
+    /// (`ops::moe::grouped::packed_width`), in the expert exchange's arrangement with its
+    /// tables when the rank's mesh exchanges the block's routes. An `open` again binds what the
+    /// first read.
     fn opened_experts(
         &mut self,
         list: &str,
         [up, gate, down]: [&str; 3],
         window: &[u32],
-        experts: u32,
+        (experts, columns): (u32, Range<u32>),
     ) -> Result<ExpertStacks, String> {
-        let names = (format!("{list}.up_gate"), format!("{list}.down"));
-        let key = |name: &str| format!("{name}/{window:?}");
+        let exchanged = self.mesh.exchanges_experts();
+        let key = |stack: &str| stack_key(list, stack, window, &columns);
+        let tables = FUSED_TABLES.map(|table| fused_key(&key("up_gate"), table));
         if let (Some(up_gate), Some(down)) = (
-            self.opened_stacks.get(&key(&names.0)),
-            self.opened_stacks.get(&key(&names.1)),
+            self.opened_stacks.get(&key("up_gate")),
+            self.opened_stacks.get(&key("down")),
         ) {
+            let fused = match exchanged {
+                true => Some(
+                    tables
+                        .iter()
+                        .map(|name| {
+                            self.opened
+                                .get(name)
+                                .cloned()
+                                .ok_or_else(|| format!("the model's open read no table `{name}`"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                        .try_into()
+                        .map_err(|_| "three tables of the exchange".to_owned())?,
+                ),
+                false => None,
+            };
             return Ok(ExpertStacks::Packed(
                 Box::new(up_gate.clone()),
                 Box::new(down.clone()),
+                fused,
             ));
         }
         if let (Some(up_gate), Some(down)) = (
-            self.opened.get(&key(&names.0)),
-            self.opened.get(&key(&names.1)),
+            self.opened.get(&key("up_gate")),
+            self.opened.get(&key("down")),
         ) {
             return Ok(ExpertStacks::Dense(up_gate.clone(), down.clone()));
         }
@@ -368,11 +463,73 @@ impl TensorHost {
         let loader = self.loader()?;
         let fail = |error: nn::Error| format!("the experts of `{list}`: {error}");
         let first = window.first().copied().unwrap_or(0);
-        let packed = loader.scheme(&format!("{list}.{first}.{up}.weight")) == Scheme::Nvfp4;
+        let weight = |expert: u32, module: &str| format!("{list}.{expert}.{module}.weight");
+        let checkpoint = loader.checkpoint();
+        let dims = |name: String| {
+            checkpoint
+                .tensor(&name)
+                .map(|stored| stored.shape.dims().to_vec())
+                .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))
+        };
+
+        // Every expert's whole intermediate width is the rows of its up projection; a rank's
+        // block of it is a share of those rows and of the down projection's columns.
+        let up_dims = dims(weight(first, up))?;
+        let &[intermediate, _] = up_dims.as_slice() else {
+            return Err(format!(
+                "the experts of `{list}`: an up projection of {up_dims:?}"
+            ));
+        };
+        if columns.is_empty() || columns.end as usize > intermediate {
+            return Err(format!(
+                "the experts of `{list}`: columns {columns:?} of an intermediate width of \
+                 {intermediate}"
+            ));
+        }
+        let shared = columns.len() < intermediate;
+        let packed = loader.scheme(&weight(first, up)) == Scheme::Nvfp4;
 
         if packed {
             let representation = loader.representation().names();
-            let stack = |name: &str, projections: &[&str], layout| {
+            let count = u64::from(columns.end - columns.start);
+            let padded = u64::from(packed_width(columns.end - columns.start));
+            // A packed block holds whole block scales of sixteen, and the exchange's launch
+            // reads whole experts: a block of the width is the routed products' alone.
+            if shared && (exchanged || !count.is_multiple_of(16)) {
+                return Err(format!(
+                    "the experts of `{list}`: packed experts split into blocks of {count} \
+                     columns hold whole block scales of sixteen, and no expert group beside the \
+                     split exchanges them"
+                ));
+            }
+            let (rows, columns) = match shared {
+                true => (
+                    Some(Nvfp4Share::Rows {
+                        first: u64::from(columns.start),
+                        count,
+                        padded,
+                    }),
+                    Some(Nvfp4Share::Columns {
+                        first: u64::from(columns.start),
+                        count,
+                        padded,
+                    }),
+                ),
+                false => (None, None),
+            };
+            // Each stack in the arrangement its reading operator declares: the exchange's one
+            // launch, or the routed products'.
+            let (gated_layout, down_layout) = match exchanged {
+                true => (
+                    (ExchangeOp::FUSED_UP_GATE_VALUES, ExchangeOp::FUSED_SCALES),
+                    (ExchangeOp::FUSED_DOWN_VALUES, ExchangeOp::FUSED_SCALES),
+                ),
+                false => (
+                    (GatherGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
+                    (RouteGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
+                ),
+            };
+            let stack = |name: &str, projections: &[&str], layout, share| {
                 loader
                     .nvfp4_stack_share(
                         name,
@@ -383,45 +540,92 @@ impl TensorHost {
                         representation,
                         layout,
                         true,
-                        None,
+                        share,
                     )
-                    .map(|(stack, _)| stack)
                     .map_err(fail)
             };
-            let up_gate = stack(
-                &names.0,
-                &[up, gate],
-                (GatherGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
-            )?;
-            let down = stack(
-                &names.1,
-                &[down],
-                (RouteGemmNvfp4::WEIGHT_VALUES, WEIGHT_SCALE_LAYOUT),
-            )?;
-            self.opened_stacks.insert(key(&names.0), up_gate.clone());
-            self.opened_stacks.insert(key(&names.1), down.clone());
-            return Ok(ExpertStacks::Packed(Box::new(up_gate), Box::new(down)));
+            let (up_gate, up_scales) = stack(&key("up_gate"), &[up, gate], gated_layout, rows)?;
+            let (down_stack, down_scales) = stack(&key("down"), &[down], down_layout, columns)?;
+
+            // The exchange's launch dequantizes each product with the weight's tensor scale
+            // times its rows' activation scale, and encodes the gated rows with the second
+            // activation scale's reciprocal; a stacked first projection carries one tensor
+            // scale an expert, which up and gate share.
+            let fused = match exchanged {
+                true => {
+                    let values = [
+                        up_scales
+                            .chunks(2)
+                            .map(|scales| scales[0] * up_gate.activation_scale)
+                            .collect::<Vec<f32>>(),
+                        down_scales
+                            .iter()
+                            .map(|scale| scale * down_stack.activation_scale)
+                            .collect(),
+                        vec![down_stack.activation_scale.recip(); window.len()],
+                    ];
+                    let mut made = Vec::with_capacity(3);
+                    for (name, values) in tables.iter().zip(values) {
+                        let table = loader
+                            .root()
+                            .constant(name, DType::F32, window.len(), &values)
+                            .map_err(fail)?;
+                        made.push(table);
+                    }
+                    Some(made)
+                }
+                false => None,
+            };
+            let fused: Option<FusedTables> = match fused {
+                Some(made) => {
+                    for (name, table) in tables.iter().zip(&made) {
+                        self.opened.insert(name.clone(), table.clone());
+                    }
+                    Some(
+                        made.try_into()
+                            .map_err(|_| "three tables of the exchange".to_owned())?,
+                    )
+                }
+                None => None,
+            };
+            self.opened_stacks.insert(key("up_gate"), up_gate.clone());
+            self.opened_stacks.insert(key("down"), down_stack.clone());
+            return Ok(ExpertStacks::Packed(
+                Box::new(up_gate),
+                Box::new(down_stack),
+                fused,
+            ));
         }
 
         // Dense experts, one module an expert: each expert's up rows before its gate rows, and
-        // its down projection, as `nn::modules::MoE` reads a block of the module layout.
-        let checkpoint = loader.checkpoint();
-        let dims = |name: String| {
-            checkpoint
-                .tensor(&name)
-                .map(|stored| stored.shape.dims().to_vec())
-                .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))
-        };
-        let weight = |expert: u32, module: &str| format!("{list}.{expert}.{module}.weight");
-        let up_dims = dims(weight(first, up))?;
+        // its down projection, as `nn::modules::MoE` reads a block of the module layout; a
+        // rank's block is the rows of the up and gate projections and the columns of the down
+        // projection.
         let down_dims = dims(weight(first, down))?;
-        let (&[intermediate, hidden], count) = (up_dims.as_slice(), window.len()) else {
+        let (&[hidden, _], count) = (down_dims.as_slice(), window.len()) else {
             return Err(format!(
-                "the experts of `{list}`: an up projection of {up_dims:?}"
+                "the experts of `{list}`: a down projection of {down_dims:?}"
             ));
         };
-        let up_gate_shape = Shape::from(vec![count, 2 * intermediate, hidden]);
-        let down_shape = Shape::from(vec![count, down_dims[0], down_dims[1]]);
+        let (start, width) = (
+            u64::from(columns.start),
+            u64::from(columns.end - columns.start),
+        );
+        let (hidden_u, intermediate_u) = (hidden as u64, intermediate as u64);
+        let up_gate_shape = Shape::from(vec![count, 2 * width as usize, hidden]);
+        let down_shape = Shape::from(vec![count, hidden, width as usize]);
+        let rows_of = PartBlock {
+            start: start * hidden_u,
+            rows: width,
+            columns: hidden_u,
+            row_stride: hidden_u,
+        };
+        let columns_of = PartBlock {
+            start,
+            rows: hidden_u,
+            columns: width,
+            row_stride: intermediate_u,
+        };
 
         let up_gate_source = WeightSource::Parts {
             parts: window
@@ -429,17 +633,17 @@ impl TensorHost {
                 .flat_map(|&expert| [weight(expert, up), weight(expert, gate)])
                 .collect(),
             shape: up_gate_shape.clone(),
-            block: None,
+            block: shared.then_some(rows_of),
         };
         let down_source = WeightSource::Parts {
             parts: window.iter().map(|&expert| weight(expert, down)).collect(),
             shape: down_shape.clone(),
-            block: None,
+            block: shared.then_some(columns_of),
         };
         let root = loader.root();
         let up_gate = root
             .load(
-                &names.0,
+                &key("up_gate"),
                 &up_gate_source,
                 WeightLayout::UP_GATE,
                 &up_gate_shape,
@@ -448,7 +652,7 @@ impl TensorHost {
             .map_err(fail)?;
         let down = root
             .load(
-                &names.1,
+                &key("down"),
                 &down_source,
                 WeightLayout::DOWN,
                 &down_shape,
@@ -456,8 +660,8 @@ impl TensorHost {
             )
             .map_err(fail)?;
 
-        self.opened.insert(key(&names.0), up_gate.clone());
-        self.opened.insert(key(&names.1), down.clone());
+        self.opened.insert(key("up_gate"), up_gate.clone());
+        self.opened.insert(key("down"), down.clone());
         Ok(ExpertStacks::Dense(up_gate, down))
     }
 
@@ -752,6 +956,33 @@ impl TensorHost {
         // No rows of the exchange's own tensors: the element types and widths a launch reads.
         let none = |rows: &Tensor| rows.narrow(0, 0, 0);
         for (up_gate, down, experts, code) in layers {
+            // Packed experts run in the exchange's one launch, with the tables `open` made.
+            if let (Some(gated), Some(projected)) = (
+                self.opened_stacks.get(&up_gate.0),
+                self.opened_stacks.get(&down.0),
+            ) {
+                let table = |table: &str| -> nn::Result<Tensor> {
+                    let name = fused_key(&up_gate.0, table);
+                    self.opened.get(&name).cloned().ok_or_else(|| {
+                        nn::Error::Unsupported(format!("the model's open read no table `{name}`"))
+                    })
+                };
+                let [first, second, third] = FUSED_TABLES;
+                let tables = [table(first)?, table(second)?, table(third)?];
+                exchange_fused(
+                    (
+                        &none(&exchange.states)?,
+                        &none(&exchange.ids)?,
+                        &none(&exchange.weights)?,
+                    ),
+                    (gated, projected, &tables),
+                    *experts as u32,
+                    None,
+                    exchange,
+                )?;
+                continue;
+            }
+
             let activation = activation(*code).map_err(nn::Error::Unsupported)?;
             self.exchange_routes(
                 (
@@ -1340,20 +1571,36 @@ impl TensorHost {
                 ],
             ) => {
                 let (batch, _) = self.step()?;
-                let routed = self
-                    .exchange_routes(
-                        (
-                            self.tensor(*hidden)?,
-                            self.tensor(*ids)?,
-                            self.tensor(*weights)?,
-                        ),
+                let routes = (
+                    self.tensor(*hidden)?,
+                    self.tensor(*ids)?,
+                    self.tensor(*weights)?,
+                );
+                let live = live_tokens(batch, &self.mesh);
+                // Packed experts laid out for the exchange run in its one launch.
+                let routed = match (self.packed.get(up_gate), self.packed.get(down)) {
+                    (Some(gated), Some(projected)) => {
+                        let tables = self.fused.get(up_gate).ok_or_else(|| {
+                            format!("{key}: packed experts not laid out for an exchange")
+                        })?;
+                        exchange_fused(
+                            routes,
+                            (gated, projected, tables),
+                            *experts as u32,
+                            live,
+                            self.exchange()?,
+                        )
+                    }
+                    _ => self.exchange_routes(
+                        routes,
                         (self.tensor(*up_gate)?, self.tensor(*down)?),
                         *experts as usize,
                         activation(*code)?,
-                        live_tokens(batch, &self.mesh),
+                        live,
                         self.exchange()?,
-                    )
-                    .map_err(fail)?;
+                    ),
+                }
+                .map_err(fail)?;
                 self.bind(*out, routed)?;
                 Ok(Vec::new())
             }
@@ -1560,8 +1807,11 @@ impl TensorHost {
                     Argument::Text(list),
                     Argument::Text(projections),
                     Argument::Integer(experts),
+                    Argument::Text(block),
                     Argument::Integer(first),
                     Argument::Integer(held),
+                    Argument::Integer(first_column),
+                    Argument::Integer(columns),
                     Argument::Output,
                     Argument::Output,
                 ],
@@ -1570,20 +1820,28 @@ impl TensorHost {
                 let &[up, gate, down] = projections.as_slice() else {
                     return Err(format!("{key}: projections `{projections:?}`"));
                 };
-                let window: Vec<u32> = (*first as u32..(*first + *held) as u32).collect();
-                let stacks =
-                    self.opened_experts(list, [up, gate, down], &window, *experts as u32)?;
+                let window = held_experts(&self.order, block, *first as usize, *held as usize);
+                let columns = *first_column as u32..(*first_column + *columns) as u32;
+                let stacks = self.opened_experts(
+                    list,
+                    [up, gate, down],
+                    &window,
+                    (*experts as u32, columns),
+                )?;
 
                 match stacks {
                     ExpertStacks::Dense(up_gate, down) => Ok(vec![
                         self.tensors.adopt(Slot::Bound(up_gate)),
                         self.tensors.adopt(Slot::Bound(down)),
                     ]),
-                    ExpertStacks::Packed(up_gate, down) => {
+                    ExpertStacks::Packed(up_gate, down, fused) => {
                         let gated = self.tensors.adopt(Slot::Bound(up_gate.values.clone()));
                         let projected = self.tensors.adopt(Slot::Bound(down.values.clone()));
                         self.packed.insert(gated, *up_gate);
                         self.packed.insert(projected, *down);
+                        if let Some(tables) = fused {
+                            self.fused.insert(gated, tables);
+                        }
                         Ok(vec![gated, projected])
                     }
                 }
@@ -2435,6 +2693,9 @@ pub(crate) struct ShapeHost {
     /// The name `open` keeps each checkpoint read under ([`opened_key`], [`selected_key`]), by
     /// the handles that read and its views name.
     sources: HashMap<u32, String>,
+    /// The handles of the stacks the `experts` operator read, which state the rank's width of
+    /// each expert themselves.
+    stacked: HashSet<u32>,
     /// The experts each routed block's slots hold, as [`TensorHost`] answers them.
     order: ExpertOrder,
     /// The contexts lent to the forward in progress: the handle of the half a package writes
@@ -2461,6 +2722,7 @@ impl ShapeHost {
             routed: None,
             exchanged: Vec::new(),
             sources: HashMap::new(),
+            stacked: HashSet::new(),
             order: ExpertOrder::new(),
             contexts: Vec::new(),
         }
@@ -3033,16 +3295,23 @@ impl Host for ShapeHost {
                     Argument::Text(list),
                     Argument::Text(projections),
                     _,
+                    Argument::Text(block),
                     Argument::Integer(first),
                     Argument::Integer(held),
+                    Argument::Integer(first_column),
+                    Argument::Integer(columns),
                     ..,
                 ],
             ) => {
                 // Each projection's stacks are its stored matrices, one an expert: dense
-                // `[rows, columns]`, or packed bytes of two codes `[rows, columns / 2]`.
+                // `[rows, columns]`, or packed bytes of two codes `[rows, columns / 2]`, at the
+                // rank's block of every expert's width, a packed block padded to whole tiles of
+                // the packed products.
                 let names: Vec<&str> = projections.split(',').collect();
+                let window = held_experts(&self.order, block, *first as usize, *held as usize);
+                let first_expert = window.first().copied().unwrap_or(0);
                 let stored = |module: &str| {
-                    let name = format!("{list}.{first}.{module}.weight");
+                    let name = format!("{list}.{first_expert}.{module}.weight");
                     self.checkpoint
                         .tensor(&name)
                         .map(|stored| (stored.shape.dims().to_vec(), stored.dtype))
@@ -3052,18 +3321,41 @@ impl Host for ShapeHost {
                     return Err(format!("{key}: projections `{projections}`"));
                 };
                 let ((up_dims, element), (down_dims, _)) = (stored(up)?, stored(down)?);
-                let (&[rows, columns], &[hidden, width]) =
-                    (up_dims.as_slice(), down_dims.as_slice())
+                let (&[rows, inputs], &[hidden, _]) = (up_dims.as_slice(), down_dims.as_slice())
                 else {
                     return Err(format!(
                         "{key}: projections of {up_dims:?} and {down_dims:?}"
                     ));
                 };
+                let packed = element == DType::U8;
+                let share = *columns as usize;
+                let width = match (share < rows, packed) {
+                    (true, true) => packed_width(share as u32) as usize,
+                    _ => share,
+                };
+                // A packed row holds two codes a byte.
+                let down_width = match packed {
+                    true => width / 2,
+                    false => width,
+                };
 
-                Ok(vec![
-                    self.tensors.adopt((vec![held, 2 * rows, columns], element)),
-                    self.tensors.adopt((vec![held, hidden, width], element)),
-                ])
+                let span = *first_column as u32..(*first_column + *columns) as u32;
+                let up_gate = self.adopt_read(
+                    (vec![held, 2 * width, inputs], element),
+                    Some(stack_key(list, "up_gate", &window, &span)),
+                );
+                let down = self.adopt_read(
+                    (vec![held, hidden, down_width], element),
+                    Some(stack_key(list, "down", &window, &span)),
+                );
+                // The width the rank holds of each expert, unpadded, and whether its products
+                // read packed codes.
+                self.stacked.extend([up_gate, down]);
+                self.route(None, None, Some(share as u32));
+                if let Some(routed) = self.routed.as_mut() {
+                    routed.encoded = packed;
+                }
+                Ok(vec![up_gate, down])
             }
 
             ("vocab_unpad", [_, Argument::Integer(vocabulary), _, _]) => {
@@ -3088,8 +3380,12 @@ impl Host for ShapeHost {
             // An expert's intermediate width on the rank: half the rows of its stacked first
             // projection.
             ("gather_gemm", [_, Argument::Read(up_gate), .., Argument::Output]) => {
-                let width = self.shaped(*up_gate)?.0.get(1).copied().unwrap_or(0) / 2;
-                self.route(None, None, Some(width as u32));
+                // Stacks the `experts` operator read stated their width, which their packed
+                // products may pad.
+                if !self.stacked.contains(up_gate) {
+                    let width = self.shaped(*up_gate)?.0.get(1).copied().unwrap_or(0) / 2;
+                    self.route(None, None, Some(width as u32));
+                }
                 Ok(vec![0])
             }
 
@@ -3108,9 +3404,11 @@ impl Host for ShapeHost {
                     _,
                 ],
             ) => {
+                if !self.stacked.contains(up_gate) {
+                    let width = self.shaped(*up_gate)?.0.get(1).copied().unwrap_or(0) / 2;
+                    self.route(None, None, Some(width as u32));
+                }
                 let (up_gate, down) = (self.source(*up_gate)?, self.source(*down)?);
-                let width = up_gate.1.get(1).copied().unwrap_or(0) / 2;
-                self.route(None, None, Some(width as u32));
                 // A draft's layers run in no step of an expert group: a group does not speculate.
                 if !self.drafting {
                     self.exchanged

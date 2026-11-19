@@ -24,6 +24,32 @@ impl Split {
 
         start..(start + share).min(total)
     }
+
+    /// The split of `items`, such as an attention's key/value heads, that this split's ranks
+    /// hold: this split when its parts divide the items, and when the parts outnumber them,
+    /// each item held whole by `parts / items` consecutive ranks (vLLM's replicated key/value
+    /// heads), rank `r` holding item `r / (parts / items)`.
+    ///
+    /// # Errors
+    ///
+    /// Parts that neither divide the items nor are a multiple of them.
+    pub fn over(&self, items: usize) -> crate::Result<Split> {
+        let parts = self.parts.max(1) as usize;
+        if items.is_multiple_of(parts) {
+            return Ok(*self);
+        }
+        if items == 0 || !parts.is_multiple_of(items) {
+            return Err(crate::Error::new(format!(
+                "a split of {parts} neither divides nor replicates {items} items evenly"
+            )));
+        }
+
+        let replicas = (parts / items) as u32;
+        Ok(Split {
+            parts: items as u32,
+            index: self.index / replicas,
+        })
+    }
 }
 
 /// The mesh the base hands a model in `open`: this rank's part of the tensor, pipeline, sequence
