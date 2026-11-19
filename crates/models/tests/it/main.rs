@@ -6,5 +6,4 @@
 
 mod minimax_h3;
 mod qwen3;
-mod qwen4_exp;
 mod releases;

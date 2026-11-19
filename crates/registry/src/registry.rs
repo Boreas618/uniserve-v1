@@ -63,6 +63,11 @@ impl<H: Host> Registry<H> {
     }
 
     /// The host built-in implementations call the base through.
+    pub fn host(&self) -> &H {
+        &self.host
+    }
+
+    /// The host built-in implementations call the base through.
     pub fn host_mut(&mut self) -> &mut H {
         &mut self.host
     }

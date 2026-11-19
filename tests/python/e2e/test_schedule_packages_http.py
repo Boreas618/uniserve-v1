@@ -2,9 +2,9 @@
 
 Each case serves a deployment crate whose ``main`` is the one of
 ``tests/deployments/<package>``, registering the schedule package of
-``packages/`` at ``schedule``, with the engine's own family computing the
-model, and shows the package's decision from outside, through what the HTTP
-responds and the observation store (``/admin/query``) state:
+``packages/`` at ``schedule``, with the base's built-in model package
+computing the model, and shows the package's decision from outside, through
+what the HTTP responds and the observation store (``/admin/query``) state:
 
 - **shortest-first.** One request runs alone (``max_running_requests = 1``)
   while prompts of several lengths arrive longest first; they complete

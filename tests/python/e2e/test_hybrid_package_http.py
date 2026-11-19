@@ -1,4 +1,4 @@
-"""The hybrid Qwen3.6 model served as a package in place of the native family.
+"""The hybrid Qwen3.6 model served by a module and by the built-in package.
 
 ``specs/design.md`` §6.2 and §14.2, stage 3.
 
@@ -13,7 +13,7 @@ forward writes and keeps snapshots of at block boundaries.
 
 - The package's greedy responds, and the most likely tokens it ranks at every
   prompt position (``prompt_logprobs``, which a prefill that scores its prompt
-  computes in the package's own forward), are held to the native family's on
+  computes in the package's own forward), are held to the built-in package's on
   the same GPU and the same buckets by vLLM's near-tie rule. Both deployments'
   responses are written to the case's directory (``responses.json``).
 - While a closed loop of greedy requests runs, the deployment is updated to
@@ -24,7 +24,7 @@ forward writes and keeps snapshots of at block boundaries.
 - With speculative decoding, the package of the model and its
   multi-token-prediction drafter (``packages/qwen36-mtp``) verifies the
   drafts its own draft function proposes, and its greedy responses are held to
-  the native family's speculating deployment's.
+  the built-in package's speculating deployment's.
 - Served as a prefill replica and a decode replica, each request is passed
   off with its pages and the gated delta state's snapshot at the prompt's
   last block boundary, so the decode replica computes fewer than a block of
@@ -56,7 +56,7 @@ SERVED_MODEL = "qwen3.6-package"
 MAX_TOKENS = 48
 
 # The options of every deployment of the module: each captures the same
-# graphs, so the package and the native family compute every request in the
+# graphs, so the package and the built-in package compute every request in the
 # same buckets.
 OPTIONS: dict[str, Any] = {
     "model": CHECKPOINTS["qwen3.6"].model,
@@ -190,12 +190,12 @@ def _assert_close(expected: Ranked, actual: Ranked) -> None:
         chat.assert_logprobs_close(reference, response, f"prompt {index}")
 
 
-def test_the_hybrid_package_responds_as_the_native_family(
+def test_the_hybrid_package_responds_as_the_built_in_package(
     deployments: Deployments, repository: Path
 ):
-    with deployments.serve(OPTIONS, name="native") as server:
-        native = _ranked(server.base_url)
-        native_scored = _scored(server.base_url)
+    with deployments.serve(OPTIONS, name="built-in") as server:
+        builtin = _ranked(server.base_url)
+        builtin_scored = _scored(server.base_url)
 
     with deployments.serve(
         OPTIONS,
@@ -210,7 +210,7 @@ def test_the_hybrid_package_responds_as_the_native_family(
     (deployments.directory / "responses.json").write_text(
         json.dumps(
             {
-                "native": {"responses": native, "scored": native_scored},
+                "built-in": {"responses": builtin, "scored": builtin_scored},
                 "package": {"responses": responses, "scored": scored},
             },
             default=sorted,
@@ -219,12 +219,12 @@ def test_the_hybrid_package_responds_as_the_native_family(
     )
     # The rank served the package's model, built from the crate.
     assert SERVED in log
-    _assert_close(native, responses)
+    _assert_close(builtin, responses)
     chat.assert_logprobs_close(
-        _prompt_ranked(native_scored), _prompt_ranked(scored), "the prompt"
+        _prompt_ranked(builtin_scored), _prompt_ranked(scored), "the prompt"
     )
     chat.assert_logprobs_close(
-        chat.ranked_tokens(native_scored),
+        chat.ranked_tokens(builtin_scored),
         chat.ranked_tokens(scored),
         "the scored response",
     )
@@ -246,14 +246,14 @@ def _accepted(server: Server) -> float:
     return admin.counter(server, ACCEPTED)
 
 
-def test_the_hybrid_package_drafts_as_the_native_family(
+def test_the_hybrid_package_drafts_as_the_built_in_package(
     deployments: Deployments, repository: Path
 ):
     options = merged(OPTIONS, SPECULATIVE)
     prompts = PROMPTS[:3]
-    with deployments.serve(options, name="native-mtp") as server:
-        native = _ranked(server.base_url, prompts)
-        native_accepted = _accepted(server)
+    with deployments.serve(options, name="built-in-mtp") as server:
+        builtin = _ranked(server.base_url, prompts)
+        builtin_accepted = _accepted(server)
 
     with deployments.serve(
         options,
@@ -268,7 +268,10 @@ def test_the_hybrid_package_drafts_as_the_native_family(
     (deployments.directory / "responses.json").write_text(
         json.dumps(
             {
-                "native": {"responses": native, "accepted": native_accepted},
+                "built-in": {
+                    "responses": builtin,
+                    "accepted": builtin_accepted,
+                },
                 "package": {"responses": responses, "accepted": accepted},
             },
             default=sorted,
@@ -276,9 +279,9 @@ def test_the_hybrid_package_drafts_as_the_native_family(
         )
     )
     assert SERVED in log
-    _assert_close(native, responses)
+    _assert_close(builtin, responses)
     # The package's drafter proposed drafts its verifications accepted.
-    assert accepted > 0, (accepted, native_accepted)
+    assert accepted > 0, (accepted, builtin_accepted)
 
 
 class Traffic:

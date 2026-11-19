@@ -6,7 +6,7 @@ on the interface crate and on the package, and whose ``main`` registers it.
 The package's ``forward`` runs in an instance of the deployment's wasm32
 module once per captured bucket and is replayed from then on.
 
-- **The package computes the native family's logits.** Six prompts, each
+- **The package computes the built-in package's logits.** Six prompts, each
   responded alone, greedily, with the twenty most likely tokens at every
   generated position (``top_logprobs``) and at every prompt position
   (``prompt_logprobs``), are responded to by the engine's own Qwen3 family and
@@ -18,7 +18,7 @@ module once per captured bucket and is replayed from then on.
   float is the shortest text of its binary value): the logprobs are the
   logits' log-softmax by the same sampler, so equal logprobs at every
   position state equal logits. Both deployments' responses are written to the
-  case's directory as the server sent them (``native.jsonl``,
+  case's directory as the server sent them (``builtin.jsonl``,
   ``package.jsonl``), one line a prompt, the format of a recorded reference
   that a later tree's responses are compared with line by line.
 - **A package is replaced at a step boundary under load.** While a closed
@@ -170,11 +170,11 @@ def positions(response: dict[str, Any]) -> int:
     return len(generated) + len(prompt)
 
 
-def test_the_package_computes_the_native_family_s_logits(
+def test_the_package_computes_the_built_in_package_s_logits(
     deployments: Deployments, repository: Path
 ) -> None:
-    with deployments.serve(OPTIONS, name="native") as server:
-        native = [scored(server.base_url, prompt) for prompt in PROMPTS]
+    with deployments.serve(OPTIONS, name="built-in") as server:
+        builtin = [scored(server.base_url, prompt) for prompt in PROMPTS]
 
     with deployments.serve(
         OPTIONS,
@@ -185,14 +185,14 @@ def test_the_package_computes_the_native_family_s_logits(
         package = [scored(server.base_url, prompt) for prompt in PROMPTS]
         log = Path(server.log_path).read_text(errors="replace")
 
-    for name, responses in (("native", native), ("package", package)):
+    for name, responses in (("built-in", builtin), ("package", package)):
         (deployments.directory / f"{name}.jsonl").write_text(
             "".join(f"{response}\n" for response in responses)
         )
 
     # The rank served the package's model, built from the crate.
     assert SERVED in log
-    for prompt, expected, actual in zip(PROMPTS, native, package, strict=True):
+    for prompt, expected, actual in zip(PROMPTS, builtin, package, strict=True):
         expected, actual = computed(expected), computed(actual)
         assert positions(expected) > MAX_TOKENS // 2, prompt[:60]
         assert actual == expected, prompt[:60]

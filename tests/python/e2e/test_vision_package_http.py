@@ -3,7 +3,7 @@
 ``specs/design.md`` §6.2 and §14.2, stage 3.
 
 Qwen3.6-35B-A3B serves as the model package ``packages/qwen36`` in place of
-the native family, its vision tower the shared package ``packages/qwen3-vl``.
+the built-in package, its vision tower the shared package ``packages/qwen3-vl``.
 A request keeps the package's three contexts, ``Qwen36State { kv: append,
 gdn: overwrite, image: append.content() }``: the base lays the context keyed
 by content out as the rank's encoder outputs, keyed by the image's digest, and
@@ -15,7 +15,7 @@ The chat requests hold images of several grids: one image, two images in one
 message, an image between two text parts, and an image a request before
 already sent, whose encoding the rank finds by its digest. Each greedy response
 of the package, with the tokens it ranks beside each token, is held to the
-native family's on the same GPU and buckets by vLLM's near-tie rule. Both
+built-in package's on the same GPU and buckets by vLLM's near-tie rule. Both
 deployments' responses are written to the case's directory (``responses.json``).
 """
 
@@ -44,7 +44,7 @@ MAX_TOKENS = 48
 TOP = 5
 
 # The options of both deployments: each captures the same graphs, so the
-# package and the native family compute every request in the same buckets,
+# package and the built-in package compute every request in the same buckets,
 # and an image's block fits one prefill bucket whole.
 OPTIONS: dict[str, Any] = {
     "model": CHECKPOINTS["qwen3.6"].model,
@@ -180,11 +180,11 @@ def _dependencies(repository: Path) -> dict[str, Any]:
     }
 
 
-def test_the_qwen36_package_responds_images_as_the_native_family(
+def test_the_qwen36_package_responds_images_as_the_built_in_package(
     deployments: Deployments, repository: Path
 ):
-    with deployments.serve(OPTIONS, name="native") as server:
-        native = _responses(server.base_url)
+    with deployments.serve(OPTIONS, name="built-in") as server:
+        builtin = _responses(server.base_url)
 
     with deployments.serve(
         OPTIONS,
@@ -197,7 +197,9 @@ def test_the_qwen36_package_responds_images_as_the_native_family(
 
     (deployments.directory / "responses.json").write_text(
         json.dumps(
-            {"native": native, "package": responses}, default=sorted, indent=1
+            {"built-in": builtin, "package": responses},
+            default=sorted,
+            indent=1,
         )
     )
     # The rank served the package's model, built from the crate, and laid its
@@ -205,7 +207,9 @@ def test_the_qwen36_package_responds_images_as_the_native_family(
     assert SERVED in log
     assert ENCODER_OUTPUTS in log
     for index, (expected, actual) in enumerate(
-        zip(native, responses, strict=True)
+        zip(builtin, responses, strict=True)
     ):
-        assert expected, f"request {index}: the native family responded nothing"
+        assert expected, (
+            f"request {index}: the built-in package responded nothing"
+        )
         chat.assert_logprobs_close(expected, actual, f"request {index}")

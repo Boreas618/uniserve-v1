@@ -1,15 +1,10 @@
-//! What a causal language model's forward is lent, and the model itself loaded as execution
-//! loads it.
+//! What a causal language model's forward is lent.
 //!
 //! The cache and the state buffers a forward is lent are built from the model's own shapes by
 //! `nn::KvCache::allocate` and `nn::RecurrentState::buffers`; the values here are the batch and
 //! the state of one forward, assembled from the columns a test states.
 
-use std::sync::Arc;
-
-use nn::family::{ExpertOrder, Family, Model, Registry, TextCheckpoint, TextModel, TextPlacement};
-use nn::{Checkpoint, Phase, RecurrentState, Tensor, TokenBatch, VerifySlots, WeightLoader};
-use proto::config::Quantization;
+use nn::{Phase, RecurrentState, Tensor, TokenBatch, VerifySlots};
 
 /// Tokens of one cache page: the page a deployment's cache holds when its
 /// `kv_cache_config.block_size` states none, the largest the attention packages read. It holds
@@ -28,47 +23,6 @@ const ATTENDED_PAIRS: u64 = 4096 * 64;
 /// ([`ops::attention::counter_bytes`] of [`ATTENDED_PAIRS`]), the meta device stating no
 /// multiprocessors of its own, so a profile run clears them as a deployment does.
 pub const WORKSPACE_BYTES: usize = ops::attention::counter_bytes(ATTENDED_PAIRS) as usize;
-
-/// The causal language model of `checkpoint`, opened ([`open`]) and loaded as execution does:
-/// the opened checkpoint loads `placement`'s share through `loader`.
-///
-/// # Errors
-///
-/// The family's refusal to open or to load the checkpoint.
-pub fn load(
-    families: &[Family],
-    checkpoint: &Checkpoint,
-    loader: &mut WeightLoader<'_>,
-    placement: &TextPlacement,
-) -> nn::Result<Arc<dyn TextModel>> {
-    open(families, checkpoint)?.load(checkpoint, loader, placement, &ExpertOrder::new())
-}
-
-/// The checkpoint opened by the family of `families` it declares, as execution opens it: the
-/// registry of `families` resolves the class the checkpoint's `config.json` declares, and the
-/// family reads the checkpoint's configuration under no precision policy.
-///
-/// # Errors
-///
-/// The family's refusal to open the checkpoint, such as a representation no operator serves.
-pub fn open(families: &[Family], checkpoint: &Checkpoint) -> nn::Result<Box<dyn TextCheckpoint>> {
-    let config = checkpoint
-        .sidecar("config.json")?
-        .unwrap_or_else(|| panic!("{} holds no config.json", checkpoint.root().display()));
-    let class = config["architectures"][0]
-        .as_str()
-        .unwrap_or_else(|| panic!("{} declares no class", checkpoint.root().display()));
-
-    let registry = Registry::new(families.iter().copied())?;
-    let family = registry
-        .by_class(class)
-        .unwrap_or_else(|| panic!("no family of {families:?} claims {class}"));
-    let Model::Text(family) = family.model else {
-        panic!("{class} is not a text family");
-    };
-
-    family.open(checkpoint, &Quantization::default())
-}
 
 /// The batch of one forward of `phase` over pages of `page_size` tokens whose rows read at most
 /// `max_kv_len` keys: `columns` holds its `positions`, `slot_mapping`, `seq_lens`,

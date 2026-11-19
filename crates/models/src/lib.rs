@@ -3,10 +3,8 @@
 //! and [`nn`] modules, the checkpoint's names, and the family values execution loads and request
 //! processing serves.
 //!
-//! - [`qwen3`]: the Qwen3 decoder, Qwen3-MoE and the Qwen3.5-MoE language model with its drafter,
-//!   and the Qwen3-VL encoder and vision tower;
-//! - [`qwen4_exp`]: Qwen3.8 Flash Next (`Qwen4ExpForConditionalGeneration`), which shares the
-//!   vision tower and the configuration readers of [`qwen3`];
+//! - [`qwen3`]: the Qwen3-VL encoder and vision tower, and the Qwen text families' registrations,
+//!   whose causal language models are the base's built-in model packages;
 //! - [`minimax_h3`]: MiniMax-H3 and FastH3, whose text encoder is [`qwen3`]'s Qwen3-VL model.
 //!
 //! The development feature `fixtures` adds the module `fixtures`, the paths of the tiny
@@ -19,7 +17,6 @@
 pub mod fixtures;
 pub mod minimax_h3;
 pub mod qwen3;
-pub mod qwen4_exp;
 
 /// Every model family this library holds, the one registration of them: the engine executable
 /// loads checkpoints through these (`nn::family::Registry`), and each family carries the request
@@ -28,7 +25,7 @@ pub mod qwen4_exp;
 pub const FAMILIES: &[nn::family::Family] = &[
     qwen3::family::FAMILY,
     qwen3::family::HYBRID_FAMILY,
-    qwen4_exp::family::FAMILY,
+    qwen3::family::QWEN4_EXP_FAMILY,
     minimax_h3::family::FAMILY,
 ];
 

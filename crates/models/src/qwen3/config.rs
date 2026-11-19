@@ -437,6 +437,11 @@ impl Config {
         Ok(())
     }
 
+    /// Whether decoder layer `layer` routes its tokens to experts.
+    pub fn routes(&self, layer: u32) -> bool {
+        self.moe.as_ref().is_some_and(|moe| moe.routes(layer))
+    }
+
     /// The layers whose mixer is attention: the layers the key/value cache holds.
     pub fn attention_layers(&self) -> u32 {
         self.text
@@ -799,10 +804,6 @@ fn routed_experts(fields: &Fields<'_>) -> Result<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use nn::causal_lm::CausalLmConfig;
-
     use super::*;
     use crate::qwen3::fixtures::{hybrid, moe, vl};
 
@@ -849,15 +850,6 @@ mod tests {
         let config = parse(&value).expect("parsed");
         let routed: Vec<u32> = (0..4).filter(|layer| config.routes(*layer)).collect();
         assert_eq!(routed, [1]);
-
-        // An expert order names the routed layer alone.
-        let order = |module: &str| BTreeMap::from([(module.to_owned(), vec![0])]);
-        assert!(config.check_order(&order("layers.1.mlp.experts")).is_ok());
-        let error = config
-            .check_order(&order("layers.3.mlp.experts"))
-            .expect_err("a layer that keeps the dense MLP")
-            .to_string();
-        assert!(error.contains("layers.3.mlp.experts"), "{error}");
     }
 
     /// Each class declares the layout its dense experts are stored in.

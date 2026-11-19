@@ -84,7 +84,7 @@ impl crate::process::binding::ModelLoad for RankModel {
     ) -> std::result::Result<(), String> {
         let model_runner = self.aimed(target);
         let loaded = match model_runner.family.model {
-            Model::Text(_) => model_runner.load_text(weights, &target.experts).map(drop),
+            Model::Text => model_runner.load_text(weights, &target.experts).map(drop),
             Model::Video(_) => model_runner.load_video(weights).map(drop),
         };
         loaded.map_err(|error| format!("{error:#}"))
@@ -308,7 +308,7 @@ impl ModelRunner {
     /// outside a union shards each group's experts over its tensor-parallel ranks
     /// ([`Self::text_placement`]).
     pub(crate) fn ranks(&self) -> Result<Vec<Self>> {
-        let text = matches!(self.family.model, Model::Text(_));
+        let text = matches!(self.family.model, Model::Text);
         let attention = self.attention_ranks()?;
         // Dedicated expert ranks hold the experts between them, whatever the schedulers number.
         let expert_ranks = match attention {
@@ -586,7 +586,7 @@ impl ModelRunner {
     ///
     /// As [`Self::placed`] fails for this rank.
     pub(crate) fn parallel_groups(&self) -> Result<Option<Collective>> {
-        if !matches!(self.family.model, Model::Text(_)) || self.union.is_some() {
+        if !matches!(self.family.model, Model::Text) || self.union.is_some() {
             return Ok(None);
         }
         let groups = &self.engine_config().parallel.worker_groups;
@@ -805,35 +805,34 @@ impl ModelRunner {
         experts: &ExpertOrder,
         drafts: u32,
     ) -> Result<Arc<dyn TextModel>> {
-        let Model::Text(family) = self.family.model else {
+        if !matches!(self.family.model, Model::Text) {
             bail!(
                 "{} is a media model, which a text rank does not load",
                 self.checkpoint().display()
             );
-        };
+        }
         let opened = nn::Checkpoint::open(self.checkpoint())?;
 
-        // A model the deployment's module registers for the checkpoint's architecture covers the
-        // engine's own family of it, opened at the rank's place in the mesh.
+        // The model the deployment's module or a built-in package registers for the
+        // checkpoint's architecture (`specs/design.md` §3.4), opened at the rank's place in the
+        // mesh. A model package serves the checkpoint as its export declares it stored, and no
+        // other precision policy.
+        let architecture = crate::package::architecture(&opened)?;
+        nn::quantization::own_representation(&architecture, &self.engine_config().model.quantization)?;
         let placement = self.mapping.text_placement(drafts)?;
-        if let Some(package) = &self.engine_config().package {
-            let module = crate::package::module(package)?;
-            let architecture = crate::package::architecture(&opened)?;
-            if crate::package::serves(&module, &opened, &architecture)? {
-                let loader = crate::package::loader(&opened, weights)?;
-                return Ok(crate::package::load(
-                    &module,
-                    (&architecture, &self.family.request),
-                    (&opened, crate::package::mesh(&placement), experts),
-                    &loader,
-                    &crate::probes::module_functions(Some(package)),
-                )?);
-            }
+        let package = self.engine_config().package.as_ref();
+        let module = package.map(crate::package::module).transpose()?;
+        if !crate::package::serves(module.as_ref(), &opened, &architecture)? {
+            bail!("no model package registers a model for {architecture}");
         }
-
-        let checkpoint = family.open(&opened, &self.engine_config().model.quantization)?;
-        let mut loader = nn::WeightLoader::new(&opened, weights, None);
-        Ok(checkpoint.load(&opened, &mut loader, &placement, experts)?)
+        let loader = crate::package::loader(&opened, weights)?;
+        Ok(crate::package::load(
+            module.as_ref(),
+            (&architecture, &self.family.request),
+            (&opened, crate::package::mesh(&placement, self.union.is_some()), experts),
+            &loader,
+            &crate::probes::module_functions(package),
+        )?)
     }
 
     /// The draft cache of the drafter this rank's checkpoint carries, as a placement that loads
@@ -846,19 +845,15 @@ impl ModelRunner {
     ///
     /// A checkpoint that cannot be read, or a media checkpoint.
     pub(crate) fn drafter_cache(&self) -> Result<Option<nn::family::CacheShape>> {
-        let Model::Text(family) = self.family.model else {
+        if !matches!(self.family.model, Model::Text) {
             bail!(
                 "{} is a media model, which keeps no draft cache",
                 self.checkpoint().display()
             );
-        };
-        let opened = nn::Checkpoint::open(self.checkpoint())?;
-        let checkpoint = family.open(&opened, &self.engine_config().model.quantization)?;
-        if !checkpoint.drafter() {
-            return Ok(None);
         }
 
-        // The placement of one draft states the drafter's layers as any count of drafts does.
+        // The placement of one draft states the drafter's layers as any count of drafts does; a
+        // model that computes no draft function states none.
         let drafts = self.engine_config().speculative.num_draft_tokens.max(1);
         match self.load_drafting(&nn::MetaWeights::new(), &self.experts(), drafts) {
             Ok(model) => Ok(model.drafter().map(|drafter| drafter.cache())),
@@ -876,13 +871,12 @@ impl ModelRunner {
     /// its router names; none for a dense model, a media model or a checkpoint whose
     /// configuration cannot be read.
     pub(crate) fn expert_layers(&self) -> BTreeMap<String, u32> {
-        let Model::Text(family) = self.family.model else {
+        if !matches!(self.family.model, Model::Text) {
             return BTreeMap::new();
-        };
-        let quantization = &self.engine_config().model.quantization;
-        nn::Checkpoint::open(self.checkpoint())
-            .and_then(|checkpoint| family.open(&checkpoint, quantization))
-            .map(|checkpoint| checkpoint.expert_layers())
+        }
+        // The model over extents states its routed blocks as it routes them.
+        self.load_drafting(&nn::MetaWeights::new(), &ExpertOrder::new(), 0)
+            .map(|model| model.expert_layers())
             .unwrap_or_default()
     }
 

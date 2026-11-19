@@ -338,7 +338,7 @@ impl ModelRunner {
         {
             let module = crate::package::module(package)?;
             let architecture = crate::package::architecture(&opened)?;
-            if crate::package::serves(&module, &opened, &architecture)? {
+            if crate::package::serves(Some(&module), &opened, &architecture)? {
                 // A package's model reads its tensors whole and computes a request's rows on
                 // one rank.
                 if placement.denoiser != nn::family::DenoiserSplit::WHOLE
