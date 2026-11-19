@@ -43,6 +43,10 @@ impl Checkpoint {
     }
 }
 
+/// Which entries of a stored tensor a read takes: along each axis it lists, the runs of that
+/// axis in their order, every other axis whole.
+pub type Selection<'a> = &'a [(usize, &'a [Range<usize>])];
+
 /// A position in a checkpoint's tree of tensor names (`model.layers.3.self_attn`).
 #[derive(Clone, Debug)]
 pub struct Weights<'checkpoint> {
@@ -107,8 +111,37 @@ impl Weights<'_> {
     /// # Errors
     ///
     /// No tensor of this name, a selection outside its extents, or a kernel that loads nothing.
-    pub fn select(&self, selection: &[(usize, &[Range<usize>])]) -> Result<Tensor> {
-        let selection: Vec<(u32, Vec<(u64, u64)>)> = selection
+    pub fn select(&self, selection: Selection<'_>) -> Result<Tensor> {
+        let stored = base::checkpoint_select(self.checkpoint, &[self.part(selection)])?;
+        self.load(stored)
+    }
+
+    /// The tensors at `parts`' positions, each read in part as [`Weights::select`] reads it,
+    /// concatenated along their first axis, which the other axes of every part agree on: the
+    /// stack of several stored tensors a kernel reads as one, such as every expert's
+    /// projections of a block stored one module an expert. The `load` operator brings it onto
+    /// the device as [`Weights::tensor`] does.
+    ///
+    /// # Errors
+    ///
+    /// No parts, a tensor of no such name, a selection outside its extents, parts whose other
+    /// axes differ, or a kernel that loads nothing.
+    pub fn concat(parts: &[(Weights<'_>, Selection<'_>)]) -> Result<Tensor> {
+        let Some((first, _)) = parts.first() else {
+            return Err(Error::new("a concatenation of no tensors"));
+        };
+        let named: Vec<base::Part> = parts
+            .iter()
+            .map(|(weights, selection)| weights.part(selection))
+            .collect();
+
+        let stored = base::checkpoint_select(first.checkpoint, &named)?;
+        first.load(stored)
+    }
+
+    /// The part of a read this position's tensor is under `selection`.
+    fn part(&self, selection: Selection<'_>) -> base::Part {
+        let selection = selection
             .iter()
             .map(|(axis, runs)| {
                 let runs = runs
@@ -118,9 +151,7 @@ impl Weights<'_> {
                 (*axis as u32, runs)
             })
             .collect();
-
-        let stored = base::checkpoint_select(self.checkpoint, &self.path, &selection)?;
-        self.load(stored)
+        (self.path.clone(), selection)
     }
 
     /// `stored` brought onto the device by the kernel of the `load` operator.

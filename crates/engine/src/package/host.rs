@@ -1106,28 +1106,24 @@ impl Host for TensorHost {
     fn checkpoint_select(
         &mut self,
         _checkpoint: u32,
-        name: &str,
-        selection: &[(u32, Vec<(u64, u64)>)],
+        parts: &[uniserve::base::Part],
     ) -> Result<u32, String> {
-        let tensor = self.opened(format!("{name}{selection:?}"), |loader| {
-            let stored = loader
-                .checkpoint()
-                .tensor(name)
-                .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
-            let (shape, blocks) = selected(stored.shape.dims(), selection)
-                .map_err(|problem| format!("selecting `{name}`: {problem}"))?;
+        let tensor = self.opened(format!("{parts:?}"), |loader| {
+            let checkpoint = loader.checkpoint();
+            let (shape, blocks) = concatenated(parts, |name| {
+                checkpoint
+                    .tensor(name)
+                    .map(|stored| stored.shape.dims().to_vec())
+            })?;
             let shape = Shape::from(shape);
-            let parts = blocks
-                .into_iter()
-                .map(|block| (name.to_owned(), block))
-                .collect();
+            let name = parts.first().map_or("", |(name, _)| name.as_str());
 
             loader
                 .root()
                 .load(
                     name,
                     &WeightSource::Blocks {
-                        parts,
+                        parts: blocks,
                         shape: shape.clone(),
                     },
                     WeightLayout::ROW_MAJOR,
@@ -1488,6 +1484,47 @@ fn selected(
     Ok((extents, blocks))
 }
 
+/// The blocks of stored tensors one read gathers, each by its tensor's name, in row-major order.
+type Blocks = Vec<(String, PartBlock)>;
+
+/// The extents of the parts `parts` names of the checkpoint's tensors, concatenated along their
+/// first axis, and the blocks of the stored tensors that hold them in row-major order
+/// ([`WeightSource::Blocks`]); `dims` states a stored tensor's extents by name.
+///
+/// # Errors
+///
+/// No parts, a tensor `dims` knows nothing of, a part [`selected`] refuses, or parts whose
+/// axes after the first differ.
+fn concatenated(
+    parts: &[uniserve::base::Part],
+    dims: impl Fn(&str) -> Option<Vec<usize>>,
+) -> Result<(Vec<usize>, Blocks), String> {
+    let mut extents: Option<Vec<usize>> = None;
+    let mut blocks = Vec::new();
+    for (name, selection) in parts {
+        let stored =
+            dims(name).ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+        let (shape, held) = selected(&stored, selection)
+            .map_err(|problem| format!("selecting `{name}`: {problem}"))?;
+        extents = match extents {
+            None => Some(shape),
+            Some(mut sum) if sum.get(1..) == shape.get(1..) && !shape.is_empty() => {
+                sum[0] += shape[0];
+                Some(sum)
+            }
+            Some(sum) => {
+                return Err(format!(
+                    "`{name}` reads {shape:?} after parts of {sum:?}: their axes after the first \
+                     differ"
+                ));
+            }
+        };
+        blocks.extend(held.into_iter().map(|block| (name.clone(), block)));
+    }
+    let extents = extents.ok_or("a read of no parts")?;
+    Ok((extents, blocks))
+}
+
 /// A model's instance over extents alone: a tensor is its extents and element type, a
 /// checkpoint's tensor is what its header states, and the base's kernels compute nothing but
 /// what the forward shows of the keys and values it writes, its embeddings and its logits.
@@ -1631,17 +1668,21 @@ impl Host for ShapeHost {
     fn checkpoint_select(
         &mut self,
         _checkpoint: u32,
-        name: &str,
-        selection: &[(u32, Vec<(u64, u64)>)],
+        parts: &[uniserve::base::Part],
     ) -> Result<u32, String> {
-        let stored = self
+        let (shape, _) = concatenated(parts, |name| {
+            self.checkpoint
+                .tensor(name)
+                .map(|stored| stored.shape.dims().to_vec())
+        })?;
+        let (first, _) = parts.first().ok_or("a read of no parts")?;
+        let dtype = self
             .checkpoint
-            .tensor(name)
-            .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
-        let (shape, _) = selected(stored.shape.dims(), selection)
-            .map_err(|problem| format!("selecting `{name}`: {problem}"))?;
+            .tensor(first)
+            .map(|stored| stored.dtype)
+            .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
 
-        Ok(self.tensors.adopt((shape, stored.dtype)))
+        Ok(self.tensors.adopt((shape, dtype)))
     }
 
     fn tensor_shape(&mut self, tensor: u32) -> Result<Vec<u64>, String> {

@@ -1,10 +1,11 @@
-//! The hybrid Qwen3.6 model package against the native family it replaces, on the meta backend
-//! over the released checkpoint's headers.
+//! The model packages against the native families they replace, on the meta backend over the
+//! released checkpoints' headers: `packages/qwen3` against `models::qwen3::family::FAMILY`
+//! (Qwen3-32B and Qwen3-30B-A3B), `packages/qwen36` against `HYBRID_FAMILY` and the drafter of
+//! `packages/qwen36-mtp` against the native `Mtp`.
 //!
-//! The package (`packages/qwen36`, registered by the root crate `tests/deployments/qwen36`) is
-//! built for wasm32 and loaded as a rank loads a deployment's model; the native family
-//! (`models::qwen3::family::HYBRID_FAMILY`) is loaded from the same checkpoint through the same
-//! meta weights. Each bucket runs one step of both under a meta context that records every
+//! A package (registered by its root crate under `tests/deployments`) is built for wasm32 and
+//! loaded as a rank loads a deployment's model; the native family is loaded from the same
+//! checkpoint through the same meta weights. Each bucket runs one step of both under a meta context that records every
 //! launch: the native model as the causal runner computes it (the embeddings, the decoder stack,
 //! the logits of the rows that choose, the selection), the package's forward whole. Both launch
 //! the same kernels in the same order, so the package computes what the native family computes.
@@ -14,8 +15,8 @@
 //! attention kernel at the package's first attention layer. Both clear them once, before the
 //! first paged attention, and every other launch is compared in order.
 //!
-//! The test reads the release through the Hugging Face cache and builds the root crate with
-//! cargo; it is ignored by default:
+//! The tests read the releases through the Hugging Face cache and build the root crates with
+//! cargo; they are ignored by default:
 //!
 //! ```text
 //! cargo test -p engine --lib package::profile -- --ignored --nocapture
@@ -33,6 +34,19 @@ use nn_testing::{Launch, PAGE_TOKENS, Release, meta, record};
 const QWEN3_6_35B_A3B: Release = Release {
     repository: "Qwen/Qwen3.6-35B-A3B",
     revision: "345d467b117d1fd5eda9b879a5988de9ae5f47a7",
+};
+
+/// Qwen3-30B-A3B in BF16, every layer routed, at the commit the native family's profile runs
+/// read.
+const QWEN3_30B_A3B: Release = Release {
+    repository: "Qwen/Qwen3-30B-A3B",
+    revision: "ad44e777bcd18fa416d9da3bd8f70d33ebb85d39",
+};
+
+/// Qwen3-32B, the dense Qwen3, at the commit the end-to-end cases serve.
+const QWEN3_32B: Release = Release {
+    repository: "Qwen/Qwen3-32B",
+    revision: "9216db5781bf21249d130ec9da846c4624c16137",
 };
 
 /// Request slots of the recurrent state's buffers.
@@ -127,25 +141,25 @@ fn model_launches(what: &str, launches: Vec<Launch>) -> Vec<Launch> {
         .collect()
 }
 
-/// The package's forward of Qwen3.6 launches, bucket for bucket, the kernels the native family
-/// launches, in the same order; its contexts are laid out as the native family's cache and
-/// recurrent state.
-#[test]
-#[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
-fn the_qwen36_package_launches_what_the_native_family_launches() {
-    let checkpoint = QWEN3_6_35B_A3B.checkpoint();
+/// The native family `family` and the model package the root crate `tests/deployments/<root>`
+/// registers, both loaded from `release`'s headers through one meta store, the native family at
+/// `placement`.
+fn models(
+    release: Release,
+    family: nn::family::Family,
+    root: &str,
+    placement: &TextPlacement,
+) -> (Arc<dyn TextModel>, Arc<dyn TextModel>) {
+    let checkpoint = release.checkpoint();
     let store = MetaWeights::new();
 
     let mut loader = WeightLoader::new(&checkpoint, &store, None);
-    let native = text::load(
-        &[models::qwen3::family::HYBRID_FAMILY],
-        &checkpoint,
-        &mut loader,
-        &TextPlacement::WHOLE,
-    )
-    .unwrap_or_else(|error| panic!("the native family: {error}"));
+    let native = text::load(&[family], &checkpoint, &mut loader, placement)
+        .unwrap_or_else(|error| panic!("the native family: {error}"));
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/deployments/qwen36");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/deployments")
+        .join(root);
     let deployment = proto::config::Package {
         directory: root.to_string_lossy().into_owned(),
         digest: String::new(),
@@ -153,9 +167,17 @@ fn the_qwen36_package_launches_what_the_native_family_launches() {
     let module = super::module(&deployment).unwrap_or_else(|error| panic!("the package: {error}"));
     let architecture = super::architecture(&checkpoint).expect("the checkpoint's architecture");
     let loader = WeightLoader::new(&checkpoint, &store, None);
-    let package: Arc<dyn TextModel> = super::load(&module, &architecture, &checkpoint, &loader)
+    let package = super::load(&module, &architecture, &checkpoint, &loader)
         .unwrap_or_else(|error| panic!("the package's model: {error}"));
 
+    (native, package)
+}
+
+/// The package's forward of `package` launches, bucket for bucket, the kernels the native
+/// family's `native` launches, in the same order, over a decode bucket of eight rows and a
+/// prefill bucket of two rows of 256 tokens; the package's contexts are laid out as the native
+/// family's cache and recurrent state.
+fn assert_steps_agree(native: &dyn TextModel, package: &dyn TextModel) {
     assert_eq!(package.cache(), native.cache());
     assert_eq!(package.state_layers(), native.state_layers());
     assert_eq!(
@@ -171,14 +193,14 @@ fn the_qwen36_package_launches_what_the_native_family_launches() {
         let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize);
         let batch = batch(phase, rows, tokens, row_pages);
 
-        let expected = step(&*native, &batch, |ids, cache, state| {
+        let expected = step(native, &batch, |ids, cache, state| {
             let embedded = native.embed_input_ids(ids)?;
             let hidden = native.forward(&batch, cache, Some(state), None, &embedded)?;
             let gathered = hidden.index_select(&batch.logits_rows, 0)?;
             let logits = native.compute_logits(&gathered)?;
             choose(&logits).map(drop)
         });
-        let actual = step(&*package, &batch, |ids, cache, state| {
+        let actual = step(package, &batch, |ids, cache, state| {
             let sampling = meta((rows, 4), DType::F32);
             let mut select = choose;
             let stepped = package.step(
@@ -213,6 +235,51 @@ fn the_qwen36_package_launches_what_the_native_family_launches() {
             actual.len()
         );
     }
+}
+
+/// The package's forward of Qwen3.6 launches, bucket for bucket, the kernels the native family
+/// launches, in the same order; its contexts are laid out as the native family's cache and
+/// recurrent state.
+#[test]
+#[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
+fn the_qwen36_package_launches_what_the_native_family_launches() {
+    let (native, package) = models(
+        QWEN3_6_35B_A3B,
+        models::qwen3::family::HYBRID_FAMILY,
+        "qwen36",
+        &TextPlacement::WHOLE,
+    );
+    assert_steps_agree(&*native, &*package);
+}
+
+/// The Qwen3 package's forward of Qwen3-30B-A3B, every layer routed over 128 experts, launches
+/// the kernels the native family launches, in the same order.
+#[test]
+#[ignore = "reads the Hugging Face release Qwen/Qwen3-30B-A3B and builds a package for wasm32"]
+fn the_qwen3_package_launches_what_the_native_family_launches_for_qwen3_moe() {
+    let (native, package) = models(
+        QWEN3_30B_A3B,
+        models::qwen3::family::FAMILY,
+        "qwen3",
+        &TextPlacement::WHOLE,
+    );
+    assert!(native.experts().is_some());
+    assert_steps_agree(&*native, &*package);
+}
+
+/// The Qwen3 package's forward of the dense Qwen3-32B launches the kernels the native family
+/// launches, in the same order.
+#[test]
+#[ignore = "reads the Hugging Face release Qwen/Qwen3-32B and builds a package for wasm32"]
+fn the_qwen3_package_launches_what_the_native_family_launches_for_dense_qwen3() {
+    let (native, package) = models(
+        QWEN3_32B,
+        models::qwen3::family::FAMILY,
+        "qwen3",
+        &TextPlacement::WHOLE,
+    );
+    assert!(native.experts().is_none());
+    assert_steps_agree(&*native, &*package);
 }
 
 /// The drafts a speculating deployment of the drafter test verifies a step.
@@ -257,33 +324,17 @@ fn draft_step(
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_mtp_package_drafts_what_the_native_drafter_drafts() {
-    let checkpoint = QWEN3_6_35B_A3B.checkpoint();
-    let store = MetaWeights::new();
-
-    let mut loader = WeightLoader::new(&checkpoint, &store, None);
     let placement = TextPlacement {
         drafter: true,
         draft_tokens: DRAFTS,
         ..TextPlacement::WHOLE
     };
-    let native = text::load(
-        &[models::qwen3::family::HYBRID_FAMILY],
-        &checkpoint,
-        &mut loader,
+    let (native, package) = models(
+        QWEN3_6_35B_A3B,
+        models::qwen3::family::HYBRID_FAMILY,
+        "qwen36-mtp",
         &placement,
-    )
-    .unwrap_or_else(|error| panic!("the native family: {error}"));
-
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/deployments/qwen36-mtp");
-    let deployment = proto::config::Package {
-        directory: root.to_string_lossy().into_owned(),
-        digest: String::new(),
-    };
-    let module = super::module(&deployment).unwrap_or_else(|error| panic!("the package: {error}"));
-    let architecture = super::architecture(&checkpoint).expect("the checkpoint's architecture");
-    let loader = WeightLoader::new(&checkpoint, &store, None);
-    let package: Arc<dyn TextModel> = super::load(&module, &architecture, &checkpoint, &loader)
-        .unwrap_or_else(|error| panic!("the package's model: {error}"));
+    );
 
     assert_eq!(package.cache(), native.cache());
     assert_eq!(package.state_layers(), native.state_layers());

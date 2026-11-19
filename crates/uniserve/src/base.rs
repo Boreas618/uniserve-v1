@@ -41,13 +41,8 @@ mod imports {
             mesh: *const u8,
             mesh_len: usize,
         ) -> i64;
-        pub(super) fn checkpoint_select(
-            checkpoint: u32,
-            name: *const u8,
-            len: usize,
-            selection: *const u8,
-            selection_len: usize,
-        ) -> i64;
+        pub(super) fn checkpoint_select(checkpoint: u32, parts: *const u8, parts_len: usize)
+        -> i64;
 
         pub(super) fn tensor_shape(tensor: u32) -> u64;
         pub(super) fn tensor_dtype(tensor: u32) -> u32;
@@ -256,26 +251,17 @@ pub fn checkpoint_file(checkpoint: &Checkpoint, name: &str) -> Result<Vec<u8>> {
     }
 }
 
-/// The entries of the checkpoint's tensor `name` that `selection` names: along each axis it
-/// lists, the runs of that axis in their order, every other axis whole.
-pub fn checkpoint_select(
-    checkpoint: &Checkpoint,
-    name: &str,
-    selection: &[(u32, Vec<(u64, u64)>)],
-) -> Result<Tensor> {
+/// The parts of the checkpoint's tensors that `parts` names, concatenated along their first
+/// axis: each part a tensor by name and the entries of it a selection names (along each axis
+/// it lists, the runs of that axis in their order, every other axis whole).
+pub fn checkpoint_select(checkpoint: &Checkpoint, parts: &[Part]) -> Result<Tensor> {
     #[cfg(target_arch = "wasm32")]
     {
-        let selection = crate::abi::encode(&selection)?;
+        let parts = crate::abi::encode(&parts)?;
 
-        // SAFETY: both buffers outlive the call.
+        // SAFETY: the buffer outlives the call.
         let id = handle(unsafe {
-            imports::checkpoint_select(
-                checkpoint.id,
-                name.as_ptr(),
-                name.len(),
-                selection.as_ptr(),
-                selection.len(),
-            )
+            imports::checkpoint_select(checkpoint.id, parts.as_ptr(), parts.len())
         })?;
         Ok(Tensor::from_handle(id))
     }
@@ -283,12 +269,16 @@ pub fn checkpoint_select(
     #[cfg(not(target_arch = "wasm32"))]
     {
         let id = native::with("checkpoint_select", |host| {
-            host.checkpoint_select(checkpoint.id, name, selection)
+            host.checkpoint_select(checkpoint.id, parts)
         })?
         .map_err(Error::new)?;
         Ok(Tensor::from_handle(id))
     }
 }
+
+/// One part of a read of a checkpoint's tensors ([`checkpoint_select`]): the tensor's name, and
+/// along each axis the selection lists, its runs `(start, length)` in their order.
+pub type Part = (String, Vec<(u32, Vec<(u64, u64)>)>);
 
 /// The tensor `name` of the checkpoint as the checkpoint stores it, this rank's part of it
 /// under `mesh`.
