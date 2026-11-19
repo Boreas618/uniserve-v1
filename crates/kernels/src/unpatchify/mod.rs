@@ -178,7 +178,7 @@ impl Kernel<Unpatchify> for UnpatchifyTriton {
             Arg::U64(BLOCK),
         ]);
 
-        // The grid walks the raster's voxels: one lane writes one voxel, so a token's voxels are
+        // The grid traverses the raster's voxels: one lane writes one voxel, so a token's voxels are
         // written by the lanes that own them and no lane waits for another.
         compute::launch(
             &module,

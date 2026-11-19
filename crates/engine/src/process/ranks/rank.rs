@@ -774,7 +774,7 @@ impl ModelRunner {
     }
 
     /// The causal language model this rank's checkpoint holds, its weights reached through
-    /// `weights` in the order the model's load asks for them. An update walks the same code, so
+    /// `weights` in the order the model's load asks for them. An update runs the same code, so
     /// what this function reads is exactly what a load of another checkpoint or another expert
     /// order would, and a meta load answers the same weights' element types and extents without
     /// reading them. A media rank's pipeline is [`ModelRunner::load_video`]'s.

@@ -66,7 +66,7 @@ impl Budget {
 
     /// The budget of the daemon's instance, which its controllers and its processors run in:
     /// a controller's `tune` reads a few time series and returns options, and a processor's
-    /// `render` and `parse` walk a conversation's text once each, a few hundred instructions a
+    /// `render` and `parse` read a conversation's text once each, a few hundred instructions a
     /// byte of a conversation of a few megabytes at most.
     pub const DAEMON: Budget = Budget {
         fuel: 2_000_000_000,

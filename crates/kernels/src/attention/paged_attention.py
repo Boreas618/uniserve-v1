@@ -23,7 +23,7 @@ may do, each of them a wrong number rather than a crash:
 * accumulate in E4M3 or in a 16-bit type — the accumulators are f32 whatever the
   page holds.
 
-**Decode** is one program per (query row, query head): it walks the row's pages
+**Decode** is one program per (query row, query head): it visits the row's pages
 once, carrying a running maximum, a running normaliser and a `[HEAD_DIM]`
 accumulator, and decodes each element as `f32(byte) * s` before its product. The
 key-value head is the query head divided by the group, so a call whose `q_heads`
@@ -34,7 +34,7 @@ program's rounding.
 batch row and one key-value head, holding the `GROUP` query heads that share it:
 a `[BLOCK_Q · GROUP_PAD, HEAD_DIM]` query tile whose row `m` is token
 `m // GROUP_PAD` and head `m % GROUP_PAD` of the group (`GROUP_PAD` is the group
-rounded up to a power of two; its extra rows are masked). It walks the row's
+rounded up to a power of two; its extra rows are masked). It traverses the row's
 keys `TILE` at a time up to the last key its last query sees, finds each key's
 page in the row's table, and multiplies each key tile once against the whole
 query tile, as FlashAttention does. `_paged_attention_prefill_kernel` states how
@@ -560,7 +560,7 @@ def _paged_attention_prefill_kernel(
     parts that hold it to sixteen significant bits (a relative `2⁻¹⁶`, below the
     operator's `γₙ` for any cache of 256 keys or more), each multiplied exactly
     and summed in f32. Any other pair (a dense page whose elements the query's
-    type does not hold) walks its keys one at a time on the CUDA cores in f32,
+    type does not hold) visits its keys one at a time on the CUDA cores in f32,
     with the decode program's arithmetic, for all the tile's pairs at once.
     (Neither Triton's `ieee` product nor its `tf32x3` serves those pairs: on
     sm_100 the first multiplies in one TF32 product whenever an operand is
@@ -574,7 +574,7 @@ def _paged_attention_prefill_kernel(
     every finite `v`; a live slot holding a non-finite value would make NaN of
     the tile's earlier queries as well as of those that see it, which neither an
     E4M3 page (it holds no infinity) nor a BF16 page of a BF16 model (it cannot
-    overflow) holds. The CUDA-core walk replaces a value a pair does not see by
+    overflow) holds. The CUDA-core loop replaces a value a pair does not see by
     zero, so an FP16 page's overflow reaches only the pairs that see it.
     """
     BLOCK_M: tl.constexpr = BLOCK_Q * GROUP_PAD

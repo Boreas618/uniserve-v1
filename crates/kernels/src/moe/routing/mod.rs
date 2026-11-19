@@ -34,7 +34,7 @@ const TOPK_SOFTMAX: Source = Source::Cuda {
 /// The warps of one block, each routing one token.
 const WARPS: u64 = 4;
 
-/// The widest router the kernel serves: a lane walks at most 32 scores, one bit each of its
+/// The widest router the kernel serves: a lane traverses at most 32 scores, one bit each of its
 /// taken mask, so 1024 experts, and the first `top` lanes store one pick each, so 32 picks.
 const MAX_EXPERTS: u64 = 1024;
 const MAX_TOP: u64 = 32;

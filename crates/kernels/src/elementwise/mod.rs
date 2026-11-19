@@ -109,7 +109,7 @@ impl Kernel<ElementwiseUnary> for UnaryTriton {
         constants.extend(strided::words(&[
             "elements", "d1", "d2", "d3", "d4", "d5", "s0", "s1", "s2", "s3", "s4", "s5",
         ]));
-        constants.extend(strided::walking(strided::rank(NAME, &out)?));
+        constants.extend(strided::traversal(strided::rank(NAME, &out)?));
         let module = compute::module(&UNARY, &constants)?;
 
         let mut arguments = vec![Arg::Read(&x), Arg::Write(&out), Arg::I64(elements as i64)];
@@ -170,7 +170,7 @@ impl Kernel<ElementwiseBinary> for BinaryTriton {
             "elements", "d1", "d2", "d3", "d4", "d5", "l0", "l1", "l2", "l3", "l4", "l5", "r0",
             "r1", "r2", "r3", "r4", "r5",
         ]));
-        constants.extend(strided::walking(strided::rank(NAME, &out)?));
+        constants.extend(strided::traversal(strided::rank(NAME, &out)?));
         let module = compute::module(&BINARY, &constants)?;
 
         let mut arguments = vec![
@@ -230,7 +230,7 @@ impl Kernel<ElementwiseWhere> for WhereTriton {
             "elements", "d1", "d2", "d3", "d4", "d5", "c0", "c1", "c2", "c3", "c4", "c5", "t0",
             "t1", "t2", "t3", "t4", "t5", "f0", "f1", "f2", "f3", "f4", "f5",
         ]));
-        constants.extend(strided::walking(strided::rank(NAME, &out)?));
+        constants.extend(strided::traversal(strided::rank(NAME, &out)?));
         let module = compute::module(&WHERE, &constants)?;
 
         let mut arguments = vec![

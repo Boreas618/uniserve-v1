@@ -727,7 +727,7 @@ pub fn gated_delta_rule(
 
 /// A checked call of [`gated_delta_rule`]: `heads` are the queries, keys and values, `gates` the
 /// inputs `a` and `b`, `parameters` `A_log` and `dt_bias`, `form` the stored state's axis order
-/// and how the batch's tokens are walked, and `buffers` the field's live, checkpoint and trail
+/// and how the batch's tokens are traversed, and `buffers` the field's live, checkpoint and trail
 /// buffers.
 struct GatedDeltaRuleCall<'t> {
     heads: (&'t Tensor, &'t Tensor, &'t Tensor),

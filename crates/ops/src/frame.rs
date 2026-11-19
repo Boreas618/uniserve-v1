@@ -27,7 +27,7 @@ use crate::operand::Operand;
 #[derive(Clone, crate::Args)]
 pub struct FramePadArgs {
     /// `[batch, channels, frames, height, width]`, any strides, channel-first or
-    /// channels-last: the kernel walks both operands through the strides it is given.
+    /// channels-last: the kernel traverses both operands through the strides it is given.
     pub values: Operand,
     /// `[batch, channels, frames + front, height + top + bottom, width + left + right]`, contiguous
     /// or channels-last.

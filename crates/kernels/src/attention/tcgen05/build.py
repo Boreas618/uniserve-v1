@@ -5,7 +5,7 @@ pass for data-center Blackwell, the `fastvideo` pin of
 :mod:`uniserve_compile.fetch`, launched by this source's unit `attention.cu`
 and linked into a shared object exporting ``uniserve_launch``.
 
-The pinned kernel walks a pair of adjacent query tiles per work item and reads
+The pinned kernel visits a pair of adjacent query tiles per work item and reads
 the partner tile's selection count and writes its normalizer unconditionally,
 so FastVideo's own launch refuses an odd number of query tiles. The operator's
 calls have any number, so the build compiles a staged copy of the pin with

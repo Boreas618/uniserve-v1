@@ -1,5 +1,5 @@
 //! A deployment of two packages: the dense Qwen3 model, and the kernel package whose
-//! `add_rms_norm` walks a row in chunks, which every residual-add normalization of the model
+//! `add_rms_norm` traverses a row in chunks, which every residual-add normalization of the model
 //! then calls.
 
 fn main() {

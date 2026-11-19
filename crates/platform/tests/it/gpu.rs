@@ -1129,7 +1129,7 @@ fn a_function_reports_the_parameters_of_its_signature() {
     assert_eq!(layout, vec![(0, 8)]);
 
     // A kernel that takes nothing reports an empty signature rather than
-    // failing at the end of its walk.
+    // failing at the end of its traversal.
     let nothing = library.kernel("nothing").unwrap();
     assert!(nothing.parameters().unwrap().is_empty());
     assert_eq!(nothing.parameter(0).unwrap(), None);

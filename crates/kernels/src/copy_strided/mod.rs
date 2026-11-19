@@ -46,7 +46,7 @@ impl Kernel<CopyStrided> for CopyTriton {
             "elements", "d1", "d2", "d3", "d4", "d5", "s0", "s1", "s2", "s3", "s4", "s5", "t0",
             "t1", "t2", "t3", "t4", "t5",
         ]));
-        constants.extend(strided::walking(strided::rank(NAME, &destination)?));
+        constants.extend(strided::traversal(strided::rank(NAME, &destination)?));
         let module = compute::module(&COPY, &constants)?;
 
         let mut arguments = vec![

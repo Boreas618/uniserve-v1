@@ -14,7 +14,7 @@ There is no softmax here. Both operands are FP32 — the type ``vsa_prepare_tile
 per-head means in — and the products accumulate in FP32.
 
 A program is one block of ``QUERIES`` query tiles of one head: it holds their
-rows and walks the key tiles ``KEY_TILES`` at a time as one matrix step of
+rows and traverses the key tiles ``KEY_TILES`` at a time as one matrix step of
 Triton's ``tf32x3`` product, at an eighth of the time of the FP32 step. Its
 three TF32 passes keep each product within ``(20 + 2⁻⁷)·2⁻²⁴`` of exact rather
 than FP32's ``2⁻²⁴``, an excess a comparison's bound counts. A key row is read

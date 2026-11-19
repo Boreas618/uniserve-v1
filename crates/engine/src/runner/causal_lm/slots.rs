@@ -84,7 +84,7 @@ use crate::worker::{Error, Result};
 const WRITE_BLOCK: usize = 1 << 16;
 
 /// One table of the slot memory, declared in the order the tables lie in it: [`Table::iter`]
-/// walks them in that order, and a table's discriminant is its place among them. Every runner
+/// traverses them in that order, and a table's discriminant is its place among them. Every runner
 /// holds the tables up to the ban masks ([`Held`]); the context table and the accepted counts
 /// are held where a forward reads them (module documentation).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, EnumCount, EnumIter)]

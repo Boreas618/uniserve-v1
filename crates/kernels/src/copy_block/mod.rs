@@ -136,7 +136,7 @@ impl Kernel<CopyBlock> for CopyBlockTriton {
             ],
         )?;
 
-        // A last axis one program wide or more is walked a row at a time, so the grid counts each
+        // A last axis one program wide or more is traversed a row at a time, so the grid counts each
         // row's blocks rather than the elements.
         let elements = extents.iter().product::<u64>();
         let grid = if wide || extents[RANK - 1] >= copy {

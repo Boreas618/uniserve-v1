@@ -421,7 +421,7 @@ pub fn unary_map_vec_par<
 #[allow(clippy::too_many_arguments)]
 #[expect(
     clippy::expect_used,
-    reason = "a chunk's offsets are below `el_count`, which the `NdIter` of the same layouts walks \
+    reason = "a chunk's offsets are below `el_count`, which the `NdIter` of the same layouts traverses \
               in blocks of `inner_size`"
 )]
 pub fn binary_map_vec_par<

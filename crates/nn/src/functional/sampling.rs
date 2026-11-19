@@ -14,7 +14,7 @@
 //! ```
 //!
 //! A drawn token is `logits_shape` and `sampling_from_logits`; a greedy token is `logits_shape`
-//! and `argmax`. The draw walks the kept candidates in ascending token id, so a fixed draw
+//! and `argmax`. The draw traverses the kept candidates in ascending token id, so a fixed draw
 //! selects the same token whatever order equal scores are kept in. No function here generates
 //! randomness: a draw is a uniform value its caller computes.
 //!

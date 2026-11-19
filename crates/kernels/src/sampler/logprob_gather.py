@@ -4,7 +4,7 @@ source of the ``logprob_gather`` operator.
 One program reads one row of log-probabilities and stores the selected token's
 entry and its one-based competition rank in the row: one plus the number of
 entries strictly larger than the token's, so tied entries share a rank (the
-rank vLLM reports, ``batched_count_greater_than``). The count walks the row in
+rank vLLM reports, ``batched_count_greater_than``). The count visits the row in
 ``STEP`` wide tiles, so one module serves any row width.
 
 A row whose token lies outside the row - a negative token names no position, as

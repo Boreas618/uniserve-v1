@@ -1,8 +1,8 @@
-//! `add_rms_norm` as a Triton program that walks a row in fixed chunks (`add_rms_norm.py`).
+//! `add_rms_norm` as a Triton program that traverses a row in fixed chunks (`add_rms_norm.py`).
 //!
 //! The built-in kernel loads a whole row into one program's registers, its tile the row rounded
 //! up to a power of two; this one holds a chunk of [`CHUNK`] elements whatever the row's width,
-//! and walks the row twice: once to add the residual and sum the squares, once to normalize. A
+//! and traverses the row twice: once to add the residual and sum the squares, once to normalize. A
 //! deployment that registers it replaces every `add_rms_norm` call of its model.
 
 use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
@@ -23,7 +23,7 @@ const SOURCE: Source = Source::Triton {
 /// The elements one program holds of a row at a time.
 pub const CHUNK: i64 = 1024;
 
-/// `add_rms_norm`, one program a row, the row walked in chunks.
+/// `add_rms_norm`, one program a row, the row traversed in chunks.
 pub struct ChunkedAddRmsNorm;
 
 /// Registers [`ChunkedAddRmsNorm`] for every call of `add_rms_norm`.
@@ -86,14 +86,20 @@ impl Kernel<AddRmsNorm> for ChunkedAddRmsNorm {
             ("residual_ptr", element),
             ("weight_ptr", pointer(weight.dtype())?),
             ("out_ptr", element),
-            ("columns", Value::Type {
-                name: "i64",
-                aligned: columns % 16 == 0,
-            }),
-            ("eps", Value::Type {
-                name: "fp32",
-                aligned: false,
-            }),
+            (
+                "columns",
+                Value::Type {
+                    name: "i64",
+                    aligned: columns % 16 == 0,
+                },
+            ),
+            (
+                "eps",
+                Value::Type {
+                    name: "fp32",
+                    aligned: false,
+                },
+            ),
             ("CHUNK", Value::Integer(CHUNK)),
             ("CENTRED", Value::Bool(centred)),
             ("num_warps", Value::Integer(4)),

@@ -15,7 +15,7 @@ some positions are averaged alone. `floor(i·width/output)` and
 `start + 1`, which is what adaptive pooling does with more outputs than inputs.
 
 One program produces `BLOCK` consecutive output elements of `[rows, output]`. A
-window is walked head by head, so the loads of one program are strided slices of the
+window is traversed head by head, so the loads of one program are strided slices of the
 row — `rows · heads · width` is contiguous, and the whole reduction is FP32 whatever
 the element type, rounded once on the store.
 """

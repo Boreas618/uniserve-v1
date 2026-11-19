@@ -10,7 +10,7 @@ use crate::Layout;
 /// against, and a reference that took a rank the device refuses would check nothing.
 pub const MAX_DIMS: usize = 8;
 
-/// Multi-dimensional iterator that walks `N` tensor layouts simultaneously.
+/// Multi-dimensional iterator that traverses `N` tensor layouts simultaneously.
 ///
 /// Internally, adjacent dimensions are merged whenever their strides allow it,
 /// reducing the number of outer iterations. Each call to [`Iterator::next`] yields

@@ -1,6 +1,6 @@
 """Residual-add RMS normalization over a row in fixed chunks.
 
-One program owns one row and walks it twice in chunks of ``CHUNK`` elements:
+One program owns one row and traverses it twice in chunks of ``CHUNK`` elements:
 the first pass adds the residual, stores the FP32 sum rounded into the
 residual stream and accumulates its squares; the second reads the stored sum
 back, normalizes it and scales it by the weight. A row of any width runs in

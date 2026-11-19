@@ -19,7 +19,7 @@ attention's own row type, the output's. The comparison of two implementations
 is bounded over the longer of the two reductions, the tile bound and the
 width, with the products' excess counted (below).
 
-A program is one block of ``QUERIES`` query tiles of one head. It walks the key tiles ``KEYS`` at a
+A program is one block of ``QUERIES`` query tiles of one head. It traverses the key tiles ``KEYS`` at a
 time with a running softmax, so every pooled value row is read once per block of queries rather
 than once per query tile: reading them per query tile made this the largest kernel of a denoising
 step. The running form is the exact softmax up to rounding: the maximum so far rescales what was

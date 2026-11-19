@@ -196,7 +196,7 @@ def _norm_rope(
     """The block's work: ``ROWS`` query head rows, or ``ROWS`` key head rows.
 
     The first programs take the query rows and the rest the key rows, so a step of few tokens still
-    spreads its heads over the device instead of walking them in one program.
+    spreads its heads over the device instead of traversing them in one program.
     """
     program = tl.program_id(0).to(tl.int64)
     query_rows = tokens * Q_HEADS
@@ -261,7 +261,7 @@ def _qk_norm_rope_strided_kernel(
 
     One program owns ``ROWS`` tokens of one head, which is the tile a wide row needs: a loop over
     heads inside one token would serialize what the machine can run side by side. The program
-    index walks the heads fastest, so neighbouring programs read neighbouring columns of the
+    index traverses the heads fastest, so neighbouring programs read neighbouring columns of the
     same rows. The numbers are ``_qk_norm_rope_kernel``'s: FP32 statistics over the
     head, the pair read back as its normalized value, one rounding at the store. Every value a
     program reads, partners included, belongs to its own tile and is loaded before it stores.

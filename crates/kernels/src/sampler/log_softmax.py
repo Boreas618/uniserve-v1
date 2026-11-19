@@ -23,7 +23,7 @@ def _log_softmax_kernel(
     """Write the log-softmax of one row per program.
 
     ``x`` is ``[rows, columns]`` in its element type, ``out`` the same
-    shape in FP32 and ``columns`` the row width. The row is walked in ``STEP``
+    shape in FP32 and ``columns`` the row width. The row is visited in ``STEP``
     wide tiles, so a row wider than a program's registers costs
     more steps, not a bigger block.
     Grid: (rows,).

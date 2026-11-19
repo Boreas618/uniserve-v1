@@ -147,7 +147,7 @@ impl Kernel<Index> for IndexTriton {
                     "elements", "d1", "d2", "d3", "d4", "d5", "s0", "s1", "s2", "s3", "s4", "s5",
                     "i0", "i1", "i2", "i3", "i4", "i5", "step",
                 ]));
-                constants.extend(strided::walking(strided::rank(NAME, &destination)?));
+                constants.extend(strided::traversal(strided::rank(NAME, &destination)?));
 
                 let elements = destination.numel();
                 arguments.push(Arg::I64(elements as i64));
@@ -196,7 +196,7 @@ impl Kernel<Index> for IndexTriton {
                     "indices_step",
                     "destination_step",
                 ]));
-                constants.extend(strided::walking(strided::rank(NAME, &source)?));
+                constants.extend(strided::traversal(strided::rank(NAME, &source)?));
 
                 let count = source.numel();
                 arguments.push(Arg::I64(count as i64));

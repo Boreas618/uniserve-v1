@@ -107,7 +107,7 @@ fn the_gated_residual_rounds_the_product_then_the_sum() {
         return;
     };
 
-    // More elements than one block walks, each row selecting its gate row.
+    // More elements than one block traverses, each row selecting its gate row.
     let (rows, width) = (6, 1500);
     let hidden = values(rows, width, 0.0, DType::BF16);
     let update = values(rows, width, 1.0, DType::BF16);

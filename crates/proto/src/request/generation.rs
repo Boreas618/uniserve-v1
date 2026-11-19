@@ -520,7 +520,7 @@ impl GenerationRequest {
     /// These checks depend only on the request; checks against loaded
     /// capacity are in [`GenerationRequest::validate_resources`].
     pub fn validate(&self) -> Result<(), GenerationRequestError> {
-        // Validate request-wide policy and parameter invariants before walking
+        // Validate request-wide policy and parameter invariants before traversing
         // the positioned multimodal inputs.
         if self.prompt_token_ids.is_empty() && self.multimodal_inputs.images.is_empty() {
             return Err(GenerationRequestError::EmptyContext);

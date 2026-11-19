@@ -32,7 +32,7 @@ const GATED_RESIDUAL: Source = Source::Triton {
 /// its registers.
 const MAX_WIDTH: u64 = 32768;
 
-/// The elements one `gated_residual` program walks.
+/// The elements one `gated_residual` program traverses.
 const GATED_BLOCK: u64 = 1024;
 
 pub(crate) fn register(registry: &mut Registry) {

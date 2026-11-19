@@ -37,7 +37,7 @@ use crate::triton;
 /// The axes a primitive's program addresses: the stride words it takes per strided operand.
 pub(crate) const SLOTS: usize = 6;
 
-/// The elements one program of a block-walking primitive covers: wide enough to spread a
+/// The elements one program of a block-traversing primitive covers: wide enough to spread a
 /// program's index arithmetic and its launch over a thousand elements, and narrow enough that a
 /// tensor of a few thousand elements still spans several programs.
 pub(crate) const BLOCK: u64 = 1024;
@@ -359,9 +359,9 @@ pub(crate) fn words(names: &'static [&'static str]) -> impl Iterator<Item = (&'s
     names.iter().map(|&name| (name, Value::of("i64")))
 }
 
-/// The constants every block-walking primitive is compiled with: the rank it traverses
+/// The constants every block-traversing primitive is compiled with: the rank it traverses
 /// ([`rank`]), the block, the warps and no dependent launch.
-pub(crate) fn walking(rank: Value) -> [Constant; 4] {
+pub(crate) fn traversal(rank: Value) -> [Constant; 4] {
     [
         ("RANK", rank),
         ("BLOCK", BLOCK.into()),

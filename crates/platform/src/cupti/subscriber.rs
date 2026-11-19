@@ -356,7 +356,7 @@ unsafe extern "C" fn on_buffer_completed(
         let mut accounting = super::activity::Delivery::begin();
         let mut timeline = super::timeline::Delivery::begin();
         let mut record = std::ptr::null_mut();
-        // SAFETY: CUPTI walks the valid bytes of its own buffer and points
+        // SAFETY: CUPTI traverses the valid bytes of its own buffer and points
         // `record` at each record, until it reports none left.
         while unsafe { (cupti.next_record)(buffer, valid, &mut record) } == 0 {
             // SAFETY: the record lies in the buffer and starts with its

@@ -8,7 +8,7 @@ use tensor::DType;
 use crate::triton::pointer;
 
 /// `rgb_bytes`' Triton program: one program de-normalizes, scales and rounds [`BLOCK`] bytes of
-/// the packed image, walking both rasters through their outer strides.
+/// the packed image, traversing both rasters through their outer strides.
 const RGB_BYTES: Source = Source::Triton {
     files: &[File {
         path: "rgb_bytes.py",
@@ -125,7 +125,7 @@ impl Kernel<RgbBytes> for RgbBytesTriton {
             .require_shape(NAME, &[frames, rows, columns, channels])?;
         args.out.require_row(NAME, DType::U8, channels)?;
 
-        // The program walks `out` as a block of a larger raster and `input` as a slice of the
+        // The program traverses `out` as a block of a larger raster and `input` as a slice of the
         // latent through their outer strides, so neither may broadcast or overlap.
         raster("input", &args.input)?;
         raster("out", &args.out)?;

@@ -35,7 +35,7 @@
 //! many of a row's drafted tokens it accepts only after the forward - asks either operator for a
 //! trail: the state after **every** token, row `t` of a `[tokens, …]` buffer for the batch's token
 //! `t`. The infrastructure then installs the state after the last accepted token into the
-//! slot. Only the recurrent walk of the delta rule keeps one; the chunked form solves a chunk at
+//! slot. Only the recurrent form of the delta rule keeps one; the chunked form solves a chunk at
 //! once and holds no state between its tokens.
 //!
 //! ## Request slots
@@ -53,12 +53,12 @@
 //!
 //! ## The two forms of the delta rule
 //!
-//! [`Form::Recurrent`] walks a row's tokens one at a time, which is the decode step's shape.
+//! [`Form::Recurrent`] traverses a row's tokens one at a time, which is the decode step's shape.
 //! [`Form::Chunked`] processes a row in chunks of [`DELTA_RULE_CHUNK`] tokens aligned to absolute
 //! positions (the first chunk ends at the next multiple of the chunk), solving each chunk's delta
 //! rule in its WY representation; a checkpoint must therefore fall on a chunk boundary. Both forms
 //! keep the state and every intermediate in FP32 and round once into the output type. A call's key
-//! is its form's phase, `decode` for the recurrent walk and `prefill` for the chunked one, so a
+//! is its form's phase, `decode` for the recurrent form and `prefill` for the chunked one, so a
 //! package replaces either kernel at `gated_delta_rule/decode` or `gated_delta_rule/prefill`.
 
 use crate::Op;
@@ -140,7 +140,7 @@ impl Op for CausalConv1d {
     type Args<'a> = CausalConv1dArgs;
 }
 
-/// How [`GatedDeltaRule`] walks a row's tokens.
+/// How [`GatedDeltaRule`] traverses a row's tokens.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Form {
     /// One token at a time: the decode step's form.
@@ -202,7 +202,7 @@ pub struct GatedDeltaRuleArgs {
     pub out: Operand,
     /// The requests' slots, when a request owns several.
     pub slots: Option<RequestSlots>,
-    /// How the rows' tokens are walked.
+    /// How the rows' tokens are traversed.
     pub form: Form,
     /// The order of a stored state's matrix axes.
     pub axes: StateAxes,
@@ -221,7 +221,7 @@ impl Op for GatedDeltaRule {
 
     type Args<'a> = GatedDeltaRuleArgs;
 
-    /// The phase whose form the call walks: `decode` for the recurrent walk, `prefill` for the
+    /// The phase whose form the call traverses: `decode` for the recurrent form, `prefill` for the
     /// chunked form.
     fn key(arguments: &GatedDeltaRuleArgs) -> String {
         match arguments.form {

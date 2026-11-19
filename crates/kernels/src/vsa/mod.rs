@@ -652,7 +652,7 @@ fn check_preparation(args: &PrepareTilesArgs) -> Result<Preparation> {
             format!("normalized rows are 16-bit, not {}", ops::abi::name(dtype)),
         ));
     }
-    // The width is a `tl.arange` extent the rotation walks in eight-feature word groups.
+    // The width is a `tl.arange` extent the rotation traverses in eight-feature word groups.
     if width < 8 || !width.is_power_of_two() {
         return Err(Error::argument(
             NAME,
@@ -920,7 +920,7 @@ impl Kernel<VsaScores> for ScoresTriton {
                 ("num_warps", warps.into()),
             ],
         )?;
-        // One program per block of query tiles of one head: it walks the key tiles and writes
+        // One program per block of query tiles of one head: it traverses the key tiles and writes
         // their rows of scores.
         compute::launch(
             &module,

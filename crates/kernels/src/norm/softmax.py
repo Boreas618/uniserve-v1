@@ -1,6 +1,6 @@
 """Softmax over the last axis: the Triton source of the ``softmax`` operator.
 
-One program normalizes one row, walking it in tiles of ``BLOCK`` lanes and keeping only a running
+One program normalizes one row, traversing it in tiles of ``BLOCK`` lanes and keeping only a running
 maximum and a running denominator, so a row may be far wider than one block:
 
 ```text
@@ -9,7 +9,7 @@ out = exp(x − max(x)) / Σ exp(x − max(x))
 
 The first pass over the tiles finds the row's maximum and its denominator together - a tile that
 raises the maximum rescales the terms already summed - and the second pass stores
-``exp(x − max) / denominator`` tile by tile. The row is walked in tiles and never held whole, which
+``exp(x − max) / denominator`` tile by tile. The row is traversed in tiles and never held whole, which
 is what makes its width unbounded: the alternative, one block covering the whole row, asks for a
 register per element, and a vocabulary-wide row of 151936 elements is a megabyte per program.
 

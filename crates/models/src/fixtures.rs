@@ -4,7 +4,7 @@
 //! of seeded random weights, which `tests/it/qwen3/generate_reference.py` writes beside the
 //! reference outputs this crate's CPU tests compare against. A test of another crate (the
 //! engine's start and its ranks' loads) names a checkpoint through this module rather than
-//! walking to this crate's directory.
+//! building a path to this crate's directory.
 //!
 //! The paths name this crate's source tree, so the module is the development feature
 //! `fixtures`: a serving build holds none of them.

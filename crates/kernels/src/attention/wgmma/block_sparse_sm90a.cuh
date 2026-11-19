@@ -195,12 +195,12 @@ struct Stage {
   int upper;
 };
 
-// Walks a query tile's selected key blocks in the order the kernel evaluates
+// Traverses a query tile's selected key blocks in the order the kernel evaluates
 // them. A block with more than 64 valid rows fills a stage alone; blocks with
 // at most 64 pair up in selection order, and a block left without a partner
 // fills a stage alone once the selection is exhausted. The producer and every
-// consumer thread walk the same selection and so agree on every stage.
-struct StageWalk {
+// consumer thread traverse the same selection and so agree on every stage.
+struct StageIterator {
   int32_t const* selected;
   int32_t const* valid_rows;
   int count;
@@ -507,13 +507,13 @@ block_sparse_attention_kernel(CUTE_GRID_CONSTANT Params const params) {
     // Consumers read K of stage j before V of stage j - 1, so the loads
     // follow that order: K 0, then (K j, V j - 1) for each later stage, then
     // the last V.
-    StageWalk walk{selected, params.valid_rows, count};
+    StageIterator stages{selected, params.valid_rows, count};
     auto k_write = cutlass::make_producer_start_state<PipelineKV>();
     auto v_write = k_write;
-    Stage previous = walk.next();
+    Stage previous = stages.next();
     load_k(k_write, previous);
-    while (walk.has_next()) {
-      Stage const stage = walk.next();
+    while (stages.has_next()) {
+      Stage const stage = stages.next();
       load_k(k_write, stage);
       load_v(v_write, previous);
       previous = stage;
@@ -567,12 +567,12 @@ block_sparse_attention_kernel(CUTE_GRID_CONSTANT Params const params) {
   } else if (count > 0) {
     OnlineSoftmax softmax;
     float rescale[2];
-    StageWalk walk{selected, params.valid_rows, count};
+    StageIterator stages{selected, params.valid_rows, count};
 
     // Stage 0: S only.
     PipelineKV::PipelineState k_read;
     PipelineKV::PipelineState v_read;
-    Stage stage = walk.next();
+    Stage stage = stages.next();
     shared.q_full.wait(0);
     // Load this consumer's query rows into the register A operand once.
     auto load_q = make_tiled_copy_A(Copy_Atom<SM75_U32x4_LDSM_N, Element>{}, mma_qk);
@@ -588,8 +588,8 @@ block_sparse_attention_kernel(CUTE_GRID_CONSTANT Params const params) {
 
     // Stage j: S of j with P V of j - 1, then the softmax of j while P V
     // executes.
-    while (walk.has_next()) {
-      stage = walk.next();
+    while (stages.has_next()) {
+      stage = stages.next();
       ++k_read;
       k_pipeline.consumer_wait(k_read);
       issue_gemm<true>(mma_qk, tSrQ, tSrK(_, _, _, k_read.index()), tSrS);

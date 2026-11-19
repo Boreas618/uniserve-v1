@@ -28,7 +28,7 @@
 //! values in them.
 //!
 //! `seq_lens` is the second half of the same statement, and it is the one a length carries: a row's
-//! `seq_lens` entry is at most `max_pages · page_size`. A kernel derives the pages it walks from
+//! `seq_lens` entry is at most `max_pages · page_size`. A kernel derives the pages it traverses from
 //! that entry (`ceil(len / page_size)`), so a longer length reads table columns past the row's
 //! width — another row's entries, or past the table — and then dereferences whatever they hold as
 //! page ids.
