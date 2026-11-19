@@ -354,6 +354,19 @@ pub trait Runner: Forward {
         Ok(None)
     }
 
+    /// A forward of the serving shape that computes with the serving model, over `graphs`: the
+    /// reference side of an update's paired forward that runs a step whole on both sides
+    /// ([`Graphs::agreement`]), beside the candidate [`Runner::compared`] gives. `None` for a
+    /// runner whose step chooses no token.
+    ///
+    /// # Errors
+    ///
+    /// What allocating the instance's own tensors fails with.
+    fn reference(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
+        let _ = graphs;
+        Ok(None)
+    }
+
     /// Switches to the shape generation `number` prepared, whole: the runner serves it from its
     /// next step on, its graphs counting what the serving graphs counted
     /// ([`Graphs::take_over`]), and keeps the shape that served until the generation commits or
