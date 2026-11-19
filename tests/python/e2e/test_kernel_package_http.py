@@ -195,16 +195,22 @@ def add_kernels(server: Server, repository: Path, main: str) -> admin.Result:
 
 @contextmanager
 def served(
-    deployments: Deployments, repository: Path, main: str = MODEL
+    deployments: Deployments,
+    repository: Path,
+    main: str = MODEL,
+    log: str | None = None,
 ) -> Iterator[Server]:
     """The deployment of the model package, and of the kernel package when
-    `main` registers one, serving with `main` as its registration.
+    `main` registers one, serving with `main` as its registration; its log
+    is `log` when stated (a start of the deployment again keeps the first
+    start's log apart).
     """  # noqa: D205
     names = ("qwen3",) if main == MODEL else ("qwen3", "chunked-rms-norm")
     with deployments.serve(
         deployment(),
         dependencies=dependencies(repository, *names),
         main=main,
+        log=log,
     ) as server:
         yield server
 
@@ -418,7 +424,7 @@ def test_a_kernel_is_compared_with_the_module_kernel_it_replaces(
     # Started again, the deployment finds every module of its start by the
     # key its revision records, the update's chunked kernel among them, and
     # compiles none.
-    with served(deployments, repository, chunked(256)) as server:
+    with served(deployments, repository, chunked(256), log="restart") as server:
         found = logged(server, FOUND)
         restarted = module_keys(server)
     for start in found:
