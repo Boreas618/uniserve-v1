@@ -135,7 +135,7 @@ fn the_first_rank_serves_its_store_on_the_reserved_socket() {
         channel: channel.address.clone(),
         store: store.address.clone(),
         peers: 0,
-        inherited: Some(proto::config::Inherited {
+        inherited: Some(proto::config::Sockets {
             channel: channel.descriptor,
             store: store.descriptor,
         }),

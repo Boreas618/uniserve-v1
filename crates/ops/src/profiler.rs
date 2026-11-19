@@ -3,7 +3,7 @@
 //! A module of the model library states its forward with [`range`], giving its class, which
 //! names the kind of module across the deployment, and its path in the model, which names this
 //! instance; a function of a deployment's module that a probe attached to reports its entry and
-//! exit as two calls ([`enter`], [`Entered::exit`]), giving its name. A range does two things
+//! exit as two calls ([`enter`], [`Range::exit`]), giving its name. A range does two things
 //! with that, and neither changes what the forward computes:
 //!
 //! - while a launch table is being recorded, the innermost range's path is the module path of
@@ -138,7 +138,7 @@ pub fn range<T, E: From<Error>>(
 }
 
 /// A range entered with [`enter`], whose exit is a call of its own.
-pub struct Entered {
+pub struct Range {
     profiler: std::sync::Arc<dyn Profiler>,
     stream: Stream,
     instance: u32,
@@ -152,7 +152,7 @@ pub struct Entered {
 /// # Errors
 ///
 /// [`Error::Range`] when the profiler could not launch its point.
-pub fn enter(function: &str) -> crate::Result<Option<Entered>> {
+pub fn enter(function: &str) -> crate::Result<Option<Range>> {
     let Some(context) = context::installed() else {
         return Ok(None);
     };
@@ -167,14 +167,14 @@ pub fn enter(function: &str) -> crate::Result<Option<Entered>> {
             path: String::new(),
             source,
         })?;
-    Ok(entered.map(|instance| Entered {
+    Ok(entered.map(|instance| Range {
         profiler,
         stream,
         instance,
     }))
 }
 
-impl Entered {
+impl Range {
     /// Exits the range: the profiler's point at its exit.
     ///
     /// # Errors

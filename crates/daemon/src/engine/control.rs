@@ -323,7 +323,7 @@ impl EngineControl {
                 launch.world = Some(world.clone());
             }
             if let Some(scheduler) = launches[0].world.as_mut() {
-                scheduler.inherited = Some(proto::config::Inherited {
+                scheduler.inherited = Some(proto::config::Sockets {
                     channel: channel.descriptor,
                     store: store.descriptor,
                 });

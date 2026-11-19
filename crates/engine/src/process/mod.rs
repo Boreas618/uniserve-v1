@@ -307,7 +307,7 @@ fn check(launch: &EngineArgs) -> Result<()> {
 pub fn serve(
     requests: Connection,
     window: NonZeroU32,
-    agreed: proto::Agreed,
+    agreed: proto::Version,
     process: Connection,
     launch: EngineArgs,
     start: Start,
@@ -327,7 +327,7 @@ pub(crate) struct MainProcess {
     windows: Vec<NonZeroU32>,
     /// The version of the engine interface this process speaks on every link: the one its
     /// request link agreed on, which every daemon it attaches to serves it in.
-    agreed: proto::Agreed,
+    agreed: proto::Version,
     /// The write half of the process interface; `None` once the daemon closed it.
     process: Option<Connection>,
     launch: EngineArgs,
@@ -393,7 +393,7 @@ impl MainProcess {
     fn new(
         requests: Connection,
         window: NonZeroU32,
-        agreed: proto::Agreed,
+        agreed: proto::Version,
         process: Connection,
         launch: EngineArgs,
     ) -> Result<Self> {

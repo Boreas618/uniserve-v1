@@ -38,7 +38,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Instant;
 
-use proto::admin::{StepTime, Throttled};
+use proto::admin::{StepTime, Throttles};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -222,8 +222,8 @@ pub(crate) async fn control(
     mut observed: Vec<(Arc<Observer>, Throttling)>,
     done: CancellationToken,
     steps: Arc<std::sync::Mutex<StepTime>>,
-) -> Throttled {
-    let mut throttled = Throttled::default();
+) -> Throttles {
+    let mut throttled = Throttles::default();
     service::lock(&steps).slowdown = observed
         .iter()
         .map(|(_, throttling)| throttling.slowdown)
@@ -439,7 +439,7 @@ mod tests {
         assert!(!next().await);
         assert_eq!(
             throttled,
-            Throttled {
+            Throttles {
                 halvings: 3,
                 restorations: 2
             }

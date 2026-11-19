@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
-use proto::config::{EngineArgs, Inherited, WorkerGroupConfig, World};
+use proto::config::{EngineArgs, Sockets, WorkerGroupConfig, World};
 use proto::process::{downstream, report, upstream};
 use proto::request::wire::{self, from_engine};
 use rustix::event::{PollFd, PollFlags, Timespec};
@@ -737,8 +737,8 @@ impl Reserved {
     }
 
     /// The descriptors the scheduler node inherits.
-    fn inherited(&self) -> Inherited {
-        Inherited {
+    fn inherited(&self) -> Sockets {
+        Sockets {
             channel: self.channel.as_raw_fd(),
             store: self.store.as_raw_fd(),
         }
@@ -746,7 +746,7 @@ impl Reserved {
 
     /// Where the epoch's two processes meet: with the inherited descriptors for the scheduler
     /// node, without for its peer.
-    fn world(&self, inherited: Option<Inherited>) -> World {
+    fn world(&self, inherited: Option<Sockets>) -> World {
         World {
             scheduler: 1,
             channel: self.channel.local_addr().unwrap().to_string(),

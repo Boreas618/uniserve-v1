@@ -26,7 +26,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::time::{Duration, Instant};
 
 use scheduling::kv::Transport;
-use storage::client::Waited;
+use storage::client::Wait;
 use storage::protocol::{Priority, Region, Role, Span, TaskStatus};
 use storage::{Client, Error, Result};
 
@@ -159,16 +159,16 @@ fn transfer(
     // The task runs until its end, its stop or `limit`; a cancelled one's end is waited for
     // `limit` again.
     let ended = match client.wait_task(task, Some(cancel.as_fd()), Some(Instant::now() + limit))? {
-        Waited::Done(ended) => Some(ended),
-        Waited::Interrupted | Waited::TimedOut => None,
+        Wait::Done(ended) => Some(ended),
+        Wait::Interrupted | Wait::TimedOut => None,
     };
     let (_, status) = match ended {
         Some(ended) => ended,
         None => {
             client.cancel(vec![task], None)?;
             match client.wait_task(task, None, Some(Instant::now() + limit))? {
-                Waited::Done(ended) => ended,
-                Waited::Interrupted | Waited::TimedOut => {
+                Wait::Done(ended) => ended,
+                Wait::Interrupted | Wait::TimedOut => {
                     return Err(Error::Protocol(format!(
                         "{endpoint} reported no end of a cancelled transfer"
                     )));
@@ -260,7 +260,7 @@ fn pages_there(
         let deadline = stopped.map(|at| at + limit);
         let interrupt = stopped.is_none().then(|| stop.as_fd());
         match client.wait_pages(&waiting, interrupt, deadline) {
-            Ok(Waited::Done((task, moved))) => {
+            Ok(Wait::Done((task, moved))) => {
                 waiting.retain(|waited| *waited != task);
                 let at = tasks
                     .iter()
@@ -269,8 +269,8 @@ fn pages_there(
                     results[at] = Some(moved);
                 }
             }
-            Ok(Waited::Interrupted) => stopped = Some(Instant::now()),
-            Ok(Waited::TimedOut) => {
+            Ok(Wait::Interrupted) => stopped = Some(Instant::now()),
+            Ok(Wait::TimedOut) => {
                 tracing::warn!(
                     endpoint,
                     "another host reported no end of a stopped task's pages"

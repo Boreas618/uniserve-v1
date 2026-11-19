@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ::storage::client::Waited;
+use ::storage::client::Wait;
 use ::storage::protocol::{
     ErrorKind, Event, Link, LinkEnd, Priority, Region, Span, TaskFailure, TaskStatus, TaskTotal,
     Throttle,
@@ -146,7 +146,7 @@ pub(crate) fn transfer_pid(socket: &Path, not: Option<i32>) -> i32 {
 pub(crate) fn transfer_event(client: &mut Client) -> Event {
     let deadline = Instant::now() + Duration::from_secs(60);
     match client.wait_next_event(None, Some(deadline)).unwrap() {
-        Waited::Done((event, _)) => event,
+        Wait::Done((event, _)) => event,
         other => panic!("no transfer event arrived: {other:?}"),
     }
 }
@@ -430,7 +430,7 @@ fn concurrent_transfers_can_be_collected_in_reverse_order() {
         let completed = worker.wait_task(task, None, Some(deadline)).unwrap();
         assert_eq!(
             completed,
-            ::storage::client::Waited::Done((32, TaskStatus::Complete))
+            ::storage::client::Wait::Done((32, TaskStatus::Complete))
         );
     }
     assert_eq!(read(&destination, 0, 64), source_bytes);
@@ -753,7 +753,7 @@ fn a_throttle_without_links_takes_the_deployments_tasks_links() {
         .unwrap();
     assert_eq!(
         halved,
-        Waited::TimedOut,
+        Wait::TimedOut,
         "a task over a halved link ended within {window:?}"
     );
     head.throttle(Vec::new(), Throttle::Restore).unwrap();

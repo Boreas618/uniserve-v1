@@ -22,3 +22,9 @@ A documented option, metric, wire or API name that changed is listed here beside
 | `uniserve::ops::Conv3dArgs::geometry` | `uniserve::ops::Conv3dArgs::config` | the interface crate's `conv3d` operator (`crates/uniserve/src/ops/functional.rs`) |
 | `chunked_rms_norm::Chunked` | `chunked_rms_norm::ChunkedAddRmsNorm` | the kernel package `packages/chunked-rms-norm` |
 | `engine::runner::graphs::Plan` | `Graphs::examine` returns `(capture, rehearse)` | the engine's API |
+| `proto::Agreed` | `proto::Version` | the engine interface's agreed version (`crates/proto/src/lib.rs`) |
+| `proto::config::Inherited` | `proto::config::Sockets` | a launch's inherited sockets (`EngineArgs`) |
+| `proto::admin::Throttled` | `proto::admin::Throttles` | an update report's throttles (`UpdateReport`) |
+| `storage::client::Waited` | `storage::client::Wait` | the storage client's API |
+| `media::Displayed` | `media::DisplaySize` | the media library's API |
+| `ops::profiler::Entered` | `ops::profiler::Range` | the operator library's API |

@@ -50,7 +50,7 @@ const CLAIM: u64 = 1;
 pub fn connect(
     connection: &mut Connection,
     launch: &EngineArgs,
-) -> Result<(NonZeroU32, proto::Agreed)> {
+) -> Result<(NonZeroU32, proto::Version)> {
     let (window, agreed) = hello(connection, launch.engine, proto::ENGINE_INTERFACE)?;
 
     // `Starting` goes out before the rank load, which takes minutes, so the daemon reads a
@@ -82,7 +82,7 @@ pub fn connect(
 pub(crate) fn claim(
     process: &mut Connection,
     launch: &EngineArgs,
-    agreed: proto::Agreed,
+    agreed: proto::Version,
 ) -> Result<(
     crate::memory::client::StorageLaunch,
     Vec<proto::process::Command>,
@@ -208,7 +208,7 @@ pub(crate) fn claim(
 pub(crate) fn attach(
     address: &str,
     engine: u64,
-    agreed: proto::Agreed,
+    agreed: proto::Version,
 ) -> Result<(Connection, NonZeroU32)> {
     let mut connection = address
         .parse()
@@ -225,7 +225,7 @@ fn hello(
     connection: &mut Connection,
     engine: u64,
     offer: service::Versions,
-) -> Result<(NonZeroU32, proto::Agreed)> {
+) -> Result<(NonZeroU32, proto::Version)> {
     connection.deliver(&wire::Hello {
         oldest: offer.oldest(),
         newest: offer.newest(),
@@ -244,7 +244,7 @@ fn hello(
     // The daemon states how far ahead of its reports it takes a request's events.
     let window = NonZeroU32::new(welcome.event_window)
         .context("the daemon's welcome states no event window, which is positive")?;
-    Ok((window, proto::Agreed(agreed)))
+    Ok((window, proto::Version(agreed)))
 }
 
 /// The next message of `connection`, for as long as the daemon keeps it open.

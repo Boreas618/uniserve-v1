@@ -154,9 +154,9 @@ fn ordered_parameters<'de, D>(deserializer: D) -> std::result::Result<Vec<Parame
 where
     D: serde::Deserializer<'de>,
 {
-    struct Ordered;
+    struct Parameters;
 
-    impl<'de> serde::de::Visitor<'de> for Ordered {
+    impl<'de> serde::de::Visitor<'de> for Parameters {
         type Value = Vec<Parameter>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -175,7 +175,7 @@ where
         }
     }
 
-    deserializer.deserialize_map(Ordered)
+    deserializer.deserialize_map(Parameters)
 }
 
 impl CubinMetadata {

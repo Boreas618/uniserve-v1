@@ -343,9 +343,9 @@ pub enum MediaMetadata {
 /// An image as displayed, after its EXIF orientation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageMetadata {
-    /// Displayed width in pixels.
+    /// DisplaySize width in pixels.
     pub width: u32,
-    /// Displayed height in pixels.
+    /// DisplaySize height in pixels.
     pub height: u32,
 }
 
@@ -365,10 +365,10 @@ pub struct VideoMetadata {
     pub display_width: u64,
     /// Height of the display aspect, in lowest terms.
     pub display_height: u64,
-    /// Displayed width in pixels: the coded width scaled by the sample aspect ratio, rounded
+    /// DisplaySize width in pixels: the coded width scaled by the sample aspect ratio, rounded
     /// half to even, and turned with `height` by the display rotation.
     pub width: u32,
-    /// Displayed height in pixels.
+    /// DisplaySize height in pixels.
     pub height: u32,
     /// The stream's average frame rate.
     pub frame_rate: FrameRate,

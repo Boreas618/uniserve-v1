@@ -157,7 +157,7 @@ pub struct VideoStream {
 /// How a video stream is displayed: its coded size scaled by its sample aspect ratio and turned
 /// by its display rotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Displayed {
+pub struct DisplaySize {
     /// The display aspect, width to height, in lowest terms.
     pub aspect: (u64, u64),
     /// The displayed width in pixels.
@@ -175,7 +175,7 @@ impl VideoStream {
     ///
     /// [`Error::Invalid`] for a stream without a size or with a rotation that is not a multiple
     /// of 90 degrees.
-    pub fn displayed(&self) -> Result<Displayed> {
+    pub fn displayed(&self) -> Result<DisplaySize> {
         if self.width == 0 || self.height == 0 {
             return Err(Error::invalid("the video stream has no size"));
         }
@@ -202,7 +202,7 @@ impl VideoStream {
                 size = (size.1, size.0);
             }
         }
-        Ok(Displayed {
+        Ok(DisplaySize {
             aspect,
             width: size.0,
             height: size.1,
@@ -294,7 +294,7 @@ pub fn decoded_track(encoded: &[u8]) -> Result<DecodedTrack> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Displayed, VideoStream};
+    use super::{DisplaySize, VideoStream};
 
     fn h264() -> VideoStream {
         VideoStream {
@@ -309,7 +309,7 @@ mod tests {
         }
     }
 
-    fn displayed(stream: VideoStream) -> Displayed {
+    fn displayed(stream: VideoStream) -> DisplaySize {
         stream.displayed().unwrap()
     }
 
@@ -317,7 +317,7 @@ mod tests {
     /// quarter turn swaps them.
     #[test]
     fn a_stream_is_displayed_scaled_and_turned() {
-        let plain = Displayed {
+        let plain = DisplaySize {
             aspect: (16, 9),
             width: 320,
             height: 180,
@@ -343,7 +343,7 @@ mod tests {
                     rotation: Some(rotation),
                     ..h264()
                 }),
-                Displayed {
+                DisplaySize {
                     aspect: (9, 16),
                     width: 180,
                     height: 320,
@@ -359,7 +359,7 @@ mod tests {
                 sample_aspect: Some((12, 11)),
                 ..h264()
             }),
-            Displayed {
+            DisplaySize {
                 aspect: (4, 3),
                 width: 384,
                 height: 288,

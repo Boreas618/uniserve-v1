@@ -231,7 +231,7 @@ impl Client {
         task: u64,
         interrupt: Option<BorrowedFd<'_>>,
         deadline: Option<Instant>,
-    ) -> Result<Waited<(u64, TaskStatus)>> {
+    ) -> Result<Wait<(u64, TaskStatus)>> {
         self.wait_event(interrupt, deadline, |events| {
             let mut ended = None;
             events.retain(|(event, _)| match event {
@@ -262,7 +262,7 @@ impl Client {
         tasks: &[u64],
         interrupt: Option<BorrowedFd<'_>>,
         deadline: Option<Instant>,
-    ) -> Result<Waited<(u64, Vec<bool>)>> {
+    ) -> Result<Wait<(u64, Vec<bool>)>> {
         self.wait_event(interrupt, deadline, |events| {
             let at = events.iter().position(|(event, _)| {
                 matches!(event, Event::PagesMoved { task, .. } if tasks.contains(task))
@@ -285,7 +285,7 @@ impl Client {
         &mut self,
         interrupt: Option<BorrowedFd<'_>>,
         deadline: Option<Instant>,
-    ) -> Result<Waited<(Event, Vec<OwnedFd>)>> {
+    ) -> Result<Wait<(Event, Vec<OwnedFd>)>> {
         self.wait_event(interrupt, deadline, VecDeque::pop_front)
     }
 
@@ -296,24 +296,24 @@ impl Client {
         interrupt: Option<BorrowedFd<'_>>,
         deadline: Option<Instant>,
         mut found: impl FnMut(&mut VecDeque<(Event, Vec<OwnedFd>)>) -> Option<T>,
-    ) -> Result<Waited<T>> {
+    ) -> Result<Wait<T>> {
         loop {
             self.route()?;
             if let Some(event) = found(&mut self.events) {
-                return Ok(Waited::Done(event));
+                return Ok(Wait::Done(event));
             }
             let remaining = deadline.map_or(Duration::MAX, |deadline| {
                 deadline.saturating_duration_since(Instant::now())
             });
             if remaining.is_zero() {
-                return Ok(Waited::TimedOut);
+                return Ok(Wait::TimedOut);
             }
             let interrupted = match interrupt {
                 Some(interrupt) => self.connection.wait_or(interrupt, remaining)?,
                 None => self.connection.wait(remaining).map(|()| false)?,
             };
             if interrupted {
-                return Ok(Waited::Interrupted);
+                return Ok(Wait::Interrupted);
             }
         }
     }
@@ -1187,7 +1187,7 @@ impl ClaimClient {
 
 /// How a wait for an event ended ([`Client::wait_task`], [`Client::wait_pages`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Waited<T> {
+pub enum Wait<T> {
     /// The event arrived.
     Done(T),
     /// The waiter's owner interrupted the wait.
