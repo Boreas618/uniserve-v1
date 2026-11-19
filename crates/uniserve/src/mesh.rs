@@ -36,12 +36,26 @@ impl Split {
 /// outputs), or a group whose ranks each hold a batch of their own (`tensor` whole), which
 /// exchange each token's routes with the ranks that hold its experts. Any other rank of a
 /// tensor group holds its block of every expert's width ([`DeviceMesh::expert_tensor`]).
+///
+/// A rank of a sequence split (Ulysses) holds its share of a batch's rows and attends its share
+/// of the heads of every row; `projection` states how its attention reaches those heads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceMesh {
     pub tensor: Split,
     pub pipeline: Split,
     pub sequence: Split,
     pub experts: Split,
+    pub projection: Projection,
+}
+
+/// How a member of a sequence split reaches its heads of every row of the sequence around an
+/// attention. Both compute the same values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Projection {
+    /// Every member gathers every member's rows and projects them onto its own heads.
+    Gather,
+    /// Every member projects its own rows onto every head and sends each member its heads.
+    Exchange,
 }
 
 impl DeviceMesh {
@@ -51,6 +65,7 @@ impl DeviceMesh {
         pipeline: Split::WHOLE,
         sequence: Split::WHOLE,
         experts: Split::WHOLE,
+        projection: Projection::Gather,
     };
 
     /// The split of each routed expert's intermediate width: the tensor axis, or whole when the

@@ -339,6 +339,16 @@ impl Model for Qwen4Exp {
             )));
         }
 
+        // The layers are split over tensor and expert ranks alone: the hyper-connected streams
+        // and the recurrent scans read every row of a request on one stage.
+        if mesh.pipeline.parts > 1 || mesh.sequence.parts > 1 {
+            return Err(Error::new(format!(
+                "a pipeline split over {} stages or a sequence split over {} members: the layers \
+                 are split over tensor and expert ranks alone",
+                mesh.pipeline.parts, mesh.sequence.parts
+            )));
+        }
+
         // A layer's ordinal counts the layers of its own kind before it: its layer of the
         // contexts its mixer reads.
         let mut ordinals = [0usize; 2];

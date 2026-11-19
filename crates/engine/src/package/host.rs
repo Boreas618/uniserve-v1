@@ -26,6 +26,15 @@ use tensor::{DType, Device, Shape, Tensor};
 use uniserve::abi;
 use uniserve::mesh::{DeviceMesh, Split};
 
+/// The batch's count of live tokens as a routed block of a rank at `mesh` reads it: a member of
+/// a sequence split routes every row of its share, which the whole batch's count does not bound.
+fn live_tokens<'a>(batch: &'a TokenBatch, mesh: &DeviceMesh) -> Option<&'a Tensor> {
+    match mesh.sequence.parts {
+        1 => batch.live_tokens.as_ref(),
+        _ => None,
+    }
+}
+
 /// The element type of a boundary code.
 pub(crate) fn dtype(code: u32) -> Result<DType, String> {
     match abi::dtype_of(code) {
@@ -1308,7 +1317,7 @@ impl TensorHost {
                     *renormalize != 0,
                     None,
                     Some(slots),
-                    batch.live_tokens.as_ref(),
+                    live_tokens(batch, &self.mesh),
                     load.as_ref(),
                 )
                 .map_err(fail)?;
@@ -1341,7 +1350,7 @@ impl TensorHost {
                         (self.tensor(*up_gate)?, self.tensor(*down)?),
                         *experts as usize,
                         activation(*code)?,
-                        batch.live_tokens.as_ref(),
+                        live_tokens(batch, &self.mesh),
                         self.exchange()?,
                     )
                     .map_err(fail)?;
@@ -1366,7 +1375,7 @@ impl TensorHost {
                     self.tensor(*weights)?,
                     *experts as u32,
                     *first as u32..(*first + *held) as u32,
-                    batch.live_tokens.as_ref(),
+                    live_tokens(batch, &self.mesh),
                 )
                 .map_err(fail)?;
                 Ok(vec![self.tensors.adopt(Slot::Bound(maps))])

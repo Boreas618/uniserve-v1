@@ -208,6 +208,16 @@ impl Model for Qwen36 {
             )));
         }
 
+        // A recurrent scan reads every row of a request in order, so no member of a sequence
+        // split holds a share of them.
+        if mesh.sequence.parts > 1 {
+            return Err(Error::new(format!(
+                "a sequence split over {} members of a model whose gated delta layers scan every \
+                 row in order",
+                mesh.sequence.parts
+            )));
+        }
+
         // A stage of a pipeline holds its share of the layers, as many attention layers as every
         // other. A layer's ordinal counts the stage's layers of its own kind before it: its
         // layer of the context its mixer reads.
