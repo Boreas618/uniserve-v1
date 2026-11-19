@@ -2553,7 +2553,7 @@ mod tests {
 
     /// The room a grow creates segments in leaves the Transfer Server's context, which the server
     /// reserves again before its next task on the GPU, whether it holds it now or not: segments of
-    /// one granule a column fill the quota to within one of them, so a room that counted an idle
+    /// one allocation granularity a column fill the quota to within one of them, so a room that counted an idle
     /// context as free would have the quota refuse the context afterwards.
     #[test]
     fn a_device_s_room_leaves_the_transfer_server_s_context_held_or_not() {

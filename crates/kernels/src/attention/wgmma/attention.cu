@@ -9,7 +9,7 @@
 // A operands, an online softmax in FP32 registers, and the sparse block map read on the
 // device.
 //
-// This unit owns the operator's side of the trade: the geometry checks the kernel's TMA
+// This unit owns the operator's side of the trade: the shape checks the kernel's TMA
 // copies need (16-byte aligned bases, strides whole in 16-byte units, contiguous
 // 128-element channels), the 32-bit bounds of its metadata addressing, and the two things
 // this backend does not do — write the softmax normalizer, and read a per-tile query
@@ -28,7 +28,7 @@
 
 namespace {
 
-//: The kernel's own block and head geometry; a call with others is a compilation this
+//: The kernel's own block and head shape; a call with others is a compilation this
 //: module lacks.
 constexpr int64_t kBlock = uniserve::vsa_sm90::kBlockM;
 constexpr int64_t kHeadDim = uniserve::vsa_sm90::kHeadDim;
@@ -98,7 +98,7 @@ extern "C" int32_t uniserve_launch(const uniserve_sparse_attention_call* call, v
       call->key_rows > std::numeric_limits<int32_t>::max() ||
       call->selected > std::numeric_limits<int32_t>::max() ||
       call->heads * query_tiles > std::numeric_limits<int32_t>::max()) {
-    return refuse(call, "the sm90 kernel's geometry and grid are 32-bit signed; this call does not "
+    return refuse(call, "the sm90 kernel's shape and grid are 32-bit signed; this call does not "
                         "fit");
   }
   if (query_tiles * call->selected > std::numeric_limits<int32_t>::max()) {

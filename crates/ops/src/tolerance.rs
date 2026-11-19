@@ -64,7 +64,7 @@ use tensor::DType;
 /// The operators read the hidden states of a normalized residual stream (an RMS normalization's
 /// output, whose weight is near one), the products a gated layer forms of them, and the value
 /// projections attention reads of them; their elements stay below 8. The envelope is a declaration
-/// about that data, which no descriptor states, and an element beyond it is outside what a
+/// about that data, which no key states, and an element beyond it is outside what a
 /// data-free tolerance covers.
 pub const VALUE_ENVELOPE: f32 = 8.0;
 
@@ -139,7 +139,7 @@ impl Tolerance {
     /// The same bound with an envelope for rows that cancel harder than [`Tolerance::dot`] covers.
     ///
     /// The envelope is a declaration about the data an operator sees, not something derivable from
-    /// the descriptor; the operator's documentation says which data it is for.
+    /// the key; the operator's documentation says which data it is for.
     pub const fn with_atol(self, atol: f32) -> Self {
         Self { atol, ..self }
     }

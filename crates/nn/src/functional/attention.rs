@@ -440,7 +440,7 @@ fn sequence_mask(
 
 /// The tokens one page of `cache` holds, which the batch's columns address too.
 ///
-/// The page size enters every descriptor of the cache's kernels, and the cache is laid out in
+/// The page size enters every key of the cache's kernels, and the cache is laid out in
 /// it, so a batch that states another one or a page of no tokens is refused before anything is
 /// addressed.
 fn page_size(owner: &'static str, batch: &TokenBatch, cache: &KvCache) -> Result<u32> {

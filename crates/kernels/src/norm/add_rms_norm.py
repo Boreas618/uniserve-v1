@@ -3,7 +3,7 @@ operator.
 
 One program adds one residual row, keeps the FP32 sum as the residual stream,
 normalizes that sum and rounds once into each output. As in ``rms_norm`` the
-descriptor bakes the row tile and the dependent-launch flag, the row count comes
+module's constants bake the row tile and the dependent-launch flag, the row count comes
 from the grid and `columns` from the launch.
 
 The kernel body imports nothing but Triton: the operand checks, output allocation

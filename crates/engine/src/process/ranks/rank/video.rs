@@ -159,10 +159,10 @@ pub(crate) struct VideoRank {
     /// The allocation granularity of the rank's device, in bytes: what a slot's part of its
     /// product buffer and its trajectory row are whole multiples of
     /// (`BufferMemory::slot_units`). [`crate::memory::buffers::UNIT_BYTES`] on the meta device.
-    pub(crate) granule: u64,
+    pub(crate) granularity: u64,
     /// The units of the rank's product buffer one request slot's part takes: the blocks one
     /// request holds of each product kind the rank backs or receives ([`held_kinds`]), in whole
-    /// granules (`crate::process::ranks::fit_media_slots`); 0 for a rank that holds no kind,
+    /// multiples of the allocation granularity (`crate::process::ranks::fit_media_slots`); 0 for a rank that holds no kind,
     /// whose product buffer is one unit its slots take none of.
     pub(crate) slot_units: u64,
     /// The request slots of each of the deployment's worker groups, in the order the deployment
@@ -1154,7 +1154,7 @@ impl ModelRunner {
                 trajectory,
                 description,
                 capacity,
-                granule: UNIT_BYTES,
+                granularity: UNIT_BYTES,
                 slot_units: 0,
                 group_slots,
                 host: None,

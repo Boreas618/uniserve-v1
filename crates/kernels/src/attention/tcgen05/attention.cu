@@ -90,7 +90,7 @@ __global__ void to_natural_log(float* lse, int64_t count, double ln2) {
 
 // Launches the kernel over the call's one sequence: `heads` heads of `query_tiles` query tiles
 // against `key_rows` key rows, each tile attending the `selected` key blocks its row of the
-// selection names. The caller has checked the geometry, the strides and the pointers; a
+// selection names. The caller has checked the shape, the strides and the pointers; a
 // tensor map the driver cannot encode, or a launch the runtime refuses, is the returned
 // status.
 cudaError_t launch(const uniserve_sparse_attention_call* call, int heads, int query_tiles,
@@ -243,7 +243,7 @@ extern "C" int32_t uniserve_launch(const uniserve_sparse_attention_call* call, v
       call->query_rows > std::numeric_limits<int32_t>::max() ||
       call->key_rows > std::numeric_limits<int32_t>::max() ||
       call->selected > std::numeric_limits<int32_t>::max()) {
-    return refuse(call, "the tcgen05 kernel's geometry is 32-bit signed; this call does not fit");
+    return refuse(call, "the tcgen05 kernel's shape is 32-bit signed; this call does not fit");
   }
   if (query_tiles * call->selected > std::numeric_limits<int32_t>::max() ||
       key_blocks > std::numeric_limits<int32_t>::max()) {

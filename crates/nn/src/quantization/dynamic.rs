@@ -46,7 +46,7 @@ use crate::weights::{
 const ABSMAX: WeightLayout = WeightLayout::named("absmax");
 
 /// The arrangement the packed product reads a converted weight's block scales in, as its
-/// descriptor declares it.
+/// kernel declares it.
 const PRODUCT_SCALE_LAYOUT: ScaleLayout = Nvfp4Gemm::SCALE_LAYOUT;
 
 /// The FP32 value of element `index` of `bytes`, which hold `dtype` elements: BF16, FP16 or

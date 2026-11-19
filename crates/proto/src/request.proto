@@ -1048,7 +1048,7 @@ message VisionSpan {
   uint32 rows = 2;
 }
 
-// One condition of a video request, as its model planned it.
+// One condition of a video request, as its model prepared it.
 message VideoCondition {
   ConditionRole role = 1;
   reserved 2;

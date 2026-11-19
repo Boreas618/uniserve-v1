@@ -18,7 +18,7 @@
 // numerics when it does not convert its inputs to a narrower type and, for FP32
 // inputs whose call withholds `tf32`, does not compute on tensor cores, which read
 // FP32 operands as TF32. A shape for which neither list holds such an engine is
-// refused, with the graph and the geometry check in the message.
+// refused, with the graph and the config check in the message.
 //
 // The executable (the finalized `CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR`) is
 // built once per shape and device and reused, so service calls
@@ -52,7 +52,7 @@
 // convolution's sum in FP32, adds the bias in FP32 and writes the result in the output's element
 // type. An FP32 output holds that sum itself. A 16-bit output cannot: cuDNN rounding the sum into
 // it and the bias added to the rounded value would round twice, which errs by up to a whole unit in
-// the last place where the operator's contract allows half of one. So a biased call into a 16-bit
+// the last place where the operator's specification allows half of one. So a biased call into a 16-bit
 // output computes over FP32 storage - its 16-bit operands widened into FP32 buffers from the
 // stream's pool, cuDNN's FP32 graph writing the sum into another - and the bias kernel rounds the
 // biased sum into the output. The widening is exact, and so are the products of widened 16-bit
@@ -189,7 +189,7 @@ Executable executable_of(const uniserve_conv_call& call, const std::string& key,
     return true;
   };
   // Which descriptor could not be finalized, because cuDNN's own reason is one string for all of them:
-  // a tensor with the wrong strides, a convolution with an impossible geometry and a graph whose
+  // a tensor with the wrong strides, a convolution with an impossible config and a graph whose
   // implied output shape is not the one given all read the same, and the caller has to know which.
   auto finalize = [error, status](cudnnBackendDescriptor_t descriptor, const char* which) {
     if (cudnnBackendFinalize(descriptor) != CUDNN_STATUS_SUCCESS) {
@@ -296,7 +296,7 @@ Executable executable_of(const uniserve_conv_call& call, const std::string& key,
                tensor(w_dims, w_strides, w_type, kUidW, "the weight tensor", &w) &&
                tensor(y_dims, y_strides, y_type, kUidY, "the output tensor", &y);
 
-  // The geometry: the layer's padding before and after each spatial axis,
+  // The config: the layer's padding before and after each spatial axis,
   // because the layer's output padding is zero.
   int64_t pre[kSpatial] = {call.padding[0], call.padding[1], call.padding[2]};
   int64_t post[kSpatial] = {call.padding[0], call.padding[1], call.padding[2]};
@@ -526,12 +526,12 @@ Executable executable_of(const uniserve_conv_call& call, const std::string& key,
   }
 
   if (built && take < 0) {
-    // **The geometry is checked here, before the library is blamed.** cuDNN returns an implied
-    // output shape that disagrees with the stated one with no engines at all, not with a geometry
+    // **The config is checked here, before the library is blamed.** cuDNN returns an implied
+    // output shape that disagrees with the stated one with no engines at all, not with a config
     // error, so a graph whose arithmetic is wrong reads exactly like a shape the library cannot
     // serve. The forward's axis is `(in + 2p - d(k-1) - 1)/s + 1` and the backward-data pass's is
     // `(dy - 1)s - 2p + d(k-1) + 1`; both are recomputed from the stated input, weight and
-    // geometry, and the refusal prints them beside the stated output.
+    // config, and the refusal prints them beside the stated output.
     int64_t implied[kSpatial] = {0, 0, 0};
     bool agrees = true;
     for (int32_t axis = 0; axis < kSpatial; ++axis) {
@@ -545,18 +545,18 @@ Executable executable_of(const uniserve_conv_call& call, const std::string& key,
       agrees = agrees && implied[axis] == y_dims[axis + 2];
     }
     // **The graph travels with the refusal.** An empty engine list is a result about one exact
-    // request: these dims, these strides, this geometry, this element type and this permission.
+    // request: these dims, these strides, this config, this element type and this permission.
     // A reader given only the sentence has to guess which of them cuDNN would not take - and the
-    // caller of this operator cannot see them at all, because the descriptor carries no geometry.
+    // caller of this operator cannot see them at all, because the descriptor carries no config.
     char why[512];
     std::snprintf(
         why, sizeof(why),
         // The things that decide the cure come first, so that a message truncated by its own room
-        // still says what each list responded and whether the geometry agrees: `heuristic` and
-        // `fallback` are the lists' results, and `geometry` compares the stated output with the
-        // one the input, weight and geometry imply. The graph follows, because a reader with only
+        // still says what each list responded and whether the config agrees: `heuristic` and
+        // `fallback` are the lists' results, and `config` compares the stated output with the
+        // one the input, weight and config imply. The graph follows, because a reader with only
         // the verdict has to guess which shape cuDNN would not take.
-        "cuDNN proposes no engine for this convolution: %s, heuristic %s, fallback %s, geometry "
+        "cuDNN proposes no engine for this convolution: %s, heuristic %s, fallback %s, config "
         "%s (imply [%lld %lld %lld]); x [%lld %lld %lld %lld %lld] strides [%lld %lld %lld %lld "
         "%lld] type %d, w [%lld %lld %lld %lld %lld] type %d, y [%lld %lld %lld %lld %lld] type "
         "%d, kernel [%lld %lld %lld] stride [%lld %lld %lld] padding [%lld %lld %lld] dilation "
@@ -699,7 +699,7 @@ void add_bias(void* y, const float* sum, const void* bias, int64_t elements, int
   }
 }
 
-/// The key of one shape's executable: the tensors, the geometry, the element
+/// The key of one shape's executable: the tensors, the config, the element
 /// types and the device, because an executable belongs to a device's cuDNN
 /// context.
 std::string executable_key(const uniserve_conv_call& call, int32_t device) {

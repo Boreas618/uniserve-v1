@@ -45,7 +45,7 @@ pub(super) use tables::{
     kv_owner, next_call, restored, settled, state_shape,
 };
 
-/// What the scheduler states of itself to a KV decision that plans a request's calls, borrowed
+/// What the scheduler states of itself to a KV decision that prepares a request's calls, borrowed
 /// for the call: the worker groups the request may run on, the scheduler's resolved
 /// configuration (its drafts per verification and its copy timeouts), the step's budget (its
 /// chunk and tokens, and whether it caches prefixes and offloads to the host), and the policy's

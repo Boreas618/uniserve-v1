@@ -306,10 +306,10 @@ fn replays_and_eager_forwards_count_each_live_route_by_its_logical_expert() -> T
     let bucket = runner.buckets()[0];
     let capture = runner.capturer(runner.graphs.beside()?)?;
     let rehearsal = runner.capturer(runner.graphs.rehearsal()?)?;
-    let plan = capture
+    let (_, rehearse) = capture
         .graphs()
         .examine(&*capture, &bucket, None, None, &serving)?;
-    if plan.rehearse {
+    if rehearse {
         rehearsal
             .graphs()
             .rehearse(&*rehearsal, &bucket, &serving)?;

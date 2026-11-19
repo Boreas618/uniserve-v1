@@ -48,10 +48,10 @@ pub(crate) fn bytes(layout: &CacheLayout, pages: u32, width: u32, granularity: u
 }
 
 /// The bytes the shadow path copies when a cache write of a paired forward writes one layer of
-/// a set of `pages` pages of a cache of `layout` in place (`ops::Twins::in_place`): the layer's
+/// a set of `pages` pages of a cache of `layout` in place (`ops::comparison::bytes`): the layer's
 /// key and value planes over the set, their flags, their scales for an FP8 cache and the
 /// layer's index keys, each copy from an `ops::allocator::ALIGNMENT` boundary. A paired call is one
-/// layer's write, and the region holds one call's twins. Zero for a set of no pages.
+/// layer's write, and the region holds one call's shadow outputs. Zero for a set of no pages.
 pub(crate) fn in_place(layout: &CacheLayout, pages: u32) -> u64 {
     let pages = u64::from(pages);
     let copy = |bytes: u64| bytes.next_multiple_of(ops::allocator::ALIGNMENT);
@@ -458,7 +458,7 @@ mod tests {
     use super::*;
 
     /// A page of the set spans every column of the cache, a layer's cell being one column of
-    /// one page, and every allocation takes whole granules: the figure is a set of 384 BF16
+    /// one page, and every allocation takes multiples of the allocation granularity: the figure is a set of 384 BF16
     /// pages of 64 tokens over 48 layers of four heads of 128, in a cache whose pooled tables
     /// are 640 pages wide, and the table's rows the set's 384 pages wide.
     #[test]
@@ -467,11 +467,11 @@ mod tests {
         let cells = 384 * 48;
         // The extent the pools of a device map in, which a test states.
         let granularity = 2 << 20;
-        let granules = |bytes: u64| bytes.next_multiple_of(granularity);
+        let allocation_bytes = |bytes: u64| bytes.next_multiple_of(granularity);
 
-        let values = 2 * granules(cells * 65_536);
-        let flags = 2 * granules(cells);
-        let table = granules(384 * 384 * 4);
+        let values = 2 * allocation_bytes(cells * 65_536);
+        let flags = 2 * allocation_bytes(cells);
+        let table = allocation_bytes(384 * 384 * 4);
         assert_eq!(
             bytes(&layout, 384, 640, granularity),
             values + flags + table
@@ -486,8 +486,8 @@ mod tests {
                 ratio: 4,
             })
             .expect("index keys a page holds");
-        let keys = granules(cells * 16 * 128 * 2);
-        let table = granules(384 * 256 * 4);
+        let keys = allocation_bytes(cells * 16 * 128 * 2);
+        let table = allocation_bytes(384 * 256 * 4);
         assert_eq!(
             bytes(&keyed, 384, 256, granularity),
             values + flags + keys + table

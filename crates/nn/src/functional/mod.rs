@@ -38,11 +38,11 @@
 //!
 //! ## Kernel facts
 //!
-//! The descriptor values that belong to a kernel package and not to the model, such as the row
+//! The constants that belong to a kernel package and not to the model, such as the row
 //! tile a normalization loads, the elements one activation program handles, the tile and
 //! workspace of a grouped product or whether a launch is a programmatic dependent launch, are
-//! the operator's: each `ops` descriptor derives them from the call (`Descriptor::new` or
-//! `Descriptor::of`), so a function states only its call's mathematics and every launch site of
+//! the kernel's: each kernel derives them from the call's arguments as it compiles its module
+//! (`module(source, constants)`), so a function states only its call's mathematics and every launch site of
 //! an operator states the same key.
 
 mod activation;
@@ -118,7 +118,7 @@ pub(crate) const ACCUMULATE: DType = DType::F32;
 /// One checked call of a fused operator, with its implementation on each kind of device.
 ///
 /// A function checks its arguments once, then states the call as a value of a type implementing
-/// this trait and hands it to [`compute`]. Both implementations keep the function's contract: the
+/// this trait and hands it to [`compute`]. Both implementations keep the function's specification: the
 /// same output shapes and element types, and the same rounding points.
 pub(crate) trait Fused {
     /// What the call returns.
@@ -144,7 +144,7 @@ pub(crate) fn compute<F: Fused>(call: F) -> Result<F::Output> {
     }
 }
 
-/// The width of `x`'s rows, its last extent, as a descriptor states it.
+/// The width of `x`'s rows, its last extent, as a kernel's key states it.
 pub(crate) fn columns(owner: &'static str, x: &Tensor) -> Result<u32> {
     let Some(last) = x.dims().last() else {
         return Err(Error::shape(

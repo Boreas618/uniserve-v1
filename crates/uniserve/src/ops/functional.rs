@@ -454,7 +454,7 @@ pub struct Conv3dArgs<'a> {
     pub weight: &'a crate::tensor::Tensor,
     pub bias: &'a crate::tensor::Tensor,
     /// The stride, padding and dilation of each axis, written `"1,2,2;0,0,0;1,1,1"`.
-    pub geometry: &'a str,
+    pub config: &'a str,
     pub groups: usize,
     /// One of [`precision`].
     pub precision: usize,
@@ -471,7 +471,7 @@ impl crate::ops::Op for Conv3d {
             Arg::Read(arguments.x),
             Arg::Read(arguments.weight),
             Arg::Read(arguments.bias),
-            Arg::Text(arguments.geometry),
+            Arg::Text(arguments.config),
             Arg::Integer(arguments.groups),
             Arg::Integer(arguments.precision),
             Arg::Output(arguments.out),
@@ -481,13 +481,13 @@ impl crate::ops::Op for Conv3d {
     fn from_arguments<'a>(
         arguments: Vec<crate::compute::Arg<'a>>,
     ) -> crate::Result<Conv3dArgs<'a>> {
-        let [x, weight, bias, geometry, groups, precision, out] =
+        let [x, weight, bias, config, groups, precision, out] =
             crate::ops::listed(Self::NAME, arguments)?;
         Ok(Conv3dArgs {
             x: x.read()?,
             weight: weight.read()?,
             bias: bias.read()?,
-            geometry: geometry.text()?,
+            config: config.text()?,
             groups: groups.integer()?,
             precision: precision.integer()?,
             out: out.output()?,

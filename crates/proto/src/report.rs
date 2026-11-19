@@ -81,7 +81,7 @@ pub struct DomainSchedulerStats {
     /// Batch result reports in the interval that contained calls of this
     /// domain.
     pub completed_batches: u64,
-    /// Scheduler time from planning a call to registering it in flight, in
+    /// Scheduler time from preparing a call to registering it in flight, in
     /// microseconds. Calls of diffusion media requests contribute zero.
     pub queue_us: u64,
     /// Worker-reported wait before execution (`TimingCounters::queued_us`),
@@ -137,7 +137,7 @@ pub struct SchedulerStats {
     /// `batch_roundtrip_us` in this interval.
     pub batch_count: u64,
     /// Query tokens the `batch_count` batches computed. The scheduler counts them from the calls it
-    /// planned, so a report states the interval's throughput whatever its worker reports
+    /// prepared, so a report states the interval's throughput whatever its worker reports
     /// (`worker_forward_stats` is empty for a main process).
     pub batch_tokens: u64,
     /// Calls whose forward produced non-finite logits in the interval.

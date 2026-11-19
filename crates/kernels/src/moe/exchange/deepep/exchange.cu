@@ -229,7 +229,7 @@ std::array<Allocation, 11> allocations(Transport& transport) {
 
 /// What creating the transport takes of the device beyond its window and its allocations: NCCL's
 /// communicator and device communicator, and NCCL's rounding of the window to its allocation
-/// granule. NCCL sizes them itself, from its configuration and the topology it finds, so this is
+/// granularity. NCCL sizes them itself, from its configuration and the topology it finds, so this is
 /// a measured bound: creating the transport over three ranks at 512 rows took 1.65 GB of the
 /// device with NCCL 2.30.4, of which 32 MB were the window and the allocations.
 constexpr int64_t kCommunicatorBytes = 2ll << 30;

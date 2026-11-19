@@ -1013,7 +1013,7 @@ impl StorageClient {
     /// The storage of the device region `region` whose units exist once, in this rank's memory
     /// (a media rank's product buffer, `storage::runtime::Region::memory`): `parts` parts of
     /// `units` units of `unit_bytes` each, back to back on `device` and addressed by `access`
-    /// too, each a segment of `length` bytes, whole allocation granules that hold its units.
+    /// too, each a segment of `length` bytes, multiples of the allocation granularity that hold its units.
     /// The Storage Server retains each part as an exclusive storage of the rank's scope and
     /// epoch, so its Transfer Server reads and writes the region's units for a crossing between
     /// two processes (`storage::runtime::Request::Replicate`); its quota counts them as the

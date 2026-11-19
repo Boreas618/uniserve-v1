@@ -100,13 +100,13 @@ def derive(fields, parameters, target):
     """The members' payload slots, as the tuple the kernel's slot table is.
 
     The key prints one slot per member, so a slot list of another length than
-    ``members`` describes no composition and the descriptor is refused.
+    ``members`` describes no composition and the module is refused.
     """
     slots = tuple(fields["slots"])
     members = fields["members"]
     if len(slots) != members:
         raise SystemExit(
-            f"{members} members need {members} slots, the descriptor prints "
+            f"{members} members need {members} slots, the module's constants print "
             f"{slots}"
         )
     return {"member_slots": slots}

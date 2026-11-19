@@ -94,7 +94,7 @@ impl CacheGroupKind {
 ///
 /// A logical page of the group holds `block_size` tokens of every layer in
 /// the group and occupies `units_per_page` physical units. Unit and column
-/// geometry belong to the worker; the scheduler only needs the page shape.
+/// shapes belong to the worker; the scheduler only needs the page shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheGroup {
     /// History retention policy of the group.
@@ -120,7 +120,7 @@ pub struct CacheGroup {
 
 impl CacheGroup {
     /// Whether two groups share retention policy, page shape and logical head
-    /// geometry, whatever layers and heads each rank stores.
+    /// shape, whatever layers and heads each rank stores.
     pub fn same_page_shape(&self, other: &Self) -> bool {
         self.kind == other.kind
             && self.block_size == other.block_size

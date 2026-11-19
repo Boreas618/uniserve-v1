@@ -586,7 +586,7 @@ mod tests {
         let stream = Stream::new(device)?;
 
         // 64-token pages of four layers of one 72-wide BF16 head: eight planes of 9,216 bytes a
-        // page, in segments of whole granules as a device cache's planes are.
+        // page, in segments of multiples of the allocation granularity as a device cache's planes are.
         let layout =
             Arc::new(CacheLayout::dense(64, 4, 1, 72, PrefixCacheDtype::BFloat16).validated()?);
         let granularity = platform::DeviceAllocation::granularity(device)? as u64;

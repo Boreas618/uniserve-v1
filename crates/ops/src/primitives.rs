@@ -402,7 +402,7 @@ impl CudaStorage {
         }
 
         // The product accumulates in FP32 and rounds once into the element type, as the CPU
-        // backend's product of 16-bit floats does, which is the descriptor every product states.
+        // backend's product of 16-bit floats does, which is what every product's key states.
         let multiply = |input: Operand, weight: Operand, out: Operand, order: WeightOrder| {
             crate::call::<Gemm>(gemm::Args {
                 input,

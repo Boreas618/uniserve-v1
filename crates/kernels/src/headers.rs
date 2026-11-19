@@ -122,7 +122,7 @@ impl Header {
         }
 
         // An enumerator is its enumeration's C name and its variant, in capitals: a build module
-        // spells it from a descriptor field the same way.
+        // spells it from a constant the same way.
         config.enumeration.enum_class = false;
         config.enumeration.prefix_with_name = true;
         config.enumeration.rename_variants = RenameRule::UpperCase;
@@ -364,7 +364,7 @@ fn the_committed_headers_are_the_generators_output() {
     }
 }
 
-/// A build module spells the enumerator a descriptor field names from the field's spelling in the
+/// A build module spells the enumerator a constant names from the field's spelling in the
 /// key, as `<enumeration>_<spelling>` in capitals: each rendered variant's name is its spelling.
 #[test]
 fn a_key_spells_the_enumerators_of_its_fields() {

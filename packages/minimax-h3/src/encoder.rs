@@ -120,13 +120,13 @@ impl Convolution {
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let [t, h, w] = self.stride;
-        let geometry = format!("{t},{h},{w};0,0,0;1,1,1");
+        let config = format!("{t},{h},{w};0,0,0;1,1,1");
         made(|out| {
             call::<Conv3d>(Conv3dArgs {
                 x,
                 weight: &self.weight,
                 bias: &self.bias,
-                geometry: &geometry,
+                config: &config,
                 groups: 1,
                 precision: precision::TF32,
                 out,

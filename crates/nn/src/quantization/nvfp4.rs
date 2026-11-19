@@ -4,7 +4,7 @@
 //! A calibrated checkpoint already holds the encoded fields of each projection (packed E2M1
 //! values, K16 block scales, a tensor scale and the calibration's activation scale), so nothing
 //! is quantized at load: the fields are published through retained storage under keys naming
-//! their layouts, permuted once into the arrangement the reading product's descriptor declares
+//! their layouts, permuted once into the arrangement the reading product's kernel declares
 //! ([`ValueLayout`], [`ScaleLayout`]).
 
 use std::borrow::Cow;
@@ -281,7 +281,7 @@ pub struct Nvfp4Stack {
     /// `[experts, ...]` in the checkpoint's scale type (`F8_E4M3`, or `U8` where the export
     /// labels the same bytes as raw): the block scales in [`Self::layout`], one per sixteen
     /// elements. Every expert of a stack agrees on the type, and it is published unchanged: a
-    /// module puts this tensor's element type in the product's descriptor and nothing converts.
+    /// module puts this tensor's element type in the product's key and nothing converts.
     pub scales: Tensor,
     /// `[projections, experts]` F32, row-major, in the stack's own projection order: each
     /// expert's **per-projection** checkpoint tensor scale, which is the factor the product
@@ -975,7 +975,7 @@ impl WeightLoader<'_> {
         )?;
 
         // The stack's scale type is the checkpoint's own: an E4M3 field stays E4M3, and the
-        // module puts it in the descriptor unchanged.
+        // module puts it in the key unchanged.
         let scale_dtype = scale_dtype.unwrap_or(DType::U8);
         let scales = self.publish_computed(
             &computed_key(

@@ -900,7 +900,7 @@ impl SegmentedMapping {
         for &(bytes, _) in allocations {
             if bytes == 0 || !bytes.is_multiple_of(granularity) {
                 return Err(Error::invalid(
-                    "remapped allocations must be whole device granules",
+                    "remapped allocations must be multiples of the allocation granularity",
                 ));
             }
             segments.push((extent, bytes, None, protection));

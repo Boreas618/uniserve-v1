@@ -14,7 +14,7 @@ The constants are the problem's hidden and intermediate widths, its expert
 count and top-k expansion, the rows' block-scale layout and the MMA tile and
 cluster (``mod.rs``). This product fuses no activation. The kernels the build
 publishes are the library's built with :data:`SELECTED`'s options and that
-tile and cluster, so the runner's configuration list is exactly this geometry;
+tile and cluster, so the runner's configuration list is exactly this shape;
 the entry hands the per-column bias the artifact's kernels carry a null
 pointer, which the runner takes as no bias.
 """

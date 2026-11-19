@@ -1,6 +1,6 @@
 """The CuTe DSL compile driver: a package's ``spec`` to a native ``module.so``.
 
-The compile cache compiles a CuTe DSL package's descriptor by handing its
+The compile cache compiles a CuTe DSL module by handing its
 request to :func:`build` with the package's ``spec``, and keeps what it writes
 into the request's output directory: ``module.so``, a shared object with the C
 entry the package declares and the kernel's cubin embedded.
@@ -14,7 +14,7 @@ calls, through the CUDA driver's routines (:mod:`uniserve_compile.cuda`:
 ``objects`` and ``link``, which links the CUDA runtime with every module).
 
 A package's build module states ``spec(request)``, the compilation of the
-descriptor the request names (:class:`uniserve_compile.request.Request`:
+module the request names (:class:`uniserve_compile.request.Request`:
 its typed fields, the manifest's parameters, the target and the installed
 package, whose tuning data a package reads), one shape for every package:
 
@@ -57,7 +57,7 @@ from uniserve_compile.request import Request, Target
 from uniserve_compile.toolchain import Cuda
 
 #: What a package's ``spec`` is: the request, to the compilation of the one
-#: descriptor it names.
+#: module it names.
 Spec = Callable[[Request], dict[str, Any]]
 
 #: The CuTe DSL's static device-dialect runtime, which every module links.

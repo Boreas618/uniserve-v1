@@ -17,7 +17,7 @@ struct SecondMatrix {
   using Runner = tensorrt_llm::kernels::trtllmgen_moe::Gemm2::Runner;
   using Call = uniserve_route_gemm_nvfp4_call;
 
-  // The runner, built once per process from the compiled geometry.
+  // The runner, built once per process from the compiled shape.
   //
   // The kernels must be read in their block-swizzled form (`useShuffledMatrix`): the loader states
   // the shard's layout and refuses a plain one, so by the time a call arrives the operand is the

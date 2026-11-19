@@ -21,7 +21,7 @@ use std::sync::Arc;
 use engine::batch::{Batch, BatchId, BatchOutput, Columns, Phase, Shape as BatchShape, Variant};
 use engine::memory::tables::BlockTables;
 use engine::runner::buckets::Bucket;
-use engine::runner::graphs::{Graph, Graphs, Plan};
+use engine::runner::graphs::{Graph, Graphs};
 use engine::runner::{Forward, Runner};
 use engine::worker::{Error, Result};
 use nn::functional::{WeightOrder, embedding, rms_norm};
@@ -33,6 +33,10 @@ use storage::runtime::GroupId;
 use tensor::{DType, Device, Tensor};
 
 use device::{DEVICE, Kernels, TestResult};
+
+/// Whether a bucket is captured, and whether a rehearsal precedes its capture
+/// (`Graphs::examine`).
+type Examination = (bool, bool);
 
 const VOCABULARY: usize = 32;
 const HIDDEN: usize = 16;
@@ -388,7 +392,7 @@ impl Bench {
 
 /// What a worker's capture thread makes of `bucket` of `runner` for generation `kernels` beside
 /// `serving` (`None` at warm-up): a capture instance of the runner's forward examines it, a
-/// rehearsal instance rehearses it when its plan says, and the capture instance captures it.
+/// rehearsal instance rehearses it when its examination says, and the capture instance captures it.
 /// `None` for a bucket that keeps its graph.
 fn beside(
     runner: &dyn Runner,
@@ -398,10 +402,11 @@ fn beside(
 ) -> Result<Option<Graph>> {
     let (capture, rehearsal) = instances(runner)?;
     let held = serving.and_then(|_| runner.graphs().launch_table(bucket));
-    let plan = capture
-        .graphs()
-        .examine(&*capture, bucket, held.as_deref(), serving, kernels)?;
-    capture_planned(&*capture, &*rehearsal, bucket, plan, kernels)
+    let examination =
+        capture
+            .graphs()
+            .examine(&*capture, bucket, held.as_deref(), serving, kernels)?;
+    capture_examined(&*capture, &*rehearsal, bucket, examination, kernels)
 }
 
 /// The capture and rehearsal instances of `runner`'s forward, as its worker makes them.
@@ -413,18 +418,18 @@ fn instances(runner: &dyn Runner) -> Result<(Box<dyn Forward>, Box<dyn Forward>)
     ))
 }
 
-/// The graph `plan` asks of `bucket`, rehearsed first when it asks that too.
-fn capture_planned(
+/// The graph `examination` (whether to capture, whether to rehearse first) asks of `bucket`.
+fn capture_examined(
     capture: &dyn Forward,
     rehearsal: &dyn Forward,
     bucket: &Bucket,
-    plan: Plan,
+    (capture_it, rehearse): Examination,
     kernels: &Arc<Generation>,
 ) -> Result<Option<Graph>> {
-    if !plan.capture {
+    if !capture_it {
         return Ok(None);
     }
-    if plan.rehearse {
+    if rehearse {
         rehearsal.graphs().rehearse(rehearsal, bucket, kernels)?;
     }
     let graph = capture.graphs().capture(capture, bucket, kernels)?;
@@ -618,23 +623,24 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
         .collect();
     let serving = Arc::clone(&bench.serving);
     let (buckets_ref, held, next_ref) = (&buckets, &held, &next);
-    let captured = std::thread::scope(|scope| -> TestResult<Vec<(Plan, Option<Graph>)>> {
+    let captured = std::thread::scope(|scope| -> TestResult<Vec<(Examination, Option<Graph>)>> {
         // The instances move to the capture thread, as a worker's do.
-        let thread = scope.spawn(move || -> Result<Vec<(Plan, Option<Graph>)>> {
+        let thread = scope.spawn(move || -> Result<Vec<(Examination, Option<Graph>)>> {
             let context = platform::PrimaryContext::retain(DEVICE)?;
             let _current = context.enter()?;
 
             let mut graphs = Vec::new();
             for (bucket, held) in buckets_ref.iter().zip(held) {
-                let plan = capture.graphs().examine(
+                let examination = capture.graphs().examine(
                     &*capture,
                     bucket,
                     held.as_deref(),
                     Some(&serving),
                     next_ref,
                 )?;
-                let graph = capture_planned(&*capture, &*rehearsal, bucket, plan, next_ref)?;
-                graphs.push((plan, graph));
+                let graph =
+                    capture_examined(&*capture, &*rehearsal, bucket, examination, next_ref)?;
+                graphs.push((examination, graph));
             }
             Ok(graphs)
         });
@@ -645,14 +651,8 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
         Ok(thread.join().expect("the capture thread")?)
     })?;
 
-    for (bucket, (plan, graph)) in buckets.iter().zip(captured) {
-        assert_eq!(
-            plan,
-            Plan {
-                capture: true,
-                rehearse: true
-            }
-        );
+    for (bucket, (examination, graph)) in buckets.iter().zip(captured) {
+        assert_eq!(examination, (true, true));
         bench.runner.graphs.install(bucket, 2, graph)?;
     }
 
@@ -692,7 +692,7 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
 
 /// A generation that adds a bucket under the serving kernels, as a catalog of other buckets
 /// does: the new bucket runs the product's native entry at a shape no serving bucket ran, which
-/// builds its plan at its first run, so the bucket is rehearsed before the capture thread
+/// chooses its algorithm at its first run, so the bucket is rehearsed before the capture thread
 /// captures it, and the capture succeeds.
 #[test]
 #[ignore = "requires a GPU"]
@@ -702,29 +702,24 @@ fn a_generation_rehearses_a_bucket_it_adds_before_capturing_it() -> TestResult {
     let added = Bucket::decode(3, Variant::DecodeGreedy);
 
     let (capture, rehearsal) = instances(&bench.runner)?;
-    let plan = capture
-        .graphs()
-        .examine(&*capture, &added, None, Some(&bench.serving), &next)?;
-    assert_eq!(
-        plan,
-        Plan {
-            capture: true,
-            rehearse: true
-        }
-    );
-    let graph = capture_planned(&*capture, &*rehearsal, &added, plan, &next)?;
+    let examination =
+        capture
+            .graphs()
+            .examine(&*capture, &added, None, Some(&bench.serving), &next)?;
+    assert_eq!(examination, (true, true));
+    let graph = capture_examined(&*capture, &*rehearsal, &added, examination, &next)?;
     assert!(graph.is_some());
 
     // A bucket the serving generation captured, of unchanged launches and kernels, is kept.
     let kept = Bucket::decode(ROWS as u32, Variant::DecodeGreedy);
     let held = bench.runner.graphs.launch_table(&kept);
-    let plan = capture.graphs().examine(
+    let examination = capture.graphs().examine(
         &*capture,
         &kept,
         held.as_deref(),
         Some(&bench.serving),
         &next,
     )?;
-    assert!(!plan.capture && !plan.rehearse, "{plan:?}");
+    assert_eq!(examination, (false, false));
     Ok(())
 }

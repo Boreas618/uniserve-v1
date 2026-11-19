@@ -177,7 +177,7 @@ CUmemAllocationProp allocation_prop(int device, CUmemAllocationHandleType kind) 
 }
 
 /// The bytes of one rank's window over a workspace of `bytes` on `device`: whole recommended
-/// allocation granules of the fabric storage the window is created as, which are also the
+/// multiples of the allocation granularity of the fabric storage the window is created as, which are also the
 /// alignment of the addresses the windows are mapped at.
 CUresult window_bytes(int64_t device, size_t bytes, size_t* window, size_t* granularity) {
   CUmemAllocationProp prop = allocation_prop(static_cast<int>(device), CU_MEM_HANDLE_TYPE_FABRIC);

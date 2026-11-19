@@ -52,7 +52,7 @@ pub fn embedding(ids: &Tensor, weight: &Tensor, first: u32) -> Result<Tensor> {
     };
     let hidden = columns(OWNER, weight)?;
     let rows = u32::try_from(rows)
-        .map_err(|_| Error::shape(OWNER, "more vocabulary rows than a descriptor holds"))?;
+        .map_err(|_| Error::shape(OWNER, "more vocabulary rows than a kernel's key holds"))?;
 
     compute(EmbeddingCall {
         ids,

@@ -3,7 +3,7 @@
 The compile cache runs ``uniserve-compile toolchain --json`` and parses
 the object it prints (``Toolchain`` in ``crates/compile/src/environment.rs``),
 then hands the same object back to every compilation in its request; these
-tests state that contract from the program's side.
+tests state that behaviour from the program's side.
 """
 
 from __future__ import annotations

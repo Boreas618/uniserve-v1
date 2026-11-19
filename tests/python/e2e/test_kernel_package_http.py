@@ -133,7 +133,7 @@ def chunked(chunk: int) -> str:
 #: package's kernel with the weight's form inverted: a row scaled by
 #: `1 + weight` where the checkpoint stores the weight itself, off by a factor
 #: near two.
-DEFECTIVE = """use chunked_rms_norm::Chunked;
+DEFECTIVE = """use chunked_rms_norm::ChunkedAddRmsNorm;
 use uniserve::Result;
 use uniserve::ops::{AddRmsNorm, AddRmsNormArgs, Kernel};
 
@@ -141,7 +141,7 @@ struct InvertedWeight;
 
 impl Kernel<AddRmsNorm> for InvertedWeight {
     fn launch(&self, arguments: AddRmsNormArgs<'_>) -> Result<()> {
-        Chunked { chunk: 1024 }.launch(AddRmsNormArgs {
+        ChunkedAddRmsNorm { chunk: 1024 }.launch(AddRmsNormArgs {
             centred: !arguments.centred,
             ..arguments
         })

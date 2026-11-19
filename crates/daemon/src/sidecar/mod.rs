@@ -104,9 +104,9 @@ impl Sidecar {
     }
 }
 
-/// What a worker is: the replicas it serves and what it does.
+/// What a worker is registered as: the replicas it serves and what it does.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Plan {
+struct Registration {
     kind: wire::Kind,
     /// The deployment's schedulers it serves, as its data-parallel ranks in order.
     ranks: Vec<u32>,
@@ -114,7 +114,7 @@ struct Plan {
 
 /// A registered worker.
 struct Worker {
-    plan: Plan,
+    registration: Registration,
     /// Its instance id: its lease's.
     instance: u64,
     lease: i64,
@@ -223,7 +223,7 @@ impl Core {
 
     /// The workers the deployment is now: with `decided`, a planner's decision stands, and a
     /// mixed replica it gave no role is no worker.
-    fn plans(&self, decided: bool) -> Vec<Plan> {
+    fn registrations(&self, decided: bool) -> Vec<Registration> {
         let numbers: Vec<u32> = self
             .leader
             .schedulers()
@@ -234,7 +234,7 @@ impl Core {
             return Vec::new();
         }
         match self.settings.workers {
-            Workers::Deployment => vec![Plan {
+            Workers::Deployment => vec![Registration {
                 kind: wire::Kind::Aggregated,
                 ranks: numbers,
             }],
@@ -248,7 +248,7 @@ impl Core {
                         Role::Mixed if decided => return None,
                         Role::Mixed => wire::Kind::Aggregated,
                     };
-                    Some(Plan {
+                    Some(Registration {
                         kind,
                         ranks: vec![number],
                     })
@@ -259,12 +259,12 @@ impl Core {
 
     /// Registers the workers the deployment is now and retires the others.
     async fn reconcile(&self, decided: bool) -> Result<()> {
-        let plans = self.plans(decided);
+        let registrations = self.registrations(decided);
         let stale: Vec<Arc<Worker>> = {
             let mut workers = service::lock(&self.workers);
             let paths: Vec<String> = workers
                 .iter()
-                .filter(|(_, worker)| !plans.contains(&worker.plan))
+                .filter(|(_, worker)| !registrations.contains(&worker.registration))
                 .map(|(path, _)| path.clone())
                 .collect();
             paths
@@ -275,29 +275,29 @@ impl Core {
         for worker in stale {
             self.retire(&worker).await;
         }
-        for plan in plans {
+        for registration in registrations {
             let registered = service::lock(&self.workers)
                 .values()
-                .any(|worker| worker.plan == plan);
+                .any(|worker| worker.registration == registration);
             if !registered {
-                let worker = self.register(plan).await?;
+                let worker = self.register(registration).await?;
                 service::lock(&self.workers).insert(worker.path.clone(), worker);
             }
         }
         Ok(())
     }
 
-    /// Registers the worker of `plan` under a lease of its own.
-    async fn register(&self, plan: Plan) -> Result<Arc<Worker>> {
+    /// Registers the worker of `registration` under a lease of its own.
+    async fn register(&self, registration: Registration) -> Result<Arc<Worker>> {
         let namespace = &self.settings.namespace;
         let ttl = self.settings.lease_ttl.as_secs().max(1);
         let lease = self.etcd.grant(ttl).await?;
         let instance = u64::try_from(lease).context("etcd granted a negative lease")?;
-        let component = plan.kind.component();
+        let component = registration.kind.component();
         let host = self.host();
         let address = service::lock(&self.address).clone();
         let schedulers = self.leader.schedulers();
-        let served: Vec<_> = plan
+        let served: Vec<_> = registration
             .ranks
             .iter()
             .filter_map(|number| {
@@ -358,7 +358,7 @@ impl Core {
         let card = wire::Card {
             namespace,
             instance,
-            kind: plan.kind,
+            kind: registration.kind,
             model: &model,
             source: &engine.model.model,
             context_length: engine.model.max_model_len,
@@ -368,8 +368,8 @@ impl Core {
             max_num_batched_tokens: engine
                 .max_num_batched_tokens
                 .map(|tokens| tokens.get() as u64),
-            ranks: u32::try_from(plan.ranks.len()).unwrap_or(u32::MAX),
-            bootstrap: (plan.kind == wire::Kind::Prefill)
+            ranks: u32::try_from(registration.ranks.len()).unwrap_or(u32::MAX),
+            bootstrap: (registration.kind == wire::Kind::Prefill)
                 .then_some((host.as_str(), bootstrap_port)),
             files: card_files(Path::new(&engine.model.model)),
         };
@@ -416,11 +416,11 @@ impl Core {
         info!(
             instance = format!("{instance:x}"),
             component,
-            ranks = ?plan.ranks,
+            ranks = ?registration.ranks,
             "a Dynamo worker is registered"
         );
         Ok(Arc::new(Worker {
-            plan,
+            registration,
             instance,
             lease,
             path,
@@ -434,7 +434,7 @@ impl Core {
         worker.stop.cancel();
         let key = wire::instance_key(
             &self.settings.namespace,
-            worker.plan.kind.component(),
+            worker.registration.kind.component(),
             worker.instance,
         );
         if let Err(error) = self.etcd.delete(&key).await {
@@ -485,7 +485,7 @@ impl Core {
         let workers: Vec<Arc<Worker>> = service::lock(&self.workers).values().cloned().collect();
         for worker in workers {
             let loads: Vec<wire::Load> = worker
-                .plan
+                .registration
                 .ranks
                 .iter()
                 .zip(0u32..)
@@ -584,7 +584,7 @@ impl Core {
         outputs: mpsc::Sender<Value>,
         cancel: CancellationToken,
     ) {
-        if worker.plan.kind == wire::Kind::Prefill {
+        if worker.registration.kind == wire::Kind::Prefill {
             self.prefill(&request, &outputs, &cancel).await;
             return;
         }
@@ -592,7 +592,7 @@ impl Core {
         // The replicas of the request: the deployment's schedule's choice for a
         // deployment worker; otherwise the frontend's prefill worker, when it chose one, and
         // this worker's replica.
-        let decode = worker.plan.ranks[0];
+        let decode = worker.registration.ranks[0];
         let route = match self.settings.workers {
             Workers::Deployment => None,
             Workers::Replicas => {
@@ -601,7 +601,7 @@ impl Core {
                     .as_ref()
                     .and_then(|routing| routing.prefill_worker_id)
                     .and_then(|id| self.worker_of(id))
-                    .map_or(decode, |worker| worker.plan.ranks[0]);
+                    .map_or(decode, |worker| worker.registration.ranks[0]);
                 Some((prefill, decode))
             }
         };

@@ -14,7 +14,7 @@ The constants are the problem's hidden and intermediate widths, its expert
 count and top-k expansion, the gated activation, the tokens' block-scale layout
 and the MMA tile and cluster (``mod.rs``). The kernels the build publishes are
 the library's built with :data:`SELECTED`'s options and that tile and cluster,
-so the runner's configuration list is exactly this geometry. The BF16-output
+so the runner's configuration list is exactly this shape. The BF16-output
 gated kernels of this artifact all carry a per-expert, per-column f32 bias
 (``mBiasType = M``); the operator has none, and the entry hands them a null
 pointer, which the runner takes as no bias.
@@ -25,7 +25,7 @@ from uniserve_compile import trtllm
 #: The options the published kernels were built with, as the library's table
 #: states them: a literal, or ``Enum::Name``, an enumerator of the library's
 #: headers. A kernel built with another value of any of these is not published,
-#: so a tactic the operator's geometry cannot use is not offerable.
+#: so a tactic the operator's shape cannot use is not offerable.
 SELECTED = {
     "mDtypeA": "Dtype::E2m1",
     "mDtypeB": "Dtype::E2m1",

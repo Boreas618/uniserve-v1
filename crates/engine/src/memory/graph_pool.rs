@@ -180,7 +180,7 @@ impl GraphPool {
         let mut allocator = Allocator::new(&device_handle, peers, Arc::new(reservation))?;
 
         // Addresses cost nothing, so each pool reserves as many as the quota could ever let
-        // it map: whatever granules the driver rounds a region up to, its address range holds
+        // it map: whatever multiple of the allocation granularity the driver rounds a region up to, its address range holds
         // it, and the quota is what refuses a mapping.
         let addresses = usize::try_from(limit.max(1))
             .map_err(|_| Error::Resource("the GPU's quota is larger than the address space"))?;

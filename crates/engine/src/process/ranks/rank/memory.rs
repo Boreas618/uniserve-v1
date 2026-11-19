@@ -318,7 +318,7 @@ impl ModelRunner {
     /// The units are the region's numbering: what the GPU's quota leaves once the weights are
     /// mapped as if the epoch served the GPU alone, less those regions and the storages of the
     /// agreed slots, agreed over `host` as the smallest count of its ranks, and rounded down to
-    /// whole segments of whole granules. The first units are the segments the start creates
+    /// whole segments of multiples of the allocation granularity. The first units are the segments the start creates
     /// before the warm-up: every whole segment of the numbering the quota holds free now, beside
     /// the process measured before the warm-up ([`first_units`]), agreed over `host` alike; a
     /// stated capacity is created whole when the quota holds it now. Once warm, the rank gives
@@ -330,7 +330,7 @@ impl ModelRunner {
     ///
     /// The Storage Server's or the driver's refusal, a share that holds no request slot (naming
     /// the bytes one needs), the region the quota cannot hold now, or a cache too small for one
-    /// segment of whole granules: the memory of a device KV region is the segments its ranks
+    /// segment of multiples of the allocation granularity: the memory of a device KV region is the segments its ranks
     /// create, and planes that do not split are none.
     #[expect(
         clippy::type_complexity,
@@ -403,7 +403,7 @@ impl ModelRunner {
 
     /// The fewest bytes the rank's division takes of what the quota leaves now
     /// ([`room::fewest`]), for a quota that would leave `alone` to the rank's epoch alone, on a
-    /// device of `granularity`-byte granules.
+    /// device of `granularity`-byte multiples of the allocation granularity.
     ///
     /// # Errors
     ///
@@ -458,7 +458,7 @@ impl ModelRunner {
     }
 
     /// [`Self::divide`] over the bytes the GPU's quota leaves the rank, `(now, alone)` as
-    /// [`unreserved`] states them, for a device of allocation granules of `granularity` bytes:
+    /// [`unreserved`] states them, for a device of multiples of the allocation granularity `granularity`:
     /// the fixed `regions` (the graph and scratch pools, the expert transport, and on a rank that
     /// encodes images its encoder outputs and image features) are taken out, then the request
     /// slots', and the cache's planes take the rest.
@@ -540,14 +540,14 @@ impl ModelRunner {
             host,
         )?;
 
-        // Whole segments, each the fewest units that fill whole granules of every column's
+        // Whole segments, each the fewest units that fill multiples of the allocation granularity of every column's
         // allocation: what a start, a grow and a wake create and a release gives back, so the
-        // region numbers what the quota holds less under one granule of each allocation.
+        // region numbers what the quota holds less under one allocation granularity of each allocation.
         let units = segments::segmented_units(units, layout.plane_bytes, granularity);
         if segments::segment_layout(units, layout.plane_bytes, granularity).is_none() {
             bail!(
                 "a cache of {units} units of {} plane bytes holds no segment of whole \
-                 {granularity}-byte granules, and a device KV region's memory is the segments its \
+                 multiples of the {granularity}-byte allocation granularity, and a device KV region's memory is the segments its \
                  ranks create",
                 layout.plane_bytes
             );
@@ -599,7 +599,7 @@ impl ModelRunner {
 }
 
 /// The units of a cache of `units` units laid out in `layout`, split into segments of whole
-/// `granularity`-byte granules, that `remainder` bytes hold now: the planes that are not split
+/// `granularity`-byte multiples of the allocation granularity, that `remainder` bytes hold now: the planes that are not split
 /// (flags, scales, index keys) are made for every unit at once, and of the value and state
 /// planes the segments from the first on, as many whole ones as the rest holds. Zero when the
 /// unsplit planes do not fit, or the cache does not split.
@@ -628,7 +628,7 @@ pub(crate) fn first_units(
 }
 
 /// The units of a state region of `states` units of `state_bytes` bytes, split into segments of
-/// whole `granularity`-byte granules, that `remainder` bytes hold now: as many whole segments
+/// whole `granularity`-byte multiples of the allocation granularity, that `remainder` bytes hold now: as many whole segments
 /// from the first as it holds. Zero for a region of no unit or no byte.
 pub(crate) fn first_states(states: u32, state_bytes: u64, granularity: u64, remainder: u64) -> u32 {
     let Some(per_segment) = segments::segment_units(state_bytes, granularity) else {
@@ -723,7 +723,7 @@ pub(crate) fn replaces(client: &StorageClient, device: DeviceId, host: &HostGrou
     Ok(agreed[0] == 0)
 }
 
-/// The segments of a region of `units` units whose memory is allocated in granules of
+/// The segments of a region of `units` units whose memory is allocated in multiples of
 /// `granularity` bytes, a column of a unit taking `part_bytes` (a plane of the KV planes, or a
 /// whole state unit) (step 16), given the region's segment table `table`
 /// (`storage::runtime::Opened::segments`): the segments the table states, which the rank maps
@@ -760,7 +760,7 @@ pub(crate) fn plane_segments(
     let split = segments::own(epoch, units, part_bytes, granularity).with_context(|| {
         format!(
             "a region of {units} units of {part_bytes} bytes a column holds no segment of whole \
-             {granularity}-byte granules"
+             multiples of the {granularity}-byte allocation granularity"
         )
     })?;
 
@@ -888,9 +888,9 @@ mod tests {
     use super::*;
 
     /// The allocation granularity of the devices the tests split caches for.
-    const GRANULE: u64 = 2 << 20;
+    const GRANULARITY: u64 = 2 << 20;
 
-    /// A dense cache of four layers whose planes take 32 KiB a unit, so 64 units fill a granule:
+    /// A dense cache of four layers whose planes take 32 KiB a unit, so 64 units fill one allocation granularity:
     /// 1024 units split into sixteen segments of 64.
     fn layout() -> CacheLayout {
         CacheLayout::dense(64, 4, 2, 128, PrefixCacheDtype::BFloat16)
@@ -908,18 +908,18 @@ mod tests {
         let segment = 64 * values(&layout);
 
         // Three segments and most of a fourth fit beside the planes that are made whole: what is
-        // left is less than one segment, one granule of each column's allocation.
+        // left is less than one segment, one allocation granularity of each column's allocation.
         assert_eq!(
-            first_units(1024, &layout, GRANULE, unsplit + 4 * segment - 1),
+            first_units(1024, &layout, GRANULARITY, unsplit + 4 * segment - 1),
             192
         );
         // A quota that holds every segment holds the whole cache, and never more.
         assert_eq!(
-            first_units(1024, &layout, GRANULE, unsplit + 20 * segment),
+            first_units(1024, &layout, GRANULARITY, unsplit + 20 * segment),
             1024
         );
         // The unsplit planes are made for every unit, or the start holds no segment at all.
-        assert_eq!(first_units(1024, &layout, GRANULE, unsplit - 1), 0);
+        assert_eq!(first_units(1024, &layout, GRANULARITY, unsplit - 1), 0);
     }
 
     /// A hybrid cache keeps its checkpoints in the state region: a unit of the pool holds its
@@ -928,7 +928,7 @@ mod tests {
     #[test]
     fn a_hybrid_cache_keeps_its_checkpoints_in_segments_of_their_own() {
         // Four attention layers and four recurrent ones, each of whose checkpoints fills one
-        // 32 KiB plane: a checkpoint of four planes, 128 KiB, sixteen to a granule.
+        // 32 KiB plane: a checkpoint of four planes, 128 KiB, sixteen to one allocation granularity.
         let state = StateShape {
             layers: 4,
             fields: vec![StateField {
@@ -947,15 +947,25 @@ mod tests {
         assert_eq!(fewest_units(&layout), 2);
         assert_eq!(fewest_states(&layout), 1);
 
-        // Sixteen checkpoints fill one granule: a segment of the state region.
-        assert_eq!(segments::segment_units(state_bytes, GRANULE), Some(16));
-        assert_eq!(first_states(64, state_bytes, GRANULE, 2 * GRANULE), 32);
-        assert_eq!(first_states(64, state_bytes, GRANULE, 2 * GRANULE - 1), 16);
-        assert_eq!(first_states(64, state_bytes, GRANULE, 10 * GRANULE), 64);
-        assert_eq!(first_states(64, 0, GRANULE, 10 * GRANULE), 0);
+        // Sixteen checkpoints fill one allocation granularity: a segment of the state region.
+        assert_eq!(segments::segment_units(state_bytes, GRANULARITY), Some(16));
+        assert_eq!(
+            first_states(64, state_bytes, GRANULARITY, 2 * GRANULARITY),
+            32
+        );
+        assert_eq!(
+            first_states(64, state_bytes, GRANULARITY, 2 * GRANULARITY - 1),
+            16
+        );
+        assert_eq!(
+            first_states(64, state_bytes, GRANULARITY, 10 * GRANULARITY),
+            64
+        );
+        assert_eq!(first_states(64, 0, GRANULARITY, 10 * GRANULARITY), 0);
 
         // The state region's segments are its own: a table of checkpoints is split by them.
-        let (segments, stated) = plane_segments(3, (64, 32), state_bytes, GRANULE, &[]).unwrap();
+        let (segments, stated) =
+            plane_segments(3, (64, 32), state_bytes, GRANULARITY, &[]).unwrap();
         assert_eq!(segments.len(), 4);
         assert_eq!(stated.len(), 2);
         assert_eq!(stated[1].1, 16);
@@ -965,7 +975,7 @@ mod tests {
     fn a_region_new_to_the_quota_creates_what_it_holds_and_leaves_the_rest_given_back() {
         let layout = layout();
         let (segments, stated) =
-            plane_segments(2, (1024, 192), layout.plane_bytes, GRANULE, &[]).unwrap();
+            plane_segments(2, (1024, 192), layout.plane_bytes, GRANULARITY, &[]).unwrap();
 
         // Every segment of the split is the cache's; the first three are created and granted,
         // the other thirteen left given back for a grow to create.
@@ -984,11 +994,12 @@ mod tests {
         );
 
         // The quota's figure is rounded down to whole segments, never up: 191 units hold two.
-        let (_, stated) = plane_segments(2, (1024, 191), layout.plane_bytes, GRANULE, &[]).unwrap();
+        let (_, stated) =
+            plane_segments(2, (1024, 191), layout.plane_bytes, GRANULARITY, &[]).unwrap();
         assert_eq!(stated.len(), 2);
 
         // A region with no segment, which the quota holds none of, cannot open.
-        let error = plane_segments(2, (1024, 0), layout.plane_bytes, GRANULE, &[]).unwrap_err();
+        let error = plane_segments(2, (1024, 0), layout.plane_bytes, GRANULARITY, &[]).unwrap_err();
         assert!(format!("{error:#}").contains("holds none"), "{error:#}");
     }
 
@@ -1000,7 +1011,7 @@ mod tests {
 
         // The two segments of the table are mapped; the third, which the quota holds, is created.
         let (segments, stated) =
-            plane_segments(2, (1024, 192), layout.plane_bytes, GRANULE, &table).unwrap();
+            plane_segments(2, (1024, 192), layout.plane_bytes, GRANULARITY, &table).unwrap();
         assert_eq!(segments.len(), 16);
         assert_eq!(segments[0].segment.epoch, 1);
         assert_eq!(
@@ -1021,7 +1032,7 @@ mod tests {
             .map(|ordinal| (first(ordinal), ordinal * 64, 64))
             .collect();
         let (segments, stated) =
-            plane_segments(2, (1024, 0), layout.plane_bytes, GRANULE, &whole).unwrap();
+            plane_segments(2, (1024, 0), layout.plane_bytes, GRANULARITY, &whole).unwrap();
         assert_eq!(segments.len(), 16);
         assert!(stated.is_empty());
     }

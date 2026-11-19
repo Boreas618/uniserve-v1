@@ -630,7 +630,7 @@ impl Server {
             .call(move |pools| pools.grant(&named, &region_name, segment, first, units))
             .map_err(resource)?
             .map_err(|refusal| invalid(&format!("{region}: {refusal}")))?;
-        // A region's memory is hundreds of segments of one granule a column each, granted one by
+        // A region's memory is hundreds of segments of one allocation granularity a column each, granted one by
         // one: each is a debug line, and the head states what it granted at once.
         tracing::debug!(
             deployment,

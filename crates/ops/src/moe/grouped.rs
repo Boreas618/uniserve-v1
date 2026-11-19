@@ -114,7 +114,7 @@ pub const fn packed_width(intermediate: u32) -> u32 {
     let rows = TILE.0 / 2;
     let atoms = crate::fp4::SWIZZLE_COLUMNS as u32 * crate::fp4::BLOCK_ELEMENTS;
 
-    // The least common multiple of the two granules, both powers of two.
+    // The least common multiple of the two times the allocation granularity, both powers of two.
     let (mut a, mut b) = (rows, atoms);
     while b != 0 {
         (a, b) = (b, a % b);

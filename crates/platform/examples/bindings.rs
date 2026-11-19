@@ -7,7 +7,7 @@
 //! the crate is written for, and the output is committed. Each generated file carries the version
 //! macros of the headers it came from (`CUDA_VERSION`, `NCCL_VERSION_CODE`, `CUPTI_API_VERSION`),
 //! which the crate also uses as the oldest library it accepts at load where that is the binding
-//! contract.
+//! interface.
 //!
 //! The headers are found through the standard mechanisms of the packages that ship them:
 //!

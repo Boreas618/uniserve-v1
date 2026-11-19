@@ -23,6 +23,6 @@ The output encoders are declared once, in `codec::VIDEO_ENCODER` and `codec::AUD
 
 ## Tests
 
-`cargo test -p media` needs nothing beyond the build: the encoder, muxing and MP4 output tests read their output back through the crate's own probe and decoders (`tests/codec.rs`), the readers' and resamplers' refusals use media the tests make, and the comparisons with the libraries whose contracts the readers and resamplers implement read checked-in fixtures (`tests/read.rs`, `tests/resample.rs`).
+`cargo test -p media` needs nothing beyond the build: the encoder, muxing and MP4 output tests read their output back through the crate's own probe and decoders (`tests/codec.rs`), the readers' and resamplers' refusals use media the tests make, and the comparisons with the libraries whose behaviour the readers and resamplers implement read checked-in fixtures (`tests/read.rs`, `tests/resample.rs`).
 
 The fixtures under `tests/fixtures/read/` and `tests/fixtures/resample/` were written by the `generate.py` beside them, scripts whose inline metadata pins the reference libraries (Pillow, PyAV, torch, torchvision and torchaudio). The reading fixtures' reference videos are encoded, and their expected frames decoded, by the `ffmpeg` program of FFmpeg 8.1 with libx264 on the search path. Regenerate a set with `uv run generate.py .` from its directory and commit the result.

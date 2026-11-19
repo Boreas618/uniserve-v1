@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use engine::batch::{Batch, BatchId, BatchOutput, Columns, Phase, Shape as BatchShape, Variant};
 use engine::memory::tables::BlockTables;
 use engine::runner::buckets::Bucket;
-use engine::runner::graphs::{Costs, Graph, Graphs, Plan};
+use engine::runner::graphs::{Costs, Graph, Graphs};
 use engine::runner::{Forward, Runner};
 use engine::worker::{Error, Result};
 use nn::functional::{WeightOrder, embedding, rms_norm};
@@ -33,6 +33,10 @@ use storage::runtime::GroupId;
 use tensor::{DType, Tensor};
 
 use device::{DEVICE, Kernels, TestResult};
+
+/// Whether a bucket is captured, and whether a rehearsal precedes its capture
+/// (`Graphs::examine`).
+type Examination = (bool, bool);
 
 /// The model's width, layers and vocabulary: a 48-layer decoder of hidden width 2048.
 const HIDDEN: usize = 2048;
@@ -242,44 +246,49 @@ fn summary(times: &mut [Duration]) -> (f64, f64, f64) {
 }
 
 /// What the capture thread does for one bucket of generation `kernels` beside `serving`, timed:
-/// its plan, the examination's and the rehearsal's time, and its graph with what its capture cost.
+/// whether it was captured and rehearsed, the examination's and the rehearsal's time, and its graph with what its capture cost.
 fn capture_bucket(
     (capture, rehearsal): (&dyn Forward, &dyn Forward),
     bucket: &Bucket,
     held: Option<&[(&'static str, String, String)]>,
     serving: Option<&Generation>,
     kernels: &Arc<Generation>,
-) -> Result<(Plan, Duration, Duration, Option<Graph>)> {
+) -> Result<(Examination, Duration, Duration, Option<Graph>)> {
     let began = Instant::now();
-    let plan = capture
+    let (captured, rehearse) = capture
         .graphs()
         .examine(capture, bucket, held, serving, kernels)?;
     let examined = began.elapsed();
 
     let began = Instant::now();
-    if plan.capture && plan.rehearse {
+    if captured && rehearse {
         rehearsal.graphs().rehearse(rehearsal, bucket, kernels)?;
     }
     let rehearsed = began.elapsed();
 
-    let graph = if plan.capture {
+    let graph = if captured {
         Some(capture.graphs().capture(capture, bucket, kernels)?)
     } else {
         None
     };
-    Ok((plan, examined, rehearsed, graph))
+    Ok(((captured, rehearse), examined, rehearsed, graph))
 }
 
 /// One JSON line of a bucket's capture.
-fn print_capture(phase: &str, bucket: &Bucket, timed: (Plan, Duration, Duration), costs: Costs) {
-    let (plan, examined, rehearsed) = timed;
+fn print_capture(
+    phase: &str,
+    bucket: &Bucket,
+    timed: (Examination, Duration, Duration),
+    costs: Costs,
+) {
+    let ((_, rehearse), examined, rehearsed) = timed;
     let ms = |time: Duration| time.as_secs_f64() * 1e3;
     println!(
         "{{\"phase\":\"{phase}\",\"rows\":{},\"rehearsed\":{},\"examine_ms\":{:.3},\
          \"rehearse_ms\":{:.3},\"capture_ms\":{:.3},\"instantiate_ms\":{:.3},\"bytes\":{},\
          \"segments\":{},\"kernel_nodes\":{}}}",
         bucket.rows,
-        plan.rehearse,
+        rehearse,
         ms(examined),
         ms(rehearsed),
         ms(costs.capture),
@@ -327,13 +336,13 @@ fn capture_costs_beside_serving_steps() -> TestResult {
     let capture = runner.capturer(runner.graphs.beside()?)?;
     let rehearsal = runner.capturer(runner.graphs.rehearsal()?)?;
     for bucket in runner.buckets() {
-        let (plan, examined, rehearsed, graph) =
+        let (examination, examined, rehearsed, graph) =
             capture_bucket((&*capture, &*rehearsal), &bucket, None, None, &serving)?;
         let graph = graph.expect("a warm-up captures every bucket");
         print_capture(
             "warm-up",
             &bucket,
-            (plan, examined, rehearsed),
+            (examination, examined, rehearsed),
             graph.costs(),
         );
         runner.graphs.install(&bucket, 1, Some(graph))?;
@@ -407,7 +416,7 @@ fn update_beside(
                 for round in 0..ROUNDS {
                     graphs.clear();
                     for (bucket, held) in buckets_ref.iter().zip(held_ref) {
-                        let (plan, examined, rehearsed, graph) = capture_bucket(
+                        let (examination, examined, rehearsed, graph) = capture_bucket(
                             (capture, rehearsal),
                             bucket,
                             held.as_deref(),
@@ -420,7 +429,7 @@ fn update_beside(
                             print_capture(
                                 &phase,
                                 bucket,
-                                (plan, examined, rehearsed),
+                                (examination, examined, rehearsed),
                                 graph.costs(),
                             );
                         }
