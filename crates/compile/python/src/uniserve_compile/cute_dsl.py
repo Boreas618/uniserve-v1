@@ -160,9 +160,9 @@ def build(request: Request, spec: Spec) -> None:
     runtime = dialect_runtime(request.toolchain.require_cuda())
     # The export and the entry unit's object are the build's own
     # intermediates, in its scratch directory.
-    with cuda.scratch(request) as staging:
+    with cuda.scratch(request) as scratch:
         name = stated["name"]
-        compiled.export_to_c(str(staging), name)
+        compiled.export_to_c(str(scratch), name)
         (entry,) = cuda.objects(
             request,
             [
@@ -170,15 +170,15 @@ def build(request: Request, spec: Spec) -> None:
                     source=request.package / unit,
                     standard=STANDARD,
                     definitions=stated.get("definitions", {}),
-                    includes=[staging],
+                    includes=[scratch],
                 )
             ],
-            staging,
+            scratch,
         )
         # The archive gives the dialect runtime's members the launcher calls.
         cuda.link(
             request,
-            [staging / f"{name}.o", entry, runtime],
+            [scratch / f"{name}.o", entry, runtime],
             request.output / cuda.MODULE_SO,
             standard=STANDARD,
         )

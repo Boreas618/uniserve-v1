@@ -32,7 +32,7 @@ pub use target::{Facts, Target};
 /// The compile cache's errors.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// A file of a root, a staging directory, a lock or a log.
+    /// A file of a root, a temporary directory, a lock or a log.
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,

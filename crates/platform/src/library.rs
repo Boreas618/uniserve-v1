@@ -6,7 +6,7 @@
 //! resolved with `cuLibraryGetKernel` and `cuKernelGetFunction`. The library
 //! unloads with `cuLibraryUnload` when its last owner drops it; an owner keeps
 //! it beside every [`Function`] it launches, and a captured graph that calls
-//! its kernels is rebound or destroyed first (design 7.3, purge), because CUDA
+//! its kernels is rebound or destroyed first (design 7.3, release), because CUDA
 //! does not define a captured kernel's behaviour once its library is unloaded.
 
 use std::ffi::CString;

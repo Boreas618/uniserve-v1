@@ -4,7 +4,7 @@
 //! An operator never falls back and never ignores a mismatch: a kernel whose module does not match
 //! the descriptor, an argument whose shape contradicts it, a twin region that is too small and a
 //! native entry that reports an error are all failures of the launch, and the caller (the runner)
-//! turns that into a failed precopy or a failed batch.
+//! turns that into a failed prepare or a failed batch.
 //!
 //! The tensor library reports a device backend's failure as its own `Error::Backend`, which keeps
 //! this type: a primitive converts with `?`, and a caller that needs the cause downcasts the boxed

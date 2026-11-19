@@ -341,21 +341,21 @@ impl State {
     /// Take every queued piece of `task` out of its queue. The caller drops
     /// them once it released the lock: the last holds of a GPU close its
     /// session as they drop.
-    fn purge(&mut self, task: u64) -> Vec<Piece> {
-        let mut purged = Vec::new();
+    fn dequeue(&mut self, task: u64) -> Vec<Piece> {
+        let mut dequeued = Vec::new();
         for queue in self.queues.values_mut() {
             for level in &mut queue.levels {
                 let (kept, removed) = std::mem::take(level)
                     .into_iter()
                     .partition(|piece| piece.task != task);
                 *level = kept;
-                purged.extend::<VecDeque<Piece>>(removed);
+                dequeued.extend::<VecDeque<Piece>>(removed);
             }
         }
         if let Some(state) = self.tasks.get_mut(&task) {
             state.pieces = 0;
         }
-        purged
+        dequeued
     }
 
     /// Whether `task` ended or its end is decided: a chunk of it waiting for
@@ -396,7 +396,7 @@ impl State {
     }
 
     /// A chunk of `task` completed, copying `bytes`, or failed. Returns
-    /// whether a report was made, and the pieces a failure purged.
+    /// whether a report was made, and the pieces a failure dequeued.
     fn complete(
         &mut self,
         task: u64,
@@ -409,7 +409,7 @@ impl State {
             return (false, Vec::new());
         };
         state.running -= 1;
-        let purged = match failure {
+        let dequeued = match failure {
             None => {
                 state.copied += bytes;
                 Vec::new()
@@ -421,10 +421,10 @@ impl State {
                         message,
                     });
                 }
-                self.purge(task)
+                self.dequeue(task)
             }
         };
-        (self.report(task, now, progress), purged)
+        (self.report(task, now, progress), dequeued)
     }
 
     /// A chunk of `task` that waited for its budget is not copied: its task
@@ -605,14 +605,14 @@ impl Shared {
     /// `piece`, a chunk, completed or failed; the caller drops it after.
     fn complete(&self, piece: &Piece, failure: Option<String>) {
         let failed = failure.is_some();
-        let (reported, purged) = self.lock().complete(
+        let (reported, dequeued) = self.lock().complete(
             piece.task,
             piece.copied(),
             failure,
             Instant::now(),
             self.progress(),
         );
-        drop(purged);
+        drop(dequeued);
         if failed {
             // The task's chunks waiting for their budget are abandoned.
             self.paced.notify_all();
@@ -740,10 +740,10 @@ impl CopyThreads {
         if entry.end.is_none() {
             entry.end = Some(TaskStatus::Cancelled);
         }
-        let purged = state.purge(task);
+        let dequeued = state.dequeue(task);
         let reported = state.report(task, Instant::now(), self.shared.progress());
         drop(state);
-        drop(purged);
+        drop(dequeued);
         self.shared.paced.notify_all();
         if reported {
             self.shared.wake_main();

@@ -43,7 +43,7 @@ def shape_of(request):
     return shape
 
 
-def load_kernel_sources(request, staging):
+def load_kernel_sources(request, scratch):
     """Import the kernel's packages as this module compiles them.
 
     They are the pinned FlashInfer copy (`uniserve_compile.fetch`'s
@@ -51,11 +51,11 @@ def load_kernel_sources(request, staging):
     addresses a peer's route metadata by that metadata's strides, which its
     capacity fixes, rather than by this launch's token extent, which differs
     between ranks and launches. The patch is applied to copies in the build's
-    staging directory, so neither the distribution nor the verified cache of
+    scratch directory, so neither the distribution nor the verified cache of
     pins is changed, and the pin's packages are imported from those copies.
     """
     pinned = fetch.pin("megamoe")
-    staged = staging / "megamoe"
+    staged = scratch / "megamoe"
     patch = request.package / "megamoe.patch"
     try:
         names = list(fetch.manifest(pinned, request.cache))
@@ -67,7 +67,7 @@ def load_kernel_sources(request, staging):
         raise SystemExit(str(error)) from error
 
 
-def compile_kernel(request, shape, staging):
+def compile_kernel(request, shape, scratch):
     """Compile and export the kernel.
 
     Answers the kernel's local and shared workspace sizes in bytes and the
@@ -76,7 +76,7 @@ def compile_kernel(request, shape, staging):
     hidden, intermediate, top, experts, tokens, ranks = shape
     # The kernel is traced for the request's target, never for a probed device.
     cute_dsl.configure(request.target)
-    load_kernel_sources(request, staging)
+    load_kernel_sources(request, scratch)
     import cutlass  # noqa: PLC0415
     import torch  # noqa: PLC0415
     from common.megamoe_constants import SfPaddingBlock  # noqa: PLC0415
@@ -206,7 +206,7 @@ def compile_kernel(request, shape, staging):
         ],
         {},
     )()
-    compiled.export_to_c(str(staging), "mega")
+    compiled.export_to_c(str(scratch), "mega")
     local_bytes, shared_bytes = kernel.get_workspace_sizes()
     return local_bytes, shared_bytes, scale_columns
 
@@ -233,9 +233,9 @@ def compile(request):
     cuda = request.toolchain.require_cuda()
     compiler = request.toolchain.require_host_compiler()
     with tempfile.TemporaryDirectory(dir=request.output, prefix=".") as scratch:
-        staging = pathlib.Path(scratch)
+        scratch = pathlib.Path(scratch)
         local_bytes, shared_bytes, scale_columns = compile_kernel(
-            request, shape, staging
+            request, shape, scratch
         )
         defines = [
             f"-DUNISERVE_RANKS={ranks}",
@@ -248,7 +248,7 @@ def compile(request):
             f"-DUNISERVE_LOCAL_WORKSPACE={local_bytes}ull",
             f"-DUNISERVE_SHARED_WORKSPACE={shared_bytes}ull",
         ]
-        stage = staging / "stage.o"
+        stage = scratch / "stage.o"
         run(
             [
                 cuda.nvcc,
@@ -262,11 +262,11 @@ def compile(request):
                 "-o",
                 str(stage),
             ],
-            "compiling the staging kernel",
+            "compiling the routes kernel",
         )
         # The stage's fatbin registers itself through a device link, so it is
         # linked by nvcc into one object the host linker takes.
-        stage_link = staging / "stage_link.o"
+        stage_link = scratch / "stage_link.o"
         run(
             [
                 cuda.nvcc,
@@ -278,9 +278,9 @@ def compile(request):
                 "-o",
                 str(stage_link),
             ],
-            "linking the staging kernel",
+            "linking the routes kernel",
         )
-        entry = staging / "entry.o"
+        entry = scratch / "entry.o"
         run(
             [
                 compiler,
@@ -289,7 +289,7 @@ def compile(request):
                 "-std=c++20",
                 "-fPIC",
                 *defines,
-                f"-I{staging}",
+                f"-I{scratch}",
                 *[f"-I{one}" for one in native_includes(request)],
                 f"-I{cuda.include}",
                 f"-iquote{package}",
@@ -310,7 +310,7 @@ def compile(request):
                 "-fPIC",
                 "-o",
                 str(request.output / "module.so"),
-                str(staging / "mega.o"),
+                str(scratch / "mega.o"),
                 str(entry),
                 str(stage),
                 str(stage_link),

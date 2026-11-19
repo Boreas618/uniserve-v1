@@ -1160,7 +1160,7 @@ fn chunk(cache_positions: &[i32]) -> Batch {
 
 /// The cache slots the runner wrote into its input block for the step it prepared last.
 fn prepared_mapping(runner: &CausalLmRunner, tokens: usize) -> Vec<u32> {
-    read::<u32>(&runner.layout, &runner.staged, Column::SlotMapping, tokens)
+    read::<u32>(&runner.layout, &runner.inputs, Column::SlotMapping, tokens)
 }
 
 #[test]

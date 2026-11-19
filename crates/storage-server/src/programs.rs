@@ -205,10 +205,10 @@ fn write_state(
         state: serde_json::from_slice(state)?,
     };
     std::fs::create_dir_all(directory)?;
-    let staging = directory.join(format!(".{name}.state.new"));
-    std::fs::write(&staging, serde_json::to_vec(&saved)?)?;
-    std::fs::File::open(&staging)?.sync_all()?;
-    std::fs::rename(&staging, state_file(directory, name))
+    let temporary = directory.join(format!(".{name}.state.new"));
+    std::fs::write(&temporary, serde_json::to_vec(&saved)?)?;
+    std::fs::File::open(&temporary)?.sync_all()?;
+    std::fs::rename(&temporary, state_file(directory, name))
 }
 
 /// The state of `setup`'s program saved under the arguments it now has, as its `restore` takes
