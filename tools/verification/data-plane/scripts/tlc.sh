@@ -26,12 +26,15 @@ if [ -n "${ONLY:-}" ]; then
     mv "$logs/$name.cfg.tmp" "$logs/$name.cfg"; cfg="$logs/$name.cfg"
 fi
 log="$logs/$name.log"
+# TLC's states: a liveness check reads its behaviour graph at random, so a run under
+# fairness keeps them on a local disk ($TLC_STATES), not on a network file system.
+states=${TLC_STATES:-$logs}; mkdir -p "$states"
 "$T"/jdk-21.0.13+9/bin/java -XX:+UseParallelGC -Xmx${TLC_HEAP:-32g} \
     -DTLA-Library="$here/model:$here/properties:$here/proof" -cp "$T/tla2tools.jar" tlc2.TLC \
-    -workers ${TLC_WORKERS:-32} -noGenerateSpecTE -metadir "$logs/states-$name" -config "$cfg" "$@" "$config.tla" > "$log" 2>&1
+    -workers ${TLC_WORKERS:-32} -noGenerateSpecTE -metadir "$states/states-$name" -config "$cfg" "$@" "$config.tla" > "$log" 2>&1
 status=$?
 # The states directory is only TLC's working store: removed once the run ends.
-rm -rf "$logs/states-$name"
+rm -rf "$states/states-$name"
 grep -E "^Error: (Invariant|Action property|Temporal|Deadlock|.*is violated)|^State [0-9]+: <|states generated,|Model checking completed|The depth of the complete|Finished in|^Error: " "$log" \
     | sed -E 's/^(State [0-9]+: <[A-Za-z]+(\([^)]*\))?).*/\1>/'
 echo "exit $status, log $log"
