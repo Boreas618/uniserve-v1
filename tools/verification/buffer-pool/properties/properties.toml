@@ -65,7 +65,12 @@ formulas = ["CopyFinality", "TaskFinality", "CrossingFinality", "ImportFinality"
 rules = []
 assumptions = ["The Transfer Server ends each task it runs, at the latest once stopped at its deadline (device storage model, S7)", "A lend's lease passes"]
 violated_by = "A task of the tiers that never completes and has no deadline (hazard H6): `TaskFinality`; a copy nothing bounds (hazard H13): `CopyFinality`."
-status = "checked under LiveSpec, with no symmetry, in every configuration of the suite that has its subject (liveness.sh); not proved"
+status = "checked"
+configurations = ["MC_Finality", "MC_Tiers", "MC_TrialTiers", "MC_Handoff", "MC_Loss"]
+running = ["MC_Copies", "MC_LossCopies", "MC_HostParts", "MC_HostSplit", "MC_Cross"]
+not_proved = """A proof ranks each request's progress through every other request's and the executor's \
+steps with ENABLED of the guarded handlers over the whole pool; TLAPS's ENABLED and strong fairness \
+do not reach KvCore's size. MC_Core, MC_Trial and MC_Resize have no copy, task, lend or crossing."""
 
 [[property]]
 id = "P5"
