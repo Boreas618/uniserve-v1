@@ -4,7 +4,7 @@
 //! - [`checkpoint`]: checkpoints a test writes, in the names the transformers and diffusers
 //!   formats declare (`model.safetensors`, or shards listed by `model.safetensors.index.json`),
 //!   committed fixtures embedded in a test binary ([`fixture!`]) and written out for the
-//!   readers that open paths, and the adapter container the tests declare ([`Stated`]).
+//!   readers that open paths, and the adapter container the tests declare ([`TestFormat`]).
 //! - [`release`]: released checkpoints by Hugging Face repository id and pinned commit,
 //!   resolved through the standard Hugging Face cache.
 //! - [`forward`]: meta tensors, forwards recorded under a meta context, and the checks every
@@ -22,7 +22,9 @@ pub mod release;
 pub mod text;
 pub mod values;
 
-pub use checkpoint::{Fixture, Stated, Stored, checkpoint, stored, write_checkpoint, write_file};
+pub use checkpoint::{
+    Fixture, Stored, TestFormat, checkpoint, stored, write_checkpoint, write_file,
+};
 pub use forward::{
     Launch, Recording, assert_generic, assert_operators, meta, operators, record, report,
 };

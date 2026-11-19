@@ -889,9 +889,9 @@ mod tests {
     use super::*;
 
     /// A model that opens nothing: the registry reads only a family's claims.
-    struct Unopened;
+    struct NoModel;
 
-    impl TextFamily for Unopened {
+    impl TextFamily for NoModel {
         fn open(&self, _: &Checkpoint, _: &Quantization) -> Result<Box<dyn TextCheckpoint>> {
             Err(crate::Error::Unsupported("no checkpoint".to_owned()))
         }
@@ -914,7 +914,7 @@ mod tests {
                 },
             }),
         },
-        model: Model::Text(&Unopened),
+        model: Model::Text(&NoModel),
     };
 
     /// A checkpoint resolves to the numerical family whose request side claims its class.

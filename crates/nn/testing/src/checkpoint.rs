@@ -222,9 +222,9 @@ impl Fixture {
 /// (`nn::adapter::Format`): the adapter is a directory's `adapter.safetensors`, each tensor is
 /// named `<parameter>.<role>` (`down`, `up`, `diff` or `assign`), and the header metadata states
 /// what the file carries as `carries = "<low-rank tensors>,<diff tensors>,<assigned tensors>"`.
-pub struct Stated;
+pub struct TestFormat;
 
-impl nn::adapter::Format for Stated {
+impl nn::adapter::Format for TestFormat {
     fn file(&self) -> &'static str {
         "adapter.safetensors"
     }

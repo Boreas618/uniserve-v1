@@ -57,9 +57,9 @@ mod tests {
     use super::*;
 
     /// A model that opens nothing: resolution reads only a family's classes.
-    struct Unopened;
+    struct NoModel;
 
-    impl TextFamily for Unopened {
+    impl TextFamily for NoModel {
         fn open(
             &self,
             _: &nn::Checkpoint,
@@ -69,7 +69,7 @@ mod tests {
         }
     }
 
-    impl VideoFamily for Unopened {
+    impl VideoFamily for NoModel {
         fn open(
             &self,
             _: &nn::Sources,
@@ -100,7 +100,7 @@ mod tests {
                     classes: &["TextForCausalLM"],
                     serving: chat,
                 },
-                model: Model::Text(&Unopened),
+                model: Model::Text(&NoModel),
             },
             Family {
                 request: processing::Family {
@@ -109,7 +109,7 @@ mod tests {
                     classes: &["VideoModularPipeline"],
                     serving: chat,
                 },
-                model: Model::Video(&Unopened),
+                model: Model::Video(&NoModel),
             },
         ])
         .unwrap()

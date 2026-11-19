@@ -2,7 +2,7 @@
 //! value, a tensor it assigns joins the checkpoint, every other tensor reads as without it, and
 //! a fused weight is retained under a key of its own.
 //!
-//! The adapter's container is the one the tests declare ([`nn_testing::Stated`]), as a model family
+//! The adapter's container is the one the tests declare ([`nn_testing::TestFormat`]), as a model family
 //! declares its own. The shards are written here, header and payload, so no checkpoint and no
 //! device is needed.
 
@@ -14,7 +14,7 @@ use std::path::Path;
 use nn::{
     Adapter, Checkpoint, CpuWeights, DType, Shape, Source, WeightLayout, WeightLoader, WeightSource,
 };
-use nn_testing::{Stated, encode, values, write_file};
+use nn_testing::{TestFormat, encode, values, write_file};
 
 /// Writes the BF16 shard `name` of `tensors` in `directory`, stating `metadata`; every value
 /// here is exactly representable.
@@ -74,7 +74,7 @@ fn adapter(directory: &Path, metadata: &[(&str, &str)]) {
 
 /// The adapter the directory `directory` holds.
 fn open(directory: &Path) -> nn::Result<Adapter> {
-    Adapter::open(&Source::Local(directory.to_path_buf()), &Stated)
+    Adapter::open(&Source::Local(directory.to_path_buf()), &TestFormat)
 }
 
 /// The BF16 values of the tensor `name` of `checkpoint`, as a read returns them.

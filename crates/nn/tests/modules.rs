@@ -21,7 +21,7 @@ use nn::{
     Adapter, Checkpoint, CpuWeights, DType, Device, MetaWeights, Source, Tensor, WeightLoader,
 };
 use nn_testing::{
-    Recording, Stated, assert_close, checkpoint, encode, meta, operators, record, sequence, tensor,
+    Recording, TestFormat, assert_close, checkpoint, encode, meta, operators, record, sequence, tensor,
     values, write_checkpoint, write_file,
 };
 
@@ -540,7 +540,7 @@ fn a_projection_an_adapter_edits_is_loaded_fused() {
             ),
         ],
     );
-    let adapter = Adapter::open(&Source::Local(adapters.path().to_path_buf()), &Stated).unwrap();
+    let adapter = Adapter::open(&Source::Local(adapters.path().to_path_buf()), &TestFormat).unwrap();
     let adapted = Checkpoint::open(directory.path())
         .unwrap()
         .attach(adapter)
