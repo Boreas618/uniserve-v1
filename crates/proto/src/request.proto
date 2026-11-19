@@ -767,6 +767,10 @@ message SchedulerStats {
   // The values the engine's probes wrote in the interval, in the order written
   // (`proto::report::Sample`).
   repeated Sample samples = 32;
+  // The positions the records of the continuations admitted in the interval
+  // state, and the part of them their admissions found no block for.
+  uint64 resumed_tokens = 33;
+  uint64 recomputed_tokens = 34;
 }
 
 // One value a probe wrote: a counter's increase, a gauge's reading or a
@@ -1008,9 +1012,14 @@ message CachePolicy {
   CacheResume resume = 5;
 }
 
+// The private pages a continuation's previous life computed, and how far it computed: the
+// position its record states (`specs/design.md` §2.2). The engine that continues the request
+// finds the pages in the buffer pool by key and computes again only the positions below
+// `num_computed_tokens` it finds no block for.
 message CacheResume {
   uint64 epoch = 1;
   uint64 request_id = 2;
+  uint32 num_computed_tokens = 3;
 }
 
 message DiffusionRequest {
@@ -1178,7 +1187,15 @@ message Event {
     Rejected rejected = 16;
     Failed error = 17;
     Migratable migratable = 18;
+    Commit commit = 20;
   }
+}
+
+// A step committed positions of the request's prompt and published no token: the position its
+// contexts reached, which the request's record keeps. A step that publishes tokens states its
+// position by them: every position but the last token's.
+message Commit {
+  uint32 num_computed_tokens = 1;
 }
 
 // The request ends on this engine without finishing: every token it

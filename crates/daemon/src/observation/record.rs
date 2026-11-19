@@ -304,6 +304,14 @@ impl Recorder {
                 stats.imported_blocks as f64,
             ),
             (
+                "uniserve_request_resumed_tokens_total",
+                stats.resumed_tokens as f64,
+            ),
+            (
+                "uniserve_request_recomputed_tokens_total",
+                stats.recomputed_tokens as f64,
+            ),
+            (
                 "uniserve_scheduler_calls_without_blocks_total",
                 stats.calls_without_blocks as f64,
             ),

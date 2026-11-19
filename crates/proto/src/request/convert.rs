@@ -122,6 +122,7 @@ impl From<&GenerationRequest> for wire::GenerationRequest {
                 resume: request.cache.resume.map(|resume| wire::CacheResume {
                     epoch: resume.epoch,
                     request_id: resume.request_id,
+                    num_computed_tokens: resume.num_computed_tokens,
                 }),
             }),
             include_stop_token: request.include_stop_token,
@@ -169,6 +170,7 @@ impl TryFrom<wire::GenerationRequest> for GenerationRequest {
                 resume: cache.resume.map(|resume| CacheResume {
                     epoch: resume.epoch,
                     request_id: resume.request_id,
+                    num_computed_tokens: resume.num_computed_tokens,
                 }),
             },
             include_stop_token: request.include_stop_token,
@@ -464,6 +466,11 @@ impl Event {
                 id: *id,
                 logprob: *logprob,
             }),
+            Self::Commit {
+                num_computed_tokens,
+            } => Kind::Commit(wire::Commit {
+                num_computed_tokens: *num_computed_tokens,
+            }),
             Self::TokenLogprobs { id, candidates } => Kind::TokenLogprobs(wire::TokenLogprobs {
                 id: *id,
                 candidates: candidates.iter().map(Into::into).collect(),
@@ -576,6 +583,9 @@ impl Event {
             Kind::TextToken(token) => Self::TextToken {
                 id: token.id,
                 logprob: token.logprob,
+            },
+            Kind::Commit(commit) => Self::Commit {
+                num_computed_tokens: commit.num_computed_tokens,
             },
             Kind::TokenLogprobs(logprobs) => Self::TokenLogprobs {
                 id: logprobs.id,

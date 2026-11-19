@@ -15,9 +15,20 @@
 //!   record of where they lie (`Trajectory::denoised_steps`,
 //!   `Trajectory::stored_layout`).
 //!
-//! These are facts: the client received every token, and the engine that
-//! continues the request computes everything else from them, its context
-//! included. The request's consumer reads one stream throughout
+//! These facts, with the request's seed and the position its contexts reached, are the
+//! request's record (`specs/design.md` §2.2), which the daemon, the node's state-holding
+//! process, holds for every request it serves: the request as its processing parsed it, its
+//! committed tokens, its seed and its position (`CacheResume::num_computed_tokens`). The
+//! engine states each step's committed tokens and positions in the request's events, which
+//! the record follows: a published token (`Event::TextToken`) commits every position before
+//! it, a step that commits prompt positions and publishes no token states them
+//! (`Event::Commit`), and an admission states what its hit found (`Event::Scheduled`). The
+//! engine that continues the request is handed the record and maps the blocks the buffer pool
+//! keeps under its keys (the request's prefix and its previous life's private pages, which
+//! `CacheResume` names): it computes again only the positions below the record's that it
+//! finds no block for, and counts them (`uniserve_request_recomputed_tokens_total`). A record
+//! crosses the daemon's exec with its response (`uniserve.handoff.ChatStream.request`), and
+//! the next image's stream migrates from it as this one would have. The request's consumer reads one stream throughout
 //! ([`RequestEvents`]): the new engine continues after the last token it
 //! received and charges the request's whole usage, or continues the
 //! trajectory from the stored step, and the daemon's detokenizer,
@@ -66,7 +77,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
 use proto::request::{
-    CacheResume, DiffusionRequest, Event, GenerationRequest, Lend, MigrationCause, RejectionKind,
+    CacheResume, Event, GenerationRequest, Lend, MigrationCause, RejectionKind,
     Request, RequestId, Trajectory,
 };
 
@@ -161,19 +172,17 @@ impl Migrator {
         if let Request::Generation(generation) = &mut request {
             generation.hand_off = decode.is_some();
         }
-        let resumable = match &mut request {
-            Request::Generation(generation) => Resumable::Generation(generation.clone()),
-            Request::Diffusion(diffusion) => {
-                if diffusion.trajectory.id.is_none() {
-                    diffusion.trajectory.id = Some(trajectory_identity());
-                }
-                Resumable::Diffusion(diffusion.clone())
-            }
-        };
+        if let Request::Diffusion(diffusion) = &mut request
+            && diffusion.trajectory.id.is_none()
+        {
+            diffusion.trajectory.id = Some(trajectory_identity());
+        }
+        let record = request.clone();
         let (stream, scheduler) = self.hold.submit(request, scheduler).await?;
         let events = RequestEvents {
             stream,
-            request: Some(resumable),
+            request: Some(record),
+            num_computed_tokens: 0,
             hold: Some(Arc::clone(&self.hold)),
             decode,
             reroute: self.reroute.clone(),
@@ -206,84 +215,76 @@ fn trajectory_identity() -> NonZeroU64 {
 /// already kept as the request's facts.
 pub(crate) use crate::api::events::Next as Step;
 
-/// A request a migration submits again, as last submitted.
-enum Resumable {
-    /// A token request, with the tokens it generated before.
-    Generation(Box<GenerationRequest>),
-    /// A video request, naming the trajectory steps an engine stored.
-    Diffusion(Box<DiffusionRequest>),
-}
-
-impl Resumable {
-    /// Makes this request the continuation `migration` submits, and returns
-    /// it: a token request with the tokens it generated, its private pages
-    /// named by `provenance` (none for a request its engine did not admit)
-    /// unless an earlier migration named them already;
-    /// a video request naming the trajectory steps its engine stored and its
-    /// record of where they lie. `kept` is the state an epoch change keeps of
-    /// the requests in flight (`in_flight = keep`), which the request
-    /// continues with when the epoch that serves next computes other
-    /// numerics. The next migration continues from what this one submits.
-    fn resume(
-        &mut self,
-        migration: &Migration,
-        kept: Option<Kept>,
-        provenance: Option<CacheResume>,
-    ) -> Request {
-        let cause = migration.cause;
-        match self {
-            Self::Generation(request) => {
-                // A request that generated a token received its prompt's every score before it.
-                // One that generated none keeps asking for them: it may have left in the
-                // middle of its prefill, and `RequestEvents` passes on only the positions its
-                // consumer did not receive.
-                if !request.generated_token_ids.is_empty() {
-                    request.sampling.return_prompt_logprobs = false;
-                    request.sampling.n_prompt_logprobs = 0;
-                }
-                // A handoff's continuation imports what the prefill replica lent and hands
-                // nothing off again; a later migration finds no lend, which its import ended.
-                if cause == MigrationCause::Handoff {
-                    request.hand_off = false;
-                }
-                request.lend = migration.lend.clone();
-                if request.cache.resume.is_none() {
-                    request.cache.resume = provenance;
-                }
-                // It reads the state it reached and publishes later pages
-                // only to its private continuation: they are neither epoch's.
-                if let Some(seeds) = kept.and_then(|kept| kept.prefix_seeds) {
-                    request.cache.state_seeds = seeds;
-                    request.cache.write = false;
-                }
-                tracing::info!(
-                    ?cause,
-                    generated = request.generated_token_ids.len(),
-                    "a request migrated to the engine that serves next"
-                );
-                Request::Generation(request.clone())
+/// Makes `record`, a request's record, the continuation `migration` submits, and returns it: a
+/// token request with the tokens it committed and the position its contexts reached
+/// (`num_computed_tokens`), its previous life's private pages named by `provenance` (none for a
+/// request its engine did not admit) unless an earlier migration named them already; a video
+/// request naming the trajectory steps its engine stored and its record of where they lie.
+/// `kept` is the state an epoch change keeps of the requests in flight (`in_flight = keep`),
+/// which the request continues with when the epoch that serves next computes other numerics.
+/// The next migration continues from what this one submits.
+fn continuation(
+    record: &mut Request,
+    migration: &Migration,
+    kept: Option<Kept>,
+    provenance: Option<CacheResume>,
+    num_computed_tokens: u32,
+) -> Request {
+    let cause = migration.cause;
+    match record {
+        Request::Generation(request) => {
+            // A request that generated a token received its prompt's every score before it.
+            // One that generated none keeps asking for them: it may have left in the
+            // middle of its prefill, and `RequestEvents` passes on only the positions its
+            // consumer did not receive.
+            if !request.generated_token_ids.is_empty() {
+                request.sampling.return_prompt_logprobs = false;
+                request.sampling.n_prompt_logprobs = 0;
             }
-            Self::Diffusion(request) => {
-                if let Some(stored) = &migration.stored {
-                    stored.name_in(&mut request.trajectory, kept);
-                }
-                tracing::info!(
-                    ?cause,
-                    denoised_steps = request.trajectory.denoised_steps,
-                    stored = migration.stored.is_some(),
-                    "a video request migrated to the engine that serves next"
-                );
-                Request::Diffusion(request.clone())
+            // A handoff's continuation imports what the prefill replica lent and hands
+            // nothing off again; a later migration finds no lend, which its import ended.
+            if cause == MigrationCause::Handoff {
+                request.hand_off = false;
             }
+            request.lend = migration.lend.clone();
+            reach(request, provenance, num_computed_tokens);
+            // It reads the state it reached and publishes later pages
+            // only to its private continuation: they are neither epoch's.
+            if let Some(seeds) = kept.and_then(|kept| kept.prefix_seeds) {
+                request.cache.state_seeds = seeds;
+                request.cache.write = false;
+            }
+            tracing::info!(
+                ?cause,
+                generated = request.generated_token_ids.len(),
+                num_computed_tokens,
+                "a request migrated to the engine that serves next"
+            );
+        }
+        Request::Diffusion(request) => {
+            if let Some(stored) = &migration.stored {
+                stored.name_in(&mut request.trajectory, kept);
+            }
+            tracing::info!(
+                ?cause,
+                denoised_steps = request.trajectory.denoised_steps,
+                stored = migration.stored.is_some(),
+                "a video request migrated to the engine that serves next"
+            );
         }
     }
+    record.clone()
+}
 
-    /// The request as last submitted.
-    fn request(&self) -> Request {
-        match self {
-            Self::Generation(generation) => Request::Generation(generation.clone()),
-            Self::Diffusion(diffusion) => Request::Diffusion(diffusion.clone()),
-        }
+/// States in a token request's record the private pages its previous life computed, by
+/// `provenance` unless an earlier life named them already, and the position its contexts
+/// reached, `num_computed_tokens`, which never goes back.
+fn reach(request: &mut GenerationRequest, provenance: Option<CacheResume>, num_computed_tokens: u32) {
+    if request.cache.resume.is_none() {
+        request.cache.resume = provenance;
+    }
+    if let Some(resume) = &mut request.cache.resume {
+        resume.num_computed_tokens = resume.num_computed_tokens.max(num_computed_tokens);
     }
 }
 
@@ -362,10 +363,15 @@ enum Pending {
 pub struct RequestEvents {
     /// The events of the engine that serves the request now.
     stream: EventStream,
-    /// The request as last submitted, with the tokens it generated before
-    /// or the trajectory steps an engine stored; `None` for a request that
-    /// does not resume, and once the request ended or was cancelled.
-    request: Option<Resumable>,
+    /// The request's record: the request as last submitted, with the tokens it committed or the
+    /// trajectory steps an engine stored; `None` for a request that does not resume, and once
+    /// the request ended or was cancelled.
+    request: Option<Request>,
+    /// The positions the request's contexts reached, as its engines stated them: every position
+    /// before its last committed token, the prompt positions a step committed, what an
+    /// admission's hit found. The record states it (`CacheResume::num_computed_tokens`) once
+    /// the request migrates or crosses an exec.
+    num_computed_tokens: u32,
     /// The hold the request migrates through; `None` for a request this
     /// process took over, which the engine that serves it admitted.
     hold: Option<Arc<RequestHold>>,
@@ -407,20 +413,34 @@ pub struct RequestEvents {
     open: bool,
 }
 
-impl RequestEvents {
-    /// The events of a request this process takes over from another: the
-    /// engine's stream `stream`, which goes on after the position the
-    /// previous consumer reached, and no hold, because the request is already
-    /// admitted and migrated by the engine itself.
-    pub(crate) fn taken_over(stream: EventStream, consumed: u64) -> Self {
-        Self {
+impl Migrator {
+    /// The events of a request this process takes over from the image before its exec: the
+    /// engine's stream `stream`, which goes on after the `consumed` events the previous
+    /// consumer reached, with the request's `record` that image held. A request with its
+    /// record migrates through this migrator's hold as one submitted here does; one without it
+    /// (an image that handed none over) ends with its engine.
+    pub(crate) fn take_over(
+        &self,
+        stream: EventStream,
+        consumed: u64,
+        record: Option<Request>,
+    ) -> RequestEvents {
+        let num_computed_tokens = match &record {
+            Some(Request::Generation(request)) => request
+                .cache
+                .resume
+                .map_or(0, |resume| resume.num_computed_tokens),
+            Some(Request::Diffusion(_)) | None => 0,
+        };
+        RequestEvents {
             stream,
-            request: None,
-            hold: None,
+            hold: record.as_ref().map(|_| Arc::clone(&self.hold)),
+            request: record,
+            num_computed_tokens,
             decode: None,
-            reroute: None,
+            reroute: self.reroute.clone(),
             rerouted: 0,
-            max_migrations: 0,
+            max_migrations: self.max_migrations,
             counted: 0,
             pending: None,
             resumed: consumed > 0,
@@ -431,7 +451,9 @@ impl RequestEvents {
             open: true,
         }
     }
+}
 
+impl RequestEvents {
     /// Receives the next event, carrying out any migration on the way;
     /// `None` once the request ended.
     async fn next_event(&mut self) -> Option<Event> {
@@ -478,6 +500,13 @@ impl RequestEvents {
                 self.pending = Some(Pending::Reroute(message));
                 None
             }
+            // The record's alone: its consumer reads tokens and scores.
+            Event::Commit {
+                num_computed_tokens,
+            } => {
+                self.reach(num_computed_tokens);
+                None
+            }
             event => self.unrepeated(event),
         }
     }
@@ -514,7 +543,7 @@ impl RequestEvents {
         ) else {
             return Err(refused());
         };
-        let mut submitted = request.request();
+        let mut submitted = request.clone();
         let target = loop {
             tokio::time::sleep(REROUTE_WAIT * 2u32.pow(self.rerouted.min(16))).await;
             self.rerouted += 1;
@@ -530,7 +559,7 @@ impl RequestEvents {
                 generation.hand_off = target.decode.is_some();
             }
         }
-        if let (Some(Resumable::Generation(kept)), Request::Generation(generation)) =
+        if let (Some(Request::Generation(kept)), Request::Generation(generation)) =
             (&mut self.request, &submitted)
         {
             kept.hand_off = generation.hand_off;
@@ -595,7 +624,10 @@ impl RequestEvents {
     /// and finishes on a terminal event.
     fn observe(&mut self, event: &Event) {
         match event {
-            Event::Scheduled { .. } => self.scheduled = true,
+            Event::Scheduled { cached_tokens, .. } => {
+                self.scheduled = true;
+                self.reach(u32::try_from(*cached_tokens).unwrap_or(u32::MAX));
+            }
             Event::PromptLogprobs { positions } => self.prompt_positions += positions.len(),
             Event::TextToken { id, .. } => self.keep(&[*id]),
             event if event.is_terminal() => self.finish(),
@@ -612,9 +644,19 @@ impl RequestEvents {
                 "a migrated request generates on the engine that serves it"
             );
         }
-        if let Some(Resumable::Generation(request)) = &mut self.request {
+        if let Some(Request::Generation(request)) = &mut self.request {
             request.generated_token_ids.extend_from_slice(ids);
+            // A committed token's every position before it is computed.
+            let context = request.prompt_token_ids.len() + request.generated_token_ids.len();
+            let position = u32::try_from(context.saturating_sub(1)).unwrap_or(u32::MAX);
+            self.num_computed_tokens = self.num_computed_tokens.max(position);
         }
+    }
+
+    /// Keeps that the request's contexts reached `position`: positions never go back, since
+    /// the record states only what an engine committed.
+    fn reach(&mut self, position: u32) {
+        self.num_computed_tokens = self.num_computed_tokens.max(position);
     }
 
     /// Closes generation after the tokens received, as
@@ -691,7 +733,13 @@ impl RequestEvents {
             .ready(previous_epoch)
             .await
             .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
-        let continuation = request.resume(&migration, kept, self.stream.cache_resume());
+        let continuation = continuation(
+            request,
+            &migration,
+            kept,
+            self.stream.cache_resume(),
+            self.num_computed_tokens,
+        );
         // The continuation of a drain or a loss names no scheduler: the next engine's are of
         // another epoch, not the ones the routing program chose among, and its least loaded
         // takes it. A handoff's continuation goes to the decode scheduler its route named.
@@ -775,8 +823,8 @@ impl Events for RequestEvents {
 
     fn progress(&self) -> (u64, u64) {
         let tokens = match &self.request {
-            Some(Resumable::Generation(generation)) => generation.generated_token_ids.len() as u64,
-            Some(Resumable::Diffusion(_)) | None => 0,
+            Some(Request::Generation(generation)) => generation.generated_token_ids.len() as u64,
+            Some(Request::Diffusion(_)) | None => 0,
         };
         (self.stream.consumed(), tokens)
     }
@@ -785,11 +833,14 @@ impl Events for RequestEvents {
         self.stream.acknowledgement()
     }
 
-    fn submitted(&self) -> Option<Vec<u8>> {
-        // The record is the request interface's own message, the one the
-        // handoff schema names (`uniserve.request.Request`).
-        let request = self.request.as_ref()?.request();
-        Some(prost::Message::encode_to_vec(&request.to_wire()))
+    fn record(&self) -> Option<Vec<u8>> {
+        // The record is the request interface's own message, the one the handoff schema names
+        // (`uniserve.request.Request`), stating the private pages and the position reached.
+        let mut record = self.request.clone()?;
+        if let Request::Generation(request) = &mut record {
+            reach(request, self.stream.cache_resume(), self.num_computed_tokens);
+        }
+        Some(prost::Message::encode_to_vec(&record.to_wire()))
     }
 }
 
@@ -798,7 +849,9 @@ mod tests {
     use std::time::Duration;
 
     use proto::handoff::TextDecode;
-    use proto::request::{DiffusionSamplingParams, PositionLogprobs, SamplingParams, TokenLogprob};
+    use proto::request::{
+        DiffusionRequest, DiffusionSamplingParams, PositionLogprobs, SamplingParams, TokenLogprob,
+    };
 
     use super::*;
     use crate::api::output::text::{DecodeStream, DecodedTextEvent};
@@ -1336,18 +1389,136 @@ mod tests {
         assert_eq!(next, named);
     }
 
-    /// A request this process took over, which the engine that serves it
-    /// admitted, fails when its engine ends it as migratable: it does not
-    /// migrate from here.
+    /// A request this process took over without its record, which the engine that serves it
+    /// admitted, fails when its engine ends it as migratable: nothing here continues it.
     #[tokio::test]
-    async fn a_request_that_does_not_migrate_fails_on_a_migratable_end() {
+    async fn a_request_taken_over_without_its_record_fails_on_a_migratable_end() {
         let (client, _engine) = scripted_client(1, |arrival| match arrival {
             Arrival::TakenOver(RequestId(5)) => vec![migratable(MigrationCause::Drain, 0, &[])],
             Arrival::TakenOver(_) | Arrival::Submitted(_) => Vec::new(),
         });
         let stream = client.take_over(RequestId(5), 0, None).unwrap();
-        let mut events = RequestEvents::taken_over(stream, 0);
+        let migrator = Migrator::new(Arc::new(RequestHold::new()), 0, None);
+        let mut events = migrator.take_over(stream, 0, None);
         assert!(matches!(events.recv().await, Some(Event::Error { .. })));
+    }
+
+    /// The record of a request names its tokens, its seed and the position its contexts
+    /// reached as its engine stated them: prompt positions a step committed without a token,
+    /// then every position before each committed token. An engine lost after two tokens leaves
+    /// the record whole, and the engine that serves next is handed it: the prompt and both
+    /// tokens, the seed the request entered with, the previous life's pages and the position
+    /// before its last token. A step's commit is the record's alone: the consumer reads the
+    /// scheduling and the tokens.
+    #[tokio::test]
+    async fn a_lost_engines_request_continues_from_its_record() {
+        let token = |letter: u8| Event::TextToken {
+            id: u32::from(letter),
+            logprob: None,
+        };
+        let hold = Arc::new(RequestHold::new());
+        let (first, _) = scripted_client(1, move |_| {
+            vec![
+                scheduling(),
+                Event::Commit {
+                    num_computed_tokens: 2,
+                },
+                token(b'a'),
+                token(b'b'),
+                migratable(MigrationCause::Loss, 0, &[]),
+            ]
+        });
+        hold.serve(Arc::new(first));
+        let mut seeded = request(4);
+        seeded.sampling.seed = Some(17);
+        let migrator = Migrator::new(Arc::clone(&hold), 1, None);
+        let (mut events, _) = migrator
+            .submit(Request::Generation(Box::new(seeded)), None, None)
+            .await
+            .unwrap();
+        let (next, next_engine) =
+            scripted_client(2, move |_| vec![token(b'c'), token(b'd'), finished(4)]);
+        hold.serve(Arc::new(next));
+
+        let mut read = Vec::new();
+        while let Some(event) = events.recv().await {
+            let terminal = event.is_terminal();
+            read.push(event);
+            if terminal {
+                break;
+            }
+        }
+        assert!(
+            !read.iter().any(|event| matches!(event, Event::Commit { .. })),
+            "{read:?}"
+        );
+        let tokens: Vec<u32> = read
+            .iter()
+            .filter_map(|event| match event {
+                Event::TextToken { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tokens, b"abcd".map(u32::from));
+
+        let continued = submitted(&next_engine);
+        assert_eq!(continued.prompt_token_ids, [1, 2, 3, 4]);
+        assert_eq!(continued.generated_token_ids, b"ab".map(u32::from));
+        assert_eq!(continued.sampling.seed, Some(17));
+        let resume = continued.cache.resume.expect("the record names its pages");
+        assert_eq!(resume.epoch, 1);
+        // Four prompt tokens and two committed tokens: every position but the last token's.
+        assert_eq!(resume.num_computed_tokens, 5);
+    }
+
+    /// A request taken over with the record the image before an exec held migrates from it
+    /// when its engine ends it, as a request submitted here does: the engine that serves next
+    /// is handed the record's tokens and those committed since, the pages its first life named
+    /// and the position reached.
+    #[tokio::test]
+    async fn a_request_taken_over_with_its_record_migrates_from_it() {
+        let (client, _engine) = scripted_client(1, |arrival| match arrival {
+            Arrival::TakenOver(RequestId(5)) => vec![
+                Event::TextToken {
+                    id: u32::from(b'y'),
+                    logprob: None,
+                },
+                migratable(MigrationCause::Drain, 0, &[]),
+            ],
+            Arrival::TakenOver(_) | Arrival::Submitted(_) => Vec::new(),
+        });
+        let stream = client.take_over(RequestId(5), 1, None).unwrap();
+        let mut record = request(8);
+        record.generated_token_ids = vec![u32::from(b'x')];
+        record.cache.resume = Some(CacheResume {
+            epoch: 1,
+            request_id: 5,
+            num_computed_tokens: 4,
+        });
+        let hold = Arc::new(RequestHold::new());
+        let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+        let mut events = migrator.take_over(stream, 1, Some(Request::Generation(Box::new(record))));
+        let (next, next_engine) = scripted_client(2, |_| vec![finished(2)]);
+        hold.serve(Arc::new(next));
+
+        loop {
+            match events.recv().await {
+                Some(Event::Finished { .. }) => break,
+                Some(event) if event.is_terminal() => panic!("{event:?}"),
+                Some(_) => {}
+                None => panic!("the request ended without a finish"),
+            }
+        }
+        let continued = submitted(&next_engine);
+        assert_eq!(continued.generated_token_ids, b"xy".map(u32::from));
+        assert_eq!(
+            continued.cache.resume,
+            Some(CacheResume {
+                epoch: 1,
+                request_id: 5,
+                num_computed_tokens: 5,
+            })
+        );
     }
 
     /// The lend a prefill replica's engine states at a handoff.

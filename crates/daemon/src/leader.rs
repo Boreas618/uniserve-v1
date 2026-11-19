@@ -1466,20 +1466,24 @@ impl Leader {
     /// consumed it, going on after the position it reached:
     /// the request keeps generating in the engine that serves it,
     /// and is neither cancelled nor submitted again. Both kinds of response
-    /// in a handoff call it, with the replica and identity their state carries
-    /// and where its stop-string acknowledgements stand
-    /// (`EngineClient::take_over`).
+    /// in a handoff call it, with the replica and identity their state carries,
+    /// where its stop-string acknowledgements stand
+    /// (`EngineClient::take_over`) and the request's `record`
+    /// (`uniserve.request.Request`; empty when the previous image handed none
+    /// over), from which the request migrates when its engine ends it.
     ///
     /// # Errors
     ///
     /// Fails when the state names no replica or no engine identity, that
-    /// replica serves no requests, or the engine refuses the takeover.
+    /// replica serves no requests, the record does not read, or the engine
+    /// refuses the takeover.
     pub(crate) fn take_over_request(
         &self,
         engine_replica: u32,
         engine_request_id: &str,
         consumed: u64,
         acknowledgement: Option<&proto::handoff::Acknowledgement>,
+        record: &[u8],
     ) -> anyhow::Result<RequestEvents> {
         let replica = self
             .replicas()
@@ -1495,8 +1499,15 @@ impl Leader {
                 .parse()
                 .context("the engine identity of the response's handoff")?,
         );
+        let record = (!record.is_empty())
+            .then(|| {
+                let message: wire::Request = prost::Message::decode(record)
+                    .context("the record of the response's handoff")?;
+                Request::from_wire(message).context("the record of the response's handoff")
+            })
+            .transpose()?;
         let stream = client.take_over(id, consumed, acknowledgement)?;
-        Ok(RequestEvents::taken_over(stream, consumed))
+        Ok(replica.migrator.take_over(stream, consumed, record))
     }
 
     /// Fetches, probes and prepares a video request's media, presents its

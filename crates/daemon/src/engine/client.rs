@@ -1344,6 +1344,7 @@ impl EventStream {
         self.engine.map(|engine| proto::request::CacheResume {
             epoch: self.epoch(),
             request_id: engine.0,
+            num_computed_tokens: 0,
         })
     }
 

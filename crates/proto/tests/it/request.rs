@@ -75,6 +75,7 @@ fn generation() -> GenerationRequest {
             resume: Some(proto::request::CacheResume {
                 epoch: 3,
                 request_id: 5,
+                num_computed_tokens: 9,
             }),
         },
         include_stop_token: true,

@@ -264,6 +264,23 @@ impl Scheduler {
             return;
         }
 
+        // A chunk that samples nothing states the position it committed, which the daemon keeps
+        // in the request's record: the cache position of its last token, plus one. A chunk that
+        // samples states its position by its token.
+        if call.tokens.is_empty()
+            && let Some(&last) = token_span(batch, row)
+                .last()
+                .and_then(|token| batch.columns.rows.cache_positions.get(token))
+            && let Ok(position) = u32::try_from(last)
+        {
+            self.send(
+                id,
+                Event::Commit {
+                    num_computed_tokens: position.saturating_add(1),
+                },
+            );
+        }
+
         if !call.tokens.is_empty() {
             let eos = self.eos_on(batch.group);
             self.append_tokens(id, &call.tokens, &call, &eos);
@@ -1787,6 +1804,36 @@ mod tests {
         assert!(bench.scheduler.requests.is_empty());
         assert!(bench.scheduler.running.is_empty());
         assert_eq!(bench.stamps(), [(A, detach(OWNER_A))]);
+    }
+
+    /// A prompt chunk that samples nothing states the position it committed, which the daemon
+    /// keeps in the request's record; the chunk that samples states its position by its token.
+    #[test]
+    fn a_prompt_chunk_that_samples_nothing_states_its_committed_position() {
+        let (mut bench, outputs) = scheduler();
+        running(&mut bench, &[Phase::Prefill, Phase::Decode]);
+        bench
+            .scheduler
+            .requests
+            .get_mut(&ID)
+            .unwrap()
+            .num_computed_tokens = 0;
+
+        schedule(&mut bench, Phase::Prefill, 1, 2);
+        apply(&mut bench, batch(Phase::Prefill, 0, 2), output(&[]));
+        assert!(matches!(
+            events(&outputs)[..],
+            [Event::Commit {
+                num_computed_tokens: 2
+            }]
+        ));
+
+        schedule(&mut bench, Phase::Prefill, 1, 1);
+        apply(&mut bench, batch(Phase::Prefill, 2, 1), output(&[7]));
+        assert!(matches!(
+            events(&outputs)[..],
+            [Event::TextToken { id: 7, .. }]
+        ));
     }
 
     /// A request that finished keeps what it holds while a call of it is in flight; that call's

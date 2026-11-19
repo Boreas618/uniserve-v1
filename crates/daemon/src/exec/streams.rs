@@ -181,6 +181,7 @@ fn take_over(
                 &chat.engine_request_id,
                 chat.consumed_events,
                 chat.acknowledgement.as_ref(),
+                &chat.request,
             )?;
             let started = crate::api::output::started_instant(
                 chat.assembly
@@ -204,6 +205,7 @@ fn take_over(
                 &chat.engine_request_id,
                 chat.consumed_events,
                 chat.acknowledgement.as_ref(),
+                &chat.request,
             )?;
             let started = crate::api::output::started_instant(
                 chat.assembly

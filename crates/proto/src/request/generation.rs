@@ -386,11 +386,19 @@ pub enum GenerationResourceError {
     },
 }
 
-/// Scheduler-relevant prefix-cache behavior resolved during compilation.
+/// The private pages of a continuation's previous life, by the epoch and the engine's identity
+/// of the request there, and the position its contexts reached: what the request's record states
+/// (`specs/design.md` §2.2, §6.4). The engine that continues the request maps the blocks it
+/// finds by key and computes again only the positions below `num_computed_tokens` it finds none
+/// for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CacheResume {
     pub epoch: u64,
     pub request_id: u64,
+    /// The positions the request's contexts reached before it left: zero when its record states
+    /// none.
+    #[serde(default)]
+    pub num_computed_tokens: u32,
 }
 
 /// Scheduler-relevant prefix-cache behavior resolved during compilation.

@@ -178,7 +178,7 @@ impl ResponseSink for ChatStreamEmitter {
         let usage_owed = output.response().include_usage && !ChatStreamEmitter::done(self);
 
         Some(Application::ChatStream(handoff::ChatStream {
-            request: events.submitted().unwrap_or_default(),
+            request: events.record().unwrap_or_default(),
             lowering: Some(output.lowering()),
             decode: Some(output.decode_state()),
             processor: Some(processor),
@@ -252,7 +252,7 @@ impl ResponseSink for ChatBodySink {
         let (consumed_events, consumed_tokens) = events.progress();
 
         Some(Application::ChatResponse(handoff::ChatResponse {
-            request: events.submitted().unwrap_or_default(),
+            request: events.record().unwrap_or_default(),
             lowering: Some(output.lowering()),
             decode: Some(output.decode_state()),
             processor: Some(processor),
