@@ -735,25 +735,31 @@ Stamp ==
     /\ UNCHANGED <<p, sq, cq, h>>
 
 (***************************************************************************)
-(* The other queue pair of the region, a bounded number of times: it       *)
-(* caches a block (pinned by it or not), pins, unpins or evicts one, takes *)
-(* a free unit for a private block and gives one back, and evicts a host   *)
-(* copy.                                                                   *)
+(* The other queue pair of the region: a bounded number of times it caches *)
+(* a block (pinned by it or not), pins or evicts one, takes a free unit    *)
+(* for a private block, or evicts a host copy; and it gives back what it   *)
+(* holds, an unpin or a private unit returned, at any time, each give-back *)
+(* matching what it took, so that its steps are finitely many.             *)
 (***************************************************************************)
 EnvStep(pp) == /\ h.env < MaxOther
                /\ p' = pp
                /\ h' = [h EXCEPT !.env = @ + 1]
                /\ UNCHANGED <<s, x, sq, cq>>
+\* A give-back is a change at the pool by the other queue pair, counted as one in `env`
+\* (S3 reads it), and outside the bound: each matches a pin or a unit it took.
+GiveStep(pp) == /\ p' = pp
+                /\ h' = [h EXCEPT !.env = @ + 1]
+                /\ UNCHANGED <<s, x, sq, cq>>
 
 OtherCache == \E k \in Keys, pin \in BOOLEAN :
     /\ k \notin p.cached /\ p.free > 0
     /\ EnvStep([p EXCEPT !.cached = @ \cup {k}, !.free = @ - 1,
                          !.pins[k] = IF pin THEN {Other} ELSE {}])
 OtherPin == \E k \in p.cached : Other \notin p.pins[k] /\ EnvStep([p EXCEPT !.pins[k] = @ \cup {Other}])
-OtherUnpin == \E k \in p.cached : Other \in p.pins[k] /\ EnvStep([p EXCEPT !.pins[k] = @ \ {Other}])
+OtherUnpin == \E k \in p.cached : Other \in p.pins[k] /\ GiveStep([p EXCEPT !.pins[k] = @ \ {Other}])
 OtherEvict == \E k \in Evictable(p) : EnvStep([p EXCEPT !.cached = @ \ {k}, !.free = @ + 1])
 OtherTake == p.free > 0 /\ EnvStep([p EXCEPT !.free = @ - 1, !.otherPriv = @ + 1])
-OtherGive == p.otherPriv > 0 /\ EnvStep([p EXCEPT !.free = @ + 1, !.otherPriv = @ - 1])
+OtherGive == p.otherPriv > 0 /\ GiveStep([p EXCEPT !.free = @ + 1, !.otherPriv = @ - 1])
 HostEvict == \E k \in p.hcached : EnvStep([p EXCEPT !.hcached = @ \ {k}, !.hfree = @ + 1])
 
 Environment == OtherCache \/ OtherPin \/ OtherUnpin \/ OtherEvict \/ OtherTake \/ OtherGive \/ HostEvict
@@ -762,9 +768,11 @@ Next == Step \/ PoolTake \/ PoolDue \/ Finish \/ Stamp \/ Environment
 
 Spec == Init /\ [][Next]_vars
 
-\* Every neighbour of the scheduler and the scheduler's own loop go on; the other queue pair has
-\* no fairness and acts a bounded number of times.
+\* Every neighbour of the scheduler and the scheduler's own loop go on, and the other queue
+\* pair gives back in the end what it holds (its own requests end, S6 of its scheduler); its
+\* other steps have no fairness and are bounded in number.
 FairSpec == Spec /\ WF_vars(Step) /\ WF_vars(PoolTake) /\ WF_vars(PoolDue)
                  /\ WF_vars(Finish) /\ WF_vars(Stamp)
+                 /\ WF_vars(OtherUnpin) /\ WF_vars(OtherGive)
 
 =============================================================================
