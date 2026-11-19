@@ -19,8 +19,8 @@ use storage::protocol::{Key, Segment};
 use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId, Stamps, Tier};
 
 use super::trace::{
-    BORROW, CLOCK, CLOSE, COMPLETED, COMPLETION, DONE, ENDED, GIVE_BACK, GRANT, HOLD, IMAGE, Input, OPEN,
-    PUBLISH, RELEASE_BORROWS, RELEASE_HOLDS, REQUEST, ROLL_BACK, START, TICK, Task, WITHDRAW,
+    BORROW, CLOCK, CLOSE, COMPLETED, COMPLETION, DONE, ENDED, GIVE_BACK, GRANT, HOLD, IMAGE, Input,
+    OPEN, PUBLISH, RELEASE_BORROWS, RELEASE_HOLDS, REQUEST, ROLL_BACK, START, TICK, Task, WITHDRAW,
 };
 use super::{Block, BufferPool, ClientId, Copy, Deferred, Held, Memories, QueueId, Target};
 
