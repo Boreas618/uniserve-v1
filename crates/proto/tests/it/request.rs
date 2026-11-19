@@ -250,10 +250,6 @@ fn events_come_back_from_their_messages_unchanged() {
                 stored: 2,
             }),
         },
-        Event::Rejected {
-            kind: RejectionKind::Role,
-            message: "a decode replica computes no prompt".to_owned(),
-        },
     ];
     for event in events {
         let (message, media) = event.to_wire(RequestId(8));
@@ -333,11 +329,6 @@ fn step_values_come_back_from_their_command() {
             topic: "kv".to_owned(),
             buffer_steps: NonZeroUsize::new(64).unwrap(),
         },
-        roles: vec![
-            proto::config::Role::Prefill,
-            proto::config::Role::Mixed,
-            proto::config::Role::Decode,
-        ],
     };
     let unstated = Tuning {
         revision: 1,
@@ -354,7 +345,6 @@ fn step_values_come_back_from_their_command() {
         compare_timeout: Duration::from_secs(300),
         nvtx_ranges: false,
         kv_events: Default::default(),
-        roles: Vec::new(),
     };
     let mut no_depth = stated.command(3);
     no_depth.queue_depths.insert("model".to_owned(), 0);

@@ -528,7 +528,6 @@ impl Event {
                 kind: match kind {
                     RejectionKind::Invalid => wire::RejectionKind::Invalid,
                     RejectionKind::Overloaded => wire::RejectionKind::Overloaded,
-                    RejectionKind::Role => wire::RejectionKind::Role,
                 } as i32,
                 message: message.clone(),
             }),
@@ -636,7 +635,6 @@ impl Event {
                 kind: match known::<wire::RejectionKind>(rejected.kind, "rejection kind")? {
                     wire::RejectionKind::Invalid => RejectionKind::Invalid,
                     wire::RejectionKind::Overloaded => RejectionKind::Overloaded,
-                    wire::RejectionKind::Role => RejectionKind::Role,
                 },
                 message: rejected.message,
             },
@@ -656,26 +654,6 @@ impl Event {
             },
         };
         Ok((request, event))
-    }
-}
-
-impl From<crate::config::Role> for wire::Role {
-    fn from(role: crate::config::Role) -> Self {
-        match role {
-            crate::config::Role::Mixed => Self::Mixed,
-            crate::config::Role::Prefill => Self::Prefill,
-            crate::config::Role::Decode => Self::Decode,
-        }
-    }
-}
-
-impl From<wire::Role> for crate::config::Role {
-    fn from(role: wire::Role) -> Self {
-        match role {
-            wire::Role::Mixed => Self::Mixed,
-            wire::Role::Prefill => Self::Prefill,
-            wire::Role::Decode => Self::Decode,
-        }
     }
 }
 

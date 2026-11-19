@@ -950,8 +950,8 @@ mod tests {
             group("ranks = [\"/cuda:0\"]"),
             // Copies that do not divide the ranks.
             group("ranks = [\"cuda:0-2\"]\ncopies = 2"),
-            // The roles of a group name what it holds; the role a replica serves is the
-            // deployment's `replicas.<id>.role`.
+            // The roles of a group name what it holds; which requests a replica computes is the
+            // deployment's schedule's.
             group("role = \"prefill\"\nranks = [\"cuda:0\"]"),
             // A block whose degrees do not match its ranks.
             group("ranks = [\"cuda:0-1\"]\n[worker_groups.blocks.model]\ntensor_parallel_size = 4"),

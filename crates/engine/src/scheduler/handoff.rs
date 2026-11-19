@@ -1,72 +1,33 @@
-//! Replicas and their roles, and the handoff of a request between two of them
-//! (`specs/kv-cache.md` §2.1, §4.2).
+//! The handoff of a request between two replicas (`specs/kv-cache.md` §2.1, §4.2).
 //!
-//! Every scheduler is a replica of the deployment, built to serve both phases; its role
-//! (`replicas.<id>.role`, the step values' [`Tuning::role`]) decides which requests it takes
-//! from the next submission on, and nothing else: a request it took serves to its end.
+//! Every scheduler is a replica of the deployment, built to serve both phases: which replica
+//! computes a request's prompt and which generates its tokens is the deployment's schedule's
+//! decision on the leader's request path, which names both in the request's route.
 //!
-//! - **Role.** A mixed replica takes every request. A prefill replica takes a request that
-//!   hands off ([`GenerationRequest::hand_off`]), a decode replica a continuation: one that
-//!   imports what a prefill replica lent ([`GenerationRequest::lend`]), or one another migration
-//!   moved with the tokens it generated; a request of any other kind is rejected with
-//!   [`RejectionKind::Role`], which the leader routes again.
-//! - **The prefill side.** A request that hands off runs as any other until its prompt is
-//!   computed and its first token sampled. Once no call of it is in flight it lends its owner's
+//! - **The prefill side.** A request that hands off ([`proto::request::GenerationRequest::hand_off`]) runs as any
+//!   other until its prompt is computed and its first token sampled. Once no call of it is in
+//!   flight it lends its owner's
 //!   blocks (`Lend`), which the workers stamp as they stamp a `Detach`, and once the lend took
 //!   effect it ends as migratable with the lend ([`MigrationCause::Handoff`]): the leader submits
 //!   its continuation to the replica its route names for its tokens. The lend releases the owner
 //!   when that replica's import returns it or its lease passes. A request that holds no blocks
 //!   ends with no lend, and its continuation computes its prompt again.
-//! - **The decode side.** A request that imports asks the deployment's KV program, through the
+//! - **The decode side.** A request that imports ([`proto::request::GenerationRequest::lend`]) asks the
+//!   deployment's KV program, through the
 //!   engine's Storage Server, how its full pages arrive ([`Path`]), stating what this replica's
 //!   tiers hold of them by its view of the cache ([`Output::Handoff`]), and its admission imports
 //!   the pages as the path calls for. Which pages those are, and what the import asks of the
 //!   buffer pool, are the KV decisions' (`kv/handoff.rs`).
 
-use proto::request::{
-    Event, GenerationRequest, Lend, MigrationCause, RejectionKind, Request as Input, RequestId,
-};
+use proto::request::{Event, Lend, MigrationCause, RequestId};
 use scheduling::kv::{Path, Tier};
-use scheduling::routing::Role;
 use storage::runtime::{self, Lender, OwnerId};
 
 use super::kv::{self, Step};
 use super::request::RequestStatus;
 use super::{Output, Scheduler};
 
-/// The reason a replica's role refuses a request, by what the request needs: a prefill replica
-/// takes the requests that hand off, a decode replica the continuations, of a handoff (they name
-/// a lend) or of another migration (they carry the tokens generated before).
-fn refusal(role: Role, request: &GenerationRequest) -> Option<&'static str> {
-    let continues = request.lend.is_some() || !request.generated_token_ids.is_empty();
-    match role {
-        Role::Mixed => None,
-        Role::Prefill if request.hand_off => None,
-        Role::Decode if !request.hand_off && continues => None,
-        Role::Prefill => Some("a prefill replica computes prompts for other replicas alone"),
-        Role::Decode => {
-            Some("a decode replica continues requests whose prompts other replicas computed")
-        }
-    }
-}
-
 impl Scheduler {
-    /// The role this scheduler serves under at this step.
-    pub(super) fn role(&self) -> Role {
-        self.tuning.load().role(self.index as usize)
-    }
-
-    /// Whether this scheduler's role takes `input`: `Err` with the rejection to answer it with.
-    pub(super) fn takes(&self, input: &Input) -> Result<(), (RejectionKind, String)> {
-        let Input::Generation(request) = input else {
-            return Ok(());
-        };
-        match refusal(self.role(), request) {
-            None => Ok(()),
-            Some(reason) => Err((RejectionKind::Role, reason.to_owned())),
-        }
-    }
-
     /// Whether running request `id` lends its KV now: it hands off, its prompt is computed and a
     /// token sampled after it, it has not ended, and no call of it is in flight.
     pub(super) fn hands_off(&self, id: RequestId) -> bool {

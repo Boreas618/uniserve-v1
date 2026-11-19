@@ -227,12 +227,6 @@ impl Controllers {
         Arc::clone(&self.current.borrow())
     }
 
-    /// Where a submitter beside the controllers hands its options to the node's apply (the
-    /// Dynamo sidecar's planner, `crate::sidecar`).
-    pub(crate) fn outputs(&self) -> mpsc::UnboundedSender<Output> {
-        self.outputs.clone()
-    }
-
     /// Makes `current` the deployment the controllers read from their next call on, and starts
     /// the controllers its module registers: the module is loaded again when what it is built
     /// from changed, and then its controllers start anew; otherwise they go on.

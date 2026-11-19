@@ -1,11 +1,12 @@
-"""Requests are served by the data-parallel replica the policy routes them to.
+"""Requests are served by the data-parallel replica the schedule routes them to.
 
 Qwen3 is served by two data-parallel schedulers whose ranks share their
 experts (``data_parallel_size = 2`` with expert parallelism): one main
 process, one scheduler per replica, each on its own GPU. The leader routes
-each request and names the scheduler that serves it; with no routing program
-its own rule names the replica with the fewest requests in flight, equally
-loaded replicas in turn (``docs/configuration.md``, Replicas;
+each request by the deployment's schedule and names the scheduler that serves
+it; the built-in schedule ``arrival`` names the replica with the fewest
+requests in flight, equally loaded replicas in turn
+(``docs/configuration.md``, Replicas;
 ``docs/architecture.md``, The request interface). Each replica's scheduler
 reports its admissions under its own ``scheduler`` label
 (``uniserve_scheduler_admitted_requests_total``).
@@ -136,7 +137,7 @@ def _ask(base_url: str, prompt: str, max_tokens: int) -> dict:
     )
 
 
-def test_requests_are_served_by_the_replicas_the_policy_routes_them_to(
+def test_requests_are_served_by_the_replicas_the_schedule_routes_them_to(
     deployments: Deployments,
 ):
     with deployments.serve(

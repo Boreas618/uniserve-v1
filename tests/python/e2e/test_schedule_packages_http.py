@@ -30,6 +30,13 @@ answers and the observation store (``/admin/query``) state:
   and the requests given up are the lowest priority; every answer is the
   greedy answer the request gets alone.
 
+- **a refused value.** A deployment served by the built-in schedule is
+  updated to a module whose schedule asks one token more than a request has
+  pending for the requests of priority ``-2``, while requests of that
+  priority arrive: the scheduler refuses the value as the package's fault,
+  serves the schedule the trial kept, and the update rolls back; every
+  request is answered.
+
 Each case records what it observed as the junit property ``observed``.
 """
 
@@ -93,6 +100,12 @@ def deployment(
             "model": CHECKPOINTS[checkpoint].model,
             "served_model_name": NAME,
             "max_model_len": 16384,
+            # A few graph buckets: what a case shows is a schedule's
+            # decision, which every bucket size serves alike.
+            "cuda_graph_config": {
+                "prefill_token_sizes": [1024],
+                "decode_batch_sizes": [1, 2, 4, 8],
+            },
         },
         options,
     )
@@ -527,6 +540,10 @@ def test_speculation_grants_drafts_by_their_measured_acceptance(
 PREEMPTED = "uniserve_scheduler_preempted_requests_total"
 
 
+#: The tokens each request of the reclaim case generates.
+ANSWER = 2048
+
+
 def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
     deployments: Deployments, repository: Path, record_property: Record
 ) -> None:
@@ -534,24 +551,31 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
     cached blocks of an answered prompt are given up first and then the
     lowest-priority request; every answer is the one it gets alone.
     """  # noqa: D205
-    cached = chat.long_prompt(60)
+    # A prompt that shares no page with the four below, which are prefixes
+    # of one another's records.
+    cached = "Recite the records backwards. " + chat.long_prompt(60)
+    # Four prompts the cache admits together beside the cached one, whose
+    # answers grow past what it holds: their decodes run it short.
     prompts = [
         chat.long_prompt(records) + f" ({index})"
-        for index, records in enumerate((80, 80, 80, 80))
+        for index, records in enumerate((20, 20, 20, 20))
     ]
     priorities = [0, 0, 9, 0]
     config = deployment(
-        # Room for two of the four requests at once, and no host tier to
-        # keep the blocks a shortage gives up.
+        # Room for the cached prompt and the four prompts, not for their
+        # answers, and no host tier to keep the blocks a shortage gives up.
         kv_cache_config={"max_tokens": 4096, "host_tier": False},
     )
     with deployments.serve(
         config, name="reclaim", **crate(repository, "reclaim"), host_gib=None
     ) as server:
         alone = [
-            chat.content(ask(server.base_url, prompt, 256))
+            chat.content(ask(server.base_url, prompt, ANSWER))
             for prompt in prompts
         ]
+        # The blocks the answers alone left cached are revoked: the cached
+        # prompt's are then the only blocks no request holds.
+        admin.flush(server)
         ask(server.base_url, cached, 4)
         reread = ask(server.base_url, cached, 4)["usage"][
             "prompt_tokens_details"
@@ -564,7 +588,10 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
 
         def send(index: int) -> None:
             answer = ask(
-                server.base_url, prompts[index], 256, priority=priorities[index]
+                server.base_url,
+                prompts[index],
+                ANSWER,
+                priority=priorities[index],
             )
             together[index] = chat.content(answer)
             finished.append(index)
@@ -597,3 +624,110 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
     assert preempted >= 1, preempted
     assert finished[-1] == priorities.index(9), finished
     assert [together[index] for index in range(len(prompts))] == alone
+
+
+#: A schedule that serves requests by arrival, each its pending tokens, but
+#: asks one token more than pending of a request of priority -2: a value the
+#: interface refuses.
+EXCESS_MAIN = """
+use uniserve::register;
+use uniserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
+
+struct Excess;
+
+impl Schedule for Excess {
+    fn pick(&mut self, queue: &Queue, budget: &Budget) -> Vec<Batch> {
+        let groups = queue.groups().iter();
+        let mut batches: Vec<Batch> = groups.map(Batch::new).collect();
+        let (mut tokens, mut requests) = (budget.tokens, budget.requests);
+        for request in queue.running().chain(queue.waiting()) {
+            let pending = request.pending();
+            let take = match request.priority() {
+                -2 => pending + 1,
+                _ => pending.min(tokens),
+            };
+            if pending == 0 || take == 0 || take > tokens || requests == 0 {
+                continue;
+            }
+            batches[request.group().unwrap_or(0)].push(request, take);
+            tokens -= take;
+            requests -= 1;
+        }
+        batches
+    }
+
+    fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
+        let blocks = shortage.blocks().iter().map(Victim::from);
+        blocks.chain(queue.running().map(Victim::from)).collect()
+    }
+}
+
+fn main() {
+    register::schedule(Excess);
+}
+"""
+
+
+def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
+    deployments: Deployments, repository: Path, record_property: Record
+) -> None:
+    """An update to a schedule that asks more tokens than a request has
+    pending rolls back once such a request arrives, and every request is
+    answered.
+    """  # noqa: D205
+    config = deployment(update_config={"trial": "60s"})
+    # The deployment starts on the built-in schedule, registered by its
+    # module, which the update replaces.
+    dependencies = {
+        "uniserve": {"path": str(repository / "crates" / "uniserve")},
+        "arrival": {"path": str(repository / "packages" / "arrival")},
+    }
+    answers: list[str] = []
+    failures: list[str] = []
+    done = threading.Event()
+
+    with deployments.serve(
+        config,
+        name="refused",
+        dependencies=dependencies,
+        main="fn main() {\n    arrival::register();\n}\n",
+    ) as server:
+
+        def ask_marked() -> None:
+            while not done.is_set():
+                try:
+                    answer = ask(
+                        server.base_url, "Count to five.", 8, priority=-2
+                    )
+                    answers.append(chat.content(answer))
+                except Exception as error:  # noqa: BLE001
+                    failures.append(repr(error))
+                time.sleep(0.5)
+
+        assert server.package is not None
+        (server.package / "src" / "main.rs").write_text(EXCESS_MAIN)
+        asking = threading.Thread(target=ask_marked, daemon=True)
+        asking.start()
+        try:
+            applied = admin.change(server, {})
+        finally:
+            done.set()
+            asking.join(chat.COMPLETION_S)
+        log = Path(server.log_path).read_text(errors="replace")
+
+    record_property(
+        "observed",
+        json.dumps(
+            {
+                "result": applied.record and applied.record["result"],
+                "answered": len(answers),
+                "failures": failures,
+                "faulted": log.count("the schedule faulted"),
+            }
+        ),
+    )
+    assert applied.record is not None, applied.output
+    assert applied.record["result"] == "rolled_back", applied.record
+    assert "the schedule faulted" in log
+    assert answers
+    assert not failures, failures

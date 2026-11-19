@@ -744,20 +744,19 @@ mod tests {
 
     /// The deployment's options are not its module's source: a package that depends on the
     /// interface crate keeps its module's digest when its options alone change, so a change of
-    /// a replica's role reaches the serving engines at their next step and builds no kernel
+    /// the prefill chunk reaches the serving engines at their next step and builds no kernel
     /// generation; a change of the manifest's own dependencies is a change of the module.
     #[test]
     fn a_change_of_options_alone_keeps_the_module() {
         let directory = tempfile::tempdir().unwrap();
         let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../uniserve");
-        let write = |role: &str, extra: &str| {
+        let write = |chunk: u32, extra: &str| {
             write_package(
                 directory.path(),
                 "d",
                 &format!(
-                    "model = \"m\"\ndata_parallel_size = 2\n\
-                     [package.metadata.uniserve.replicas.0]\nrole = \"{role}\"\n\
-                     [package.metadata.uniserve.replicas.1]\nrole = \"decode\"\n\
+                    "model = \"m\"\n\
+                     [package.metadata.uniserve.scheduler_config]\nchunked_prefill_size = {chunk}\n\
                      [dependencies]\nuniserve = {{ path = \"{}\" }}\n{extra}",
                     interface.display()
                 ),
@@ -765,11 +764,11 @@ mod tests {
             );
         };
         let address = directory.path().to_string_lossy().into_owned();
-        write("prefill", "");
+        write(512, "");
         let served = Package::read(&address).unwrap();
         assert!(served.config.package.is_some(), "the package has a module");
 
-        write("mixed", "");
+        write(1024, "");
         let switched = Package::read(&address).unwrap();
         assert_eq!(switched.source.digest, served.source.digest);
         assert!(!switched.same(&served));
@@ -779,10 +778,13 @@ mod tests {
                 .iter()
                 .map(|change| (change.path.as_str(), change.effect))
                 .collect::<Vec<_>>(),
-            [("replicas", proto::reload::Effect::Step)]
+            [(
+                "scheduler_config.chunked_prefill_size",
+                proto::reload::Effect::Step
+            )]
         );
 
-        write("mixed", "serde = \"1\"\n");
+        write(1024, "serde = \"1\"\n");
         assert_ne!(
             Package::read(&address).unwrap().source.digest,
             served.source.digest

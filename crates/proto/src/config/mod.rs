@@ -404,11 +404,6 @@ pub struct SchedulerConfig {
     #[serde(skip)]
     #[reload(step)]
     pub report_period: Duration,
-    /// The role of each scheduler of the engine, by its index, resolved from the
-    /// configuration's `replicas.<id>.role`: which requests each takes.
-    #[serde(skip)]
-    #[reload(step)]
-    pub roles: Vec<Role>,
     /// How long a handoff's lend lasts at most, resolved from `kv_cache_config.lease`.
     #[serde(skip)]
     #[reload(epoch)]
@@ -419,9 +414,6 @@ pub struct SchedulerConfig {
     #[reload(epoch)]
     pub storage: Option<String>,
 }
-
-/// The requests a replica takes (`replicas.<id>.role`).
-pub use scheduling::routing::Role;
 
 /// The fuel of one call into the deployment's schedule when the deployment states none
 /// (`scheduler_config.schedule_fuel`): far above what a schedule's `pick` of a step over a
@@ -456,7 +448,6 @@ impl Default for SchedulerConfig {
             prefetch_timeout_base: DEFAULT_PREFETCH_TIMEOUT_BASE,
             prefetch_timeout_per_ki_token: DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
             report_period: DEFAULT_REPORT_PERIOD,
-            roles: Vec::new(),
             lease: DEFAULT_LEASE,
             storage: None,
         }
@@ -492,7 +483,6 @@ impl SchedulerConfig {
             prefetch_timeout_base: engine.kv_cache.prefetch_timeout_base,
             prefetch_timeout_per_ki_token: engine.kv_cache.prefetch_timeout_per_ki_token,
             report_period: engine.worker.report_period,
-            roles: engine.roles.clone(),
             lease: engine.kv_cache.lease,
             storage: engine.scheduler.storage.clone(),
         }
@@ -554,17 +544,9 @@ pub struct Tuning {
     /// Where and how the schedulers publish their KV events (`kv_events_config`).
     #[serde(default)]
     pub kv_events: KvEventsConfig,
-    /// The role of each of the engine's schedulers, by its index; a scheduler past them is
-    /// mixed.
-    pub roles: Vec<Role>,
 }
 
 impl Tuning {
-    /// The role of the engine's scheduler `scheduler`: mixed unless the values state another.
-    pub fn role(&self, scheduler: usize) -> Role {
-        self.roles.get(scheduler).copied().unwrap_or(Role::Mixed)
-    }
-
     /// The step values `config` states, as of `revision`.
     pub fn of(config: &EngineConfig, revision: u64) -> Self {
         let queue_depths = config
@@ -588,7 +570,6 @@ impl Tuning {
             compare_timeout: config.worker.compare_timeout,
             nvtx_ranges: config.profiling.nvtx_ranges,
             kv_events: config.kv_events.clone(),
-            roles: config.roles.clone(),
         }
     }
 
@@ -619,11 +600,6 @@ impl Tuning {
             kv_events_replay_endpoint: self.kv_events.replay_endpoint.clone(),
             kv_events_topic: self.kv_events.topic.clone(),
             kv_events_buffer_steps: count(self.kv_events.buffer_steps),
-            roles: self
-                .roles
-                .iter()
-                .map(|role| crate::request::wire::Role::from(*role) as i32)
-                .collect(),
         }
     }
 
@@ -656,12 +632,6 @@ impl Tuning {
                 topic: command.kv_events_topic.clone(),
                 buffer_steps: count(command.kv_events_buffer_steps)?,
             },
-            roles: command
-                .roles
-                .iter()
-                .map(|role| crate::request::wire::Role::try_from(*role).map(Role::from))
-                .collect::<Result<_, _>>()
-                .ok()?,
         })
     }
 }
@@ -1994,7 +1964,7 @@ pub struct ParallelConfig {
 /// engine process of the epoch. Any change to it is a new epoch, except a change to a value that
 /// is a package's parameter or that the serving engine takes in place;
 /// [`EngineConfig::build_part`] tells the two apart. Which package fills each kernel is no part
-/// of it: the epoch's module set states that.
+/// of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
@@ -2019,9 +1989,6 @@ pub struct EngineConfig {
     pub max_logprobs: u32,
     pub device: DeviceConfig,
     pub scheduler: SchedulerConfig,
-    /// The role of each of the engine's schedulers, by its index (`replicas.<id>.role`): which
-    /// requests it takes. A scheduler past them is mixed.
-    pub roles: Vec<Role>,
     pub media: MediaConfig,
     /// Each rank's share of its device's storage.
     pub mem_fraction_static: f64,
@@ -2088,7 +2055,7 @@ impl EngineConfig {
     /// generation-layer value. The generation layer's values are the scheduling policy's
     /// parameters (the scheduler section, the batched token budget, the speculative cost
     /// figures); the graph options a kernel generation captures the engine's graphs for (the
-    /// bucket catalog, `max_logprobs` and the drafts); the schedulers' roles; the values the serving engine takes at a step boundary
+    /// bucket catalog, `max_logprobs` and the drafts); the values the serving engine takes at a step boundary
     /// (the probes' switches, the NVTX ranges, the queue depth, the workers' bounds, report
     /// period and copy budget); and the media section, which the frontend reads. A switch the engine takes in place only
     /// when it is switched off (`kv_cache_config.prefix_caching`, `host_tier`) stays in the
@@ -2103,7 +2070,6 @@ impl EngineConfig {
             max_logprobs: _,
             device,
             scheduler: _,
-            roles: _,
             media: _,
             mem_fraction_static,
             load,

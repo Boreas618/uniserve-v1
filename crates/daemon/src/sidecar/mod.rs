@@ -13,12 +13,13 @@
 //!   (`v1/event_channels/...`, `v1/event_sources/...`). The lease is kept alive at a third of
 //!   its time to live and revoked when the sidecar ends, which removes every key of the worker.
 //! - **Workers.** With `workers = "replicas"`, each replica (the deployment's scheduler
-//!   `<id>`) is one worker of the role `replicas.<id>.role` states: a prefill replica a
+//!   `<id>`) is one worker of the role the planner's last decision gave it ([`roles`]; mixed
+//!   before any decision): a prefill replica a
 //!   `prefill` worker, a decode replica a `backend` worker of type `decode`, and a mixed one a
 //!   `backend` worker of type `aggregated`. A frontend then chooses both replicas of a request
 //!   itself, which the leader serves without its routing program. With `workers =
 //!   "deployment"`, the deployment is one aggregated worker whose data-parallel ranks are its
-//!   replicas, and the leader's routing program chooses within it.
+//!   replicas, and the deployment's schedule chooses within it.
 //! - **Requests** ([`plane`]). A frontend sends a token request to a worker's endpoint. A prefill
 //!   worker's card states a bootstrap (the sidecar's own address), so the frontend sends the
 //!   decode worker its half of the request beside the prefill's, both naming one bootstrap room:
@@ -29,8 +30,9 @@
 //!   Dynamo's KV events, and publishes each rank's KV pages in use as its load (`kv_metrics`).
 //! - **Planning.** Dynamo's planner states how many prefill and decode workers it wants through
 //!   its virtual connector (`v1/<namespace>/planner/...`). Each new decision becomes the roles
-//!   of the replicas ([`roles`]), written as a change of the deployment by the submitter `dynamo`,
-//!   and acknowledged (`scaled_decision_id`) once the change converged; the workers are then
+//!   of the replicas ([`roles`]), which the sidecar holds: a role is what Dynamo reaches a
+//!   replica as, and every replica computes either half of a request. The decision is
+//!   acknowledged (`scaled_decision_id`) once the roles are taken; the workers are then
 //!   registered again under their new roles. A replica the decision gives no role serves on as
 //!   a mixed replica that Dynamo does not reach.
 
@@ -49,19 +51,17 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use proto::request::{Event, FinishReason, GenerationRequest, SamplingParams};
-use scheduling::routing::Role;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::api::events::Events as _;
-use crate::config::{DynamoConfig, ReplicaConfig, Workers};
-use crate::leader::Leader;
-use crate::controllers::{Controllers, Output};
+use roles::Role;
 
-/// The submitter the revisions of the planner's decisions record.
-pub(crate) const SUBMITTER: &str = "dynamo";
+use crate::api::events::Events as _;
+use crate::config::{DynamoConfig, Workers};
+use crate::controllers::Controllers;
+use crate::leader::Leader;
 
 /// How long a prefill half waits for its decode half's request to compute the prompt.
 const PREFILL_WAIT: Duration = Duration::from_secs(120);
@@ -90,6 +90,7 @@ impl Sidecar {
             address: Mutex::new(String::new()),
             workers: Mutex::new(HashMap::new()),
             rooms: Mutex::new(HashMap::new()),
+            roles: Mutex::new(BTreeMap::new()),
         });
         let stop = CancellationToken::new();
         let task = tokio::spawn(Arc::clone(&core).run(stop.clone()));
@@ -142,6 +143,9 @@ struct Core {
     /// The registered workers, by their endpoint's path.
     workers: Mutex<HashMap<String, Arc<Worker>>>,
     rooms: Mutex<HashMap<u64, Room>>,
+    /// The role the planner's last decision gave each replica, by number; a replica it names
+    /// not is mixed.
+    roles: Mutex<BTreeMap<u32, Role>>,
 }
 
 impl Core {
@@ -207,18 +211,13 @@ impl Core {
         })
     }
 
-    /// The roles of the deployment's schedulers in the current revision, by number.
+    /// The roles of the deployment's schedulers `numbers`, as the planner's last decision gave
+    /// them.
     fn current_roles(&self, numbers: &[u32]) -> BTreeMap<u32, Role> {
-        let current = self.controllers.current();
-        let stated = &current.package.config.replicas;
+        let roles = service::lock(&self.roles);
         numbers
             .iter()
-            .map(|number| {
-                let role = stated
-                    .get(&number.to_string())
-                    .map_or(Role::Mixed, |replica| replica.role);
-                (*number, role)
-            })
+            .map(|number| (*number, roles.get(number).copied().unwrap_or(Role::Mixed)))
             .collect()
     }
 
@@ -497,8 +496,8 @@ impl Core {
         }
     }
 
-    /// Reads the planner's decision and, when it is one not yet acknowledged, writes the roles
-    /// it makes and acknowledges it once they converged. Returns whether a decision stands.
+    /// Reads the planner's decision and, when it is one not yet acknowledged, takes the roles
+    /// it makes and acknowledges it. Returns whether a decision stands.
     async fn plan_decision(&self, handled: &mut Option<i64>) -> Result<bool> {
         if self.settings.workers != Workers::Replicas {
             return Ok(false);
@@ -536,11 +535,7 @@ impl Core {
         let decode = values.get(wire::DECODE_WORKERS).copied().unwrap_or(-1);
         let target = roles::assign(&current, prefill, decode);
         info!(decision, prefill, decode, roles = ?target, "the planner decided");
-        if target != current {
-            self.write_roles(&target)
-                .await
-                .map_err(anyhow::Error::msg)?;
-        }
+        service::lock(&self.roles).extend(target);
         self.etcd
             .put(
                 &format!("{prefix}{}", wire::SCALED),
@@ -549,32 +544,6 @@ impl Core {
             )
             .await?;
         Ok(true)
-    }
-
-    /// Writes `roles` as the next revision of the deployment, by the submitter `dynamo`: the
-    /// revision it converged to, or why it did not.
-    async fn write_roles(&self, roles: &BTreeMap<u32, Role>) -> Result<u64, String> {
-        let current = self.controllers.current();
-        let input = current.package.config.clone();
-        let mut output = input.clone();
-        for (number, role) in roles {
-            output
-                .replicas
-                .insert(number.to_string(), ReplicaConfig { role: *role });
-        }
-        let (done, result) = oneshot::channel();
-        self.controllers
-            .outputs()
-            .send(Output {
-                submitter: SUBMITTER.to_owned(),
-                input,
-                output,
-                done,
-            })
-            .map_err(|_| "the deployment takes no more changes".to_owned())?;
-        result
-            .await
-            .map_err(|_| "the change was dropped".to_owned())?
     }
 
     /// Takes a request a frontend sent: its worker serves it on a task of its own.
@@ -615,7 +584,7 @@ impl Core {
             return;
         }
 
-        // The replicas of the request: the deployment's routing program's choice for a
+        // The replicas of the request: the deployment's schedule's choice for a
         // deployment worker; otherwise the frontend's prefill worker, when it chose one, and
         // this worker's replica.
         let decode = worker.plan.ranks[0];
@@ -631,12 +600,6 @@ impl Core {
                 Some((prefill, decode))
             }
         };
-        if let Some((prefill, decode)) = route
-            && let Err(reason) = self.check_roles(prefill, decode)
-        {
-            let _ = outputs.send(wire::error(&reason)).await;
-            return;
-        }
 
         let room = request.room();
         let generation = generation_of(&request);
@@ -778,19 +741,6 @@ impl Core {
             .values()
             .find(|worker| worker.instance == id)
             .cloned()
-    }
-
-    /// Whether replica `prefill` computes prompts and replica `decode` generates tokens, as the
-    /// current revision states their roles.
-    fn check_roles(&self, prefill: u32, decode: u32) -> Result<(), String> {
-        let roles = self.current_roles(&[prefill, decode]);
-        if !roles[&prefill].prefills() {
-            return Err(format!("replica {prefill} computes no prompts"));
-        }
-        if !roles[&decode].decodes() {
-            return Err(format!("replica {decode} generates no tokens"));
-        }
-        Ok(())
     }
 }
 

@@ -842,7 +842,6 @@ impl Deployment {
             compare_timeout: proto::config::DEFAULT_COMPARE_TIMEOUT,
             nvtx_ranges: false,
             kv_events: Default::default(),
-            roles: Vec::new(),
         }
     }
 }

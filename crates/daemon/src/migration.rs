@@ -49,10 +49,7 @@
 //! (`MigrationCause::Handoff`): the migratable event carries the KV the
 //! replica lent (`Lend`), and the continuation, which names the lend, goes
 //! to the decode replica the request's route named ([`Next`]), whose engine
-//! imports the lent pages and generates from them. A request a replica's role
-//! refuses (`RejectionKind::Role`), because the role changed after the request
-//! was routed, is routed again ([`Reroute`]) and submitted where the new route
-//! names, at most [`REROUTES`] times.
+//! imports the lent pages and generates from them.
 //!
 //! A migration caused by a drain or a handoff is not counted. A request survives
 //! `max_migrations` migrations caused by losses of its workers or by failed
@@ -77,24 +74,12 @@ use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
 use proto::request::{
-    CacheResume, Event, GenerationRequest, Lend, MigrationCause, RejectionKind, Request, RequestId,
+    CacheResume, Event, GenerationRequest, Lend, MigrationCause, Request, RequestId,
 };
 
 use crate::api::events::Events;
 use crate::engine::client::{EventStream, StreamCancelCause, SubmitError};
 use crate::engine::hold::{Kept, RequestHold};
-
-/// The most times a request a replica's role refused is routed again before
-/// the refusal reaches its consumer: enough for a role change racing a route,
-/// few enough that a deployment whose roles take no such request answers it.
-pub const REROUTES: u32 = 8;
-
-/// The wait before a refused request is routed again, doubled with each time it was: a role
-/// switch takes effect at each replica's next step, so for a moment the replicas' roles may
-/// lag the leader's, or no replica's role may take the request, and the request waits rather
-/// than fails (`specs/kv-data-plane.md` §5, E1: a switch changes which requests a replica
-/// takes and fails none). [`REROUTES`] waits from this sum to about two and a half seconds.
-const REROUTE_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Where a request goes next: the hold of a replica's engine and the scheduler
 /// of it the route names (`None` lets the engine choose).
@@ -113,39 +98,21 @@ pub struct Target {
     pub decode: Option<Next>,
 }
 
-/// Routes a request again once a replica's role refused it.
-pub trait Reroute: Send + Sync {
-    /// Where `request`, as last submitted, goes now: a continuation of a
-    /// handoff or of another migration to a replica that generates tokens, any
-    /// other request as a new one is routed. `None` when no serving replica's
-    /// role takes it.
-    fn reroute(&self, request: &Request) -> Option<Target>;
-}
-
 /// Submits the leader's requests and moves its token requests between
 /// engines.
 pub struct Migrator {
     hold: Arc<RequestHold>,
     /// Migrations caused by losses or failed transfers a request survives.
     max_migrations: u32,
-    /// What routes a request again after a role refused it; `None` routes no
-    /// request again.
-    reroute: Option<std::sync::Weak<dyn Reroute>>,
 }
 
 impl Migrator {
     /// A migrator that submits through `hold`, under which a request survives
-    /// `max_migrations` migrations caused by losses or failed transfers, and
-    /// that routes a refused request again through `reroute`.
-    pub fn new(
-        hold: Arc<RequestHold>,
-        max_migrations: u32,
-        reroute: Option<std::sync::Weak<dyn Reroute>>,
-    ) -> Self {
+    /// `max_migrations` migrations caused by losses or failed transfers.
+    pub fn new(hold: Arc<RequestHold>, max_migrations: u32) -> Self {
         Self {
             hold,
             max_migrations,
-            reroute,
         }
     }
 
@@ -184,8 +151,6 @@ impl Migrator {
             num_computed_tokens: 0,
             hold: Some(Arc::clone(&self.hold)),
             decode,
-            reroute: self.reroute.clone(),
-            rerouted: 0,
             max_migrations: self.max_migrations,
             counted: 0,
             pending: None,
@@ -323,8 +288,6 @@ struct Migration {
 enum Pending {
     /// The request left its engine.
     Migration(Migration),
-    /// A replica's role refused the request, which is routed again.
-    Reroute(String),
 }
 
 /// One request's events across the engines that serve it.
@@ -351,10 +314,6 @@ pub struct RequestEvents {
     hold: Option<Arc<RequestHold>>,
     /// The decode replica a handoff continues the request on.
     decode: Option<Next>,
-    /// What routes the request again after a role refused it.
-    reroute: Option<std::sync::Weak<dyn Reroute>>,
-    /// The times the request was routed again.
-    rerouted: u32,
     max_migrations: u32,
     /// Migrations counted against `max_migrations` so far: those caused by
     /// losses and by failed transfers.
@@ -412,8 +371,6 @@ impl Migrator {
             request: record,
             num_computed_tokens,
             decode: None,
-            reroute: self.reroute.clone(),
-            rerouted: 0,
             max_migrations: self.max_migrations,
             counted: 0,
             pending: None,
@@ -467,13 +424,6 @@ impl RequestEvents {
                 }));
                 None
             }
-            Event::Rejected {
-                kind: RejectionKind::Role,
-                message,
-            } if self.routes_again() => {
-                self.pending = Some(Pending::Reroute(message));
-                None
-            }
             // The record's alone: its consumer reads tokens and scores.
             Event::Commit {
                 num_computed_tokens,
@@ -485,76 +435,11 @@ impl RequestEvents {
         }
     }
 
-    /// Whether a refusal by a replica's role routes the request again: it resumes, it may
-    /// still be cancelled, and it was not routed again too often.
-    fn routes_again(&self) -> bool {
-        self.open && self.request.is_some() && self.reroute.is_some() && self.rerouted < REROUTES
-    }
-
     /// Carries out `pending`.
     async fn carry_out(&mut self, pending: Pending) -> Result<(), Event> {
         match pending {
             Pending::Migration(migration) => self.migrate(migration).await,
-            Pending::Reroute(refusal) => self.route_again(refusal).await,
         }
-    }
-
-    /// Submits the request, as last submitted, where it is routed now that a replica's role
-    /// refused it, and goes on with that engine's events.
-    ///
-    /// # Errors
-    ///
-    /// Returns the refusal when no replica's role takes the request, or the error when it could
-    /// not be submitted again.
-    async fn route_again(&mut self, refusal: String) -> Result<(), Event> {
-        let refused = || Event::Rejected {
-            kind: RejectionKind::Role,
-            message: refusal.clone(),
-        };
-        let (Some(request), Some(reroute)) = (
-            self.request.as_ref(),
-            self.reroute.as_ref().and_then(std::sync::Weak::upgrade),
-        ) else {
-            return Err(refused());
-        };
-        let mut submitted = request.clone();
-        let target = loop {
-            tokio::time::sleep(REROUTE_WAIT * 2u32.pow(self.rerouted.min(16))).await;
-            self.rerouted += 1;
-            match reroute.reroute(&submitted) {
-                Some(target) => break target,
-                None if self.rerouted < REROUTES => {}
-                None => return Err(refused()),
-            }
-        };
-        if let Request::Generation(generation) = &mut submitted {
-            // A request that has not yet handed off hands off when the new route splits it.
-            if generation.lend.is_none() && generation.generated_token_ids.is_empty() {
-                generation.hand_off = target.decode.is_some();
-            }
-        }
-        if let (Some(Request::Generation(kept)), Request::Generation(generation)) =
-            (&mut self.request, &submitted)
-        {
-            kept.hand_off = generation.hand_off;
-        }
-        tracing::info!(
-            request = self.stream.id().0,
-            rerouted = self.rerouted,
-            "a request a replica's role refused is routed again"
-        );
-        let (stream, _scheduler) = target
-            .first
-            .hold
-            .submit(submitted, target.first.scheduler)
-            .await
-            .map_err(|error| Event::Error {
-                message: format!("the request could not be routed again: {error}"),
-            })?;
-        self.continue_on(stream);
-        self.hold = Some(target.first.hold);
-        self.decode = target.decode;
-        Ok(())
     }
 
     /// What the consumer receives of `event`, less what it received from an
@@ -937,7 +822,7 @@ mod tests {
         let hold = Arc::new(RequestHold::new());
         let (first, process) = engine();
         hold.serve(Arc::clone(&first));
-        let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+        let migrator = Migrator::new(Arc::clone(&hold), 0);
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(request(200))), None, None)
             .await
@@ -1045,7 +930,7 @@ mod tests {
         asking.prompt_token_ids = prompt.clone();
         asking.sampling.return_prompt_logprobs = true;
         asking.sampling.n_prompt_logprobs = 2;
-        let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+        let migrator = Migrator::new(Arc::clone(&hold), 0);
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(asking)), None, None)
             .await
@@ -1153,7 +1038,7 @@ mod tests {
         let mut asking = request(2);
         asking.prompt_token_ids = prompt;
         asking.sampling.return_prompt_logprobs = true;
-        let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+        let migrator = Migrator::new(Arc::clone(&hold), 0);
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(asking)), None, None)
             .await
@@ -1192,7 +1077,7 @@ mod tests {
     async fn a_resumed_stream_keeps_the_scheduling_its_consumer_never_read() {
         let hold = Arc::new(RequestHold::new());
         hold.serve(migrating(1, MigrationCause::Loss));
-        let migrator = Migrator::new(Arc::clone(&hold), 1, None);
+        let migrator = Migrator::new(Arc::clone(&hold), 1);
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(request(1))), None, None)
             .await
@@ -1231,7 +1116,7 @@ mod tests {
     async fn a_lost_engines_request_waits_through_a_slow_relaunch() {
         let hold = Arc::new(RequestHold::new());
         hold.serve(migrating(1, MigrationCause::Loss));
-        let migrator = Migrator::new(Arc::clone(&hold), 3, None);
+        let migrator = Migrator::new(Arc::clone(&hold), 3);
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(request(8))), None, None)
             .await
@@ -1284,7 +1169,7 @@ mod tests {
         for cause in [MigrationCause::Loss, MigrationCause::Transfer] {
             let hold = Arc::new(RequestHold::new());
             hold.serve(migrating(1, cause));
-            let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+            let migrator = Migrator::new(Arc::clone(&hold), 0);
             let (mut events, _) = migrator
                 .submit(Request::Generation(Box::new(request(8))), None, None)
                 .await
@@ -1312,7 +1197,7 @@ mod tests {
         if let Some(kept) = kept {
             hold.keep(kept);
         }
-        let migrator = Migrator::new(Arc::clone(&hold), 1, None);
+        let migrator = Migrator::new(Arc::clone(&hold), 1);
         let (mut events, _) = migrator
             .submit(Request::Diffusion(Box::new(video(trajectory))), None, None)
             .await
@@ -1379,7 +1264,7 @@ mod tests {
             Arrival::TakenOver(_) | Arrival::Submitted(_) => Vec::new(),
         });
         let stream = client.take_over(RequestId(5), 0, None).unwrap();
-        let migrator = Migrator::new(Arc::new(RequestHold::new()), 0, None);
+        let migrator = Migrator::new(Arc::new(RequestHold::new()), 0);
         let mut events = migrator.take_over(stream, 0, None);
         assert!(matches!(events.recv().await, Some(Event::Error { .. })));
     }
@@ -1412,7 +1297,7 @@ mod tests {
         hold.serve(Arc::new(first));
         let mut seeded = request(4);
         seeded.sampling.seed = Some(17);
-        let migrator = Migrator::new(Arc::clone(&hold), 1, None);
+        let migrator = Migrator::new(Arc::clone(&hold), 1);
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(seeded)), None, None)
             .await
@@ -1479,7 +1364,7 @@ mod tests {
             num_computed_tokens: 4,
         });
         let hold = Arc::new(RequestHold::new());
-        let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+        let migrator = Migrator::new(Arc::clone(&hold), 0);
         let mut events = migrator.take_over(stream, 1, Some(Request::Generation(Box::new(record))));
         let (next, next_engine) = scripted_client(2, |_| vec![finished(2)]);
         hold.serve(Arc::new(next));
@@ -1543,7 +1428,7 @@ mod tests {
             scripted_client(1, move |_| vec![token(b'b'), token(b'c'), finished(3)]);
         decode.serve(Arc::new(second));
 
-        let migrator = Migrator::new(Arc::clone(&prefill), 0, None);
+        let migrator = Migrator::new(Arc::clone(&prefill), 0);
         let next = Next {
             hold: Arc::clone(&decode),
             scheduler: Some(0),
@@ -1574,139 +1459,5 @@ mod tests {
         assert!(!continued.hand_off);
         assert_eq!(continued.lend, Some(lend()));
         assert_eq!(continued.generated_token_ids, [u32::from(b'a')]);
-    }
-
-    /// Routes every request to one hold, or to none.
-    impl Reroute for Option<Arc<RequestHold>> {
-        fn reroute(&self, _: &Request) -> Option<Target> {
-            let hold = self.clone()?;
-            Some(Target {
-                first: Next {
-                    hold,
-                    scheduler: None,
-                },
-                decode: None,
-            })
-        }
-    }
-
-    /// Routes no request until it was asked `after` times, then every request to one hold: the
-    /// replicas' roles while a role switch takes effect.
-    struct Late {
-        asked: std::sync::atomic::AtomicU32,
-        after: u32,
-        hold: Arc<RequestHold>,
-    }
-
-    impl Reroute for Late {
-        fn reroute(&self, request: &Request) -> Option<Target> {
-            let asked = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            (asked >= self.after).then(|| Some(Arc::clone(&self.hold)).reroute(request))?
-        }
-    }
-
-    /// A request refused while no replica's role takes it, as when two replicas swap their
-    /// roles and one has switched before the other, waits and is served once a role takes it.
-    #[tokio::test]
-    async fn a_request_no_role_takes_yet_is_served_once_one_does() {
-        let refusing = scripted_client(1, |_| {
-            vec![Event::Rejected {
-                kind: RejectionKind::Role,
-                message:
-                    "a decode replica continues requests whose prompts other replicas computed"
-                        .to_owned(),
-            }]
-        })
-        .0;
-        let served = Arc::new(RequestHold::new());
-        served.serve(client());
-        let routes: Arc<dyn Reroute> = Arc::new(Late {
-            asked: std::sync::atomic::AtomicU32::new(0),
-            after: 3,
-            hold: served,
-        });
-        let hold = Arc::new(RequestHold::new());
-        hold.serve(Arc::new(refusing));
-        let migrator = Migrator::new(Arc::clone(&hold), 0, Some(Arc::downgrade(&routes)));
-        let (mut events, _) = migrator
-            .submit(Request::Generation(Box::new(request(2))), None, None)
-            .await
-            .unwrap();
-        let ended = loop {
-            match events.recv().await {
-                Some(event) if event.is_terminal() => break event,
-                Some(_) => {}
-                None => panic!("the request ended without a terminal event"),
-            }
-        };
-        assert!(
-            matches!(
-                ended,
-                Event::Finished {
-                    completion_tokens: 2,
-                    ..
-                }
-            ),
-            "{ended:?}"
-        );
-    }
-
-    /// A request a replica's role refuses is routed again and served where the new route names;
-    /// when no replica's role takes it, its consumer reads the refusal.
-    #[tokio::test]
-    async fn a_request_a_role_refuses_is_routed_again() {
-        let refusing = || {
-            Arc::new(
-                scripted_client(1, |_| {
-                    vec![Event::Rejected {
-                        kind: RejectionKind::Role,
-                        message: "a prefill replica computes prompts for other replicas alone"
-                            .to_owned(),
-                    }]
-                })
-                .0,
-            )
-        };
-        let served = Arc::new(RequestHold::new());
-        served.serve(client());
-        let routes: Arc<dyn Reroute> = Arc::new(Some(served));
-        let hold = Arc::new(RequestHold::new());
-        hold.serve(refusing());
-        let migrator = Migrator::new(Arc::clone(&hold), 0, Some(Arc::downgrade(&routes)));
-        let (mut events, _) = migrator
-            .submit(Request::Generation(Box::new(request(2))), None, None)
-            .await
-            .unwrap();
-        let ended = loop {
-            match events.recv().await {
-                Some(event) if event.is_terminal() => break event,
-                Some(_) => {}
-                None => panic!("the request ended without a terminal event"),
-            }
-        };
-        assert!(
-            matches!(
-                ended,
-                Event::Finished {
-                    completion_tokens: 2,
-                    ..
-                }
-            ),
-            "{ended:?}"
-        );
-
-        let nowhere: Arc<dyn Reroute> = Arc::new(None::<Arc<RequestHold>>);
-        let migrator = Migrator::new(Arc::clone(&hold), 0, Some(Arc::downgrade(&nowhere)));
-        let (mut events, _) = migrator
-            .submit(Request::Generation(Box::new(request(2))), None, None)
-            .await
-            .unwrap();
-        assert!(matches!(
-            events.recv().await,
-            Some(Event::Rejected {
-                kind: RejectionKind::Role,
-                ..
-            })
-        ));
     }
 }

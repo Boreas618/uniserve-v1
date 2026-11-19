@@ -8,7 +8,7 @@
 use uniserve::compute::collective;
 use uniserve::prelude::*;
 
-use crate::kernels::{BlockLinear, BlockLinearArgs};
+use crate::kernels::{BlockLinear, BlockLinearArgs, run};
 
 /// A linear map on one rank.
 pub struct BlockScaled {
@@ -79,7 +79,7 @@ impl BlockScaled {
         };
         let mut out = Tensor::temporary(&[x.len(), self.features()], product);
 
-        call::<BlockLinear>(BlockLinearArgs {
+        run::<BlockLinear>(BlockLinearArgs {
             x,
             weight: &self.weight,
             scale: self.scale.as_ref().unwrap_or(&self.weight),

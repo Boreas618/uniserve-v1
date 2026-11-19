@@ -226,9 +226,6 @@ pub enum RejectionKind {
     Invalid,
     /// The waiting queue is at its bound.
     Overloaded,
-    /// The scheduler's role takes no such request (`replicas.<id>.role`): the leader routes it
-    /// again.
-    Role,
 }
 
 /// Kind of media referenced by an artifact event.

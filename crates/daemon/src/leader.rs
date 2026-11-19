@@ -55,7 +55,6 @@ use crate::engine::hold::{HoldState, RequestHold};
 use crate::migration::{Migrator, Next, RequestEvents, Target};
 use crate::observation::log::StatsLogger;
 use crate::observation::record::{self, Recorded, Recorder};
-use scheduling::routing::Role;
 
 /// One model served over its engine process.
 ///
@@ -99,8 +98,8 @@ pub(crate) struct Replicas {
     /// it to its end, and an epoch switch to model files that process requests otherwise
     /// replaces it ([`Replicas::process_with`]).
     processor: std::sync::Mutex<Arc<Processor>>,
-    /// Where the deployment's own route breaks its next tie among equally loaded schedulers.
-    rotation: Rotation,
+    /// The deployment's schedule on the request path, and its record of the prompts it routed.
+    pub(crate) routes: Arc<crate::schedule::Routes>,
 }
 
 impl Replicas {
@@ -125,25 +124,12 @@ impl Replicas {
     }
 }
 
-/// A refused request goes where the deployment's own rule routes it now ([`pair`]): a new
-/// request as any new one, a continuation to the least loaded scheduler whose role generates
-/// tokens.
-impl crate::migration::Reroute for Replicas {
-    fn reroute(&self, request: &Request) -> Option<Target> {
-        let serving = self.serving_now();
-        let candidates = candidates(&serving);
-        let route = self.rotation.route(&loads(&candidates), request)?;
-        Some(target(&candidates, route).1)
-    }
-}
-
 /// One scheduler of a serving replica, as a route chooses among them: the replica, the
-/// scheduler's index in its engine and in the deployment, its role and its requests in flight.
+/// scheduler's index in its engine, and what the leader's schedule reads of it.
 struct Candidate {
     replica: Arc<Replica>,
     scheduler: u32,
-    role: Role,
-    running: u32,
+    slot: crate::schedule::Slot,
 }
 
 /// Every scheduler of `serving`'s engines, in the deployment's order of replicas and schedulers.
@@ -153,82 +139,37 @@ fn candidates(serving: &[Arc<Replica>]) -> Vec<Candidate> {
         let Some(client) = replica.hold.client() else {
             continue;
         };
+        let page = u64::from(
+            service::lock(&replica.config)
+                .kv_cache_config
+                .block_tokens(),
+        );
         let running = client.in_flight_by_scheduler();
         for (scheduler, running) in running.into_iter().enumerate() {
             let scheduler = u32::try_from(scheduler).unwrap_or(u32::MAX);
+            let free = replica
+                .observer
+                .free_pages(scheduler)
+                .map(|pages| pages.saturating_mul(page));
             candidates.push(Candidate {
-                role: replica.role(scheduler),
                 replica: Arc::clone(replica),
                 scheduler,
-                running,
+                slot: crate::schedule::Slot {
+                    key: (replica.ordinal, scheduler),
+                    running,
+                    free,
+                },
             });
         }
     }
     candidates
 }
 
-/// Each of `candidates`' role and requests in flight, which the deployment's own route weighs
-/// ([`pair`]).
-fn loads(candidates: &[Candidate]) -> Vec<(Role, u32)> {
-    let load = |candidate: &Candidate| (candidate.role, candidate.running);
-    candidates.iter().map(load).collect()
-}
-
-/// The deployment's own route of `request` among `candidates`, each scheduler's role and requests
-/// in flight, as indices into them: the least loaded scheduler whose role takes the request
-/// first, by requests in flight, and on a tie the first of the equally loaded at or after index
-/// `start`, wrapping around. A continuation (it names a lend or tokens it generated) goes to one
-/// that generates tokens; any other token request to one that computes prompts, generated there
-/// too when that one is mixed and handed off to the least loaded that generates tokens
-/// otherwise; a video request to a mixed one. `None` when no candidate's role takes it.
-fn pair(candidates: &[(Role, u32)], request: &Request, start: usize) -> Option<(usize, usize)> {
-    let count = candidates.len();
-    let start = start % count.max(1);
-    // A candidate's distance from `start` in the deployment's order, wrapping around, orders the
-    // equally loaded ones.
-    let least = |takes: &dyn Fn(Role) -> bool| {
-        (0..count)
-            .filter(|&index| takes(candidates[index].0))
-            .min_by_key(|&index| (candidates[index].1, (index + count - start) % count))
-    };
-    let generation = match request {
-        Request::Generation(generation) => generation,
-        Request::Diffusion(_) => {
-            let mixed = least(&|role| role == Role::Mixed)?;
-            return Some((mixed, mixed));
-        }
-    };
-    if generation.lend.is_some() || !generation.generated_token_ids.is_empty() {
-        let decode = least(&Role::decodes)?;
-        return Some((decode, decode));
-    }
-    let prefill = least(&Role::prefills)?;
-    if candidates[prefill].0 == Role::Mixed {
-        return Some((prefill, prefill));
-    }
-    let decode = least(&Role::decodes)?;
-    Some((prefill, decode))
-}
-
-/// The deployment's own rule of routing ([`pair`]), which takes equally loaded schedulers in
-/// turn: each route breaks its ties from the candidate after the one the previous route gave its
-/// request to first, so requests that find the schedulers equally loaded, such as requests sent
-/// one at a time to idle replicas, rotate over them rather than all landing on the first.
-#[derive(Debug, Default)]
-struct Rotation {
-    /// The index of the candidate the next route's tie starts from.
-    next: AtomicUsize,
-}
-
-impl Rotation {
-    /// The route of `request` among `candidates` ([`pair`]), ties broken from this rotation's
-    /// turn, which then passes to the candidate after the route's first. Two routes at once may
-    /// start from the same turn; each still goes to a least loaded scheduler.
-    fn route(&self, candidates: &[(Role, u32)], request: &Request) -> Option<(usize, usize)> {
-        let route = pair(candidates, request, self.next.load(Ordering::Relaxed))?;
-        self.next.store(route.0 + 1, Ordering::Relaxed);
-        Some(route)
-    }
+/// The deployment's own rule where its schedule decides nothing: the scheduler with the fewest
+/// requests in flight, the first of the equally loaded.
+fn least_loaded(candidates: &[Candidate]) -> Option<(usize, usize)> {
+    let least = (0..candidates.len()).min_by_key(|&index| candidates[index].slot.running)?;
+    Some((least, least))
 }
 
 /// The target `route`, indices into `candidates`, names, with the replica that takes the request
@@ -308,7 +249,7 @@ pub(crate) struct EpochTarget {
 }
 
 /// The id of scheduler `scheduler` of engine `ordinal` among the deployment's replicas, which
-/// `replicas.<id>` names it by: the deployment's index of the scheduler. An engine of several
+/// the `replica` label names it by: the deployment's index of the scheduler. An engine of several
 /// schedulers is the deployment's one engine (an expert union), whose schedulers are numbered as
 /// the deployment's; every other engine runs one scheduler, numbered as the engine.
 pub(crate) fn replica_id(ordinal: usize, scheduler: u32) -> u32 {
@@ -320,7 +261,7 @@ pub(crate) fn replica_id(ordinal: usize, scheduler: u32) -> u32 {
 /// Records what replica `replica`'s engine reports into the deployment's observation store
 /// through `recorder`: each scheduler's statistics, also read by `observer` for each epoch's
 /// rates, and its main process's allocators. A scheduler's rows are labelled with its replica's
-/// id ([`replica_id`]), which `replicas.<id>` names it by.
+/// id ([`replica_id`]), which the `replica` label names it by.
 pub(crate) fn stats_sink(
     observer: Arc<crate::observe::Observer>,
     recorder: Recorder,
@@ -400,10 +341,6 @@ pub(crate) fn epoch_hosts(config: &proto::config::EngineConfig) -> anyhow::Resul
 /// Replicas whose experts are sharded over each one's own tensor-parallel ranks are independent
 /// and keep the flag.
 ///
-/// Each engine's schedulers serve the roles the deployment's schedulers of their indices serve
-/// (`replicas.<id>.role`): an engine of the expert union numbers them as the deployment does,
-/// and each independent replica's one scheduler takes the role of its own index.
-///
 /// Each independent replica's engine host is the host of its first rank: its scheduler node
 /// holds its rank 0 and its schedulers ([`crate::engine::control::world_hosts`]), so a replica
 /// the deployment places on another host (`device_config.worker_hosts`) runs its engine there.
@@ -426,14 +363,10 @@ pub(crate) fn replica_configs(
     );
     Ok(groups
         .chunks(groups.len() / count)
-        .enumerate()
-        .map(|(index, groups)| {
+        .map(|groups| {
             let mut replica = config.clone();
             replica.parallel.data_parallel_size = std::num::NonZeroUsize::MIN;
             replica.parallel.worker_groups = groups.to_vec();
-            // The engine's one scheduler is the deployment's scheduler `index`, and serves its
-            // role.
-            replica.roles = config.roles.get(index).copied().into_iter().collect();
             if let Some(first) = groups.iter().flat_map(|group| group.ranks.iter()).next() {
                 replica.parallel.engine_host = first.host.clone();
             }
@@ -541,13 +474,15 @@ impl Leader {
         }
     }
 
-    /// Where a new request goes ([`Target`]): the deployment's own rule ([`Rotation`]), the
-    /// least loaded scheduler whose role takes the request, equally loaded ones in turn. The
-    /// route names the scheduler, so an engine of several schedulers makes no choice of its own.
-    /// Only while no serving engine states its schedulers does the request go to the least loaded
-    /// ready replica, whose engine gives it to its least loaded scheduler.
+    /// Where a new request goes ([`Target`]): where the deployment's schedule, called over the
+    /// serving replicas' schedulers as its groups, computes its prompt and generates its tokens
+    /// ([`crate::schedule`]); where the schedule decides nothing, the scheduler with the fewest
+    /// requests in flight. The route names the scheduler, so an engine of several schedulers
+    /// makes no choice of its own. Only while no serving engine states its schedulers does the
+    /// request go to the least loaded ready replica, whose engine gives it to its least loaded
+    /// scheduler.
     ///
-    /// A route that names two replicas computes the prompt on the first, which hands the KV off
+    /// A route that names two schedulers computes the prompt on the first, which hands the KV off
     /// once the first token is sampled, and generates the tokens on the second
     /// ([`crate::migration::Next`]).
     async fn route(&self, request: &Request) -> Result<(Arc<Replica>, Target), SubmitError> {
@@ -555,8 +490,13 @@ impl Leader {
         let serving = self.replicas.serving_now();
         let candidates = candidates(&serving);
 
-        let route = self.replicas.rotation.route(&loads(&candidates), request);
-        Ok(match route {
+        let route = match request {
+            Request::Generation(generation) if !candidates.is_empty() => {
+                self.scheduled(&candidates, generation).await
+            }
+            _ => None,
+        };
+        Ok(match route.or_else(|| least_loaded(&candidates)) {
             Some(route) => target(&candidates, route),
             None => {
                 let target = Target {
@@ -569,6 +509,27 @@ impl Leader {
                 (least, target)
             }
         })
+    }
+
+    /// The route the deployment's schedule gives `request` over `candidates`, its module loaded
+    /// first, off the runtime's threads, when the serving package's is not.
+    async fn scheduled(
+        &self,
+        candidates: &[Candidate],
+        request: &proto::request::GenerationRequest,
+    ) -> Option<(usize, usize)> {
+        let config = service::lock(&candidates[0].replica.config).clone();
+        let routes = &self.replicas.routes;
+        if !routes.loaded(config.package.as_ref()) {
+            let (loading, package) = (Arc::clone(routes), config.package.clone());
+            let loaded = tokio::task::spawn_blocking(move || loading.load(package.as_ref())).await;
+            if let Ok(Err(error)) = loaded {
+                warn!("the deployment's schedule does not load on the request path: {error}");
+            }
+        }
+        let slots: Vec<crate::schedule::Slot> =
+            candidates.iter().map(|candidate| candidate.slot).collect();
+        routes.route(&config, request, &slots)
     }
 
     /// Ends every replica's parked standby.
@@ -1185,7 +1146,7 @@ impl Leader {
             updates: Arc::downgrade(&updates),
             held: AtomicUsize::new(0),
             processor: std::sync::Mutex::new(Arc::new(processor)),
-            rotation: Rotation::default(),
+            routes: Arc::default(),
         });
         for replica in replicas.serving.borrow().iter() {
             replica.monitor();
@@ -1509,7 +1470,7 @@ impl Leader {
             .submit(request, target.first.scheduler, target.decode)
             .await?;
         drop(submit);
-        // Its rows are the scheduler's replica's, by the id `replicas.<id>` names it by.
+        // Its rows are the scheduler's replica's, by the id the `replica` label names it by.
         let placement = Placement {
             replica: scheduler.map_or(replica.ordinal as u32, |scheduler| {
                 replica_id(replica.ordinal, scheduler)
@@ -1522,7 +1483,7 @@ impl Leader {
 
 /// A scheduler of a serving replica, numbered across the deployment: scheduler `s` of replica
 /// `r` is the deployment's scheduler `r + s` (an engine of several schedulers is the
-/// deployment's one replica), the number `replicas.<id>` and `kv_events_config` name it by.
+/// deployment's one replica), the number the `replica` label and `kv_events_config` name it by.
 pub(crate) struct Numbered {
     pub(crate) number: u32,
     pub(crate) replica: Arc<Replica>,
@@ -1561,12 +1522,11 @@ impl Leader {
         numbered
     }
 
-    /// Submits `request` routed as its submitter chose, without the routing program: its prompt
-    /// to the deployment's scheduler `prefill` and its tokens to scheduler `decode`, as a
-    /// routing program's route names them. The submitter checked the replicas' roles. Two
-    /// schedulers hand the request off as a route of the routing program that names two
-    /// replicas does: the prefill's computes the prompt and lends its KV, and the decode's
-    /// continues the request from it.
+    /// Submits `request` routed as its submitter chose, without the deployment's schedule: its
+    /// prompt to the deployment's scheduler `prefill` and its tokens to scheduler `decode`. Two
+    /// schedulers hand the request off as a route of the schedule that names two does: the
+    /// prefill's computes the prompt and lends its KV, and the decode's continues the request
+    /// from it.
     ///
     /// # Errors
     ///
@@ -2029,16 +1989,6 @@ pub(crate) struct Replica {
 }
 
 impl Replica {
-    /// The role of the engine's scheduler `scheduler`, as the arguments the engine serves with
-    /// state it (`replicas.<id>.role`); mixed for an engine run elsewhere.
-    pub(crate) fn role(&self, scheduler: u32) -> Role {
-        let served = service::lock(&self.served);
-        let roles = served.as_ref().map(|args| &args.engine_config.roles);
-        roles
-            .and_then(|roles| roles.get(scheduler as usize).copied())
-            .unwrap_or(Role::Mixed)
-    }
-
     pub(crate) fn new(
         options: &Config,
         client: Arc<EngineClient>,
@@ -2049,15 +1999,10 @@ impl Replica {
         adapters: Arc<std::sync::Mutex<BTreeMap<String, Adapter>>>,
     ) -> Arc<Self> {
         let hold = Arc::new(RequestHold::new());
-        let reroute: std::sync::Weak<Replicas> = std::sync::Weak::clone(&registry);
         let replica = Arc::new(Replica {
             registry,
             ordinal,
-            migrator: Migrator::new(
-                Arc::clone(&hold),
-                options.migration_config.max_migrations,
-                Some(reroute as std::sync::Weak<dyn crate::migration::Reroute>),
-            ),
+            migrator: Migrator::new(Arc::clone(&hold), options.migration_config.max_migrations),
             hold: Arc::clone(&hold),
             control: std::sync::OnceLock::new(),
             served: std::sync::Mutex::new(None),
@@ -4291,137 +4236,6 @@ mod tests {
         assert!(replicas.iter().all(|replica| {
             replica.parallel.data_parallel_size.get() == 1 && replica.scheduler == config.scheduler
         }));
-    }
-
-    /// Each replica's role reaches the engine that runs its scheduler: an independent replica's
-    /// engine states the role of its own id, and the expert union's one engine every
-    /// scheduler's, by the deployment's ids.
-    #[test]
-    fn every_engine_states_the_roles_of_its_replicas() {
-        use scheduling::routing::Role;
-
-        let configured = |experts: bool| {
-            let mut options = crate::config::Config {
-                data_parallel_size: std::num::NonZeroUsize::new(3).unwrap(),
-                ..Default::default()
-            };
-            options.moe_config.expert_parallel = experts;
-            for (id, role) in [("0", Role::Prefill), ("2", Role::Decode)] {
-                options
-                    .replicas
-                    .insert(id.to_owned(), crate::config::ReplicaConfig { role });
-            }
-            options.engine_config().expect("the configuration resolves")
-        };
-
-        let independent = super::replica_configs(&configured(false)).unwrap();
-        let roles: Vec<&[Role]> = independent.iter().map(|engine| &engine.roles[..]).collect();
-        assert_eq!(
-            roles,
-            [&[Role::Prefill][..], &[Role::Mixed], &[Role::Decode]]
-        );
-        let union = super::replica_configs(&configured(true)).unwrap();
-        let [engine] = &union[..] else {
-            panic!("an expert union runs one engine");
-        };
-        assert_eq!(engine.roles, [Role::Prefill, Role::Mixed, Role::Decode]);
-        assert_eq!(
-            [(0, 0), (1, 0), (2, 0), (0, 2)]
-                .map(|(ordinal, scheduler)| { super::replica_id(ordinal, scheduler) }),
-            [0, 1, 2, 2],
-            "a replica's id is its scheduler's index in the deployment"
-        );
-    }
-
-    /// The deployment's own route: a new token request to the least loaded scheduler that
-    /// computes prompts, generated there when it is mixed and handed off to the least loaded
-    /// that generates tokens otherwise; a continuation to one that generates tokens; a video
-    /// request to a mixed one; nothing when no role takes the request.
-    #[test]
-    fn a_route_pairs_the_roles_that_take_the_request() {
-        use proto::request::{DiffusionRequest, DiffusionSamplingParams, Lend, Trajectory};
-        use scheduling::routing::Role;
-
-        let fresh = text_request();
-        let Request::Generation(generation) = &fresh else {
-            unreachable!("a text request is a token request");
-        };
-        let continued = Request::Generation(Box::new(GenerationRequest {
-            lend: Some(Lend {
-                endpoint: None,
-                session: 1,
-                owner: 2,
-                tokens: 16,
-                stored: 0,
-            }),
-            ..(**generation).clone()
-        }));
-        let video = Request::Diffusion(Box::new(DiffusionRequest {
-            request_id: Default::default(),
-            prompt_token_ids: vec![1, 2],
-            conditioning: Vec::new(),
-            conditions: Vec::new(),
-            media: Vec::new(),
-            priority: 0,
-            sampling: DiffusionSamplingParams {
-                num_frames: 25,
-                video_units: 1,
-                seed: 3,
-                width: 64,
-                height: 32,
-                condition_rows: 0,
-            },
-            trajectory: Trajectory::default(),
-            encoder_inputs: None,
-            trace: 0,
-        }));
-
-        let split = [
-            (Role::Prefill, 3),
-            (Role::Decode, 5),
-            (Role::Prefill, 1),
-            (Role::Decode, 2),
-        ];
-        assert_eq!(super::pair(&split, &fresh, 0), Some((2, 3)));
-        assert_eq!(super::pair(&split, &continued, 0), Some((3, 3)));
-        assert_eq!(super::pair(&split, &video, 0), None);
-
-        let mixed = [(Role::Prefill, 4), (Role::Mixed, 1), (Role::Decode, 0)];
-        assert_eq!(super::pair(&mixed, &fresh, 0), Some((1, 1)));
-        assert_eq!(super::pair(&mixed, &continued, 0), Some((2, 2)));
-        assert_eq!(super::pair(&mixed, &video, 0), Some((1, 1)));
-
-        assert_eq!(super::pair(&[(Role::Decode, 0)], &fresh, 0), None);
-    }
-
-    /// Requests that find the schedulers equally loaded take them in turn: requests sent one at
-    /// a time to idle replicas alternate between them, and a scheduler with fewer requests in
-    /// flight takes the request whatever the turn.
-    #[test]
-    fn equally_loaded_schedulers_take_requests_in_turn() {
-        use scheduling::routing::Role;
-
-        let request = text_request();
-        let rotation = super::Rotation::default();
-        let idle = [(Role::Mixed, 0), (Role::Mixed, 0)];
-        let routed: Vec<_> = (0..6)
-            .map(|_| rotation.route(&idle, &request).map(|(first, _)| first))
-            .collect();
-        assert_eq!(routed, [0, 1, 0, 1, 0, 1].map(Some));
-
-        // The busy scheduler between two idle ones is skipped; the idle ones alternate.
-        let rotation = super::Rotation::default();
-        let busy = [(Role::Mixed, 0), (Role::Mixed, 2), (Role::Mixed, 0)];
-        let routed: Vec<_> = (0..4)
-            .map(|_| rotation.route(&busy, &request).map(|(first, _)| first))
-            .collect();
-        assert_eq!(routed, [0, 2, 0, 2].map(Some));
-
-        // The least loaded takes the request, from any turn.
-        let lighter = [(Role::Mixed, 1), (Role::Mixed, 0)];
-        for _ in 0..3 {
-            assert_eq!(rotation.route(&lighter, &request), Some((1, 1)));
-        }
     }
 
     /// Replicas spread over a second host run their engines where their ranks are: each one's

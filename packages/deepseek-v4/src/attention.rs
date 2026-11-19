@@ -31,7 +31,7 @@ use uniserve::prelude::*;
 use crate::config::Config;
 use crate::kernels::{
     Attend, AttendArgs, Commit, CommitArgs, Compress, CompressArgs, KeyPrepare, KeyPrepareArgs,
-    RopeHeads, RopeHeadsArgs, Rotation, StateRows,
+    RopeHeads, RopeHeadsArgs, Rotation, StateRows, run,
 };
 use crate::linear::BlockScaled;
 use uniserve::ops::{InvFreq, InvFreqArgs};
@@ -273,7 +273,7 @@ impl Attention {
             .forward(&qr, DType::Bf16)?
             .reshape(&[tokens, heads, dim])?;
         drop(qr);
-        call::<RopeHeads>(RopeHeadsArgs {
+        run::<RopeHeads>(RopeHeadsArgs {
             x: &mut query,
             positions: batch.positions,
             rotation: freq,
@@ -283,7 +283,7 @@ impl Attention {
         })?;
 
         let mut keys = self.kv_norm.forward(&self.wkv.forward(x, DType::Bf16)?)?;
-        call::<KeyPrepare>(KeyPrepareArgs {
+        run::<KeyPrepare>(KeyPrepareArgs {
             kv: &mut keys,
             positions: batch.positions,
             rotation: freq,
@@ -295,7 +295,7 @@ impl Attention {
             Some(compressor) => {
                 let mut entries = Tensor::temporary(&[tokens, dim], DType::Bf16);
                 let projections = compressor.projections.forward(x, DType::F32)?;
-                call::<Compress>(CompressArgs {
+                run::<Compress>(CompressArgs {
                     projections: &projections,
                     ape: &compressor.ape,
                     norm: compressor.norm.weight(),
@@ -318,7 +318,7 @@ impl Attention {
         };
 
         let mut attended = query.like();
-        call::<Attend>(AttendArgs {
+        run::<Attend>(AttendArgs {
             query: &query,
             keys: &keys,
             entries,
@@ -333,7 +333,7 @@ impl Attention {
         })?;
         drop(query);
 
-        call::<Commit>(CommitArgs {
+        run::<Commit>(CommitArgs {
             keys: &keys,
             projections,
             entries,
@@ -349,7 +349,7 @@ impl Attention {
 
         // Each head's output turned back from its position, then the grouped low-rank output
         // projection.
-        call::<RopeHeads>(RopeHeadsArgs {
+        run::<RopeHeads>(RopeHeadsArgs {
             x: &mut attended,
             positions: batch.positions,
             rotation: freq,
