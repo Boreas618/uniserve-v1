@@ -4755,6 +4755,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pd-schedule"
+version = "2.0.0"
+dependencies = [
+ "uniserve",
+ "uniserve-testing",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
