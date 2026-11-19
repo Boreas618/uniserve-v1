@@ -3,7 +3,9 @@
 # completes with no violation of PlaneSafety, ConfigUntouched or the proof's
 # inductive invariant IndInv, every hazard violates the property stated for it,
 # every witness of reachability is violated, D8 holds in the finality
-# configurations, and it fails without room for a request's pages.
+# configurations, and it fails across two replicas of one page each without
+# either guard that gives a request's pages room there (ReserveFirst,
+# UnleasedHold).
 # Prints one line per run and exits non-zero when a run differs from what is
 # stated here.
 #   suite.sh [design|hazards|validation|witnesses|finality]...      (all by default)
@@ -50,7 +52,7 @@ MC_Reshard SameRank Filled|Faithful
 
 # configuration and the witnesses it must violate.
 witnesses="
-MC_Handoff NoPush NoRead NoPullHost NoPullStore NoUnkeyedRead NoStaleMiss NoExpiredRead NoFailedPush
+MC_Handoff NoPush NoRead NoPullHost NoPullStore NoUnkeyedRead NoStaleMiss NoExpiredRead NoFailedPush NoLapsedHold
 MC_Reuse NoReuse
 MC_Switch NoSeedMix NoRoleDrain
 MC_Reshard NoReshard NoStaleMiss
@@ -104,10 +106,12 @@ for part in $parts; do
             done <<< "$witnesses" ;;
         finality)
             for config in MC_Finality MC_FinalityReshard MC_FinalityHybrid MC_FinalityStale \
-                          MC_FinalityReuse MC_FinalitySwitch; do
+                          MC_FinalityReuse MC_FinalitySwitch MC_FinalityRoom; do
                 TLC_WORKERS=8 TLC_HEAP=64g run "$config" "$config" none &
             done
-            TLC_WORKERS=4 TLC_HEAP=8g run "MC_FinalityRoom" MC_FinalityRoom Finality & ;;
+            for hazard in ReserveFirst UnleasedHold; do
+                TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard run "MC_FinalityRoom $hazard" MC_FinalityRoom Finality &
+            done ;;
     esac
 done
 wait
