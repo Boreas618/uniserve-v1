@@ -39,12 +39,28 @@ ONLY="NoPullStore" tools/verification/data-plane/scripts/tlc.sh MC_Handoff
 ```
 
 ```bash
+tools/verification/data-plane/scripts/trace.py --forge OUT HOST=VIEWS...   # a serving run's trace, every host's views
+```
+
+```bash
 tools/verification/data-plane/scripts/prove.sh                     # the TLAPS proof, every module
 tools/verification/data-plane/scripts/apalache.sh --init=IndInit --inv=Safety --length=0 --cinit=ConstInit
 CINIT=ConstInitTwo tools/verification/data-plane/scripts/apalache_step.sh OUT
 ```
 
 `TLC_WORKERS` and `TLC_HEAP` set TLC's workers and its Java heap (defaults 32 and 32g); `suite.sh` runs the design's configurations but `MC_Switch` side by side (72 workers), then `MC_Switch` alone, about 80 minutes on 96 workers and a 200 GB heap (`SWITCH_WORKERS`, `SWITCH_HEAP`); the hazards and witnesses each stop at their violation within seconds.
+
+## The implementation against the model
+
+`scripts/trace.py` checks a serving run's trace against `KvPlane`, as `KvTrace` does for the buffer pool: every transition between two consecutive states of the run is a step of the model. The run's Storage Servers record their buffer pools' traces (`storage_config.buffer_pool_trace`, each host in a subdirectory of its name, `specs/buffer-pool.md` §18), each placed in real time by the clock its records state beside its pool's clock; `buffer-pool-verify plane TRACE_DIR VIEWS` writes, after every input of one host's trace, what the model reads of the pool (`crates/storage-server/src/buffer_pool/plane.rs`), and the script places every host's lines on one time line and composes them into the model's states through the abstraction of `specs/kv-data-plane.md` §6. One input may be several steps of the model (an import that evicts, reserves, chooses and starts its copies), each a state of its own; what an input changed that no named step accounts for is one more transition. Each transition is a window: TLC starts from its first state, takes a step of the action the input names, or of `Next`, and must reach its second state (`Assignments` and `Pinned` are overridden by the pages the run took and the held items its reservations pinned, so `Compute` and `Reserve` choose among them; a full page is named by its position, as in the model's configurations). Every state is also held to D1 to D7 and D9. With `--forge` a transition made by hand that the model forbids, a push whose destination holds another request's content, is checked beside the run's and must be reported.
+
+```bash
+cargo build --release -p storage-server --features verification --bin buffer-pool-verify
+buffer-pool-verify replay TRACE_DIR/HOST            # every completion and answer equal, the pool's check after every input
+buffer-pool-verify plane TRACE_DIR/HOST VIEWS/HOST  # the data plane's view of each deployment's pool on that host
+tools/verification/data-plane/scripts/trace.py --forge --deployment NAME \
+    --role rank-1/cuda:0=prefill --role rank-0/cuda:0=decode OUT rank-1=VIEWS/rank-1 rank-0=VIEWS/rank-0
+```
 
 ## What is established
 
@@ -57,4 +73,5 @@ Terms. Proved: safety of the design model, under the stated assumptions, by TLAP
 - **Each guard is needed.** Each hazard violates the property `suite.sh` states for it: `EarlyRelease` D4, `UnreservedPush` D3, `KeyedTail` D6, `Unfenced` D1, `StaleAddress` D2 or D1, `SeedBlind` D1, `SeedlessKey` D1, `RoleFlush` D3, D4 or D5, `SameRank` D9, `LayoutBlind` D2, `ReserveFirst` and `UnleasedHold` D8 (in `MC_FinalityRoom`); and, checked alone, the wrong content itself (D1) for `KeyedTail`, `EarlyRelease`, `UnreservedPush`, `RoleFlush` and `SameRank`.
 - **Not vacuous.** Every witness is violated: each path delivers a page, a read delivers the tail, a pull the directory chose misses and is computed, a read whose lease expired is computed, a failed push is computed, a request reuses another's cached page, a handoff between replicas of two seeds decodes, a request decodes on a replica switched away from decoding, a push or read between two layouts delivers a page, a pull between two layouts misses, a hybrid model's live state is pushed, read and computed, and a handoff chosen after the prefill's lease passed decodes with the decode computing its pages.
 - **The model's assumptions and their checks.** Every part of the stack the model abstracts is an assumption with the check that establishes it, a proof, another model or a named test (`specs/kv-data-plane.md` §1 and §5).
-- **Not established.** That the implementation refines the model: no trace of a serving run is checked against it. `specs/kv-data-plane.md` §6 maps each variable and action to its code or its target place.
+- **The implementation against the model: serving traces checked transition by transition (`scripts/trace.py`).** Every transition of each of these runs' traces is a step of `KvPlane` and every state holds D1 to D7 and D9, and a transition made by hand that the model forbids (a push whose destination holds another request's content) is reported beside each (`log.md` entries 27 to 32, `artifacts/verification/f3/`): the one-host handoff case (4 requests, 122 transitions), the hybrid model's (3 requests, 153 transitions) and the one-host case with a stale directory, its node reporting no holdings while the case ran (4 requests, 117 transitions, the directory behind its node's pages in 85 of 118 states). Two defects of the code the checks found were fixed at their owners: a handoff's lend given back before the pool took its import's end (`4ebb10be7b`), and a request a role switch left with no replica taking it failed rather than waited (`cec19336c9`). One of the design was restated in the model: the decode imports every lent page, a page its device cache holds included, which `Reserve` allows (a copy wasted, no fault).
+- **Not established.** That the implementation refines the model as one behaviour: each transition is checked from its recorded state, not the run as one behaviour from its first state. The abstraction is stated in `specs/kv-data-plane.md` §6; within it, a decode's pages committed before its end are its private pages until its `Finish`, a key another owner cached is outside the model until a request of it takes the block, and a role switch is the model's step before the first route that needs it, since no pool records the step it took effect at. The traces checked are of replicas of one rank and one seed: a resharding handoff and an epoch that changes weights are not in them, and the seed check is not built (`proto::request::Lend` carries no page root). The directory is read by the KV program's tiering hook alone, not by the handoff hook, whose `found` is the decode scheduler's view of its own tiers, nor by the leader's route, which reads the replicas' roles and loads.

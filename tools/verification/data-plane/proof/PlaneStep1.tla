@@ -630,7 +630,7 @@ THEOREM StepReserve ==
                               IF i \in hit THEN "ok" ELSE IF i \in need THEN "wait" ELSE NONE]]
                 /\ via' = [via EXCEPT ![q] = [i \in Items |->
                               IF i \in hit THEN "hit" ELSE NONE]]
-    BY DEF Reserve, Assignments
+    BY DEF Reserve, Assignments, Pinned
   <1> DEFINE need == ItemsOf(q) \ hit
              new == {a[i] : i \in need}
              reused == {at(i) : i \in hit}

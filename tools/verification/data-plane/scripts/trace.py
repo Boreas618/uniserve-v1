@@ -266,7 +266,12 @@ def requests_of(pools, endpoints):
                             continue
                         private, block = entry
                         if class_ == 0 and not private and block in keys:
-                            item = f"{request.name}.p{position}"
+                            # A full page is named by its position, as every request's
+                            # page at that position is one item of the model (`Full[q]`
+                            # the positions a request has, `Prefix[q][p]` its key): the
+                            # model's functions over items then grow with a prompt's
+                            # length, not with the run's requests.
+                            item = f"p{position}"
                             request.full.append(item)
                             request.prefix[item] = keys[block]
                         else:
@@ -822,18 +827,10 @@ def write_check(out, composer, constants, windows):
         if isinstance(value, list):
             value = frozenset(value)
         constant_lines.append(f"Const{name} == {tla(value)}")
-    # The assignments the run took: every request's prefill and decode pages, each item
-    # without one given any frame (`Compute` and `Reserve` read only the items they write).
-    witnesses = set()
-    for _, _, state in composer.steps:
-        for part in ("pf", "df"):
-            for assigned in state[part].values():
-                if assigned:
-                    filler = next(iter(assigned.values()))
-                    witnesses.add(tla({i: assigned.get(i, filler) for i in constants["Items"]}))
     cfg = ["INIT TraceInit", "NEXT TraceNext", "CONSTANTS"]
     cfg += [f"    {line.split(' ==')[0][len('Const'):]} <- {line.split(' ==')[0]}" for line in constant_lines]
-    cfg += ["    Assignments <- TraceAssignments", "    Hazards = {}", "CONSTRAINT First", "INVARIANTS",
+    cfg += ["    Assignments <- TraceAssignments", "    Pinned <- TracePinned", "    Hazards = {}",
+            "CONSTRAINT First", "INVARIANTS",
             "    TypeOK Faithful Filled Integrity Reserved LeaseHeld Holding UnkeyedPushed OneKey Resharded",
             "CHECK_DEADLOCK FALSE"]
 
@@ -841,6 +838,24 @@ def write_check(out, composer, constants, windows):
     for number, first in enumerate(range(0, len(windows), BATCH)):
         batch = windows[first:first + BATCH]
         indices = sorted({i for w in batch for i in (w, w + 1)})
+        # The assignments the batch's states hold: every request's prefill and decode pages,
+        # each item without one given any frame (`Compute` and `Reserve` read only the items
+        # they write).
+        witnesses = set()
+        for index in indices:
+            for part in ("pf", "df"):
+                for assigned in composer.steps[index][2][part].values():
+                    if assigned:
+                        filler = next(iter(assigned.values()))
+                        witnesses.add(tla({i: assigned.get(i, filler) for i in constants["Items"]}))
+        # The held items each of the batch's reservations pinned: those its next state reads
+        # through a hit. Any other request's reservation may pin any of its held items.
+        pinned = {}
+        for index in batch:
+            _, action, after = composer.steps[index + 1]
+            if action and action[0] == "Reserve":
+                q = action[1]
+                pinned[q] = frozenset(i for i, way in after["via"].get(q, {}).items() if way == "hit")
         lines = ["---------------------------- MODULE PlaneTrace ----------------------------",
                  "(* Windows of a serving run's trace (scripts/trace.py): each starts from a *)",
                  "(* recorded state and must reach the next by the step it names.           *)",
@@ -875,6 +890,8 @@ def write_check(out, composer, constants, windows):
         lines.append("(* The windows stop after one step.                                     *)")
         lines.append("First == \\E i \\in Windows : Is(States[i])")
         lines.append("TraceAssignments == {" + ", ".join(sorted(witnesses)) + "}")
+        lines.append(f"TracePins == {tla(pinned) if pinned else '<<>>'}")
+        lines.append("TracePinned(q, held) == IF q \\in DOMAIN TracePins THEN {TracePins[q]} ELSE SUBSET held")
         lines.append("=" * 77)
         directory = out / f"batch-{number}"
         directory.mkdir(parents=True, exist_ok=True)
@@ -960,10 +977,12 @@ def main():
         for index, (label, action, _) in enumerate(composer.steps):
             written.write(f"{index} {label} -> {action_text(action) if index else ''}\n")
     batches = write_check(out, composer, constants, windows)
-    # The batches' TLC runs side by side, a few workers each.
-    runs = max(1, min(len(batches), args.jobs // 4))
+    # The batches' TLC runs, a few side by side, the workers shared among them: a batch's
+    # windows are independent initial states, which TLC's workers take in parallel.
+    runs = max(1, min(len(batches), args.jobs // 16))
+    workers = max(4, args.jobs // runs)
     with ThreadPoolExecutor(max_workers=runs) as pool:
-        output = "\n".join(pool.map(lambda batch: run_tlc(batch, 4), batches))
+        output = "\n".join(pool.map(lambda batch: run_tlc(batch, workers), batches))
     reached = {int(match) for match in re.findall(r'<<"reached", (\d+)>>', output)}
     errors = [line for line in output.splitlines() if line.startswith("Error:")]
     missing = [index for index in windows if index not in reached and index != forged]
