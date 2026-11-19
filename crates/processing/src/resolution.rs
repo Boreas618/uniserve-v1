@@ -1,13 +1,13 @@
-//! The canvas rule of a video family: how a display aspect resolves to the raster it generates, and
+//! The resolution rule of a video family: how a display aspect resolves to the raster it generates, and
 //! how an image is fitted onto a raster.
 //!
-//! A family states the rule's values once ([`CanvasRule`]); the request processing resolves a
-//! requested or a keyframe's aspect with it, and the family names the canvases it serves by it.
+//! A family states the rule's values once ([`ResolutionRule`]); the request processing resolves a
+//! requested or a keyframe's aspect with it, and the family names the resolutions it serves by it.
 
-use scheduling::processing::video::Canvas;
+use scheduling::processing::video::Resolution;
 use serde::{Deserialize, Serialize};
 
-/// How a display aspect resolves to a canvas.
+/// How a display aspect resolves to a resolution.
 ///
 /// The short edge starts at [`Self::short_edge`] pixels, an area above [`Self::max_pixels`] scales
 /// both sides down, and each side rounds half to even to a multiple of [`Self::multiple`], at least
@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 /// [`Self::narrowest`] to [`Self::widest`] resolve. A family states the four values of its
 /// resolution class.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct CanvasRule {
-    /// The short edge a canvas starts at, in pixels: the resolution class the rule generates.
+pub struct ResolutionRule {
+    /// The short edge a resolution starts at, in pixels: the resolution class the rule generates.
     pub short_edge: u32,
     /// The area above which both sides scale down, in pixels.
     pub max_pixels: u32,
@@ -28,9 +28,9 @@ pub struct CanvasRule {
     pub widest: (u32, u32),
 }
 
-/// An aspect the canvas rule cannot resolve ([`CanvasRule::canvas`]).
+/// An aspect the resolution rule cannot resolve ([`ResolutionRule::resolution`]).
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
-pub enum CanvasError {
+pub enum ResolutionError {
     /// A side is zero, negative or not a number.
     #[error("aspect must be positive, got {width}:{height}")]
     NonPositive {
@@ -56,7 +56,7 @@ pub enum CanvasError {
     },
 }
 
-impl CanvasRule {
+impl ResolutionRule {
     /// The narrowest width-to-height ratio that resolves.
     pub fn min_ratio(&self) -> f64 {
         f64::from(self.narrowest.0) / f64::from(self.narrowest.1)
@@ -87,24 +87,28 @@ impl CanvasRule {
             && self.admits(1, 1)
     }
 
-    /// Resolves a display aspect into a canvas.
+    /// Resolves a display aspect into a resolution.
     ///
     /// Only the ratio of the arguments matters.
     ///
     /// # Errors
     ///
-    /// Returns [`CanvasError`] when the ratio is not finite and positive or lies outside the rule's
+    /// Returns [`ResolutionError`] when the ratio is not finite and positive or lies outside the rule's
     /// range.
-    pub fn canvas(&self, aspect_width: f64, aspect_height: f64) -> Result<Canvas, CanvasError> {
+    pub fn resolution(
+        &self,
+        aspect_width: f64,
+        aspect_height: f64,
+    ) -> Result<Resolution, ResolutionError> {
         if !(aspect_width > 0.0 && aspect_height > 0.0) {
-            return Err(CanvasError::NonPositive {
+            return Err(ResolutionError::NonPositive {
                 width: aspect_width,
                 height: aspect_height,
             });
         }
         let ratio = aspect_width / aspect_height;
         if !(self.min_ratio()..=self.max_ratio()).contains(&ratio) {
-            return Err(CanvasError::OutOfRange {
+            return Err(ResolutionError::OutOfRange {
                 width: aspect_width,
                 height: aspect_height,
                 narrowest: self.narrowest,
@@ -125,7 +129,7 @@ impl CanvasRule {
             width *= scale;
             height *= scale;
         }
-        Ok(Canvas {
+        Ok(Resolution {
             width: self.nearest_multiple(width),
             height: self.nearest_multiple(height),
         })
@@ -139,16 +143,16 @@ impl CanvasRule {
         ((value / multiple).round_ties_even() * multiple).max(multiple) as u32
     }
 
-    /// Every canvas the rule resolves a display aspect to, each once, from the narrowest aspect to
+    /// Every resolution the rule resolves a display aspect to, each once, from the narrowest aspect to
     /// the widest.
     ///
-    /// [`Self::canvas`] is piecewise constant in the ratio: a side changes only where its unrounded
+    /// [`Self::resolution`] is piecewise constant in the ratio: a side changes only where its unrounded
     /// length crosses an odd multiple of half [`Self::multiple`]. Below the area cap the long side is
     /// the short edge times the ratio (its reciprocal for a portrait aspect); above it the long side
     /// is `sqrt(cap * ratio)` and the short side `sqrt(cap / ratio)`. Those crossings, the ends of the
-    /// range and the ratio the cap starts at cut the range into intervals of one canvas each, so the
-    /// canvases at the cuts and at the midpoints between them are all of them.
-    pub fn canvases(&self) -> Vec<Canvas> {
+    /// range and the ratio the cap starts at cut the range into intervals of one resolution each, so the
+    /// resolutions at the cuts and at the midpoints between them are all of them.
+    pub fn resolutions(&self) -> Vec<Resolution> {
         let short_edge = f64::from(self.short_edge);
         let max_pixels = f64::from(self.max_pixels);
         let multiple = f64::from(self.multiple);
@@ -180,17 +184,17 @@ impl CanvasRule {
         let mut ratios = cuts;
         ratios.extend(midpoints);
         ratios.sort_by(f64::total_cmp);
-        let mut canvases = Vec::new();
+        let mut resolutions = Vec::new();
         // Every ratio lies within the range, which the rule accepts.
         for size in ratios
             .into_iter()
-            .filter_map(|ratio| self.canvas(ratio, 1.0).ok())
+            .filter_map(|ratio| self.resolution(ratio, 1.0).ok())
         {
-            if !canvases.contains(&size) {
-                canvases.push(size);
+            if !resolutions.contains(&size) {
+                resolutions.push(size);
             }
         }
-        canvases
+        resolutions
     }
 }
 
@@ -207,24 +211,24 @@ pub struct CoverCrop {
     pub top: u32,
 }
 
-/// The resize and centred crop of a `width` x `height` image that cover `canvas`.
+/// The resize and centred crop of a `width` x `height` image that cover `resolution`.
 ///
 /// The scale is the larger of the two side ratios; each resized side rounds half to even and never
-/// falls below the canvas, and the crop is centred with floor division.
-pub fn cover_crop(width: u32, height: u32, canvas: Canvas) -> CoverCrop {
-    let scale = (f64::from(canvas.width) / f64::from(width))
-        .max(f64::from(canvas.height) / f64::from(height));
-    let resized_width = canvas
+/// falls below the resolution, and the crop is centred with floor division.
+pub fn cover_crop(width: u32, height: u32, resolution: Resolution) -> CoverCrop {
+    let scale = (f64::from(resolution.width) / f64::from(width))
+        .max(f64::from(resolution.height) / f64::from(height));
+    let resized_width = resolution
         .width
         .max((f64::from(width) * scale).round_ties_even() as u32);
-    let resized_height = canvas
+    let resized_height = resolution
         .height
         .max((f64::from(height) * scale).round_ties_even() as u32);
     CoverCrop {
         width: resized_width,
         height: resized_height,
-        left: (resized_width - canvas.width) / 2,
-        top: (resized_height - canvas.height) / 2,
+        left: (resized_width - resolution.width) / 2,
+        top: (resized_height - resolution.height) / 2,
     }
 }
 
@@ -236,7 +240,7 @@ mod tests {
 
     /// A rule of a 512-pixel short edge, a cap of `512 * 896` pixels, a 64-pixel grid and aspects
     /// from 1:3 to 3:1.
-    const RULE: CanvasRule = CanvasRule {
+    const RULE: ResolutionRule = ResolutionRule {
         short_edge: 512,
         max_pixels: 512 * 896,
         multiple: 64,
@@ -245,51 +249,51 @@ mod tests {
     };
 
     #[test]
-    fn an_aspect_resolves_to_its_canvas_on_the_grid() {
-        let canvas = |width, height| RULE.canvas(width, height).unwrap();
+    fn an_aspect_resolves_to_its_resolution_on_the_grid() {
+        let resolution = |width, height| RULE.resolution(width, height).unwrap();
         // 910 x 512 exceeds the cap and scales by `sqrt(458752 / 466033)` to 903 x 508, which
         // round to 14 and 8 multiples of 64.
         assert_eq!(
-            canvas(16.0, 9.0),
-            Canvas {
+            resolution(16.0, 9.0),
+            Resolution {
                 width: 896,
                 height: 512
             }
         );
         // 683 x 512 is under the cap; 683 is 10.67 multiples and rounds to 11.
         assert_eq!(
-            canvas(4.0, 3.0),
-            Canvas {
+            resolution(4.0, 3.0),
+            Resolution {
                 width: 704,
                 height: 512
             }
         );
         assert_eq!(
-            canvas(1.0, 1.0),
-            Canvas {
+            resolution(1.0, 1.0),
+            Resolution {
                 width: 512,
                 height: 512
             }
         );
-        let error = RULE.canvas(4.0, 1.0).unwrap_err();
+        let error = RULE.resolution(4.0, 1.0).unwrap_err();
         assert_eq!(error.to_string(), "aspect 4:1 lies outside 1:3 to 3:1");
-        assert!(RULE.canvas(0.0, 1.0).is_err());
+        assert!(RULE.resolution(0.0, 1.0).is_err());
     }
 
-    /// The listed canvases are exactly those a dense sweep of the range resolves to, each listed
+    /// The listed resolutions are exactly those a dense sweep of the range resolves to, each listed
     /// once.
     #[test]
-    fn the_listed_canvases_are_every_canvas_of_the_range() {
-        let listed = RULE.canvases();
-        let unique: HashSet<Canvas> = listed.iter().copied().collect();
+    fn the_listed_resolutions_are_every_resolution_of_the_range() {
+        let listed = RULE.resolutions();
+        let unique: HashSet<Resolution> = listed.iter().copied().collect();
         assert_eq!(unique.len(), listed.len());
 
         let steps = 1_000_000;
-        let swept: HashSet<Canvas> = (0..=steps)
+        let swept: HashSet<Resolution> = (0..=steps)
             .map(|step| {
                 let ratio = RULE.min_ratio()
                     + (RULE.max_ratio() - RULE.min_ratio()) * f64::from(step) / f64::from(steps);
-                RULE.canvas(ratio, 1.0).unwrap()
+                RULE.resolution(ratio, 1.0).unwrap()
             })
             .collect();
         assert_eq!(swept, unique);
@@ -302,11 +306,11 @@ mod tests {
     }
 
     #[test]
-    fn a_cover_crop_covers_the_canvas_and_centres_it() {
+    fn a_cover_crop_covers_the_resolution_and_centres_it() {
         let crop = cover_crop(
             1000,
             1000,
-            Canvas {
+            Resolution {
                 width: 896,
                 height: 512,
             },

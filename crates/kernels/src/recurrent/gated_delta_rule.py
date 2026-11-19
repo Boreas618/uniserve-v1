@@ -14,7 +14,7 @@ positions ``start .. end`` with ``end = seq_lens[r]``; a row starting at
 position zero begins from a zero state, any other from its slot's, and the slot
 keeps the state after the row's last token. When ``start < checkpoints[r] ≤ end`` names a position the walk stops at,
 the state after the token at ``checkpoints[r] − 1`` also goes into the slot of the
-checkpoint bank. A negative slot is a padding row: zero output, no state.
+checkpoint buffer. A negative slot is a padding row: zero output, no state.
 
 A recurrent walk may also keep its **trail**: when ``trailing`` is set, the state after every
 token ``t`` of the batch goes into row ``t`` of ``trail`` (``[tokens, value_heads, …]``, each
@@ -135,7 +135,7 @@ def _recurrent(
     key_head,
     columns,
     within,
-    bank,
+    slot_offset,
     a_log,
     dt_bias,
     row_stride,
@@ -170,7 +170,7 @@ def _recurrent(
         tl.store(out_ptr + (token * VALUE_HEADS + head) * VALUE_DIM + columns, out)
 
         if checkpoint == start + index + 1:
-            tl.store(checkpoint_ptr + bank, state)
+            tl.store(checkpoint_ptr + slot_offset, state)
         if trailing != 0:
             tl.store(trail_ptr + (token * VALUE_HEADS + head) * (KEY_DIM * VALUE_DIM) + within, state)
     return state
@@ -193,7 +193,7 @@ def _chunked(
     head,
     key_head,
     columns,
-    bank,
+    slot_offset,
     a_log,
     dt_bias,
     row_stride,
@@ -298,7 +298,7 @@ def _chunked(
         carried = k * tl.exp(last - gamma)[:, None]
         state = state * tl.exp(last) + _product(tl.trans(carried), fresh)
         if checkpoint == tl.minimum(base + CHUNK, end):
-            tl.store(checkpoint_ptr + bank, state)
+            tl.store(checkpoint_ptr + slot_offset, state)
     return state
 
 
@@ -365,9 +365,9 @@ def _gated_delta_rule_kernel(
             within = keys[:, None] + columns[None, :] * KEY_DIM
         else:
             within = keys[:, None] * VALUE_DIM + columns[None, :]
-        bank = (slot.to(tl.int64) * VALUE_HEADS + head) * (KEY_DIM * VALUE_DIM) + within
+        slot_offset = (slot.to(tl.int64) * VALUE_HEADS + head) * (KEY_DIM * VALUE_DIM) + within
         if start > 0:
-            state = tl.load(state_ptr + bank)
+            state = tl.load(state_ptr + slot_offset)
         else:
             state = tl.zeros((KEY_DIM, BLOCK), dtype=tl.float32)
         a_log = tl.load(a_log_ptr + head).to(tl.float32)
@@ -393,7 +393,7 @@ def _gated_delta_rule_kernel(
                 key_head,
                 columns,
                 within,
-                bank,
+                slot_offset,
                 a_log,
                 dt_bias,
                 row_stride,
@@ -420,7 +420,7 @@ def _gated_delta_rule_kernel(
                 head,
                 key_head,
                 columns,
-                bank,
+                slot_offset,
                 a_log,
                 dt_bias,
                 row_stride,
@@ -436,5 +436,5 @@ def _gated_delta_rule_kernel(
         # The thread that stores a state element need not be the one that loaded it: every load of
         # the slot's state lands before any store of the new one.
         tl.debug_barrier()
-        tl.store(state_ptr + bank, state)
+        tl.store(state_ptr + slot_offset, state)
 

@@ -1378,7 +1378,7 @@ fn read_conditions(
                 None,
                 Some(VideoClip {
                     frame_rate,
-                    canvas: (clip.canvas.width, clip.canvas.height),
+                    resolution: (clip.resolution.width, clip.resolution.height),
                     frames: clip.frames,
                     vae_frames: clip.vae_frames,
                     start_frame: clip.start_frame,
@@ -1438,15 +1438,15 @@ fn read_conditions(
     let (mut pixels_at, mut samples_at, mut patches_at) = (0_usize, 0_usize, 0_usize);
     for (index, condition) in conditions.iter().enumerate() {
         let read = &reads[index];
-        if let Some((frames, canvas)) = condition.media.pixels() {
+        if let Some((frames, resolution)) = condition.media.pixels() {
             let source = &rgb[read.pixels.start * 3..read.pixels.end * 3];
             let out = &mut floats(&mut pixels)?[pixels_at..pixels_at + source.len()];
             conditions::pixels(
                 &format.pixels,
                 source,
                 frames,
-                canvas.height,
-                canvas.width,
+                resolution.height,
+                resolution.width,
                 out,
                 threads,
             )?;
@@ -1473,7 +1473,7 @@ fn read_conditions(
                 // A video's block reads the frames its conditioner sampled from every kept frame,
                 // and those frames are what the reader handed back.
                 Some(video) => {
-                    let (width, height) = video.clip.canvas;
+                    let (width, height) = video.clip.resolution;
                     let frame = width as usize * height as usize * 3;
                     let mut sampled = Vec::with_capacity(vision.frame_indices.len() * frame);
                     for index in &vision.frame_indices {
@@ -1494,14 +1494,14 @@ fn read_conditions(
                     )?;
                 }
                 None => {
-                    let (frames, canvas) = condition.media.pixels().ok_or_else(|| {
+                    let (frames, resolution) = condition.media.pixels().ok_or_else(|| {
                         Error::Invalid("the conditioner reads a condition with no pixels".into())
                     })?;
                     conditions::pack_block(
                         &format.patches,
                         &rgb[read.pixels.start * 3..read.pixels.end * 3],
                         frames,
-                        (canvas.height, canvas.width),
+                        (resolution.height, resolution.width),
                         grid,
                         out,
                         threads,

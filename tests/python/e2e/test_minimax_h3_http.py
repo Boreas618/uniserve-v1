@@ -39,8 +39,8 @@ PROMPT = (
 def test_base_text_to_video_at_every_768p_size(
     deployments: Deployments, repository: Path, tmp_path: Path
 ) -> None:
-    # The 768p canvas of each aspect ratio MiniMax-H3 names: 21:9, 16:9, 4:3,
-    # 1:1, 3:4 and 9:16.
+    # The 768p resolution of each aspect ratio MiniMax-H3 names: 21:9, 16:9,
+    # 4:3, 1:1, 3:4 and 9:16.
     sizes = [
         "1536x672",
         "1344x768",

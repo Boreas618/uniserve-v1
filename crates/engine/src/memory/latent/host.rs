@@ -12,7 +12,7 @@
 //! The region is one unit space with one part per rank index that maps one, which the Storage
 //! Server creates on the NUMA node closest to the rank's device
 //! (`storage::protocol::Request::HostPart`). A unit of a part is one page of a trajectory row
-//! ([`BankPages`]), so a block of `n` units holds the first `n` pages of the row. Every rank of a denoising group holds the request's
+//! ([`BufferPages`]), so a block of `n` units holds the first `n` pages of the row. Every rank of a denoising group holds the request's
 //! whole samples in its own row, so a saved trajectory has one host copy: the group's first rank
 //! copies its row to the part it copies with ([`BufferMemory::part_holder`]), every rank of the
 //! restoring group copies it back, and the scheduler sizes the block by the trajectory's pages. A
@@ -54,13 +54,13 @@ const PAGE_ENCODING: &str = "a trajectory row's values in the row's order, page 
 /// These are the units one denoising group's trajectories take, `pages` a rank's of it: the
 /// group's first rank fills them in the part it copies with. Two groups save into units apart,
 /// so the region's numbering is the sum of this over the groups that save there.
-pub(crate) fn pool_pages(pages: BankPages) -> u64 {
+pub(crate) fn pool_pages(pages: BufferPages) -> u64 {
     host_pages::resuming_pages(pages.pages)
 }
 
 /// The pages a rank holds trajectories in.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct BankPages {
+pub(crate) struct BufferPages {
     /// The element type of the values.
     pub dtype: DType,
     /// The values one page holds.
@@ -72,7 +72,7 @@ pub(crate) struct BankPages {
     pub pages: u64,
 }
 
-impl BankPages {
+impl BufferPages {
     /// The bytes of one page: the bytes of every unit of the rank's part of the host latent
     /// region.
     ///
@@ -94,7 +94,7 @@ impl BankPages {
 
 /// The digest of the byte layout of a part's pages: the page encoding, the values' element type
 /// and the values of a page.
-fn layout(pages: &BankPages) -> [u8; 32] {
+fn layout(pages: &BufferPages) -> [u8; 32] {
     let mut digest = ::storage::key::Digest::new(b"uniserve-latent-page-layout");
     digest.text(PAGE_ENCODING);
     digest.text(ops::abi::name(pages.dtype));
@@ -107,7 +107,7 @@ fn layout(pages: &BankPages) -> [u8; 32] {
 /// (a video worker's statement of its layout and the rank's share of the denoiser). Two ranks of
 /// one share lay every trajectory out alike, so a block one saved is a block the other restores
 /// byte for byte.
-pub(crate) fn share(pages: &BankPages, region: &str) -> [u8; 32] {
+pub(crate) fn share(pages: &BufferPages, region: &str) -> [u8; 32] {
     let mut digest = ::storage::key::Digest::new(b"uniserve-latent-region");
     digest.bytes(&layout(pages));
     digest.number(u64::from(pages.trajectory_pages));
@@ -126,7 +126,7 @@ pub(crate) fn map_part(
     memory: &mut BufferMemory,
     client: &StorageClient,
     region: (u8, &str),
-    pages: &BankPages,
+    pages: &BufferPages,
 ) -> Result<u32> {
     let numa_node = memory.device().and_then(host_pages::numa_node);
 

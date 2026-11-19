@@ -28,7 +28,7 @@ pytestmark = [
 #: layout addresses on each of its hosts.
 HOST_GPUS = 4
 
-#: The canvas every request asks for, one of the default deployment's.
+#: The resolution every request asks for, one of the default deployment's.
 SIZE = "1344x768"
 
 #: The request shapes the layouts serve, as (seconds, prompt tokens, frames):

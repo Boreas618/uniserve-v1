@@ -75,36 +75,37 @@ fn batch_rows(operator: &'static str, rows: &RowColumns) -> Result<u64> {
     Ok(count)
 }
 
-/// Checks that `bank` is `[slots, dims…]` of `dtype`, contiguous, and answers its slot count.
-fn bank(
+/// Checks that `buffer` is `[slots, dims…]` of `dtype`, contiguous, and answers its slot count.
+fn buffer(
     operator: &'static str,
     name: &str,
-    bank: &Operand,
+    buffer: &Operand,
     dtype: DType,
     dims: &[u64],
 ) -> Result<u64> {
-    let refuse = |problem: String| Error::argument(operator, format!("the {name} bank {problem}"));
-    if bank.dtype != dtype {
+    let refuse =
+        |problem: String| Error::argument(operator, format!("the {name} buffer {problem}"));
+    if buffer.dtype != dtype {
         return Err(refuse(format!(
             "holds {}, not {}",
-            ops::abi::name(bank.dtype),
+            ops::abi::name(buffer.dtype),
             ops::abi::name(dtype)
         )));
     }
-    let slot_dims = bank.dims().iter().skip(1).map(|&dim| dim as u64);
-    if bank.rank() != dims.len() + 1 || !slot_dims.eq(dims.iter().copied()) {
+    let slot_dims = buffer.dims().iter().skip(1).map(|&dim| dim as u64);
+    if buffer.rank() != dims.len() + 1 || !slot_dims.eq(dims.iter().copied()) {
         return Err(refuse(format!(
             "is {:?}, [slots, {dims:?}] expected",
-            bank.dims()
+            buffer.dims()
         )));
     }
-    if !bank.is_row_major() {
+    if !buffer.is_row_major() {
         return Err(refuse("is not contiguous".to_owned()));
     }
-    Ok(bank.dim(0))
+    Ok(buffer.dim(0))
 }
 
-/// The trail operand of a launch and the flag the program tests: the bank, or the state bank
+/// The trail operand of a launch and the flag the program tests: the buffer, or the state buffer
 /// itself and a cleared flag when the batch keeps none, which the program then never writes.
 fn trail_operand<'a>(trail: Option<&'a Operand>, state: &'a Operand) -> (&'a Operand, i32) {
     match trail {
@@ -113,7 +114,7 @@ fn trail_operand<'a>(trail: Option<&'a Operand>, state: &'a Operand) -> (&'a Ope
     }
 }
 
-/// Checks that the trail, when the batch keeps one, is a contiguous bank of `dims` with a row for
+/// Checks that the trail, when the batch keeps one, is a contiguous buffer of `dims` with a row for
 /// every one of the batch's `tokens`.
 fn check_trail(
     operator: &'static str,
@@ -125,7 +126,7 @@ fn check_trail(
     let Some(trail) = trail else {
         return Ok(());
     };
-    let rows = bank(operator, "trail", trail, dtype, dims)?;
+    let rows = buffer(operator, "trail", trail, dtype, dims)?;
     if rows < tokens {
         return Err(Error::argument(
             operator,
@@ -197,8 +198,8 @@ impl Kernel<CausalConv1d> for CausalConv1dTriton {
         // A window is the history alone, `(K − 1) · dilation` inputs: one slot per request.
         let history = (width - 1) * u64::from(args.dilation);
         let dims = [history, channels];
-        let slots = bank(NAME, "state", &args.state, dtype, &dims)?;
-        let kept = bank(NAME, "checkpoint", &args.checkpoint, dtype, &dims)?;
+        let slots = buffer(NAME, "state", &args.state, dtype, &dims)?;
+        let kept = buffer(NAME, "checkpoint", &args.checkpoint, dtype, &dims)?;
         if kept != slots {
             return Err(Error::argument(
                 NAME,
@@ -364,8 +365,8 @@ impl Kernel<GatedDeltaRule> for GatedDeltaRuleTriton {
             StateAxes::KeyValue => [value_heads, key_dim, value_dim],
             StateAxes::ValueKey => [value_heads, value_dim, key_dim],
         };
-        let slots = bank(NAME, "state", &args.state, DType::F32, &dims)?;
-        let kept = bank(NAME, "checkpoint", &args.checkpoint, DType::F32, &dims)?;
+        let slots = buffer(NAME, "state", &args.state, DType::F32, &dims)?;
+        let kept = buffer(NAME, "checkpoint", &args.checkpoint, DType::F32, &dims)?;
         if kept != slots {
             return Err(Error::argument(
                 NAME,

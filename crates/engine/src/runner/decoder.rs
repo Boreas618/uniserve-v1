@@ -144,7 +144,7 @@ type Unit = (
 pub(crate) struct DecoderConfig {
     /// The phases the runner serves, as the scheduler names them in a batch.
     pub phases: Vec<Phase>,
-    /// The buckets the runner captures: one clip of the decoder's window per canvas
+    /// The buckets the runner captures: one clip of the decoder's window per resolution
     /// (`Bucket::clip`), or one per track (`Bucket::audio`).
     pub buckets: Buckets,
     /// The classes of the products a call reads and writes: the latents it decodes, the media it
@@ -270,7 +270,7 @@ impl DecoderRunner {
     /// splicer of another element type, a track of other channels than a track encode takes, a
     /// stream without a device or the reverse; a communicator a runner on a device whose rounds
     /// pass tails between ranks lacks, or one another runner holds or whose members are not the
-    /// round's ranks with this rank at its place; what the model or the splicer refuses: a canvas the model lays out no
+    /// round's ranks with this rank at its place; what the model or the splicer refuses: a resolution the model lays out no
     /// clip of, a timeline the splicer has no splices of; the driver's refusal of the buffers.
     pub(crate) fn new(
         model: Arc<dyn Decoder + Send + Sync>,

@@ -2,7 +2,7 @@
 //! for, the condition sets each captured layout's profile opens with, and the prompts its text
 //! encoder's eager vision encodes are profiled over.
 //!
-//! The model states the mathematics (`nn::family::VideoModel`): the canvases it generates, the
+//! The model states the mathematics (`nn::family::VideoModel`): the resolutions it generates, the
 //! timelines a duration admits, the kinds of request its network serves with their conditions'
 //! roles and extents, the rows a condition set takes, the largest references a layout's rows
 //! hold, the unit of its capacities and how a prompt presents a vision block. The deployment
@@ -13,9 +13,9 @@
 //!   a key bound over timelines of up to [`KEY_BOUND_FRAMES`] ([`VideoServing::capacity`]);
 //! - a conditioned request rides a rung of the condition ladder, which starts at
 //!   [`LEAST_CONDITION_RUNG`] and doubles ([`condition_ladder`]);
-//! - one request is captured per served canvas, kind of request, timeline, prompt capacity and
+//! - one request is captured per served resolution, kind of request, timeline, prompt capacity and
 //!   rung ([`candidates`]), each opened, outside its graph, with the condition sets a request of
-//!   its layout may encode: every keyframe set at the canvas, and the largest references, each
+//!   its layout may encode: every keyframe set at the resolution, and the largest references, each
 //!   on the smallest rung that holds it;
 //! - the text encoder warms the prompts that present the most vision rows a request's blocks
 //!   bring ([`warm_prompts`]).
@@ -32,13 +32,13 @@ use crate::worker::{Error, Result};
 /// beyond the longest output a deployment serves (fifteen seconds is 362 frames at 24 frames per
 /// second).
 ///
-/// The bound is taken over this many frames at every canvas the checkpoint generates and not over
+/// The bound is taken over this many frames at every resolution the checkpoint generates and not over
 /// the deployment's sizes and longest output, so the kernels keyed by it are one set for every
 /// deployment of a checkpoint and capacity.
 pub(crate) const KEY_BOUND_FRAMES: u32 = 1024;
 
 /// The least rung of a deployment's condition ladder, in denoiser rows: one keyframe of a 768p
-/// canvas (1008 rows), the smallest condition a request brings, rounded up to a power of two.
+/// resolution (1008 rows), the smallest condition a request brings, rounded up to a power of two.
 pub(crate) const LEAST_CONDITION_RUNG: u32 = 1024;
 
 /// A request a deployment captures its denoiser's graphs for, with the condition sets, each in
@@ -116,7 +116,7 @@ pub(crate) fn condition_ladder(capacity: u32, unit: u32) -> Vec<u32> {
 ///
 /// # Errors
 ///
-/// No size, a size the model does not generate, or the model's refusal to state its canvases.
+/// No size, a size the model does not generate, or the model's refusal to state its resolutions.
 pub(crate) fn check_sizes(model: &dyn VideoModel, sizes: &[(u32, u32)]) -> Result<()> {
     if sizes.is_empty() {
         return Err(Error::Invalid(
@@ -124,7 +124,7 @@ pub(crate) fn check_sizes(model: &dyn VideoModel, sizes: &[(u32, u32)]) -> Resul
         ));
     }
 
-    let generated = model.canvases()?;
+    let generated = model.resolutions()?;
     if let Some((width, height)) = sizes.iter().find(|size| !generated.contains(size)) {
         let named: Vec<String> = generated
             .iter()
@@ -142,7 +142,7 @@ pub(crate) fn check_sizes(model: &dyn VideoModel, sizes: &[(u32, u32)]) -> Resul
 /// The requests a deployment serving `serving` captures its denoiser's graphs for, each with the
 /// condition sets a request of its layout may open with ([`Candidate`]).
 ///
-/// One request per served canvas, kind of request the model's network serves, timeline the
+/// One request per served resolution, kind of request the model's network serves, timeline the
 /// longest output admits, prompt capacity and, for a kind that carries conditions, rung of the
 /// condition ladder; a kind without conditions reserves no condition row. A request states its
 /// kind's roles and none of its conditions: a captured graph is keyed by its layout, which the
@@ -151,7 +151,7 @@ pub(crate) fn check_sizes(model: &dyn VideoModel, sizes: &[(u32, u32)]) -> Resul
 /// A request's opening encodes its own conditions eagerly, outside any captured graph, so the
 /// profile run opens each layout once per set to measure that encode and state its kernels:
 ///
-/// - for keyframes at the canvas, every non-empty subset of the kind's roles, on the smallest
+/// - for keyframes at the resolution, every non-empty subset of the kind's roles, on the smallest
 ///   rung that holds the rows the set takes, and none a rung of the ladder cannot hold;
 /// - for references of the client's media, per rung the largest of each form the rung holds
 ///   ([`VideoModel::largest_conditions`]), each on the smallest rung that holds it, once.
@@ -170,7 +170,7 @@ pub(crate) fn candidates(model: &dyn VideoModel, serving: &VideoServing) -> Resu
     let kinds = model.requests();
 
     let mut candidates = Vec::new();
-    for &canvas in &serving.sizes {
+    for &resolution in &serving.sizes {
         for kind in &kinds {
             let rungs: Vec<Option<u32>> = if kind.roles.is_empty() {
                 vec![None]
@@ -179,16 +179,18 @@ pub(crate) fn candidates(model: &dyn VideoModel, serving: &VideoServing) -> Resu
             };
             let openings = match kind.media {
                 ConditionMedia::None => Vec::new(),
-                ConditionMedia::Canvas => keyframe_openings(model, &kind.roles, canvas, &ladder)?,
-                ConditionMedia::Client => reference_openings(model, canvas, longest, &ladder)?,
+                ConditionMedia::Resolution => {
+                    keyframe_openings(model, &kind.roles, resolution, &ladder)?
+                }
+                ConditionMedia::Client => reference_openings(model, resolution, longest, &ladder)?,
             };
 
             for &frames in &timelines {
                 for &text_tokens in &serving.text_capacities {
                     for &rung in &rungs {
                         let request = VideoRequest {
-                            width: canvas.0,
-                            height: canvas.1,
+                            width: resolution.0,
+                            height: resolution.1,
                             frames,
                             fps,
                             roles: kind.roles.clone(),
@@ -212,9 +214,9 @@ pub(crate) fn candidates(model: &dyn VideoModel, serving: &VideoServing) -> Resu
     Ok(candidates)
 }
 
-/// The keyframe sets a request at `canvas` anchoring any of `roles` may present, each with the
+/// The keyframe sets a request at `resolution` anchoring any of `roles` may present, each with the
 /// rung of `ladder` that serves it: every non-empty subset of the roles, each keyframe one frame
-/// at the canvas, on the smallest rung holding the rows the model packs it into.
+/// at the resolution, on the smallest rung holding the rows the model packs it into.
 fn keyframe_openings(
     model: &dyn VideoModel,
     roles: &[ConditionRole],
@@ -245,21 +247,21 @@ fn keyframe_openings(
     Ok(openings)
 }
 
-/// The reference sets a request at `canvas` lasting at most `longest` frames opens its layout's
+/// The reference sets a request at `resolution` lasting at most `longest` frames opens its layout's
 /// profile with, each with the rung of `ladder` that serves it: per rung, each of the largest
 /// references the rung's rows hold, alone, on the smallest rung that holds it, as a request of
 /// it rides; a set two rungs bound alike is opened once.
 fn reference_openings(
     model: &dyn VideoModel,
-    canvas: (u32, u32),
+    resolution: (u32, u32),
     longest: u32,
     ladder: &[u32],
 ) -> Result<Vec<(u32, Vec<ConditionShape>)>> {
     let mut openings: Vec<(u32, Vec<ConditionShape>)> = Vec::new();
     for &rung in ladder {
-        for reference in model.largest_conditions(canvas, longest, rung)? {
+        for reference in model.largest_conditions(resolution, longest, rung)? {
             let set = vec![reference];
-            let taken = model.condition_rows(&set, canvas)?;
+            let taken = model.condition_rows(&set, resolution)?;
 
             if let Some(served) = ladder.iter().copied().find(|served| *served >= taken) {
                 let opening = (served, set);
@@ -276,7 +278,7 @@ fn reference_openings(
 /// deployment serving `serving` ([`WarmPrompt`]), each once, in the order of the model's kinds of
 /// request.
 ///
-/// - Keyframes at the canvas fix their grids: per served size, a prompt of each count of
+/// - Keyframes at the resolution fix their grids: per served size, a prompt of each count of
 ///   keyframes up to the kind's most, each at the model's grid of the size.
 /// - References present grids that follow the client's media, so their prompts bound every
 ///   presentation the deployment admits ([`reference_prompts`]).
@@ -315,7 +317,7 @@ pub(crate) fn warm_prompts(
     };
     for kind in &kinds {
         match kind.media {
-            ConditionMedia::Canvas => {
+            ConditionMedia::Resolution => {
                 check_sizes(model, &serving.sizes)?;
                 for &(width, height) in &serving.sizes {
                     let grid = model.vision_grid(width, height)?;

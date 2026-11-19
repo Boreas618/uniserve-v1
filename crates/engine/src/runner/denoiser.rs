@@ -153,7 +153,7 @@ pub(crate) struct DenoiserConfig {
     pub classes: Vec<(Product, u8)>,
     /// The ranks of the denoising group, each holding the whole samples of its requests.
     pub ranks: u32,
-    /// The bytes of a unit of a part of the host latent region (`BankPages::page_bytes`).
+    /// The bytes of a unit of a part of the host latent region (`BufferPages::page_bytes`).
     pub page_bytes: u64,
     /// Whether this rank is the first of its denoising group in its main process: it copies the
     /// latents the last step wrote to the backing ranks of its process, and it alone there writes
@@ -1124,12 +1124,12 @@ fn stated(warm: &VideoRequest, conditioning: &[u8]) -> Result<VideoRequest> {
         .conditions
         .iter()
         .map(|condition| {
-            let (frames, canvas) = condition.media.pixels().unzip();
+            let (frames, resolution) = condition.media.pixels().unzip();
             ConditionShape {
                 role: condition.role,
                 frames: frames.unwrap_or(0),
-                height: canvas.map_or(0, |canvas| canvas.height),
-                width: canvas.map_or(0, |canvas| canvas.width),
+                height: resolution.map_or(0, |resolution| resolution.height),
+                width: resolution.map_or(0, |resolution| resolution.width),
                 audio_samples: condition
                     .media
                     .audio()

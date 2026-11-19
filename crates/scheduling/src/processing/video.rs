@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 
 /// A video raster in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Canvas {
+pub struct Resolution {
     /// Width in pixels.
     pub width: u32,
     /// Height in pixels.
@@ -43,30 +43,30 @@ impl ConditionRole {
 /// then the `size` window whose top-left corner is (`left`, `top`) kept.
 ///
 /// A stretched image is resized straight to its raster (`resized == size`,
-/// no offset); a cover-cropped keyframe is resized past the canvas and
+/// no offset); a cover-cropped keyframe is resized past the resolution and
 /// centred.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ImageFit {
     /// Size the decoded image is resized to.
-    pub resized: Canvas,
+    pub resized: Resolution,
     /// Left edge of the kept window in the resized image.
     pub left: u32,
     /// Top edge of the kept window in the resized image.
     pub top: u32,
     /// The kept raster, which the video encoder encodes.
-    pub size: Canvas,
+    pub size: Resolution,
 }
 
 /// The frames of a reference video the media reader produces.
 ///
-/// The video is resampled to the output frame rate and scaled onto `canvas`
+/// The video is resampled to the output frame rate and scaled onto `resolution`
 /// in one decoding pass; its first `start_frame` frames are skipped and the
 /// next `frames` kept. The conditioner samples the kept frames; the video encoder encodes
 /// their leading `vae_frames`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VideoClip {
-    /// The canvas of the video's own display aspect.
-    pub canvas: Canvas,
+    /// The resolution of the video's own display aspect.
+    pub resolution: Resolution,
     /// Frames of the output-rate timeline skipped at the start.
     pub start_frame: u32,
     /// Frames of the output-rate timeline kept after the start offset.
@@ -122,10 +122,10 @@ impl ConditionMedia {
 
     /// The frame count and raster of the pixels the video encoder encodes,
     /// if the condition has any.
-    pub const fn pixels(&self) -> Option<(u32, Canvas)> {
+    pub const fn pixels(&self) -> Option<(u32, Resolution)> {
         match self {
             Self::Image(fit) => Some((1, fit.size)),
-            Self::Video { clip, .. } => Some((clip.vae_frames, clip.canvas)),
+            Self::Video { clip, .. } => Some((clip.vae_frames, clip.resolution)),
             Self::Audio(_) => None,
         }
     }
@@ -174,7 +174,7 @@ pub struct VideoSpec {
     /// What the generation steers away from.
     pub negative_prompt: Option<String>,
     /// The output raster in pixels.
-    pub size: Option<Canvas>,
+    pub size: Option<Resolution>,
     /// The output's length.
     pub length: Option<Length>,
     /// The output's frame rate.
@@ -308,7 +308,7 @@ pub struct ConditionInput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoInput {
     /// The output raster.
-    pub size: Canvas,
+    pub size: Resolution,
     /// The frames it generates.
     pub num_frames: u32,
     /// The output's frame rate.

@@ -9,7 +9,9 @@ use serde_json::{Map, json};
 
 use super::*;
 use crate::chat::CHATML_TEMPLATE;
-use crate::minimax_h3::{ConditionPacking, DenoiserInfo, ReferenceLimits, ServedCanvas, VideoTask};
+use crate::minimax_h3::{
+    ConditionPacking, DenoiserInfo, ReferenceLimits, ServedResolution, VideoTask,
+};
 use crate::qwen_vl::ImageRules;
 use crate::testing::{Characters, chat};
 
@@ -281,7 +283,11 @@ fn a_template_renders_from_where_its_checkpoint_keeps_it() {
 
     let mut neither = qwen3_export_files();
     neither.remove("chat_template.jinja");
-    let Err(error) = Processor::bind(&crate::FAMILIES, binding("qwen3", neither), &Characters::chat()) else {
+    let Err(error) = Processor::bind(
+        &crate::FAMILIES,
+        binding("qwen3", neither),
+        &Characters::chat(),
+    ) else {
         panic!("a checkpoint without a template is refused");
     };
     assert!(
@@ -552,16 +558,16 @@ fn the_prompt_tail_decides_where_generation_starts() {
 /// holds a request to its rules and processes one through the tokenizer the daemon holds.
 #[test]
 fn a_minimax_h3_pipeline_binds_to_its_denoiser_and_processes_requests() {
-    let canvas = |width, height| scheduling::processing::video::Canvas { width, height };
+    let resolution = |width, height| scheduling::processing::video::Resolution { width, height };
     let description = DenoiserInfo {
         tasks: vec![VideoTask::TextToVideoAudio],
         schedule_points: 9,
         video_shift: 12.0,
         audio_shift: 3.0,
-        canvases: vec![ServedCanvas {
+        resolutions: vec![ServedResolution {
             short_edge: 768,
             aspect_ratio: "16:9".to_owned(),
-            canvas: canvas(1344, 768),
+            resolution: resolution(1344, 768),
         }],
         references: ReferenceLimits::default(),
         condition_packing: ConditionPacking::dense(0),
@@ -584,7 +590,8 @@ fn a_minimax_h3_pipeline_binds_to_its_denoiser_and_processes_requests() {
         }),
         ..Bind::default()
     };
-    let (program, bound) = Processor::bind(&crate::FAMILIES, bind.clone(), &Characters::chat()).unwrap();
+    let (program, bound) =
+        Processor::bind(&crate::FAMILIES, bind.clone(), &Characters::chat()).unwrap();
     let Bound::Video(facts) = bound else {
         panic!("a video family binds to video facts");
     };
@@ -603,7 +610,7 @@ fn a_minimax_h3_pipeline_binds_to_its_denoiser_and_processes_requests() {
         extra_params: Map::new(),
     };
     assert!(matches!(
-        program.check_video(&spec(Some(canvas(640, 640)))),
+        program.check_video(&spec(Some(resolution(640, 640)))),
         Err(InputError::Invalid { .. })
     ));
     let input = program
@@ -615,7 +622,7 @@ fn a_minimax_h3_pipeline_binds_to_its_denoiser_and_processes_requests() {
             &Characters::chat(),
         )
         .unwrap();
-    assert_eq!(input.size, canvas(1344, 768));
+    assert_eq!(input.size, resolution(1344, 768));
     assert!(input.conditions.is_empty());
     assert!(!input.prompt_token_ids.is_empty());
 

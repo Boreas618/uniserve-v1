@@ -20,7 +20,7 @@ use processing::{
     RootFile, Serving, ToolCallFormat, VideoBinding, VideoFamily, VideoInput, VideoProcessor,
     VideoSpec, Vocabulary,
 };
-use scheduling::processing::video::{Canvas, ConditionMedia, ConditionRole, ImageFit};
+use scheduling::processing::video::{ConditionMedia, ConditionRole, ImageFit, Resolution};
 
 /// A chat family whose outputs are parsed as `<think>` reasoning and JSON tool calls.
 pub const CHAT: Family = Family {
@@ -236,7 +236,7 @@ impl VideoProcessor for TestProcessor {
                         "the test processor processes images".to_owned(),
                     ));
                 };
-                let canvas = Canvas {
+                let resolution = Resolution {
                     width: image.width,
                     height: image.height,
                 };
@@ -247,10 +247,10 @@ impl VideoProcessor for TestProcessor {
                         None => ConditionRole::Reference,
                     },
                     media: ConditionMedia::Image(ImageFit {
-                        resized: canvas,
+                        resized: resolution,
                         left: 0,
                         top: 0,
-                        size: canvas,
+                        size: resolution,
                     }),
                     vision: None,
                     latent_units: vec![image.height],
@@ -262,7 +262,7 @@ impl VideoProcessor for TestProcessor {
             .encode(&request.prompt)
             .map_err(|error| InputError::Internal(error.to_string()))?;
         Ok(VideoInput {
-            size: request.size.unwrap_or(Canvas {
+            size: request.size.unwrap_or(Resolution {
                 width: 64,
                 height: 64,
             }),

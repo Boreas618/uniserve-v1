@@ -15,7 +15,7 @@ tokens are ``x[offsets[r] .. offsets[r + 1]]`` at absolute positions
 slot's state (``[slots, H, channels]``, oldest first) when ``start > 0`` and
 zero otherwise. After the row the slot's state holds its last ``H`` inputs, and
 a row whose ``checkpoints[r]`` falls in ``(start, end]`` also writes the ``H``
-inputs before that position into its slot of the checkpoint bank. A row of a
+inputs before that position into its slot of the checkpoint buffer. A row of a
 negative slot is padding: its output rows are zero and no state is touched.
 
 When ``trailing`` is set the row also keeps its **trail**: the ``H`` inputs before each of its
@@ -169,8 +169,8 @@ def _causal_conv1d_kernel(
 
         entry = tl.arange(0, KEPT)
         held = entry < HISTORY
-        bank = slot.to(tl.int64) * (HISTORY * CHANNELS)
-        stored = bank + entry[:, None].to(tl.int64) * CHANNELS + channels[None, :]
+        slot_offset = slot.to(tl.int64) * (HISTORY * CHANNELS)
+        stored = slot_offset + entry[:, None].to(tl.int64) * CHANNELS + channels[None, :]
         # The checkpoint and the new state may both read the slot's old state, and the thread that
         # stores an entry is not the one that read it: every read lands before the barrier and
         # every store after it.

@@ -26,7 +26,7 @@ pub(crate) fn register(registry: &mut Registry) {
 }
 
 /// Refuses a latent shape no `1×2×2` raster can have: every side nonzero and both of the
-/// canvas's even. An odd side is a model's shape bug, named here rather than arriving as an indexing
+/// resolution's even. An odd side is a model's shape bug, named here rather than arriving as an indexing
 /// fault in the program.
 fn even_shape(channels: u32, height: u32, width: u32) -> Result<()> {
     if channels == 0
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn an_odd_side_is_refused_before_a_launch() {
-        // A canvas side is a multiple of 32 and a latent side is that over 16, so every raster a
+        // A side of an output resolution is a multiple of 32 and a latent side is that over 16, so every raster a
         // request can produce is even. An odd one is a shape bug, refused by name.
         assert!(even_shape(24, 48, 48).is_ok());
         assert!(even_shape(24, 48, 21).is_err());

@@ -372,15 +372,15 @@ fn max_rows(
     capacity: LayoutCapacity,
     split: DenoiserSplit,
 ) -> Result<u32> {
-    let resolutions = processing::minimax_h3::named_canvases()
+    let resolutions = processing::minimax_h3::named_resolutions()
         .map_err(|error| ID.config(format!("the resolution rule: {error}")))?;
 
     let mut bound = 0;
     for resolution in &resolutions {
         for frames in (FRAMES.min_frames..=capacity.frames).step_by(FRAMES.clip_frames as usize) {
             let request = VideoRequest {
-                width: resolution.canvas.width,
-                height: resolution.canvas.height,
+                width: resolution.resolution.width,
+                height: resolution.resolution.height,
                 frames,
                 fps: FPS,
                 roles: Vec::new(),

@@ -45,7 +45,7 @@ pub struct Args {
     #[written]
     pub out: Operand,
     /// The token grid: frames, rows and columns. A request's grid varies — a clip's length and its
-    /// canvas are the request's — so it is a launch value and not a compiled one.
+    /// resolution are the request's — so it is a launch value and not a compiled one.
     pub frames: u32,
     /// Token grid rows.
     pub height: u32,

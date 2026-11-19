@@ -202,8 +202,8 @@ impl VideoModel for PackageVideo {
         self.rules.condition_bounds()
     }
 
-    fn canvases(&self) -> nn::Result<Vec<(u32, u32)>> {
-        self.rules.canvases()
+    fn resolutions(&self) -> nn::Result<Vec<(u32, u32)>> {
+        self.rules.resolutions()
     }
 
     fn timelines(&self, seconds: f64) -> nn::Result<Vec<u32>> {
@@ -218,17 +218,21 @@ impl VideoModel for PackageVideo {
         self.rules.capacity_unit()
     }
 
-    fn condition_rows(&self, conditions: &[ConditionShape], canvas: (u32, u32)) -> nn::Result<u32> {
-        self.rules.condition_rows(conditions, canvas)
+    fn condition_rows(
+        &self,
+        conditions: &[ConditionShape],
+        resolution: (u32, u32),
+    ) -> nn::Result<u32> {
+        self.rules.condition_rows(conditions, resolution)
     }
 
     fn largest_conditions(
         &self,
-        canvas: (u32, u32),
+        resolution: (u32, u32),
         frames: u32,
         rows: u32,
     ) -> nn::Result<Vec<ConditionShape>> {
-        self.rules.largest_conditions(canvas, frames, rows)
+        self.rules.largest_conditions(resolution, frames, rows)
     }
 
     fn vision_tokens(&self) -> nn::Result<VisionTokens> {

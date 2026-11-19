@@ -166,7 +166,7 @@ fn video_cases() -> Vec<VideoCase> {
             media,
             clip: VideoClip {
                 frame_rate: values[0] as u32,
-                canvas: (values[1] as u32, values[2] as u32),
+                resolution: (values[1] as u32, values[2] as u32),
                 frames: values[3] as u32,
                 // These clips' pixel rows cover every frame they decode.
                 vae_frames: values[3] as u32,
@@ -197,7 +197,7 @@ fn video_file(media: &[u8]) -> std::fs::File {
 /// The clip of `case` as [`read_video`] decodes it on its own: what a
 /// condition reading the same clip places in its rows.
 fn decoded_frames(case: &VideoCase, clip: &VideoClip) -> Vec<u8> {
-    let area = clip.canvas.0 as usize * clip.canvas.1 as usize;
+    let area = clip.resolution.0 as usize * clip.resolution.1 as usize;
     let mut frames = vec![0u8; clip.frames as usize * area * 3];
     read_video(&video_file(case.media), clip, &mut frames).expect("the clip decodes");
     frames
@@ -344,8 +344,9 @@ fn conditions_fill_both_products_from_an_image_and_a_track() {
 fn conditions_take_a_reference_video_and_an_image_into_one_product() {
     let video = &video_cases()[0];
     let image = &image_cases()[1];
-    let video_rows =
-        video.clip.frames as usize * video.clip.canvas.0 as usize * video.clip.canvas.1 as usize;
+    let video_rows = video.clip.frames as usize
+        * video.clip.resolution.0 as usize
+        * video.clip.resolution.1 as usize;
     let image_rows = image.transform.window.2 as usize * image.transform.window.3 as usize;
     let file = video_file(video.media);
     let mut pixels = vec![0u8; (video_rows + image_rows) * 3];
@@ -392,7 +393,7 @@ fn conditions_take_a_reference_videos_encoded_prefix_and_return_every_frame() {
     assert_eq!(case.clip.frames, 5);
     let mut clip = case.clip;
     clip.vae_frames = 3;
-    let area = clip.canvas.0 as usize * clip.canvas.1 as usize;
+    let area = clip.resolution.0 as usize * clip.resolution.1 as usize;
     let rows = clip.vae_frames as usize * area;
     let file = video_file(case.media);
     let mut pixels = vec![0u8; rows * 3];
@@ -430,7 +431,7 @@ fn conditions_read_a_reference_videos_soundtrack_from_its_file() {
         .collect();
     let transform = audio_transform(&values);
     let expected = floats(SOUNDTRACK);
-    let area = case.clip.canvas.0 as usize * case.clip.canvas.1 as usize;
+    let area = case.clip.resolution.0 as usize * case.clip.resolution.1 as usize;
     let rows = case.clip.vae_frames as usize * area;
     let file = video_file(case.media);
     let mut pixels = vec![0u8; rows * 3];

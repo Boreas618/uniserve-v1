@@ -1091,7 +1091,7 @@ enum ConditionRole {
 }
 
 
-message Canvas {
+message Resolution {
   uint32 width = 1;
   uint32 height = 2;
 }
@@ -1099,14 +1099,14 @@ message Canvas {
 // A still image resized to `resized`, then the `size` window at
 // (`left`, `top`) kept.
 message ImageFit {
-  Canvas resized = 1;
+  Resolution resized = 1;
   uint32 left = 2;
   uint32 top = 3;
-  Canvas size = 4;
+  Resolution size = 4;
 }
 
 message VideoClip {
-  Canvas canvas = 1;
+  Resolution resolution = 1;
   uint32 start_frame = 2;
   uint32 frames = 3;
   uint32 vae_frames = 4;

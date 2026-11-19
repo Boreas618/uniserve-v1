@@ -491,7 +491,7 @@ pub trait VideoCheckpoint: Send + Sync {
 
     /// The condition rows a layout of the denoiser a rank placing `stages` loads (`None` places
     /// the whole pipeline) holds when the deployment states no condition capacity: the rows of
-    /// the conditions the network's tasks are sized for at the largest canvas the checkpoint
+    /// the conditions the network's tasks are sized for at the largest resolution the checkpoint
     /// generates, in whole capacity units; one unit for a network whose requests carry none.
     ///
     /// Execution chooses the capacity it loads the denoiser for ([`LayoutCapacity`]): the
@@ -550,7 +550,7 @@ pub struct LayoutCapacity {
     /// The condition rows a layout holds at most; a request rides a condition rung of at most
     /// these rows ([`crate::VideoRequest::condition_rows`]).
     pub condition_rows: u32,
-    /// The longest timeline, in frames, the attention's key bound is taken over, at every canvas
+    /// The longest timeline, in frames, the attention's key bound is taken over, at every resolution
     /// the checkpoint generates.
     pub frames: u32,
 }
@@ -572,9 +572,9 @@ pub struct RequestKind {
 pub enum ConditionMedia {
     /// The request carries no condition.
     None,
-    /// One frame at the generated canvas per role: keyframes, of which a request anchors any
+    /// One frame at the generated resolution per role: keyframes, of which a request anchors any
     /// non-empty subset of the kind's roles, each at most once.
-    Canvas,
+    Resolution,
     /// The client's media's own extents: references, bounded by the largest conditions a
     /// layout's rows hold ([`VideoModel::largest_conditions`]).
     Client,
@@ -777,8 +777,8 @@ pub trait VideoModel: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Fails when the checkpoint's canvas rule states no raster of an aspect it names.
-    fn canvases(&self) -> Result<Vec<(u32, u32)>>;
+    /// Fails when the checkpoint's resolution rule states no raster of an aspect it names.
+    fn resolutions(&self) -> Result<Vec<(u32, u32)>>;
 
     /// The timelines a request lasting at most `seconds` may take, ascending: every legal frame
     /// count from the shortest a request is admitted at to the least that lasts `seconds`.
@@ -799,7 +799,7 @@ pub trait VideoModel: Send + Sync {
     /// Fails when this rank places no denoiser.
     fn capacity_unit(&self) -> Result<u32>;
 
-    /// The denoiser rows `conditions` take in a layout of a request at the canvas `canvas`
+    /// The denoiser rows `conditions` take in a layout of a request at the resolution `resolution`
     /// (`(width, height)` in pixels), as request processing packs them: a request whose
     /// conditions take these rows rides a condition rung of at least as many.
     ///
@@ -807,10 +807,10 @@ pub trait VideoModel: Send + Sync {
     ///
     /// Fails when this rank places no denoiser, or when the checkpoint states no rule to prepare
     /// a condition of the set.
-    fn condition_rows(&self, conditions: &[ConditionShape], canvas: (u32, u32)) -> Result<u32>;
+    fn condition_rows(&self, conditions: &[ConditionShape], resolution: (u32, u32)) -> Result<u32>;
 
     /// The largest conditions whose extents follow the client's media ([`ConditionMedia::Client`])
-    /// that `rows` condition rows hold, for a request at `canvas` lasting at most `frames`
+    /// that `rows` condition rows hold, for a request at `resolution` lasting at most `frames`
     /// frames: one of each form the pipeline takes (an image, a video with its soundtrack, a
     /// track alone) that the rows hold any of.
     ///
@@ -823,7 +823,7 @@ pub trait VideoModel: Send + Sync {
     /// Fails when this rank places no denoiser.
     fn largest_conditions(
         &self,
-        canvas: (u32, u32),
+        resolution: (u32, u32),
         frames: u32,
         rows: u32,
     ) -> Result<Vec<ConditionShape>>;

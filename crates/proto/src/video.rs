@@ -24,7 +24,7 @@ mod wire;
 use serde::{Deserialize, Serialize};
 
 pub use scheduling::processing::video::{
-    AudioClip, Canvas, ConditionMedia, ConditionRole, ConditionVision, ImageFit, VideoClip,
+    AudioClip, ConditionMedia, ConditionRole, ConditionVision, ImageFit, Resolution, VideoClip,
     VisionGrid,
 };
 pub use wire::ConditionsError;
@@ -72,8 +72,8 @@ impl Condition {
 
     /// Bytes of the RGB24 pixels the video encoder encodes.
     pub fn pixel_bytes(&self) -> u64 {
-        self.media.pixels().map_or(0, |(frames, canvas)| {
-            u64::from(frames) * u64::from(canvas.width) * u64::from(canvas.height) * 3
+        self.media.pixels().map_or(0, |(frames, resolution)| {
+            u64::from(frames) * u64::from(resolution.width) * u64::from(resolution.height) * 3
         })
     }
 
@@ -91,11 +91,12 @@ impl Condition {
         if self.role.is_keyframe() && !matches!(self.media, ConditionMedia::Image(_)) {
             return Err("a keyframe is one still image");
         }
-        let canvases_positive = |canvas: Canvas| canvas.width > 0 && canvas.height > 0;
+        let resolutions_positive =
+            |resolution: Resolution| resolution.width > 0 && resolution.height > 0;
         match &self.media {
             ConditionMedia::Image(fit) => {
-                if !canvases_positive(fit.size)
-                    || !canvases_positive(fit.resized)
+                if !resolutions_positive(fit.size)
+                    || !resolutions_positive(fit.resized)
                     || u64::from(fit.left) + u64::from(fit.size.width)
                         > u64::from(fit.resized.width)
                     || u64::from(fit.top) + u64::from(fit.size.height)
@@ -105,7 +106,7 @@ impl Condition {
                 }
             }
             ConditionMedia::Video { clip, .. } => {
-                if !canvases_positive(clip.canvas)
+                if !resolutions_positive(clip.resolution)
                     || clip.vae_frames == 0
                     || clip.vae_frames > clip.frames
                 {
@@ -254,7 +255,7 @@ mod tests {
     /// One condition of each media kind: a cover-cropped keyframe, an image
     /// reference, a video reference with its soundtrack and an audio reference.
     fn reference_conditions() -> Vec<Condition> {
-        let canvas = Canvas {
+        let resolution = Resolution {
             width: 1024,
             height: 768,
         };
@@ -270,13 +271,13 @@ mod tests {
                 role: ConditionRole::LastFrame,
                 bytes: bytes(0),
                 media: ConditionMedia::Image(ImageFit {
-                    resized: Canvas {
+                    resized: Resolution {
                         width: 1365,
                         height: 768,
                     },
                     left: 170,
                     top: 0,
-                    size: canvas,
+                    size: resolution,
                 }),
                 vision: None,
                 latent_units: vec![768],
@@ -286,13 +287,13 @@ mod tests {
                 role: ConditionRole::Reference,
                 bytes: bytes(1),
                 media: ConditionMedia::Image(ImageFit {
-                    resized: Canvas {
+                    resized: Resolution {
                         width: 2048,
                         height: 2048,
                     },
                     left: 0,
                     top: 0,
-                    size: Canvas {
+                    size: Resolution {
                         width: 2048,
                         height: 2048,
                     },
@@ -314,7 +315,7 @@ mod tests {
                 bytes: bytes(2),
                 media: ConditionMedia::Video {
                     clip: VideoClip {
-                        canvas,
+                        resolution,
                         start_frame: 12,
                         frames: 22,
                         vae_frames: 22,
@@ -371,7 +372,7 @@ mod tests {
     }
 
     fn image(role: ConditionRole) -> Condition {
-        let canvas = Canvas {
+        let resolution = Resolution {
             width: 64,
             height: 32,
         };
@@ -379,10 +380,10 @@ mod tests {
             role,
             bytes: 10,
             media: ConditionMedia::Image(ImageFit {
-                resized: canvas,
+                resized: resolution,
                 left: 0,
                 top: 0,
-                size: canvas,
+                size: resolution,
             }),
             vision: Some(ConditionVision {
                 grid: VisionGrid { t: 1, h: 2, w: 4 },
@@ -427,7 +428,7 @@ mod tests {
         let mut video = image(ConditionRole::Reference);
         video.media = ConditionMedia::Video {
             clip: VideoClip {
-                canvas: Canvas {
+                resolution: Resolution {
                     width: 64,
                     height: 32,
                 },

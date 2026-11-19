@@ -5,8 +5,8 @@
 //! `minimax_h3/preprocessing.py`), request preprocessing is a stage of its own beside the model's
 //! numerics. This module states every request-level fact of the family once, and the model crate
 //! reads them from here: the output clock ([`FPS`], [`AUDIO_SAMPLE_RATE`], [`AUDIO_HOP`]), the frame
-//! rule ([`FRAMES`]) and duration bounds, the canvas rule ([`CANVAS_RULE`]) and the canvases it
-//! names ([`named_canvases`]), the documented reference limits ([`REFERENCE_LIMITS`]), and the
+//! rule ([`FRAMES`]) and duration bounds, the resolution rule ([`RESOLUTION_RULE`]) and the resolutions it
+//! names ([`named_resolutions`]), the documented reference limits ([`REFERENCE_LIMITS`]), and the
 //! arithmetic that counts a condition's denoiser rows ([`patch_rows`], [`track_rows`],
 //! [`audio_latents`], [`condition_rows`]).
 //!
@@ -22,12 +22,12 @@ pub mod wire;
 
 use std::num::NonZeroU32;
 
-use scheduling::processing::video::Canvas;
+use scheduling::processing::video::Resolution;
 use serde::{Deserialize, Serialize};
 
-use crate::canvas::{CanvasError, CanvasRule};
 use crate::frames::FrameClips;
 use crate::qwen_vl::ProcessorConfig;
+use crate::resolution::{ResolutionError, ResolutionRule};
 use crate::video::{VideoBinding, VideoFamily, VideoProcessor};
 
 pub use processor::H3Processor;
@@ -56,7 +56,7 @@ pub const MIN_SECONDS: f64 = 4.0;
 pub const MAX_SECONDS: f64 = 15.0;
 
 /// The sizes a deployment prepares when it names none, `WxH` in pixels: the landscape and portrait
-/// canvases of the released checkpoint's resolution class (`CANVAS_RULE`, a 768-pixel short edge
+/// resolutions of the released checkpoint's resolution class (`RESOLUTION_RULE`, a 768-pixel short edge
 /// and `768 * 1344` pixels).
 pub const DEFAULT_SIZES: [&str; 2] = ["1344x768", "768x1344"];
 
@@ -80,13 +80,13 @@ pub const LATENT_COMPRESSION: u32 = 16;
 pub const PATCH_SIDE: u32 = 2;
 
 /// Pixels along one side of a denoiser patch: the VAE's spatial compression times the
-/// transformer's patch side, 32. Every canvas side is a multiple of it.
+/// transformer's patch side, 32. Every resolution side is a multiple of it.
 pub const PATCH_PIXELS: u32 = LATENT_COMPRESSION * PATCH_SIDE;
 
-/// The canvas rule H3 generates by: a 768-pixel short edge, an area cap of `768 * 1344` pixels,
+/// The resolution rule H3 generates by: a 768-pixel short edge, an area cap of `768 * 1344` pixels,
 /// aspects from 1:4 to 4:1, and sides on the denoiser patch's grid ([`PATCH_PIXELS`]), so a side
 /// survives the VAE's spatial compression on a whole number of transformer patches.
-pub const CANVAS_RULE: CanvasRule = CanvasRule {
+pub const RESOLUTION_RULE: ResolutionRule = ResolutionRule {
     short_edge: 768,
     max_pixels: 768 * 1344,
     multiple: PATCH_PIXELS,
@@ -94,8 +94,8 @@ pub const CANVAS_RULE: CanvasRule = CanvasRule {
     widest: (4, 1),
 };
 
-/// The aspect ratios a request names a canvas by besides `auto`, landscape first. Every H3
-/// checkpoint generates the canvas rule's canvas of each, and a deployment serves a subset.
+/// The aspect ratios a request names a resolution by besides `auto`, landscape first. Every H3
+/// checkpoint generates the resolution rule's resolution of each, and a deployment serves a subset.
 pub const NAMED_ASPECT_RATIOS: [(u32, u32); 6] =
     [(21, 9), (16, 9), (4, 3), (1, 1), (3, 4), (9, 16)];
 
@@ -121,7 +121,7 @@ pub const PROCESSOR_FILES: [(&str, &str); 2] = [
     (PROCESSOR_STAGE, ProcessorConfig::FILES[1]),
 ];
 
-/// The canvases every H3 checkpoint generates: the canvas rule's canvas of each named aspect ratio,
+/// The resolutions every H3 checkpoint generates: the resolution rule's resolution of each named aspect ratio,
 /// named by the rule's short edge and the ratio, in [`NAMED_ASPECT_RATIOS`]' order (1536x672 for
 /// 21:9 to 768x1344 for 9:16). A deployment serves a subset of them.
 ///
@@ -129,23 +129,23 @@ pub const PROCESSOR_FILES: [(&str, &str); 2] = [
 ///
 /// Fails when the rule refuses a named ratio, which a rule that states the named ratios' range does
 /// not.
-pub fn named_canvases() -> Result<Vec<ServedCanvas>, CanvasError> {
+pub fn named_resolutions() -> Result<Vec<ServedResolution>, ResolutionError> {
     NAMED_ASPECT_RATIOS
         .iter()
         .map(|&(width, height)| {
-            Ok(ServedCanvas {
-                short_edge: CANVAS_RULE.short_edge,
+            Ok(ServedResolution {
+                short_edge: RESOLUTION_RULE.short_edge,
                 aspect_ratio: format!("{width}:{height}"),
-                canvas: CANVAS_RULE.canvas(f64::from(width), f64::from(height))?,
+                resolution: RESOLUTION_RULE.resolution(f64::from(width), f64::from(height))?,
             })
         })
         .collect()
 }
 
-/// Denoiser rows of one latent frame of `canvas`: one per `2 x 2` patch of its `16x`-compressed
+/// Denoiser rows of one latent frame of `resolution`: one per `2 x 2` patch of its `16x`-compressed
 /// latent raster.
-pub const fn patch_rows(canvas: Canvas) -> u32 {
-    (canvas.height / PATCH_PIXELS) * (canvas.width / PATCH_PIXELS)
+pub const fn patch_rows(resolution: Resolution) -> u32 {
+    (resolution.height / PATCH_PIXELS) * (resolution.width / PATCH_PIXELS)
 }
 
 /// Denoiser rows of a stereo track of `latents` latent steps: one per channel per step,
@@ -214,20 +214,20 @@ impl VideoTask {
     }
 }
 
-/// A canvas a deployment serves, with the request fields that select it.
+/// A resolution a deployment serves, with the request fields that select it.
 ///
-/// The model names each canvas it generates by the pair a request selects it with; the rank
-/// declares the canvases its deployment prepares in its handshake, in the order the operator named
+/// The model names each resolution it generates by the pair a request selects it with; the rank
+/// declares the resolutions its deployment prepares in its handshake, in the order the operator named
 /// them, and the request rules resolve a target against exactly those.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ServedCanvas {
-    /// The resolution class, in pixels, such as 768: the canvas's short edge as the model names
+pub struct ServedResolution {
+    /// The resolution class, in pixels, such as 768: the resolution's short edge as the model names
     /// it.
     pub short_edge: u32,
     /// The display ratio as `W:H`, such as `16:9`.
     pub aspect_ratio: String,
     /// The raster this pair selects.
-    pub canvas: Canvas,
+    pub resolution: Resolution,
 }
 
 /// The references one `ref2va` request may carry, and the largest short edge an image reference is
@@ -297,11 +297,11 @@ impl ConditionPacking {
 /// What the video denoiser a deployment places serves, as its workers report it to request
 /// processing.
 ///
-/// The denoiser fixes its schedule, and with it every request's step count; the tasks, canvases and
+/// The denoiser fixes its schedule, and with it every request's step count; the tasks, resolutions and
 /// reference limits bound what a request may ask for, and its condition packing what its
 /// conditions may take. The engine carries it as the encoding of the request interface's
 /// `VideoDenoiser` message ([`Self::encode`]), which it does not read. The output clock, the frame
-/// rule and the canvas rule are the family's ([`FPS`], [`FRAMES`], [`CANVAS_RULE`]), not the
+/// rule and the resolution rule are the family's ([`FPS`], [`FRAMES`], [`RESOLUTION_RULE`]), not the
 /// deployment's.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DenoiserInfo {
@@ -314,10 +314,10 @@ pub struct DenoiserInfo {
     pub video_shift: f64,
     /// Shift of the audio schedule.
     pub audio_shift: f64,
-    /// The only canvases the deployment serves, each with the `(short_edge, aspect_ratio)` its
-    /// model names it by, in the order the deployment names them; the first is the canvas of a
+    /// The only resolutions the deployment serves, each with the `(short_edge, aspect_ratio)` its
+    /// model names it by, in the order the deployment names them; the first is the resolution of a
     /// request that states no size.
-    pub canvases: Vec<ServedCanvas>,
+    pub resolutions: Vec<ServedResolution>,
     /// The references one request may carry and the largest short edge an image reference is
     /// encoded at; zeros for a denoiser that takes none.
     pub references: ReferenceLimits,
@@ -355,9 +355,9 @@ impl DenoiserInfo {
     /// The encoding the engine carries: the description's `VideoDenoiser` message.
     pub fn encode(&self) -> Vec<u8> {
         let packing = &self.condition_packing;
-        let canvas = |canvas: Canvas| wire::Canvas {
-            width: canvas.width,
-            height: canvas.height,
+        let resolution = |resolution: Resolution| wire::Resolution {
+            width: resolution.width,
+            height: resolution.height,
         };
         let references = &self.references;
         prost::Message::encode_to_vec(&wire::VideoDenoiser {
@@ -369,13 +369,13 @@ impl DenoiserInfo {
             schedule_points: self.schedule_points,
             video_shift: self.video_shift,
             audio_shift: self.audio_shift,
-            canvases: self
-                .canvases
+            resolutions: self
+                .resolutions
                 .iter()
-                .map(|served| wire::ServedCanvas {
+                .map(|served| wire::ServedResolution {
                     short_edge: served.short_edge,
                     aspect_ratio: served.aspect_ratio.clone(),
-                    canvas: Some(canvas(served.canvas)),
+                    resolution: Some(resolution(served.resolution)),
                 })
                 .collect(),
             references: Some(wire::ReferenceLimits {
@@ -402,13 +402,13 @@ impl DenoiserInfo {
     pub fn decode(bytes: &[u8]) -> Result<Self, DescriptionError> {
         let message: wire::VideoDenoiser = prost::Message::decode(bytes)
             .map_err(|error| DescriptionError::Undecodable(error.to_string()))?;
-        let canvas = |canvas: Option<wire::Canvas>| {
-            canvas
-                .map(|canvas| Canvas {
-                    width: canvas.width,
-                    height: canvas.height,
+        let resolution = |resolution: Option<wire::Resolution>| {
+            resolution
+                .map(|resolution| Resolution {
+                    width: resolution.width,
+                    height: resolution.height,
                 })
-                .ok_or(DescriptionError::Missing("canvas raster"))
+                .ok_or(DescriptionError::Missing("resolution raster"))
         };
         let references = message
             .references
@@ -428,14 +428,14 @@ impl DenoiserInfo {
             schedule_points: message.schedule_points,
             video_shift: message.video_shift,
             audio_shift: message.audio_shift,
-            canvases: message
-                .canvases
+            resolutions: message
+                .resolutions
                 .into_iter()
                 .map(|served| {
-                    Ok(ServedCanvas {
+                    Ok(ServedResolution {
                         short_edge: served.short_edge,
                         aspect_ratio: served.aspect_ratio,
-                        canvas: canvas(served.canvas)?,
+                        resolution: resolution(served.resolution)?,
                     })
                 })
                 .collect::<Result<_, DescriptionError>>()?,
@@ -459,7 +459,7 @@ impl DenoiserInfo {
 
     /// Checks that tasks are named once each, the schedule has an endpoint and positive finite
     /// shifts, the reference limits bound each kind within the total with an image edge where
-    /// images are taken, and at least one canvas is served, each a positive raster named by its own
+    /// images are taken, and at least one resolution is served, each a positive raster named by its own
     /// `(short_edge, aspect_ratio)`.
     ///
     /// # Errors
@@ -491,24 +491,24 @@ impl DenoiserInfo {
             );
         }
 
-        if self.canvases.is_empty() {
-            return Err("a video denoiser prepared no canvas");
+        if self.resolutions.is_empty() {
+            return Err("a video denoiser prepared no resolution");
         }
-        if !self.canvases.iter().all(|served| {
+        if !self.resolutions.iter().all(|served| {
             served.short_edge > 0
                 && !served.aspect_ratio.is_empty()
-                && served.canvas.width > 0
-                && served.canvas.height > 0
+                && served.resolution.width > 0
+                && served.resolution.height > 0
         }) {
-            return Err("a video denoiser declares an empty canvas");
+            return Err("a video denoiser declares an empty resolution");
         }
         let mut named = std::collections::HashSet::new();
         if !self
-            .canvases
+            .resolutions
             .iter()
             .all(|served| named.insert((served.short_edge, served.aspect_ratio.as_str())))
         {
-            return Err("a video denoiser declares a canvas name twice");
+            return Err("a video denoiser declares a resolution name twice");
         }
         Ok(())
     }
@@ -579,23 +579,23 @@ pub(crate) fn vectors() -> serde_json::Value {
 mod tests {
     use super::*;
 
-    /// The canvas rule matches the reference's on named, probed and out-of-range aspects.
+    /// The resolution rule matches the reference's on named, probed and out-of-range aspects.
     #[test]
-    fn canvases_match_the_reference() {
+    fn resolutions_match_the_reference() {
         let vectors = vectors();
-        for case in vectors["canvas_cases"].as_array().unwrap() {
+        for case in vectors["resolution_cases"].as_array().unwrap() {
             let aspect = &case["aspect"];
-            let resolved =
-                CANVAS_RULE.canvas(aspect[0].as_f64().unwrap(), aspect[1].as_f64().unwrap());
+            let resolved = RESOLUTION_RULE
+                .resolution(aspect[0].as_f64().unwrap(), aspect[1].as_f64().unwrap());
             if case.get("error").is_some() {
                 assert!(resolved.is_err(), "{case}");
             } else {
-                let canvas = &case["canvas"];
+                let resolution = &case["resolution"];
                 assert_eq!(
                     resolved.unwrap(),
-                    Canvas {
-                        width: canvas[0].as_u64().unwrap() as u32,
-                        height: canvas[1].as_u64().unwrap() as u32,
+                    Resolution {
+                        width: resolution[0].as_u64().unwrap() as u32,
+                        height: resolution[1].as_u64().unwrap() as u32,
                     },
                     "{case}"
                 );
@@ -603,22 +603,22 @@ mod tests {
         }
     }
 
-    /// Every named ratio has a canvas, from 1536x672 for 21:9 to 768x1344 for 9:16.
+    /// Every named ratio has a resolution, from 1536x672 for 21:9 to 768x1344 for 9:16.
     #[test]
-    fn every_named_ratio_names_a_canvas() {
-        let canvases = named_canvases().unwrap();
-        assert_eq!(canvases.len(), NAMED_ASPECT_RATIOS.len());
-        assert_eq!(canvases[0].aspect_ratio, "21:9");
+    fn every_named_ratio_names_a_resolution() {
+        let resolutions = named_resolutions().unwrap();
+        assert_eq!(resolutions.len(), NAMED_ASPECT_RATIOS.len());
+        assert_eq!(resolutions[0].aspect_ratio, "21:9");
         assert_eq!(
-            canvases[0].canvas,
-            Canvas {
+            resolutions[0].resolution,
+            Resolution {
                 width: 1536,
                 height: 672
             }
         );
         assert_eq!(
-            canvases[5].canvas,
-            Canvas {
+            resolutions[5].resolution,
+            Resolution {
                 width: 768,
                 height: 1344
             }
@@ -628,11 +628,11 @@ mod tests {
     /// A latent frame of 1344x768 is 42 x 24 latent patches; a track pads its last latent.
     #[test]
     fn rows_follow_the_latent_raster_and_the_hop() {
-        let canvas = Canvas {
+        let resolution = Resolution {
             width: 1344,
             height: 768,
         };
-        assert_eq!(patch_rows(canvas), 42 * 24);
+        assert_eq!(patch_rows(resolution), 42 * 24);
         assert_eq!(audio_latents(800), 1);
         assert_eq!(audio_latents(801), 2);
         assert_eq!(track_rows(40), 80);
@@ -646,10 +646,10 @@ mod tests {
             schedule_points: 9,
             video_shift: 12.0,
             audio_shift: 3.0,
-            canvases: vec![ServedCanvas {
+            resolutions: vec![ServedResolution {
                 short_edge: 768,
                 aspect_ratio: "16:9".to_owned(),
-                canvas: Canvas {
+                resolution: Resolution {
                     width: 1344,
                     height: 768,
                 },
