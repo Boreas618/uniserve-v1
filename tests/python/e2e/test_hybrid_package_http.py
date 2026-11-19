@@ -25,7 +25,7 @@ forward writes and keeps snapshots of at block boundaries.
   multi-token-prediction drafter (``packages/qwen36-mtp``) verifies the
   drafts its own draft function proposes, and its greedy answers are held to
   the native family's speculating deployment's.
-- Served as a prefill replica and a decode replica, each request is handed
+- Served as a prefill replica and a decode replica, each request is passed
   off with its pages and the gated delta state's snapshot at the prompt's
   last block boundary, so the decode replica computes fewer than a block of
   each prompt; the answers are held to an undivided deployment's.
@@ -437,7 +437,7 @@ def _failed_imports(server: Server, requests: int) -> float:
 
 
 @pytest.mark.gpus(2)
-def test_a_hybrid_package_is_handed_off_without_computing_its_prompt(
+def test_a_hybrid_package_is_transferred_without_computing_its_prompt(
     deployments: Deployments, repository: Path
 ):
     prompts = PROMPTS[2:]

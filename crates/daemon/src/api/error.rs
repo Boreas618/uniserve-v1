@@ -28,7 +28,7 @@ pub enum Error {
         /// The violated invariant.
         message: String,
     },
-    /// The lowering a response is built from, or the state a handed-over response is resumed
+    /// The lowering a response is built from, or the state an adopted response is resumed
     /// from, does not state a part every response states.
     #[error("the response's lowering states no {part}")]
     Lowering {

@@ -7,7 +7,7 @@
 //! Every change reaches a device as a control operation of the rank's worker
 //! ([`Worker::control`]), which runs between the jobs submitted before and after it, once the
 //! device has passed everything the runners issued: nothing but the worker's thread issues on
-//! the device, and no job in flight shares a mapping change. An operation is handed to every
+//! the device, and no job in flight shares a mapping change. An operation is passed to every
 //! rank before any is waited for, so the devices perform it at once, and it returns once every
 //! rank's has ended.
 //!
@@ -64,7 +64,7 @@
 //! Each returns its ranks' segment tables ([`crate::memory::cache::info::CacheTable`]), whose
 //! segment `i` holds the units from the sum of the units of the segments before it. An epoch switch
 //! changes no plane: two epochs of one layout name the same regions and map the same segments, and
-//! nothing of the cache is handed over or adopted (`specs/updates.md` §3.4).
+//! nothing of the cache is passed on or adopted (`specs/updates.md` §3.4).
 //!
 //! ## Ranks on other hosts
 //!
@@ -101,7 +101,7 @@ use crate::memory::reload::{MetaWeights, Reload, paired};
 use crate::memory::room::{self, DeviceRoom};
 use crate::memory::state::StateMemory;
 use crate::memory::weights::WeightStore;
-use crate::worker::completion::Outcome;
+use crate::worker::completion::Status;
 use nn::WeightKey;
 use platform::{DeviceId, Nvml, Stream};
 use proto::request::wire::{DeviceMemory, PoolMemory};
@@ -352,7 +352,7 @@ struct Adapter {
     /// The adapter's weights, which an unload ends the retention of.
     keys: Vec<WeightKey>,
     /// Each tensor by its name in the adapter's file. Nothing reads them until a kernel package
-    /// of the epoch does; a slot's tensors are what such a package is handed.
+    /// of the epoch does; a slot's tensors are what such a package is passed.
     tensors: BTreeMap<String, nn::Tensor>,
 }
 
@@ -692,7 +692,7 @@ impl WeightBinding {
         label: &str,
         work: impl Fn(usize, &Rank) -> Work<T>,
     ) -> Result<Vec<T>> {
-        // Every rank's operation is handed over before any is waited for.
+        // Every rank's operation is passed on before any is waited for.
         let mut submitted = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
             let rank = lock(rank);
@@ -723,11 +723,11 @@ impl WeightBinding {
         let mut failure = None;
         for (submission, produced) in submitted {
             let ended = submission.and_then(|submission| match submission.wait() {
-                Outcome::Success(_) => produced
+                Status::Success(_) => produced
                     .recv()
                     .map_err(|_| Error::State("a control operation ended without its value")),
-                Outcome::Failed(fault) => Err(Error::Shared(fault)),
-                Outcome::Cancelled => Err(Error::State(
+                Status::Failed(fault) => Err(Error::Shared(fault)),
+                Status::Cancelled => Err(Error::State(
                     "the rank's worker closed before it ran the operation",
                 )),
             });

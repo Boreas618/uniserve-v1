@@ -8,3 +8,12 @@ A documented option, metric, wire or API name that changed is listed here beside
 | `uniserve.request.Canvas` | `uniserve.request.Resolution` | the engine interface's video messages (`crates/proto/src/request.proto`) |
 | `VideoClip.canvas` | `VideoClip.resolution` | the engine interface's video messages |
 | `VideoDenoiser.canvases`, `ServedCanvas.canvas` | `VideoDenoiser.resolutions`, `ServedResolution.resolution` | a MiniMax-H3 denoiser's description in `EngineInfo.video_denoiser` (`crates/processing/src/minimax_h3/wire.rs`) |
+| `outcome` label of `uniserve_requests_total` | `finish_reason` | the observation store's `stats` ([admin](admin.md#observation)) |
+| `outcome` field of a `request` event | `finish_reason` | the observation store's `events` ([admin](admin.md#observation)) |
+| `outcome` label of `uniserve_scheduler_domain_calls_total` | `status` | the observation store's `stats` |
+| `outcome` field of a Storage Server trace's `request` event | `status` | `storage_config.server_trace` |
+| `outcome` field of the convergence trace's `ended` input | `result` | the leader's `trace` ([configuration](configuration.md)) |
+| `GenerationRequest.hand_off` | `GenerationRequest.transfer` | the engine interface's requests (`crates/proto/src/request.proto`, field 19) |
+| `daemon::package::revision::Outcome` | `daemon::package::revision::Status` | the daemon's API |
+| `engine::worker::completion::Outcome` | `engine::worker::completion::Status` | the engine's API |
+| `service::Handed` | `service::SocketHandoff` | the service library's API |

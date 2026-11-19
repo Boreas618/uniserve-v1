@@ -395,7 +395,7 @@ mod tests {
         store.append(
             Kind::Request,
             labels.clone(),
-            [("outcome".to_owned(), "stop".into())]
+            [("finish_reason".to_owned(), "stop".into())]
                 .into_iter()
                 .collect(),
             4,
@@ -467,7 +467,7 @@ mod tests {
         let logs = logs("sim", &open.events);
         let record = &logs.resource_logs[0].scope_logs[0].log_records[0];
         assert_eq!(record.event_name, "request");
-        assert!(record.attributes.contains(&text("outcome", "stop")));
+        assert!(record.attributes.contains(&text("finish_reason", "stop")));
 
         cursor.advance(&batch);
         assert!(cursor.next(&store).points.is_empty());

@@ -2,7 +2,7 @@
 //! §3.5, §4.1; `specs/buffer-pool.md` §9, §11). Admissions that wait for answers let later ones
 //! pass; a request whose blocks have not arrived is left out; requests are held and merged when
 //! the queues have no room; each completion is matched to its request by its number, dropped when
-//! its owner is gone or its entries were given up, and handed to the executor before a batch
+//! its owner is gone or its entries were given up, and passed to the executor before a batch
 //! reads it; requests that name entries reach the buffer pool only with every stamp; copies end
 //! with one `Finish`; refusals and `Full` answers are applied by kind.
 //!
@@ -539,7 +539,7 @@ fn completions_of_stamped_requests_in_another_order_are_matched_by_number() {
 }
 
 /// The buffer pool wrote some completion before that of a request it took earlier; every
-/// completion the executor was handed is the buffer pool's answer to the request handed with
+/// completion the executor was passed is the buffer pool's answer to the request passed with
 /// it (the fake's record, checked at every step); each of `ids` generated all its tokens.
 fn reversed_and_ended(harness: &Harness, ids: &[RequestId]) {
     let order: HashMap<u64, usize> = numbered(harness)
@@ -563,7 +563,7 @@ fn reversed_and_ended(harness: &Harness, ids: &[RequestId]) {
     assert_eq!(harness.failure(), None);
 }
 
-/// Every completion that gives entries is handed to the executor with the request it answers,
+/// Every completion that gives entries is passed to the executor with the request it answers,
 /// and before any batch reads the entries: every block a batch's rows read, the cached prefix a
 /// request pinned included, is in the workers' tables under the row's slot when the batch is
 /// formed (SD §3.5 `answered`; BP §9, obligation 1).
@@ -607,7 +607,7 @@ fn every_completion_with_entries_is_mapped_before_a_batch_reads_them() {
     }
     harness.settle(100);
 
-    // Each answer with entries was handed over with its request and number.
+    // Each answer with entries was passed on with its request and number.
     let mapped: HashSet<(u64, String)> = harness
         .fake
         .mapped()

@@ -107,7 +107,7 @@ pub struct Tensor {
 }
 
 impl Tensor {
-    /// The tensor the base handed over as `id`.
+    /// The tensor the base passed on as `id`.
     pub(crate) fn from_handle(id: u32) -> Self {
         Self { id }
     }

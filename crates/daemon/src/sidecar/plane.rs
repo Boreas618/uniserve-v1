@@ -43,7 +43,7 @@ pub(super) struct Incoming {
 /// states.
 pub(super) type Dispatch = Arc<dyn Fn(Incoming) -> Result<(), String> + Send + Sync>;
 
-/// Serves `listener`'s connections, each frame of each handed to `dispatch`, until `stop`.
+/// Serves `listener`'s connections, each frame of each passed to `dispatch`, until `stop`.
 pub(super) async fn serve(listener: TcpListener, dispatch: Dispatch, stop: CancellationToken) {
     loop {
         let accepted = tokio::select! {

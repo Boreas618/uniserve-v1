@@ -104,7 +104,7 @@ bool staged(const uniserve_conv_call& call) {
   return call.bias != nullptr && UNISERVE_CONV_OUTPUT != CUDNN_DATA_FLOAT;
 }
 
-/// The alignment every tensor of this program is handed to cuDNN with.
+/// The alignment every tensor of this program is passed to cuDNN with.
 ///
 /// cuDNN 9 requires a tensor's byte alignment to be stated before its graph is finalized, and
 /// answers a missing one with the attribute number rather than a sentence. The buffers are the

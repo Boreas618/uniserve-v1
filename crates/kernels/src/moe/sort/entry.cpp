@@ -33,7 +33,7 @@ int32_t launch(const uniserve_moe_sort_call* call, void* stream) {
       call->num_non_exiting_tiles == nullptr) {
     return refuse(call, "moe_sort needs the router's ids and all seven metadata buffers");
   }
-  // The sort writes indices alone, but the weights it is handed must still be
+  // The sort writes indices alone, but the weights it is passed must still be
   // route weights: a call whose scales are another type is no sort's.
   if (call->scales_dtype != UNISERVE_DTYPE_F32 && call->scales_dtype != UNISERVE_DTYPE_BF16 &&
       call->scales_dtype != UNISERVE_DTYPE_F16) {

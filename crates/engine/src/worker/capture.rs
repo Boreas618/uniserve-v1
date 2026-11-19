@@ -2,7 +2,7 @@
 //!
 //! Every worker of a device starts one capture thread beside its own. The thread holds two
 //! instances of each runner's forward (`Runner::capturer`): one over graphs beside the runner's
-//! ([`Graphs::beside`]) and one over a rehearsal's graphs ([`Graphs::rehearsal`]). It is handed a
+//! ([`Graphs::beside`]) and one over a rehearsal's graphs ([`Graphs::rehearsal`]). It is passed a
 //! generation's buckets in order ([`Work`]) at warm-up and when a generation update is prepared,
 //! and for each bucket in turn:
 //!
@@ -13,7 +13,7 @@
 //!    in memory of its own, so the kernel's first use happens outside any capture
 //!    ([`Graphs::rehearse`]);
 //! 3. captures it on the capture stream and instantiates the graph ([`Graphs::capture`]);
-//! 4. hands the outcome to its worker as a job (`Job::Captured`), which installs it in the
+//! 4. hands the result to its worker as a job (`Job::Captured`), which installs it in the
 //!    runner's graphs between two batches ([`Graphs::install`]) and states the bucket ready
 //!    ([`Readiness`]).
 //!
@@ -42,7 +42,7 @@ use crate::batch::BatchOutput;
 use crate::runner::Forward;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::{Graph, Plan};
-use crate::worker::completion::{Fault, Outcome, Submission, SubmissionId, SubmissionState};
+use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState};
 use crate::worker::queue::Queue;
 use crate::worker::{Error, Job, Result};
 
@@ -58,10 +58,10 @@ pub(crate) type Pair = (Box<dyn Forward>, Box<dyn Forward>);
 /// Forward instances of runners, by each runner's index among its worker's.
 pub(crate) type Instances = BTreeMap<usize, Pair>;
 
-/// A launch table, as a graph's serving table is handed to the capture thread.
+/// A launch table, as a graph's serving table is passed to the capture thread.
 pub(crate) type Table = Vec<(&'static str, String, String)>;
 
-/// A generation's buckets handed to the capture thread.
+/// A generation's buckets passed to the capture thread.
 pub(crate) struct Work {
     /// The generation the buckets are captured under.
     pub(crate) kernels: Arc<Generation>,
@@ -81,7 +81,7 @@ pub(crate) struct Work {
 }
 
 /// What a worker hands its capture thread, in order.
-enum Handed {
+enum CaptureJob {
     /// A generation's buckets to capture.
     Work(Work),
     /// The forward instances a runner's buckets are captured over from here on: those of the
@@ -91,7 +91,7 @@ enum Handed {
 
 /// A worker's capture thread.
 pub(crate) struct Capturer {
-    work: Option<Sender<Handed>>,
+    work: Option<Sender<CaptureJob>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -108,7 +108,7 @@ impl Capturer {
         instances: Instances,
         queue: Arc<Queue>,
     ) -> Result<Self> {
-        let (work, handed) = crossbeam_channel::unbounded::<Handed>();
+        let (work, jobs) = crossbeam_channel::unbounded::<CaptureJob>();
         let mut instances = instances;
         let name = match device {
             Some(device) => format!("capture-{}", device.0),
@@ -126,10 +126,10 @@ impl Capturer {
                     _ => None,
                 };
 
-                for handed in handed {
-                    match handed {
-                        Handed::Work(work) => capture(device, &instances, &queue, &work),
-                        Handed::Renew(runner, pair) => {
+                for job in jobs {
+                    match job {
+                        CaptureJob::Work(work) => capture(device, &instances, &queue, &work),
+                        CaptureJob::Renew(runner, pair) => {
                             instances.insert(runner, pair);
                         }
                     }
@@ -143,29 +143,29 @@ impl Capturer {
         })
     }
 
-    /// Hands `work` to the thread, behind the work handed before it.
+    /// Hands `work` to the thread, behind the work passed before it.
     ///
     /// # Errors
     ///
     /// When the thread has stopped.
     pub(crate) fn submit(&self, work: Work) -> Result<()> {
-        self.send(Handed::Work(work))
+        self.send(CaptureJob::Work(work))
     }
 
     /// Has the thread capture runner `runner`'s buckets over `pair` from here on, behind the
-    /// work handed before.
+    /// work passed before.
     ///
     /// # Errors
     ///
     /// When the thread has stopped.
     pub(crate) fn renew(&self, runner: usize, pair: Pair) -> Result<()> {
-        self.send(Handed::Renew(runner, pair))
+        self.send(CaptureJob::Renew(runner, pair))
     }
 
-    fn send(&self, handed: Handed) -> Result<()> {
+    fn send(&self, job: CaptureJob) -> Result<()> {
         self.work
             .as_ref()
-            .and_then(|sender| sender.send(handed).ok())
+            .and_then(|sender| sender.send(job).ok())
             .ok_or(Error::State("the worker's capture thread has stopped"))
     }
 }
@@ -181,8 +181,8 @@ impl Drop for Capturer {
     }
 }
 
-/// Examines, rehearses and captures each bucket of `work` in order, and hands each outcome to
-/// the worker. The first failure is handed too, and ends the work: no later bucket of the
+/// Examines, rehearses and captures each bucket of `work` in order, and hands each result to
+/// the worker. The first failure is passed too, and ends the work: no later bucket of the
 /// generation is examined.
 fn capture(device: Option<DeviceId>, instances: &Instances, queue: &Queue, work: &Work) {
     let generation = work.kernels.number();
@@ -192,8 +192,8 @@ fn capture(device: Option<DeviceId>, instances: &Instances, queue: &Queue, work:
             break;
         }
 
-        let outcome = match work.instances.get(runner).or_else(|| instances.get(runner)) {
-            Some((capture, rehearsal)) => bucket_outcome(
+        let result = match work.instances.get(runner).or_else(|| instances.get(runner)) {
+            Some((capture, rehearsal)) => capture_bucket(
                 device,
                 (&**capture, &**rehearsal),
                 *runner,
@@ -206,12 +206,12 @@ fn capture(device: Option<DeviceId>, instances: &Instances, queue: &Queue, work:
                 instances.len()
             ))),
         };
-        let failed = outcome.is_err();
+        let failed = result.is_err();
 
         let job = Job::Captured {
             generation,
             key: (*runner, *bucket),
-            outcome,
+            result,
         };
         if queue.submit(job).is_err() || failed {
             break;
@@ -224,9 +224,9 @@ fn capture(device: Option<DeviceId>, instances: &Instances, queue: &Queue, work:
     }
 }
 
-/// The outcome of one bucket: its graph under `work`'s generation, or `None` when it keeps the
+/// The result of one bucket: its graph under `work`'s generation, or `None` when it keeps the
 /// graph it serves from.
-fn bucket_outcome(
+fn capture_bucket(
     device: Option<DeviceId>,
     (capture, rehearsal): (&dyn Forward, &dyn Forward),
     runner: usize,
@@ -277,7 +277,7 @@ fn bucket_outcome(
 }
 
 /// What a worker's capture thread has made ready, by generation: the buckets each generation
-/// examines, those whose outcome the worker installed, and who waits for them
+/// examines, those whose result the worker installed, and who waits for them
 /// ([`Readiness::wait`]).
 #[derive(Default)]
 pub(crate) struct Readiness {
@@ -289,7 +289,7 @@ pub(crate) struct Readiness {
 struct Progress {
     /// Every bucket the generation examines, in order, once its preparation began.
     order: Option<Vec<Key>>,
-    /// The buckets whose outcome the worker installed.
+    /// The buckets whose result the worker installed.
     ready: BTreeSet<Key>,
     /// Why the generation will not be ready: a capture that failed, or a rollback.
     failed: Option<String>,
@@ -323,7 +323,7 @@ impl Progress {
 
         for (keys, state) in std::mem::take(&mut self.waiters) {
             match self.settled(keys.as_deref()) {
-                Some(outcome) => settled.push((state, outcome)),
+                Some(result) => settled.push((state, result)),
                 None => waiting.push((keys, state)),
             }
         }
@@ -339,7 +339,7 @@ impl Readiness {
         self.change(generation, |progress| progress.order = Some(order));
     }
 
-    /// The worker installed the outcome of `key` for generation `generation`.
+    /// The worker installed the result of `key` for generation `generation`.
     pub(crate) fn ready(&self, generation: u64, key: Key) {
         self.change(generation, |progress| {
             progress.ready.insert(key);
@@ -367,7 +367,7 @@ impl Readiness {
             .and_then(|progress| progress.order.clone())
     }
 
-    /// A submission that completes once the worker installed the outcome of every bucket of
+    /// A submission that completes once the worker installed the result of every bucket of
     /// `keys` for generation `generation` (every bucket it examines when `keys` is `None`), and
     /// fails once the generation will not be ready. A bucket the generation does not examine is
     /// ready. A wait for a generation whose preparation has not begun waits for it to begin.
@@ -398,14 +398,14 @@ impl Readiness {
 
 /// Completes `settled` waits, outside the readiness's lock: completing one calls its wakers.
 fn finish(settled: Vec<(Arc<SubmissionState>, std::result::Result<(), String>)>) {
-    for (state, outcome) in settled {
-        let outcome = match outcome {
-            Ok(()) => Outcome::Success((BatchOutput::default(), Vec::new())),
+    for (state, result) in settled {
+        let status = match result {
+            Ok(()) => Status::Success((BatchOutput::default(), Vec::new())),
             Err(reason) => {
                 let fault: Arc<Fault> = Arc::new(Error::Invalid(reason));
-                Outcome::Failed(fault)
+                Status::Failed(fault)
             }
         };
-        state.finish(outcome);
+        state.finish(status);
     }
 }

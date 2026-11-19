@@ -4,11 +4,11 @@
 //! A scheduler addresses a batch, a completion of the buffer pool and a request to stamp by
 //! worker group ([`GroupId`]), never by device. A node's devices are each a rank of one worker
 //! group, and a group may have ranks on other hosts, which the engine processes there serve
-//! through a peer link ([`Remote`]). This is the one place a group's jobs are handed to its
+//! through a peer link ([`Remote`]). This is the one place a group's jobs are passed to its
 //! ranks, so a scheduler never needs to know how many devices or processes it drives:
 //!
 //! - **Every job goes to every rank.** A batch, a shadow batch, a completion to map and requests
-//!   to stamp are handed to each of the group's workers on this node and to each peer link that
+//!   to stamp are passed to each of the group's workers on this node and to each peer link that
 //!   holds its other ranks, and their submissions are joined into one that completes when every
 //!   rank's did ([`Submission::joined`]): a stamp is the largest over the ranks, a copy's
 //!   `Finish` failed when it failed on any rank, and a call failed when any rank that ran it
@@ -19,7 +19,7 @@
 //!   group's for every rank; a peer's ranks take the number the scheduler node sent. Each rank
 //!   states the numbers it has ended to the group's [`Sequences`], whose smallest over the ranks
 //!   is the group's `completed`.
-//! - **One order.** A group's jobs are handed under one lock, so every rank's queue holds them in
+//! - **One order.** A group's jobs are passed under one lock, so every rank's queue holds them in
 //!   the same order: the order their collectives need, and the order in which a completion
 //!   mapped before a batch is seen by that batch on every rank.
 //! - **Generations.** A generation's switch, the switch of some of its buckets ahead of the
@@ -72,8 +72,8 @@ struct Group {
     /// The links of the processes that hold the group's other ranks: link `j` reports as rank
     /// `workers.len() + j`.
     remotes: Vec<Arc<Remote>>,
-    /// The number of the group's last numbered job, held while any job is handed to the ranks:
-    /// every rank takes the group's jobs in the order they were handed.
+    /// The number of the group's last numbered job, held while any job is passed to the ranks:
+    /// every rank takes the group's jobs in the order they were passed.
     next: Mutex<u64>,
 }
 
@@ -215,7 +215,7 @@ impl Route {
     /// other processes serve it, as the scheduler placed the phase on the group by what all of
     /// its ranks serve (a text encoding on a group whose text encoder lies on another host, a
     /// video encode round whose units no rank here decoded). Host work the scheduler node
-    /// handed this process to run once is refused when nothing here serves it.
+    /// passed this process to run once is refused when nothing here serves it.
     pub(super) fn run(
         &self,
         sequence: u64,
@@ -242,7 +242,7 @@ impl Route {
     /// Maps `completion`, the buffer pool's answer to `request` numbered `id`, into the device
     /// block tables of every rank of `group`, under `slot`: the slot row of the request's owner on
     /// the group, or for a group that reads a class it does not write, the slot of the request's
-    /// own owner there. Every job handed to the group after it sees its entries. The submission
+    /// own owner there. Every job passed to the group after it sees its entries. The submission
     /// fails when a rank's tables refuse the pair.
     ///
     /// # Errors
@@ -281,7 +281,7 @@ impl Route {
     /// # Errors
     ///
     /// A request the workers do not stamp, a group nothing here serves, or what a queue or a
-    /// peer link refuses. Nothing is handed to any rank when a request is refused.
+    /// peer link refuses. Nothing is passed to any rank when a request is refused.
     pub fn stamp(&self, group: GroupId, requests: Vec<Request>) -> Result<Submission> {
         if let Some(request) = requests.iter().find(|request| !stamped(request)) {
             return Err(Error::Invalid(format!(
@@ -306,8 +306,8 @@ impl Route {
     }
 
     /// Switches every rank of every group, this node's workers and the peers', to the prepared
-    /// generation `generation`, between the jobs of each group handed before and after it: the
-    /// switch is handed under every group's lock, in the route's order of groups, to each of this
+    /// generation `generation`, between the jobs of each group passed before and after it: the
+    /// switch is passed under every group's lock, in the route's order of groups, to each of this
     /// node's workers and once to each peer link, whose far end hands it to its ranks in the
     /// order it arrived. It takes no number: it addresses no device block table. The submission
     /// completes once every part did.
@@ -340,7 +340,7 @@ impl Route {
     }
 
     /// A submission that completes once every rank of every group, this node's workers and the
-    /// peers', installed the outcome of every bucket of `buckets` (every bucket the generation
+    /// peers', installed the result of every bucket of `buckets` (every bucket the generation
     /// examines, when `None`) for the prepared generation `generation` (`Worker::ready`), and
     /// fails once one of them will not. It takes no place in any group's order.
     ///
@@ -373,7 +373,7 @@ impl Route {
         joined(parts)
     }
 
-    /// Commits the trial of generation `generation` on every rank, behind the jobs handed before
+    /// Commits the trial of generation `generation` on every rank, behind the jobs passed before
     /// it, as [`Route::switch`] hands a switch.
     ///
     /// # Errors
@@ -386,7 +386,7 @@ impl Route {
         )
     }
 
-    /// Rolls generation `generation` back on every rank, between the jobs handed before and
+    /// Rolls generation `generation` back on every rank, between the jobs passed before and
     /// after it, as [`Route::switch`] hands a switch.
     ///
     /// # Errors
@@ -406,8 +406,8 @@ impl Route {
         local: impl Fn(&Worker) -> Result<Submission>,
         frame: impl Fn() -> MainProcessRequest,
     ) -> Result<Submission> {
-        // Every group's order holds the job at one place: no job of any group is handed while
-        // it is handed.
+        // Every group's order holds the job at one place: no job of any group is passed while
+        // it is passed.
         let _order: Vec<_> = self.groups.iter().map(|group| lock(&group.next)).collect();
 
         let mut links: Vec<&Arc<Remote>> = Vec::new();
@@ -443,7 +443,7 @@ impl Route {
 }
 
 impl Group {
-    /// Whether `batch`, handed with `pass` and `shadow`, is host work its rows leave to no rank
+    /// Whether `batch`, passed with `pass` and `shadow`, is host work its rows leave to no rank
     /// (module documentation): `None` for any other job; otherwise whether every process runs
     /// it ([`crate::batch::Variant::dealt`]) and the rank of this node that runs it, the first
     /// of this node's workers of the group that serves its phase, `None` when none here does.
@@ -571,11 +571,11 @@ impl Group {
 }
 
 /// `parts`, the same job's submissions on the ranks of a group, as one submission: the first
-/// part's outcome, unless another failed, with the requests of every part joined.
+/// part's result, unless another failed, with the requests of every part joined.
 fn joined(mut parts: Vec<Submission>) -> Result<Submission> {
     if parts.is_empty() {
         return Err(Error::Invalid(
-            "a job was handed to no worker and no peer link".to_owned(),
+            "a job was passed to no worker and no peer link".to_owned(),
         ));
     }
 

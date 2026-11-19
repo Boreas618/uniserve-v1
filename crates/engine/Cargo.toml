@@ -20,7 +20,7 @@ anyhow.workspace = true
 # The step values every scheduler reads from its next step on, one snapshot the control thread
 # replaces (`proto::config::Tuning`).
 arc-swap.workspace = true
-# Byte views of plain numeric slices handed to device copies.
+# Byte views of plain numeric slices passed to device copies.
 bytemuck.workspace = true
 # The `engine` command's arguments (`command::Args`), a command of the `uniserve` executable.
 clap.workspace = true

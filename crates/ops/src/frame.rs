@@ -141,7 +141,7 @@ pub fn channels_last_strides(dims: [u64; 5]) -> [u64; 5] {
 ///
 /// The view's vector decides. A frame one channel wide has two different vectors for one memory
 /// order — the row-major one still steps the channel axis a whole frame — and a kernel stores
-/// through whichever vector it was handed, so reading the extent instead of the vector would let one
+/// through whichever vector it was passed, so reading the extent instead of the vector would let one
 /// buffer run two ways in one deployment.
 pub fn is_channels_last(out: &Operand) -> bool {
     // Only a five-axis frame has a channels-last order.

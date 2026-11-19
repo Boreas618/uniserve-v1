@@ -157,7 +157,7 @@ stages! {
     Preprocess = 6, "preprocess", Daemon, Request;
     /// The daemon chose the replica and scheduler of the request.
     Route = 7, "route", Daemon, Request;
-    /// The daemon handed the request to its engine, until the engine accepted it.
+    /// The daemon passed the request to its engine, until the engine accepted it.
     Submit = 8, "submit", Daemon, Request;
     /// The daemon detokenized one event's tokens.
     Detokenize = 9, "detokenize", Daemon, Request;
@@ -600,7 +600,7 @@ pub fn spans(records: &[(Label, Vec<Record>)]) -> Vec<Span> {
             Name::Stage(stage.name().to_owned()),
             stage.owner(),
         );
-        // A stage handed between threads, such as a request's from a main process's control
+        // A stage passed between threads, such as a request's from a main process's control
         // thread to its scheduler, is placed where it ended when it began nowhere in particular.
         let label = match begin.label {
             Label::None => edge.label,

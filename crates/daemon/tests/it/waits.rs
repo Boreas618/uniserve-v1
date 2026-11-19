@@ -102,11 +102,11 @@ impl Leader {
 }
 
 /// Runs `wait` on a thread of its own, as the daemon runs its waits on its blocking pool, and
-/// returns where its outcome arrives.
+/// returns where its result arrives.
 fn spawn<T: Send + 'static>(wait: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
-    let (outcome, arrived) = mpsc::channel();
+    let (result, arrived) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = outcome.send(wait());
+        let _ = result.send(wait());
     });
     arrived
 }

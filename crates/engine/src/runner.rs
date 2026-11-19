@@ -32,7 +32,7 @@
 //!    alone.
 //! 3. [`Runner::execute`] with the batch and the tables, or for a shadow turn
 //!    [`Runner::prepare_shadow_inputs`] with the batch and the tables.
-//! 4. [`Runner::wait_copies`] on every runner that was handed copies in step 2, once the batch's
+//! 4. [`Runner::wait_copies`] on every runner that was passed copies in step 2, once the batch's
 //!    runner returned.
 //!
 //! ## Which runner runs a copy
@@ -46,7 +46,7 @@
 //! vision encode is run by the causal runner, and a trajectory's save that starts with an encode
 //! by the denoiser, the one media runner that maps the trajectory rows. A copy without runs lies
 //! in other ranks' memory and asks nothing of this rank. A copy with runs that no runner maps is
-//! a defect of the rank's wiring: no runner is handed it, and the worker reports it failed
+//! a defect of the rank's wiring: no runner is passed it, and the worker reports it failed
 //! (`Finish { ok: false }`) and logs the regions no runner maps.
 //!
 //! A batch whose work is the host's, a host phase of a media request, runs off the worker
@@ -498,7 +498,7 @@ pub trait Runner: Forward {
     /// memory owners were told the numbers; a runner reaches some owners only through what
     /// issues its work, so it is asked mutably.
     ///
-    /// The default maps none: a runner that holds no request memory is handed no copy.
+    /// The default maps none: a runner that holds no request memory is passed no copy.
     fn maps(&mut self, region: u8) -> bool {
         let _ = region;
         false
@@ -512,7 +512,7 @@ pub trait Runner: Forward {
     ///
     /// When a copy cannot be issued. The worker then reports every one of `copies` failed
     /// (`Finish { ok: false }`) and still runs the batch, whose end covers whatever was issued.
-    /// The default refuses every copy: a runner that maps no region is handed none.
+    /// The default refuses every copy: a runner that maps no region is passed none.
     fn copy(&mut self, copies: &[BlockCopy]) -> Result<()> {
         match copies.first() {
             Some(copy) => Err(crate::worker::Error::Unsupported(format!(
@@ -525,7 +525,7 @@ pub trait Runner: Forward {
 
     /// Returns once the device has completed every copy [`Runner::copy`] issued, also when
     /// another runner serves the batch the copies started with. The worker calls it on each
-    /// runner it handed copies to once the batch's runner returned, and on every runner before
+    /// runner it passed copies to once the batch's runner returned, and on every runner before
     /// a job that needs nothing in flight on the device.
     ///
     /// # Errors
@@ -538,7 +538,7 @@ pub trait Runner: Forward {
 }
 
 /// The forward instance of a runner whose work is the host's (`Runner::capturer`): it states no
-/// bucket, so its capture thread is handed none.
+/// bucket, so its capture thread is passed none.
 pub struct HostForward {
     graphs: Graphs,
 }

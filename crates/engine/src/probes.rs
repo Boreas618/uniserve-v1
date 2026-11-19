@@ -4,7 +4,7 @@
 //! The process holds one probe runtime ([`registry::Runtime`]) on a thread of its own: the
 //! built-in step probes (`step-probes`) and the probes of the deployment's module, attached to
 //! the functions the engine calls and launches. A call of an attached function is recorded where
-//! it returns as a [`Closed`] and handed to that thread ([`close`]), so no step waits for a probe;
+//! it returns as a [`Closed`] and passed to that thread ([`close`]), so no step waits for a probe;
 //! the metrics the probes wrote leave with the next statistics of a scheduler ([`take`]), which
 //! the daemon keeps as the deployment's time series.
 //!

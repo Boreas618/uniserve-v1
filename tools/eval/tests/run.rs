@@ -133,7 +133,7 @@ async fn query(State(admin): State<Arc<Admin>>, body: Bytes) -> Response {
             (8.0, 4, 0.75)
         };
         return axum::Json(json!([
-            {"name": "uniserve_requests_total", "labels": {"outcome": "length", "replica": "0"},
+            {"name": "uniserve_requests_total", "labels": {"finish_reason": "length", "replica": "0"},
              "total": requests, "count": null, "sum": null},
             {"name": "uniserve_ttft_seconds", "labels": {},
              "total": 0.1, "count": count, "sum": sum},
@@ -142,7 +142,7 @@ async fn query(State(admin): State<Arc<Admin>>, body: Bytes) -> Response {
     }
     axum::Json(json!([
         {"time": now_ns(), "name": "uniserve_requests_total",
-         "labels": {"outcome": "length", "replica": "0"}, "value": 3.0, "revision": 2},
+         "labels": {"finish_reason": "length", "replica": "0"}, "value": 3.0, "revision": 2},
     ]))
     .into_response()
 }
@@ -407,7 +407,7 @@ command = ["true"]
     assert_eq!(
         observed["counter_deltas"],
         json!({
-            r#"uniserve_requests_total{outcome="length",replica="0"}"#: 3.0,
+            r#"uniserve_requests_total{finish_reason="length",replica="0"}"#: 3.0,
             "uniserve_ttft_seconds_count": 2.0,
             "uniserve_ttft_seconds_sum": 0.5,
         }),

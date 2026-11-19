@@ -108,7 +108,7 @@ impl BufferPool {
     }
 
     /// R5: a clone is a new private block that the worker fills from the
-    /// cached one; the cached block is never handed out as private.
+    /// cached one; the cached block is never given out as private.
     pub(super) fn clone_block(
         &mut self,
         queue: QueueId,

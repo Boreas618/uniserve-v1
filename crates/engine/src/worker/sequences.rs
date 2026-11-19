@@ -3,7 +3,7 @@
 //!
 //! The engine numbers a group's jobs that read or write its device block tables (a batch, a
 //! shadow batch) when it hands them to the group's ranks, and every rank takes them in that
-//! order. A rank has *ended* number `n` once every numbered job it was handed up to `n` has ended
+//! order. A rank has *ended* number `n` once every numbered job it was passed up to `n` has ended
 //! on its device: its stream event awaited. The group's `completed` is the smallest ended
 //! sequence over its ranks, this node's workers and the processes on other hosts that hold the
 //! group's other ranks, each of which reports the smallest over its own. It is a level the

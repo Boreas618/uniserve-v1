@@ -83,7 +83,7 @@ class Target:
     @classmethod
     def named(cls, name: str) -> Target:
         """The target ``name`` with its facts, for a compilation outside a
-        cache: the same description, ``targets.toml``, a request is handed.
+        cache: the same description, ``targets.toml``, a request is passed.
         """  # noqa: D205
         described = tomllib.loads(
             importlib.resources.files(__package__)

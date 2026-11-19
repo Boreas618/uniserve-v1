@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 //! The NVFP4 kernels on the device: the encoder against its input, and the packed product
-//! against the product of the bytes it is handed, computed on the CPU in FP64.
+//! against the product of the bytes it is passed, computed on the CPU in FP64.
 //!
 //! The encoder's bytes are read as the operator documents them (two E2M1 codes a byte, the low
 //! nibble first; one E4M3 scale per sixteen elements, relative to the row's factor) and each

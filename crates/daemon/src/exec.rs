@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
-use service::Handed;
+use service::SocketHandoff;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -226,7 +226,7 @@ fn read_config(printed: &str) -> anyhow::Result<crate::config::Config> {
     Ok(options)
 }
 
-/// Executes `image`, an open executable, with the deployment `routes` serves on `node` handed
+/// Executes `image`, an open executable, with the deployment `routes` serves on `node` passed
 /// over: the next image serves with `config`, or the options the serving engine runs with when
 /// unset, and converges `then`, following it on the command's connection `commanded`.
 /// `previous` is the image the next image executes again on a refusal or a rollback (this
@@ -725,7 +725,7 @@ async fn go_on(
                 .control
                 .as_ref()
                 .map(|(at, unix, received)| {
-                    service::Connection::resume(Handed {
+                    service::Connection::resume(SocketHandoff {
                         descriptor: take(&mut taken, *at)?,
                         unix: *unix,
                         received: received.clone(),
@@ -935,7 +935,7 @@ async fn go_on(
         build = proto::BUILD,
         responses = adopted.len(),
         connections = idle.len(),
-        "this image goes on with the deployment the exec handed over"
+        "this image goes on with the deployment the exec handoff over"
     );
 
     let start = crate::http::node::Start {
@@ -992,7 +992,7 @@ fn resume_listener(
 
 /// The epoch record and the process row of an epoch the next image adopts, `(engine,
 /// interface, build)` its engine's launch generation, the version of the engine interface it
-/// attached in and the build its hello stated, with the process id `pid` the service handed over
+/// attached in and the build its hello stated, with the process id `pid` the service passed on
 /// for it. The record states the engine's build, so the next update of the deployment to engines
 /// of this image's build is an epoch. The record's own generation stays `None`: that is the model
 /// generation the engine numbers its package modules by, which this image never saw.

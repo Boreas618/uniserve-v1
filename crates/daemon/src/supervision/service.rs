@@ -11,7 +11,7 @@
 //! One thread does all of it. It blocks until something it can act on
 //! happens: a connection's bytes or close, a listener's pending connection,
 //! a supervised process's exit (each process's pidfd turns readable), or the
-//! service's waker, which every other thread fires once it handed the thread
+//! service's waker, which every other thread fires once it passed the thread
 //! work (a command, a request, an ended preparation, a stop). No request
 //! waits behind another node's, and nothing is observed by a clock.
 //!
@@ -44,14 +44,14 @@ use proto::process::{
     StorageConfigured, ToMember, TransfersThrottled, Unnumbered, Unserved, Upstream, UsageReport,
     Welcome, downstream, event, from_member, hello, reply, request, to_member, upstream,
 };
-use service::{Connection, Handed, Listener, Waker};
+use service::{Connection, Listener, SocketHandoff, Waker};
 
 use crate::supervision::claims::{self, ClaimHolder};
 use crate::supervision::processes::Start;
 use crate::supervision::supervisor::{Asker, Owner, ProcessesHandoff, Supervisor};
 
 /// What the service thread reads its stop from, and the waker every other thread fires once it
-/// handed the thread work.
+/// passed the thread work.
 pub(crate) struct Stop {
     pub(crate) requested: Arc<AtomicBool>,
     /// Set to stop for an exec: the thread hands what it serves over
@@ -605,7 +605,7 @@ pub(crate) struct Greeting {
 }
 
 /// The versions a node's connections agreed on, which the service publishes every round: a hot
-/// exec's next image goes on with the connections it is handed only when it speaks each.
+/// exec's next image goes on with the connections it is passed only when it speaks each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Spoken {
     /// The engine interface's, on the connections of the process socket (the engines' links,
@@ -1410,7 +1410,7 @@ pub(crate) struct ConnectionHandoff {
 }
 
 impl ConnectionHandoff {
-    fn of(connection: &Handed) -> Self {
+    fn of(connection: &SocketHandoff) -> Self {
         Self {
             unix: connection.unix,
             received: connection.received.clone(),
@@ -1418,7 +1418,7 @@ impl ConnectionHandoff {
     }
 
     fn resume(self, descriptor: OwnedFd) -> anyhow::Result<Connection> {
-        Ok(Connection::resume(Handed {
+        Ok(Connection::resume(SocketHandoff {
             descriptor,
             unix: self.unix,
             received: self.received,
@@ -1471,7 +1471,7 @@ impl LeaderService {
             nodes,
             peers,
             next_connection,
-            // The links follow from the roles that are handed over.
+            // The links follow from the roles that are passed on.
             links: _,
             stops,
             pending: _,
@@ -1540,7 +1540,7 @@ impl LeaderService {
     }
 }
 
-/// Goes on with the service the previous image handed over, with its descriptors in the handoff's
+/// Goes on with the service the previous image passed on, with its descriptors in the handoff's
 /// order, until `stop`: on the leader with the updater's ends `updater`.
 pub(crate) fn resume(
     host: String,
@@ -1573,14 +1573,14 @@ pub(crate) fn resume(
                 .transpose()?;
             let mut adopted = HashMap::new();
             let mut links = Links::default();
-            for handed in peers {
-                links.insert(handed.role, handed.id);
+            for handoff in peers {
+                links.insert(handoff.role, handoff.id);
                 adopted.insert(
-                    handed.id,
+                    handoff.id,
                     Peer {
-                        connection: handed.connection.resume(next()?)?,
-                        role: handed.role,
-                        version: handed.version,
+                        connection: handoff.connection.resume(next()?)?,
+                        role: handoff.role,
+                        version: handoff.version,
                     },
                 );
             }

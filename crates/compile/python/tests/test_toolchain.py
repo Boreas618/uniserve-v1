@@ -85,7 +85,7 @@ def test_the_description_names_this_environment_and_its_compilers():
         assert set(cudnn) == {"version", "include", "lib"}
 
 
-def test_the_description_reads_back_as_a_compilation_is_handed_it():
+def test_the_description_reads_back_as_a_compilation_is_given_it():
     description = described()
     toolchain = Toolchain.from_json(description)
     assert json.loads(toolchain.to_json()) == description

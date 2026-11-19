@@ -56,7 +56,7 @@ pub trait Session: Send + 'static {
     fn migrate(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 
     /// Freezes at the boundary just reached and reports the state the next image
-    /// continues from; `None` when this response cannot be handed over, for
+    /// continues from; `None` when this response cannot be passed on, for
     /// example because its request cannot migrate.
     fn freeze(&mut self) -> Option<Application>;
 

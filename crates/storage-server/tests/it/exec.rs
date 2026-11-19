@@ -28,7 +28,7 @@ use crate::transfer::{Paths, calibration, end_of, span, tensor_region, transfer_
 /// (`tools/verification/device-storage`).
 #[test]
 fn an_exec_under_load_hands_everything_over() {
-    // The calibration the next image reads from the settings it is handed, as the server does.
+    // The calibration the next image reads from the settings it is passed, as the server does.
     let calibrated = tempfile::tempdir().unwrap();
     let path = calibrated.path().join("transfer.json");
     std::fs::write(
@@ -56,7 +56,7 @@ fn an_exec_under_load_hands_everything_over() {
     daemon.publish(vec![1]).unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
-    let handed = Arc::new(AtomicBool::new(false));
+    let passed = Arc::new(AtomicBool::new(false));
     let after = Arc::new(AtomicU64::new(0));
     let workers: Vec<_> = (0..4_u8)
         .map(|rank| {
@@ -80,8 +80,8 @@ fn an_exec_under_load_hands_everything_over() {
                     ],
                 )
                 .unwrap();
-            let (stop, handed, after) =
-                (Arc::clone(&stop), Arc::clone(&handed), Arc::clone(&after));
+            let (stop, passed, after) =
+                (Arc::clone(&stop), Arc::clone(&passed), Arc::clone(&after));
             std::thread::spawn(move || {
                 let mut round = 0_u64;
                 while !stop.load(Ordering::Acquire) {
@@ -105,7 +105,7 @@ fn an_exec_under_load_hands_everything_over() {
                         }
                     };
                     assert_eq!(end_of(&mut worker, task), (64, TaskStatus::Complete));
-                    if handed.load(Ordering::Acquire) {
+                    if passed.load(Ordering::Acquire) {
                         after.fetch_add(1, Ordering::AcqRel);
                     }
                     round += 1;
@@ -119,7 +119,7 @@ fn an_exec_under_load_hands_everything_over() {
     std::thread::sleep(Duration::from_millis(200));
     server.exec(Some(helper()));
     let deadline = Instant::now() + Duration::from_secs(60);
-    handed.store(true, Ordering::Release);
+    passed.store(true, Ordering::Release);
     let second = transfer_pid(&server.socket, Some(first));
     assert_ne!(second, first);
     while after.load(Ordering::Acquire) < 40 {

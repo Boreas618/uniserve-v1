@@ -91,7 +91,7 @@ pub(super) fn empty() -> SchedulerStats {
 }
 
 impl Scheduler {
-    /// Counts a batch handed to its executor: one more batch submitted, and its calls launched in
+    /// Counts a batch passed to its executor: one more batch submitted, and its calls launched in
     /// its phase's domain, where each holds a credit until its output is applied. `formed` is the
     /// start of the step that formed the batch: each call is charged the scheduler's time from
     /// there to its submission.

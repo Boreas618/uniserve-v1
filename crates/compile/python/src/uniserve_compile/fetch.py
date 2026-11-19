@@ -46,7 +46,7 @@ its identity and origin per machine (``[machine.<name>]``, by the name
 ``pins/<name>.<machine>.sha256``; a machine the pin states nothing for has no
 such pin.
 
-The cache is the compile cache's: a build is handed its root in its request
+The cache is the compile cache's: a build is passed its root in its request
 (:attr:`uniserve_compile.request.Request.cache`), and
 ``uniserve-compile provision PIN --cache DIR`` fills it by hand.
 """

@@ -34,13 +34,13 @@ pub enum Source {
         kernel: &'static str,
     },
     /// A CuTe DSL program: the build module `module` among `files`, whose `spec(request)` states
-    /// the compilation of the constants it is handed.
+    /// the compilation of the constants it is passed.
     CuteDsl {
         files: &'static [File],
         module: &'static str,
     },
     /// CUDA C++ compiled by nvcc: the build module `module` among `files`, whose
-    /// `compile(request)` compiles the units it chooses for the constants it is handed into a
+    /// `compile(request)` compiles the units it chooses for the constants it is passed into a
     /// cubin or a native library.
     Cuda {
         files: &'static [File],

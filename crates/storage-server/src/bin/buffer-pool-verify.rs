@@ -54,7 +54,7 @@ enum Verify {
 }
 
 fn main() -> ExitCode {
-    let outcome = match Verify::parse() {
+    let result = match Verify::parse() {
         Verify::Enumerate {
             states,
             configurations,
@@ -62,7 +62,7 @@ fn main() -> ExitCode {
         Verify::Replay { traces, states } => replay_all(&traces, states.as_deref()),
         Verify::Plane { traces, out } => plane_all(&traces, &out),
     };
-    match outcome {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             eprintln!("{failure}");

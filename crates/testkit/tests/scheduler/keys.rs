@@ -79,7 +79,7 @@ fn reads(harness: &Harness, owner: OwnerId) -> bool {
 }
 
 /// The first cache position request `id`'s first prefill after the `skip` first batches the
-/// executor was handed wrote: where its computation started.
+/// executor was passed wrote: where its computation started.
 fn first_written(harness: &Harness, id: RequestId, skip: usize) -> i32 {
     let batches = harness.batches().into_iter().skip(skip);
     let mut prefills =

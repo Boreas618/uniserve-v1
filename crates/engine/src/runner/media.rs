@@ -95,7 +95,7 @@ use crate::runner::graphs::Graphs;
 use crate::runner::thread_pool::{HostAction, HostTask, ThreadPool};
 use crate::runner::{Forward, Runner};
 use crate::runner::{performed, settle};
-use crate::worker::completion::{Outcome, Waker};
+use crate::worker::completion::{Status, Waker};
 use crate::worker::{Error, Result};
 
 /// The bytes of the length an encoded unit's row starts with ([`media::frame_unit`]).
@@ -171,7 +171,7 @@ pub(crate) struct MediaHost {
     /// The process's encoders, muxers and readers, and the assemblies under way.
     media: Arc<media::MediaRunner>,
     /// The assemblies the runner opened, by slot: the request whose MP4 is assembled and the
-    /// units handed to it so far.
+    /// units passed to it so far.
     assemblies: Vec<(u32, proto::request::RequestId, u32)>,
     /// The batches whose host work runs: when the work started, and each row's.
     running: Vec<(BatchId, Instant, Vec<Running>)>,
@@ -371,9 +371,9 @@ impl MediaHost {
             }
 
             Phase::Mux if row.rounds > 0 => {
-                let handed = self.handed(row)?;
+                let muxed = self.muxed(row)?;
                 let at = self.assemble(row)?;
-                let count = handed.len();
+                let count = muxed.len();
                 let taken = u32::try_from(count).unwrap_or(u32::MAX);
                 self.assemblies[at].2 = self.assemblies[at].2.saturating_add(taken);
 
@@ -549,14 +549,14 @@ impl MediaHost {
                 if row.rounds == 0 {
                     return Ok((Vec::new(), Vec::new()));
                 }
-                let handed = self.handed(row)?;
-                if reads.len() != handed.len() {
+                let muxed = self.muxed(row)?;
+                if reads.len() != muxed.len() {
                     return Err(mismatched());
                 }
 
                 let units = self.units(row.frames)?;
                 let (height, width) = (row.height, row.width);
-                let rows = handed
+                let rows = muxed
                     .zip(reads)
                     .map(|(unit, &encoded_at)| {
                         let run = self.read(tables, row.slot, Product::EncodedUnits, encoded_at)?;
@@ -666,12 +666,12 @@ impl MediaHost {
 
     /// The units a muxing call of `row` hands over: its rounds after the units the request's
     /// assembly holds.
-    fn handed(&self, row: &MediaRow) -> Result<Range<usize>> {
+    fn muxed(&self, row: &MediaRow) -> Result<Range<usize>> {
         let held = self
             .assemblies
             .iter()
             .find(|(slot, request, _)| (*slot, *request) == (row.slot, row.request))
-            .map_or(0, |(.., handed)| *handed);
+            .map_or(0, |(.., muxed)| *muxed);
         let count = row.rounds.saturating_mul(self.config.round.width());
 
         self.round(self.units(row.frames)?, held, count)
@@ -937,13 +937,13 @@ impl MediaHost {
             })?;
         let (_, started, rows) = self.running.swap_remove(at);
 
-        let outcomes: Vec<Outcome<Arc<Produced>>> =
+        let statuses: Vec<Status<Arc<Produced>>> =
             rows.iter().map(|(task, _)| task.wait()).collect();
 
         // What each row writes is checked before any copy is issued.
         let mut writes = Vec::new();
-        for ((_, outputs), outcome) in rows.iter().zip(&outcomes) {
-            let Outcome::Success(produced) = outcome else {
+        for ((_, outputs), status) in rows.iter().zip(&statuses) {
+            let Status::Success(produced) = status else {
                 continue;
             };
             if produced.0.len() != outputs.len() {
@@ -979,16 +979,16 @@ impl MediaHost {
         issued?;
         settled?;
 
-        let calls = outcomes
+        let calls = statuses
             .iter()
             .zip(&batch.media)
-            .map(|(outcome, row)| match outcome {
-                Outcome::Success(produced) => CallOutput {
+            .map(|(status, row)| match status {
+                Status::Success(produced) => CallOutput {
                     media_output: produced.1.clone(),
                     ..performed()
                 },
-                Outcome::Failed(error) => failed(batch.phase, row, &error.to_string()),
-                Outcome::Cancelled => failed(
+                Status::Failed(error) => failed(batch.phase, row, &error.to_string()),
+                Status::Cancelled => failed(
                     batch.phase,
                     row,
                     "the media thread pool withdrew the work before it ran",
@@ -1471,7 +1471,7 @@ fn read_conditions(
 
             match decoded[index].as_ref() {
                 // A video's block reads the frames its conditioner sampled from every kept frame,
-                // and those frames are what the reader handed back.
+                // and those frames are what the reader given back.
                 Some(video) => {
                     let (width, height) = video.clip.resolution;
                     let frame = width as usize * height as usize * 3;
@@ -2182,8 +2182,8 @@ mod tests {
     /// What `submission`, which succeeds, returned.
     fn returned(submission: crate::worker::completion::Submission) -> (BatchOutput, Vec<Request>) {
         match submission.wait_timeout(LONG) {
-            Some(Outcome::Success(returned)) => returned,
-            Some(Outcome::Failed(error)) => panic!("the job failed: {error}"),
+            Some(Status::Success(returned)) => returned,
+            Some(Status::Failed(error)) => panic!("the job failed: {error}"),
             other => panic!("the job did not succeed: {other:?}"),
         }
     }
@@ -2227,7 +2227,7 @@ mod tests {
 
         // Batch 3 ran and ended while the host batch's work waited: the group's completed word
         // stays below the host batch, and a release stamped now carries the last number launched.
-        assert!(host_batch.outcome().is_none());
+        assert!(host_batch.status().is_none());
         assert_eq!(route.completed(GROUP).unwrap(), 1);
         let release_block = |after| Request::Release {
             owner: OWNER,

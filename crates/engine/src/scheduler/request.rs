@@ -69,7 +69,7 @@ pub(crate) struct Request {
     /// row there (from `Attached`; 0, a row no owner holds, until then), and
     /// whether that group has seen it.
     pub attachments: Vec<(GroupId, OwnerId, u32, bool)>,
-    /// Per phase, the calls handed to the executor.
+    /// Per phase, the calls passed to the executor.
     pub scheduled: [u32; Phase::COUNT],
     /// Per phase, the calls whose output was applied, in index order.
     pub completed: [u32; Phase::COUNT],
@@ -326,7 +326,7 @@ impl Request {
         resumed.saturating_add(self.output_tokens())
     }
 
-    /// The calls of `phase` handed to the executor whose output has not been applied.
+    /// The calls of `phase` passed to the executor whose output has not been applied.
     pub(crate) fn in_flight(&self, phase: Phase) -> u32 {
         let index = phase.index();
         match (self.scheduled.get(index), self.completed.get(index)) {
@@ -401,7 +401,7 @@ impl Request {
     ///   nothing in flight, while the draft cache ends before [`Request::refill_end`];
     /// - under stop strings, no token call while the outputs of as many calls as the group's call
     ///   window are unacknowledged (`:486`);
-    /// - for a request that hands off ([`GenerationRequest::hand_off`]), no decode or
+    /// - for a request that transfers ([`GenerationRequest::transfer`]), no decode or
     ///   verification: its prompt's last chunk samples its first token, and then, with nothing of
     ///   it in flight, it lends its KV and continues on the decode replica its route named.
     pub(crate) fn ready(&self, phase: Phase, groups: &[WorkerGroup]) -> bool {
@@ -423,10 +423,10 @@ impl Request {
         let speculates = groups.iter().any(|group| group.serves(Phase::Verify));
         let window = group.capacity.call_window.max(1);
         let acknowledged = request.stop_strings.is_empty() || self.unacknowledged() < window;
-        // A request that hands off generates nothing past the first token its prompt samples: a
+        // A request that transfers generates nothing past the first token its prompt samples: a
         // decode pipelined behind that chunk would keep a call of it in flight at every step, and
         // it would never be idle to lend.
-        let generates = computed && !request.hand_off;
+        let generates = computed && !request.transfer;
         match phase {
             Phase::Prefill => acknowledged && !computed && self.idle() && !self.awaits_encoding(),
             Phase::VisionEncode => self.idle() && self.encodes_next(ImageEncoder::Vision, groups),
@@ -1060,7 +1060,7 @@ mod tests {
             include_stop_token: false,
             generated_token_ids: Vec::new(),
             adapter: 0,
-            hand_off: false,
+            transfer: false,
             lend: None,
         }
     }
@@ -1323,18 +1323,18 @@ mod tests {
         assert!(!request.ready(Phase::Decode, &groups));
     }
 
-    /// A request that hands off computes its prompt and is given no decode or verification
+    /// A request that transfers computes its prompt and is given no decode or verification
     /// after it, behind its prompt's last chunk or once that chunk's output arrived, so that it
-    /// becomes idle and lends its KV; one that does not hand off pipelines its decode.
+    /// becomes idle and lends its KV; one that does not transfer pipelines its decode.
     #[test]
-    fn a_request_that_hands_off_decodes_nothing() {
+    fn a_request_that_transfers_decodes_nothing() {
         for phases in [
             &[Phase::Prefill, Phase::Decode][..],
             &[Phase::Prefill, Phase::Decode, Phase::Verify, Phase::Refill],
         ] {
             let groups = [group(0, phases, 2, 64)];
             let mut input = tokens(&[1, 2, 3], 8);
-            input.hand_off = true;
+            input.transfer = true;
             let mut request = running(input);
             assert!(request.ready(Phase::Prefill, &groups));
 

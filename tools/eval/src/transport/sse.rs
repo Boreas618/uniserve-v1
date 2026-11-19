@@ -102,7 +102,7 @@ impl Lines {
 /// kept): how many arrived, whether one was not a JSON object, the first error
 /// an event carried, whether the stream terminated, whether any carried output.
 #[derive(Debug, Default)]
-pub struct Outcome {
+pub struct Status {
     events: usize,
     invalid: bool,
     pub error: Option<String>,
@@ -110,7 +110,7 @@ pub struct Outcome {
     output: bool,
 }
 
-impl Outcome {
+impl Status {
     pub fn observe(&mut self, event: &Event) {
         self.events += 1;
         let payload = match event {

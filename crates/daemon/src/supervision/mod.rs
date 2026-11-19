@@ -471,7 +471,7 @@ impl Daemon {
         }
     }
 
-    /// Goes on with the service the previous image handed over in an exec
+    /// Goes on with the service the previous image passed on in an exec
     /// ([`Daemon::hand_over`]), on host `host`; `address` is the leader's process socket, `None`
     /// on a member.
     ///
@@ -522,7 +522,7 @@ impl Daemon {
     ///
     /// # Errors
     ///
-    /// Fails when the service ended or failed before it handed over.
+    /// Fails when the service ended or failed before it passed on.
     pub(crate) fn hand_over(&mut self) -> anyhow::Result<(ServiceHandoff, Vec<OwnedFd>)> {
         self.handoff.store(true, Ordering::Release);
         self.wake.wake();
@@ -533,7 +533,7 @@ impl Daemon {
         thread
             .join()
             .map_err(|_| anyhow::anyhow!("the daemon's service panicked"))??
-            .context("the daemon's service stopped before it handed over")
+            .context("the daemon's service stopped before it passed on")
     }
 
     /// The versions the connections of the leader's service agreed on, as the service last
@@ -861,7 +861,7 @@ mod tests {
         }
     }
 
-    /// A leader's service handed over goes on with what it served: the next image answers a
+    /// A leader's service passed on goes on with what it served: the next image answers a
     /// request on a connection the first service accepted, holds the socket the first one
     /// reserved, and ends it with the group's stop.
     #[test]
@@ -925,7 +925,7 @@ mod tests {
         };
 
         let (handoff, descriptors) = daemon.hand_over().unwrap();
-        // The daemon that handed over ends nothing and leaves its socket.
+        // The daemon that passed on ends nothing and leaves its socket.
         drop(daemon);
         assert_eq!(socket.exists(), !network);
         let mut next = Daemon::resume(

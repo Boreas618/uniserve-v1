@@ -38,7 +38,7 @@ pub(super) const PRODUCT: u8 = 1;
 pub(super) const OWNER_A: OwnerId = OwnerId(10);
 const OWNER_B: OwnerId = OwnerId(11);
 
-/// What the executor was handed.
+/// What the executor was passed.
 #[derive(Default)]
 struct Recorded {
     stamps: Vec<(GroupId, runtime::Request)>,
@@ -266,7 +266,7 @@ pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
         include_stop_token: false,
         generated_token_ids: Vec::new(),
         adapter: 0,
-        hand_off: false,
+        transfer: false,
         lend: None,
     };
     let now = Instant::now();
@@ -599,7 +599,7 @@ fn a_stamped_request_is_written_once_every_group_holding_its_entries_stamped_it(
 }
 
 #[test]
-fn entries_a_release_handed_after_their_request_names_are_not_mapped() {
+fn entries_a_release_given_after_their_request_names_are_not_mapped() {
     let mut bench = bench(1024);
     bench.attach(&[(A, OWNER_A, 3)]);
 
@@ -622,7 +622,7 @@ fn entries_a_release_handed_after_their_request_names_are_not_mapped() {
     bench.complete(taken[1].0, &product);
 
     // The KV answer is dropped; the product's, whose entries the release does not name, is
-    // handed to the owner's group under the owner's slot and applied.
+    // passed to the owner's group under the owner's slot and applied.
     let answers = bench.answers();
     assert_eq!(
         answers,
@@ -741,7 +741,7 @@ fn the_answer_to_a_copys_finish_is_mapped_and_applied_as_the_copys_result() {
     };
     assert_eq!(*written, finish);
 
-    // Its answer gives the loaded entries: handed to the copy's group with the `Finish`, and
+    // Its answer gives the loaded entries: passed to the copy's group with the `Finish`, and
     // applied as the result of the `Load`.
     bench.complete(finished, &Completion::Loaded);
     assert_eq!(
@@ -1168,7 +1168,7 @@ fn a_store_in_flight_at_shutdown_ends_before_the_scheduler_stops() {
     bench.scheduler.apply(Message::Shutdown);
     assert!(!bench.scheduler.stopped, "a store is in flight");
 
-    // The buffer pool answers the store with its copy, which the workers are handed to run.
+    // The buffer pool answers the store with its copy, which the workers are passed to run.
     let copy = Completion::Copy {
         group: A,
         keys: vec![key(1)],
@@ -1187,7 +1187,7 @@ fn a_store_in_flight_at_shutdown_ends_before_the_scheduler_stops() {
             .any(|(group, _, mapped, request, _)| *group == A
                 && *mapped == id
                 && *request == store),
-        "the copy was handed to the workers"
+        "the copy was passed to the workers"
     );
     assert!(!bench.scheduler.stopped, "the copy runs");
 
@@ -1309,7 +1309,7 @@ fn a_generation_s_graphs_bound_the_steps_from_the_next_one_on() {
             include_stop_token: false,
             generated_token_ids: Vec::new(),
             adapter: 0,
-            hand_off: false,
+            transfer: false,
             lend: None,
         })
     };

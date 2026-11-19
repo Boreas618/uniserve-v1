@@ -99,7 +99,7 @@ impl Listener {
         Ok(Self { listener, path })
     }
 
-    /// Goes on with the socket of `deployment` the process's previous image handed over.
+    /// Goes on with the socket of `deployment` the process's previous image passed on.
     ///
     /// # Errors
     ///
@@ -320,7 +320,7 @@ fn phase_name(phase: proto::admin::Phase) -> String {
         .unwrap_or_else(|| format!("{phase:?}").to_lowercase())
 }
 
-/// A command's connection the process's previous image handed over with the change it follows:
+/// A command's connection the process's previous image passed on with the change it follows:
 /// this image reports the change's phases and its end on it, and the command's end before the
 /// change converged rolls the change back, as on the image it submitted the change to.
 pub(crate) struct Connection {

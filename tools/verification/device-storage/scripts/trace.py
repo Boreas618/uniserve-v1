@@ -243,7 +243,7 @@ class Run:
                 self.key(region["tensor"])
                 if region["at"]:
                     self.locs.add(region["at"])
-            if ev["outcome"] == "ok":
+            if ev["status"] == "ok":
                 self.tasks.add(f"{incarnation}:{ev['task']}")
         elif request == "restart":
             self.restarts += 1
@@ -436,16 +436,16 @@ class Run:
         raise Outside(f"an event of kind {kind}")
 
     def request_actions(self, ev, before, after):
-        request, outcome, c = ev["request"], ev["outcome"], ev["client"]
+        request, status, c = ev["request"], ev["status"], ev["client"]
         if ev.get("outside"):
             return [{"act": "Same"}]
-        ok, wait = outcome == "ok", outcome == "wait"
+        ok, wait = status == "ok", status == "wait"
         # A request of another role's (a head's request from a worker, or the reverse) is refused
         # by the protocol before any action of the model's; a host storage admission or a
         # descriptor the server cannot hold (`Resource`) is a refusal the model leaves out: each
         # changes nothing.
         heads = ("claim", "unclaim", "publish", "keep_weights")
-        if outcome == "refused" and ((request in heads) != (ev["role"] == "head") and request not in ("submit", "cancel", "quota", "restart")
+        if status == "refused" and ((request in heads) != (ev["role"] == "head") and request not in ("submit", "cancel", "quota", "restart")
                                      or ev.get("error") == "Resource"):
             return [{"act": "Same"}]
         def named(act, **arguments):

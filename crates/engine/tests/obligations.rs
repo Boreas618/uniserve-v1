@@ -27,16 +27,16 @@
 //! entries its owner holds, so a `Commit` follows the completion that gave its block, and in some
 //! recordings a batch that wrote it; the answer to a copy's `Finish` arrives once `completed`
 //! reached the batch that ran the copy. A completion that gives an owner entries is dropped when
-//! the owner's `Detach` or `Lend` was handed before it (§9, obligation 1); a copy's completion
-//! is still handed, so the copy runs and ends.
+//! the owner's `Detach` or `Lend` was passed before it (§9, obligation 1); a copy's completion
+//! is still passed, so the copy runs and ends.
 //!
 //! ## The interleavings
 //!
-//! Every order of the scheduler's hand-offs, and every order in which the two ranks end their
-//! batches, with each other and with the hand-offs: the peer lags when its rank ends a batch after
+//! Every order of the scheduler's submissions, and every order in which the two ranks end their
+//! batches, with each other and with the submissions: the peer lags when its rank ends a batch after
 //! this node's, and its report reaches the node only then. Each rank takes the group's jobs in the
-//! order they were handed, so two interleavings that differ only in when a rank ended a batch
-//! relative to a hand-off that does not wait for `completed` show every rank the same tables at
+//! order they were passed, so two interleavings that differ only in when a rank ended a batch
+//! relative to a submission that does not wait for `completed` show every rank the same tables at
 //! every batch and the same `completed` at every end. The search keeps one interleaving of each
 //! such class (a depth-first search with sleep sets) and replays each against a new group; each
 //! test states how many its recording has.
@@ -47,10 +47,10 @@
 //! rank must hold derived from the requests and their completions by §11:
 //!
 //! 1. At every batch on every rank, the tables and the device table the runner wrote from their
-//!    changes hold exactly the runs the completions handed before the batch gave, at the positions
-//!    their requests named, less the entries the `Release`, `Detach` and `Lend` handed before
+//!    changes hold exactly the runs the completions passed before the batch gave, at the positions
+//!    their requests named, less the entries the `Release`, `Detach` and `Lend` passed before
 //!    it took away.
-//! 2. Every stamped request returns with the number of batches handed before it: the group's
+//! 2. Every stamped request returns with the number of batches passed before it: the group's
 //!    launched sequence when every rank applied it. By 1, no batch numbered above the stamp reads
 //!    an entry the request took away, so the entries had left every rank's table by then. A copy's
 //!    `Finish` returns with the batch that ran the copy.
@@ -60,7 +60,7 @@
 //! 4. An entry is writable exactly when it came from `Allocated`, `Cloned` or a private block of
 //!    `Imported` and no `Commit` named it since; a batch resets only units `Allocated` gave since
 //!    the rank's previous batch whose entry is still writable, since a reset writes them; it starts
-//!    every copy handed and neither started nor given up, and no other; the destination of a copy
+//!    every copy passed and neither started nor given up, and no other; the destination of a copy
 //!    is no entry until the copy's answer gives it.
 
 // The helpers below unwrap, as tests do (`clippy.toml`).
@@ -79,7 +79,7 @@ use engine::memory::tables::{BlockCopy, BlockTables, Change};
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::Graphs;
 use engine::runner::{Forward, HostForward, Runner};
-use engine::worker::completion::{Outcome, Submission};
+use engine::worker::completion::{Status, Submission};
 use engine::worker::{Error, Result};
 use engine::worker::{Sequences, Worker};
 use ops::Generation;
@@ -97,7 +97,7 @@ const HOST: u8 = 1;
 
 /// The bytes of a unit of each region, summed over the group's ranks. The recordings' copies
 /// move a few units together, far within the workers' copy budget, so every batch starts every
-/// copy handed before it.
+/// copy passed before it.
 const UNIT_BYTES: [(u8, u64); 2] = [(KV, 256), (HOST, 256)];
 
 /// The one class of the recordings, and the slots their owners are kept under.
@@ -140,7 +140,7 @@ enum Hand {
     /// The group's next batch.
     Batch,
     /// The buffer pool's answer to the `Finish` the workers returned for the copies of request
-    /// `copy`, handed under `slot`.
+    /// `copy`, passed under `slot`.
     Answer {
         slot: u32,
         copy: u64,
@@ -151,9 +151,9 @@ enum Hand {
 /// What an event waits for, besides an answer's wait for `completed`.
 #[derive(Clone, Copy, Debug)]
 enum Need {
-    /// The named event was handed, or dropped.
-    Handed(&'static str),
-    /// A batch was handed after the named event: the block it gave was written.
+    /// The named event was passed, or dropped.
+    Passed(&'static str),
+    /// A batch was passed after the named event: the block it gave was written.
     Written(&'static str),
 }
 
@@ -349,28 +349,28 @@ fn answer(copy: u64, slot: u32, answer: Completion) -> Hand {
 /// `Commit` names the first block, before or after a batch reads it: a batch that follows the
 /// `Commit` resets none of its units, since the entry is read-only from then on. A `Release` takes
 /// the second away and another `Allocated` fills its position again; the `Detach` takes the rest,
-/// and drops the completions handed after it.
+/// and drops the completions passed after it.
 fn entries() -> Vec<Event> {
-    use Need::Handed;
+    use Need::Passed;
 
     vec![
         event("attach", attach(1, 1, 1), &[]),
         event(
             "allocate",
             allocate(2, 1, 1, 0, &[10, 11]),
-            &[Handed("attach")],
+            &[Passed("attach")],
         ),
-        event("pin", pin(3, 1, 1, 2, 2, &[20]), &[Handed("allocate")]),
+        event("pin", pin(3, 1, 1, 2, 2, &[20]), &[Passed("allocate")]),
         event("b1", Hand::Batch, &[]),
-        event("b2", Hand::Batch, &[Handed("b1")]),
-        event("commit", commit(1, 0), &[Handed("allocate")]),
-        event("release", release(1, 1, 1), &[Handed("allocate")]),
+        event("b2", Hand::Batch, &[Passed("b1")]),
+        event("commit", commit(1, 0), &[Passed("allocate")]),
+        event("release", release(1, 1, 1), &[Passed("allocate")]),
         event(
             "refill",
             allocate(4, 1, 1, 1, &[12]),
-            &[Handed("pin"), Handed("release")],
+            &[Passed("pin"), Passed("release")],
         ),
-        event("detach", detach(1), &[Handed("commit"), Handed("release")]),
+        event("detach", detach(1), &[Passed("commit"), Passed("release")]),
     ]
 }
 
@@ -379,23 +379,23 @@ fn entries() -> Vec<Event> {
 /// gives the position its destination. A batch writes the clone, a `Commit` names it, and a
 /// later batch may read it.
 fn copies() -> Vec<Event> {
-    use Need::{Handed, Written};
+    use Need::{Passed, Written};
 
     vec![
         event("attach", attach(1, 1, 1), &[]),
         event(
             "load",
             load(2, 1, 1, 0, (HOST, 0, 1), (KV, 30, 1)),
-            &[Handed("attach")],
+            &[Passed("attach")],
         ),
         event(
             "clone",
             clone_block(3, 1, 1, 1, (KV, 20, 1), (KV, 31, 1)),
-            &[Handed("load")],
+            &[Passed("load")],
         ),
         event("b1", Hand::Batch, &[]),
-        event("b2", Hand::Batch, &[Handed("b1")]),
-        event("b3", Hand::Batch, &[Handed("b2")]),
+        event("b2", Hand::Batch, &[Passed("b1")]),
+        event("b3", Hand::Batch, &[Passed("b2")]),
         event("loaded", answer(2, 1, Completion::Loaded), &[]),
         event("cloned", answer(3, 1, Completion::Cloned), &[]),
         event("commit", commit(1, 1), &[Written("cloned")]),
@@ -407,21 +407,21 @@ fn copies() -> Vec<Event> {
 /// The owner may be detached at any point: the answer that would give it the loaded block is
 /// then dropped, and the load still runs.
 fn give_up_store() -> Vec<Event> {
-    use Need::Handed;
+    use Need::Passed;
 
     vec![
         event("attach", attach(1, 1, 1), &[]),
         event(
             "load",
             load(2, 1, 1, 0, (HOST, 0, 1), (KV, 30, 1)),
-            &[Handed("attach")],
+            &[Passed("attach")],
         ),
         event("store", store(3, (KV, 10, 1), (HOST, 5, 1)), &[]),
-        event("give-up", give_up(3), &[Handed("store")]),
+        event("give-up", give_up(3), &[Passed("store")]),
         event("duplicate", answer(2, 1, Completion::Duplicate), &[]),
         event("b1", Hand::Batch, &[]),
-        event("b2", Hand::Batch, &[Handed("b1")]),
-        event("detach", detach(1), &[Handed("attach")]),
+        event("b2", Hand::Batch, &[Passed("b1")]),
+        event("detach", detach(1), &[Passed("attach")]),
     ]
 }
 
@@ -429,21 +429,21 @@ fn give_up_store() -> Vec<Event> {
 /// slot 2, imports a lend into two blocks of its own (`Imported`), whose units no batch resets,
 /// and a `Release` takes one away.
 fn handoff() -> Vec<Event> {
-    use Need::Handed;
+    use Need::Passed;
 
     vec![
         event("attach", attach(1, 1, 1), &[]),
-        event("allocate", allocate(2, 1, 1, 0, &[10]), &[Handed("attach")]),
+        event("allocate", allocate(2, 1, 1, 0, &[10]), &[Passed("attach")]),
         event("attach-2", attach(3, 2, 2), &[]),
         event(
             "imported",
             imported(4, 2, 2, &[40, 41]),
-            &[Handed("attach-2")],
+            &[Passed("attach-2")],
         ),
-        event("release", release(2, 0, 1), &[Handed("imported")]),
-        event("lent", lent(1), &[Handed("allocate")]),
+        event("release", release(2, 0, 1), &[Passed("imported")]),
+        event("lent", lent(1), &[Passed("allocate")]),
         event("b1", Hand::Batch, &[]),
-        event("b2", Hand::Batch, &[Handed("b1")]),
+        event("b2", Hand::Batch, &[Passed("b1")]),
     ]
 }
 
@@ -499,14 +499,14 @@ enum Step {
 /// What decides the steps an interleaving may take next.
 #[derive(Clone)]
 struct Progress {
-    /// Per event, once it was handed, the number of batches handed before it.
-    handed: Vec<Option<u64>>,
+    /// Per event, once it was passed, the number of batches passed before it.
+    given: Vec<Option<u64>>,
     /// Per event, whether it was dropped.
     dropped: Vec<bool>,
     batches: u64,
     /// Per rank, the last batch it ended.
     ended: [u64; RANKS],
-    /// The copies handed that no batch started and no give-up dropped.
+    /// The copies passed that no batch started and no give-up dropped.
     queued: Vec<u64>,
     /// The batch that started each copy.
     started: BTreeMap<u64, u64>,
@@ -515,7 +515,7 @@ struct Progress {
 impl Progress {
     fn new(recording: &[Event]) -> Self {
         Self {
-            handed: vec![None; recording.len()],
+            given: vec![None; recording.len()],
             dropped: vec![false; recording.len()],
             batches: 0,
             ended: [0; RANKS],
@@ -533,12 +533,13 @@ impl Progress {
 
     fn met(&self, recording: &[Event], need: Need) -> bool {
         match need {
-            Need::Handed(name) => {
+            Need::Passed(name) => {
                 let index = Self::index(recording, name);
-                self.handed[index].is_some() || self.dropped[index]
+                self.given[index].is_some() || self.dropped[index]
             }
-            Need::Written(name) => self.handed[Self::index(recording, name)]
-                .is_some_and(|before| self.batches > before),
+            Need::Written(name) => {
+                self.given[Self::index(recording, name)].is_some_and(|before| self.batches > before)
+            }
         }
     }
 
@@ -547,7 +548,7 @@ impl Progress {
         let mut enabled = Vec::new();
 
         for (index, event) in recording.iter().enumerate() {
-            if self.handed[index].is_some() || self.dropped[index] {
+            if self.given[index].is_some() || self.dropped[index] {
                 continue;
             }
             // A copy's `Finish` is answered once `completed` reached the batch that ran it.
@@ -579,7 +580,7 @@ impl Progress {
             }
             Step::Hand(index) => index,
         };
-        self.handed[index] = Some(self.batches);
+        self.given[index] = Some(self.batches);
 
         let hand = &recording[index].hand;
         match hand {
@@ -600,10 +601,10 @@ impl Progress {
             _ => {}
         }
 
-        // Obligation 1: what gives the leaving owner entries is dropped once its leave is handed.
+        // Obligation 1: what gives the leaving owner entries is dropped once its leave is passed.
         if let Some(owner) = leaves(hand) {
             for other in 0..recording.len() {
-                if self.handed[other].is_none() && gives(recording, other) == Some(owner) {
+                if self.given[other].is_none() && gives(recording, other) == Some(owner) {
                     self.dropped[other] = true;
                 }
             }
@@ -612,7 +613,7 @@ impl Progress {
 }
 
 /// Whether `a` and `b` lead from a state to the same state and the same observations in either
-/// order: a hand-off and the end of a rank's batch, unless the hand-off waits for `completed`.
+/// order: a submission and the end of a rank's batch, unless the submission waits for `completed`.
 fn independent(recording: &[Event], a: Step, b: Step) -> bool {
     match (a, b) {
         (Step::Hand(event), Step::End(_)) | (Step::End(_), Step::Hand(event)) => {
@@ -671,7 +672,7 @@ fn interleavings(recording: &[Event]) -> Vec<Vec<Step>> {
 
 // ---- What every rank must hold ----
 
-/// What every rank's tables must hold after the jobs handed so far, by §11: each completion's
+/// What every rank's tables must hold after the jobs passed so far, by §11: each completion's
 /// runs at the positions its request named, writable when the block is the owner's private one,
 /// until a stamped request takes them away or a `Commit` seals them.
 #[derive(Default)]
@@ -683,11 +684,11 @@ struct Expected {
     /// The positions `Allocated` gave since the last batch. A reset writes the units, so the
     /// next batch may reset those that are still writable, and no other.
     fresh: BTreeSet<Position>,
-    /// The copies no batch started, in the order their completions were handed.
+    /// The copies no batch started, in the order their completions were passed.
     queued: Vec<Copies>,
     /// Per copy of a load or a clone, its owner and the entries its answer gives.
     awaited: BTreeMap<u64, (u64, Vec<Entry>)>,
-    /// The destinations of the copies handed that no answer made entries: their copy alone
+    /// The destinations of the copies passed that no answer made entries: their copy alone
     /// writes them.
     destinations: BTreeSet<Run>,
 }
@@ -872,7 +873,7 @@ impl View {
 
         if runs(&seen.tables) != given {
             return Err(format!(
-                "obligation 1: {at} reads the entries {:?}; the completions handed before it give \
+                "obligation 1: {at} reads the entries {:?}; the completions passed before it give \
                  {given:?}, less what the requests stamped before it took away",
                 runs(&seen.tables)
             ));
@@ -900,7 +901,7 @@ impl View {
         }
         if seen.copies != self.copies {
             return Err(format!(
-                "obligation 4: {at} starts the copies {:?}; those handed before it and neither \
+                "obligation 4: {at} starts the copies {:?}; those passed before it and neither \
                  started nor given up are {:?}",
                 seen.copies, self.copies
             ));
@@ -1005,7 +1006,7 @@ struct Reader {
     phases: [Phase; 1],
     graphs: Graphs,
     turns: Turns,
-    /// The device block table, as the runner writes it from the changes it is handed.
+    /// The device block table, as the runner writes it from the changes it is passed.
     device: BTreeMap<Position, Run>,
     resets: BTreeSet<Position>,
     /// The copies issued for the batch that runs next.
@@ -1023,7 +1024,7 @@ struct Reader {
 }
 
 impl Reader {
-    /// What `batch` reads of `tables` and of what the runner was handed since its last batch.
+    /// What `batch` reads of `tables` and of what the runner was passed since its last batch.
     fn seen(&mut self, batch: &Batch, tables: &BlockTables) -> Seen {
         let mut entries = BTreeMap::new();
         for slot in SLOTS {
@@ -1335,12 +1336,12 @@ impl Group {
 
 // ---- A replay ----
 
-/// A job handed to the group, with what its submission must return.
+/// A job passed to the group, with what its submission must return.
 struct Job {
     event: usize,
     submission: Submission,
     returns: Vec<Request>,
-    /// The last batch every rank must have ended for the job to have completed: those handed
+    /// The last batch every rank must have ended for the job to have completed: those passed
     /// before it, or a batch's own number.
     due: u64,
     /// What it returned, once that was checked.
@@ -1352,7 +1353,7 @@ struct Replay<'a> {
     recording: &'a [Event],
     group: Group,
     expected: Expected,
-    /// Per batch handed, in order, what every rank must see when it runs it.
+    /// Per batch passed, in order, what every rank must see when it runs it.
     views: Vec<View>,
     /// Per rank, the last batch it ended.
     ended: [u64; RANKS],
@@ -1431,7 +1432,7 @@ impl<'a> Replay<'a> {
 
     fn push(&mut self, event: usize, submitted: Result<Submission>, returns: Vec<Request>) {
         // A job is pushed once its batch, if it is one, has its view: either way every rank has
-        // reached it once it ended the batches handed so far.
+        // reached it once it ended the batches passed so far.
         self.jobs.push(Job {
             event,
             submission: submitted.unwrap(),
@@ -1457,8 +1458,8 @@ impl<'a> Replay<'a> {
                 self.push(index, submitted, Vec::new());
             }
             Hand::Stamp(request) => {
-                // Every rank applies the request after the batches handed before it and before
-                // those handed after it.
+                // Every rank applies the request after the batches passed before it and before
+                // those passed after it.
                 self.expected.stamp(&request);
                 let returns = vec![stamped(&request, vec![(GROUP, self.views.len() as u64)])];
                 let submitted = self.group.route.stamp(GROUP, vec![request]);
@@ -1545,17 +1546,17 @@ impl<'a> Replay<'a> {
         let name = self.recording[job.event].name;
 
         match job.submission.wait_timeout(LONG) {
-            Some(Outcome::Success((_, returned))) if returned == job.returns => {
+            Some(Status::Success((_, returned))) if returned == job.returns => {
                 job.returned = Some(returned);
                 Ok(())
             }
-            Some(Outcome::Success((_, returned))) => Err(format!(
+            Some(Status::Success((_, returned))) => Err(format!(
                 "obligation 2: {name} returned {returned:?}; the group's launched sequence makes \
                  it {:?}",
                 job.returns
             )),
-            Some(Outcome::Failed(error)) => Err(format!("{name} failed: {error}")),
-            Some(Outcome::Cancelled) => Err(format!("{name} was cancelled")),
+            Some(Status::Failed(error)) => Err(format!("{name} failed: {error}")),
+            Some(Status::Cancelled) => Err(format!("{name} was cancelled")),
             None => Err(format!(
                 "{name} did not complete once every rank reached it"
             )),

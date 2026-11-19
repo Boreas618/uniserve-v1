@@ -4,7 +4,7 @@
 //! which decodes a window of tokens and emits only the text past the window's previous decode, so
 //! a UTF-8 character split across tokens appears once its last byte arrives; until then the
 //! decode ends in U+FFFD and the stream emits nothing. The stream's state is held here rather
-//! than in `fastokens::DecodeStream`, which keeps it private, so a stream can be handed to a
+//! than in `fastokens::DecodeStream`, which keeps it private, so a stream can be passed to a
 //! next process ([`IncrementalDecoder::state`]). Emitted text accumulates in `output`, where
 //! the serving output stages match stop strings, and `next_chunk` streams it while withholding a
 //! trailing `min_bytes_to_buffer` bytes so a matched stop string can still be truncated by
@@ -250,7 +250,7 @@ mod tests {
     }
 
     /// Generated text is the text past the prompt's decode, emitted token by
-    /// token; a stream handed to another decoder continues where it stopped.
+    /// token; a stream passed to another decoder continues where it stopped.
     #[test]
     fn generated_text_follows_the_prompt_across_a_handoff() {
         let tokenizer = crate::api::test_support::configured_tokenizer();

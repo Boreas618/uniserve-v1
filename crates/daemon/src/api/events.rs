@@ -30,7 +30,7 @@ pub enum Next {
 /// One submitted request's engine events.
 ///
 /// Dropping the events cancels the request in the engine that serves it,
-/// unless they were handed over ([`Events::hand_over`]).
+/// unless they were passed on ([`Events::hand_over`]).
 pub trait Events: Send {
     /// Advances the request's events one step, registering `cx`'s waker.
     ///
@@ -66,7 +66,7 @@ pub trait Events: Send {
 
     /// The request's identity in the engine that serves it, which a
     /// next takes its event stream over by; `None` once the request
-    /// ended or was handed over.
+    /// ended or was passed on.
     fn engine_request_id(&self) -> Option<RequestId>;
 
     /// The engine events consumed in all, and the public tokens they carried:
@@ -101,5 +101,5 @@ pub trait Stats: Send {
 
     /// Leaves the request to the next image that took its response over: the daemon that ends a
     /// request counts it, so this process records nothing of it.
-    fn handed_over(&mut self);
+    fn adopted(&mut self);
 }

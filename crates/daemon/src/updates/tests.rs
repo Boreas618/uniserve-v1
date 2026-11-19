@@ -1743,7 +1743,7 @@ fn a_target_lost_while_preparing_abandons_the_update() {
 const GPU: [u8; 16] = [7; 16];
 
 /// A target whose start lacks room in its GPU's quota asks for it before it parks: the leader is
-/// handed the ask, and once the serving engines made the room the target is answered, parks, and
+/// passed the ask, and once the serving engines made the room the target is answered, parks, and
 /// the switch goes on.
 #[test]
 fn a_target_that_lacks_room_parks_once_the_serving_engines_made_it() {
@@ -1772,7 +1772,7 @@ fn a_target_that_lacks_room_parks_once_the_serving_engines_made_it() {
         ),
         (1, HOST, SPAWNED, 1, [(GPU, 8 << 30)].as_slice())
     );
-    assert!(asks.try_recv().is_err(), "one ask, handed over once");
+    assert!(asks.try_recv().is_err(), "one ask, passed on once");
     assert!(deployment.engines.received(PREVIOUS).is_empty());
 
     deployment.updater.room_made(&wanted, Ok(()));
@@ -2310,7 +2310,7 @@ fn a_serving_engine_lost_during_the_switch_is_not_drained() {
 // --- the updater --------------------------------------------------------------------------------
 
 /// A standby whose failure domain was lost is promoted on its process link,
-/// with no state handed to it.
+/// with no state passed to it.
 #[test]
 fn a_standby_is_promoted_on_its_process_link() {
     let mut deployment = Deployment::new(Refusals::default());
@@ -2327,7 +2327,7 @@ fn a_standby_is_promoted_on_its_process_link() {
     );
 }
 
-/// The marks a rollback left are handed to a successor daemon and refuse the
+/// The marks a rollback left are passed to a successor daemon and refuse the
 /// same target there.
 #[test]
 fn the_unavailable_marks_cross_a_daemon_handover() {

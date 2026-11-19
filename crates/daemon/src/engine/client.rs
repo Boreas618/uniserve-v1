@@ -291,7 +291,7 @@ pub struct EngineClient {
     reader: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// The daemon connection the engine's process lives under, which reports
     /// its exit; `None` for an engine whose process this client did not
-    /// start, or once handed to a daemon's next image ([`Self::take_control`]).
+    /// start, or once passed to a daemon's next image ([`Self::take_control`]).
     control: Mutex<Option<Connection>>,
     /// Set once the client let go of the engine without shutting it down
     /// ([`Self::detach`]).
@@ -629,7 +629,7 @@ impl EngineClient {
     /// # Errors
     ///
     /// Fails when an engine reports that it failed, as when its cache cannot
-    /// hold the requests handed to it, or its connection closes first.
+    /// hold the requests passed to it, or its connection closes first.
     pub async fn await_serving(&self) -> Result<(), SubmitError> {
         for peer in &self.peers {
             Box::pin(peer.await_serving()).await?;
@@ -1537,7 +1537,7 @@ mod tests {
             cache: Default::default(),
             generated_token_ids: Vec::new(),
             adapter: 0,
-            hand_off: false,
+            transfer: false,
             lend: None,
         }
         .into()

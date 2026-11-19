@@ -72,7 +72,7 @@ use storage::runtime::{Completion, GroupId, Open, Opened, Request};
 
 use super::route::Route;
 use crate::worker::Sequences;
-use crate::worker::completion::{Fault, Outcome, Submission, SubmissionId, SubmissionState, Waker};
+use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState, Waker};
 use crate::worker::{Error, Result};
 use service::lock;
 
@@ -678,9 +678,9 @@ fn settle(rank: u32, pending: &Pending, asked: &Asked, FromPeer { id, response }
             requests,
             ended,
         } => match messages::decode_requests(&requests) {
-            Ok(requests) => (Outcome::Success((result, requests)), Some(ended)),
+            Ok(requests) => (Status::Success((result, requests)), Some(ended)),
             Err(error) => (
-                Outcome::Failed(fault(Error::transport(format!(
+                Status::Failed(fault(Error::transport(format!(
                     "rank {rank}'s engine process returned a request that is not one: {error}"
                 )))),
                 None,
@@ -707,7 +707,7 @@ fn settle(rank: u32, pending: &Pending, asked: &Asked, FromPeer { id, response }
                     "rank {rank}'s engine process returned a request that is not one: {error}"
                 )),
             };
-            (Outcome::Failed(fault(failure)), Some(ended))
+            (Status::Failed(fault(failure)), Some(ended))
         }
         other => {
             tracing::warn!(rank, id, kind = ?other.kind(), "a peer sent what nothing asked for");
@@ -718,7 +718,7 @@ fn settle(rank: u32, pending: &Pending, asked: &Asked, FromPeer { id, response }
     match lock(pending).remove(&id) {
         Some((state, reporting)) => {
             // The group's word covers what the peer's ranks ended before anyone reads the job's
-            // outcome.
+            // status.
             if let (Some((sequences, reporting)), Some(ended)) = (reporting, ended) {
                 sequences.ended(reporting, ended);
             }
@@ -735,7 +735,7 @@ fn settle(rank: u32, pending: &Pending, asked: &Asked, FromPeer { id, response }
 /// Fails every submission and request the peer left open with `reason`.
 fn fail_open(pending: &Pending, asked: &Asked, reason: &str) {
     for (_, (state, _)) in lock(pending).drain() {
-        state.finish(Outcome::Failed(fault(Error::transport(reason.to_owned()))));
+        state.finish(Status::Failed(fault(Error::transport(reason.to_owned()))));
     }
     for (_, question) in lock(asked).drain() {
         let _ = question.send(Err(reason.to_owned()));
@@ -751,7 +751,7 @@ fn fault(error: Error) -> Arc<Fault> {
 /// or its failure in words. It runs on the peer's operations thread, one operation at a time.
 pub type Operate = Box<dyn FnMut(DataOperation) -> std::result::Result<Vec<u8>, String> + Send>;
 
-/// One job of this process's ranks the responder waits for, in the order it was handed: the
+/// One job of this process's ranks the responder waits for, in the order it was passed: the
 /// number of the frame that carried it, the group whose ended sequence its response states (none
 /// for a generation's switch, commit or rollback), and its submission.
 type Awaited = (u64, Option<GroupId>, Submission);
@@ -915,16 +915,16 @@ fn respond(
             for (id, group, submission) in awaited {
                 // Each rank stated its ended sequence before its part completed, so the
                 // group's is read once the job completed.
-                let outcome = submission.wait();
+                let status = submission.wait();
                 let ended = group.map_or(Ok(0), |group| route.completed(group));
-                let response = match (outcome, ended) {
-                    (Outcome::Success((output, requests)), Ok(ended)) => {
+                let response = match (status, ended) {
+                    (Status::Success((output, requests)), Ok(ended)) => {
                         MainProcessResponse::result(output, &requests, ended)
                     }
-                    (Outcome::Success(_), Err(error)) => {
+                    (Status::Success(_), Err(error)) => {
                         MainProcessResponse::failed(error.to_string(), &[], 0)
                     }
-                    (Outcome::Failed(error), ended) => {
+                    (Status::Failed(error), ended) => {
                         // A failed batch returns the `Finish` of each copy it started.
                         let finished = error
                             .downcast_ref::<Error>()
@@ -932,7 +932,7 @@ fn respond(
                         let ended = ended.unwrap_or(0);
                         MainProcessResponse::failed(error.to_string(), finished, ended)
                     }
-                    (Outcome::Cancelled, _) => {
+                    (Status::Cancelled, _) => {
                         MainProcessResponse::failed("the job was cancelled".into(), &[], 0)
                     }
                 };
@@ -1463,8 +1463,8 @@ mod tests {
         });
         let (route, sequences) = routed(&remote);
 
-        let submission = route.submit(batch(1)).expect("the batch is handed");
-        let Outcome::Failed(fault) = submission.wait() else {
+        let submission = route.submit(batch(1)).expect("the batch is passed");
+        let Status::Failed(fault) = submission.wait() else {
             panic!("a batch the peer failed succeeded");
         };
         assert!(fault.to_string().contains("a device fault"), "{fault}");
@@ -1496,7 +1496,7 @@ mod tests {
                     let (
                         id,
                         MainProcessRequest::Submit {
-                            sequence: handed,
+                            sequence: given,
                             pass: passed,
                             batch,
                         },
@@ -1504,7 +1504,7 @@ mod tests {
                     else {
                         panic!("the scheduler node sent no batch");
                     };
-                    assert_eq!((handed, passed), (sequence, pass));
+                    assert_eq!((given, passed), (sequence, pass));
                     assert!(batch.media.iter().all(|row| row.rank.is_none()));
 
                     let mut call = crate::runner::performed();
@@ -1541,14 +1541,14 @@ mod tests {
         let route = Route::new(vec![Arc::clone(&sequences)], Vec::new(), links).expect("the route");
 
         let encode = host_batch(1, GROUP, Phase::VideoEncode, Variant::VideoEncode);
-        let Outcome::Success((encoded, _)) = route.submit(encode).expect("handed").wait() else {
+        let Status::Success((encoded, _)) = route.submit(encode).expect("passed").wait() else {
             panic!("the encode failed");
         };
         assert_eq!(encoded.calls.len(), 1);
         assert_eq!(encoded.calls[0].status, crate::batch::CallStatus::Error);
 
         let track = host_batch(2, GROUP, Phase::AudioEncode, Variant::AudioEncode);
-        let Outcome::Success((muxed, _)) = route.submit(track).expect("handed").wait() else {
+        let Status::Success((muxed, _)) = route.submit(track).expect("passed").wait() else {
             panic!("the audio encode failed");
         };
         assert_eq!(muxed.calls.len(), 1);
@@ -1562,7 +1562,7 @@ mod tests {
     }
 
     #[test]
-    fn a_switch_reaches_a_peer_between_the_batches_handed_before_and_after_it() {
+    fn a_switch_reaches_a_peer_between_the_batches_submitted_before_and_after_it() {
         let (liveness, _called) = liveness();
 
         let (remote, peer) = linked(1, 3, liveness, |mut channel| {
@@ -1591,11 +1591,11 @@ mod tests {
         });
         let (route, sequences) = routed(&remote);
 
-        let before = route.submit(batch(1)).expect("the first batch is handed");
-        let switch = route.switch(2).expect("the switch is handed");
-        let after = route.submit(batch(2)).expect("the second batch is handed");
+        let before = route.submit(batch(1)).expect("the first batch is passed");
+        let switch = route.switch(2).expect("the switch is passed");
+        let after = route.submit(batch(2)).expect("the second batch is passed");
         for submission in [before, switch, after] {
-            assert!(matches!(submission.wait(), Outcome::Success(_)));
+            assert!(matches!(submission.wait(), Status::Success(_)));
         }
         // The switch takes no number: the batch after it is the group's second.
         assert_eq!(sequences.completed(), 2);
@@ -1686,7 +1686,7 @@ mod tests {
         let submission = remote
             .send(submit(), Some((&sequences, 0)))
             .expect("the batch is sent");
-        assert!(matches!(submission.wait(), Outcome::Failed(_)));
+        assert!(matches!(submission.wait(), Status::Failed(_)));
         peer.join().expect("the peer");
 
         // The close is the peer's death signal: the link calls the control thread's callback,

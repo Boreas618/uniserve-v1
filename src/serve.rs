@@ -28,7 +28,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result};
 use daemon::http::command::{Report, Submit};
 use daemon::package::Package;
-use daemon::package::revision::{Outcome, Record};
+use daemon::package::revision::{Record, Status};
 
 use crate::cli::{LogLevels, ServeArgs};
 use service::logging;
@@ -97,7 +97,7 @@ fn update(stream: UnixStream, package: &Package) -> Result<ExitCode> {
     );
     let ended = exchange(stream, &submit)?;
     Ok(match ended {
-        Some(record) if record.result == Outcome::Converged => ExitCode::SUCCESS,
+        Some(record) if record.result == Status::Converged => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,
     })
 }
@@ -145,10 +145,10 @@ fn exchange(mut stream: UnixStream, submit: &Submit) -> Result<Option<Record>> {
 /// Prints a revision's record: its number, result, effect and changed options.
 fn print_record(record: &Record) {
     let result = match record.result {
-        Outcome::Converging => "converging",
-        Outcome::Converged => "converged",
-        Outcome::RolledBack => "rolled back",
-        Outcome::Abandoned => "abandoned",
+        Status::Converging => "converging",
+        Status::Converged => "converged",
+        Status::RolledBack => "rolled back",
+        Status::Abandoned => "abandoned",
     };
     let effect = record
         .effect

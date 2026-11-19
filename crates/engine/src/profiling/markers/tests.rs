@@ -112,7 +112,7 @@ fn a_class_is_entered_as_its_forward() {
     );
 }
 
-/// The spans the device tests' markers handed on.
+/// The spans the device tests' markers passed on.
 static SPANS: Mutex<Vec<Closed>> = Mutex::new(Vec::new());
 
 fn collect(closed: Closed) {

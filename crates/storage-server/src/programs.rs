@@ -488,7 +488,7 @@ impl Programs {
             .collect()
     }
 
-    /// The programs a predecessor ran, each restored from the state it saved before it handed
+    /// The programs a predecessor ran, each restored from the state it saved before it passed
     /// over; one that no longer loads is left out, logged.
     pub(crate) fn resume(setups: Vec<(String, KvProgram)>) -> Self {
         let mut programs = Self::default();

@@ -373,7 +373,7 @@ mod tests {
         scheduler.running.push(RequestId(1));
         *scheduler.kv.available_mut() = vec![0; 4];
 
-        // At its deadline the running request leaves, and its owner's `Detach` is handed to
+        // At its deadline the running request leaves, and its owner's `Detach` is passed to
         // group A's workers; nothing is free yet.
         let (reply, replied) = crossbeam_channel::bounded(1);
         scheduler.drain(MigrationCause::Drain, Some(Instant::now()), true, reply);

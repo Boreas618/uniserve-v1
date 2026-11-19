@@ -13,7 +13,7 @@ use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
 use crate::runner::{Forward, Runner};
 use crate::worker::Sequences;
-use crate::worker::completion::Outcome;
+use crate::worker::completion::Status;
 use crossbeam_channel::{Receiver, Sender};
 use proto::request::RequestId;
 use service::lock;
@@ -453,10 +453,10 @@ fn a_shadow_pass_shadows_each_shape_once_and_answers_once_its_shadow_batches_end
         .unwrap();
     assert!(matches!(
         prepared.wait_timeout(LONG),
-        Some(Outcome::Success(_))
+        Some(Status::Success(_))
     ));
 
-    // The rank is held so that no shadow batch ends before the last batch is handed: the pass
+    // The rank is held so that no shadow batch ends before the last batch is passed: the pass
     // covers all three, and batch 2 has the shape batch 1 has.
     let (reply, replied) = crossbeam_channel::bounded(1);
     lock(&shadow).open(2, reply);
@@ -493,14 +493,14 @@ fn a_shadow_pass_shadows_each_shape_once_and_answers_once_its_shadow_batches_end
 
 /// A peer's process none of whose ranks serves a video encode round takes the round's number
 /// and passes it: ranks of other processes decoded its units. Host work the scheduler node
-/// handed it to run once is refused, as nothing here runs it.
+/// passed it to run once is refused, as nothing here runs it.
 #[test]
 fn a_peer_passes_a_video_encode_its_ranks_do_not_serve_and_refuses_host_work_it_must_run() {
     let (route, _) = node(1, &Arc::default());
 
     let encode = host_batch(1, GROUP, Phase::VideoEncode, Variant::VideoEncode);
     let submission = route.run(1, encode, false, false).unwrap();
-    let Some(Outcome::Success((output, _))) = submission.wait_timeout(LONG) else {
+    let Some(Status::Success((output, _))) = submission.wait_timeout(LONG) else {
         panic!("the encode was not passed");
     };
     assert!(output.calls.is_empty());

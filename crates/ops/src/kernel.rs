@@ -112,11 +112,11 @@ pub struct CubinMetadata {
     /// parameters' order.
     #[serde(deserialize_with = "ordered_parameters")]
     pub signature: Vec<Parameter>,
-    /// Global scratch bytes the kernel needs, handed to it as one of its last parameters.
+    /// Global scratch bytes the kernel needs, passed to it as one of its last parameters.
     pub global_scratch_size: u64,
     /// The alignment global scratch must have.
     pub global_scratch_align: u64,
-    /// Profile scratch bytes the kernel needs, handed to it after the global scratch.
+    /// Profile scratch bytes the kernel needs, passed to it after the global scratch.
     ///
     /// Triton's launcher passes the address whatever the size; a launch that runs no profiler passes
     /// null and the kernel never reads it.
@@ -516,7 +516,7 @@ impl Arguments {
     /// The words of a launch of the kernel `metadata` describes, each laid out in its parameter's
     /// type, or the refusal of a list that disagrees with the program's own signature.
     ///
-    /// The driver reads one value per parameter at the address it is handed, so a list that is
+    /// The driver reads one value per parameter at the address it is passed, so a list that is
     /// short, long, names another parameter at a position, or holds a value its parameter's type
     /// does not (a scalar where the program reads an address, a float where it reads an integer,
     /// an integer beyond the parameter's range) is not a near miss: the launch dies in the driver,

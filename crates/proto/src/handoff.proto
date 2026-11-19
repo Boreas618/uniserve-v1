@@ -20,7 +20,7 @@
 // restart, and the predecessor writes every state in the agreed version. The
 // messages change only by additions, so the two ends of a handoff read one
 // schema across their window. A successor that cannot read a state it is
-// handed refuses the whole handoff before it takes any response over, and the
+// passed refuses the whole handoff before it takes any response over, and the
 // predecessor goes on serving as after any refused restart.
 
 syntax = "proto3";
@@ -72,7 +72,7 @@ message Http {
   optional uint64 content_length = 7;
   // Whether the response holds its head until its body produces its first
   // output: a response answered as one document does, so that the status it
-  // states is its outcome. A successor that takes one over with `written` at
+  // states is its result. A successor that takes one over with `written` at
   // zero holds the head the same way, because the bytes in `unwritten` are a
   // status this process had not committed to.
   bool head_held = 8;
@@ -377,7 +377,7 @@ message ChatCollection {
   optional DecodedLogprobs logprobs = 4;
   // Generated token identifiers.
   repeated uint32 token_ids = 5;
-  // A collector is handed over only before the terminal event, so its state
+  // A collector is passed on only before the terminal event, so its state
   // states no finish reason, usage or stop reason.
   reserved 6, 7, 8, 9, 10;
   reserved "images", "image_steps_per_image", "finish_reason", "usage", "stop_reason";

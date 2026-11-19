@@ -1646,7 +1646,7 @@ fn a_borrow_holds_the_lent_blocks_until_its_peer_releases_them() {
     assert_eq!(fixture.free(UNITS), before);
 }
 
-/// Two replicas that each take prefills and decodes, one KV unit each, and two requests handed
+/// Two replicas that each take prefills and decodes, one KV unit each, and two requests passed
 /// off across them (D8 of `specs/kv-data-plane.md` §2): each prefill's lend holds its replica's
 /// only unit, so each continuation's import, which reserves the decode's blocks only once the
 /// lend it reads stands, finds no room on its replica, and asked again it still finds none: a

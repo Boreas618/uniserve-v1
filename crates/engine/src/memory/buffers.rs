@@ -655,7 +655,7 @@ impl BufferMemory {
     /// Whether `region` is memory of this rank's media that holds blocks: its product buffer, or
     /// a host region with a part it copies with ([`BufferMemory::part_holder`]). Every media
     /// runner of the rank maps it; the trajectory rows are the denoiser's alone
-    /// ([`BufferMemory::rows`]). A runner that is handed the copies of other memory too, such as
+    /// ([`BufferMemory::rows`]). A runner that is passed the copies of other memory too, such as
     /// the KV cache's, issues through this memory those that name it.
     pub(crate) fn holds(&self, region: u8) -> bool {
         region == self.products.0 || self.copied(region).is_some()

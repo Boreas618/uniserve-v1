@@ -9,7 +9,7 @@ publish = false
 # `ops` depends on the CUDA boundary, which makes every driver call, on the tensor library, whose
 # device backend it is and whose element type and layout its operands carry, and on `serde` for
 # the one value the epoch record carries as data (the phase) and the metadata record a cubin module
-# carries: it loads and launches the modules it is handed and knows no model and no layer.
+# carries: it loads and launches the modules it is passed and knows no model and no layer.
 [dependencies]
 # The compile cache: a kernel's source, its constants and the key a module is stored under.
 compile.workspace = true

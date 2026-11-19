@@ -86,7 +86,7 @@ fn a_request_goes_where_the_policy_places_it_and_its_later_phases_follow_it() {
 /// A video request placed on two groups (the first prepares its latents and denoises them, the
 /// second decodes, encodes and muxes) holds one owner on each; each group runs only the phases it
 /// serves; a product the first group's owner holds and the second group reads (the denoised latents
-/// its decode reads) is handed to the executor for both groups, and that owner's `Detach` is
+/// its decode reads) is passed to the executor for both groups, and that owner's `Detach` is
 /// stamped by both (SD §4.2 "Owners of the classes", §3.1).
 #[test]
 fn a_video_request_holds_one_owner_per_group_and_a_product_is_read_by_both() {

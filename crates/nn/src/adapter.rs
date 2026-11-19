@@ -497,7 +497,7 @@ pub(crate) fn fused(
         .map_or(1, usize::from)
         .min(runs.len().max(1));
     let per_thread = elements.div_ceil(threads.max(1)).max(1);
-    // Runs are handed out in order until a worker holds its share, so each worker writes one
+    // Runs are given out in order until a worker holds its share, so each worker writes one
     // contiguous slice of the result.
     let mut batches: Vec<(&[Run], &mut [f32])> = Vec::with_capacity(threads);
     let mut rest_runs: &[Run] = &runs;

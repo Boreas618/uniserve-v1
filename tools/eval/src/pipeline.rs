@@ -525,7 +525,7 @@ async fn measure(
     // Sampling spans the excluded requests and the measured window.
     let mut sampler = crate::telemetry::GpuSampler::start();
     let mut arrivals = Random::numpy(u32::try_from(point.load.seed).context("a 32-bit load seed")?);
-    let outcome: Result<load::Outcome> = async {
+    let measurement: Result<load::Measurement> = async {
         let mut warmup_corpus = warmup_rows.clone();
         if let Some(priming) = &priming_rows {
             priming_phase.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -603,14 +603,14 @@ async fn measure(
         collected.gpu_samples = sampler.records();
         collected.gpu_summary = sampler.summary();
     }
-    let outcome = outcome?;
+    let measurement = measurement?;
 
     // The load's records, in submission order, replace those collected as
     // they finished.
     if priming_rows.is_none() {
-        *lock(&warmup_records) = outcome.warmup;
+        *lock(&warmup_records) = measurement.warmup;
     }
-    let mut records = outcome.measured;
+    let mut records = measurement.measured;
     {
         let task = Task::new(point);
         if point.task == TaskName::Video {
@@ -633,7 +633,7 @@ async fn measure(
         point,
         &router.base_urls,
         &served,
-        outcome.duration_s,
+        measurement.duration_s,
         &task,
         &selected,
         tokenizer.as_deref(),
@@ -684,8 +684,8 @@ async fn measure(
     // counters the window advanced.
     summary["gpu_utilization"] = sampler
         .window_utilization(
-            outcome.window_start,
-            outcome.window_end,
+            measurement.window_start,
+            measurement.window_end,
             launch_gpus(&target.launch).as_deref(),
         )
         .unwrap_or(Value::Null);

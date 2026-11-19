@@ -125,7 +125,7 @@ fn take_lifeline(descriptor: i32) -> i32 {
 }
 
 /// Ends this process once its daemon is gone: the end of the lifeline's pipe arrives once the
-/// daemon, and every successor a hot restart handed its processes to, ended, however they ended.
+/// daemon, and every successor a hot restart passed its processes to, ended, however they ended.
 fn follow_lifeline(lifeline: Option<i32>) {
     let Some(descriptor) = lifeline else {
         return;

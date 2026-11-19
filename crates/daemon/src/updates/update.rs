@@ -313,7 +313,7 @@ pub(crate) struct Update {
     uncompared: Vec<String>,
     /// Why the claim that ended the update failed, when it did.
     claim_failed: Option<String>,
-    /// The targets' asks for room not yet handed to the leader ([`Self::take_room_wanted`]).
+    /// The targets' asks for room not yet passed to the leader ([`Self::take_room_wanted`]).
     room_wanted: Vec<RoomWanted>,
 }
 

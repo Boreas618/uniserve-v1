@@ -30,7 +30,7 @@ use platform::{DeviceAllocation, DeviceRange, Stream};
 use storage::runtime::GroupId;
 use tensor::{DType, Tensor};
 
-use device::{DEVICE, Kernels, Outcome};
+use device::{DEVICE, Kernels, TestResult};
 
 const VOCABULARY: usize = 32;
 const HIDDEN: usize = 16;
@@ -69,7 +69,11 @@ fn slot(expert: usize) -> u32 {
 }
 
 /// Device memory holding `values` and the U32 tensor of `dims` over it.
-fn indices(stream: &Stream, values: &[u32], dims: &[usize]) -> Outcome<(DeviceAllocation, Tensor)> {
+fn indices(
+    stream: &Stream,
+    values: &[u32],
+    dims: &[usize],
+) -> TestResult<(DeviceAllocation, Tensor)> {
     let bytes: Vec<u8> = values
         .iter()
         .flat_map(|value| value.to_ne_bytes())
@@ -127,7 +131,7 @@ impl Router {
         }
     }
 
-    fn on_device(stream: &Stream) -> Outcome<Self> {
+    fn on_device(stream: &Stream) -> TestResult<Self> {
         let table: Vec<f32> = (0..VOCABULARY * HIDDEN)
             .map(|index| f32::from(u8::from(index % HIDDEN == (index / HIDDEN) % HIDDEN)))
             .collect();
@@ -254,7 +258,7 @@ fn batch(ids: &[u32]) -> Batch {
 }
 
 /// The slots the runner's last step wrote for its `rows` rows.
-fn slots(runner: &RouterRunner, outputs: &[Tensor], rows: usize) -> Outcome<Vec<u32>> {
+fn slots(runner: &RouterRunner, outputs: &[Tensor], rows: usize) -> TestResult<Vec<u32>> {
     runner.graphs.wait()?;
     let _guard = runner.graphs.enter()?;
 
@@ -264,7 +268,7 @@ fn slots(runner: &RouterRunner, outputs: &[Tensor], rows: usize) -> Outcome<Vec<
 
 #[test]
 #[ignore = "requires a GPU"]
-fn replays_and_eager_forwards_count_each_live_route_by_its_logical_expert() -> Outcome {
+fn replays_and_eager_forwards_count_each_live_route_by_its_logical_expert() -> TestResult {
     // The profile run states the keys and the peaks before anything touches the device, under
     // the base keyed for it.
     let mut kernels = Kernels::open()?;

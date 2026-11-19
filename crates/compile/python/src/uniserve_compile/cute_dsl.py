@@ -122,7 +122,7 @@ def scalar(dtype: type[Numeric]) -> Numeric:
     """A fake scalar of ``dtype`` for a parameter the function takes at launch.
 
     A parameter annotated with a numeric type is a runtime word of the compiled
-    function, so the value the compilation is handed only states its type; no
+    function, so the value the compilation is passed only states its type; no
     problem size is compiled in.
     """
     return dtype(0)

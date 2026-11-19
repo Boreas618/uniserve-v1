@@ -236,7 +236,7 @@ pub fn register(interface: &str, key: &str, entry: usize, dispatch: crate::abi::
 pub fn checkpoint_file(checkpoint: &Checkpoint, name: &str) -> Result<Vec<u8>> {
     #[cfg(target_arch = "wasm32")]
     {
-        // SAFETY: `name` outlives the call; a non-negative result is a buffer handed over.
+        // SAFETY: `name` outlives the call; a non-negative result is a buffer passed on.
         let packed = unsafe { imports::checkpoint_file(checkpoint.id, name.as_ptr(), name.len()) };
         match u64::try_from(packed) {
             Ok(packed) => Ok(crate::abi::guest::take(packed)),
@@ -788,7 +788,7 @@ pub fn request_output(request: &Request, name: &str) -> Vec<f32> {
 pub fn request_extra(request: &Request, name: &str) -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
-        // SAFETY: `name` outlives the call; a non-negative result is a buffer handed over.
+        // SAFETY: `name` outlives the call; a non-negative result is a buffer passed on.
         let packed = unsafe { imports::request_extra(request.id().0, name.as_ptr(), name.len()) };
         let packed = u64::try_from(packed).ok()?;
 

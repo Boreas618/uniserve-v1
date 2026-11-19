@@ -153,7 +153,7 @@ pub(crate) async fn serve(
     Ok(())
 }
 
-/// Continues one response in flight on a socket the previous image handed over.
+/// Continues one response in flight on a socket the previous image passed on.
 ///
 /// `started` is called once, before the response's first frame of this
 /// process's own — after the previous image's bytes are out — and `finished` once,
@@ -175,10 +175,10 @@ pub(crate) async fn adopt(
     started: impl FnOnce(),
     finished: impl FnOnce(),
 ) -> anyhow::Result<()> {
-    let io = socket_of(descriptor).context("taking over a handed connection")?;
+    let io = socket_of(descriptor).context("taking over an adopted connection")?;
     let state = server.handoff.connection();
     let mut connection = Connection::new(io, server, CancellationToken::new(), state)
-        .context("reading the handed connection's receive buffer")?;
+        .context("reading the adopted connection's receive buffer")?;
     connection.buffer = BytesMut::from(http.read_ahead.as_slice());
     // The counters continue the record the pause made.
     connection.written = http.written;
@@ -251,7 +251,7 @@ pub(crate) async fn adopt(
     connection.run().await
 }
 
-/// The accepted stream a handed descriptor names: a Unix socket on a socket
+/// The accepted stream an adopted descriptor names: a Unix socket on a socket
 /// address, a TCP socket on an internet address.
 fn socket_of(descriptor: OwnedFd) -> io::Result<Io> {
     use rustix::net::AddressFamily;
@@ -269,12 +269,12 @@ fn socket_of(descriptor: OwnedFd) -> io::Result<Io> {
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "a handed descriptor that is not a socket",
+            "an adopted descriptor that is not a socket",
         )),
     }
 }
 
-/// Goes on serving a connection the daemon's previous image handed over between two
+/// Goes on serving a connection the daemon's previous image passed on between two
 /// requests: its socket `descriptor`, from the request bytes `read_ahead` it read and had not
 /// parsed.
 pub(crate) async fn resume(
@@ -282,10 +282,10 @@ pub(crate) async fn resume(
     read_ahead: Vec<u8>,
     server: Server,
 ) -> anyhow::Result<()> {
-    let io = socket_of(descriptor).context("taking over a handed connection")?;
+    let io = socket_of(descriptor).context("taking over an adopted connection")?;
     let state = server.handoff.connection();
     let mut connection = Connection::new(io, server, CancellationToken::new(), state)
-        .context("reading the handed connection's receive buffer")?;
+        .context("reading the adopted connection's receive buffer")?;
     connection.buffer = BytesMut::from(read_ahead.as_slice());
     connection.run().await
 }
@@ -430,26 +430,26 @@ impl Connection {
             let Some(response) = self.call(request, &mut body).await? else {
                 return Ok(());
             };
-            let outcome = self
+            let status = self
                 .write_response(response, exchange, &mut body)
                 .await
                 .context("writing a response")?;
             debug!(
-                keep_alive = matches!(outcome, Outcome::KeepAlive),
+                keep_alive = matches!(status, ConnectionStatus::KeepAlive),
                 "a response written"
             );
-            match outcome {
-                Outcome::KeepAlive => {
+            match status {
+                ConnectionStatus::KeepAlive => {
                     if self.accepting.is_cancelled() && self.admitting.open() {
                         return Ok(());
                     }
                 }
-                // A handed-over response's socket belongs to the next image from here: it
+                // An adopted response's socket belongs to the next image from here: it
                 // writes this response's next bytes on the descriptor it was given. Every
                 // other ending shuts the socket's write half, which the next image's first
                 // write would find shut. Dropping this image's descriptor is all that is left.
-                Outcome::Adopted => return Ok(()),
-                Outcome::Close => {
+                ConnectionStatus::Adopted => return Ok(()),
+                ConnectionStatus::Close => {
                     let _ = self.io.shutdown().await;
                     return Ok(());
                 }
@@ -565,7 +565,7 @@ impl Connection {
     /// writing side, or a read failed. Never resolves while the client stays.
     ///
     /// The connection selects this against each wait a request's engine can
-    /// hold up (its handler, a held head, a handed body's next frame), so that
+    /// hold up (its handler, a held head, an adopted body's next frame), so that
     /// a client that leaves ends its request at once. `body_ended` states
     /// whether the request's body was read to its end: before that, the
     /// socket's bytes are the body's and nothing is read here. After it, the
@@ -652,26 +652,26 @@ impl Connection {
         Ok(())
     }
 
-    /// Writes `response`, then ends the body. The returned outcome says
+    /// Writes `response`, then ends the body. The returned status says
     /// whether the connection serves another request.
     async fn write_response(
         &mut self,
         response: Response<Body>,
         exchange: Exchange,
         body: &mut RequestBody,
-    ) -> anyhow::Result<Outcome> {
-        let handed_body = response.extensions().get::<ResponseBody>().cloned();
-        let mut handed = handed_body.as_ref().and_then(ResponseBody::take);
-        // A handed response's registration is what an exec's pause asks from here.
-        if handed.is_some() {
+    ) -> anyhow::Result<ConnectionStatus> {
+        let handoff_body = response.extensions().get::<ResponseBody>().cloned();
+        let mut handoff = handoff_body.as_ref().and_then(ResponseBody::take);
+        // An adopted response's registration is what an exec's pause asks from here.
+        if handoff.is_some() {
             self.state.settled();
         }
         let (parts, mut payload) = response.into_parts();
-        // A handed body states its own length, which the route declared when it
+        // An adopted body states its own length, which the route declared when it
         // attached the body; a body the handler produced states it in its
         // `Content-Length` or its exact size. Without a length the body is
         // chunked, for a client that reads chunks.
-        let length = match handed_body.filter(|_| handed.is_some()) {
+        let length = match handoff_body.filter(|_| handoff.is_some()) {
             Some(body) => body.length,
             None => declared_length(&parts.headers)?.or_else(|| payload.size_hint().exact()),
         };
@@ -681,8 +681,8 @@ impl Connection {
         let head = head_bytes(&parts, framing, closing);
 
         // A response answered as one document holds its head until the body's
-        // first output: the status is the outcome, so a head sent before the
-        // outcome could not state a failure (§7.5.1 step 4 — such a response
+        // first output: the status is the result, so a head sent before the
+        // result could not state a failure (§7.5.1 step 4 — such a response
         // has not started writing when a handoff pauses it, and the head bytes
         // travel in `http.unwritten` if it does). The head is queued rather
         // than written for the same reason: a pause in this window must be
@@ -691,7 +691,7 @@ impl Connection {
         let held = if bodiless {
             None
         } else {
-            handed.as_mut().filter(|(stream, _)| stream.head_held())
+            handoff.as_mut().filter(|(stream, _)| stream.head_held())
         };
         if let Some((stream, registration)) = held {
             self.pending.extend_from_slice(&head);
@@ -713,10 +713,10 @@ impl Connection {
                     // The client left before its document existed: nothing of
                     // the response is written, and dropping its body cancels
                     // the request.
-                    () = self.closed(body.complete()) => return Ok(Outcome::Close),
+                    () = self.closed(body.complete()) => return Ok(ConnectionStatus::Close),
                 }
             };
-            // Frozen or resumed, `write_handed` writes the response from here
+            // Frozen or resumed, `write_handoff` writes the response from here
             // when the pause came first.
             if let Some(opened) = opened {
                 match opened {
@@ -730,28 +730,28 @@ impl Connection {
             self.write(&head, None).await?;
         }
         if !bodiless {
-            if let Some((stream, registration)) = handed {
+            if let Some((stream, registration)) = handoff {
                 let writing = Writing {
                     framing,
                     keep_alive: !closing,
                     request_body_ended: body.complete(),
                 };
                 return self
-                    .write_handed(stream, &registration, writing, body, opening)
+                    .write_handoff(stream, &registration, writing, body, opening)
                     .await;
             }
             let complete = self.write_payload(&mut payload, framing).await?;
             if !complete {
                 // Framing cannot be finished over a failed or unhandable body:
                 // the connection ends here rather than serving a corrupt one.
-                return Ok(Outcome::Close);
+                return Ok(ConnectionStatus::Close);
             }
             self.end_body(framing).await?;
         }
         if closing {
-            return Ok(Outcome::Close);
+            return Ok(ConnectionStatus::Close);
         }
-        Ok(Outcome::KeepAlive)
+        Ok(ConnectionStatus::KeepAlive)
     }
 
     /// Ends the response's body as `framing` states: the chunked terminator, or
@@ -791,7 +791,7 @@ impl Connection {
         error: ApiError,
         frames: Vec<Bytes>,
         closing: bool,
-    ) -> anyhow::Result<Outcome> {
+    ) -> anyhow::Result<ConnectionStatus> {
         // Nothing of the response is written yet: whatever was queued as its
         // head is replaced by the one the failure states.
         self.pending.clear();
@@ -808,9 +808,9 @@ impl Connection {
         }
         self.drain(None).await?;
         Ok(if closing {
-            Outcome::Close
+            ConnectionStatus::Close
         } else {
-            Outcome::KeepAlive
+            ConnectionStatus::KeepAlive
         })
     }
 
@@ -841,16 +841,16 @@ impl Connection {
     }
 
     /// Writes a handoffable body to its end, stopping at an event boundary when
-    /// an exec asks and following its decision. The returned outcome says
+    /// an exec asks and following its decision. The returned status says
     /// whether the connection serves another request.
-    async fn write_handed(
+    async fn write_handoff(
         &mut self,
         mut stream: ResponseStream,
         registration: &crate::http::handoff::Registration,
         writing: Writing,
         body: &RequestBody,
         opening: Option<Bytes>,
-    ) -> anyhow::Result<Outcome> {
+    ) -> anyhow::Result<ConnectionStatus> {
         let mut pause_requested = registration.watch();
         // After the first pause the exec owns the decision: the report is
         // spent, and the response goes on here whatever later requests say.
@@ -885,7 +885,7 @@ impl Connection {
                             paused = true;
                             continue;
                         }
-                        Some(outcome) => return Ok(outcome),
+                        Some(status) => return Ok(status),
                     }
                 }
                 // Everything queued goes to the socket, but a pause stops the
@@ -905,7 +905,7 @@ impl Connection {
                 // body cannot be framed to its end, so the connection ends
                 // here rather than serving a corrupt one, and dropping the
                 // body cancels the request.
-                () = self.closed(body.complete()) => return Ok(Outcome::Close),
+                () = self.closed(body.complete()) => return Ok(ConnectionStatus::Close),
             };
             match next {
                 None => continue,
@@ -920,12 +920,12 @@ impl Connection {
 
     /// Ends a handoffable body that reached its own last frame, and says
     /// whether the connection serves another request.
-    async fn finish(&mut self, writing: Writing) -> anyhow::Result<Outcome> {
+    async fn finish(&mut self, writing: Writing) -> anyhow::Result<ConnectionStatus> {
         self.end_body(writing.framing).await?;
         Ok(if writing.keep_alive {
-            Outcome::KeepAlive
+            ConnectionStatus::KeepAlive
         } else {
-            Outcome::Close
+            ConnectionStatus::Close
         })
     }
 
@@ -933,7 +933,7 @@ impl Connection {
     /// follows the exec's decision: `None` when the restart resumed the
     /// response here and it goes on, or how the connection goes on once the
     /// pause ended the response — its body complete, its connection closed
-    /// because it cannot be handed over, or its socket the next image's.
+    /// because it cannot be passed on, or its socket the next image's.
     ///
     /// The bytes the socket did not accept and the frames the body produced
     /// before the boundary travel to the next image in order, framed as this
@@ -945,7 +945,7 @@ impl Connection {
         registration: &crate::http::handoff::Registration,
         writing: Writing,
         body: &RequestBody,
-    ) -> anyhow::Result<Option<Outcome>> {
+    ) -> anyhow::Result<Option<ConnectionStatus>> {
         let request_id = registration.request_id.as_str();
         let (pause, frames) = stream.pause().await;
         // The frames the body produced before the boundary are this
@@ -965,10 +965,10 @@ impl Connection {
                 // and the pause hands it over as nothing.
                 warn!(
                     request_id,
-                    "a response in flight cannot be handed over; ending it here"
+                    "a response in flight cannot be passed on; ending it here"
                 );
                 registration.unhandable();
-                return Ok(Some(Outcome::Close));
+                return Ok(Some(ConnectionStatus::Close));
             }
             Pause::Frozen(application) => application,
         };
@@ -1003,7 +1003,7 @@ impl Connection {
             }
             Decision::Adopt => {
                 stream.adopt().await;
-                Ok(Some(Outcome::Adopted))
+                Ok(Some(ConnectionStatus::Adopted))
             }
         }
     }
@@ -1156,7 +1156,7 @@ impl ResponseFraming {
         }
     }
 
-    /// The framing a handed-over response states in its handoff record.
+    /// The framing an adopted response states in its handoff record.
     fn of_handoff(http: &proto::handoff::Http) -> Self {
         match (http.content_length, http.chunked) {
             (Some(length), _) => Self::Length(length),
@@ -1262,7 +1262,7 @@ enum Drain {
 }
 
 /// Whether the connection serves another request after a response.
-enum Outcome {
+enum ConnectionStatus {
     KeepAlive,
     Close,
     /// The next image took the response over and writes it on the socket this
@@ -2165,7 +2165,7 @@ mod tests {
     struct TestSession {
         frames: mpsc::UnboundedReceiver<Bytes>,
         ended: bool,
-        /// Whether this response can be handed over; `false` models a
+        /// Whether this response can be passed on; `false` models a
         /// response whose state cannot be frozen.
         freezable: bool,
     }
@@ -2200,7 +2200,7 @@ mod tests {
     }
 
     /// The response of a handoffable body produced by `session`.
-    fn handed_response(
+    fn handoff_response(
         session: Box<dyn Session>,
         registration: Arc<Registration>,
     ) -> Response<Body> {
@@ -2242,7 +2242,7 @@ mod tests {
     }
 
     /// The response of a handoffable body that holds its head: one document,
-    /// whose status is its outcome.
+    /// whose status is its result.
     fn held_response(session: Box<dyn Session>, registration: Arc<Registration>) -> Response<Body> {
         let stream = ResponseStream::start_held(session);
         let mut response = Response::builder()
@@ -2273,8 +2273,8 @@ mod tests {
 
     /// Serves one handoffable response on a socket pair, whose body writes the
     /// frames sent to `produced`: the client side and the connection's task.
-    /// `freezable` false serves a response that cannot be handed over.
-    fn serve_handed(
+    /// `freezable` false serves a response that cannot be passed on.
+    fn serve_handoff(
         registration: Arc<Registration>,
         pair: fn() -> (Io, UnixStream),
         freezable: bool,
@@ -2289,7 +2289,7 @@ mod tests {
                     .expect("one streamed request per connection");
                 let registration = Arc::clone(&registration);
                 async move {
-                    handed_response(
+                    handoff_response(
                         Box::new(TestSession {
                             frames,
                             ended: false,
@@ -2363,7 +2363,7 @@ mod tests {
         assert_eq!(status, 200);
     }
 
-    /// A stream of a handed body that the test sends frames to.
+    /// A stream of an adopted body that the test sends frames to.
     fn test_stream(freezable: bool) -> (mpsc::UnboundedSender<Bytes>, ResponseStream) {
         let (frames, produced) = mpsc::unbounded_channel();
         let body = ResponseStream::start(
@@ -2520,7 +2520,7 @@ mod tests {
     async fn a_paused_response_resumes_and_writes_its_carried_frames() {
         let registry = Handoff::new();
         let (frames, produced) = mpsc::unbounded_channel();
-        let (mut client, _connection) = serve_handed(
+        let (mut client, _connection) = serve_handoff(
             registry.register("handoff-stream-1".to_owned()),
             pair,
             true,
@@ -2554,7 +2554,7 @@ mod tests {
     async fn an_adopted_response_stops_writing_and_hands_its_socket_over() {
         let registry = Handoff::new();
         let (frames, produced) = mpsc::unbounded_channel();
-        let (mut client, _connection) = serve_handed(
+        let (mut client, _connection) = serve_handoff(
             registry.register("handoff-stream-2".to_owned()),
             pair,
             true,
@@ -2602,7 +2602,7 @@ mod tests {
 
         let registry = Handoff::new();
         let (frames, produced) = mpsc::unbounded_channel();
-        let (mut client, connection) = serve_handed(
+        let (mut client, connection) = serve_handoff(
             registry.register("handoff-stream-3".to_owned()),
             pair,
             true,
@@ -2689,13 +2689,13 @@ mod tests {
     }
 
     /// A response whose state cannot be frozen does not stay here: it is
-    /// handed over as nothing, and its connection ends at the boundary
+    /// passed on as nothing, and its connection ends at the boundary
     /// rather than keeping the process that is leaving.
     #[tokio::test]
     async fn a_response_that_cannot_be_frozen_ends_its_connection() {
         let registry = Handoff::new();
         let (frames, produced) = mpsc::unbounded_channel();
-        let (mut client, _connection) = serve_handed(
+        let (mut client, _connection) = serve_handoff(
             registry.register("handoff-stream-4".to_owned()),
             pair,
             false,
@@ -2718,7 +2718,7 @@ mod tests {
         let frozen = registry.pause().await.0;
         assert!(
             frozen.is_empty(),
-            "a response that cannot be frozen is not handed over"
+            "a response that cannot be frozen is not passed on"
         );
 
         // What this process wrote stays written; nothing follows it, and the
@@ -2739,7 +2739,7 @@ mod tests {
     async fn a_pause_stops_a_write_the_socket_does_not_take() {
         let registry = Handoff::new();
         let (frames, produced) = mpsc::unbounded_channel();
-        let (mut client, _connection) = serve_handed(
+        let (mut client, _connection) = serve_handoff(
             registry.register("handoff-stream-5".to_owned()),
             small_buffered_pair,
             true,
@@ -2853,7 +2853,7 @@ mod tests {
     }
 
     /// The next image that takes over a response whose head the previous image held
-    /// and never wrote states the outcome itself: the bytes it inherits are a
+    /// and never wrote states the result itself: the bytes it inherits are a
     /// status the previous image had not committed to (§7.5.1 step 4).
     #[tokio::test]
     async fn an_adopted_one_body_response_states_its_own_failure() {
@@ -2886,7 +2886,7 @@ mod tests {
     }
 
     /// The same next writes the head it inherited when the body produces
-    /// its document: the inherited bytes are right for an outcome that is not a
+    /// its document: the inherited bytes are right for a result that is not a
     /// failure.
     #[tokio::test]
     async fn an_adopted_one_body_response_writes_the_head_its_predecessor_held() {
@@ -2989,7 +2989,7 @@ mod tests {
                 post(move || {
                     let session = chat_session(stream(), true);
                     let registration = Arc::clone(&registration);
-                    async move { handed_response(session, registration) }
+                    async move { handoff_response(session, registration) }
                 }),
             )
             .route(

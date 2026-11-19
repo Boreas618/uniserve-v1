@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::worker::completion::{Outcome, Submission};
+use crate::worker::completion::{Status, Submission};
 use anyhow::{Context as _, Result, anyhow, bail};
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use service::lock;
@@ -1016,17 +1016,17 @@ fn on_ranks(
     route.map(job).into_iter().collect()
 }
 
-/// Waits for every submission, which the caller handed every worker before it waits for any,
+/// Waits for every submission, which the caller passed every worker before it waits for any,
 /// in the workers' order, and returns the first failure once every one ended, naming `what`
 /// and the worker.
 fn ended(submitted: Vec<crate::worker::Result<Submission>>, what: &str) -> Result<()> {
     let mut failure = None;
     for (rank, submission) in submitted.into_iter().enumerate() {
-        let outcome = submission.map(|submission| submission.wait());
-        let failed = match outcome {
-            Ok(Outcome::Success(_)) => continue,
-            Ok(Outcome::Failed(fault)) => anyhow!("{what} on worker {rank}: {fault}"),
-            Ok(Outcome::Cancelled) => {
+        let status = submission.map(|submission| submission.wait());
+        let failed = match status {
+            Ok(Status::Success(_)) => continue,
+            Ok(Status::Failed(fault)) => anyhow!("{what} on worker {rank}: {fault}"),
+            Ok(Status::Cancelled) => {
                 anyhow!("{what} on worker {rank}: the worker closed before it ran")
             }
             Err(refused) => anyhow!("{what} on worker {rank}: {refused}"),

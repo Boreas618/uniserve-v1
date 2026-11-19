@@ -317,7 +317,7 @@ impl Sessions {
     ///
     /// # Errors
     ///
-    /// The buffer pool's thread ended, so nothing can be handed over.
+    /// The buffer pool's thread ended, so nothing can be passed on.
     pub(crate) fn quiet(&self) -> std::io::Result<bool> {
         Ok(self.running.is_empty()
             && self.lost.is_empty()
@@ -326,11 +326,11 @@ impl Sessions {
 
     /// The sessions for a successor, with the queue pairs' descriptors; the
     /// waiting sessions' pidfds are named by `pidfd`.
-    pub(crate) fn hand_off(
+    pub(crate) fn hand_over(
         &mut self,
         mut pidfd: impl FnMut(&Arc<OwnedFd>) -> usize,
     ) -> std::io::Result<(SessionsHandoff, Vec<OwnedFd>)> {
-        let (image, descriptors) = self.thread.call(|pools| pools.hand_off())??;
+        let (image, descriptors) = self.thread.call(|pools| pools.hand_over())??;
         let handoff = SessionsHandoff {
             image,
             queues: descriptors.len(),
@@ -358,7 +358,7 @@ impl Sessions {
         self.versions.values().copied().collect()
     }
 
-    /// The sessions a predecessor handed over, the buffer pool's thread
+    /// The sessions a predecessor passed on, the buffer pool's thread
     /// going on with its pools and queue pairs; `pidfd` gives the pidfd of
     /// an index.
     pub(crate) fn resume(

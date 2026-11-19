@@ -129,8 +129,8 @@ fn forward(
     let launched = Arc::clone(&instance.host().launched);
     launched.lock().expect("the log").clear();
 
-    type Handed = (Option<u32>, Option<u32>, Option<u32>, Vec<(String, u32)>);
-    let result: Result<Handed, Error> = instance.call(
+    type Output = (Option<u32>, Option<u32>, Option<u32>, Vec<(String, u32)>);
+    let result: Result<Output, Error> = instance.call(
         "Model",
         "ToyForCausalLM",
         3,
@@ -252,7 +252,7 @@ fn every_lent_handle_ends_with_its_call() {
     let model = open(&mut instance);
     forward(&mut instance, model, "forward").expect("the forward runs");
 
-    // The forward's temporaries were released by the package or handed to the base as outputs
+    // The forward's temporaries were released by the package or passed to the base as outputs
     // (the chosen tokens and the named output, which the test leaves held), and every lent
     // handle ended with the call.
     assert_eq!(instance.host().tensors.held(), 2);

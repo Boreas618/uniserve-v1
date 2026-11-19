@@ -95,7 +95,7 @@ fn unix_us() -> u64 {
     crate::api::since_epoch().as_micros() as u64
 }
 
-/// The instant a response started, from the wall-clock origin a handed state
+/// The instant a response started, from the wall-clock origin an adopted state
 /// carries: the next image's timings continue the previous image's.
 pub fn started_instant(started_unix_us: u64) -> Instant {
     let elapsed = unix_us().saturating_sub(started_unix_us);

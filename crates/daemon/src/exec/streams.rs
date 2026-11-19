@@ -22,7 +22,7 @@
 //!
 //! # Limits
 //!
-//! The responses handed over are a chat completion streamed as server-sent events, one written
+//! The responses passed on are a chat completion streamed as server-sent events, one written
 //! as a single JSON body, and a video artifact's body, whose state names the job and the byte
 //! the previous image reached; the next image streams the job's retained media from there. A
 //! response whose state cannot be frozen ends at the boundary.

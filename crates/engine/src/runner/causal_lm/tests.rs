@@ -44,7 +44,7 @@ use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
 use crate::runner::{Forward, Runner};
 use crate::worker::Error;
-use crate::worker::completion::Outcome;
+use crate::worker::completion::Status;
 use crate::worker::{Sequences, Worker};
 use testkit::serving::unlaunched_kernel;
 
@@ -1618,7 +1618,7 @@ fn a_hook_s_refusal_fails_the_batch_before_its_replay() {
 }
 
 #[test]
-fn a_runner_with_no_hook_refuses_the_page_work_it_is_handed() {
+fn a_runner_with_no_hook_refuses_the_page_work_it_is_given() {
     let mut runner = captured();
     let mut tables = held(&[1, 2]);
 
@@ -1881,7 +1881,7 @@ fn a_shadow_batch_of_a_generation_that_changes_no_function_issues_no_page_work()
     let ended = |submission: crate::worker::Result<crate::worker::completion::Submission>| {
         submission.unwrap().wait_timeout(LONG)
     };
-    assert!(matches!(ended(worker.warm_up()), Some(Outcome::Success(_))));
+    assert!(matches!(ended(worker.warm_up()), Some(Status::Success(_))));
 
     // Generation 2 loads the attention's modules again, and changes no function.
     let attention: std::collections::BTreeSet<_> = keys
@@ -1892,7 +1892,7 @@ fn a_shadow_batch_of_a_generation_that_changes_no_function_issues_no_page_work()
     let next = holding(Some(&serving), 2, &attention, &unlaunched_kernel());
     assert!(matches!(
         ended(worker.prepare(next, None)),
-        Some(Outcome::Success(_))
+        Some(Status::Success(_))
     ));
 
     // A shadow batch of it compares nothing: it ends without a paired forward, issues no page
@@ -1904,7 +1904,7 @@ fn a_shadow_batch_of_a_generation_that_changes_no_function_issues_no_page_work()
     long.columns.rows.seq_lens = vec![MAX_KV_LEN as i32; 3];
     assert!(matches!(
         ended(worker.shadow(1, long.clone())),
-        Some(Outcome::Success(_))
+        Some(Status::Success(_))
     ));
     assert!(worker.uncompared().is_empty());
     assert!(!issued.lock().unwrap().contains(&"before shadow"));
@@ -1914,7 +1914,7 @@ fn a_shadow_batch_of_a_generation_that_changes_no_function_issues_no_page_work()
     long.kernels = 1;
     issued.lock().unwrap().clear();
     let served = ended(worker.submit(2, long.clone()));
-    let Some(Outcome::Failed(refused)) = served else {
+    let Some(Status::Failed(refused)) = served else {
         panic!("graphs with no device replay nothing: {served:?}");
     };
     assert!(refused.to_string().contains("no device"), "{refused}");
@@ -2499,7 +2499,7 @@ fn serving_worker(cache: &Arc<Mutex<KvCacheMemory>>) -> (Worker, Arc<Generation>
     )
     .unwrap();
     let warmed = worker.warm_up().unwrap().wait_timeout(LONG);
-    assert!(matches!(warmed, Some(Outcome::Success(_))), "{warmed:?}");
+    assert!(matches!(warmed, Some(Status::Success(_))), "{warmed:?}");
     (worker, serving)
 }
 
@@ -2539,12 +2539,9 @@ fn reshaped(
         .prepare(next, Some(reshape))
         .unwrap()
         .wait_timeout(LONG);
-    assert!(
-        matches!(prepared, Some(Outcome::Success(_))),
-        "{prepared:?}"
-    );
+    assert!(matches!(prepared, Some(Status::Success(_))), "{prepared:?}");
     let ready = worker.ready(number, None).wait_timeout(LONG);
-    assert!(matches!(ready, Some(Outcome::Success(_))), "{ready:?}");
+    assert!(matches!(ready, Some(Status::Success(_))), "{ready:?}");
 }
 
 #[test]
@@ -2576,21 +2573,21 @@ fn a_generation_of_other_graph_options_switches_the_runner_to_its_buckets_whole(
 
     // Prepared and captured, the shape serves nothing until the switch.
     assert_eq!(served(&worker), before);
-    assert!(matches!(ended(worker.switch(2)), Some(Outcome::Success(_))));
+    assert!(matches!(ended(worker.switch(2)), Some(Status::Success(_))));
     assert_eq!(served(&worker), after);
 
     // A rollback serves the kept shape again, whole.
     assert!(matches!(
         ended(worker.rollback(2)),
-        Some(Outcome::Success(_))
+        Some(Status::Success(_))
     ));
     assert_eq!(served(&worker), before);
 
     // Prepared again and committed, the shape serves on, and a later generation of the same
     // options captures its buckets again as any kernel generation does.
     reshaped(&worker, &serving, 3, &options);
-    assert!(matches!(ended(worker.switch(3)), Some(Outcome::Success(_))));
-    assert!(matches!(ended(worker.commit(3)), Some(Outcome::Success(_))));
+    assert!(matches!(ended(worker.switch(3)), Some(Status::Success(_))));
+    assert!(matches!(ended(worker.commit(3)), Some(Status::Success(_))));
     assert_eq!(served(&worker), after);
     let served_keys = worker
         .call("reading the served keys", |runners| {
@@ -2600,7 +2597,7 @@ fn a_generation_of_other_graph_options_switches_the_runner_to_its_buckets_whole(
     let next = holding(None, 4, &served_keys, &unlaunched_kernel());
     assert!(matches!(
         ended(worker.prepare(next, None)),
-        Some(Outcome::Success(_))
+        Some(Status::Success(_))
     ));
     let order = worker.order(4).unwrap();
     let examined: Vec<Bucket> = {
@@ -2955,7 +2952,7 @@ fn a_batch_with_no_rows_writes_the_tables_and_runs_the_copies_without_a_forward(
             .unwrap();
         assert!(matches!(
             mapped.wait_timeout(LONG),
-            Some(Outcome::Success(_))
+            Some(Status::Success(_))
         ));
     };
 
@@ -3013,7 +3010,7 @@ fn a_batch_with_no_rows_writes_the_tables_and_runs_the_copies_without_a_forward(
         new_slots: Vec::new(),
     };
     let submission = worker.submit(1, empty).unwrap();
-    let Some(Outcome::Success((output, requests))) = submission.wait_timeout(LONG) else {
+    let Some(Status::Success((output, requests))) = submission.wait_timeout(LONG) else {
         panic!("the batch with no rows is served");
     };
 

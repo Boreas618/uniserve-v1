@@ -214,7 +214,7 @@ fn vsa_add_gated_tiles_matches_the_cpu() {
             factor_trap,
         );
 
-        // The CPU function folds into its rows in place, so it is handed a copy of them.
+        // The CPU function folds into its rows in place, so it is passed a copy of them.
         let expected = nn::functional::vsa_add_gated_tiles_(
             before.copy().unwrap(),
             &compressed,
@@ -588,7 +588,7 @@ fn prepare(bench: &mut Bench, tiles: &Tiles) -> Prepared {
     let normalization = tiles.norm.then_some((&gains[0], &gains[1]));
     let factors = (tiles.rotated > 0).then_some((&cosine, &sine));
     let ([query, key, value], _) = nn::functional::vsa_prepare_tiles_(
-        // The CPU function prepares its rows in place, so it is handed copies of them.
+        // The CPU function prepares its rows in place, so it is passed copies of them.
         [
             original[0].copy().unwrap(),
             original[1].copy().unwrap(),

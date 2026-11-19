@@ -10,7 +10,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// A failure reported by this crate.
 ///
 /// The type is `Clone` because library loading is attempted once per process
-/// and its outcome is returned to every later caller; foreign errors are kept
+/// and its result is returned to every later caller; foreign errors are kept
 /// behind `Arc` for that reason.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {

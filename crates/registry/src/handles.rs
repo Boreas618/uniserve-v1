@@ -95,7 +95,7 @@ impl<T> Handles<T> {
     }
 
     /// Takes the object `handle` names out of the package's hold, whatever its hold: an output
-    /// the package handed to the base.
+    /// the package passed to the base.
     pub fn take(&mut self, handle: u32) -> Option<T> {
         let index = (handle as usize).checked_sub(1)?;
         let (object, hold) = self.slots.get_mut(index)?.take()?;

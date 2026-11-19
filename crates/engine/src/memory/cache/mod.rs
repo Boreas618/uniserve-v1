@@ -52,7 +52,7 @@
 //!
 //! Every storage of the planes is keyed by the region's memory, so a cache that another epoch
 //! opens from the region's segment table ([`segments::of_table`]) addresses the same cells:
-//! values, flags, scales and index keys; and the state units likewise by the state region's. Nothing of the cache is copied or handed
+//! values, flags, scales and index keys; and the state units likewise by the state region's. Nothing of the cache is copied or passed
 //! over at an epoch switch (`specs/updates.md` §3.4): the buffer pool keeps the two epochs'
 //! blocks apart, and the units it gives an epoch are reset by that epoch's
 //! [`KvCacheMemory::apply`] before a batch writes them.

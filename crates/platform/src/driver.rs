@@ -7,7 +7,7 @@
 //! [`Error::Version`]: every entry point of the table is one that release provides, so none is
 //! optional.
 //!
-//! The structures and constants handed to the driver are the generated ones of
+//! The structures and constants passed to the driver are the generated ones of
 //! [`crate::sys::cuda`]; this module only adds their constructors.
 
 use std::ffi::{CStr, c_char, c_void};

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The entry of a routed, block-scaled NVFP4 product of trtllm-gen's batched-GEMM library: the
-// operator's call, checked against the geometry the module was compiled for, handed to the
+// operator's call, checked against the geometry the module was compiled for, passed to the
 // library's runner.
 //
 // What the entry owns: the checks that turn a misplaced operand into a message (the compiled
@@ -116,7 +116,7 @@ int refuse_geometry(Call* call) {
   char message[512];
   std::snprintf(message, sizeof(message),
                 "this module is compiled for hidden %d, intermediate %d, experts %d, top up to %d "
-                "and was handed hidden %lld, intermediate %lld, experts %lld, top %lld",
+                "and was passed hidden %lld, intermediate %lld, experts %lld, top %lld",
                 kHidden, kIntermediate, kExperts, kTop, static_cast<long long>(call->hidden_size),
                 static_cast<long long>(call->intermediate), static_cast<long long>(call->experts),
                 static_cast<long long>(call->top));

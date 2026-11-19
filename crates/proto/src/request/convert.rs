@@ -128,7 +128,7 @@ impl From<&GenerationRequest> for wire::GenerationRequest {
             include_stop_token: request.include_stop_token,
             generated_token_ids: request.generated_token_ids.clone(),
             adapter: request.adapter,
-            hand_off: request.hand_off,
+            transfer: request.transfer,
             lend: request.lend.as_ref().map(Into::into),
         }
     }
@@ -176,7 +176,7 @@ impl TryFrom<wire::GenerationRequest> for GenerationRequest {
             include_stop_token: request.include_stop_token,
             generated_token_ids: request.generated_token_ids,
             adapter: request.adapter,
-            hand_off: request.hand_off,
+            transfer: request.transfer,
             lend: request.lend.map(Into::into),
         })
     }

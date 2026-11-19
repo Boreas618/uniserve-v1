@@ -59,7 +59,7 @@ impl Kernel<CrossFade> for CrossFadeTriton {
             return Err(Error::argument(
                 NAME,
                 format!(
-                    "a seam of {extent} voxels along axis {}, and the operands handed have {along} \
+                    "a seam of {extent} voxels along axis {}, and the operands passed have {along} \
                      there: what crosses the seam is that band's shape, not the tile's",
                     args.axis
                 ),

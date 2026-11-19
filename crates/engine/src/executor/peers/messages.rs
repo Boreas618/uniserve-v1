@@ -97,15 +97,15 @@ pub(crate) enum MainProcessRequest {
         requests: Vec<Vec<u8>>,
     },
     /// Switches every rank of the process to the prepared generation `generation`, between the
-    /// jobs of every group handed before and after it. Responds with an empty
+    /// jobs of every group passed before and after it. Responds with an empty
     /// [`MainProcessResponse::Result`].
     Switch { generation: u64 },
     /// Switches `buckets` to the prepared generation `generation` ahead of the others on every
-    /// rank of the process, between the jobs of every group handed before and after it.
+    /// rank of the process, between the jobs of every group passed before and after it.
     /// Responds as [`Self::Switch`] is.
     SwitchBuckets { generation: u64, buckets: Vec<Key> },
     /// Responds with an empty [`MainProcessResponse::Result`] once every rank of the process
-    /// installed the outcome of every bucket of `buckets` (every bucket the generation examines,
+    /// installed the result of every bucket of `buckets` (every bucket the generation examines,
     /// when `None`) for the prepared generation `generation`, and with `Error` once one of them
     /// will not. It takes no place in any group's order, and its answer waits on none.
     Ready {
@@ -113,10 +113,10 @@ pub(crate) enum MainProcessRequest {
         buckets: Option<Vec<Key>>,
     },
     /// Commits the trial of generation `generation` on every rank of the process, behind the
-    /// jobs handed before it. Responds as [`Self::Switch`] is.
+    /// jobs passed before it. Responds as [`Self::Switch`] is.
     Commit { generation: u64 },
     /// Rolls generation `generation` back on every rank of the process, between the jobs of
-    /// every group handed before and after it. Responds as [`Self::Switch`] is.
+    /// every group passed before and after it. Responds as [`Self::Switch`] is.
     Rollback { generation: u64 },
     /// Runs one operation of the data plane on the process's ranks. Responds with
     /// [`MainProcessResponse::Operated`], or with [`MainProcessResponse::Error`] when the

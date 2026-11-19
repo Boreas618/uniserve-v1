@@ -124,7 +124,7 @@ impl RuntimeDirectory {
 
 /// A directory a process owns for one instance of a server, inside the runtime directory, with
 /// every socket and file of the instance in it. The owner removes it with everything in it when
-/// the instance ends, unless it handed the instance to a successor ([`Instance::hand_over`]).
+/// the instance ends, unless it passed the instance to a successor ([`Instance::hand_over`]).
 #[derive(Debug)]
 pub struct Instance {
     path: PathBuf,
@@ -151,7 +151,7 @@ impl Instance {
         })
     }
 
-    /// Goes on with the instance at `path` a predecessor handed over, which this process now
+    /// Goes on with the instance at `path` a predecessor passed on, which this process now
     /// removes when it ends.
     pub fn resume(path: PathBuf) -> Self {
         Self { path, owned: true }
@@ -379,9 +379,9 @@ mod tests {
         drop(first);
         assert!(!ended.exists());
 
-        let handed = second.hand_over();
-        assert!(handed.exists());
-        drop(Instance::resume(handed.clone()));
-        assert!(!handed.exists());
+        let handoff = second.hand_over();
+        assert!(handoff.exists());
+        drop(Instance::resume(handoff.clone()));
+        assert!(!handoff.exists());
     }
 }

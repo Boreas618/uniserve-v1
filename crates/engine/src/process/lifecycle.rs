@@ -85,7 +85,7 @@ pub(crate) enum Lifecycle {
 pub(crate) enum Update {
     /// One generation executes and no update is in flight.
     Steady,
-    /// The generation is being resolved and installed, its changed buckets handed to the capture
+    /// The generation is being resolved and installed, its changed buckets passed to the capture
     /// threads, and shadowed, beside the one that executes.
     Preparing(u64),
     /// The generation is ready for its switch; the previous one still executes.

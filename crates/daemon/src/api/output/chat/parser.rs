@@ -53,7 +53,7 @@ impl ChatParser {
         Self { session }
     }
 
-    /// The parser a handed-over response's `state` states, restored in a processor of
+    /// The parser an adopted response's `state` states, restored in a processor of
     /// `binding`, the family the next image binds the request's checkpoint to.
     ///
     /// # Errors

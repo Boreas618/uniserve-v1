@@ -54,7 +54,7 @@ fn digest(request: &GenerationRequest) -> [u8; 32] {
     request.multimodal_inputs.images[0].digest
 }
 
-/// The index, among the batches the executor was handed, of request `id`'s first batch of
+/// The index, among the batches the executor was passed, of request `id`'s first batch of
 /// `phase`.
 fn first_of(harness: &Harness, id: RequestId, phase: Phase) -> Option<usize> {
     let batches = harness.batches().into_iter();

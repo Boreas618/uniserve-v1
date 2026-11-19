@@ -187,7 +187,7 @@ cudaError_t launch(const uniserve_sparse_attention_call* call, int heads, int qu
   cluster[0].val.clusterDim.z = 1;
   config.attrs = cluster;
   config.numAttrs = 1;
-  // The kernel's `tmap_v_t` parameter is unread by its body; it is handed the value map. The
+  // The kernel's `tmap_v_t` parameter is unread by its body; it is passed the value map. The
   // call is one sample.
   return cudaLaunchKernelEx(&config, kernel, query_map, key_map, value_map, value_map, output_map,
                             query_rows, heads, scale_log2, /*num_samples=*/1, query_tiles, pairs,

@@ -230,7 +230,7 @@ pub type Relay = Box<dyn Fn(&VideoJob, Option<&Arc<RetainedMedia>>) + Send + Syn
 pub struct VideoJobs {
     /// Jobs keyed by public job ID.
     entries: Mutex<BTreeMap<String, RetainedJob>>,
-    /// Set once the store was handed to the next image ([`Self::hand_over`]).
+    /// Set once the store was passed to the next image ([`Self::hand_over`]).
     relay: Mutex<Option<Relay>>,
     /// One permit per retained artifact byte, up to the configured budget.
     bytes: Arc<Semaphore>,
@@ -420,7 +420,7 @@ impl VideoJobs {
             .collect()
     }
 
-    /// Sends a job's change to the next image, once the store was handed
+    /// Sends a job's change to the next image, once the store was passed
     /// over.
     fn relay(&self, record: &VideoJob, media: Option<&Arc<RetainedMedia>>) {
         if let Some(relay) = ::service::lock(&self.relay).as_ref() {

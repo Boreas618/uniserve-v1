@@ -203,7 +203,7 @@ fn draft_blocks_are_given_up_first_by_the_idle_request_with_the_fewest_tokens_le
 }
 
 /// Under a shortage that no draft relieves, an admission under way returns to the waiting queue
-/// before the policy is asked for victims: its owner is detached (its `Detach` handed to the
+/// before the policy is asked for victims: its owner is detached (its `Detach` passed to the
 /// executor), nothing is evicted and no running request ends; the admission starts again later
 /// with a new owner, and every request runs to its end (SD §3.6 `return_admissions`, §3.5
 /// `Full`). The admission reads the prompt blocks of the request that grows, and its `Pinned` is

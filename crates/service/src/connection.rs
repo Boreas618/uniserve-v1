@@ -119,7 +119,7 @@ impl From<TcpStream> for Socket {
 /// A connection's socket as it crosses to another process, as a daemon's or a Storage Server's
 /// restart in place hands its connections to its successor: the socket, whether it is a Unix
 /// socket, and the bytes received and not yet taken as frames.
-pub struct Handed {
+pub struct SocketHandoff {
     /// The socket.
     pub descriptor: OwnedFd,
     /// Whether the socket is a Unix socket rather than TCP.
@@ -195,19 +195,19 @@ impl Connection {
         })
     }
 
-    /// Goes on with a connection another process handed over ([`Connection::hand_over`]).
+    /// Goes on with a connection another process passed on ([`Connection::hand_over`]).
     ///
     /// # Errors
     ///
     /// As [`Connection::new`].
-    pub fn resume(handed: Handed) -> io::Result<Self> {
-        let socket = if handed.unix {
-            Socket::Unix(UnixStream::from(handed.descriptor))
+    pub fn resume(handoff: SocketHandoff) -> io::Result<Self> {
+        let socket = if handoff.unix {
+            Socket::Unix(UnixStream::from(handoff.descriptor))
         } else {
-            Socket::Tcp(TcpStream::from(handed.descriptor))
+            Socket::Tcp(TcpStream::from(handoff.descriptor))
         };
         let mut connection = Self::new(socket)?;
-        connection.inbox = handed.received;
+        connection.inbox = handoff.received;
         Ok(connection)
     }
 
@@ -218,7 +218,7 @@ impl Connection {
     ///
     /// Fails with `WouldBlock` when frames wait to be written or received descriptors wait to be
     /// taken: neither crosses to the other process, so the connection is not passed on.
-    pub fn hand_over(self) -> io::Result<Handed> {
+    pub fn hand_over(self) -> io::Result<SocketHandoff> {
         if !self.outbox.is_empty() || !self.descriptors.is_empty() {
             return Err(io::Error::new(
                 ErrorKind::WouldBlock,
@@ -229,7 +229,7 @@ impl Connection {
             Socket::Unix(stream) => (OwnedFd::from(stream), true),
             Socket::Tcp(stream) => (OwnedFd::from(stream), false),
         };
-        Ok(Handed {
+        Ok(SocketHandoff {
             descriptor,
             unix,
             received: self.inbox,
@@ -697,7 +697,7 @@ impl AsRawFd for Connection {
 }
 
 /// A listening socket that hands out connections. A Unix socket's path is removed when the
-/// listener closes, unless it was handed over to another process.
+/// listener closes, unless it was passed on to another process.
 pub struct Listener {
     socket: Listening,
     /// The endpoint peers connect to, with the port a TCP listener picked.
@@ -712,7 +712,7 @@ enum Listening {
 }
 
 /// The path a listening Unix socket is bound at, removed when it is dropped: the path outlives
-/// the socket's descriptor otherwise. `None` once the socket was handed to another process, which
+/// the socket's descriptor otherwise. `None` once the socket was passed to another process, which
 /// keeps serving at the path.
 struct UnixPath(Option<PathBuf>);
 
@@ -756,7 +756,7 @@ impl Listener {
         Self::listening(Listening::Tcp(listener))
     }
 
-    /// Goes on with a listening socket another process handed over ([`Listener::hand_over`]),
+    /// Goes on with a listening socket another process passed on ([`Listener::hand_over`]),
     /// bound at `endpoint`.
     ///
     /// # Errors
@@ -966,7 +966,7 @@ impl Waker {
 
 /// The owner's end of a cancellation that blocking waits observe through a descriptor
 /// ([`Cancellation`]): it cancels at [`Cancel::cancel`] or when it is dropped, whichever comes
-/// first, so a wait handed to another thread ends once its owner lets go of it, however the owner
+/// first, so a wait passed to another thread ends once its owner lets go of it, however the owner
 /// ends.
 ///
 /// The cancellation is the closing of a socket pair's end: the other end then reads its end of

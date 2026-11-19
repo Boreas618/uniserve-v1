@@ -78,7 +78,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Subscribe the process to CUPTI, once: the callback API with the dispatch
 /// below, the activity buffer callbacks and CUPTI's delivery period. Later
-/// calls return the first one's outcome.
+/// calls return the first one's result.
 ///
 /// # Errors
 ///

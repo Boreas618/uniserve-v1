@@ -8,7 +8,7 @@
 //! clock, no thread identity, no hash order.
 //!
 //! The region is one address range. Below `top` it is a set of blocks, in use or free; from
-//! `top` on it has never been handed out since the reset. An allocation takes the smallest free
+//! `top` on it has never been given out since the reset. An allocation takes the smallest free
 //! block that holds it, lowest address first, and otherwise extends `top`. A freed block merges
 //! with its free neighbours, and a free block that ends at `top` lowers `top` instead of staying
 //! in the set, so a region whose tensors are all dropped is empty again.
@@ -46,7 +46,7 @@ struct Blocks {
     /// The offset below which blocks are in use or free; everything from here on is unused or
     /// was given back.
     top: u64,
-    /// The furthest end of any block handed out since the reset: no address from here on has
+    /// The furthest end of any block given out since the reset: no address from here on has
     /// been written by this forward.
     reached: u64,
     /// The furthest `top` reached under any reset.

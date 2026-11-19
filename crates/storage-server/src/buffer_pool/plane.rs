@@ -265,7 +265,7 @@ pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
         names.update(&pool);
         replayed += 1;
         // The tasks the pool started and stopped are the Transfer Server's: the view reads the
-        // copies they keep, not the hand-off.
+        // copies they keep, not the transfer.
         pool.completions();
         pool.started();
         pool.stopped();

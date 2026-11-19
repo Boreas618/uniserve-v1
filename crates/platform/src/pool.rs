@@ -217,7 +217,7 @@ impl VirtualPool {
         {
             // A block is a block from the pool's point of view: the next holder
             // gets it read-write whatever the last one asked the device for.
-            // A read-only block handed on would fault the new holder's first
+            // A read-only block passed on would fault the new holder's first
             // write, and a device fault is a sticky error that kills the
             // process rather than failing the call.
             if self.chunks[index].protection != Protection::ReadWrite {
@@ -548,7 +548,7 @@ impl VirtualPool {
                 // SAFETY: the handle is this pool's reference.
                 driver.check(unsafe { (driver.mem_release)(block.raw()) }, "cuMemRelease")
             })?;
-            // The block stays with the chunk: a buffer handed out before the
+            // The block stays with the chunk: a buffer given out before the
             // suspension still holds it, and its address and contents are what
             // the restore brings back. Only its handle goes.
             if let Some(block) = &self.chunks[index].block {
@@ -596,7 +596,7 @@ impl VirtualPool {
                     break;
                 }
             };
-            // The chunk keeps the block it had, so every buffer handed out
+            // The chunk keeps the block it had, so every buffer given out
             // before the suspension names the storage this restore created.
             self.chunks[index].protection = Protection::ReadWrite;
             match self.chunks[index].block.clone() {
@@ -656,7 +656,7 @@ impl VirtualPool {
     /// Releases the chunk `index` this pool mapped, keeping its saved contents
     /// and the booked total true to what the pool maps.
     /// Releases the storage of the chunk at `index` and keeps the block: a
-    /// buffer handed out before may still hold it, and a pool that was rolled
+    /// buffer given out before may still hold it, and a pool that was rolled
     /// back out of a restore may be restored again into the same block.
     fn release_chunk(&mut self, index: usize) -> Result<()> {
         let Some(block) = self.chunks[index].block.clone() else {
@@ -709,19 +709,19 @@ impl Drop for VirtualPool {
         // The owner destroyed every graph that addresses the pool and
         // drained the streams they ran on.
         reclaim::defer(move || {
-            let outcome = in_context(context.raw(), |driver| {
-                let mut outcome = Ok(());
+            let result = in_context(context.raw(), |driver| {
+                let mut result = Ok(());
                 for (chunk, bytes, handle) in mapped {
                     // SAFETY: each chunk was mapped by this pool.
                     let status = unsafe { (driver.mem_unmap)(chunk, bytes) };
-                    outcome = outcome.and(driver.check(status, "cuMemUnmap"));
+                    result = result.and(driver.check(status, "cuMemUnmap"));
                     // SAFETY: each handle is this pool's reference.
                     let status = unsafe { (driver.mem_release)(handle) };
-                    outcome = outcome.and(driver.check(status, "cuMemRelease"));
+                    result = result.and(driver.check(status, "cuMemRelease"));
                 }
                 // SAFETY: the range was reserved by this pool.
                 let status = unsafe { (driver.mem_address_free)(address, reserved) };
-                outcome.and(driver.check(status, "cuMemAddressFree"))
+                result.and(driver.check(status, "cuMemAddressFree"))
             });
             // The pool's storage is gone, so the device's budget stops counting
             // it. Releasing the last of a deployment's pools may outlive its
@@ -729,7 +729,7 @@ impl Drop for VirtualPool {
             if let Some((kind, budget)) = release {
                 let _ = budget.book(device, kind, 0);
             }
-            outcome
+            result
         });
     }
 }

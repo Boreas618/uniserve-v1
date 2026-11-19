@@ -1438,7 +1438,7 @@ impl Harness {
         taken.filter(|(_, id, _)| !written.contains(&id.0)).count()
     }
 
-    /// The batches the scheduler handed to the executor, in order.
+    /// The batches the scheduler passed to the executor, in order.
     pub(crate) fn batches(&self) -> Vec<Batch> {
         self.fake.submitted()
     }
@@ -1672,7 +1672,7 @@ pub(crate) fn token(id: u64, prompt_tokens: u32, max_tokens: usize) -> Generatio
         include_stop_token: false,
         generated_token_ids: Vec::new(),
         adapter: 0,
-        hand_off: false,
+        transfer: false,
         lend: None,
     }
 }

@@ -123,7 +123,7 @@ pub struct Usage {
     pub fuel: u64,
 }
 
-/// A host function's refusal of what the module handed it, which ends the instance as
+/// A host function's refusal of what the module passed it, which ends the instance as
 /// [`Reason::Malformed`].
 #[derive(Debug)]
 pub(crate) struct Fault(String);
@@ -146,7 +146,7 @@ impl std::error::Error for Fault {}
 /// limit record for the call in progress.
 pub(crate) struct Context<H> {
     pub(crate) host: H,
-    /// The text of the panic the module handed over before it traps.
+    /// The text of the panic the module passed on before it traps.
     pub(crate) panic: Option<String>,
     /// The bytes the memory may grow to.
     memory: usize,
@@ -422,7 +422,6 @@ impl<H: Host> Core<H> {
     pub(crate) fn usage(&self) -> Usage {
         self.usage
     }
-
 }
 
 /// A program's instance: one program, its own linear memory, called one call at a time.
@@ -540,8 +539,7 @@ impl<H: Host> Instance<H> {
 
     /// Instantiates `module` in a store of its own and binds the exports.
     fn start(module: &Module<H>, host: H, budget: &Budget) -> Result<Self, Error> {
-        let (mut core, instance) =
-            Core::start(module, host, budget.fuel, budget.memory)?;
+        let (mut core, instance) = Core::start(module, host, budget.fuel, budget.memory)?;
         Ok(Self {
             new: core.export(&instance, name::NEW)?,
             step: core.export(&instance, name::STEP)?,

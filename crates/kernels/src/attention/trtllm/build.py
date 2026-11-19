@@ -104,7 +104,7 @@ def compile(request: Request) -> None:
 
     The library is the build's input, not the module: it is staged into the
     build's scratch (`uniserve_compile.cuda.scratch`), compiled against, and
-    never enters the directory a runner is handed.
+    never enters the directory a runner is passed.
     """
     library = trtllm.FMHA.library
     data = trtllm.data_tree()

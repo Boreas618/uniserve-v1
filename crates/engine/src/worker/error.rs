@@ -58,7 +58,7 @@ pub enum Error {
     /// A device fault arrives at the control thread with a batch number and nothing else, and the
     /// device thread is the only owner of what it was doing: the bucket, its rows and the operator
     /// whose launch was issued. That work travels here, inside the error, so every report of the
-    /// failure - the device's own line, the submission's outcome, the main process's reason - names
+    /// failure - the device's own line, the submission's result, the main process's reason - names
     /// it without any of them having to reach back for state that is gone by then.
     ///
     /// The wrapper is transparent: an illegal address is still a driver failure and its kind is
@@ -142,7 +142,7 @@ impl From<tensor::Error> for Error {
     }
 }
 
-/// A second outcome of a completion that already has one is the worker's state error.
+/// A second result of a completion that already has one is the worker's state error.
 impl From<crate::worker::completion::Settled> for Error {
     fn from(_: crate::worker::completion::Settled) -> Self {
         Self::State("operation has already completed")

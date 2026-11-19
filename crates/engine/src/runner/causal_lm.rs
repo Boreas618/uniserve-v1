@@ -421,7 +421,7 @@ struct Lander {
 }
 
 impl Lander {
-    /// Starts the thread, which ends once the lander is dropped and every step handed to it was
+    /// Starts the thread, which ends once the lander is dropped and every step passed to it was
     /// waited for.
     fn spawn() -> Result<Self> {
         let (steps, landing) = crossbeam_channel::unbounded::<(Arc<Event>, Waker)>();
@@ -443,7 +443,7 @@ impl Lander {
         })
     }
 
-    /// Calls `resume` once the work `event` captured has completed, after every step handed
+    /// Calls `resume` once the work `event` captured has completed, after every step passed
     /// over before it.
     fn watch(&self, event: Arc<Event>, resume: Waker) -> Result<()> {
         self.steps

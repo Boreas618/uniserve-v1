@@ -205,7 +205,7 @@ impl PrimaryContext {
         let Some(driver) = crate::driver::initialized() else {
             return Ok(Vec::new());
         };
-        let mut outcome = crate::reclaim::flush();
+        let mut result = crate::reclaim::flush();
 
         let mut count = 0;
         // SAFETY: the driver writes the number of visible devices.
@@ -213,7 +213,7 @@ impl PrimaryContext {
             unsafe { (driver.device_get_count)(&mut count) },
             "cuDeviceGetCount",
         );
-        outcome = outcome.and(counted);
+        result = result.and(counted);
 
         let mut reset = Vec::new();
         for ordinal in 0..count {
@@ -240,10 +240,10 @@ impl PrimaryContext {
             match destroyed {
                 Ok(true) => reset.push(device),
                 Ok(false) => {}
-                Err(error) => outcome = outcome.and(Err(error)),
+                Err(error) => result = result.and(Err(error)),
             }
         }
-        outcome.map(|()| reset)
+        result.map(|()| reset)
     }
 
     /// Arranges for [`Self::reset_all`] to run when this process exits by

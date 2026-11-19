@@ -32,7 +32,7 @@ pub type Submit =
 /// window (for aligning it with telemetry on that clock), and its duration on
 /// the run's clock.
 #[derive(Debug, Default)]
-pub struct Outcome {
+pub struct Measurement {
     pub warmup: Vec<Record>,
     pub measured: Vec<Record>,
     pub duration_s: f64,
@@ -114,11 +114,11 @@ async fn warm_up(
 
 /// The window the measured records span: from the first start to the last
 /// close.
-fn window(warmup: Vec<Record>, measured: Vec<Record>, clock_offset: f64) -> Result<Outcome> {
+fn window(warmup: Vec<Record>, measured: Vec<Record>, clock_offset: f64) -> Result<Measurement> {
     if measured.is_empty() {
-        return Ok(Outcome {
+        return Ok(Measurement {
             warmup,
-            ..Outcome::default()
+            ..Measurement::default()
         });
     }
     let mut last = f64::MIN;
@@ -133,7 +133,7 @@ fn window(warmup: Vec<Record>, measured: Vec<Record>, clock_offset: f64) -> Resu
         .iter()
         .map(|record| record.start_time)
         .fold(f64::MAX, f64::min);
-    Ok(Outcome {
+    Ok(Measurement {
         warmup,
         measured,
         duration_s: last - first,
@@ -179,9 +179,9 @@ pub async fn run(
     rows: &[Example],
     mut context: Driver<'_>,
     before_measure: impl Future<Output = ()>,
-) -> Result<Outcome> {
+) -> Result<Measurement> {
     if rows.is_empty() {
-        return Ok(Outcome::default());
+        return Ok(Measurement::default());
     }
     let mut sessions: BTreeMap<String, Vec<(usize, Example)>> = BTreeMap::new();
     let traced = rows.iter().any(|row| row.session_id.is_some());
@@ -317,7 +317,7 @@ pub async fn timeline(
     record: Timeline,
     cancelled: Arc<dyn Fn(Example, f64) -> Record + Send + Sync>,
     before_measure: impl Future<Output = ()>,
-) -> Result<Outcome> {
+) -> Result<Measurement> {
     let load = context.load.clone();
     let duration = load
         .duration_s
@@ -403,7 +403,7 @@ pub async fn timeline(
         let timeout = load.request_timeout_s;
         let names: Vec<String> = changes.iter().map(|change| change.name.clone()).collect();
         background.push(tokio::spawn(async move {
-            let outcome = apply(
+            let result = apply(
                 &change,
                 &names,
                 &state,
@@ -418,7 +418,7 @@ pub async fn timeline(
             {
                 let mut timeline = lock(&record);
                 if let Some(entry) = entry(&mut timeline, index) {
-                    match outcome {
+                    match result {
                         Ok(answer) => entry.extend(answer),
                         Err(error) => {
                             entry.insert("error".into(), format!("{error:#}").into());

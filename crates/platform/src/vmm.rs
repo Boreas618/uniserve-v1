@@ -322,23 +322,23 @@ impl Drop for VirtualRange {
             in_context(context.raw(), |driver| {
                 // Every step runs even after a failure so that as much as
                 // possible is released; the first failure is reported.
-                let mut outcome = Ok(());
+                let mut result = Ok(());
                 for (segment, bytes) in mapped {
                     // SAFETY: each segment was mapped by this range.
                     let status = unsafe { (driver.mem_unmap)(segment, bytes) };
-                    outcome = outcome.and(driver.check(status, "cuMemUnmap"));
+                    result = result.and(driver.check(status, "cuMemUnmap"));
                 }
                 if address != 0 {
                     // SAFETY: the range was reserved by this owner.
                     let status = unsafe { (driver.mem_address_free)(address, reserved) };
-                    outcome = outcome.and(driver.check(status, "cuMemAddressFree"));
+                    result = result.and(driver.check(status, "cuMemAddressFree"));
                 }
                 for handle in handles {
                     // SAFETY: each handle is one reference owned by this range.
                     let status = unsafe { (driver.mem_release)(handle) };
-                    outcome = outcome.and(driver.check(status, "cuMemRelease"));
+                    result = result.and(driver.check(status, "cuMemRelease"));
                 }
-                outcome
+                result
             })
         });
     }
