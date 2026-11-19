@@ -1,17 +1,13 @@
 """What the live-update cases share.
 
 The update modules (``test_live_updates_http.py`` and
-``test_generation_update_http.py``) serve one Qwen3 deployment and change it
-while it serves. They share:
+``test_epoch_changes_http.py``) serve Qwen3 deployments and change them while
+they serve. They share:
 
-- :data:`PROFILE`, the options of the deployment they serve, so the two
-  modules' numbers describe one deployment;
-- :func:`derived`, a revision of a serving package that a checked-in
-  mutation of ``tests/python/e2e/packages`` declares, and
-  :func:`processing_revision`, a new revision of the tree's processing
+- :data:`PROFILE`, the options of the deployment the live-update cases serve;
+- :func:`processing_revision`, a new revision of the tree's processing
   program built at the run's Build Server, which changes an epoch's request
   side and nothing it computes;
-  :func:`modules`, what that Build Server built;
 - :class:`Stream`, a streamed completion read on a thread of its own that
   wakes its waiters at each frame, so a case acts a number of tokens into a
   response without polling it, and :func:`numbers`, a count's numbers;
@@ -48,7 +44,7 @@ from uniserve_testing.deployments import storage_socket
 from uniserve_testing.devices import Lease
 from uniserve_testing.servers import environment
 
-#: The options of the deployment both update modules serve: few captured
+#: The options of the deployment the live-update cases serve: few captured
 #: graphs, so that an epoch's engines start in about a minute, and a small
 #: device KV cache. Its attention package and its step budget are the
 #: deployment's defaults: the installed package of the highest priority for
@@ -63,27 +59,8 @@ PROFILE: dict[str, Any] = {
     },
 }
 
-#: The checked-in package mutations, relative to the repository: a TOML file
-#: per serving package, each declaring the revisions a case derives from it
-#: (:func:`uniserve_testing.builds.derived_package`).
-MUTATIONS = Path("tests", "python", "e2e", "packages")
-
 #: The program :func:`ballast` runs.
 BALLAST = "uniserve_testing.updates.ballast"
-
-
-def derived(
-    repository: Path, mutations: str, variant: str, directory: Path
-) -> Path:
-    """The revision `variant` of the mutation file ``<mutations>.toml`` of
-    :data:`MUTATIONS`, written into `directory`.
-    """  # noqa: D205
-    return builds.derived_package(
-        repository,
-        repository / MUTATIONS / f"{mutations}.toml",
-        variant,
-        directory,
-    )
 
 
 def processing_revision(

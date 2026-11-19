@@ -7,21 +7,20 @@ Server of its own (:func:`build_server`) over a fresh store under its work
 directory (``store/packages`` and ``store/modules``, the layout of a
 ``build-server build --store`` store), with the repository as its source tree
 (``--source``): its Build Server environment compiles, and the server installs
-the tree's serving packages (every kernel package of the operator tree, the
-scheduling policy and the processing program) before it serves, as
-a kernel check that loads a built module needs. Every deployment of the run
-reads that store as a read-only store (``build_config.read_only_stores``,
-:func:`deployment_config`), so its own Build Server finds the tree's packages
-installed and installs none of them again, and keeps what it compiles in the
-run's data directory for deployments (:attr:`BuildServer.data`, which holds the
-``XDG_DATA_HOME`` and ``XDG_CACHE_HOME`` of the run's daemons), under the
-deployment's name: the cases of a run that serve a deployment of one name
-compile its modules once, and deployments of other names never read them. A
-deployment's packages are its case's own (``build_config.package_root``), so a
-revision one case installs is selected by no other case. :class:`BuildServer`
-installs further packages and resolves modules with the ``--json`` forms of
-``uniserve build-server install`` and ``resolve``, at the run's server or at a
-deployment's (:meth:`BuildServer.of`).
+the tree's serving packages (the scheduling policy and the processing program)
+before it serves. Every deployment of the run reads that store as a read-only
+store (``build_config.read_only_stores``, :func:`deployment_config`), so its
+own Build Server finds the tree's packages installed and installs none of them
+again, and keeps what it compiles in the run's data directory for deployments
+(:attr:`BuildServer.data`, which holds the ``XDG_DATA_HOME`` and
+``XDG_CACHE_HOME`` of the run's daemons), under the deployment's name: the
+cases of a run that serve a deployment of one name compile its modules once,
+and deployments of other names never read them. A deployment's packages are its
+case's own (``build_config.package_root``), so a revision one case installs is
+selected by no other case. :class:`BuildServer` installs further packages and
+resolves modules with the ``--json`` forms of ``uniserve build-server install``
+and ``resolve``, at the run's server or at a deployment's
+(:meth:`BuildServer.of`).
 """
 
 from __future__ import annotations
@@ -32,7 +31,6 @@ import os
 import shutil
 import subprocess
 import tempfile
-import tomllib
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -50,11 +48,8 @@ DEPLOYMENT = "checks"
 #: whose programs snapshot their whole workspace.
 START_S = 300.0
 
-#: The tree's packages, relative to the repository, that tests install or
-#: read themselves: the kernel packages' tree, the scheduling policy and the
-#: processing program.
-KERNEL_TREE = Path("crates", "ops", "kernels")
-POLICY_PACKAGE = Path("crates", "scheduling", "policies", "arrival")
+#: The tree's processing program, relative to the repository, which the
+#: update cases install themselves as a new revision.
 PROCESSING_PACKAGE = Path("crates", "processing", "program")
 
 
@@ -288,44 +283,3 @@ def build_server(
     finally:
         server.stop()
         shutil.rmtree(runtime, ignore_errors=True)
-
-
-def derived_package(
-    repository: Path, mutations: Path, variant: str, directory: Path
-) -> Path:
-    """A revision of a serving package, derived by a declared mutation and
-    written into `directory`.
-
-    `mutations` is a TOML file that names the serving package (``package``,
-    relative to the repository) and, for each variant, the files the variant
-    adds from the mutation file's own directory (``add``: a package path to a
-    fixture path) and the exact texts it replaces in the package's files
-    (``replace``). The revision is the serving package's tree with those
-    changes, so it never holds a copy that drifts from what serves.
-
-    Raises:
-        AssertionError: When a replaced text does not occur exactly once in
-            the serving package, naming the mutation, the file and the text.
-    """  # noqa: D205
-    declared = tomllib.loads(mutations.read_text())
-    mutation = declared["variants"][variant]
-    package = directory / f"{mutations.stem}-{variant}"
-    shutil.copytree(
-        repository / declared["package"],
-        package,
-        ignore=shutil.ignore_patterns("__pycache__"),
-    )
-    for target, source in mutation.get("add", {}).items():
-        shutil.copyfile(mutations.parent / source, package / target)
-    for replaced in mutation.get("replace", []):
-        path = package / replaced["file"]
-        text = path.read_text()
-        found = text.count(replaced["old"])
-        if found != 1:
-            raise AssertionError(
-                f"{mutations.stem} {variant}: {replaced['file']} of "
-                f"{declared['package']} holds {found} copies of "
-                f"{replaced['old']!r}, and the variant replaces one"
-            )
-        path.write_text(text.replace(replaced["old"], replaced["new"]))
-    return package

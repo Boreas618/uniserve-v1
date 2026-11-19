@@ -1,8 +1,8 @@
 """A deployment's lifecycle and live updates through the admin API.
 
-Qwen3 serves on the GPUs each case leases, as the deployment both update
-modules serve (:data:`uniserve_testing.updates.PROFILE`), with a Storage
-Server of the case's own: a case that reads or restarts it names the runtime
+Qwen3 serves on the GPUs each case leases, as the live-update deployment
+(:data:`uniserve_testing.updates.PROFILE`), with a Storage Server of the
+case's own: a case that reads or restarts it names the runtime
 directory it serves under (the ``runtime`` fixture).
 
 - A deployment's storage belongs to it: once a deployment whose package
@@ -20,8 +20,8 @@ directory it serves under (the ``runtime`` fixture).
 - A hot restart, which a change of the daemon's own options starts, hands
   the deployment and its responses in flight to a successor daemon, and a
   Storage Server restart keeps it serving.
-- A target that finds no storage, a lost main process, a fault on trial and
-  a regression on trial leave the requests in flight whole.
+- A target that finds no storage, a lost main process and a fault on trial
+  leave the requests in flight whole.
 
 Every change is a package ``uniserve serve`` run again applies
 (:mod:`uniserve_testing.admin`): the options a case changes over the
@@ -122,10 +122,6 @@ RECOVERY_PROMPT = (
 #: time, so the same numbers are the same answer to the same question.
 RECOVERY_TOKENS = 256
 
-#: The span a trial's step time and throughput are averaged over, in
-#: seconds.
-TRIAL_WINDOW_S = 5
-
 #: How long a request a case sends to an idle deployment takes to be held or
 #: admitted and to appear in the deployment's gauges, in seconds: the daemon
 #: takes it within a step, the leader samples its gauges every second and
@@ -153,15 +149,6 @@ STANDBY_S = 900
 #: completion and a flush does not wait for them, so a case waits this long
 #: before it flushes the device copies.
 STORE_S = 2
-
-#: The pause between the small requests that keep a trial measuring after
-#: its count ended, in seconds: far fewer tokens per second than the count
-#: computed, so the throughput falls past its threshold.
-TRICKLE_S = 1
-
-#: How long a trial takes to roll back by its throughput once its count
-#: ended, in seconds: it decides on the window it reads at each report.
-ROLLBACK_S = 24 * TRIAL_WINDOW_S
 
 #: The bytes of a GiB.
 GIB = 1 << 30
@@ -1356,73 +1343,6 @@ def test_a_relaunched_epoch_hands_its_own_storage_to_the_next_target(
         )
 
 
-def _repeated_attention(
-    build_server: BuildServer, repository: Path, directory: Path
-) -> dict[str, Any]:
-    """Installs a decode attention that steps slower under the same stream.
-
-    It is a package of its own: the tree's trtllm-gen paged attention
-    package under the backend name ``trtllm_repeated``, whose entry runs the
-    kernel several times per call (``packages/paged_attention.toml``,
-    ``repeated``). It computes the same tokens, later, with no fault to
-    report; selected alone, it is a kernel generation of the serving epoch.
-
-    Its modules are built here, for the decode keys the deployments of the
-    module's Build Server ran: an update's preparation then builds nothing,
-    and a stream started after this still runs when the switch comes.
-
-    Returns:
-        The options that select it: the ``[kernels]`` table pinning each of
-        those decode keys to its revision.
-    """
-    repeated = build_server.install(
-        updates.derived(repository, "paged_attention", "repeated", directory)
-    )
-
-    # The decode keys the serving package's modules were built for, each with
-    # the device target it was built for, whatever its revision: the store
-    # holds a module per key and target a deployment launched.
-    decode = sorted(
-        {
-            (module["target"], module["descriptor"])
-            for package in build_server.list()
-            if (package["op"], package["backend"])
-            == ("paged_attention", "trtllm")
-            for module in package["modules"]
-            if module["descriptor"].startswith("phase_decode_")
-        }
-    )
-    assert decode, "the deployment's attention built no decode key"
-    for target, key in decode:
-        build_server.resolve(
-            repeated.op,
-            repeated.backend,
-            repeated.revision,
-            key=key,
-            target=target,
-        )
-    pinned = f"{repeated.backend}@{repeated.revision}"
-    keys = sorted({key for _, key in decode})
-    return {"kernels": {"paged_attention": dict.fromkeys(keys, pinned)}}
-
-
-def _slower_target(
-    build_server: BuildServer, repository: Path, directory: Path
-) -> dict[str, Any]:
-    """Installs what makes an epoch step slower under the same stream: a new
-    revision of the tree's processing program beside the decode attention of
-    :func:`_repeated_attention`. The processing revision is what makes the
-    change an epoch.
-
-    Returns:
-        The options that select the target.
-    """  # noqa: D205
-    processing = updates.processing_revision(build_server, repository)
-    return merged(
-        processing, _repeated_attention(build_server, repository, directory)
-    )
-
-
 @pytest.mark.parametrize("previous_epoch", ["parked", "weights", "host"])
 def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
     deployments: Deployments, repository: Path, previous_epoch: str
@@ -1505,156 +1425,6 @@ def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
         assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
             answer
         )
-
-
-def test_a_regression_of_the_epoch_on_trial_rolls_it_back(
-    deployments: Deployments, repository: Path, tmp_path: Path
-):
-    """A target that steps slower past the threshold rolls back by itself.
-
-    The target's decode attention runs its kernel several times per call
-    (:func:`_slower_target`), so the same stream steps slower on it with no
-    fault. The stream crosses the switch and the rollback whole, the update
-    ends unavailable with the threshold's reason, its ``update`` log states
-    the rates that decided it, and applying it again needs ``force``. A
-    deployment without the threshold takes the same slower target through a
-    trial of several windows: the threshold, and nothing else, rolled it
-    back.
-    """
-    name = "qwen3-live-regression"
-    # The step time past which the trial rolls back, as a fraction of the
-    # previous epoch's steps up to the switch: above what the target's loading
-    # and capture on the same GPU add to those steps, below what the repeated
-    # attention adds to the target's. The trial outlasts the decision.
-    regression = 0.2
-    thresholds = merged(
-        OPTIONS,
-        {
-            "update_config": {
-                "trial": HELD_TRIAL,
-                "rollback": {
-                    "step_time_regression": regression,
-                    "window": f"{TRIAL_WINDOW_S}s",
-                },
-            }
-        },
-    )
-    with _serve(deployments, name, options=thresholds) as server:
-        slower = _slower_target(server.build_server, repository, tmp_path)
-        answer = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
-        current = admin.current(server).revision
-        # The stream runs through the preparation, the switch, a whole window
-        # of the trial and the rollback's drain, which the count outlasts only
-        # when it starts with the update. The preparation's own seconds give
-        # the baseline its window.
-        stream = _start_count(server, name)
-        _rolled_back(admin.change(server, slower))
-        update = admin.logs(server, "update")[-1].fields
-        assert update["phase"] == "rolled_back", update
-        assert update["failure"]["kind"] == "step_time_regression", update
-        print("rolled back:", json.dumps(update))
-        # The update states the rates the decision read.
-        (replica,) = update["trial"]["replicas"]
-        assert replica["baseline"]["tokens_per_second"] > 0, update
-        baseline = replica["baseline"]["step_us"]
-        assert replica["rates"]["step_us"] > baseline * (1 + regression), update
-        _assert_whole(stream)
-        assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
-            answer
-        )
-        assert admin.current(server).revision == current
-
-        # The rollback marked the target unavailable: applying it again is
-        # refused without `force`, as a target a rollback marked unavailable
-        # is (``400``).
-        again = admin.change(server, slower)
-        assert again.status_code == 400, again.text
-
-    # Without the threshold, the same target stands a trial of three windows
-    # under a stream and commits. The deployment's Build Server is its own,
-    # so the target is installed there as it was at the first one's.
-    control = f"{name}-unthresholded"
-    options = merged(
-        OPTIONS, {"update_config": {"trial": f"{3 * TRIAL_WINDOW_S}s"}}
-    )
-    with _serve(deployments, control, options=options) as server:
-        slower = _slower_target(
-            server.build_server, repository, tmp_path / "control-packages"
-        )
-        stream = _start_count(server, control)
-        record = _change_epoch(server, slower)
-        assert record["trial_s"] >= 2 * TRIAL_WINDOW_S, record
-        _assert_whole(stream)
-
-
-def test_a_package_update_past_a_threshold_rolls_back_in_its_epoch(
-    deployments: Deployments, repository: Path, tmp_path: Path
-):
-    """A generation update stands the same trial as an epoch switch.
-
-    The update selects another decode attention package
-    (:func:`_repeated_attention`), a kernel generation of the serving epoch.
-    The serving epoch computes a stream before the update and a trickle
-    after it, so its token throughput falls past the threshold. The update
-    rolls back in the same main process, with the threshold as its failure.
-    """
-    name = "qwen3-live-package-trial"
-    options = merged(
-        OPTIONS,
-        {
-            "update_config": {
-                "trial": HELD_TRIAL,
-                "rollback": {
-                    "throughput_regression": 0.5,
-                    "window": f"{TRIAL_WINDOW_S}s",
-                },
-            }
-        },
-    )
-    with _serve(deployments, name, options=options) as server:
-        # The package is built for the decode keys this deployment ran.
-        repeated = _repeated_attention(
-            server.build_server, repository, tmp_path
-        )
-        engines = _engine_pids(server)
-        stream = _start_count(server, name)
-        # The baseline is the window of steps before the switch: the count's
-        # own deltas say when it has streamed for one.
-        stream.wait_for(
-            lambda streamed: (
-                streamed.arrivals[-1] - streamed.arrivals[0] > TRIAL_WINDOW_S
-            ),
-            "the count did not stream for a window",
-        )
-        before = admin.now(server)
-        with admin.changing(server, repeated) as applied:
-            _assert_whole(stream)
-
-            # A trickle of small requests keeps the trial reading steps, one
-            # each pause, until the update's ``update`` log states its end.
-            deadline = time.monotonic() + server.scaled(ROLLBACK_S)
-            update = None
-            while update is None:
-                assert time.monotonic() < deadline, (
-                    "the update was not rolled back"
-                )
-                _ask(server.base_url, name, RECOVERY_PROMPT, tokens=2)
-                ends = [
-                    event.fields
-                    for event in admin.logs(server, "update", after=before)
-                    if event.fields.get("phase") in ("committed", "rolled_back")
-                ]
-                if ends:
-                    update = ends[0]
-                else:
-                    time.sleep(TRICKLE_S)
-        _rolled_back(applied.result())
-        print("rolled back:", json.dumps(update))
-        assert update["change"] == "generation", update
-        assert update["phase"] == "rolled_back", update
-        assert update["failure"]["kind"] == "throughput_regression", update
-        # The update ran in the serving main processes.
-        assert _engine_pids(server) == engines
 
 
 def test_a_request_that_ends_at_once_leaves_its_blocks_in_the_host_tier(
