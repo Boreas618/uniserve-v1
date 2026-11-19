@@ -130,13 +130,6 @@ fn shown(record: &[u8]) -> String {
     }
 }
 
-/// What a replay replayed: every input of its trace, of which the requests taken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Replayed {
-    pub inputs: u64,
-    pub requests: u64,
-}
-
 /// Replays the trace whose inputs are in the file `inputs` (the completions
 /// are beside it, [`files`]) on a new buffer pool. Each completion the pool
 /// produces is checked against the run's, in order; the pool's own check
@@ -149,13 +142,14 @@ pub struct Replayed {
 /// completions may be missing from its file when the run stopped before it
 /// wrote them; any other difference is an error.
 ///
-/// Returns what it replayed.
+/// Returns how many inputs of the trace it replayed, and how many of them were requests
+/// taken.
 ///
 /// # Errors
 ///
 /// The first difference: the input after which it arose, with the run's
 /// record and the replay's.
-pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<Replayed, String> {
+pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64, u64), String> {
     let read =
         |path: &Path| std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()));
     let bytes = read(inputs)?;
@@ -191,7 +185,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<Repla
     }
 
     let mut pool = BufferPool::new((0, 0));
-    let mut granted = Granted::default();
+    let mut granted = Grants::default();
     let mut names = SessionNames::default();
     let mut started = VecDeque::new();
     let (mut copies, mut replayed, mut requests) = (0, 0, 0);
@@ -300,10 +294,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<Repla
             shown(&record)
         ));
     }
-    Ok(Replayed {
-        inputs: replayed,
-        requests,
-    })
+    Ok((replayed, requests))
 }
 
 /// The region condition of a replay: R10 read against the answers the run
@@ -318,7 +309,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<Repla
 /// answers or infers an answer from the states that follow it: an answer the
 /// replay's pool gives otherwise is a difference of its own ([`replay`]).
 #[derive(Default)]
-struct Granted {
+struct Grants {
     /// Per memory space, by the name sessions state it under: its byte
     /// ranges as `(offset, bytes)`, sorted and joined.
     memory: BTreeMap<String, Vec<(u64, u64)>>,
@@ -329,7 +320,7 @@ struct Granted {
     regions: BTreeMap<String, (String, u64, u32)>,
 }
 
-impl Granted {
+impl Grants {
     /// Follows an input by the answer the run recorded for it.
     ///
     /// # Errors

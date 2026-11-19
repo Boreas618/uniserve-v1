@@ -24,7 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use storage::protocol::Key;
 use storage::runtime::{Completion, GroupId, OwnerId, RequestId, Segments};
 
-use super::lends::Importing;
+use super::lends::Import;
 use super::{
     Block, BufferPool, Class, ClientId, Copy, Deferred, Entry, Group, Held, Owner, QueueId, Region,
 };
@@ -70,7 +70,7 @@ struct Image<R, B> {
     /// The lent owners, each with the end of its lease.
     lends: Vec<(ClientId, u64, u64)>,
     /// What each import keeps beside its copies, by the request that asked for it.
-    imports: Vec<(QueueId, u64, Importing)>,
+    imports: Vec<(QueueId, u64, Import)>,
     /// The blocks each borrow of a lend holds, by the peer's connection and the lend.
     borrows: Vec<(u64, ClientId, u64, Vec<u32>)>,
 }

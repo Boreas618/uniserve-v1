@@ -6,7 +6,7 @@
 //! the units of shared blocks nothing but their entry holds (evictable, and
 //! available to the queue pairs whose order names their keys), and the
 //! units of retired blocks. A block records what its units count as
-//! ([`Counted`]), which follows from whether an entry holds it, how many
+//! ([`Capacity`]), which follows from whether an entry holds it, how many
 //! references make it private, and how many it has.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -16,7 +16,7 @@ use storage::protocol::{
     BlockCount, BlockState, BufferPoolListing, CopyListing, GroupListing, Key, Waiting,
 };
 
-use super::{Block, BufferPool, ClientId, Copy, Counted, Deferred, Held, QueueId, Target};
+use super::{Block, BufferPool, Capacity, ClientId, Copy, Deferred, Held, QueueId, Target};
 
 /// Per block, by its address: the key an entry caches it under.
 type CachedBy = HashMap<*const Block, Key>;
@@ -27,12 +27,12 @@ type Owning = HashMap<*const Block, u32>;
 /// What a block's units count as, with `references` references held: a
 /// shared block only its entry holds is evictable, and a block no entry
 /// holds and no reference makes private is retired.
-fn counted(block: &Block, references: usize) -> Counted {
+fn counted(block: &Block, references: usize) -> Capacity {
     match block.cached.get() {
-        Some(key) if references == 1 => Counted::Evictable(key),
-        Some(_) => Counted::Nothing,
-        None if references > 0 && block.owned.get() == 0 => Counted::Retired,
-        None => Counted::Nothing,
+        Some(key) if references == 1 => Capacity::Evictable(key),
+        Some(_) => Capacity::Nothing,
+        None if references > 0 && block.owned.get() == 0 => Capacity::Retired,
+        None => Capacity::Nothing,
     }
 }
 
@@ -59,12 +59,12 @@ impl BufferPool {
 
     /// The last reference to a block goes: its units count as nothing.
     pub(super) fn uncount(&mut self, block: &Block) {
-        self.count(block, Counted::Nothing);
+        self.count(block, Capacity::Nothing);
     }
 
     /// Moves a block's units from what they were counted as to `now`, in
     /// every region it has a run of.
-    fn count(&mut self, block: &Block, now: Counted) {
+    fn count(&mut self, block: &Block, now: Capacity) {
         let was = block.counted.get();
         if was == now {
             return;
@@ -74,9 +74,9 @@ impl BufferPool {
             let region = &mut self.regions[usize::from(run.region())];
             for (state, adds) in [(was, false), (now, true)] {
                 match state {
-                    Counted::Nothing => {}
-                    Counted::Evictable(key) => region.count_evictable(&key, run.count(), adds),
-                    Counted::Retired => region.count_retiring(run.count(), adds),
+                    Capacity::Nothing => {}
+                    Capacity::Evictable(key) => region.count_evictable(&key, run.count(), adds),
+                    Capacity::Retired => region.count_retiring(run.count(), adds),
                 }
             }
         }
@@ -137,7 +137,7 @@ impl BufferPool {
             let at = Rc::as_ptr(&block);
             block.cached.set(cached.get(&at).copied());
             block.owned.set(owned.get(&at).copied().unwrap_or(0));
-            block.counted.set(Counted::Nothing);
+            block.counted.set(Capacity::Nothing);
             // The reference cloned here is no holder's.
             let now = counted(&block, Rc::strong_count(&block) - 1);
             self.count(&block, now);

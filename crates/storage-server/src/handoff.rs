@@ -20,6 +20,7 @@
 
 use std::collections::BTreeMap;
 
+use scheduling::kv::Transport;
 use storage::protocol::{PageLayout, Region, Span, UnitLayout, UnitRun, planes};
 
 /// One rank of a side of a handoff: where it holds its part of the region's units, and how.
@@ -40,12 +41,18 @@ pub(crate) struct Page {
     pub(crate) destination: Vec<u32>,
 }
 
-/// A span of a handoff, with the hosts of its two ends (`None` for this host).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Placed {
-    pub(crate) source: Option<String>,
-    pub(crate) destination: Option<String>,
-    pub(crate) span: Span,
+/// `region` of the rank whose Storage Server is `endpoint`, as a span names it: a region of
+/// another host is that host's ([`Region::Remote`], reached over `transport`), one of this host
+/// (`None`) is named as it is.
+pub(crate) fn region_at(endpoint: Option<&str>, region: Region, transport: Transport) -> Region {
+    match endpoint {
+        Some(endpoint) => Region::Remote {
+            endpoint: endpoint.to_owned(),
+            region: Box::new(region),
+            transport,
+        },
+        None => region,
+    }
 }
 
 /// Where one cell of a rank lies: its storage and the cell's first byte.
@@ -92,7 +99,7 @@ fn layer_at(page: &PageLayout, columns: u32, layer: u32) -> Option<(usize, u32)>
 }
 
 /// The spans that copy `pages` from the lender's ranks `source` into the borrower's ranks
-/// `destination`, by part.
+/// `destination`, by part, each end of another host reached over `transport`.
 ///
 /// # Errors
 ///
@@ -103,7 +110,8 @@ pub(crate) fn spans(
     source: &BTreeMap<u32, Rank<'_>>,
     destination: &BTreeMap<u32, Rank<'_>>,
     pages: &[Page],
-) -> Result<Vec<Placed>, String> {
+    transport: Transport,
+) -> Result<Vec<Span>, String> {
     let mut placed = Vec::new();
     let classes: std::collections::BTreeSet<u8> = pages.iter().map(|page| page.class).collect();
     for (part, to) in destination {
@@ -121,6 +129,7 @@ pub(crate) fn spans(
                             (source, (*part, to)),
                             (class, layer, plane, values),
                             page,
+                            transport,
                             &mut copies,
                         )?;
                         cells.push(copies);
@@ -142,7 +151,8 @@ fn copy_cell(
     (source, (part, to)): (&BTreeMap<u32, Rank<'_>>, (u32, &Rank<'_>)),
     (class, layer, plane, values): (u8, u32, usize, &str),
     page: &Page,
-    placed: &mut Vec<Placed>,
+    transport: Transport,
+    placed: &mut Vec<Span>,
 ) -> Result<(), String> {
     let wanted =
         class_of(to, class).ok_or_else(|| format!("rank {part} holds no class {class}"))?;
@@ -236,10 +246,10 @@ fn copy_cell(
                 destination_pitch: row,
             }
         };
-        placed.push(Placed {
-            source: from.endpoint.map(str::to_owned),
-            destination: to.endpoint.map(str::to_owned),
-            span,
+        placed.push(Span {
+            source: region_at(from.endpoint, span.source, transport),
+            destination: region_at(to.endpoint, span.destination, transport),
+            ..span
         });
         head = last;
     }
@@ -260,19 +270,15 @@ fn copy_cell(
             destination_unit,
             bytes,
         )?;
-        placed.push(Placed {
-            source: from.endpoint.map(str::to_owned),
-            destination: to.endpoint.map(str::to_owned),
-            span: Span {
-                source: tensor(&source_cell),
-                source_offset: source_cell.offset,
-                destination: tensor(&destination_cell),
-                destination_offset: destination_cell.offset,
-                bytes,
-                rows: 1,
-                source_pitch: 0,
-                destination_pitch: 0,
-            },
+        placed.push(Span {
+            source: region_at(from.endpoint, tensor(&source_cell), transport),
+            source_offset: source_cell.offset,
+            destination: region_at(to.endpoint, tensor(&destination_cell), transport),
+            destination_offset: destination_cell.offset,
+            bytes,
+            rows: 1,
+            source_pitch: 0,
+            destination_pitch: 0,
         });
         Ok(())
     };
@@ -311,16 +317,14 @@ fn tensor(cell: &Cell) -> Region {
 
 /// `placed` with each span that continues the one before it joined to it: the same storages
 /// and hosts, the next rows at the same pitches, or the next bytes of a plain copy.
-fn merge(placed: Vec<Placed>) -> Vec<Placed> {
-    let mut merged: Vec<Placed> = Vec::with_capacity(placed.len());
+fn merge(placed: Vec<Span>) -> Vec<Span> {
+    let mut merged: Vec<Span> = Vec::with_capacity(placed.len());
     for next in placed {
-        if let Some(last) = merged.last_mut()
-            && last.source == next.source
-            && last.destination == next.destination
-            && last.span.source == next.span.source
-            && last.span.destination == next.span.destination
+        if let Some(span) = merged.last_mut()
+            && span.source == next.source
+            && span.destination == next.destination
         {
-            let (span, following) = (&mut last.span, &next.span);
+            let following = &next;
             let plain = span.rows == 1 && following.rows == 1 && span.source_pitch == 0;
             if plain
                 && following.source_pitch == 0
@@ -495,19 +499,23 @@ mod tests {
     }
 
     /// Runs `spans` as the Transfer Server runs them: row by row at the pitches.
-    fn run(spans: &[Placed], from: &Memory, into: &mut Memory) {
-        for placed in spans {
-            let span = &placed.span;
+    fn run(spans: &[Span], from: &Memory, into: &mut Memory) {
+        // A region of another host is that host's tensor.
+        let tensor = |region: &Region| match region {
+            Region::Remote { region, .. } => region.as_ref().clone(),
+            region => region.clone(),
+        };
+        for span in spans {
             let (Region::Tensor { key: source, .. }, Region::Tensor { key: target, .. }) =
-                (&span.source, &span.destination)
+                (tensor(&span.source), tensor(&span.destination))
             else {
                 panic!("a handoff's span names tensors");
             };
             for row in 0..span.rows {
                 let start = (span.source_offset + row * span.source_pitch) as usize;
-                let bytes = from[source][start..start + span.bytes as usize].to_vec();
+                let bytes = from[&source][start..start + span.bytes as usize].to_vec();
                 let at = (span.destination_offset + row * span.destination_pitch) as usize;
-                into.get_mut(target).unwrap()[at..at + bytes.len()].copy_from_slice(&bytes);
+                into.get_mut(&target).unwrap()[at..at + bytes.len()].copy_from_slice(&bytes);
             }
         }
     }
@@ -535,7 +543,7 @@ mod tests {
     /// Lends three pages laid out by `from` ranks into the units a group of `to` ranks
     /// allocated, and compares what the copies wrote with the same pages written directly in
     /// the destination's layout. Returns the spans.
-    fn hand_off(from: u32, to: u32, quantized: bool) -> Vec<Placed> {
+    fn hand_off(from: u32, to: u32, quantized: bool) -> Vec<Span> {
         let (source_pages, destination_pages) = ([2, 3, 6], [4, 5, 1]);
         let mut lent = storages(1, from, quantized);
         write(&mut lent, 1, from, &source_pages, quantized);
@@ -561,6 +569,7 @@ mod tests {
             &side(Some("lender:1"), &source_runs, &source_layouts),
             &side(None, &destination_runs, &destination_layouts),
             &pages,
+            Transport::Nixl,
         )
         .unwrap();
 
@@ -583,12 +592,15 @@ mod tests {
     fn a_handoff_reshards_each_page_s_heads_between_two_tensor_parallel_layouts() {
         for (from, to) in [(2, 4), (4, 1), (1, 8), (8, 2), (2, 2)] {
             let placed = hand_off(from, to, false);
+            assert!(placed.iter().all(|span| matches!(
+                &span.source,
+                Region::Remote { endpoint, .. } if endpoint == "lender:1"
+            )));
             assert!(
                 placed
                     .iter()
-                    .all(|span| span.source.as_deref() == Some("lender:1"))
+                    .all(|span| matches!(span.destination, Region::Tensor { .. }))
             );
-            assert!(placed.iter().all(|span| span.destination.is_none()));
         }
     }
 
@@ -598,10 +610,10 @@ mod tests {
     #[test]
     fn equal_layouts_copy_whole_cells_and_join_consecutive_units() {
         let placed = hand_off(2, 2, false);
-        assert!(placed.iter().all(|span| span.span.rows == 1));
+        assert!(placed.iter().all(|span| span.rows == 1));
         let planes = placed
             .iter()
-            .filter(|span| span.span.bytes >= u64::from(BLOCK * HEAD_BYTES));
+            .filter(|span| span.bytes >= u64::from(BLOCK * HEAD_BYTES));
         // Per rank, layer and plane: the two joined pages and the third.
         assert_eq!(planes.count(), 2 * LAYERS as usize * 2 * 2);
     }
@@ -625,6 +637,7 @@ mod tests {
             &side(None, &source_runs, &source_layouts),
             &side(None, &destination_runs, &destination_layouts),
             &[page],
+            Transport::Nixl,
         );
         assert!(refused.unwrap_err().contains("scales differ"));
     }
@@ -647,6 +660,7 @@ mod tests {
             &side(None, &source_runs, &source_layouts),
             &side(None, &destination_runs, &destination_layouts),
             &[page],
+            Transport::Nixl,
         );
         assert!(refused.unwrap_err().contains("other representations"));
     }

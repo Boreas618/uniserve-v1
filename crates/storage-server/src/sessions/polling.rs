@@ -107,17 +107,20 @@ pub(crate) struct HeldCopy {
 /// memories by name, and host parts.
 pub(crate) type Memories = (Vec<String>, Vec<HostPart>);
 
-/// One copy of a task, as the main loop runs it: the key it is for if any,
-/// the runs it reads and writes, the memories that hold the content it
-/// reads and those it writes into ([`BufferPool::work`]). A copy of a slot
-/// row, whose units exist once, names no memory.
-pub(crate) type Copied = (
-    Option<Key>,
-    Vec<NamedRun>,
-    Vec<NamedRun>,
-    Memories,
-    Memories,
-);
+/// One copy of a task, as the pool's thread hands it to the main loop, which runs it
+/// ([`BufferPool::work`]). A copy of a slot row, whose units exist once, names no memory.
+pub(crate) struct Copy {
+    /// The key it is for, if any.
+    pub(crate) key: Option<Key>,
+    /// The runs it reads.
+    pub(crate) reads: Vec<NamedRun>,
+    /// The runs it writes.
+    pub(crate) writes: Vec<NamedRun>,
+    /// The memories that hold the content it reads.
+    pub(crate) from: Memories,
+    /// The memories it writes into.
+    pub(crate) to: Memories,
+}
 
 /// The three capacity words of a region for a queue pair: `available`,
 /// `retiring`, `evictable` ([`BufferPool::capacity`]).
@@ -303,7 +306,7 @@ pub(crate) fn monotonic() -> u64 {
 /// The thread's state: the buffer pool of each deployment with its queue
 /// pairs.
 pub(crate) struct Pools {
-    deployments: BTreeMap<String, Hosted>,
+    deployments: BTreeMap<String, Deployment>,
     /// An exec of the process is under way: no request is taken and no
     /// `completed` word read.
     frozen: bool,
@@ -315,7 +318,7 @@ pub(crate) struct Pools {
 }
 
 /// One deployment's buffer pool and the queue pairs of its sessions.
-struct Hosted {
+struct Deployment {
     pool: BufferPool,
     watch: Watch,
     queues: BTreeMap<QueueId, Queue>,
@@ -348,7 +351,7 @@ struct Queue {
 /// next session and its queue pairs; the queue pairs' descriptors
 /// ([`QueueDescriptors`]) travel apart, in this order.
 #[derive(Serialize, Deserialize)]
-struct Handed<P> {
+struct Handoff<P> {
     deployments: Vec<(String, P, ClientId, Vec<QueueHandoff>)>,
 }
 
@@ -447,7 +450,7 @@ impl Watch {
     }
 }
 
-impl Hosted {
+impl Deployment {
     /// A new pool of `deployment`, watched as `trace` and `check` say.
     fn new(deployment: &str, limits: (u64, u64), trace: Option<&Path>) -> Self {
         let pool = BufferPool::new(limits);
@@ -619,17 +622,15 @@ impl Hosted {
                     .collect(),
             )
         };
-        let copies: Vec<Copied> = pool
+        let copies: Vec<Copy> = pool
             .work(task)
             .into_iter()
-            .map(|(key, reads, writes, from, to)| {
-                (
-                    key,
-                    named(reads),
-                    named(writes),
-                    memories(from),
-                    memories(Validity::In(to)),
-                )
+            .map(|(key, reads, writes, from, to)| Copy {
+                key,
+                reads: named(reads),
+                writes: named(writes),
+                from: memories(from),
+                to: memories(Validity::In(to)),
             })
             .collect();
         let deployment = deployment.to_owned();
@@ -876,7 +877,7 @@ impl Pools {
         let hosted = self
             .deployments
             .entry(deployment.to_owned())
-            .or_insert_with(|| Hosted::new(deployment, limits, trace));
+            .or_insert_with(|| Deployment::new(deployment, limits, trace));
         let client = hosted.next;
         let admitted = hosted.pool.admit(client, open);
         let answer = admitted.as_ref().map(|_| ()).map_err(Clone::clone);
@@ -1173,7 +1174,7 @@ impl Pools {
 
     /// Every pool as an operator's listing states it.
     pub(crate) fn listing(&self) -> Vec<BufferPoolListing> {
-        let listed = |(deployment, hosted): (&String, &Hosted)| BufferPoolListing {
+        let listed = |(deployment, hosted): (&String, &Deployment)| BufferPoolListing {
             ..hosted.pool.listing(deployment)
         };
         self.deployments.iter().map(listed).collect()
@@ -1231,7 +1232,7 @@ impl Pools {
             }
             deployments.push((deployment.clone(), &hosted.pool, hosted.next, queues));
         }
-        let bytes = rmp_serde::to_vec(&Handed { deployments }).map_err(io::Error::other)?;
+        let bytes = rmp_serde::to_vec(&Handoff { deployments }).map_err(io::Error::other)?;
         self.deployments.clear();
         Ok((bytes, descriptors))
     }
@@ -1243,11 +1244,12 @@ impl Pools {
         bytes: &[u8],
         descriptors: Vec<OwnedFd>,
         limits: (u64, u64),
-    ) -> io::Result<BTreeMap<String, Hosted>> {
-        let handed: Handed<BufferPool> = rmp_serde::from_slice(bytes).map_err(io::Error::other)?;
+    ) -> io::Result<BTreeMap<String, Deployment>> {
+        let handoff: Handoff<BufferPool> =
+            rmp_serde::from_slice(bytes).map_err(io::Error::other)?;
         let mut descriptors = descriptors.into_iter();
         let mut deployments = BTreeMap::new();
-        for (deployment, mut pool, next, queues) in handed.deployments {
+        for (deployment, mut pool, next, queues) in handoff.deployments {
             pool.check().map_err(|inconsistency| {
                 io::Error::other(format!(
                     "the buffer pool of {deployment} handed over is inconsistent: {inconsistency}"
@@ -1258,7 +1260,7 @@ impl Pools {
             // image.
             pool.set_limits(limits);
             // The server's options start a watch of the pool once it runs.
-            let mut hosted = Hosted::new(&deployment, limits, None);
+            let mut hosted = Deployment::new(&deployment, limits, None);
             hosted.pool = pool;
             hosted.next = next;
             for queue in queues {

@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::mpsc;
 
+use scheduling::kv::Transport;
 use storage::protocol::{Lent, LentRank, Region, Span, UnitRun};
 use storage::runtime::OwnerId;
 use storage::{Client, Result};
@@ -29,7 +30,7 @@ use super::polling::Notifier;
 use super::{PoolTask, Running, Session};
 use crate::Server;
 use crate::buffer_pool::{ImportWork, NamedRun};
-use crate::handoff::{self, Page, Placed, Rank};
+use crate::handoff::{self, Page, Rank};
 
 /// The spans of an import, by the host whose Transfer Server runs them (`None` for this one).
 type Tasks = BTreeMap<Option<String>, Vec<(Span, Here)>>;
@@ -253,47 +254,55 @@ impl Server {
                         destination: units(destination),
                     })
                     .collect();
-                placed.extend(handoff::spans(&from, &to, &resharded)?);
+                placed.extend(handoff::spans(&from, &to, &resharded, work.transport)?);
             }
             for (_, source, destination) in whole {
-                placed.extend(unit_spans(from_ranks, &to_ranks, source, destination)?);
+                placed.extend(unit_spans(
+                    from_ranks,
+                    &to_ranks,
+                    source,
+                    destination,
+                    work.transport,
+                )?);
             }
         }
 
         let mut tasks = Tasks::new();
-        for Placed {
-            source,
-            destination,
-            mut span,
-        } in placed
-        {
+        for mut span in placed {
+            // The host of a region another host's Storage Server holds; `None` for this host.
+            let host = |region: &Region| match region {
+                Region::Remote { endpoint, .. } => Some(endpoint.clone()),
+                _ => None,
+            };
             // A push runs where the lender's units are; a read where the importer's are.
             let runs_on = if work.push {
-                source.clone().or_else(|| lender.map(str::to_owned))
+                host(&span.source).or_else(|| lender.map(str::to_owned))
             } else {
-                destination.clone()
+                host(&span.destination)
             };
             let mut here = Here::Neither;
             let transport = work.transport;
-            let mut name = |end: Option<String>, region: Region, destination: bool| match end {
-                end if end == runs_on => region,
-                Some(endpoint) => Region::Remote {
-                    endpoint,
-                    region: Box::new(region),
-                    transport,
-                },
-                // This host's storage, which the host that runs the span reaches by address.
-                None => {
-                    here = if destination {
-                        Here::Destination(transport)
-                    } else {
-                        Here::Source(transport)
-                    };
+            let mut name = |region: Region, destination: bool| match region {
+                // The host that runs the span reaches its own region as its own.
+                Region::Remote {
+                    endpoint, region, ..
+                } if runs_on.as_ref() == Some(&endpoint) => *region,
+                remote @ Region::Remote { .. } => remote,
+                // This host's storage, which the host that runs the span reaches by address,
+                // unless the span runs here.
+                region => {
+                    if runs_on.is_some() {
+                        here = if destination {
+                            Here::Destination(transport)
+                        } else {
+                            Here::Source(transport)
+                        };
+                    }
                     region
                 }
             };
-            span.source = name(source, span.source, false);
-            span.destination = name(destination, span.destination, true);
+            span.source = name(span.source, false);
+            span.destination = name(span.destination, true);
             tasks.entry(runs_on).or_default().push((span, here));
         }
         Ok(tasks)
@@ -379,14 +388,16 @@ impl Server {
 
 /// The spans that copy one page whose class the importer's layout does not state, unit by
 /// unit: from each of the lender's ranks `from` to the importer's rank of the same part in `to`,
-/// the page's units `source` into `destination`, byte for byte. Both sides must have the same
-/// parts and hold the page in the same number of units.
+/// the page's units `source` into `destination`, byte for byte, each end of another host
+/// reached over `transport`. Both sides must have the same parts and hold the page in the same
+/// number of units.
 fn unit_spans(
     from: &BTreeMap<u32, Known>,
     to: &BTreeMap<u32, Known>,
     source: &[NamedRun],
     destination: &[NamedRun],
-) -> std::result::Result<Vec<Placed>, String> {
+    transport: Transport,
+) -> std::result::Result<Vec<Span>, String> {
     if from.keys().ne(to.keys()) {
         return Err(format!(
             "the lender holds a recurrent state over {} ranks and the importer over {}",
@@ -407,10 +418,14 @@ fn unit_spans(
         let (from_host, from_runs, _) = &from[part];
         for (read, write) in source.iter().zip(&destination) {
             for span in super::spans(from_runs, to_runs, (*read, *write), 1)? {
-                placed.push(Placed {
-                    source: from_host.clone(),
-                    destination: to_host.clone(),
-                    span,
+                placed.push(Span {
+                    source: handoff::region_at(from_host.as_deref(), span.source, transport),
+                    destination: handoff::region_at(
+                        to_host.as_deref(),
+                        span.destination,
+                        transport,
+                    ),
+                    ..span
                 });
             }
         }

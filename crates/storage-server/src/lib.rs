@@ -609,19 +609,25 @@ impl Server {
         let Some(program) = &self.program else {
             return;
         };
-        let started = [&mut self.kv_storage.process, &mut self.transfers.process]
-            .into_iter()
-            .filter_map(|process| Some((process.child()?, process.start_due(program)?)))
-            .collect::<Vec<_>>();
-        for (child, started) in started {
+        for process in [&mut self.kv_storage.process, &mut self.transfers.process] {
+            let Some(child) = process.child() else {
+                continue;
+            };
+            let Some(connection) = process.start_due(program) else {
+                continue;
+            };
+            // The process just started is the running one.
+            let (Some(pid), Some(pidfd)) = (process.pid(), process.pidfd()) else {
+                continue;
+            };
             let id = self.next_client;
             self.next_client += 1;
             self.clients.insert(
                 id,
                 Client {
-                    connection: started.connection,
-                    pid: started.pid,
-                    pidfd: Some(started.pidfd),
+                    connection,
+                    pid: pid.cast_signed(),
+                    pidfd: Some(Arc::clone(pidfd)),
                     role: None,
                     version: 0,
                     child: Some(child),
@@ -821,7 +827,7 @@ impl Server {
                 }) => {
                     // Holds the connection until the Transfer Server
                     // reports, unless it is refused at once.
-                    self.begin_exposure(id, request_id, (allocations, regions, fabric), transport);
+                    self.begin_exposure(id, request_id, allocations, regions, fabric, transport);
                     self.send_events();
                 }
                 Ok(Handling::Moving {
@@ -1551,11 +1557,10 @@ impl Server {
         })
     }
 
-    /// The retained device storages as the quotas see them: each storage's
-    /// record, the access of its tensors and the scopes of the epochs that
-    /// retain any of them.
-    fn retained(&self) -> Vec<quota::Retained<'_>> {
-        let mut retained: HashMap<StorageId, quota::Retained<'_>> = HashMap::new();
+    /// The device storages that hold tensors: each storage's record, with its
+    /// tensors.
+    fn retained(&self) -> Vec<(&StorageRecord, Vec<&TensorEntry>)> {
+        let mut retained: HashMap<StorageId, (&StorageRecord, Vec<&TensorEntry>)> = HashMap::new();
         for tensor in self.tensors.values() {
             let Some(storage) = self.storages.get(&tensor.storage) else {
                 continue;
@@ -1565,9 +1570,9 @@ impl Server {
             }
             retained
                 .entry(tensor.storage)
-                .or_insert_with(|| (&storage.record, tensor.access, BTreeSet::new()))
-                .2
-                .extend(&tensor.retainers);
+                .or_insert_with(|| (&storage.record, Vec::new()))
+                .1
+                .push(tensor);
         }
         retained.into_values().collect()
     }

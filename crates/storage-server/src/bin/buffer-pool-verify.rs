@@ -72,11 +72,8 @@ fn main() -> ExitCode {
 }
 
 fn enumerate(configurations: &[String], states: Option<&Path>) -> Result<(), String> {
-    for reached in enumeration::enumerate(configurations, states)? {
-        println!(
-            "{}: {} states, {} transitions",
-            reached.shape, reached.states, reached.transitions
-        );
+    for (shape, (states, transitions)) in enumeration::enumerate(configurations, states)? {
+        println!("{shape}: {states} states, {transitions} transitions");
     }
     Ok(())
 }
@@ -138,7 +135,7 @@ fn replay_all(traces: &Path, states: Option<&Path>) -> Result<(), String> {
             }
             None => None,
         };
-        let replayed = replay::replay(
+        let (replayed, requests) = replay::replay(
             &inputs,
             written.as_mut().map(|file| file as &mut dyn std::io::Write),
         )
@@ -148,7 +145,7 @@ fn replay_all(traces: &Path, states: Option<&Path>) -> Result<(), String> {
         }
         println!(
             "replayed {name}: {} inputs ({} requests), every completion and answer equal, every check and the region condition clean",
-            replayed.inputs, replayed.requests
+            replayed, requests
         );
     }
     Ok(())

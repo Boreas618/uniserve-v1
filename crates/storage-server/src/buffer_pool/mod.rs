@@ -229,9 +229,9 @@ impl Validity {
     }
 }
 
-/// What a block's units count as in the capacity words of their regions.
+/// The capacity word of their regions a block's units count in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Counted {
+enum Capacity {
     /// Private, held as a shared block by more than its entry, or free.
     #[default]
     Nothing,
@@ -273,7 +273,7 @@ struct Block {
     owned: Cell<u32>,
     /// What its units are counted as now.
     #[serde(skip)]
-    counted: Cell<Counted>,
+    counted: Cell<Capacity>,
 }
 
 impl Block {
@@ -286,7 +286,7 @@ impl Block {
             valid: Cell::new(valid),
             cached: Cell::new(None),
             owned: Cell::new(owned),
-            counted: Cell::new(Counted::Nothing),
+            counted: Cell::new(Capacity::Nothing),
         }
     }
 
@@ -639,7 +639,7 @@ pub struct BufferPool {
     /// clock.
     lends: BTreeMap<(ClientId, OwnerId), u64>,
     /// What each import keeps until its task starts and ends.
-    imports: HashMap<(QueueId, RequestId), lends::Importing>,
+    imports: HashMap<(QueueId, RequestId), lends::Import>,
     /// The blocks of a lend another host's Storage Server borrowed, by its connection and the
     /// lend: holders like any other.
     borrows: HashMap<(u64, ClientId, OwnerId), Vec<Rc<Block>>>,
@@ -1616,7 +1616,7 @@ impl BufferPool {
         let units = distinct
             .into_iter()
             .filter_map(|key| self.cache.get(key)?.copy_in(region))
-            .filter(|block| matches!(block.counted.get(), Counted::Evictable(_)))
+            .filter(|block| matches!(block.counted.get(), Capacity::Evictable(_)))
             .map(|block| block.units())
             .sum();
         self.regions[usize::from(region)].install(queue, keys, units);
