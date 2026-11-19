@@ -777,6 +777,19 @@ impl Listener {
         &self.endpoint
     }
 
+    /// A duplicate of the listening socket, which the next image of an exec goes on with
+    /// ([`Listener::resume`]) while this one listens until the exec.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the descriptor cannot be duplicated.
+    pub fn duplicate(&self) -> io::Result<OwnedFd> {
+        match &self.socket {
+            Listening::Unix(listener, _) => listener.as_fd().try_clone_to_owned(),
+            Listening::Tcp(listener) => listener.as_fd().try_clone_to_owned(),
+        }
+    }
+
     /// The listening socket and its endpoint, for another process to go on with
     /// ([`Listener::resume`]); the socket's path stays.
     pub fn hand_over(self) -> (OwnedFd, Endpoint) {

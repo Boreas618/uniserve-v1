@@ -1,10 +1,10 @@
 //! A response body produced from one request's engine events, freezable at an
-//! event boundary for a successor daemon.
+//! event boundary for a daemon's next image.
 //!
 //! The frontend produces every response body as a [`Session`]: the body's
 //! side of the daemon's own HTTP connection, which polls it one engine event
 //! at a time, writes the frames it yields, and pauses it at a boundary when a
-//! hot restart hands the deployment to a successor. The connection, its
+//! exec hands the deployment to the next image. The connection, its
 //! driver and the handoff registry are the daemon's; what a body produces and
 //! the state it freezes to (`handoff::stream::Application`) are the frontend's.
 
@@ -55,7 +55,7 @@ pub trait Session: Send + 'static {
     /// request's engine stream is whole again.
     fn migrate(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 
-    /// Freezes at the boundary just reached and reports the state a successor
+    /// Freezes at the boundary just reached and reports the state the next image
     /// continues from; `None` when this response cannot be handed over, for
     /// example because its request cannot migrate.
     fn freeze(&mut self) -> Option<Application>;
@@ -64,7 +64,7 @@ pub trait Session: Send + 'static {
     /// request on the engine.
     fn abort(&mut self);
 
-    /// Ends this process's part in the response because a successor took it
+    /// Ends this process's part in the response because the next image took it
     /// over: stop reading the request's engine events and give the stream up,
     /// so the engine's next consumer takes it over where this one stopped.
     /// Never cancels the request.

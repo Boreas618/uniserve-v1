@@ -1,5 +1,5 @@
 //! A chat completion's response body, driven one engine event at a time so
-//! that a hot restart can take it over.
+//! that an exec can take it over.
 //!
 //! A handed-over response cannot be a generator, because a restart boundary
 //! is a place to stop: between two engine events, with every frame of the
@@ -9,10 +9,10 @@
 //! frames (server-sent events, or one JSON document), and returns. It is the
 //! one response body of a token request, streamed or not.
 //!
-//! Its state is the whole of what a successor goes on writing from: the
+//! Its state is the whole of what the next image goes on writing from: the
 //! output processor's (the incremental decoder, the parsers, the assembled
 //! blocks, the timings), the sink's, and the request's identity in the engine
-//! with the event position this process consumed. The successor takes the
+//! with the event position this process consumed. The next image takes the
 //! request's engine stream over from that position
 //! (`uniserve.request.Command.Takeover`) instead of submitting the request
 //! again, so no token is computed twice.
@@ -41,10 +41,10 @@ use crate::api::protocol::ChatCompletionStreamResponse;
 impl GenerationRun<ChatStreamEmitter> {
     /// Continues the streamed response `state` describes, whose engine events
     /// arrive on `events`, taken over from the connection that consumed them:
-    /// the successor rebuilds the output processor the state states from its
+    /// the next image rebuilds the output processor the state states from its
     /// own `processor` (its tokenizer, and its binding in the same processing
     /// program, where the response's parser is restored), then resumes every
-    /// stage where the predecessor stopped.
+    /// stage where the previous image stopped.
     ///
     /// # Errors
     ///
@@ -142,7 +142,7 @@ pub trait ResponseSink: Send + 'static {
     /// Whether the request's terminal output arrived.
     fn done(&self) -> bool;
 
-    /// The response's application state for a successor: the sink's own
+    /// The response's application state for the next image: the sink's own
     /// state with `output`'s and the position `events` reached; `None` when
     /// the sink or a parser cannot be handed over at this boundary.
     fn freeze(&self, output: &mut OutputProcessor, events: &dyn Events) -> Option<Application>;
@@ -480,7 +480,7 @@ fn done_frame() -> Bytes {
 }
 
 /// A video job's retained artifact streamed as a response body, one chunk of
-/// bytes per step so that a hot restart can stop it between two chunks.
+/// bytes per step so that an exec can stop it between two chunks.
 pub struct VideoContentRun<M: AsRef<[u8]> + Send + Sync + 'static> {
     /// The job whose retained media the body streams.
     job_id: String,
@@ -550,7 +550,7 @@ impl<M: AsRef<[u8]> + Send + Sync + 'static> Session for VideoContentRun<M> {
     /// The client is gone: nothing of the artifact was computed for it.
     fn abort(&mut self) {}
 
-    /// A successor owns the body from `offset` on.
+    /// The next image owns the body from `offset` on.
     fn detach(&mut self) {}
 }
 
@@ -853,9 +853,9 @@ mod tests {
         rows.into_iter().map(|row| row["outcome"].clone()).collect()
     }
 
-    /// A request is counted once, by the daemon that ends it. A streamed response a successor
+    /// A request is counted once, by the daemon that ends it. A streamed response the next image
     /// took over (`detach`) records nothing in the daemon that handed it over, and the
-    /// successor's recorder of it counts it with the outcome it ends with there; a response
+    /// next's recorder of it counts it with the outcome it ends with there; a response
     /// whose client left (`abort`) counts as an abort.
     #[tokio::test]
     async fn a_response_a_successor_took_over_is_counted_by_the_successor() {
@@ -868,7 +868,7 @@ mod tests {
                 1,
             )
         };
-        let (predecessor, successor) = (daemon(), daemon());
+        let (previous, next) = (daemon(), daemon());
         // A streamed response over `events` whose request `recorder` records.
         let stream = |recorder: &Recorder, events: Box<dyn Events>| {
             let stats = Request::new(recorder.clone(), (0, None), std::time::Instant::now(), None);
@@ -881,12 +881,12 @@ mod tests {
             assert!(matches!(step, Step::Frames(_)), "the first token's frames");
         }
 
-        let mut taken = stream(&predecessor, engine_events([text_token(b'a')]));
+        let mut taken = stream(&previous, engine_events([text_token(b'a')]));
         first_frames(&mut taken).await;
         taken.detach();
         drop(taken);
         let mut resumed = stream(
-            &successor,
+            &next,
             engine_events([
                 text_token(b'b'),
                 finished(proto::request::FinishReason::Eos, 2),
@@ -895,18 +895,18 @@ mod tests {
         let (_, failed) = responded(&mut resumed).await;
         assert!(failed.is_none());
         drop(resumed);
-        assert_eq!(recorded_outcomes(&predecessor).await, Vec::<Value>::new());
+        assert_eq!(recorded_outcomes(&previous).await, Vec::<Value>::new());
         assert_eq!(
-            recorded_outcomes(&successor).await,
+            recorded_outcomes(&next).await,
             vec![Value::from("stop")]
         );
 
-        let mut left = stream(&predecessor, engine_events([text_token(b'a')]));
+        let mut left = stream(&previous, engine_events([text_token(b'a')]));
         first_frames(&mut left).await;
         left.abort();
         drop(left);
         assert_eq!(
-            recorded_outcomes(&predecessor).await,
+            recorded_outcomes(&previous).await,
             vec![Value::from("abort")]
         );
     }
@@ -1104,8 +1104,8 @@ mod tests {
         assert_eq!(written(&mut body(&media)), media.as_slice());
     }
 
-    /// The state a handoff carries is the byte the predecessor reached, and a
-    /// successor that resumes from it writes exactly the rest: no byte twice,
+    /// The state a handoff carries is the byte the previous image reached, and a
+    /// next that resumes from it writes exactly the rest: no byte twice,
     /// none missing.
     #[test]
     fn a_handed_over_video_body_writes_only_the_bytes_after_the_offset() {
@@ -1126,12 +1126,12 @@ mod tests {
         assert_eq!(state.job_id, "job-1");
         assert_eq!(state.content_type, "video/mp4");
 
-        let mut successor = body(&media).resumed_at(state.offset as usize);
-        assert_eq!(written(&mut successor), &media.as_slice()[first_frame..]);
+        let mut next = body(&media).resumed_at(state.offset as usize);
+        assert_eq!(written(&mut next), &media.as_slice()[first_frame..]);
     }
 
     /// A body frozen at its last byte, and one handed over beyond it, write
-    /// nothing and end: the successor of a finished download does not repeat
+    /// nothing and end: the next image of a finished download does not repeat
     /// it.
     #[test]
     fn a_video_body_at_or_past_its_end_writes_nothing() {

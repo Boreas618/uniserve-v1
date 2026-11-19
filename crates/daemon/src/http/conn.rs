@@ -2,14 +2,14 @@
 //!
 //! hyper cannot hand a connection over: its chunked-encoding position, its
 //! write buffer and the request bytes it read ahead all live inside it, and a
-//! daemon that a hot restart replaces must know all three to give a response
-//! in flight to its successor. So the daemon keeps its own connection state:
+//! daemon that executes its next image must know all three to give that image
+//! a response in flight. So the daemon keeps its own connection state:
 //! this module accepts, reads one request at a time, gives the router the same
 //! [`Request`] axum's extractors and handlers already take, and frames the
 //! response itself. Parsing is `httparse`'s: a request head
 //! ([`httparse::Request`]), a chunk size ([`httparse::parse_chunk_size`]) and a
 //! trailer section ([`httparse::parse_headers`]); what stays here is the state
-//! a handoff carries — the framing position, the bytes queued for the socket
+//! an exec carries — the framing position, the bytes queued for the socket
 //! and the request bytes read ahead.
 //!
 //! Every response states its body's framing in its head, and the connection
@@ -22,13 +22,15 @@
 //! A response whose body the daemon produces itself carries a [`HandedBody`]
 //! in its extensions. The connection takes that body out before it writes the
 //! response and drives it through [`crate::http::stream`], so the body stops
-//! between two frames when a hot restart asks ([`crate::http::handoff`]): the
+//! between two frames when an exec asks ([`crate::http::handoff`]): the
 //! connection then reports the response frozen, with the HTTP framing it
 //! needs, the bytes it did not write, the request bytes it read ahead and a
-//! descriptor of the socket, and waits for the restart's decision.
+//! descriptor of the socket, and waits for the exec's decision.
 //! [`Decision::Resume`] writes the carried frames and goes on;
 //! [`Decision::Adopt`] ends the connection without writing another byte, the
-//! successor owning the socket from then on.
+//! next image owning the socket from then on. A connection between two
+//! requests once admissions closed hands its socket over with the bytes it
+//! read ahead ([`handoff::Idle`]), so every connection crosses an exec.
 //!
 //! While a request is served, the connection watches its client
 //! ([`Connection::closed`]): a client that closes or resets the connection
@@ -66,7 +68,7 @@ use tower::ServiceExt as _;
 use tracing::{debug, error, trace, warn};
 
 use crate::api::openai::error::ApiError;
-use crate::http::handoff::{self, Admissions, Decision, FrozenStream};
+use crate::http::handoff::{self, Admissions, ConnectionState, Decision, FrozenStream};
 use crate::http::listener::Listener;
 use crate::http::stream::{Handed, HandedBody, Opened, Pause, failure_document};
 
@@ -93,16 +95,16 @@ impl Limits {
 }
 
 /// What every connection of one server serves with: its router, the limits it
-/// reads requests under, and whether the daemon admits new requests.
+/// reads requests under, and the registry of the connections an exec hands over.
 #[derive(Clone)]
 pub(crate) struct Server {
     /// The routes requests are served by.
     pub(crate) app: Router,
     /// The limits requests are read under.
     pub(crate) limits: Limits,
-    /// Whether the daemon admits new requests; a hot restart closes it, and a
-    /// connection then ends at its next request boundary.
-    pub(crate) admitting: Admissions,
+    /// The daemon's connections and responses in flight; an exec closes its admissions, and a
+    /// connection then hands itself over at its next request boundary.
+    pub(crate) handoff: handoff::Handoff,
 }
 
 /// Serves connections accepted on `listener` with `server` until `accepting` is
@@ -110,24 +112,30 @@ pub(crate) struct Server {
 ///
 /// A cancelled `accepting` ends each connection between two requests, as
 /// `axum::serve(...).with_graceful_shutdown(...)` does, and the caller bounds
-/// the wait (`server_config.shutdown_timeout`). A closed `admitting` ends them
-/// there too, for the other reason a daemon takes no new request: it is
-/// handing the deployment over (design §7.5.1 step 1).
+/// the wait (`server_config.shutdown_timeout`). Closed admissions hand them
+/// over there instead: the daemon executes its next image, which goes on with
+/// them.
 pub(crate) async fn serve(
     mut listener: Listener,
     server: Server,
     accepting: CancellationToken,
 ) -> anyhow::Result<()> {
     let mut connections = tokio::task::JoinSet::new();
+    let admitting = server.handoff.admissions();
     loop {
         tokio::select! {
             biased;
             () = accepting.cancelled() => break,
+            // An exec takes the listener over: this image accepts no connection from here on,
+            // and the connections it serves cross the exec.
+            () = admitting.closed() => std::future::pending::<()>().await,
             (io, _address) = axum::serve::Listener::accept(&mut listener) => {
+                // Registered at the accept, so a pause that starts meanwhile waits for it.
+                let state = server.handoff.connection();
                 let server = server.clone();
                 let stopping = accepting.clone();
                 connections.spawn(async move {
-                    if let Err(error) = serve_connection(io, server, stopping).await {
+                    if let Err(error) = serve_connection(io, server, stopping, state).await {
                         debug!(%error, "a connection ended with an error");
                     }
                 });
@@ -145,20 +153,20 @@ pub(crate) async fn serve(
     Ok(())
 }
 
-/// Continues one response in flight on a socket the predecessor handed over.
+/// Continues one response in flight on a socket the previous image handed over.
 ///
 /// `started` is called once, before the response's first frame of this
-/// process's own — after the predecessor's bytes are out — and `finished` once,
+/// process's own — after the previous image's bytes are out — and `finished` once,
 /// after the last frame and the body's terminator.
 ///
-/// The predecessor wrote the response head and ended its ownership at a frame
+/// The previous image wrote the response head and ended its ownership at a frame
 /// boundary, so this process writes the body bytes it produced and the socket
-/// did not take (`http.unwritten`, framed as the predecessor frames them: they
+/// did not take (`http.unwritten`, framed as the previous image frames them: they
 /// continue the byte stream exactly where the socket leaves off), then the
-/// frames `body` produces from the state the predecessor froze, ends the
+/// frames `body` produces from the state the previous image froze, ends the
 /// body's framing, and serves the next request on the connection when it is
-/// kept alive. `http.read_ahead` are request bytes the predecessor read and
-/// the successor reads as its own.
+/// kept alive. `http.read_ahead` are request bytes the previous image read and
+/// the next image reads as its own.
 pub(crate) async fn adopt(
     descriptor: OwnedFd,
     http: proto::handoff::Http,
@@ -168,7 +176,8 @@ pub(crate) async fn adopt(
     finished: impl FnOnce(),
 ) -> anyhow::Result<()> {
     let io = socket_of(descriptor).context("taking over a handed connection")?;
-    let mut connection = Connection::new(io, server, CancellationToken::new())
+    let state = server.handoff.connection();
+    let mut connection = Connection::new(io, server, CancellationToken::new(), state)
         .context("reading the handed connection's receive buffer")?;
     connection.buffer = BytesMut::from(http.read_ahead.as_slice());
     // The counters continue the record the pause made.
@@ -177,7 +186,7 @@ pub(crate) async fn adopt(
     connection.body_bytes = http.body_bytes;
     let framing = ResponseFraming::of_handoff(&http);
     let closing = !http.keep_alive;
-    // A head the predecessor held and never wrote is not committed to a status:
+    // A head the previous image held and never wrote is not committed to a status:
     // the bytes in `unwritten` are provisional, so the body's first output
     // decides the head here, exactly as it does on the process that held it.
     let mut started = Some(started);
@@ -209,7 +218,7 @@ pub(crate) async fn adopt(
     } else {
         connection.write(&http.unwritten, None).await?;
     }
-    // The predecessor's bytes are out and the next frame is this process's own:
+    // The previous image's bytes are out and the next frame is this process's own:
     // §7.5.1's pause ends here. A body with nothing left is at its end, so it
     // reports the same moment before the terminator rather than not at all.
     loop {
@@ -265,14 +274,31 @@ fn socket_of(descriptor: OwnedFd) -> io::Result<Io> {
     }
 }
 
-/// Serves one accepted connection until the client closes it, the server stops
-/// serving, or the connection ends it.
+/// Goes on serving a connection the daemon's previous image handed over between two
+/// requests: its socket `descriptor`, from the request bytes `read_ahead` it read and had not
+/// parsed.
+pub(crate) async fn resume(
+    descriptor: OwnedFd,
+    read_ahead: Vec<u8>,
+    server: Server,
+) -> anyhow::Result<()> {
+    let io = socket_of(descriptor).context("taking over a handed connection")?;
+    let state = server.handoff.connection();
+    let mut connection = Connection::new(io, server, CancellationToken::new(), state)
+        .context("reading the handed connection's receive buffer")?;
+    connection.buffer = BytesMut::from(read_ahead.as_slice());
+    connection.run().await
+}
+
+/// Serves one accepted connection, registered as `state` with the server's registry since its
+/// accept, until the client closes it, the server stops serving, or the connection ends it.
 pub(crate) async fn serve_connection(
     io: Io,
     server: Server,
     accepting: CancellationToken,
+    state: ConnectionState,
 ) -> anyhow::Result<()> {
-    let mut connection = Connection::new(io, server, accepting)
+    let connection = Connection::new(io, server, accepting, state)
         .context("reading the connection's receive buffer")?;
     connection.run().await
 }
@@ -284,9 +310,11 @@ struct Connection {
     app: Router,
     limits: Limits,
     accepting: CancellationToken,
-    /// Whether the daemon admits new requests; a hot restart closes it, and
-    /// the connection then ends at its next request boundary.
+    /// Whether the daemon admits new requests; an exec closes it, and the
+    /// connection then hands itself over at its next request boundary.
     admitting: Admissions,
+    /// Where the connection is between its requests, as an exec's pause reads it.
+    state: ConnectionState,
     /// Bytes read from the socket and not yet processed: the next request's
     /// head and body, or bytes of the request in flight its reader has not
     /// asked for yet.
@@ -296,7 +324,7 @@ struct Connection {
     peer_closed: bool,
     /// Response bytes queued for the socket that the kernel has not accepted
     /// yet. A pause freezes the response with exactly these bytes, so a slow
-    /// client never holds the predecessor here.
+    /// client never holds the exec here.
     pending: BytesMut,
     /// Response bytes the kernel accepted, head included.
     written: u64,
@@ -326,11 +354,16 @@ struct Exchange {
 }
 
 impl Connection {
-    fn new(io: Io, server: Server, accepting: CancellationToken) -> io::Result<Self> {
+    fn new(
+        io: Io,
+        server: Server,
+        accepting: CancellationToken,
+        state: ConnectionState,
+    ) -> io::Result<Self> {
         let Server {
             app,
             limits,
-            admitting,
+            handoff,
         } = server;
         let socket = match &io {
             Either::Left(stream) => stream.as_fd(),
@@ -342,7 +375,8 @@ impl Connection {
             app,
             limits,
             accepting,
-            admitting,
+            admitting: handoff.admissions(),
+            state,
             buffer: BytesMut::new(),
             peer_closed: false,
             pending: BytesMut::new(),
@@ -353,19 +387,29 @@ impl Connection {
         })
     }
 
-    /// Serves requests on the connection until it ends.
-    async fn run(&mut self) -> anyhow::Result<()> {
+    /// Serves requests on the connection until it ends, or until an exec takes it over at a
+    /// request boundary.
+    async fn run(mut self) -> anyhow::Result<()> {
         loop {
-            // A server that is shutting down, or handing the deployment
-            // over, takes no request it did not already read: the request in
-            // flight ends and the connection closes.
-            if !self.admitting.open() && self.buffer.is_empty() {
-                return Ok(());
+            // Until it hands itself over or writes a response the pause asks, an exec's pause
+            // waits for the connection.
+            self.state.busy();
+            // A daemon that executes its next image takes no request here: the
+            // connection crosses the exec with what it read of the next one.
+            if !self.admitting.open() {
+                return self.hand_over();
             }
+            // A server that is shutting down takes no request it did not
+            // already read: the connection closes.
             if self.accepting.is_cancelled() && self.buffer.is_empty() {
                 return Ok(());
             }
-            let Some(head) = self.read_head().await? else {
+            let admitting = self.admitting.clone();
+            let head = tokio::select! {
+                head = self.read_head() => head?,
+                () = admitting.closed() => return self.hand_over(),
+            };
+            let Some(head) = head else {
                 return Ok(());
             };
             debug!(method = %head.method, target = %head.target, "a request head");
@@ -396,15 +440,14 @@ impl Connection {
             );
             match outcome {
                 Outcome::KeepAlive => {
-                    if self.accepting.is_cancelled() || !self.admitting.open() {
+                    if self.accepting.is_cancelled() && self.admitting.open() {
                         return Ok(());
                     }
                 }
-                // A handed-over response's socket belongs to the successor from here: it
+                // A handed-over response's socket belongs to the next image from here: it
                 // writes this response's next bytes on the descriptor it was given. Every
-                // other ending shuts the socket's write half, and `shutdown` reaches the
-                // socket the two processes share, which would fail the successor's first
-                // write. Dropping this process's descriptor is all that is left to do.
+                // other ending shuts the socket's write half, which the next image's first
+                // write would find shut. Dropping this image's descriptor is all that is left.
                 Outcome::Adopted => return Ok(()),
                 Outcome::Close => {
                     let _ = self.io.shutdown().await;
@@ -412,6 +455,18 @@ impl Connection {
                 }
             }
         }
+    }
+
+    /// Hands the connection over at a request boundary: its socket and the request bytes it read
+    /// ahead travel to the next image, and this image drops its own descriptor without writing.
+    fn hand_over(self) -> anyhow::Result<()> {
+        let descriptor = self.descriptor()?;
+        let Self { state, buffer, .. } = self;
+        state.idle(handoff::Idle {
+            descriptor,
+            read_ahead: buffer.to_vec(),
+        });
+        Ok(())
     }
 
     /// Runs one request through the router, feeding its body as the handler
@@ -612,6 +667,10 @@ impl Connection {
             .extensions()
             .get::<HandedBody>()
             .and_then(HandedBody::take);
+        // A handed response's registration is what an exec's pause asks from here.
+        if handed.is_some() {
+            self.state.settled();
+        }
         let (parts, mut payload) = response.into_parts();
         // A handed body states its own length, which the route declared when it
         // attached the body; a body the handler produced states it in its
@@ -642,7 +701,7 @@ impl Connection {
         if let Some(handed) = held {
             self.pending.extend_from_slice(&head);
             // A one-document response produces nothing until it ends, so this wait can be the
-            // request's whole generation. A pause ends it: the restart must not wait for the
+            // request's whole generation. A pause ends it: the exec must not wait for the
             // request, and the queued head travels with the frozen response.
             let mut pause_requested = handed.registration.watch();
             let opened = loop {
@@ -790,8 +849,8 @@ impl Connection {
         }
     }
 
-    /// Writes a handoffable body, stopping at an event boundary when the hot
-    /// restart asks and following its decision.
+    /// Writes a handoffable body, stopping at an event boundary when an exec
+    /// asks and following its decision.
     async fn write_handed(
         &mut self,
         handed: Handed,
@@ -806,7 +865,7 @@ impl Connection {
             ..
         } = handed;
         let mut pause_requested = registration.watch();
-        // After the first pause the restart owns the decision: the report is
+        // After the first pause the exec owns the decision: the report is
         // spent, and the response goes on here whatever later requests say.
         let mut paused = false;
         // The first frame a held-head body produced before its head was
@@ -872,11 +931,11 @@ impl Connection {
     }
 
     /// Stops the body at the boundary it reached, reports it frozen and
-    /// follows the restart's decision.
+    /// follows the exec's decision.
     ///
     /// The bytes the socket did not accept and the frames the body produced
-    /// before the boundary travel to the successor in order, framed as this
-    /// process frames them, so the successor continues the byte stream where
+    /// before the boundary travel to the next image in order, framed as this
+    /// process frames them, so the next image continues the byte stream where
     /// the socket leaves off.
     async fn freeze(
         &mut self,
@@ -947,7 +1006,7 @@ impl Connection {
         }
     }
 
-    /// A descriptor of the connection's socket, for the successor to write the
+    /// A descriptor of the connection's socket, for the next image to write the
     /// response on.
     fn descriptor(&self) -> anyhow::Result<OwnedFd> {
         match &self.io {
@@ -962,7 +1021,7 @@ impl Connection {
     /// With `pause` given, the drain stops as soon as the response is asked to
     /// pause, leaving the rest queued: the caller freezes the response with
     /// those bytes. Without it, the drain runs to completion, which the writes
-    /// no hot restart hands over (the head of a response, a body the handler
+    /// no exec hands over (the head of a response, a body the handler
     /// produced) rely on.
     async fn write(
         &mut self,
@@ -1232,9 +1291,9 @@ enum Drain {
 enum Outcome {
     KeepAlive,
     Close,
-    /// The successor took the response over and writes it on the socket this
+    /// The next image took the response over and writes it on the socket this
     /// connection shares: nothing more is written here, and the socket is not
-    /// shut down, because that would end the successor's half of it too.
+    /// shut down, because that would end the next image's half of it too.
     Adopted,
 }
 
@@ -1247,7 +1306,7 @@ enum Frozen {
     Complete,
     /// The response cannot be handed over; its connection closes.
     Ended,
-    /// The successor owns the connection now.
+    /// The next image owns the connection now.
     Adopted,
 }
 
@@ -1258,7 +1317,7 @@ enum HandedOutcome {
     /// The body cannot be framed to its end: it cannot be handed over, or its
     /// client left.
     Ended,
-    /// The successor owns the socket.
+    /// The next image owns the socket.
     Adopted,
 }
 
@@ -1779,13 +1838,19 @@ mod tests {
     use crate::http::handoff::{Handoff, Registration};
     use crate::http::stream::{self, ResponseStream, Session, Step};
 
+    /// Serves the accepted connection `io` with `server`, registered with its registry now.
+    fn serve(io: Io, server: Server) -> impl std::future::Future<Output = anyhow::Result<()>> {
+        let state = server.handoff.connection();
+        serve_connection(io, server, CancellationToken::new(), state)
+    }
+
     /// The server of `app` the tests serve with: the schema's default limits,
     /// admitting.
     fn server(app: Router) -> Server {
         Server {
             app,
             limits: Limits::of(&crate::config::ServerConfig::default()),
-            admitting: Admissions::default(),
+            handoff: Handoff::new(),
         }
     }
 
@@ -1939,7 +2004,7 @@ mod tests {
     /// Serves `app` on a socket pair and returns the client side.
     fn serve_on_pair(app: Router) -> TestClient {
         let (io, client) = pair();
-        tokio::spawn(serve_connection(io, server(app), CancellationToken::new()));
+        tokio::spawn(serve(io, server(app)));
         TestClient::new(client)
     }
 
@@ -2304,7 +2369,7 @@ mod tests {
             }),
         );
         let (io, client) = pair();
-        let connection = tokio::spawn(serve_connection(io, server(app), CancellationToken::new()));
+        let connection = tokio::spawn(serve(io, server(app)));
         Handing {
             client: TestClient::new(client),
             frames,
@@ -2312,50 +2377,62 @@ mod tests {
         }
     }
 
-    /// A daemon that is handing the deployment over takes no new request: a
-    /// connection that sends one ends at that boundary without a response,
-    /// and its client reaches the successor by reconnecting (design §7.5.1
-    /// step 1). A response already in flight is what the pause is for, and it
-    /// is not this connection.
+    /// A daemon that executes its next image takes no new request: a connection with a request
+    /// in its socket hands itself over at that boundary, unanswered, with the request's bytes
+    /// for the next image, and an idle connection hands itself over once admissions close. The
+    /// next image answers both on the same sockets.
     #[tokio::test]
-    async fn a_connection_ends_between_requests_when_the_daemon_stops_admitting() {
+    async fn a_connection_crosses_an_exec_between_requests_and_the_next_image_answers() {
         let app = Router::new().route("/health", get(|| async { "ok" }));
-        let admitting = Admissions::default();
-        admitting.close();
+        let handoff = Handoff::new();
         let (io, client) = pair();
+        let (idle_io, idle_client) = pair();
+        let serving = tokio::spawn(serve(
+            idle_io,
+            Server {
+                handoff: handoff.clone(),
+                ..server(app.clone())
+            },
+        ));
 
-        // The request is in the socket before the connection runs, so the
-        // case under test is the same on every schedule: a request arrived,
-        // and the connection must end without taking it.
+        // The request is in the socket before the connection runs, so the case under test is the
+        // same on every schedule: a request arrived, and the connection leaves it to the next
+        // image, which reads it from the socket.
         let mut client = TestClient::new(client);
         client
             .send(b"GET /health HTTP/1.1\r\nhost: test\r\n\r\n")
             .await;
-        let server = Server {
-            admitting,
-            ..server(app)
-        };
-        serve_connection(io, server, CancellationToken::new())
+        let paused = handoff.pause().await;
+        serving
             .await
-            .expect("the connection ends without an error");
+            .expect("the idle connection's task")
+            .expect("the idle connection crosses without an error");
+        serve(
+            io,
+            Server {
+                handoff: handoff.clone(),
+                ..server(app.clone())
+            },
+        )
+        .await
+        .expect("the connection crosses without an error");
+        let mut idle = paused.idle;
+        idle.extend(handoff.pause().await.idle);
+        assert_eq!(idle.len(), 2, "both connections cross the exec");
 
-        // A peer that closes with request bytes it never read resets the
-        // connection (`ECONNRESET`); one that read them closes it (end of
-        // stream). Either is an ending without a response, which the client
-        // answers by reconnecting; a response byte would arrive before either.
-        let mut received = Vec::new();
-        if let Err(error) = client.stream.read_to_end(&mut received).await {
-            assert_eq!(
-                error.kind(),
-                std::io::ErrorKind::ConnectionReset,
-                "the connection ends by closing: {error}"
-            );
+        // The next image serves both connections from what they carried.
+        for idle in idle {
+            let server = server(app.clone());
+            tokio::spawn(async move { resume(idle.descriptor, idle.read_ahead, server).await });
         }
-        assert!(
-            received.is_empty(),
-            "the connection wrote no response: {:?}",
-            String::from_utf8_lossy(&received)
-        );
+        let (status, _) = client.read_head().await;
+        assert_eq!(status, 200);
+        let mut idle_client = TestClient::new(idle_client);
+        idle_client
+            .send(b"GET /health HTTP/1.1\r\nhost: test\r\n\r\n")
+            .await;
+        let (status, _) = idle_client.read_head().await;
+        assert_eq!(status, 200);
     }
 
     /// A stream of a handed body that the test sends frames to.
@@ -2372,21 +2449,21 @@ mod tests {
         (frames, body)
     }
 
-    /// The server side of a pair as the predecessor's socket, and a duplicate
-    /// of it for the successor.
-    fn predecessor_socket() -> (UnixStream, OwnedFd, TestClient) {
+    /// The server side of a pair as the previous image's socket, and a duplicate
+    /// of it for the next image.
+    fn previous_socket() -> (UnixStream, OwnedFd, TestClient) {
         let (server, client) = pair();
-        let Either::Right(predecessor) = server else {
+        let Either::Right(previous) = server else {
             unreachable!("a socket pair is a Unix stream")
         };
-        let descriptor = predecessor
+        let descriptor = previous
             .as_fd()
             .try_clone_to_owned()
             .expect("a duplicate of the socket");
-        (predecessor, descriptor, TestClient::new(client))
+        (previous, descriptor, TestClient::new(client))
     }
 
-    /// The handoff record of a chunked response whose head the predecessor
+    /// The handoff record of a chunked response whose head the previous image
     /// wrote (`written` bytes so far) and whose request body ended.
     fn chunked_http(keep_alive: bool, written: u64) -> handoff::Http {
         handoff::Http {
@@ -2403,17 +2480,17 @@ mod tests {
         }
     }
 
-    /// The successor serves the request the predecessor read ahead before it
-    /// stopped: those bytes are the successor's, not the socket's.
+    /// The next image serves the request the previous image read ahead before it
+    /// stopped: those bytes are the next image's, not the socket's.
     #[tokio::test]
     async fn an_adopted_connection_serves_the_request_read_ahead() {
         let (frames, body) = test_stream(true);
-        let (mut predecessor, descriptor, mut client) = predecessor_socket();
+        let (mut previous, descriptor, mut client) = previous_socket();
         let head = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
-        predecessor
+        previous
             .write_all(head)
             .await
-            .expect("the predecessor's bytes");
+            .expect("the previous image's bytes");
         drop(frames);
 
         let http = handoff::Http {
@@ -2440,7 +2517,7 @@ mod tests {
         let response = client.read_response().await;
         assert_eq!(response.status, 200);
         assert_eq!(response.body, "");
-        // The client sends nothing: these bytes came from the predecessor.
+        // The client sends nothing: these bytes came from the previous image.
         let ahead = client.read_response().await;
         assert_eq!(ahead.body, "hello");
         assert_eq!(
@@ -2461,17 +2538,17 @@ mod tests {
     }
 
     /// An adopted response whose connection is not kept alive ends after its
-    /// terminator, and the successor writes nothing on the socket after that.
+    /// terminator, and the next image writes nothing on the socket after that.
     #[tokio::test]
     async fn an_adopted_response_of_a_closed_connection_ends_after_its_terminator() {
         let (frames, body) = test_stream(true);
-        let (mut predecessor, descriptor, mut client) = predecessor_socket();
+        let (mut previous, descriptor, mut client) = previous_socket();
         let head = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-        predecessor
+        previous
             .write_all(head)
             .await
-            .expect("the predecessor's bytes");
-        drop(predecessor);
+            .expect("the previous image's bytes");
+        drop(previous);
         frames.send(Bytes::from_static(b"data: a\n\n")).unwrap();
         drop(frames);
 
@@ -2509,7 +2586,7 @@ mod tests {
     }
 
     /// One streamed response paused at a boundary and resumed by the
-    /// predecessor: the client reads the frames from both sides of the pause,
+    /// previous: the client reads the frames from both sides of the pause,
     /// in order, and the connection keeps serving.
     #[tokio::test]
     async fn a_paused_response_resumes_and_writes_its_carried_frames() {
@@ -2524,7 +2601,7 @@ mod tests {
             .send(Bytes::from_static(b"data: a\n\n"))
             .unwrap();
 
-        let frozen = registry.pause().await;
+        let frozen = registry.pause().await.streams;
         assert_eq!(frozen.len(), 1, "the response in flight froze");
         let frozen = frozen.into_iter().next().expect("one frozen response");
         assert_eq!(frozen.request_id, "handoff-stream-1");
@@ -2559,19 +2636,19 @@ mod tests {
             .send(Bytes::from_static(b"data: a\n\n"))
             .unwrap();
 
-        let frozen = registry.pause().await;
+        let frozen = registry.pause().await.streams;
         assert_eq!(frozen.len(), 1);
         let frozen = frozen.into_iter().next().expect("one frozen response");
-        // The successor's copy of the socket is this record's descriptor, and
+        // The next image's copy of the socket is this record's descriptor, and
         // nothing here shuts it: the response ends for the client when that copy
         // is gone too, not when this process stops writing.
-        let successor = frozen
+        let next = frozen
             .descriptor
             .try_clone()
-            .expect("the successor's socket");
+            .expect("the next image's socket");
         frozen.decide(Decision::Adopt);
-        drop(successor);
-        // The successor writes the carried bytes; this process stops here.
+        drop(next);
+        // The next image writes the carried bytes; this process stops here.
         handing
             .frames
             .send(Bytes::from_static(b"data: b\n\n"))
@@ -2590,9 +2667,9 @@ mod tests {
     }
 
     /// The socket an adopted response leaves is still writable by the process
-    /// that took it over. The predecessor's copy of the connection shares that
+    /// that took it over. The previous image's copy of the connection shares that
     /// socket, so a `shutdown` here would shut the write half for the
-    /// successor too.
+    /// next too.
     #[tokio::test]
     async fn an_adopted_response_leaves_its_socket_writable_for_the_successor() {
         use std::io::Write as _;
@@ -2608,55 +2685,55 @@ mod tests {
             .send(Bytes::from_static(b"data: a\n\n"))
             .unwrap();
 
-        let frozen = registry.pause().await;
+        let frozen = registry.pause().await.streams;
         let frozen = frozen.into_iter().next().expect("one frozen response");
-        // The descriptor the successor writes on is the same socket the
-        // predecessor's connection holds.
-        let mut successor = std::os::unix::net::UnixStream::from(
+        // The descriptor the next image writes on is the same socket the
+        // previous's connection holds.
+        let mut next = std::os::unix::net::UnixStream::from(
             frozen
                 .descriptor
                 .try_clone()
-                .expect("the successor's socket"),
+                .expect("the next image's socket"),
         );
         frozen.decide(Decision::Adopt);
-        // The predecessor's connection ends, so a `shutdown` there would be in
-        // effect before the successor writes.
+        // The previous image's connection ends, so a `shutdown` there would be in
+        // effect before the next image writes.
         handing
             .connection
             .await
             .expect("the connection's task")
             .expect("an adopted connection ends quietly");
 
-        successor
+        next
             .write_all(b"data: b\n\n")
             .expect("the adopted socket is still writable");
-        drop(successor);
+        drop(next);
 
         let raw = handing.client.read_to_end().await;
         assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
-        // The successor's bytes go on the wire unframed because a writer that is
+        // The next image's bytes go on the wire unframed because a writer that is
         // not the connection does not chunk them, and that is the point: they
         // arrive.
         assert!(
             raw.contains("data: b"),
-            "the successor's frame reached the client: {raw}"
+            "the next image's frame reached the client: {raw}"
         );
     }
 
-    /// The successor writes the byte stream the predecessor left: the bytes
+    /// The next image writes the byte stream the previous image left: the bytes
     /// it did not write first, then its own frames, then the terminator, and
     /// it serves the next request on the connection.
     #[tokio::test]
     async fn an_adopted_response_continues_the_byte_stream() {
         let (frames, body) = test_stream(true);
-        // The predecessor wrote the head and one frame, and produced one more
+        // The previous image wrote the head and one frame, and produced one more
         // frame that the socket did not take.
-        let (mut predecessor, descriptor, mut client) = predecessor_socket();
+        let (mut previous, descriptor, mut client) = previous_socket();
         let written = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n9\r\ndata: a\n\n\r\n";
-        predecessor
+        previous
             .write_all(written)
             .await
-            .expect("the predecessor's bytes");
+            .expect("the previous image's bytes");
 
         let http = handoff::Http {
             unwritten: b"9\r\ndata: b\n\n\r\n".to_vec(),
@@ -2672,7 +2749,7 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(response.body, "data: a\n\ndata: b\n\ndata: c\n\n");
 
-        // The connection is kept alive and the successor serves on it.
+        // The connection is kept alive and the next image serves on it.
         client
             .send(head("GET /hello HTTP/1.1", "").as_bytes())
             .await;
@@ -2711,14 +2788,14 @@ mod tests {
             handing.client.fill().await;
         }
 
-        let frozen = registry.pause().await;
+        let frozen = registry.pause().await.streams;
         assert!(
             frozen.is_empty(),
             "a response that cannot be frozen is not handed over"
         );
 
         // What this process wrote stays written; nothing follows it, and the
-        // connection is closed rather than kept for a successor.
+        // connection is closed rather than kept for the next image.
         let raw = handing.client.read_to_end().await;
         assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
         assert!(raw.contains("data: a"), "{raw}");
@@ -2729,7 +2806,7 @@ mod tests {
     }
 
     /// A pause reaches the connection while the kernel refuses the response:
-    /// the bytes it did not accept travel to the successor, and the process is
+    /// the bytes it did not accept travel to the next image, and the process is
     /// not held by a client that does not read.
     #[tokio::test]
     async fn a_pause_stops_a_write_the_socket_does_not_take() {
@@ -2756,7 +2833,7 @@ mod tests {
             assert!(handing.client.fill().await > 0, "the body's first bytes");
         }
 
-        let frozen = registry.pause().await;
+        let frozen = registry.pause().await.streams;
         assert_eq!(frozen.len(), 1, "the response in flight froze");
         let frozen = frozen.into_iter().next().expect("one frozen response");
         let http = frozen.state.http.as_ref().expect("the HTTP framing");
@@ -2772,20 +2849,20 @@ mod tests {
             http.written,
             big.len()
         );
-        // The successor's copy of the socket is this record's descriptor, and
+        // The next image's copy of the socket is this record's descriptor, and
         // nothing here shuts it: the response ends for the client when that copy
         // is gone.
-        let successor = frozen
+        let next = frozen
             .descriptor
             .try_clone()
-            .expect("the successor's socket");
+            .expect("the next image's socket");
         frozen.decide(Decision::Adopt);
-        drop(successor);
+        drop(next);
 
         // The client reads what the socket holds, and the connection ends
         // without writing the rest.
         let raw = handing.client.read_to_end().await;
-        assert!(raw.len() < big.len(), "the rest went to the successor");
+        assert!(raw.len() < big.len(), "the rest went to the next image");
     }
 
     /// A one-document response whose generation fails before it writes anything
@@ -2848,9 +2925,9 @@ mod tests {
         }
     }
 
-    /// A successor that takes over a response whose head its predecessor held
+    /// The next image that takes over a response whose head the previous image held
     /// and never wrote states the outcome itself: the bytes it inherits are a
-    /// status the predecessor had not committed to (§7.5.1 step 4).
+    /// status the previous image had not committed to (§7.5.1 step 4).
     #[tokio::test]
     async fn an_adopted_one_body_response_states_its_own_failure() {
         let document = Bytes::from_static(
@@ -2862,9 +2939,9 @@ mod tests {
                 frames: vec![Bytes::clone(&document)],
             }),
         }));
-        let (_predecessor, descriptor, mut client) = predecessor_socket();
-        // The head the predecessor held, with nothing written: a provisional
-        // success the successor must not commit to.
+        let (_predecessor, descriptor, mut client) = previous_socket();
+        // The head the previous image held, with nothing written: a provisional
+        // success the next image must not commit to.
         let held = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
                      Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
         let http = handoff::Http {
@@ -2881,7 +2958,7 @@ mod tests {
         let _ = adopted.await;
     }
 
-    /// The same successor writes the head it inherited when the body produces
+    /// The same next writes the head it inherited when the body produces
     /// its document: the inherited bytes are right for an outcome that is not a
     /// failure.
     #[tokio::test]
@@ -2890,7 +2967,7 @@ mod tests {
         let body = ResponseStream::start_held(Box::new(DocumentSession {
             step: Some(Step::Frames(vec![Bytes::clone(&document)])),
         }));
-        let (_predecessor, descriptor, mut client) = predecessor_socket();
+        let (_predecessor, descriptor, mut client) = previous_socket();
         let held = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
                      Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
         let http = handoff::Http {

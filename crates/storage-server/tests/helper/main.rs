@@ -1,6 +1,6 @@
-//! The Storage Server's integration tests' helper executable.
+//! The storage server's integration tests' helper executable.
 //!
-//! A test's server runs its children and a restart's successor from this executable, which
+//! A test's server runs its children from this executable, which
 //! serves the `storage-server` command itself ([`storage_server::command`]): the processes are
 //! the real ones. A test also starts the client processes its server follows from it, each a
 //! process of its own because the server follows clients by their processes:
@@ -34,8 +34,8 @@ struct Helper {
 
 #[derive(Debug, clap::Subcommand)]
 enum HelperRole {
-    /// The `storage-server` command, under the name a server runs its children and a restart's
-    /// successor by (`this_program`), as `uniserve storage-server` does.
+    /// The `storage-server` command, under the name a server runs its children by
+    /// (`storage_server::command::program`), as `uniserve storage-server` does.
     #[command(name = "storage-server")]
     Server {
         #[command(subcommand)]

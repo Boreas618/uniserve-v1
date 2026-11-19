@@ -1,17 +1,18 @@
 //! A node's daemon in a process of its own, for the daemon's tests of what ends with a daemon
-//! that is killed, and of what a node holds at its own host's Storage Server.
+//! that is killed, and of what a node holds at the storage server its daemon serves.
 //!
 //! `daemon-host --socket PATH` starts the daemon of a single node `node` of the deployment
-//! `deployment`, whose process socket is `PATH` and whose deployment's Build Server and Storage
-//! Server serve in the process's runtime directory, writes the line `serving` to its standard
-//! output once the daemon serves, and serves until the process is killed.
+//! `deployment`, whose process socket is `PATH`, whose deployment's Build Server serves in the
+//! process's runtime directory and whose storage server the daemon serves there, writes the line
+//! `serving` to its standard output once the daemon serves, and serves until the process is
+//! killed.
 //!
 //! With `--host NAME --nnodes N --node-rank R --join ENDPOINT`, the daemon is node `R` on host
 //! `NAME` of a deployment of `N` nodes. Its leader (node 0) binds its join listener at `ENDPOINT`
 //! (port 0 picks one) and writes `joining ENDPOINT`, the endpoint it bound, before it waits for
 //! its members; a member joins its leader at `ENDPOINT`. The leader writes `address ADDRESS`,
 //! where engines reach it, after `serving`. The process's runtime directory (`XDG_RUNTIME_DIR`) is
-//! its host's, where the node's daemon claims storage.
+//! its host's, where the node's daemon serves and claims storage.
 
 use std::io::Write as _;
 use std::path::PathBuf;

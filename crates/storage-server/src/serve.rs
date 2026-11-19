@@ -1,98 +1,249 @@
-//! Running a Storage Server, and the operator's commands against one.
+//! The storage server on its thread of the state-holding process, and the operator's listing of
+//! a running one.
 //!
-//! [`serve`] holds a deployment's retained storage on this node until it is
-//! stopped by its `stop` request, SIGTERM or SIGINT. The deployment's daemon,
-//! which starts the server when the node has none, starts it with `daemon` set
-//! (`service::host::start`): the server then leaves its starter's session and
-//! process tree, writes its log beside its socket and reports its readiness
-//! record to its starter once it serves, so a starter's end never ends it.
-//! The server binds its socket and its TCP endpoint before anything else, and
-//! publishes the record beside its socket for every later client.
-//!
-//! The server runs its children from its own executable image ([`crate::child`]): with
-//! connector settings the Mooncake connector, and always its Transfer Server, each started
-//! again when it ends. A restart's successor goes on with the socket and the settings its
-//! predecessor passes it ([`crate::restart`]).
+//! [`Storage::serve`] binds the deployment's storage socket in its runtime directory, with its
+//! TCP endpoint for other hosts when the settings name one, publishes the readiness record
+//! beside the socket, and serves on a thread of its own until it is stopped or passed across the
+//! process's `exec` ([`Storage::freeze`], [`crate::exec`]); [`Storage::resume`] goes on with a
+//! server the process's previous image passed on. The server runs its children from the
+//! process's own executable image ([`crate::child`]): with connector settings the Mooncake
+//! connector, and always its Transfer Server, each started again when it ends.
 
 use std::io::Write;
-use std::os::fd::{AsFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ::storage::protocol::{BlockState, BufferPoolListing, Waiting};
 use ::storage::{Client, Role};
 use anyhow::Context;
-use service::host::Bound;
-use service::{Endpoint, Endpoints, ReadyFd, State};
+use service::host::{Bound, SocketLock};
+use service::{Endpoint, Endpoints, State};
 
-use crate::Server;
 use crate::child::{Children, Program};
+use crate::exec::Frozen;
 use crate::transfer::storage_name;
+use crate::Server;
 
-/// How a server starts.
-#[derive(Debug)]
-pub enum Start {
-    /// It binds `socket` and serves with `settings`.
-    Fresh {
-        socket: PathBuf,
-        settings: Box<::storage::Settings>,
-    },
-    /// It goes on with the server the predecessor of a restart in place passes it on this
-    /// handoff socket, with that server's socket and settings.
-    Successor(OwnedFd),
+/// What the owner of a server's thread asks of its loop, and the descriptor that wakes it to
+/// read the ask: to stop, or to pass the server on across an exec.
+pub struct Control {
+    /// An eventfd: written when the owner asks, drained by the loop.
+    wake: OwnedFd,
+    stop: AtomicBool,
+    /// The exec asked for, with the settings the server serves with after it; taken by the loop.
+    exec: Mutex<Option<Option<::storage::Settings>>>,
 }
 
-/// How to serve: the arguments of `uniserve storage-server serve`.
-#[derive(Debug)]
-pub struct ServeOptions {
-    pub start: Start,
-    /// Leave the starter's session, log beside the socket, and return to the
-    /// starter once serving, which prints the readiness record.
-    pub daemon: bool,
-    /// The inherited descriptor the readiness record is written to once the
-    /// server serves.
-    pub ready_fd: Option<i32>,
-    /// The executable the server runs its children from: its own.
-    pub program: Program,
-    /// The levels the server logs at.
-    pub levels: service::logging::Levels,
-}
-
-/// Serve until stopped. Must be called before the process starts a thread:
-/// a daemon forks.
-///
-/// # Errors
-///
-/// Fails when the starter cannot be left, the socket cannot be bound, the
-/// server cannot start, or it fails while serving.
-pub fn serve(options: ServeOptions) -> anyhow::Result<()> {
-    let inherited = options
-        .ready_fd
-        // SAFETY: the starter passed this descriptor for the readiness record; nothing else in
-        // this process owns it.
-        .map(|fd| unsafe { ReadyFd::inherit(fd) })
-        .transpose()
-        .context("taking the readiness descriptor")?;
-    // Forked before any thread exists. A successor runs detached already.
-    let ready = match (&options.start, options.daemon) {
-        (Start::Fresh { socket, .. }, true) => Some(
-            service::host::detach(socket, inherited).context("leaving the starter's session")?,
-        ),
-        _ => inherited,
-    };
-    service::logging::init(
-        "StorageServer",
-        &options.levels,
-        service::logging::Output::Stderr,
-    );
-    let served = match options.start {
-        Start::Fresh { socket, settings } => serve_on(&socket, *settings, options.program, ready),
-        Start::Successor(handoff) => serve_resumed(handoff, options.program, ready),
-    };
-    if let Err(error) = &served {
-        tracing::error!("storage server failed: {error:#}");
+impl Control {
+    /// A control that asks nothing yet.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the eventfd cannot be created.
+    pub fn new() -> std::io::Result<Self> {
+        let wake = rustix::event::eventfd(
+            0,
+            rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
+        )?;
+        Ok(Self {
+            wake,
+            stop: AtomicBool::new(false),
+            exec: Mutex::new(None),
+        })
     }
-    served
+
+    /// The descriptor the loop waits on beside its clients.
+    pub(crate) fn wake(&self) -> BorrowedFd<'_> {
+        self.wake.as_fd()
+    }
+
+    /// Whether the owner asked the server to stop.
+    pub(crate) fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// The exec the owner asked for since the last call, with the settings it names.
+    pub(crate) fn exec(&self) -> Option<Option<::storage::Settings>> {
+        service::lock(&self.exec).take()
+    }
+
+    /// Asks the server to stop.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.notify();
+    }
+
+    /// Asks the server to pass itself on across an exec, serving with `settings` after it, or
+    /// with its own when unset.
+    pub fn ask_exec(&self, settings: Option<::storage::Settings>) {
+        *service::lock(&self.exec) = Some(settings);
+        self.notify();
+    }
+
+    fn notify(&self) {
+        if let Err(error) = rustix::io::write(&self.wake, &1_u64.to_ne_bytes()) {
+            tracing::warn!(%error, "waking the storage server's thread failed");
+        }
+    }
+}
+
+/// The storage server of a deployment on this node, serving on a thread of this process.
+pub struct Storage {
+    control: Arc<Control>,
+    thread: Option<std::thread::JoinHandle<std::io::Result<Option<Frozen>>>>,
+    record: ::storage::Readiness,
+}
+
+impl Storage {
+    /// Binds `socket` and serves with `settings`, running the server's children from `program`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when another process serves the socket, the socket or the TCP endpoint cannot be
+    /// bound, or the server cannot start.
+    pub fn serve(
+        socket: &Path,
+        settings: ::storage::Settings,
+        program: Program,
+    ) -> anyhow::Result<Self> {
+        let (listener, starting) = match service::host::bind::<::storage::Settings>(socket)
+            .with_context(|| format!("binding {}", socket.display()))?
+        {
+            Bound::Owner { listener, starting } => (listener, starting),
+            Bound::Serving(record) => anyhow::bail!(
+                "process {} serves the storage socket {}: another daemon serves the deployment \
+                 on this node",
+                record.pid,
+                socket.display()
+            ),
+        };
+        let children = Children::of(program, &settings)?;
+        let mut server = Server::new(listener, settings.clone(), Some(children))?;
+        let peer = match &settings.server.tcp {
+            Some(endpoint) => {
+                let bound = bind_tcp(endpoint)
+                    .and_then(|listener| server.listen_tcp(listener))
+                    .with_context(|| format!("binding {endpoint} for other hosts"))?;
+                tracing::info!(endpoint = %bound, "accepting other hosts' connections");
+                Some(bound)
+            }
+            None => None,
+        };
+        let record = readiness(socket, peer, &settings);
+        let lock = starting
+            .finish(&record)
+            .context("publishing the readiness record")?;
+        server.set_readiness(record.clone());
+        tracing::info!(socket = %socket.display(), "the storage server serves");
+        Self::run(server, lock, record)
+    }
+
+    /// Goes on with the server the process's previous image passed on in `frozen`, running its
+    /// children from `program`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this build does not read the state ([`Server::thaw`]) or the record cannot be
+    /// published.
+    pub fn resume(frozen: Frozen, program: Program) -> anyhow::Result<Self> {
+        let resumed = Server::thaw(frozen, Some(program))
+            .context("going on with the storage server the previous image passed on")?;
+        let mut server = resumed.server;
+        let lock = SocketLock::resume(resumed.lock, resumed.socket.clone());
+        let record = readiness(&resumed.socket, server.tcp_endpoint(), &resumed.settings);
+        lock.publish(&record)
+            .context("publishing the readiness record")?;
+        server.set_readiness(record.clone());
+        tracing::info!(socket = %resumed.socket.display(), "the storage server goes on after the exec");
+        Self::run(server, lock, record)
+    }
+
+    /// Serves `server` on a thread of its own, holding `lock`, with `record` published.
+    fn run(
+        mut server: Server,
+        lock: SocketLock,
+        record: ::storage::Readiness,
+    ) -> anyhow::Result<Self> {
+        let control = Arc::new(Control::new().context("creating the storage server's wake")?);
+        let serving = Arc::clone(&control);
+        let thread = std::thread::Builder::new()
+            .name("storage".to_owned())
+            .spawn(move || match server.run(&serving) {
+                Ok(Some(pending)) => server.freeze(pending, lock.hand_over()).map(Some),
+                Ok(None) => {
+                    // The socket and the record go before the connections close, so a client
+                    // that sees its connection close finds no server owning the socket.
+                    drop(lock);
+                    drop(server);
+                    tracing::info!("the storage server stopped");
+                    Ok(None)
+                }
+                Err(error) => {
+                    tracing::error!(%error, "the storage server failed");
+                    Err(error)
+                }
+            })
+            .context("starting the storage server's thread")?;
+        Ok(Self {
+            control,
+            thread: Some(thread),
+            record,
+        })
+    }
+
+    /// The readiness record the server published: its endpoints and settings.
+    pub fn record(&self) -> &::storage::Readiness {
+        &self.record
+    }
+
+    /// Passes the server on across an exec of this process: waits until nothing is in flight
+    /// and returns its state with every descriptor it names ([`crate::exec`]), which the next
+    /// image goes on with ([`Self::resume`]), serving with `settings`, or with this server's
+    /// when unset.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the server's thread failed, or ended before it passed itself on.
+    pub fn freeze(mut self, settings: Option<::storage::Settings>) -> anyhow::Result<Frozen> {
+        self.control.ask_exec(settings);
+        let thread = self.thread.take().context("the storage server's thread ended")?;
+        thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("the storage server's thread panicked"))?
+            .context("passing the storage server on")?
+            .context("the storage server stopped before it passed itself on")
+    }
+
+    /// Stops the server, which releases everything it holds, and waits for its thread.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the server's thread failed.
+    pub fn stop(mut self) -> anyhow::Result<()> {
+        self.end()
+    }
+
+    fn end(&mut self) -> anyhow::Result<()> {
+        let Some(thread) = self.thread.take() else {
+            return Ok(());
+        };
+        self.control.stop();
+        thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("the storage server's thread panicked"))?
+            .map(drop)
+            .context("the storage server failed")
+    }
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        if let Err(error) = self.end() {
+            tracing::warn!("{error:#}");
+        }
+    }
 }
 
 /// How [`list`] prints a running server's listing.
@@ -299,103 +450,4 @@ pub(crate) fn readiness(
         },
         settings.clone(),
     )
-}
-
-/// Writes `record` to the starter's readiness descriptor, which closes then; a starter that is
-/// gone loses nothing the server needs.
-fn report(ready: Option<ReadyFd>, record: &::storage::Readiness) {
-    if let Some(mut ready) = ready
-        && let Err(error) = ready.report(record)
-    {
-        tracing::warn!(%error, "the starter did not take the readiness record");
-    }
-}
-
-/// Bind `socket` and serve with `settings` until stopped. `ready` is the starter's descriptor,
-/// which receives the readiness record once the server serves, or the record of the server found
-/// serving.
-fn serve_on(
-    socket: &Path,
-    settings: ::storage::Settings,
-    program: Program,
-    ready: Option<ReadyFd>,
-) -> anyhow::Result<()> {
-    let (listener, starting) = match service::host::bind::<::storage::Settings>(socket)
-        .with_context(|| format!("binding {}", socket.display()))?
-    {
-        Bound::Owner { listener, starting } => (listener, starting),
-        Bound::Serving(record) => {
-            // The server that owns the socket goes on with its settings; its starter reads them
-            // in the record and changes them when they are not its own.
-            tracing::info!(socket = %socket.display(), pid = record.pid, "another storage server serves this socket");
-            report(ready, &record);
-            return Ok(());
-        }
-    };
-    service::raise_descriptor_limit().context("raising the descriptor limit")?;
-    let (wake, stop) = service::stop_signals().context("installing the stop signals")?;
-    let children = Children::of(program, &settings)?;
-    let mut server = Server::new(listener, settings.clone(), Some(children))?;
-    let peer = match &settings.server.tcp {
-        Some(endpoint) => {
-            let bound = bind_tcp(endpoint)
-                .and_then(|listener| server.listen_tcp(listener))
-                .with_context(|| format!("binding {endpoint} for other hosts"))?;
-            tracing::info!(endpoint = %bound, "accepting other hosts' connections");
-            Some(bound)
-        }
-        None => None,
-    };
-    let record = readiness(socket, peer, &settings);
-    let lock = starting
-        .finish(&record)
-        .context("publishing the readiness record")?;
-    server.set_readiness(record.clone());
-    tracing::info!(socket = %socket.display(), "storage server serving");
-    report(ready, &record);
-    run_until_stopped(server, &wake, &stop, lock)
-}
-
-/// Go on with the server a restart in place's predecessor passes on over the handoff socket
-/// `handoff`, with its socket and settings, and serve until stopped.
-fn serve_resumed(handoff: OwnedFd, program: Program, ready: Option<ReadyFd>) -> anyhow::Result<()> {
-    service::raise_descriptor_limit().context("raising the descriptor limit")?;
-    let (wake, stop) = service::stop_signals().context("installing the stop signals")?;
-    let resumed = Server::resume(handoff, Some(program))
-        .context("taking the server over from its predecessor")?;
-    let mut server = resumed.server;
-    let lock = service::host::SocketLock::resume(resumed.lock, resumed.socket.clone());
-    // The record names this process now.
-    let record = readiness(&resumed.socket, server.tcp_endpoint(), &resumed.settings);
-    lock.publish(&record)
-        .context("publishing the readiness record")?;
-    server.set_readiness(record.clone());
-    tracing::info!(socket = %resumed.socket.display(), "storage server serving after a restart in place");
-    report(ready, &record);
-    run_until_stopped(server, &wake, &stop, lock)
-}
-
-/// Serve until stopped, or until a restart in place passed the server on.
-fn run_until_stopped(
-    mut server: Server,
-    wake: &OwnedFd,
-    stop: &AtomicBool,
-    lock: service::host::SocketLock,
-) -> anyhow::Result<()> {
-    match server.run(wake.as_fd(), &|| stop.load(Ordering::Acquire))? {
-        Some(pending) => {
-            let pid = server
-                .handoff(pending, lock.hand_over())
-                .context("handing the server to its successor")?;
-            tracing::info!(pid, "passed the server to its successor; exiting");
-        }
-        None => {
-            // The socket and the record go before the connections close, so a client that sees
-            // its connection close finds no server owning the socket.
-            drop(lock);
-            drop(server);
-            tracing::info!("storage server stopped");
-        }
-    }
-    Ok(())
 }

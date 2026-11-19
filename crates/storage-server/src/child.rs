@@ -1,5 +1,5 @@
 //! The server's child processes, its Mooncake connector and its Transfer Server, and the
-//! executable the server runs them and its successor from.
+//! executable the server runs them from.
 //!
 //! Each child runs in a process of its own so that a fault in it (Mooncake's client, a CUDA
 //! context) ends that process and never the server. The server makes the child's connection
@@ -15,9 +15,10 @@
 //! ended before it connected, up to `child_restart_max_s` ([`Backoff`]). What the server does when a child's
 //! connection closes (failing the tasks it held) is the owner's business.
 //!
-//! A child and a restart's successor run the server's [`Program`]: the executable image the
-//! server opened when it started, so a binary replaced on disk meanwhile never gives the server a
-//! child of another build.
+//! A child runs the server's [`Program`]: the executable image the server opened when it
+//! started, so a binary replaced on disk meanwhile never gives the server a child of another
+//! build. After an exec of the process the server opens its new image, whose children are of
+//! the new build.
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
@@ -69,8 +70,7 @@ impl service::Message for Launch {
     }
 }
 
-/// An executable the server starts processes of, opened once: its children, and the successor
-/// of a restart in place.
+/// An executable the server starts its children from, opened once.
 #[derive(Clone)]
 pub struct Program {
     /// The executable's image, opened for execution.
@@ -121,29 +121,6 @@ impl Program {
             name: path.as_os_str().to_owned(),
             prefix,
         })
-    }
-
-    /// The executable's image, as a client passes it to a server it restarts.
-    pub fn image(&self) -> BorrowedFd<'_> {
-        self.image.as_fd()
-    }
-
-    /// The arguments that select the executable's `storage-server` command.
-    pub fn prefix(&self) -> &[String] {
-        &self.prefix
-    }
-
-    /// The executable a client passed as `image`, whose `storage-server` command `prefix`
-    /// selects.
-    pub(crate) fn of_image(image: OwnedFd, prefix: Vec<String>) -> Self {
-        let name = std::env::args_os()
-            .next()
-            .unwrap_or_else(|| OsString::from("storage-server"));
-        Self {
-            image: Arc::new(image),
-            name,
-            prefix,
-        }
     }
 
     /// Starts a process of the image with `entry` after the prefix, which inherits each of
@@ -528,8 +505,8 @@ impl Process {
         self.ended = Some(how);
     }
 
-    /// Ends the child and waits for it, as a restart in place does before its successor starts
-    /// one of its own; none starts here again.
+    /// Ends the child and waits for it, as an exec of the process does before its next image
+    /// starts one of its own; none starts here again.
     pub(super) fn stop(&mut self) {
         self.launch = None;
         self.restart.disarm();

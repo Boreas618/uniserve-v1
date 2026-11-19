@@ -6,10 +6,11 @@
 //! A record is one JSON line: its number, its event (what the server did and for whom, with the
 //! arguments and the outcome the server decided) and the server's state once it acted. An event is
 //! a request the model has an action for, a connection's hello or close, the end of a shoot-down,
-//! a task's end, the Transfer Server's exit, and the steps of a restart in place. A request the
-//! model leaves out is recorded by its name alone, so that a check names it if it changed what the
-//! model states. Each server process writes a file of its own (`server-<pid>-<n>.jsonl`); a
-//! restart in place's predecessor ends its file with the handover and the successor starts its own
+//! a task's end, the Transfer Server's exit, and the steps of an exec of the process, which are
+//! the model's restart in place. A request the model leaves out is recorded by its name alone, so
+//! that a check names it if it changed what the model states. Each server writes a file of its
+//! own (`server-<pid>-<n>.jsonl`, `n` counting the files of that process id, which an exec keeps);
+//! the server ends its file with the handover before an exec and the next image starts its own
 //! with the state it resumed with.
 //!
 //! The trace observes and never decides: a failure to write ends the trace, not the server.
@@ -46,11 +47,25 @@ impl Trace {
         let Some(directory) = directory else {
             return Self::default();
         };
-        let number = SERVERS.fetch_add(1, Ordering::Relaxed);
-        let path = directory.join(format!("server-{}-{number}.jsonl", std::process::id()));
-        let out = std::fs::create_dir_all(directory)
-            .and_then(|()| File::create(&path))
-            .map(BufWriter::new);
+        // The process keeps its id across an exec, and its next image counts from 0 again: the
+        // file is the first number of this process id no file holds yet.
+        let mut number = SERVERS.fetch_add(1, Ordering::Relaxed);
+        let mut path;
+        let out = loop {
+            path = directory.join(format!("server-{}-{number}.jsonl", std::process::id()));
+            let created = std::fs::create_dir_all(directory).and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+            });
+            match created {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    number = SERVERS.fetch_add(1, Ordering::Relaxed);
+                }
+                created => break created.map(BufWriter::new),
+            }
+        };
         match out {
             Ok(out) => Self {
                 out: Some(out),
@@ -79,7 +94,7 @@ impl Trace {
     }
 
     /// The name of the process behind `pidfd`: its client's, or its process id's when its
-    /// client was named before a restart in place.
+    /// client was named before an exec.
     fn process(&self, pidfd: &Arc<OwnedFd>, id: Option<ClientId>, pid: i32) -> String {
         id.map(client)
             .or_else(|| self.names.get(&(Arc::as_ptr(pidfd) as usize)).cloned())
@@ -321,7 +336,7 @@ impl Server {
                 "connected": self.transfers.client.is_some(),
             },
             "tasks": self.trace_tasks(),
-            "restart": match &self.restart {
+            "restart": match &self.exec {
                 None => "none",
                 Some(pending) if pending.agreed() => "agreed",
                 Some(_) => "pending",
@@ -470,7 +485,6 @@ impl Server {
             Request::Cancel { tasks, update } => json!({
                 "request": "cancel", "tasks": tasks, "update": update,
             }),
-            Request::Restart { .. } => json!({ "request": "restart" }),
             other => json!({ "request": <&str>::from(other), "outside": true }),
         };
         self.traced(|_| {

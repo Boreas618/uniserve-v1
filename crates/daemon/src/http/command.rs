@@ -11,13 +11,13 @@
 //! connection ends before the change converged (`super::node::Submission`), and the command's
 //! normal end follows the commit. The messages are JSON, one per line.
 //!
-//! A hot restart's successor converges a change whose daemon options it took
-//! ([`Report::Ended`] with a converging record): the command then asks the successor, which
-//! bound the same socket, for the end of that revision ([`Submit::Revision`]).
+//! A change that takes the daemon's exec (`crate::exec`) keeps the socket and the command's
+//! connection open across it: the next image goes on reporting the change on the same
+//! connection ([`Following`]), and the command never notices the exec but by its phases.
 
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
@@ -26,16 +26,13 @@ use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::package::revision::{Outcome, Record};
+use crate::package::revision::Record;
 
 /// The service name of the socket in the deployment's runtime directory: `daemon.sock`.
 const SERVICE: &str = "daemon";
 
 /// The socket's file mode: its owner alone, as the admin socket's.
 const MODE: u32 = 0o600;
-
-/// How often the end of a revision a successor converges is read again.
-const POLL: Duration = Duration::from_millis(250);
 
 /// What a command sends: one line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,8 +41,6 @@ pub enum Submit {
     /// The next package: its address, which the daemon reads itself, and the executable the
     /// command runs, which is the slow path when it is not the daemon's own.
     Package { address: String, image: PathBuf },
-    /// The end of revision `revision`, which a hot restart's successor converges.
-    Revision { revision: u64 },
 }
 
 /// What the daemon answers: lines until [`Report::Ended`].
@@ -86,8 +81,7 @@ pub(crate) struct Listener {
 }
 
 impl Listener {
-    /// Binds the socket of `deployment`, taking its path over from whoever holds it (a hot
-    /// restart's predecessor).
+    /// Binds the socket of `deployment`, taking its path over from whoever holds it.
     ///
     /// # Errors
     ///
@@ -97,6 +91,32 @@ impl Listener {
         let listener = super::listener::Listener::bind_over(&path, MODE)
             .with_context(|| format!("binding the command's socket {}", path.display()))?;
         Ok(Self { listener, path })
+    }
+
+    /// Goes on with the socket of `deployment` the process's previous image handed over.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the socket's path cannot be found.
+    pub(crate) fn resume(
+        listener: super::listener::Listener,
+        deployment: &str,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            listener,
+            path: socket(deployment)?,
+        })
+    }
+
+    /// Duplicates of the listening socket and what the next image needs of it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the socket cannot be duplicated.
+    pub(crate) fn hand_over(
+        &mut self,
+    ) -> std::io::Result<(super::listener::ListenerHandoff, Vec<OwnedFd>)> {
+        self.listener.hand_over()
     }
 
     /// Accepts the next connection.
@@ -184,12 +204,13 @@ async fn answer(stream: UnixStream, node: Arc<super::node::Node>) {
         Ok(_) => serde_json::from_str::<Submit>(&line).map_err(|error| error.to_string()),
         Err(error) => Err(error.to_string()),
     };
+    // A descriptor of the connection, which an exec the change takes hands to the next image.
+    let connection = writer.as_ref().as_fd().try_clone_to_owned().ok();
     let ended = match submit {
         Err(error) => Report::Ended {
             record: None,
             refused: Some(format!("the submission does not read: {error}")),
         },
-        Ok(Submit::Revision { revision }) => ended_revision(&node, revision).await,
         Ok(Submit::Package { address, image }) => {
             // The command's end, before the change converged, rolls it back: its connection
             // reads end of file, or fails.
@@ -200,7 +221,7 @@ async fn answer(stream: UnixStream, node: Arc<super::node::Node>) {
                 let _ = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut rest).await;
                 watched.cancel();
             });
-            let submitted = node.submit(address, image, held.clone());
+            let submitted = node.submit(address, image, held.clone(), connection);
             tokio::pin!(submitted);
             let mut phases = node.phases();
             let mut last = None;
@@ -254,23 +275,84 @@ fn phase_name(phase: proto::admin::Phase) -> String {
         .unwrap_or_else(|| format!("{phase:?}").to_lowercase())
 }
 
-/// The end of revision `revision`: its record once it no longer converges.
-async fn ended_revision(node: &super::node::Node, revision: u64) -> Report {
-    loop {
-        match node.revision(revision) {
-            Ok(record) if record.result != Outcome::Converging => {
-                return Report::Ended {
-                    record: Some(Box::new(record)),
-                    refused: None,
-                };
-            }
-            Ok(_) => tokio::time::sleep(POLL).await,
-            Err(error) => {
-                return Report::Ended {
-                    record: None,
-                    refused: Some(format!("{error:#}")),
-                };
-            }
+/// A command's connection the process's previous image handed over with the change it follows:
+/// this image reports the change's phases and its end on it, and the command's end before the
+/// change converged rolls the change back, as on the image it submitted the change to.
+pub(crate) struct Following {
+    writer: Arc<tokio::sync::Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    /// Cancelled once the command's connection reads its end.
+    held: CancellationToken,
+    /// The tasks that watch the command's end and report the phases.
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Following {
+    /// Goes on with the command's connection at `descriptor`, reporting each phase `phases`
+    /// states from now on.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the descriptor is no Unix socket this runtime can take.
+    pub(crate) fn resume(
+        descriptor: OwnedFd,
+        phases: Option<tokio::sync::watch::Receiver<Option<(u64, proto::admin::Phase)>>>,
+    ) -> anyhow::Result<Self> {
+        let stream = std::os::unix::net::UnixStream::from(descriptor);
+        stream.set_nonblocking(true)?;
+        let (mut reader, writer) = UnixStream::from_std(stream)?.into_split();
+        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+        let held = CancellationToken::new();
+        let watched = held.clone();
+        let mut tasks = vec![tokio::spawn(async move {
+            let mut rest = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut rest).await;
+            watched.cancel();
+        })];
+        if let Some(mut phases) = phases {
+            let writer = Arc::clone(&writer);
+            tasks.push(tokio::spawn(async move {
+                let mut last = None;
+                while phases.changed().await.is_ok() {
+                    let phase = (*phases.borrow_and_update()).map(|(_, phase)| phase);
+                    if let Some(phase) = phase
+                        && last != Some(phase)
+                    {
+                        last = Some(phase);
+                        let report = Report::Phase {
+                            phase: phase_name(phase),
+                        };
+                        let _ = write(&mut *writer.lock().await, &report).await;
+                    }
+                }
+            }));
         }
+        Ok(Self {
+            writer,
+            held,
+            tasks,
+        })
+    }
+
+    /// What the command's end cancels.
+    pub(crate) fn held(&self) -> CancellationToken {
+        self.held.clone()
+    }
+
+    /// Reports how the change ended, and lets go of the connection.
+    pub(crate) async fn ended(self, ended: Result<Record, String>) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        let report = match ended {
+            Ok(record) => Report::Ended {
+                record: Some(Box::new(record)),
+                refused: None,
+            },
+            Err(refused) => Report::Ended {
+                record: None,
+                refused: Some(refused),
+            },
+        };
+        let _ = write(&mut *self.writer.lock().await, &report).await;
     }
 }

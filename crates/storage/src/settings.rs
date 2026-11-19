@@ -1,20 +1,18 @@
-//! How a deployment's Storage Server serves: the one settings document a server reads when it
+//! How a deployment's storage server serves: the one settings document a server reads when it
 //! starts, takes while it runs, and reports in its readiness record.
 //!
-//! A deployment states the settings of its Storage Servers ([`ServerSettings`], the deployment's
-//! `storage_config`, with the connector its `kv_cache_config.mooncake` states), and the daemon
-//! that starts the deployment's server on a node passes them as one document on the server's
-//! standard input (`storage-server serve --settings -`); an operator writes the same document to
-//! a file (`--settings PATH`). A running server reports the settings it serves with in its
-//! readiness record ([`Readiness`]).
+//! A deployment states the settings of its storage servers ([`ServerSettings`], the deployment's
+//! `storage_config`, with the connector its `kv_cache_config.mooncake` states), which the
+//! deployment's daemon on each node serves its storage server with. A running server reports the
+//! settings it serves with in its readiness record ([`Readiness`]).
 //!
 //! A change of the settings reaches the running server one of two ways, as
 //! [`Settings::restarts`] tells them apart. A setting the server reads each time it acts on it
 //! (a limit, a deadline, a pace, a wait) is taken by the running server at once
 //! (`Request::Configure`); a setting fixed when the server's processes start (its listener for
 //! other hosts, its Transfer Server's calibration and transports, its connector) or recorded in
-//! the buffer pools' trace from its image on needs a new server process, which a restart in place
-//! starts with the new settings (`Request::Restart`).
+//! the buffer pools' trace from its image on is taken across an exec of the state-holding
+//! process, whose next image goes on with the server under the new settings.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -23,11 +21,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::connector;
 
-/// A Storage Server's readiness record: its endpoints (`storage`, its socket; `peer`, its TCP
+/// A storage server's readiness record: its endpoints (`storage`, its socket; `peer`, its TCP
 /// endpoint for other hosts) and its settings.
 pub type Readiness = service::Readiness<Settings>;
 
-/// Everything a Storage Server serves with.
+/// Everything a storage server serves with.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -173,18 +171,19 @@ impl ServerSettings {
         Duration::from_millis(self.directory_period_ms.max(1))
     }
 
-    /// Whether a server serving with these settings needs a new process to serve with `next`;
-    /// otherwise the running server takes `next` at once (`Request::Configure`).
+    /// Whether a server serving with these settings takes `next` only across an exec of the
+    /// state-holding process; otherwise the running server takes `next` at once
+    /// (`Request::Configure`).
     ///
-    /// A new process is needed for what is fixed when the server's processes start: the
+    /// An exec is needed for what is fixed when the server's processes start: the
     /// listener other hosts reach it at (`tcp`), and its Transfer Server's calibration and NIXL
     /// transports, which the Transfer Server reads once when it starts. The buffer pools' trace
     /// (`buffer_pool_trace`) starts from each pool's image, which a pool states faithfully only
-    /// while no task of it is in flight, as at a restart in place; and while a trace records, the
-    /// deadlines of the pools' tasks (`transfer_deadline_s`, `put_deadline_s`) are part of each
-    /// pool's state, which the trace holds only from an image, so they change with a new process
-    /// too. The server's trace (`server_trace`) starts from the server's first state, which a
-    /// process states once, when it starts or takes a restart in place over. Every other setting
+    /// while no task of it is in flight, as at an exec; and while a trace records, the deadlines
+    /// of the pools' tasks (`transfer_deadline_s`, `put_deadline_s`) are part of each pool's
+    /// state, which the trace holds only from an image, so they change across an exec too. The
+    /// server's trace (`server_trace`) starts from the server's first state, which a server
+    /// states once, when it starts or goes on after an exec. Every other setting
     /// the server reads each time it acts on it: the host reserve at an
     /// admission, the deadlines at a task's start, the chunk and progress period at the Transfer
     /// Server's next chunk, the waits before a child starts again and the shoot-down's deadline

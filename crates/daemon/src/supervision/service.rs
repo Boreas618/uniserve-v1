@@ -21,11 +21,11 @@
 //! link, which commands reach by the engine number it states, an engine's
 //! request link, or a client of the socket.
 //!
-//! A hot restart of the daemon stops the thread between two rounds and
-//! hands everything it serves to the successor daemon: its listeners and
+//! An exec of the daemon's process stops the thread between two rounds and
+//! hands everything it serves to the next image: its listeners and
 //! connections as descriptors, with the bytes each received and has not
-//! taken, its pending stops, its processes and its claims
-//! ([`ServiceHandoff`]). The successor's thread goes on from there; no peer
+//! taken, its pending stops, its processes, its storage server and its claim
+//! ([`ServiceHandoff`]). The next image's thread goes on from there; no peer
 //! sees a connection close.
 
 use std::collections::HashMap;
@@ -55,7 +55,7 @@ use crate::supervision::supervisor::{Asker, Owner, ProcessesHandoff, Supervisor}
 /// handed the thread work.
 pub(crate) struct Stop {
     pub(crate) requested: Arc<AtomicBool>,
-    /// Set to stop for a hot restart: the thread hands what it serves over
+    /// Set to stop for an exec: the thread hands what it serves over
     /// instead of ending its processes.
     pub(crate) handoff: Arc<AtomicBool>,
     /// Fired by a stop, a command or request the daemon sends, and a preparation that ended.
@@ -242,9 +242,8 @@ impl Local {
                 }
             }
             Some(request::Kind::ConfigureStorage(configure)) => {
-                // The service waits while the server takes the settings: a restart in place
-                // hands the server over once nothing is in flight, and the engines' requests
-                // reach the server meanwhile, on their own connections.
+                // The service waits while the server takes the settings, which the engines'
+                // requests reach meanwhile on their own connections.
                 let configured = configure
                     .storage
                     .as_ref()
@@ -314,7 +313,7 @@ impl Local {
     /// while the service goes on serving the node's other requests and reporting its processes'
     /// exits.
     ///
-    /// A preparation in flight when the service hands over to a successor sends its reply to no
+    /// A preparation in flight when the service hands over to the next image sends its reply to no
     /// one: the leader's wait for it ends with the connection that asked.
     fn prepare(&self, asker: Asker, id: u64, prepare: process::PrepareModules) {
         let settings = self.supervisor.build_server().cloned();
@@ -375,9 +374,9 @@ pub(crate) struct Membership {
     pub(crate) connection: Connection,
     /// The requests forwarded to the member that it has not replied to, by asker and request id:
     /// a member that is lost replies to none of them, so the leader fails each with the node's
-    /// loss. A successor daemon starts with none, and a request forwarded before a hot restart
-    /// ends with its asker's connection when its node is lost: no preparation runs across a
-    /// restart, which waits for the update in flight to end.
+    /// loss. A daemon's next image starts with none, and a request forwarded before an exec
+    /// ends with its asker's connection when its node is lost: no preparation runs across an
+    /// exec, which waits for the update in flight to end.
     pub(crate) forwarded: Vec<(Asker, u64)>,
 }
 
@@ -619,7 +618,7 @@ fn report_exit(
 }
 
 /// The daemon's process table: the processes this node supervises, which
-/// `process` events report and which a successor daemon keeps.
+/// `process` events report and which a daemon's next image keeps.
 pub(crate) type ProcessTable = std::sync::Arc<std::sync::Mutex<Vec<proto::admin::ManagedProcess>>>;
 
 /// Publishes the node's live processes into `table`, keeping what the
@@ -690,7 +689,7 @@ pub(crate) struct Updater {
     /// The daemon's process table, which this service keeps current as processes start and end.
     pub(crate) processes: ProcessTable,
     /// The versions the service's connections agreed on, which this service keeps current as
-    /// connections greet and close: a hot restart's successor must speak each to go on with
+    /// connections greet and close: the daemon's next image must speak each to go on with
     /// them.
     pub(crate) spoken: SpokenTable,
 }
@@ -705,7 +704,7 @@ pub(crate) struct Greeting {
 }
 
 /// The versions a node's connections agreed on, which the service publishes every round: a hot
-/// restart's successor goes on with the connections it is handed only when it speaks each.
+/// exec's next image goes on with the connections it is handed only when it speaks each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Spoken {
     /// The engine interface's, on the connections of the process socket (the engines' links,
@@ -719,8 +718,8 @@ pub(crate) struct Spoken {
 pub(crate) type SpokenTable = std::sync::Arc<std::sync::Mutex<Spoken>>;
 
 /// Runs the leader's service until `stop`: engines connect on `listener`, `members` joined
-/// before, and other nodes may join at `joins`. Returns what it served when `stop` asks for a hot
-/// restart's handoff, and `None` once it stopped.
+/// before, and other nodes may join at `joins`. Returns what it served when `stop` asks for an
+/// exec's handoff, and `None` once it stopped.
 pub(crate) fn serve_leader(
     host: &str,
     local: Local,
@@ -1368,7 +1367,7 @@ struct PendingStop {
 }
 
 /// Runs a member's service until the leader's connection closes or `stop`.
-/// Returns what it served when `stop` asks for a hot restart's handoff, and
+/// Returns what it served when `stop` asks for an exec's handoff, and
 /// `None` once it stopped.
 pub(crate) fn serve_member(
     mut local: Local,
@@ -1459,7 +1458,7 @@ pub(crate) fn serve_member(
     }
 }
 
-/// What a daemon's service hands its successor in a hot restart: its state,
+/// What a daemon's service hands its next image across an exec: its state,
 /// beside the descriptors that travel with it in the order the fields name
 /// them.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -1495,15 +1494,22 @@ pub(crate) enum ServiceHandoff {
 
 impl ServiceHandoff {
     /// Has the resumed service start the node's processes at the deployment's Build Server with
-    /// `settings` (`Supervisor::with_build_server`) instead of the settings the predecessor
+    /// `settings` (`Supervisor::with_build_server`) instead of the settings the previous image
     /// served with.
     pub(crate) fn serve_build_server(&mut self, settings: build_server::command::Settings) {
         let (Self::Leader { local, .. } | Self::Member { local, .. }) = self;
         local.processes.build_server = Some(settings);
     }
 
+    /// The storage server's state the handoff carries, once the node started one: what the next
+    /// image checks it reads before it goes on with anything.
+    pub(crate) fn storage_state(&self) -> Option<&[u8]> {
+        let (Self::Leader { local, .. } | Self::Member { local, .. }) = self;
+        ClaimHolder::storage_state(&local.claims)
+    }
+
     /// The process id of the process this node supervises as launch generation `generation` of
-    /// `group`'s rank `rank`, when it supervises one: what a successor states of an engine it
+    /// `group`'s rank `rank`, when it supervises one: what the next image states of an engine it
     /// adopts.
     pub(crate) fn pid(&self, group: &str, rank: u32, generation: u64) -> Option<u32> {
         let (Self::Leader { local, .. } | Self::Member { local, .. }) = self;
@@ -1543,12 +1549,12 @@ impl ConnectionHandoff {
 }
 
 /// A connection of the process socket, its descriptor travelling apart: its identity and the role
-/// its hello gave it, which the successor keeps.
+/// its hello gave it, which the next image keeps.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PeerHandoff {
     id: u64,
     role: Role,
-    /// The version of the engine interface the connection agreed on, which the successor goes
+    /// The version of the engine interface the connection agreed on, which the next image goes
     /// on speaking on it.
     version: u32,
     connection: ConnectionHandoff,
@@ -1591,10 +1597,10 @@ impl LeaderService {
             links: _,
             stops,
             pending: _,
-            // A spawn in flight is the successor's to learn of: the updater it serves records the
-            // engines its predecessor's daemon adopted.
+            // A spawn in flight is the next image's to learn of: the updater it serves records the
+            // engines the previous image's daemon adopted.
             spawning: _,
-            // The updater's ends are the daemon's, not the service's: the successor makes its own
+            // The updater's ends are the daemon's, not the service's: the next image makes its own
             // when it resumes (`ProcessCommands`).
             updater: _,
         } = self;
@@ -1656,7 +1662,7 @@ impl LeaderService {
     }
 }
 
-/// Goes on with the service a predecessor handed over, with its descriptors in the handoff's
+/// Goes on with the service the previous image handed over, with its descriptors in the handoff's
 /// order, until `stop`: on the leader with the updater's ends `updater`.
 pub(crate) fn resume(
     host: String,

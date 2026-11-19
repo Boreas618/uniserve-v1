@@ -75,24 +75,24 @@ pub(crate) enum Command {
     BuildServer(Box<build_server::command::Args>),
 }
 
-/// `uniserve serve`'s arguments: the package's address, and the descriptors a caller or a
-/// predecessor passes, which are no option of the configuration.
+/// `uniserve serve`'s arguments: the package's address, and the descriptors a caller or the
+/// daemon's previous image passes, which are no option of the configuration.
 #[derive(Debug, Args)]
 pub(crate) struct ServeArgs {
     /// The package: a local directory or a git address (`https://`, `ssh://`, `git@`,
     /// `file://`, with `#<reference>` for a branch, tag or commit). Its name is the
     /// deployment's, which names its persistent state on every node.
-    #[arg(value_name = "ADDRESS", required_unless_present = "predecessor")]
+    #[arg(value_name = "ADDRESS", required_unless_present = "exec")]
     pub address: Option<String>,
     /// The inherited descriptor the daemon writes its readiness record to (one JSON line per
     /// state): once its listeners are bound (`listening`, with their endpoints) and once it
     /// serves (`serving`).
     #[arg(long, hide = true, value_name = "FD")]
     pub ready_fd: Option<i32>,
-    /// The descriptor of the handoff socket to the daemon this one succeeds, whose deployment
-    /// it takes over, as a daemon restart starts its successor (`daemon::restart`).
-    #[arg(long, hide = true, value_name = "FD")]
-    pub predecessor: Option<i32>,
+    /// The descriptor of the handoff the daemon's previous image wrote before it executed this
+    /// one, whose deployment this image goes on with (`daemon::exec`).
+    #[arg(long = daemon::exec::OPTION, hide = true, value_name = "FD")]
+    pub exec: Option<i32>,
 }
 
 #[cfg(test)]

@@ -54,7 +54,7 @@ impl ChatParser {
     }
 
     /// The parser a handed-over response's `state` states, restored in an instance of
-    /// `binding`, the family the successor binds the request's checkpoint to.
+    /// `binding`, the family the next image binds the request's checkpoint to.
     ///
     /// # Errors
     ///

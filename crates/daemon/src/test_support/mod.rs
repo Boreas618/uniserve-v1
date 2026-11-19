@@ -1,8 +1,7 @@
 //! Fixtures shared by the crate's tests, one each: the byte tokenizer, in-storage tokenizer
 //! loading, the engine over fakes below its schedulers, an engine a test plays itself, the video
-//! service, the server's router, the connection requests are served over, the records a build of
-//! the engine interface's oldest version writes ([`oldest`]), and a deployment's Build Server as
-//! a daemon finds it serving ([`build_server`]).
+//! service, the server's router, the connection requests are served over, and a deployment's Build
+//! Server as a daemon finds it serving ([`build_server`]).
 //!
 //! Requests travel over an HTTP/1.1 connection the daemon's own connection code serves
 //! (`http::conn`) into the server's router (`http::router`) and a real `Leader`, whose client
@@ -43,7 +42,6 @@ use crate::engine::client::{EngineClient, EngineInfo, EngineState};
 use crate::leader::Leader;
 
 pub(crate) mod build_server;
-pub(crate) mod oldest;
 
 /// Served model name the test engines serve under.
 pub(crate) const SERVED_MODEL: &str = "sim-model";
@@ -490,12 +488,14 @@ pub(crate) async fn exchange(router: &Router, mut request: Request<Body>) -> Rec
     let served = crate::http::conn::Server {
         app: router.clone(),
         limits: crate::http::conn::Limits::of(&ServerConfig::default()),
-        admitting: crate::http::handoff::Admissions::default(),
+        handoff: crate::http::handoff::Handoff::new(),
     };
+    let state = served.handoff.connection();
     tokio::spawn(crate::http::conn::serve_connection(
         tokio_util::either::Either::Right(server),
         served,
         CancellationToken::new(),
+        state,
     ));
 
     let (mut sender, connection) =
@@ -964,4 +964,12 @@ pub(crate) fn test_updater() -> Arc<crate::updates::Updater> {
         recorder(),
     );
     Arc::new(crate::updates::Updater::new(epochs, processes))
+}
+
+/// A deployment name no other test of this process uses, for the command's socket a test's node
+/// binds in the user's runtime directory, where tests that run at once would otherwise meet.
+pub(crate) fn unique_deployment() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("sim-{}-{next}", std::process::id())
 }

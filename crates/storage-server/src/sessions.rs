@@ -234,9 +234,9 @@ impl Running {
     }
 }
 
-/// What the sessions are as a restart in place hands them over: the
+/// What the sessions are as an exec of the process passes them on: the
 /// pools' image in this build's newest format ([`crate::buffer_pool::FORMATS`],
-/// which the successor agreed to read before the takeover), the number of
+/// which the next image checks before it reads the state), the number of
 /// queue pairs, whose descriptors travel apart, and what the main loop keeps,
 /// with the version of the runtime interface each session agreed on. No task
 /// runs then.

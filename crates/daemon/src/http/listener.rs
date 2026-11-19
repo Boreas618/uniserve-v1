@@ -13,12 +13,11 @@
 //! [`service::host::own`]): binding takes the lock, replaces a socket file an
 //! owner that is gone left, and refuses a path another daemon owns; dropping
 //! the listener (at shutdown) removes the file. The admin sockets are taken
-//! over by rename ([`Listener::bind_over`]), which a hot restart's successor
-//! relies on while its predecessor still serves its own admin requests.
+//! over by rename ([`Listener::bind_over`]).
 //!
-//! A hot restart hands the listening socket to the successor daemon
-//! ([`Listener::hand_over`]), with the lock of a Unix socket, which the
-//! successor accepts on and owns from then on ([`Listener::resume`]).
+//! An exec of the daemon's process keeps each listening socket for the next
+//! image ([`Listener::hand_over`]), with the lock of a Unix socket, which the
+//! next image accepts on and owns from then on ([`Listener::resume`]).
 
 use std::io::{ErrorKind, Result};
 use std::os::fd::{AsFd as _, OwnedFd};
@@ -38,8 +37,7 @@ pub(crate) enum Listener {
     Tcp(TcpListener),
     Unix {
         listener: UnixListener,
-        /// What makes this process the owner of the socket's file; `None`
-        /// once a successor owns it.
+        /// What makes this process the owner of the socket's file.
         owner: Option<Owner>,
     },
 }
@@ -65,22 +63,25 @@ impl std::fmt::Debug for LockedSocket {
     }
 }
 
-/// What a successor daemon needs of a listener in a handoff besides its
-/// descriptors: whether it is a Unix socket, and that socket's path, which the
-/// successor owns from then on through the lock that travels after the
-/// socket.
+/// What the next image needs of a listener besides its descriptors: whether it
+/// is a Unix socket, that socket's path, and how the image owns its file: through
+/// the lock that travels after the socket, or by the rename it bound it with.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ListenerHandoff {
     /// The Unix socket's path; `None` for a TCP listener.
     unix: Option<PathBuf>,
+    /// Whether the socket's file is owned by the rename that bound it
+    /// ([`Listener::bind_over`]) rather than through its lock.
+    #[serde(default)]
+    renamed: bool,
 }
 
 /// The filesystem entry of a Unix-domain socket this process renamed onto its
 /// path, removed when dropped.
 ///
 /// The entry is identified by device and inode, so removal is skipped when the
-/// path no longer names the bound socket: a hot restart's successor renamed its
-/// own socket onto it.
+/// path no longer names the bound socket: another process renamed its own
+/// socket onto it.
 #[derive(Debug)]
 pub(crate) struct SocketFile {
     path: PathBuf,
@@ -155,12 +156,10 @@ impl Listener {
     /// path and renamed onto it, so the path always names a listening socket.
     ///
     /// The admin listeners bind so: their access is the socket file's
-    /// permissions, which are set before the path names the socket, and a hot
-    /// restart's successor takes them over while its predecessor finishes the
-    /// requests it accepted on its own, now unnamed, socket. The predecessor's
-    /// drop leaves the file alone, because the path no longer names the
-    /// socket it bound. The path's directory exists: the daemon's instance
-    /// directory, or the one the operator stated.
+    /// permissions, which are set before the path names the socket. A drop
+    /// leaves the file alone once the path no longer names the socket it
+    /// bound. The path's directory exists: the daemon's instance directory, or
+    /// the one the operator stated.
     pub(crate) fn bind_over(path: &Path, mode: u32) -> Result<Self> {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -187,18 +186,21 @@ impl Listener {
         })
     }
 
-    /// The listening socket and what the successor of a hot restart needs
-    /// beside it ([`Listener::resume`]): the socket's descriptor, then a Unix
-    /// socket's lock. The successor owns the socket's file from then on.
+    /// Duplicates of the listening socket and what the next image needs beside
+    /// it ([`Listener::resume`]): the socket's descriptor, then a Unix socket's
+    /// lock. The listener goes on serving here until the exec.
     ///
     /// # Errors
     ///
-    /// Fails when the socket cannot be duplicated, and for a socket taken over
-    /// by rename ([`Listener::bind_over`]), which a successor binds anew.
+    /// Fails when the socket or its lock cannot be duplicated, or a Unix socket
+    /// has no path.
     pub(crate) fn hand_over(&mut self) -> Result<(ListenerHandoff, Vec<OwnedFd>)> {
         match self {
             Self::Tcp(listener) => Ok((
-                ListenerHandoff { unix: None },
+                ListenerHandoff {
+                    unix: None,
+                    renamed: false,
+                },
                 vec![listener.as_fd().try_clone_to_owned()?],
             )),
             Self::Unix { listener, owner } => {
@@ -209,22 +211,26 @@ impl Listener {
                     .ok_or_else(|| {
                         std::io::Error::new(ErrorKind::InvalidInput, "an unnamed Unix socket")
                     })?;
-                if !matches!(owner, Some(Owner::Lock(_))) {
-                    return Err(std::io::Error::new(
-                        ErrorKind::InvalidInput,
-                        format!("{} is not owned through its lock", path.display()),
-                    ));
-                }
                 let mut descriptors = vec![listener.as_fd().try_clone_to_owned()?];
-                if let Some(Owner::Lock(LockedSocket(lock))) = owner.take() {
-                    descriptors.push(lock.hand_over());
-                }
-                Ok((ListenerHandoff { unix: Some(path) }, descriptors))
+                let renamed = match owner {
+                    Some(Owner::Lock(LockedSocket(lock))) => {
+                        descriptors.push(lock.duplicate()?);
+                        false
+                    }
+                    Some(Owner::Renamed { .. }) | None => true,
+                };
+                Ok((
+                    ListenerHandoff {
+                        unix: Some(path),
+                        renamed,
+                    },
+                    descriptors,
+                ))
             }
         }
     }
 
-    /// Accepts on a listening socket a daemon this one replaced handed over,
+    /// Accepts on a listening socket the process's previous image handed over,
     /// taking its descriptors from `next` in [`Listener::hand_over`]'s order.
     pub(crate) fn resume(
         handoff: ListenerHandoff,
@@ -232,6 +238,21 @@ impl Listener {
     ) -> anyhow::Result<Self> {
         let socket = next()?;
         match handoff.unix {
+            Some(path) if handoff.renamed => {
+                let listener = std::os::unix::net::UnixListener::from(socket);
+                listener.set_nonblocking(true)?;
+                let metadata = std::fs::symlink_metadata(&path)?;
+                Ok(Self::Unix {
+                    listener: UnixListener::from_std(listener)?,
+                    owner: Some(Owner::Renamed {
+                        _file: SocketFile {
+                            path,
+                            device: metadata.dev(),
+                            inode: metadata.ino(),
+                        },
+                    }),
+                })
+            }
             Some(path) => {
                 let listener = std::os::unix::net::UnixListener::from(socket);
                 listener.set_nonblocking(true)?;
@@ -373,22 +394,21 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"not a socket");
     }
 
-    /// A handed-over Unix listener keeps its ownership in the successor: the
-    /// path stays refused to others, and the successor's drop removes it.
+    /// A handed-over Unix listener keeps its ownership in the next image: the
+    /// path stays refused to others, and the next image's drop removes it. The
+    /// image that handed it over is replaced by the exec and drops nothing.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_handed_over_socket_stays_owned_by_the_successor() {
+    async fn a_handed_over_socket_stays_owned_by_the_next_image() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("uniserve.sock");
-        let mut predecessor = Listener::bind(&uds(&path)).await.unwrap();
+        let mut previous = Listener::bind(&uds(&path)).await.unwrap();
 
-        let (handoff, descriptors) = predecessor.hand_over().unwrap();
-        drop(predecessor);
-        assert!(
-            path.exists(),
-            "the predecessor leaves the file to its successor"
-        );
+        let (handoff, descriptors) = previous.hand_over().unwrap();
+        // The exec replaces the image that handed the listener over, which runs no drop.
+        let _previous = std::mem::ManuallyDrop::new(previous);
+        assert!(path.exists(), "the file stays for the next image");
         let mut descriptors = descriptors.into_iter();
-        let successor = Listener::resume(handoff, &mut || {
+        let next = Listener::resume(handoff, &mut || {
             descriptors
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("a descriptor"))
@@ -396,11 +416,11 @@ mod tests {
         .unwrap();
         assert!(
             Listener::bind(&uds(&path)).await.is_err(),
-            "the successor owns the path"
+            "the next image owns the path"
         );
         std::os::unix::net::UnixStream::connect(&path).unwrap();
 
-        drop(successor);
-        assert!(!path.exists(), "the successor removes the file it owns");
+        drop(next);
+        assert!(!path.exists(), "the next image removes the file it owns");
     }
 }

@@ -227,8 +227,8 @@ impl Revisions {
     }
 
     /// Records every revision that never got a result as abandoned: it was converging when its
-    /// leader ended, and a leader that starts again converges no revision yet. A hot restart's
-    /// successor, which goes on with the change its predecessor began, abandons nothing.
+    /// leader ended, and a leader that starts again converges no revision yet. An exec's
+    /// next image, which goes on with the change the previous image began, abandons nothing.
     ///
     /// # Errors
     ///

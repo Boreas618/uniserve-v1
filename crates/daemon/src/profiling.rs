@@ -448,7 +448,7 @@ pub(crate) async fn end(
 }
 
 /// End the running session, if any, because its epoch stops executing:
-/// before a successor's promotion parks it, or as a trial rolls back.
+/// before the next image's promotion parks it, or as a trial rolls back.
 pub(crate) async fn end_for_epoch(
     replica: &crate::leader::Replica,
     client: Option<&EngineClient>,

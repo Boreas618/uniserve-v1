@@ -47,8 +47,8 @@ const BUILD_SERVER_STOP: std::time::Duration = std::time::Duration::from_secs(30
 /// Held by this process while it makes sure its deployment's Build Server serves
 /// ([`ensure_build_server`]): the check reads the server's record and may stop the server and
 /// start another, and two of them interleaved could stop the server the other one just started.
-/// The service thread's spawns, the node's programs and module preparations and a hot restart's
-/// successor all make sure of it, each with the settings of the daemon that serves the node.
+/// The service thread's spawns, the node's programs and module preparations and an exec's
+/// next all make sure of it, each with the settings of the daemon that serves the node.
 static ENSURING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Makes sure the Build Server of `deployment` serves on this node with `settings`, and returns
@@ -63,7 +63,7 @@ static ENSURING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 ///
 /// `settings` are those of the daemon that serves the node: its options' `build_config`. A
 /// package's `build_config` becomes them only once a daemon serves with it, at its start or
-/// once a hot restart's handover committed, so a change that has not converged replaces no
+/// once an exec's handover committed, so a change that has not converged replaces no
 /// server.
 ///
 /// # Errors
@@ -150,8 +150,8 @@ enum Exits<'a> {
     /// the exit ends the wait, and so does its close, with which the daemon's service ends the
     /// processes the connection asked for.
     Owned(&'a mut Connection),
-    /// A control connection a predecessor handed over: its report of the exit ends the wait.
-    /// Its close is the predecessor's, whose accepted side was not handed over, and says
+    /// A control connection the previous image handed over: its report of the exit ends the wait.
+    /// Its close is the previous image's, whose accepted side was not handed over, and says
     /// nothing of the engine.
     Handed(&'a mut Connection),
 }
@@ -186,6 +186,49 @@ impl EngineControl {
         };
         let requests = Listener::bind(&endpoint)
             .with_context(|| format!("binding the request socket {endpoint}"))?;
+        Self::on(requests, processes, host, deployment, build_server)
+    }
+
+    /// Goes on with the request socket the process's previous image handed over, its listening
+    /// `descriptor` at `address`, for engines as [`EngineControl::new`] states them: the engines
+    /// the previous image told to dial again find it listening.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the address or the process socket does not read, or the socket cannot be
+    /// taken.
+    pub fn resume(
+        descriptor: std::os::fd::OwnedFd,
+        address: &str,
+        processes: String,
+        host: String,
+        deployment: String,
+        build_server: PathBuf,
+    ) -> anyhow::Result<Self> {
+        let endpoint: service::Endpoint = address.parse()?;
+        let requests = Listener::resume(descriptor, &endpoint)
+            .with_context(|| format!("going on with the request socket {endpoint}"))?;
+        Self::on(requests, processes.parse()?, host, deployment, build_server)
+    }
+
+    /// A duplicate of the request socket's listening descriptor, which an exec keeps for the
+    /// next image ([`EngineControl::resume`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the descriptor cannot be duplicated.
+    pub(crate) fn duplicate_requests(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+        self.requests.duplicate()
+    }
+
+    /// The control over the request socket `requests`.
+    fn on(
+        requests: Listener,
+        processes: service::Endpoint,
+        host: String,
+        deployment: String,
+        build_server: PathBuf,
+    ) -> anyhow::Result<Self> {
         let request_address = requests.endpoint().to_string();
         let (closing, closed) = Cancel::new().context("creating the request socket's close")?;
         Ok(Self {
@@ -204,7 +247,7 @@ impl EngineControl {
 
     /// Takes no engine's connection any more: every wait for a dial in progress fails, and so
     /// does every later one, at once. The daemon closes its request socket when its deployment
-    /// ends, handed over to a successor or stopped: what any such wait served is gone, and one
+    /// ends, handed over to the next image or stopped: what any such wait served is gone, and one
     /// left waiting would hold its blocking thread, and so the daemon's exit, for good. The
     /// socket itself closes, and its file goes, with the last owner of this control. Repeated
     /// calls are harmless.
@@ -264,7 +307,7 @@ impl EngineControl {
     /// Starts the deployment of `args` as one engine per host of its worker group, numbered
     /// `numbers` in [`world_hosts`]'s order (the scheduler node's first), and returns the scheduler
     /// node's client, which holds the peers'. Each process reports that it serves, or that it
-    /// stands by when `args` names a predecessor.
+    /// stands by when `args` names the previous image.
     ///
     /// # Errors
     ///
@@ -435,8 +478,8 @@ impl EngineControl {
         &self.request_address
     }
 
-    /// The launch number [`Self::launch_number`] hands out next, which a restart in place hands to
-    /// the successor ([`Self::adopt`]) and which numbers a deployment's first epoch.
+    /// The launch number [`Self::launch_number`] hands out next, which an exec hands to the next
+    /// image ([`Self::adopt`]) and which numbers a deployment's first epoch.
     pub fn next_engine(&self) -> u64 {
         self.next_engine.load(Ordering::Relaxed)
     }
@@ -512,7 +555,7 @@ impl EngineControl {
     /// Fails when the engine's process exits or its request link closes before it states its
     /// state, when `abandoned` is cancelled or the request socket closes ([`Self::close`])
     /// before it dialled, when it speaks no version of the engine interface this daemon speaks
-    /// (an engine attaching to a successor of another build offers the one version it speaks),
+    /// (an engine attaching to the next image of another build offers the one version it speaks),
     /// is another engine, or reports anything but ready.
     pub fn adopt(
         &self,
@@ -720,8 +763,8 @@ impl EngineControl {
 
     /// Has every node's daemon have the deployment's Storage Server there serve with
     /// `settings` (`Request::ConfigureStorage`), and returns once each node's server serves
-    /// with them: a running server takes the settings it reads when it acts at once, and is
-    /// restarted in place with them otherwise.
+    /// with them: a running server takes the settings it reads when it acts at once, and the
+    /// others across its daemon's next exec.
     ///
     /// # Errors
     ///
@@ -1067,7 +1110,7 @@ impl EngineControl {
                     Ok(true) => {}
                     // The handover's own connection, whose accepted side was not handed over:
                     // this end reads closed at the first look. Which peer ended is the whole
-                    // content of the failure, and this one is the predecessor - the engine may
+                    // content of the failure, and this one is the previous image - the engine may
                     // be serving perfectly well, and the dial below is what says so.
                     Ok(false) => {
                         tracing::info!(
@@ -1127,7 +1170,7 @@ impl EngineControl {
             let hello: wire::Hello = reader
                 .recv_next()
                 .context("the engine closed its request link before its hello")?;
-            // Whose dial this is: a successor waits for one engine's front, and a connection it
+            // Whose dial this is: the next image waits for one engine's front, and a connection it
             // cannot use is otherwise indistinguishable from one that never arrived — the
             // difference between an engine that dialled the wrong daemon and one that never
             // dialled at all.
@@ -1309,7 +1352,7 @@ fn await_started(
                             tracing::info!(
                                 engine,
                                 host,
-                                "the engine parked beside its predecessor"
+                                "the engine parked beside the previous image"
                             );
                             EngineState::Parked
                         } else {
@@ -2484,15 +2527,15 @@ mod tests {
     }
 
     /// A handoff's control connection whose accepted side is gone closed with the
-    /// predecessor's service, and that is the predecessor leaving, not an engine exit:
-    /// the successor waits for the engine's own dial instead of refusing the adoption.
+    /// previous's service, and that is the previous image leaving, not an engine exit:
+    /// the next image waits for the engine's own dial instead of refusing the adoption.
     #[test]
     fn a_closed_control_connection_is_not_an_engine_exit() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("processes.sock");
         let endpoint = service::Endpoint::unix(&path);
         let listener = Listener::bind(&endpoint).unwrap();
-        // The predecessor's client end, whose accepted side closed with its service.
+        // The previous image's client end, whose accepted side closed with its service.
         let mut control = Connection::connect(&endpoint).unwrap();
         drop(listener.try_accept().expect("the accepted connection"));
         drop(listener);

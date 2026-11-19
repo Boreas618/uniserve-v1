@@ -1,9 +1,10 @@
-//! The daemon: the persistent process of one node of a deployment
-//! (`uniserve serve`).
+//! The daemon: the state-holding process of one node of a deployment
+//! (`uniserve serve`, `specs/design.md` §11).
 //!
 //! Every node runs one daemon; the leader is the node the deployment is
-//! started on (node rank 0). Every daemon supervises the processes of its
-//! node and holds its node's claim at the Storage Server (`supervision`).
+//! started on (node rank 0). Every daemon supervises the engine process of its
+//! node, serves the node's storage on a thread of its own and holds the
+//! deployment's claim there (`supervision`).
 //! The leader also serves the deployment's model through its API server.
 //! Its modules are layered, each using only those below it, but for the
 //! route handlers of `api::openai`, which reach the served model through
@@ -27,8 +28,8 @@
 //! - `origins`: where the modules each replica runs come from (`uniserve_replica_module`);
 //! - `programs`: the policy package's control and routing programs, which the leader runs in
 //!   the program host, and the KV program it hands the Storage Servers;
-//! - `restart`: the hot restart that hands a deployment to a successor
-//!   daemon;
+//! - `exec`: the daemon executes its next image in place, keeping its process id and
+//!   every connection, record and block;
 //! - `sidecar`: the deployment's registration in Dynamo, whose frontends and planner reach
 //!   its replicas as workers.
 
@@ -37,6 +38,7 @@ pub mod config;
 pub(crate) mod directory;
 pub mod engine;
 pub mod epoch;
+pub mod exec;
 pub mod experts;
 pub mod http;
 mod interference;
@@ -48,7 +50,6 @@ pub(crate) mod origins;
 pub mod package;
 pub mod profiling;
 pub(crate) mod programs;
-pub mod restart;
 pub(crate) mod sidecar;
 pub mod standby;
 pub(crate) mod status;

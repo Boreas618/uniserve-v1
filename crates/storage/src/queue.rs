@@ -145,7 +145,7 @@ bitflags::bitflags! {
 pub struct Signals([u64; KINDS]);
 
 /// The descriptors one queue pair travels as, between the buffer pool and an
-/// engine and from a Storage Server to its successor: its shared memory, the
+/// engine and across an exec of the process that serves the buffer pool: its shared memory, the
 /// doorbell the buffer pool's end waits on, and the doorbell the engine's end
 /// waits on. Each end holds all three: it waits on its own doorbell and rings
 /// the other's.
@@ -271,8 +271,8 @@ impl QueuePair {
     }
 
     /// Maps an existing queue pair as the engine's end (`engine`) or as the
-    /// buffer pool's, which a Storage Server restarted in place does with the
-    /// queue pairs it receives. The end continues from the indices the
+    /// buffer pool's, which the storage server does with the queue pairs it
+    /// goes on with after an exec. The end continues from the indices the
     /// previous holder of that end published, and waits on no doorbell until
     /// it declares so.
     pub fn open(descriptors: QueueDescriptors, engine: bool) -> Result<Self> {

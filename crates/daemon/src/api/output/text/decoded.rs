@@ -92,7 +92,7 @@ pub enum DecodedTextEvent {
 /// One generation stream's decoding state, advanced one engine event at a
 /// time.
 ///
-/// The stream keeps everything a successor process needs to go on with it
+/// The stream keeps everything the next image process needs to go on with it
 /// (`decode` and `resume`, design §7.5.1): the incremental decoder's window and
 /// published text, the stop strings not matched yet, the prompt metadata, and
 /// the token awaiting its logprobs.
@@ -472,7 +472,7 @@ impl DecodeStream {
         Ok(false)
     }
 
-    /// The decoder's state, for a successor process (design §7.5.1).
+    /// The decoder's state, for the next image process (design §7.5.1).
     pub fn state(&self) -> proto::handoff::Decode {
         use proto::handoff;
         handoff::Decode {

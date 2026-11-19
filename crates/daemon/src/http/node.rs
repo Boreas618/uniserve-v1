@@ -1,6 +1,6 @@
 //! The node: what one daemon process serves on its listeners, through one path whether it
-//! serves the deployment of the package it started with or a deployment a hot restart's
-//! predecessor handed it.
+//! serves the deployment of the package it started with or a deployment the process's previous
+//! image handed it across an exec (`crate::exec`).
 //!
 //! The node binds its listeners when it starts ([`super::serve`]): the client API's address and
 //! the admin API's Unix socket in its instance directory. It serves them for its whole life,
@@ -21,14 +21,12 @@
 //! owns the gauges its leader samples.
 //!
 //! A deployment, however it came up, is served the same way ([`Node::serve`]): its routes, its
-//! readiness, its restarts, and its end at the node's stop signal, which drains its requests
-//! within the shutdown budget, shuts its engines down, stops its daemon and, when its package
-//! states `retire`, releases its storage at the host's Storage Server; or, once a successor
-//! serves it, detaches. The node ends with its deployment.
+//! readiness, its execs, and its end at the node's stop signal, which drains its requests within
+//! the shutdown budget, shuts its engines down and stops its daemon, whose storage server
+//! releases the deployment's storage with it. The node ends with its deployment.
 
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -47,7 +45,7 @@ use tracing::{info, warn};
 
 use super::handoff::Handoff;
 use super::listener::{Listener, ListenerHandoff};
-use super::{Ready, middleware, retire_deployment, router, video_body_limit};
+use super::{Ready, middleware, router, video_body_limit};
 use crate::api::openai::ApiError;
 use crate::api::openai::video_jobs::VideoJobs;
 use crate::config::{Config, ServerConfig, Stated};
@@ -57,7 +55,6 @@ use crate::observation::{Format, Kind};
 use crate::package::Package;
 use crate::package::revision::{KEPT, Outcome, Record, Revisions};
 use crate::programs::{Current, Output, Programs, States};
-use crate::restart::Restarter;
 use crate::status::{self, NodeState};
 use crate::supervision::{Daemon, Starting};
 use crate::updates::change::Applied;
@@ -91,31 +88,48 @@ struct Routes {
     client: Router,
     leader: Arc<Leader>,
     jobs: Arc<VideoJobs>,
-    restarter: Arc<Restarter>,
+    /// The daemon's service, which an exec hands over.
+    daemon: Arc<Mutex<Option<Daemon>>>,
+    stated: Stated,
     /// The policy package's programs the leader runs.
     programs: Arc<Programs>,
 }
 
 /// A deployment brought up and not yet served: what [`Node::serve`] serves, whether the node's
-/// own start made it ([`Node::start`]) or a hot restart's successor adopted it.
+/// own start made it ([`Node::start`]) or the process's previous image handed it over.
 pub(crate) struct Brought {
     /// The deployment's configuration and the paths it stated.
     pub(crate) config: Config,
     pub(crate) stated: Stated,
     pub(crate) leader: Arc<Leader>,
     pub(crate) jobs: Arc<VideoJobs>,
-    /// The responses a hot restart's predecessor handed over, which the deployment goes on
-    /// with; none for a deployment the node brought up.
-    pub(crate) adopted: Vec<crate::restart::streams::Adopted>,
+    /// The responses the previous image handed over, which the deployment goes on with; none
+    /// for a deployment the node brought up.
+    pub(crate) adopted: Vec<crate::exec::streams::Adopted>,
+    /// The connections the previous image handed over between two requests: each socket and
+    /// the request bytes it read ahead.
+    pub(crate) idle: Vec<(OwnedFd, Vec<u8>)>,
     /// The deployment's daemon service; `None` for a deployment served without one (the tests'
     /// in-process engines).
     pub(crate) daemon: Option<Daemon>,
     /// The deployment's end: the node's stop.
     pub(crate) token: CancellationToken,
-    /// The revision a hot restart's predecessor converged to when it handed the deployment
-    /// over for the daemon's own options, and whether its writer forced it: this daemon
-    /// converges the rest of it.
-    pub(crate) then: Option<crate::restart::Then>,
+    /// The change the exec that handed the deployment over serves, which this image ends.
+    pub(crate) then: Option<Then>,
+}
+
+/// The change an exec serves, as the image that goes on after it ends it.
+pub(crate) struct Then {
+    /// Its revision, and whether its writer forced it.
+    pub(crate) then: crate::exec::Then,
+    /// Why the image the exec executed refused the handoff, which this image, the one before it,
+    /// went on after: the change ends rolled back.
+    pub(crate) refused: Option<String>,
+    /// The connection of the command that submitted the change, which follows it to its end.
+    pub(crate) commanded: Option<OwnedFd>,
+    /// The image the process ran before the exec, which a rollback of the change executes
+    /// again.
+    pub(crate) previous: Option<OwnedFd>,
 }
 
 /// What a node serves first.
@@ -127,7 +141,7 @@ pub(crate) enum First {
         package: Box<Package>,
         join: Option<(::service::Listener, ::service::Endpoint)>,
     },
-    /// A deployment already brought up: a hot restart's successor's adoption.
+    /// A deployment the process's previous image handed over.
     Serving(Box<Brought>),
 }
 
@@ -148,14 +162,6 @@ pub(crate) struct Start {
     pub(crate) shutdown: CancellationToken,
 }
 
-/// How a node ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Ended {
-    /// Whether a hot restart's successor took the node over: its instance directory and the
-    /// deployment's engines, service and storage are the successor's now.
-    pub(crate) handed_over: bool,
-}
-
 /// The node's state.
 pub(crate) struct Node {
     server: ServerConfig,
@@ -164,16 +170,14 @@ pub(crate) struct Node {
     recorder: Recorder,
     instance: PathBuf,
     ready: Mutex<Ready>,
-    /// The responses in flight a hot restart pauses and hands over, and the gate that admits
-    /// requests until it does: the node's, since a restart hands the whole node over.
+    /// The connections and responses in flight an exec pauses and hands over, and the gate that
+    /// admits requests until it does: the node's, since an exec hands the whole node over.
     handoff: Arc<Handoff>,
-    /// The client listener's descriptors and what a successor needs of them, which each
-    /// deployment's restarter hands over; `None` once the node stopped accepting, so that no
-    /// descriptor keeps the listener open past the node's end, however long anything else
-    /// holds the node.
-    listener: Mutex<Option<(ListenerHandoff, Vec<OwnedFd>)>>,
-    /// Cancelled once a hot restart's successor serves, or the node ends: the node stops
-    /// accepting connections.
+    /// The descriptors of the client listener, the admin socket and the command's socket, and
+    /// what the next image needs of them, which an exec hands over; `None` once the node stopped
+    /// accepting, so that no descriptor keeps a listener open past the node's end.
+    listeners: Mutex<Option<[HandedListener; 3]>>,
+    /// Cancelled once the node ends: the node stops accepting connections.
     accepting: CancellationToken,
     /// Cancelled when the node ends.
     shutdown: CancellationToken,
@@ -209,6 +213,9 @@ impl Refused {
     }
 }
 
+/// A listener's duplicate descriptors and what the next image of an exec needs of them.
+type HandedListener = (ListenerHandoff, Vec<OwnedFd>);
+
 /// What a run of `uniserve serve` submits beside its package: the trial lasts while its command
 /// lives, and the `uniserve` executable it runs, which is the slow path when it is not the
 /// daemon's own.
@@ -217,6 +224,12 @@ pub(crate) struct Submission {
     pub(crate) held: CancellationToken,
     /// The command's own executable.
     pub(crate) image: Option<PathBuf>,
+    /// A descriptor of the command's connection, which an exec the change takes hands to the
+    /// next image, which follows the change to its end on it.
+    pub(crate) connection: Option<OwnedFd>,
+    /// Whether the exec the change takes happened already: the image after it converges the
+    /// rest, and its storage servers serve the target's settings since.
+    pub(crate) executed: bool,
 }
 
 impl Submission {
@@ -241,24 +254,25 @@ impl IntoResponse for Refused {
     }
 }
 
-/// Runs a node started with `start` on `listener` and `admin`, serving `first`, until it ends:
-/// at its stop signal, with its deployment, or once a hot restart's successor serves it.
+/// Runs a node started with `start` on `listener`, `admin` and `command`, serving `first`,
+/// until it ends: at its stop signal, or with its deployment. An exec of the process does not
+/// end it: the next image goes on with the node.
 ///
 /// At a stop, the node stops accepting connections, its deployment drains its requests within
 /// the shutdown budget (`server_config.shutdown_timeout`) and comes down, and the node waits for
-/// its connections for what is left of the budget. Once a successor serves, the node finishes
-/// the requests and video jobs it took, however long they take, and its deployment detaches.
+/// its connections for what is left of the budget.
 ///
 /// # Errors
 ///
-/// Fails when the listener cannot be duplicated for a hot restart, the deployment fails to come
-/// up or to come down, or the HTTP server fails.
+/// Fails when a listener cannot be duplicated for an exec, the deployment fails to come up or
+/// to come down, or the HTTP server fails.
 pub(crate) async fn run(
     start: Start,
     mut listener: Listener,
-    admin: super::admin::Listener,
+    mut admin: super::admin::Listener,
+    mut command: super::command::Listener,
     first: First,
-) -> Result<Ended> {
+) -> Result<()> {
     let Start {
         options,
         deployment,
@@ -268,6 +282,17 @@ pub(crate) async fn run(
         ready,
         shutdown,
     } = start;
+    let listeners = [
+        listener
+            .hand_over()
+            .context("duplicating the client listener")?,
+        admin
+            .hand_over()
+            .context("duplicating the admin socket")?,
+        command
+            .hand_over()
+            .context("duplicating the command's socket")?,
+    ];
     let node = Arc::new(Node {
         server: options.server_config.clone(),
         deployment,
@@ -276,11 +301,7 @@ pub(crate) async fn run(
         instance: instance.path().to_owned(),
         ready: Mutex::new(ready),
         handoff: Arc::new(Handoff::new()),
-        listener: Mutex::new(Some(
-            listener
-                .hand_over()
-                .context("duplicating the client listener")?,
-        )),
+        listeners: Mutex::new(Some(listeners)),
         accepting: CancellationToken::new(),
         shutdown,
         serving: Mutex::new(Serving::Idle),
@@ -291,11 +312,10 @@ pub(crate) async fn run(
 
     super::admin::serve(admin, node.admin_routes(), &node.shutdown);
     // The deployment's next packages arrive on the command's socket of its name, for the node's
-    // life; a hot restart's successor takes the socket over.
-    let command = super::command::Listener::bind(&node.deployment)?;
+    // life, which an exec carries on.
     super::command::serve(command, Arc::clone(&node), &node.shutdown);
     // The push of the observation store to a collector, for the node's life: the options a
-    // daemon starts with are its `export_config`, which a change takes at a restart.
+    // daemon starts with are its `export_config`, which a change takes at an exec.
     tokio::spawn(crate::observation::export::run(
         node.recorder.store().clone(),
         options.export_config.clone(),
@@ -304,11 +324,7 @@ pub(crate) async fn run(
     ));
     let mut server = tokio::spawn(super::conn::serve(
         listener,
-        super::conn::Server {
-            app: node.client_routes(),
-            limits: super::conn::Limits::of(&node.server),
-            admitting: node.handoff.admissions(),
-        },
+        node.connections(),
         node.accepting.clone(),
     ));
     // The node's deployment, whose end is the node's.
@@ -317,7 +333,7 @@ pub(crate) async fn run(
         First::Serving(brought) => tokio::spawn(Arc::clone(&node).serve(*brought)),
     });
 
-    // The node ends at its stop, when a successor takes it over, or with its deployment.
+    // The node ends at its stop, or with its deployment.
     let own_ended = async {
         match own.as_mut() {
             Some(task) => task.await,
@@ -326,7 +342,6 @@ pub(crate) async fn run(
     };
     let failed = tokio::select! {
         () = node.shutdown.cancelled() => None,
-        () = node.accepting.cancelled() => None,
         ended = own_ended => {
             own = None;
             match ended.context("the node's deployment task did not complete") {
@@ -336,57 +351,38 @@ pub(crate) async fn run(
         }
     };
 
-    let handed_over = node.accepting.is_cancelled() && !node.shutdown.is_cancelled();
-    // The node accepts no connection from here on: its own copy of the client listener closes,
-    // and the server's closes as the server ends.
-    drop(service::lock(&node.listener).take());
-    let served = if handed_over {
-        // The successor serves: this daemon finishes the requests it took, however long they
-        // take, and then the deployment detaches.
-        let served = server
+    // The node accepts no connection from here on: its own copies of the listeners close, and
+    // the server's closes as the server ends.
+    drop(service::lock(&node.listeners).take());
+    let deadline = tokio::time::Instant::now() + node.server.shutdown_timeout;
+    node.accepting.cancel();
+    node.shutdown.cancel();
+    // The deployment drains within the same budget before its engines come down.
+    if let Some(task) = own.take()
+        && let Err(error) = task
             .await
-            .context("the HTTP server's task did not complete")?;
-        node.shutdown.cancel();
-        served.context("HTTP server failed")
-    } else {
-        let deadline = tokio::time::Instant::now() + node.server.shutdown_timeout;
-        node.accepting.cancel();
-        node.shutdown.cancel();
-        // The deployment drains within the same budget before its engines come down.
-        if let Some(task) = own.take()
-            && let Err(error) = task
-                .await
-                .context("the node's deployment task did not complete")
-                .and_then(|ended| ended)
-        {
-            warn!("the node's deployment did not come down cleanly: {error:#}");
-        }
-        match tokio::time::timeout_at(deadline, &mut server).await {
-            Ok(served) => served
-                .context("the HTTP server's task did not complete")?
-                .context("HTTP server failed"),
-            Err(_) => {
-                warn!(
-                    timeout = ?node.server.shutdown_timeout,
-                    "graceful shutdown deadline elapsed; the connections still open close"
-                );
-                server.abort();
-                Ok(())
-            }
+            .context("the node's deployment task did not complete")
+            .and_then(|ended| ended)
+    {
+        warn!("the node's deployment did not come down cleanly: {error:#}");
+    }
+    let served = match tokio::time::timeout_at(deadline, &mut server).await {
+        Ok(served) => served
+            .context("the HTTP server's task did not complete")?
+            .context("HTTP server failed"),
+        Err(_) => {
+            warn!(
+                timeout = ?node.server.shutdown_timeout,
+                "graceful shutdown deadline elapsed; the connections still open close"
+            );
+            server.abort();
+            Ok(())
         }
     };
-    if handed_over {
-        if let Some(task) = own.take() {
-            task.await
-                .context("the node's deployment task did not complete")??;
-        }
-        // A successor that took the node over owns the instance directory from then on.
-        instance.hand_over();
-    }
     if let Some(error) = failed {
         return Err(error);
     }
-    served.map(|()| Ended { handed_over })
+    served
 }
 
 impl Node {
@@ -421,12 +417,14 @@ impl Node {
     /// The deployment's routes while it serves.
     /// Submits the package at `address`, which a command running the executable `image`
     /// named, as the deployment's next package, on trial while `held` is not cancelled
-    /// ([`Submission`]): its revision's record once the change ended, or why it was refused.
+    /// ([`Submission`]), the command's connection `connection` crossing an exec the change takes:
+    /// its revision's record once the change ended, or why it was refused.
     pub(crate) async fn submit(
         &self,
         address: String,
         image: PathBuf,
         held: CancellationToken,
+        connection: Option<OwnedFd>,
     ) -> Result<Record, String> {
         let package = tokio::task::spawn_blocking(move || Package::read(&address))
             .await
@@ -447,6 +445,8 @@ impl Node {
         let submission = Submission {
             held,
             image: Some(image),
+            connection,
+            executed: false,
         };
         Box::pin(self.apply(package, OPERATOR, None, true, Some(&submission)))
             .await
@@ -456,11 +456,6 @@ impl Node {
     /// The phases of the serving deployment's updates, `None` while it does not serve.
     pub(crate) fn phases(&self) -> Option<tokio::sync::watch::Receiver<Option<(u64, Phase)>>> {
         self.routes().map(|routes| routes.leader.updates.watch())
-    }
-
-    /// Revision `number`'s record.
-    pub(crate) fn revision(&self, number: u64) -> anyhow::Result<Record> {
-        self.revisions.record(number)
     }
 
     fn routes(&self) -> Option<Arc<Routes>> {
@@ -778,22 +773,31 @@ impl Node {
             leader,
             jobs,
             adopted: Vec::new(),
+            idle: Vec::new(),
             daemon: Some(daemon),
             token,
             then: None,
         }))
     }
 
-    /// Serves the brought-up deployment until it ends: its routes take the node's requests, its
-    /// readiness is the node's, and a hot restart may hand the node over. At its end it drains
-    /// and comes down, or, once a successor serves, finishes its video jobs and detaches; the
-    /// node then serves no deployment. A deployment adopted in the middle of a change converges
-    /// the rest of it first ([`Brought::then`]).
+    /// The server every client connection of the node is served by: the client routes, the
+    /// limits the node reads requests under, and the registry an exec pauses.
+    fn connections(self: &Arc<Self>) -> super::conn::Server {
+        super::conn::Server {
+            app: self.client_routes(),
+            limits: super::conn::Limits::of(&self.server),
+            handoff: (*self.handoff).clone(),
+        }
+    }
+
+    /// Serves the brought-up deployment until it ends: its routes take the node's requests and
+    /// its readiness is the node's; an exec hands it to the process's next image. At its end it
+    /// drains and comes down; the node then serves no deployment. A deployment handed over in
+    /// the middle of a change ends that change first ([`Brought::then`]).
     ///
     /// # Errors
     ///
-    /// Fails when the listener cannot be duplicated for a restart, or the deployment fails to
-    /// come down.
+    /// Fails when the deployment fails to come down.
     async fn serve(self: Arc<Self>, brought: Brought) -> Result<()> {
         let Brought {
             config,
@@ -801,6 +805,7 @@ impl Node {
             leader,
             jobs,
             adopted,
+            idle,
             daemon,
             token,
             then,
@@ -817,29 +822,6 @@ impl Node {
             Arc::clone(&programs),
         );
         let daemon = Arc::new(Mutex::new(daemon));
-        let (listener, descriptors) = {
-            let held = service::lock(&self.listener);
-            let (listener, descriptors) = held
-                .as_ref()
-                .context("the node stopped accepting before the deployment served")?;
-            let descriptors = descriptors
-                .iter()
-                .map(OwnedFd::try_clone)
-                .collect::<std::io::Result<Vec<_>>>()
-                .context("duplicating the client listener for a restart")?;
-            (listener.clone(), descriptors)
-        };
-        let restarter = Arc::new(Restarter::new(
-            Arc::clone(&daemon),
-            (listener, descriptors),
-            &self.instance,
-            self.deployment.clone(),
-            stated,
-            self.accepting.clone(),
-        ));
-        restarter.attach_handoff(Arc::clone(&self.handoff));
-        let restarting = restarter.restarting();
-        let mut decided = restarter.decide();
         status::watch(&leader, &token);
         crate::updates::entry::make_rooms(&leader, &token);
         // A query of the `span` events reads them from the rings of the deployment's processes.
@@ -859,7 +841,8 @@ impl Node {
             client: client.clone(),
             leader: Arc::clone(&leader),
             jobs: Arc::clone(&jobs),
-            restarter: Arc::clone(&restarter),
+            daemon: Arc::clone(&daemon),
+            stated,
             programs: Arc::clone(&programs),
         })));
         {
@@ -869,60 +852,46 @@ impl Node {
         }
         info!(deployment = name, "the node serves the deployment");
         status::node(&self.recorder, NodeState::Serving, &name, None);
-        adopt_streams(
-            adopted,
-            &super::conn::Server {
-                app: client.clone(),
-                limits: super::conn::Limits::of(&config.server_config),
-                admitting: self.handoff.admissions(),
-            },
-        );
+        let connections = super::conn::Server {
+            app: client.clone(),
+            limits: super::conn::Limits::of(&config.server_config),
+            handoff: (*self.handoff).clone(),
+        };
+        adopt_streams(adopted, &connections);
+        for (descriptor, read_ahead) in idle {
+            let connections = connections.clone();
+            tokio::spawn(async move {
+                if let Err(error) = super::conn::resume(descriptor, read_ahead, connections).await {
+                    warn!("a connection handed over by the exec failed: {error:#}");
+                }
+            });
+        }
         if let Some(then) = then {
             let node = Arc::clone(&self);
             tokio::spawn(async move { Box::pin(node.resume(then)).await });
         }
 
-        tokio::select! {
-            () = token.cancelled() => {}
-            () = self.accepting.cancelled() => {}
+        token.cancelled().await;
+        // New requests find no deployment; the requests in flight end within the budget.
+        self.set(Serving::Stopping);
+        status::node(&self.recorder, NodeState::Stopping, &name, None);
+        let drained =
+            tokio::time::timeout(config.server_config.shutdown_timeout, leader.drained()).await;
+        if drained.is_err() {
+            warn!(
+                deployment = name,
+                "the shutdown budget ran out; requests in flight abort"
+            );
         }
-        let handed_over = restarter.handoff_sent.load(Ordering::Acquire);
-        if handed_over {
-            // The jobs this daemon took run to their ends before it lets go of the engines.
-            jobs.wait().await;
-        } else {
-            // New requests find no deployment; the requests in flight end within the budget.
-            self.set(Serving::Stopping);
-            status::node(&self.recorder, NodeState::Stopping, &name, None);
-            let drained =
-                tokio::time::timeout(config.server_config.shutdown_timeout, leader.drained()).await;
-            if drained.is_err() {
-                warn!(
-                    deployment = name,
-                    "the shutdown budget ran out; requests in flight abort"
-                );
-            }
-            jobs.wait().await;
-        }
-        // A restart in flight speaks for the deployment: ending now would close the handoff
-        // channel under the successor while it adopts the engines. A restart decides on every
-        // path (the successor serves, gives up, or exits and closes the handoff socket), and
-        // only one that still runs can be waited for: the decision starts at `None`, so its state
-        // alone cannot tell "nothing asked" from "in flight".
-        if restarting.load(Ordering::Acquire) && decided.borrow().is_none() {
-            let _ = decided.wait_for(Option::is_some).await;
-        }
-        let handed_over = restarter.handoff_sent.load(Ordering::Acquire);
-        let ended = finish(&self.deployment, &leader, daemon, handed_over).await;
+        jobs.wait().await;
+        let ended = finish(&leader, daemon).await;
         // Dynamo reaches the deployment's workers no more, and the programs end with their
-        // states saved, which a successor's or the next start's instances restore.
+        // states saved, which the next start's instances restore.
         if let Some(sidecar) = sidecar {
             sidecar.stop().await;
         }
         programs.stop().await;
         match &ended {
-            // A successor's store records what the deployment does from now on.
-            Ok(()) if handed_over => {}
             Ok(()) => status::node(&self.recorder, NodeState::Idle, &name, None),
             Err(error) => status::node(
                 &self.recorder,
@@ -946,9 +915,8 @@ impl Node {
     /// Changes converge one after another: one that arrives while another converges waits for
     /// it, and is then compared with what it converged to.
     ///
-    /// Returns the revision's record as the change left it: converged, rolled back, or
-    /// converging still when the daemon's own options changed and its successor converges the
-    /// rest.
+    /// Returns the revision's record as the change left it: converged or rolled back. A change
+    /// that takes an exec does not return to this image: the next image ends it.
     async fn apply(
         &self,
         package: Package,
@@ -979,7 +947,7 @@ impl Node {
             .transpose()
             .map_err(Refused::state)?;
         // The current package again changes nothing unless a kernel or program `latest` now
-        // resolves to another revision: every write resolves it anew, and a restart never does.
+        // resolves to another revision: every write resolves it anew, and an exec never does.
         // An engine or processing revision it leaves unset stays the serving epoch's.
         let image = submission.and_then(Submission::other_image).cloned();
         if let Some(stored) = &stored
@@ -1030,9 +998,10 @@ impl Node {
     /// update in flight rolls back when the command ends before it committed, and options that
     /// took effect in place are held for `update_config.trial` and set back to the current
     /// revision's when the command ends meanwhile. With `image`, the command's executable, which
-    /// is not the daemon's own, the change takes the slow path: the daemon is replaced by one of
-    /// that image, which converges the rest, its engines of its own build an epoch beside the
-    /// serving ones.
+    /// is not the daemon's own, the change takes the slow path: the daemon executes that image
+    /// in place ([`crate::exec`]), which converges the rest, its engines of its own build an epoch
+    /// beside the serving ones. A change of the daemon's own options, or of storage settings the
+    /// storage server takes only at its start, executes the daemon's own image.
     async fn converge(
         &self,
         routes: &Routes,
@@ -1048,13 +1017,16 @@ impl Node {
         let id = number;
         let leader = &routes.leader;
         let mut phases = leader.updates.watch();
-        // The deployment's Storage Servers take a change of their settings before the engines
-        // follow it (`proto::reload::Effect::Storage`): a running server takes what it reads
-        // when it acts at once, and is restarted in place with the rest, so the epoch that
-        // follows claims the servers that serve with the target's settings.
+        // The deployment's storage servers take a change of their settings before the engines
+        // follow it: a running server takes what it reads when it acts at once, and the rest
+        // across the daemons' exec, so the epoch that follows claims servers that serve with the
+        // target's settings.
         let serving_storage = leader.storage_settings();
         let target_storage = package.config.storage_settings();
         let storage_changed = serving_storage != target_storage;
+        // Once the change's exec happened, the storage servers serve the target's settings.
+        let executed = submission.is_some_and(|submission| submission.executed);
+        let storage_execs = !executed && serving_storage.restarts(&target_storage);
         let configured = if storage_changed {
             leader.configure_storage(target_storage).await
         } else {
@@ -1063,9 +1035,8 @@ impl Node {
         // The package's programs are fixed first: the scheduling program among them is the
         // engines' policy, and the others' instances are replaced once the change converged.
         // They are fixed at the Build Server the daemon serves with. A package of other Build
-        // Server settings restarts the daemon, and its successor fixes them at the server of
-        // those settings once it took the deployment over: this daemon replaces no server for
-        // them, so a restart that does not hand the deployment over leaves the server as it is.
+        // Server settings executes the daemon again, whose next image fixes them at the server
+        // of those settings once it took the deployment over.
         let serving_build = leader.build_settings();
         let fixed = match configured {
             Ok(()) if package.config.build_config != serving_build => {
@@ -1078,17 +1049,17 @@ impl Node {
             Err(error) => Err(crate::leader::UpdateError::Refused(format!("{error:#}"))),
         };
         let applied = match &fixed {
-            // The slow path: the daemon of the command's executable takes the daemon's options
-            // of the target first and converges the rest.
-            Ok(_) if image.is_some() => {
-                let mut successor = service::lock(&leader.replicas()[0].config).clone();
+            // The slow path: the image the change names takes the daemon's options of the target
+            // first and converges the rest.
+            Ok(_) if image.is_some() || storage_execs => {
+                let mut next = service::lock(&leader.replicas()[0].config).clone();
                 proto::reload::Reload::take(
-                    &mut successor,
+                    &mut next,
                     &package.config,
                     proto::reload::Effect::Daemon,
                 );
                 Ok(Applied::Daemon {
-                    config: Box::new(successor),
+                    config: Box::new(next),
                 })
             }
             Ok(fixed) => {
@@ -1106,10 +1077,10 @@ impl Node {
         };
         let held = submission.map(|submission| submission.held.clone());
         let ended = match applied {
-            Ok(Applied::Unchanged) => Ok(true),
+            Ok(Applied::Unchanged) => Ok(()),
             Ok(Applied::InPlace) => match &held {
                 Some(held) => Box::pin(self.hold(routes, &package, number, held)).await,
-                None => Ok(true),
+                None => Ok(()),
             },
             Ok(Applied::Update(_)) => {
                 // The update runs on by itself and commits at its trial's end, or rolls back;
@@ -1117,7 +1088,7 @@ impl Node {
                 loop {
                     phases.borrow_and_update();
                     match leader.updates.phase_of(id) {
-                        Some(Phase::Committed) => break Ok(true),
+                        Some(Phase::Committed) => break Ok(()),
                         Some(Phase::RolledBack | Phase::Abandoned) | None => {
                             let reason = leader
                                 .updates
@@ -1154,48 +1125,58 @@ impl Node {
                     }
                 }
             }
-            // The daemon's own options: its successor serves them and converges the rest.
-            Ok(Applied::Daemon { config }) => routes
-                .restarter
-                .restart(
-                    Some(*config),
-                    Some(crate::restart::Then {
-                        revision: number,
-                        force,
-                    }),
-                    leader,
-                    &routes.jobs,
-                    image.as_deref(),
-                )
-                .await
-                .map(|pid| {
-                    info!(
-                        pid,
-                        revision = number,
-                        "the successor daemon converges the change"
-                    );
-                    false
-                })
-                .map_err(|error| {
-                    Refused::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
-                }),
+            // The daemon's own options: the next image serves them and ends the change. An exec
+            // that could not start leaves the deployment as it was.
+            Ok(Applied::Daemon { config }) => {
+                let image = crate::exec::Image::Path(
+                    image.unwrap_or_else(|| PathBuf::from(crate::supervision::RUNNING_IMAGE)),
+                );
+                let connection = submission
+                    .and_then(|submission| submission.connection.as_ref())
+                    .map(OwnedFd::try_clone)
+                    .transpose();
+                let executed = match connection {
+                    Ok(connection) => {
+                        Box::pin(self.exec(
+                            routes,
+                            Some(*config),
+                            Some(crate::exec::Then {
+                                revision: number,
+                                force,
+                            }),
+                            image,
+                            connection,
+                        ))
+                        .await
+                    }
+                    Err(error) => Err(anyhow::Error::new(error)
+                        .context("duplicating the command's connection")),
+                };
+                match executed {
+                    Ok(never) => match never {},
+                    Err(error) => Err(Refused::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("the daemon could not execute its next image: {error:#}"),
+                    )),
+                }
+            }
             Err(error) => Err(Refused::new(
                 super::admin::update_status(&error),
                 format!("{:#}", anyhow::Error::from(error)),
             )),
         };
-        // A change that did not converge leaves the Storage Servers with the serving settings.
+        // A change that did not converge leaves the storage servers with the serving settings.
         if storage_changed
             && ended.is_err()
             && let Err(error) = leader.configure_storage(serving_storage).await
         {
             warn!(
-                "the Storage Servers keep the settings of the change that did not converge: {error:#}"
+                "the storage servers keep the settings of the change that did not converge: {error:#}"
             );
         }
         let seconds = began.elapsed().as_secs_f64();
         let recorded = match &ended {
-            Ok(true) => {
+            Ok(()) => {
                 let fixed = fixed.unwrap_or_default();
                 if let Some(mut modules) = leader.modules() {
                     // A change of the leader's programs alone moves no engine.
@@ -1213,8 +1194,6 @@ impl Node {
                 self.observe_modules(leader, number).await;
                 self.revisions.converged(number, seconds, KEPT)
             }
-            // The successor records how the change ended.
-            Ok(false) => Ok(()),
             Err(refused) => self.revisions.ended(
                 number,
                 Outcome::RolledBack,
@@ -1224,11 +1203,10 @@ impl Node {
         };
         recorded.map_err(Refused::state)?;
         match &ended {
-            Ok(true) => {
+            Ok(()) => {
                 self.recorder.serve(number, leader.replicas().len());
                 self.observe_revision(number);
             }
-            Ok(false) => {}
             Err(_) => self.observe_revision(number),
         }
         ended?;
@@ -1236,7 +1214,7 @@ impl Node {
     }
 
     /// Holds options `package` took in place on trial while the command that submitted them
-    /// lives, for `update_config.trial`: `Ok(true)` once the trial passed; once the command ended
+    /// lives, for `update_config.trial`: `Ok` once the trial passed; once the command ended
     /// first, the current revision's options are applied again in place and the change did not
     /// converge.
     async fn hold(
@@ -1245,10 +1223,10 @@ impl Node {
         package: &Package,
         number: u64,
         held: &CancellationToken,
-    ) -> Result<bool, Refused> {
+    ) -> Result<(), Refused> {
         let trial = package.config.update_config.trial;
         tokio::select! {
-            () = tokio::time::sleep(trial) => return Ok(true),
+            () = tokio::time::sleep(trial) => return Ok(()),
             () = held.cancelled() => {}
         }
         let current = self.revisions.current().map_err(Refused::state)?;
@@ -1275,64 +1253,241 @@ impl Node {
         Err(Refused::new(StatusCode::CONFLICT, INTERRUPTED))
     }
 
-    /// Converges the change whose daemon options a hot restart applied before it handed the
-    /// deployment to this daemon: its revision, forced as its writer forced it.
+    /// Executes `image` with the deployment handed over ([`crate::exec::exec`]): the next image
+    /// serves with `config`, or the serving options when unset, and ends `then`, following it on
+    /// the command's connection `commanded`. A forward exec keeps this process's own image open
+    /// for the next image, which executes it again on a refusal or a rollback.
     ///
-    /// The handover committed, so the deployment's Build Server on this node is this daemon's
-    /// from here: it first serves with this daemon's settings ([`Node::serve_build_server`]),
-    /// before the replica's standby starts and before anything of the change resolves a module
-    /// there. A server that cannot be started with them ends the change, recorded as rolled
-    /// back, and the deployment serves on without the rest of it.
-    async fn resume(&self, then: crate::restart::Then) {
-        let crate::restart::Then {
-            revision: number,
-            force,
+    /// Returns only when the exec could not start, before anything stopped.
+    ///
+    /// # Errors
+    ///
+    /// Why the exec could not start.
+    async fn exec(
+        &self,
+        routes: &Routes,
+        config: Option<Config>,
+        then: Option<crate::exec::Then>,
+        image: crate::exec::Image,
+        commanded: Option<OwnedFd>,
+    ) -> anyhow::Result<std::convert::Infallible> {
+        let listeners = {
+            let held = service::lock(&self.listeners);
+            let held = held
+                .as_ref()
+                .context("the node stopped accepting before the exec")?;
+            let duplicate = |(handoff, fds): &(ListenerHandoff, Vec<OwnedFd>)| {
+                let fds = fds
+                    .iter()
+                    .map(OwnedFd::try_clone)
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                Ok::<_, std::io::Error>((handoff.clone(), fds))
+            };
+            [
+                duplicate(&held[0])?,
+                duplicate(&held[1])?,
+                duplicate(&held[2])?,
+            ]
+        };
+        let previous = match &image {
+            crate::exec::Image::Path(_) => Some(OwnedFd::from(
+                std::fs::File::open(crate::supervision::RUNNING_IMAGE)
+                    .context("opening this daemon's own image")?,
+            )),
+            crate::exec::Image::Previous(_) => None,
+        };
+        let node = crate::exec::Node {
+            daemon: Arc::clone(&routes.daemon),
+            handoff: Arc::clone(&self.handoff),
+            listeners,
+            commanded,
+            instance: self.instance.clone(),
+            deployment: self.deployment.clone(),
+            stated: routes.stated.clone(),
+        };
+        crate::exec::exec(
+            node,
+            &routes.leader,
+            &routes.jobs,
+            config,
+            then,
+            image,
+            previous,
+        )
+        .await
+    }
+
+    /// Ends the change the exec that handed the deployment to this image serves, following it
+    /// on the connection of the command that submitted it when that crossed the exec.
+    ///
+    /// - The image the exec executed refused the handoff, and this image, the one before it,
+    ///   went on as it was: the change ends rolled back, naming why.
+    /// - Otherwise this image serves the change's daemon options. The deployment's Build Server
+    ///   serves with this image's settings first ([`Node::serve_build_server`]), the replica's
+    ///   standby starts, and the rest of the change converges, on trial while the command lives:
+    ///   on the slow path an epoch update to engines of this image's build. A change that
+    ///   needed no update of the engines is held on trial for `update_config.trial`.
+    /// - A change that converged commits: the previous image is released. One that did not
+    ///   executes the previous image again with the current revision's options, which adopts the
+    ///   earlier engines.
+    async fn resume(self: Arc<Self>, then: Then) {
+        let Then {
+            then:
+                crate::exec::Then {
+                    revision: number,
+                    force,
+                },
+            refused,
+            commanded,
+            previous,
         } = then;
         let _turn = self.applying.lock().await;
-        let resumed = async {
-            let routes = self.routes().ok_or_else(|| {
-                Refused::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "the deployment does not serve",
-                )
-            })?;
-            let began = Instant::now();
-            if let Err(error) = self.serve_build_server(&routes.leader).await {
-                let message = format!(
-                    "the deployment's Build Server does not serve with this daemon's settings: \
-                     {error:#}"
-                );
-                self.revisions
+        let mut command = commanded.and_then(|descriptor| {
+            super::command::Following::resume(descriptor, self.phases())
+                .inspect_err(|error| warn!("the command's connection does not go on: {error:#}"))
+                .ok()
+        });
+        let began = Instant::now();
+        let ended: Result<Record, Refused> = match refused {
+            Some(reason) => {
+                let message = format!("the next image refused the deployment: {reason}");
+                let recorded = self
+                    .revisions
                     .ended(
                         number,
                         Outcome::RolledBack,
                         message.clone(),
                         began.elapsed().as_secs_f64(),
                     )
-                    .map_err(Refused::state)?;
+                    .map_err(Refused::state);
                 self.observe_revision(number);
-                return Err(Refused::new(StatusCode::INTERNAL_SERVER_ERROR, message));
+                recorded.and(Err(Refused::new(StatusCode::CONFLICT, message)))
             }
-            // The successor's standby resolves its engine at that server (`restart.rs`).
-            routes.leader.replicas()[0].start_standby();
-            let stored = self.revisions.load(number).map_err(Refused::state)?;
-            Box::pin(self.converge(&routes, number, stored.package, force, None, None)).await
+            None => {
+                let converged = self.converge_after_exec(number, force, command.as_ref());
+                Box::pin(converged).await
+            }
         };
-        match resumed.await {
+        match &ended {
             Ok(record) => {
-                info!(revision = number, result = ?record.result, "the change after the hot restart ended")
+                info!(revision = number, result = ?record.result, "the change after the exec ended");
             }
             Err(refused) => warn!(
                 revision = number,
-                "the change after the hot restart did not converge: {}", refused.message
+                "the change after the exec did not converge: {}", refused.message
             ),
         }
+        let rolled_back = ended.is_err();
+        if let Some(command) = command.take() {
+            command
+                .ended(ended.map_err(|refused| refused.message))
+                .await;
+        }
+        // The commit releases the previous image; a rollback executes it again.
+        let (true, Some(previous)) = (rolled_back, previous) else {
+            return;
+        };
+        let current = self
+            .revisions
+            .current()
+            .and_then(|current| current.context("the deployment has no current revision"))
+            .and_then(|current| self.revisions.load(current));
+        let (Some(routes), Ok(current)) = (self.routes(), current) else {
+            warn!("the previous image cannot be executed again: the deployment does not serve");
+            return;
+        };
+        info!(
+            revision = number,
+            "the change rolled back: the daemon executes its previous image again"
+        );
+        let executed = Box::pin(self.exec(
+            &routes,
+            Some(current.package.config),
+            None,
+            crate::exec::Image::Previous(previous),
+            None,
+        ))
+        .await;
+        match executed {
+            Ok(never) => match never {},
+            Err(error) => warn!("the previous image could not be executed again: {error:#}"),
+        }
+    }
+
+    /// The convergence [`Node::resume`] runs for revision `number`, forced as its writer forced
+    /// it, on trial while `command` lives.
+    async fn converge_after_exec(
+        &self,
+        number: u64,
+        force: bool,
+        command: Option<&super::command::Following>,
+    ) -> Result<Record, Refused> {
+        let routes = self.routes().ok_or_else(|| {
+            Refused::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the deployment does not serve",
+            )
+        })?;
+        let began = Instant::now();
+        if let Err(error) = self.serve_build_server(&routes.leader).await {
+            let message = format!(
+                "the deployment's Build Server does not serve with this daemon's settings: \
+                 {error:#}"
+            );
+            self.revisions
+                .ended(
+                    number,
+                    Outcome::RolledBack,
+                    message.clone(),
+                    began.elapsed().as_secs_f64(),
+                )
+                .map_err(Refused::state)?;
+            self.observe_revision(number);
+            return Err(Refused::new(StatusCode::INTERNAL_SERVER_ERROR, message));
+        }
+        // The standby resolves its engine at the server of this image's settings.
+        routes.leader.replicas()[0].start_standby();
+        let stored = self.revisions.load(number).map_err(Refused::state)?;
+        let held = command.map_or_else(CancellationToken::new, super::command::Following::held);
+        let submission = Submission {
+            held: held.clone(),
+            image: None,
+            connection: None,
+            executed: true,
+        };
+        let trial = stored.package.config.update_config.trial;
+        let converged = Box::pin(self.converge(
+            &routes,
+            number,
+            stored.package,
+            force,
+            Some(&submission),
+            None,
+        ))
+        .await;
+        let record = converged?;
+        // A change that needed no update of the engines is the exec alone: it is held on trial
+        // while the command lives, as options taken in place are.
+        if routes.leader.updates.phase_of(number).is_none() {
+            tokio::select! {
+                () = tokio::time::sleep(trial) => {}
+                () = held.cancelled() => {
+                    let seconds = began.elapsed().as_secs_f64();
+                    self.revisions
+                        .ended(number, Outcome::RolledBack, INTERRUPTED.to_owned(), seconds)
+                        .map_err(Refused::state)?;
+                    self.observe_revision(number);
+                    return Err(Refused::new(StatusCode::CONFLICT, INTERRUPTED));
+                }
+            }
+        }
+        Ok(record)
     }
 
     /// Has the deployment's Build Server on this node serve with the settings this daemon serves
     /// with ([`Leader::build_settings`]), stopping a server of other settings and starting it
-    /// again with them (`ensure_build_server`): what a hot restart's successor does once it
-    /// serves, since the server was its predecessor's until the handover. A start from a
+    /// again with them (`ensure_build_server`): what the image after an exec does once it
+    /// serves, since the server served the image before it until the exec. A start from a
     /// `source` tree installs the tree's packages before the server serves, which takes minutes
     /// while the deployment serves on.
     ///
@@ -1438,8 +1593,8 @@ impl Node {
         if programs.ended().is_cancelled() {
             return;
         }
-        // The programs run at the Build Server the daemon serves with, which for a hot restart's
-        // successor is its own, whatever the current revision's package states.
+        // The programs run at the Build Server the daemon serves with, which after an exec is the
+        // next image's own, whatever the current revision's package states.
         let fixed = match self
             .fix_programs(&package, &leader.build_settings(), lock.as_ref())
             .await
@@ -1694,10 +1849,10 @@ async fn query(State(node): State<Arc<Node>>, request: Request) -> Response {
     }
 }
 
-/// Serves the responses a hot restart's predecessor handed over: each connection writes the bytes
-/// the predecessor did not write and goes on with the resumed body, through the deployment's
-/// client routes.
-fn adopt_streams(adopted: Vec<crate::restart::streams::Adopted>, server: &super::conn::Server) {
+/// Serves the responses the process's previous image handed over: each connection writes the
+/// bytes the previous image did not write and goes on with the resumed body, through the
+/// deployment's client routes.
+fn adopt_streams(adopted: Vec<crate::exec::streams::Adopted>, server: &super::conn::Server) {
     for stream in adopted {
         let server = server.clone();
         tokio::spawn(async move {
@@ -1714,8 +1869,8 @@ fn adopt_streams(adopted: Vec<crate::restart::streams::Adopted>, server: &super:
                 stream.http,
                 stream.body,
                 server,
-                move || crate::restart::streams::adopted(&adopted, frozen_at_ns),
-                move || crate::restart::streams::finished(&ended),
+                move || crate::exec::streams::adopted(&adopted, frozen_at_ns),
+                move || crate::exec::streams::finished(&ended),
             )
             .await
             .err();
@@ -1726,35 +1881,16 @@ fn adopt_streams(adopted: Vec<crate::restart::streams::Adopted>, server: &super:
     }
 }
 
-/// Ends the serving of the deployment `deployment`: shuts its engines down, stops its daemon
-/// and, when its configuration states `retire`, stops its Storage Server on this node, which
-/// releases its storage; or, when the deployment was handed to a hot restart's successor, lets
-/// go of the engines and leaves the service and the storage to the successor.
+/// Ends the serving of the deployment: shuts its engines down and stops its daemon, whose
+/// storage server releases the deployment's storage on this node with it.
 ///
 /// # Errors
 ///
 /// The first failure of the steps.
-async fn finish(
-    deployment: &str,
-    leader: &Arc<Leader>,
-    daemon: Arc<Mutex<Option<Daemon>>>,
-    handed_over: bool,
-) -> Result<()> {
-    if handed_over {
-        info!("the successor daemon serves the deployment; this daemon lets go of it");
-        return leader.detach().await;
-    }
+async fn finish(leader: &Arc<Leader>, daemon: Arc<Mutex<Option<Daemon>>>) -> Result<()> {
     let stopped = leader.shutdown().await;
     let daemon = service::lock(&daemon).take();
-    let stopped = stopped.and(stop_daemon(daemon).await);
-    if leader.retires() {
-        let deployment = deployment.to_owned();
-        let retired = tokio::task::spawn_blocking(move || retire_deployment(&deployment))
-            .await
-            .context("the deployment's release did not complete")?;
-        return stopped.and(retired);
-    }
-    stopped
+    stopped.and(stop_daemon(daemon).await)
 }
 
 /// Runs the daemon's `start` until its service runs, or until `token` is cancelled: the stop
@@ -1879,6 +2015,7 @@ mod tests {
             leader,
             jobs,
             adopted: Vec::new(),
+            idle: Vec::new(),
             daemon: None,
             token: shutdown.clone(),
             then: None,
@@ -1892,10 +2029,13 @@ mod tests {
             instance,
             shutdown: shutdown.clone(),
         };
+        let deployment = crate::test_support::unique_deployment();
+        let command = crate::http::command::Listener::bind(&deployment).unwrap();
         let node = tokio::spawn(run(
             start,
             listener,
             admin,
+            command,
             First::Serving(Box::new(brought)),
         ));
         let connect = || async {
@@ -1945,7 +2085,7 @@ mod tests {
             std::fs::write(directory.join("Cargo.toml"), manifest).unwrap();
 
             let stream =
-                tokio::net::UnixStream::connect(super::super::command::socket("sim").unwrap())
+                tokio::net::UnixStream::connect(super::super::command::socket(&deployment).unwrap())
                     .await
                     .unwrap();
             let (reader, mut writer) = stream.into_split();
@@ -2023,7 +2163,6 @@ mod tests {
         }
 
         shutdown.cancel();
-        let ended = node.await.unwrap().unwrap();
-        assert!(!ended.handed_over);
+        node.await.unwrap().unwrap();
     }
 }

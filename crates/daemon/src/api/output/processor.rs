@@ -11,8 +11,8 @@
 //!
 //! Everything it is built from is the lowering input processing stated for the request
 //! (`proto::handoff::Lowering`) and the parser the program opened for it, whose state is the
-//! program's opaque bytes, so a successor daemon rebuilds the same processor from a
-//! handed-over response's state and resumes every stage where its predecessor stopped
+//! program's opaque bytes, so a daemon's next image rebuilds the same processor from a
+//! handed-over response's state and resumes every stage where the previous image stopped
 //! ([`OutputProcessor::resume`]).
 
 use std::sync::Arc;
@@ -188,7 +188,7 @@ impl OutputProcessor {
             clock: StreamClock::resume(assembly),
             stats,
             ended: false,
-            // A successor's processor traces nothing: the trace id stayed with the daemon that
+            // The next image's processor traces nothing: the trace id stayed with the daemon that
             // received the request.
             trace: 0,
         })
@@ -214,7 +214,7 @@ impl OutputProcessor {
         self.stats.abandoned();
     }
 
-    /// Leaves the request's count to the successor that took the response over, which records
+    /// Leaves the request's count to the next image that took the response over, which records
     /// it when the request ends there.
     pub fn handed_over(&mut self) {
         self.stats.handed_over();
@@ -337,7 +337,7 @@ impl OutputProcessor {
     }
 
     /// What input processing stated for the request, with the stop strings still to match:
-    /// what a successor rebuilds this processor from.
+    /// what the next image rebuilds this processor from.
     pub fn lowering(&self) -> handoff::Lowering {
         handoff::Lowering {
             prompt_token_ids: self.decode.prompt_token_ids().to_vec(),

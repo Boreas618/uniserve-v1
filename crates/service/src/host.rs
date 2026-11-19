@@ -100,6 +100,18 @@ impl SocketLock {
         OwnedFd::from(file)
     }
 
+    /// A duplicate of the lock's file, which holds the same lock: the next image of an exec
+    /// goes on with it ([`SocketLock::resume`]) while this one serves until the exec.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the descriptor cannot be duplicated.
+    pub fn duplicate(&self) -> io::Result<OwnedFd> {
+        use std::os::fd::AsFd as _;
+
+        self.file.as_fd().try_clone_to_owned()
+    }
+
     /// Holds the lock a predecessor handed over for the socket at `socket`, which this process
     /// removes when it stops.
     pub fn resume(file: OwnedFd, socket: PathBuf) -> Self {

@@ -147,8 +147,8 @@ impl ShootDowns {
         });
     }
 
-    /// The processes followed that have not left, with their GPUs, as a
-    /// restart in place passes them over.
+    /// The processes followed that have not left, with their GPUs, as an
+    /// exec of the process passes them over.
     pub(super) fn followed(&self) -> Vec<(i32, Arc<OwnedFd>, Vec<[u8; 16]>)> {
         self.running
             .iter()
@@ -264,7 +264,7 @@ impl ShootDowns {
         &self.failed
     }
 
-    /// Records, for a server a restart in place resumes, that the process behind
+    /// Records, for a server that goes on after an exec, that the process behind
     /// `pidfd` left every GPU.
     pub(super) fn note_finished(&mut self, pidfd: Arc<OwnedFd>) {
         self.finished.push(pidfd);

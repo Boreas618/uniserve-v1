@@ -7,10 +7,8 @@
 //! the engine's unit tests link this crate beside their own build of the engine.
 
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use proto::config::{EngineArgs, WorkerGroupConfig};
@@ -39,14 +37,13 @@ pub const DEPLOYMENT: &str = "model";
 /// The request slots [`launch`]'s one rank holds.
 pub const SLOTS: u32 = 4;
 
-/// A Storage Server on a thread of the test's process, serving on a socket of its own directory
-/// and publishing its readiness record beside it as a host's server does; stopped when dropped.
+/// A storage server on a thread of the test's process, serving on a socket of its own directory
+/// and publishing its readiness record beside it as a daemon's does; stopped when dropped.
 pub struct StorageServer {
     /// The socket the server serves on.
     pub socket: PathBuf,
-    stop: Arc<AtomicBool>,
-    /// The write end of the pipe whose readability wakes the server's loop.
-    wake: OwnedFd,
+    /// What stops the server's loop.
+    control: Arc<storage_server::Control>,
     thread: Option<std::thread::JoinHandle<()>>,
     _directory: tempfile::TempDir,
 }
@@ -78,13 +75,8 @@ impl StorageServer {
                 storage::Settings::default(),
             ))
             .unwrap();
-        let (reader, wake) = rustix::pipe::pipe_with(
-            rustix::pipe::PipeFlags::NONBLOCK | rustix::pipe::PipeFlags::CLOEXEC,
-        )
-        .unwrap();
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
+        let control = Arc::new(storage_server::Control::new().unwrap());
+        let serving = Arc::clone(&control);
         let thread = std::thread::spawn(move || {
             // The socket's lock is held for as long as the server serves.
             let _lock = lock;
@@ -97,15 +89,12 @@ impl StorageServer {
                 connector: None,
             };
             let mut server = storage_server::Server::new(listener, settings, None).unwrap();
-            server
-                .run(reader.as_fd(), &|| stopped.load(Ordering::Acquire))
-                .unwrap();
+            server.run(&serving).unwrap();
         });
 
         Self {
             socket,
-            stop,
-            wake,
+            control,
             thread: Some(thread),
             _directory: directory,
         }
@@ -118,8 +107,7 @@ impl Drop for StorageServer {
         reason = "test support fails the test that stops it"
     )]
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        rustix::io::write(&self.wake, b"x").unwrap();
+        self.control.stop();
 
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();

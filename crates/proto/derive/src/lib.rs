@@ -4,7 +4,7 @@
 //! Every named field carries one `#[reload(...)]` attribute, and a field without one does not
 //! compile, so no option is added without stating what its change does:
 //!
-//! - `#[reload(step)]`, `order`, `generation`, `program`, `epoch`, `daemon`, `storage`: a change
+//! - `#[reload(step)]`, `order`, `generation`, `program`, `epoch`, `daemon`: a change
 //!   of the field takes effect that way (`proto::reload::Effect`);
 //! - `#[reload(by = path)]`: the effect depends on the old and the new value, and the function
 //!   `path(previous: Option<&T>, next: &T) -> Effect` decides it (`previous` is `None` when the
@@ -22,14 +22,13 @@ use syn::{Data, DeriveInput, Error, Fields, Ident, parse_macro_input};
 
 /// The effects a field may declare by name, each the variant of `proto::reload::Effect` it
 /// stands for.
-const EFFECTS: [(&str, &str); 7] = [
+const EFFECTS: [(&str, &str); 6] = [
     ("step", "Step"),
     ("order", "Order"),
     ("generation", "Generation"),
     ("program", "Program"),
     ("epoch", "Epoch"),
     ("daemon", "Daemon"),
-    ("storage", "Storage"),
 ];
 
 /// Implements `proto::reload::Reload` for a structure with named fields from each field's
@@ -83,7 +82,7 @@ fn declared(field: &syn::Field) -> syn::Result<Declared> {
                 .ok_or_else(|| {
                     meta.error(
                         "unknown effect: one of step, order, generation, program, epoch, daemon, \
-                         storage, `by = function` or `fields`",
+                         `by = function` or `fields`",
                     )
                 })?;
             found = Some(Declared::Fixed(Ident::new(effect.1, meta.path.span())));

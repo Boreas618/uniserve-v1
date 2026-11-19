@@ -21,8 +21,8 @@
 //! - The main loop sends work ([`Thread::send`]) and waits for the result
 //!   of what it answers a client with at once ([`Thread::call`]): a session
 //!   opened or closed, an engine found gone, a task's progress and end, a
-//!   peer's holds, the pools' listing, and at a restart in place the freeze
-//!   and the hand-off. The thread takes work at the start of each turn, and
+//!   peer's holds, the pools' listing, and at an exec of the process the
+//!   freeze and the hand-off. The thread takes work at the start of each turn, and
 //!   a send fires the thread's wake, which ends its sleep.
 //! - The thread sends notices ([`Thread::notices`]): a task to start, with
 //!   what it copies, and a task to stop. A notice wakes the main loop
@@ -49,12 +49,13 @@
 //! every input and completion ([`Trace`], `specs/buffer-pool.md` §18), whose
 //! replay checks the pool's tables after every input.
 //!
-//! A restart in place freezes the thread: it takes no request and reads no
-//! `completed` word, so no work starts, while the tasks run to their end
+//! An exec of the process freezes the thread: it takes no request and reads
+//! no `completed` word, so no work starts, while the tasks run to their end
 //! and their completions are written. Once no task is outstanding the
 //! thread's whole state, every pool's image with its queue pairs, passes to
-//! the successor ([`Pools::hand_off`], [`Thread::start`]); the queue pairs
-//! keep their indices, and requests submitted meanwhile wait in the rings.
+//! the process's next image ([`Pools::hand_off`], [`Thread::start`]); the
+//! queue pairs keep their indices, and requests submitted meanwhile wait in
+//! the rings.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -303,7 +304,7 @@ pub(crate) fn monotonic() -> u64 {
 /// pairs.
 pub(crate) struct Pools {
     deployments: BTreeMap<String, Hosted>,
-    /// A restart in place is under way: no request is taken and no
+    /// An exec of the process is under way: no request is taken and no
     /// `completed` word read.
     frozen: bool,
     /// How long a transfer and a put to the remote store may take.
@@ -342,7 +343,7 @@ struct Queue {
     broken: bool,
 }
 
-/// The thread's state as a restart in place hands it over: per deployment,
+/// The thread's state as it crosses an exec of the process: per deployment,
 /// its pool `P` (borrowed to write it, owned to read it), the number of its
 /// next session and its queue pairs; the queue pairs' descriptors
 /// ([`QueueDescriptors`]) travel apart, in this order.
@@ -351,7 +352,7 @@ struct Handed<P> {
     deployments: Vec<(String, P, ClientId, Vec<QueueHandoff>)>,
 }
 
-/// A queue pair's state as a restart in place hands it over.
+/// A queue pair's state as it crosses an exec of the process.
 #[derive(Serialize, Deserialize)]
 struct QueueHandoff {
     queue: QueueId,
@@ -1166,28 +1167,22 @@ impl Pools {
         self.deployments.iter().map(listed).collect()
     }
 
-    /// A restart in place is under way: no request is taken and no
+    /// An exec of the process is under way: no request is taken and no
     /// `completed` word read from now on.
     pub(crate) fn freeze(&mut self) {
         self.frozen = true;
     }
 
-    /// The restart in place under way is given up: requests are taken and
-    /// `completed` words read again.
-    pub(crate) fn thaw(&mut self) {
-        self.frozen = false;
-    }
-
     /// Whether the thread is frozen and no task of any pool is outstanding:
-    /// its state may pass to a successor.
+    /// its state may pass to the process's next image.
     pub(crate) fn quiet(&self) -> bool {
         self.frozen && self.deployments.values().all(|hosted| !hosted.pool.tasks())
     }
 
-    /// The thread's whole state for a successor: the bytes of every pool's
-    /// image with its queue pairs, and the queue pairs' descriptors in their
-    /// order. The thread is frozen first, and holds nothing afterwards, so
-    /// that it writes nothing the successor writes again.
+    /// The thread's whole state for the process's next image: the bytes of every
+    /// pool's image with its queue pairs, and the queue pairs' descriptors in
+    /// their order. The thread is frozen first, and holds nothing afterwards, so
+    /// that it writes nothing the next image writes again.
     ///
     /// # Errors
     ///
@@ -1246,8 +1241,9 @@ impl Pools {
                     "the buffer pool of {deployment} handed over is inconsistent: {inconsistency}"
                 ))
             })?;
-            // The successor's settings bound the tasks that start from now on, and the trace its
-            // options start once it runs records them in the pool's image.
+            // The settings the server serves with after the exec bound the tasks that start from
+            // now on, and the trace its options start once it runs records them in the pool's
+            // image.
             pool.set_limits(limits);
             // The server's options start a watch of the pool once it runs.
             let mut hosted = Hosted::new(&deployment, limits, None);

@@ -30,13 +30,14 @@ fn a_follower_joins_the_first_host() {
     let (join, endpoint) = Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap();
     let port = endpoint.port().unwrap();
     let package = directory.path().join("model");
-    std::fs::create_dir_all(&package).unwrap();
+    std::fs::create_dir_all(package.join("src")).unwrap();
+    std::fs::write(package.join("src/main.rs"), "fn main() {}\n").unwrap();
     std::fs::write(
-        package.join("config.toml"),
-        format!(
+        package.join("Cargo.toml"),
+        crate::readiness::manifest(&format!(
             "model = \"org/model\"\nhosts = [\"127.0.0.1\", \"{}\"]\n[admin_config]\njoin = {port}\n",
             this_host()
-        ),
+        )),
     )
     .unwrap();
     let _follower = Follower(

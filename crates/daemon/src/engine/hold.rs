@@ -5,8 +5,7 @@
 //! submission waits until one is, instead of being refused; once the hold
 //! closes, because no engine will serve again, held and new submissions fail.
 //! While the hold is paused (`paused`), submissions wait
-//! as well, and the requests the engine already serves go on; while a
-//! successor daemon takes the deployment over, they go to it. An epoch switch
+//! as well, and the requests the engine already serves go on. An epoch switch
 //! holds nothing: new requests go to its target from the target's first
 //! `Serving`, and the serving epoch goes on with what it holds.
 //! A held submission is bounded only by its HTTP request's own timeout and by
@@ -26,8 +25,6 @@ enum Serving {
     Holding,
     /// This engine serves submissions while it is ready.
     Engine(Arc<EngineClient>),
-    /// The successor daemon owns readiness and engine recovery.
-    Remote(Arc<crate::restart::requests::RemoteHold>),
     /// No engine will serve; submissions fail with the reason.
     Closed(String),
 }
@@ -102,16 +99,8 @@ pub enum HoldState {
     Engine(EngineState),
     /// It waits for an engine.
     Holding,
-    /// It goes to the engine the successor daemon of a hot restart serves
-    /// it with.
-    HandedOver,
     /// It fails: no engine will serve.
     Closed(String),
-}
-
-enum Destination {
-    Engine(Arc<EngineClient>),
-    Remote(Arc<crate::restart::requests::RemoteHold>),
 }
 
 impl Default for RequestHold {
@@ -176,7 +165,6 @@ impl RequestHold {
         match &*self.serving.borrow() {
             Serving::Engine(client) => HoldState::Engine(client.state()),
             Serving::Holding => HoldState::Holding,
-            Serving::Remote(_) => HoldState::HandedOver,
             Serving::Closed(reason) => HoldState::Closed(reason.clone()),
         }
     }
@@ -184,13 +172,6 @@ impl RequestHold {
     /// Has `client`'s engine serve every held and later submission.
     pub fn serve(&self, client: Arc<EngineClient>) {
         self.serving.send_replace(Serving::Engine(client));
-    }
-
-    /// Transfer continuation admission to the successor daemon. The old
-    /// engine's watcher no longer owns this hold, but its streams stay open.
-    pub(crate) fn hand_over(&self, remote: Arc<crate::restart::requests::RemoteHold>) {
-        self.serving.send_replace(Serving::Remote(remote));
-        self.paused.send_replace(false);
     }
 
     /// Holds later submissions until an engine serves again; the engine that
@@ -209,7 +190,7 @@ impl RequestHold {
     pub fn client(&self) -> Option<Arc<EngineClient>> {
         match &*self.serving.borrow() {
             Serving::Engine(client) => Some(Arc::clone(client)),
-            Serving::Holding | Serving::Closed(_) | Serving::Remote(_) => None,
+            Serving::Holding | Serving::Closed(_) => None,
         }
     }
 
@@ -252,57 +233,13 @@ impl RequestHold {
         &self,
         previous_epoch: Option<u64>,
     ) -> Result<(Arc<EngineClient>, Option<Kept>), SubmitError> {
-        let (destination, kept) = self.destination(previous_epoch).await?;
-        match destination {
-            Destination::Engine(client) => Ok((client, kept)),
-            Destination::Remote(remote) => {
-                let (client, remote_kept) = remote.ready(previous_epoch).await?;
-                Ok((client, kept.or(remote_kept)))
-            }
-        }
-    }
-
-    /// Attach a predecessor daemon to the current engine: the engine dials the
-    /// predecessor's request socket `requests` unless the predecessor holds a
-    /// connection to it already. A further handoff forwards the request to the
-    /// final owner.
-    pub(crate) async fn attach(
-        &self,
-        requests: String,
-        known_engine: Option<u64>,
-        previous_epoch: Option<u64>,
-    ) -> Result<crate::restart::requests::Attachment, SubmitError> {
-        let (destination, kept) = self.destination(previous_epoch).await?;
-        match destination {
-            Destination::Engine(client) => {
-                let engine = client.engine().ok_or_else(|| {
-                    SubmitError::Unavailable("the serving engine has no process identity".into())
-                })?;
-                // The engine numbers each connection's requests apart, so the
-                // predecessor's connection numbers its own.
-                if known_engine != Some(engine) {
-                    client.attach(&requests);
-                }
-                Ok(crate::restart::requests::Attachment {
-                    engine,
-                    epoch: client.epoch(),
-                    kept,
-                })
-            }
-            Destination::Remote(remote) => {
-                let mut attachment = remote
-                    .attach(requests, known_engine, previous_epoch)
-                    .await?;
-                attachment.kept = kept.or(attachment.kept);
-                Ok(attachment)
-            }
-        }
+        self.destination(previous_epoch).await
     }
 
     async fn destination(
         &self,
         previous_epoch: Option<u64>,
-    ) -> Result<(Destination, Option<Kept>), SubmitError> {
+    ) -> Result<(Arc<EngineClient>, Option<Kept>), SubmitError> {
         let mut serving = self.serving.subscribe();
         let mut paused = self.paused.subscribe();
         loop {
@@ -310,21 +247,12 @@ impl RequestHold {
             let current = serving.borrow_and_update().clone();
             match current {
                 Serving::Engine(client) if !held && client.state() == EngineState::Serving => {
-                    return Ok((
-                        Destination::Engine(client),
-                        previous_epoch.and_then(|epoch| self.kept(epoch)),
-                    ));
-                }
-                Serving::Remote(remote) if !held => {
-                    return Ok((
-                        Destination::Remote(remote),
-                        previous_epoch.and_then(|epoch| self.kept(epoch)),
-                    ));
+                    return Ok((client, previous_epoch.and_then(|epoch| self.kept(epoch))));
                 }
                 Serving::Closed(reason) => return Err(SubmitError::Unavailable(reason)),
                 // An engine that is not ready serves nothing until whoever
                 // watches it replaces it or closes the hold.
-                Serving::Engine(_) | Serving::Holding | Serving::Remote(_) => {}
+                Serving::Engine(_) | Serving::Holding => {}
             }
             let changed = tokio::select! {
                 changed = serving.changed() => changed,

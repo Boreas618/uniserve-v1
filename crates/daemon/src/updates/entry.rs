@@ -8,7 +8,7 @@
 //! unset is the serving epoch's, so a change keeps the epoch's engine and request side unless a
 //! configuration names another revision.
 //!
-//! - the daemon's own options: a hot restart of the daemon, whose successor applies what else
+//! - the daemon's own options: an exec of the daemon, whose next image applies what else
 //!   the change states;
 //! - an epoch (engines of another build than the daemon's image, the processing program, the
 //!   build configuration, the checkpoint) or a replaced Storage Server: an update in its epoch form, target engines
@@ -52,14 +52,13 @@ const FENCE_SWITCHES: [&str; 3] = [
 
 /// The options that take effect at a step which the daemon applies itself, rather than the
 /// schedulers reading them from their next step's snapshot: the deployment's name, admission and
-/// sleep, its prefix cache's flush, its adapters, its profiling session, how far back a read of
-/// its spans reaches, and what it does to its storage when it comes down.
-const DAEMON_STEPS: [&str; 8] = [
+/// sleep, its prefix cache's flush, its adapters, its profiling session and how far back a read
+/// of its spans reaches.
+const DAEMON_STEPS: [&str; 7] = [
     "served_model_name",
     "paused",
     "asleep",
     "flush",
-    "retire",
     "adapters",
     "profiling_config.session",
     "profiling_config.span_window",
@@ -333,7 +332,7 @@ impl Leader {
         // the serving epoch was applied is a change. A processing revision either configuration
         // leaves unset is the serving epoch's (`Epochs::kept`): one installed since runs only
         // once a configuration names it, and stating the serving one changes nothing. The
-        // daemon's own options change first, by a hot restart whose successor applies the change
+        // daemon's own options change first, by an exec whose next image applies the change
         // again, so nothing is selected for them.
         let epochs = self.updates.epochs();
         let named = crate::epoch::change(
@@ -495,7 +494,7 @@ impl Leader {
     }
 
     /// The per-replica path of a change that starts no update: the daemon's own options (a
-    /// hot restart), the options the replicas take in place, or nothing. The deployment's own
+    /// exec), the options the replicas take in place, or nothing. The deployment's own
     /// in-place options follow once every replica took its own: its served name, which every
     /// replica's requests are named by, and its adapters, which every replica's workers hold in
     /// one slot each.
@@ -988,7 +987,7 @@ impl Leader {
 
 impl Replica {
     /// Applies what of `target` no update moves: nothing for the current configuration; the
-    /// daemon's own options, by a hot restart; and, in place, the replica's step and order
+    /// daemon's own options, by an exec; and, in place, the replica's step and order
     /// options: its admission (`paused`) and sleep (`asleep`), the fence probes' switch, the
     /// experts' order, the prefix cache's flush, the profiling session, and the step values the
     /// schedulers read from their next step's snapshot. An engine that wakes does so before
@@ -1030,13 +1029,13 @@ impl Replica {
             *service::lock(&self.config) = target;
             return Ok(Applied::Unchanged);
         }
-        // The daemon orchestrates what changes in its own options: a hot restart applies them
-        // first, and its successor applies the rest of the change.
+        // The daemon orchestrates what changes in its own options: an exec applies them
+        // first, and the next image applies the rest of the change.
         if Effects::of(&changes).daemon {
-            let mut successor = current;
-            successor.take(&target, Effect::Daemon);
+            let mut next = current;
+            next.take(&target, Effect::Daemon);
             return Ok(Applied::Daemon {
-                config: Box::new(successor),
+                config: Box::new(next),
             });
         }
         let served = service::lock(&self.served)
@@ -1425,7 +1424,6 @@ mod tests {
             changed(&|target| target.paused = true),
             changed(&|target| target.asleep = true),
             changed(&|target| target.flush = 1),
-            changed(&|target| target.retire = true),
             changed(&|target| target.served_model_name = Some("renamed".to_owned())),
             changed(&|target| {
                 target

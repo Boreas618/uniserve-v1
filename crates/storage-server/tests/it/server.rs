@@ -7,18 +7,17 @@
 //! (`stand_in_writer`), never the test process itself.
 
 use std::io::{Read, Seek, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use ::storage::protocol::{ClientMessage, ErrorKind, Hello, Item, ServerMessage, Welcome};
 use ::storage::{
     Access, Claim, Claimant, Client, Error, Key, Location, Mode, Role, Scope, StorageRecord,
     TensorRecord,
 };
-use storage_server::{Children, Program, Server};
+use storage_server::{Children, Control, Frozen, Program, Server};
 
 /// The helper executable a test's server runs its children from, logging warnings and errors
 /// alone beside the test's output.
@@ -50,11 +49,8 @@ pub(crate) struct Running {
     pub(crate) socket: PathBuf,
     /// The loopback address other hosts' heads connect to.
     pub(crate) tcp: String,
-    stop: Arc<AtomicBool>,
-    wake: OwnedFd,
-    thread: Option<std::thread::JoinHandle<()>>,
-    /// The process a restart in place handed the server to, 0 while none took it over.
-    successor: Arc<std::sync::atomic::AtomicU32>,
+    control: Arc<Control>,
+    thread: Option<std::thread::JoinHandle<Option<Frozen>>>,
     _directory: tempfile::TempDir,
 }
 
@@ -163,44 +159,56 @@ impl Running {
         })
     }
     /// Runs the server `make` makes, with its socket's lock, on a thread of its own until
-    /// dropped; a restart in place an operator asks for hands the server to its successor
-    /// process, which serves from then on and which the drop stops.
+    /// dropped, or until an exec passes it on ([`Running::exec`]).
     fn on_thread(
         directory: tempfile::TempDir,
         socket: PathBuf,
         tcp: String,
         make: impl FnOnce() -> (Server, service::host::SocketLock) + Send + 'static,
     ) -> Self {
-        let mut ends = [0; 2];
-        // SAFETY: pipe2 fills the two descriptors it creates.
-        let created = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_NONBLOCK) };
-        assert_eq!(created, 0);
-        // SAFETY: two new descriptors this test owns.
-        let (reader, writer) =
-            unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
-        let successor = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let taken = Arc::clone(&successor);
-        let thread = std::thread::spawn(move || {
-            let (mut server, lock) = make();
-            let pending = server
-                .run(reader.as_fd(), &|| stopped.load(Ordering::Acquire))
-                .unwrap();
-            if let Some(pending) = pending {
-                let pid = server.handoff(pending, lock.hand_over()).unwrap();
-                taken.store(pid, Ordering::Release);
-            }
-        });
+        let control = Arc::new(Control::new().unwrap());
+        let thread = Self::serve(Arc::clone(&control), make);
         Self {
             socket,
             tcp,
-            stop,
-            wake: writer,
+            control,
             thread: Some(thread),
-            successor,
             _directory: directory,
         }
+    }
+
+    /// Runs the server `make` makes on a thread of its own under `control`: its state once an
+    /// exec passed it on, or nothing once stopped.
+    fn serve(
+        control: Arc<Control>,
+        make: impl FnOnce() -> (Server, service::host::SocketLock) + Send + 'static,
+    ) -> std::thread::JoinHandle<Option<Frozen>> {
+        std::thread::spawn(move || {
+            let (mut server, lock) = make();
+            let pending = server.run(&control).unwrap();
+            pending.map(|pending| server.freeze(pending, lock.hand_over()).unwrap())
+        })
+    }
+
+    /// Passes the server on across an exec as the state-holding process does, standing for the
+    /// process's next image on a new thread of this process: the server stops once nothing is
+    /// in flight and the new thread goes on with its state, running its children from
+    /// `program`.
+    pub(crate) fn exec(&mut self, program: Option<Program>) {
+        self.control.ask_exec(None);
+        let frozen = self
+            .thread
+            .take()
+            .unwrap()
+            .join()
+            .unwrap()
+            .expect("the server stopped instead of passing itself on");
+        self.control = Arc::new(Control::new().unwrap());
+        self.thread = Some(Self::serve(Arc::clone(&self.control), move || {
+            let resumed = Server::thaw(frozen, program).unwrap();
+            let lock = service::host::SocketLock::resume(resumed.lock, resumed.socket);
+            (resumed.server, lock)
+        }));
     }
 }
 
@@ -241,30 +249,10 @@ fn readiness(socket: &Path, tcp: Option<&str>) -> ::storage::Readiness {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        // SAFETY: a write to a pipe this test owns.
-        unsafe { libc::write(self.wake.as_raw_fd(), b"x".as_ptr().cast(), 1) };
+        self.control.stop();
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();
         }
-        // The successor of a restart in place serves on the socket: an operator stops it, and
-        // the test reaps it.
-        let successor = self.successor.load(Ordering::Acquire);
-        if successor != 0 {
-            if let Ok(operator) = Client::connect(&self.socket, Role::Operator) {
-                let _ = operator.stop(std::time::Duration::from_secs(30));
-            }
-            let mut status = 0;
-            // SAFETY: waits for the successor, a child the test's server started.
-            unsafe { libc::waitpid(successor as i32, &mut status, 0) };
-        }
-    }
-}
-
-impl Running {
-    /// The process a restart in place handed the server to, once one took it over.
-    pub(crate) fn successor(&self) -> Option<u32> {
-        Some(self.successor.load(Ordering::Acquire)).filter(|pid| *pid != 0)
     }
 }
 

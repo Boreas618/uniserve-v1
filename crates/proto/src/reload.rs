@@ -34,12 +34,12 @@ pub enum Effect {
     /// A kernel generation: the engines capture the new generation's graphs in the background
     /// and switch bucket by bucket, keeping the old graphs until the commit.
     Generation,
-    /// The deployment's Storage Server on each node is replaced by a new process, and the
-    /// engines follow as an epoch.
-    Storage,
     /// A new engine starts beside the serving one, which drains.
     Epoch,
-    /// The daemon is replaced by a successor process, which applies the rest of the change.
+    /// The daemon, the node's state-holding process, executes its image again in place
+    /// (`exec`), keeping its process id, every connection, the request records and every
+    /// block's descriptor, and applies the rest of the change: its own options, the storage
+    /// settings its storage server takes only at a start, and a new `uniserve` executable.
     Daemon,
 }
 
@@ -51,7 +51,6 @@ impl Effect {
             Self::Order => "order",
             Self::Program => "program",
             Self::Generation => "generation",
-            Self::Storage => "storage",
             Self::Epoch => "epoch",
             Self::Daemon => "daemon",
         }
@@ -60,7 +59,7 @@ impl Effect {
     /// Whether this effect starts processes in place of running ones: what a change must
     /// prepare before it serves.
     pub fn starts_processes(self) -> bool {
-        matches!(self, Self::Storage | Self::Epoch | Self::Daemon)
+        matches!(self, Self::Epoch | Self::Daemon)
     }
 }
 
@@ -96,7 +95,7 @@ pub trait Reload {
     fn reload(previous: Option<&Self>, next: &Self, path: &str, changes: &mut Vec<Change>);
 
     /// Takes from `next` the value of every option whose change would take effect as `effect`:
-    /// what a process that applies that effect alone, such as the daemon's successor, serves
+    /// what a process that applies that effect alone, such as the daemon's next image, serves
     /// with while the rest of the change is still to come.
     fn take(&mut self, next: &Self, effect: Effect);
 }
@@ -120,18 +119,19 @@ pub fn changes<T: Reload>(previous: Option<&T>, next: &T) -> Vec<Change> {
 
 /// The effects one change executes once merged: what each component of the deployment does.
 ///
-/// The daemon and the Storage Servers each replace their process or keep it. The engines of a
-/// replica execute every effect the change has, but one rule merges them: an epoch includes
+/// The change takes one of two paths. On the fast path the serving engine process takes every
+/// effect in place (`step`, `order`, `program`, `generation`). On the slow path the daemon
+/// executes its image again (`daemon`) and a new engine process starts beside the serving one
+/// (`epoch`); a new `uniserve` executable takes both. The engines of a replica execute every
+/// effect the change has, but one rule merges them: an epoch includes
 /// every other effect an engine has, since its new processes are built from the new values.
 /// A kernel generation switches bucket by bucket and so includes no step, and the experts'
 /// order, a kernel generation and a program replacement do not include one another: each
 /// prepares and switches by itself within one change.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Effects {
-    /// Whether the daemon restarts as a successor, which applies the rest.
+    /// Whether the daemon executes its image again, which applies the rest.
     pub daemon: bool,
-    /// Whether every node's Storage Server of the deployment is replaced.
-    pub storage: bool,
     /// What the engines execute, the epoch alone when there is one.
     pub engine: BTreeSet<Effect>,
 }
@@ -143,12 +143,6 @@ impl Effects {
         for change in changes {
             match change.effect {
                 Effect::Daemon => effects.daemon = true,
-                // A replaced Storage Server is no store the serving engines' sessions hold: they
-                // follow as an epoch.
-                Effect::Storage => {
-                    effects.storage = true;
-                    effects.engine.insert(Effect::Epoch);
-                }
                 effect => {
                     effects.engine.insert(effect);
                 }
@@ -166,11 +160,7 @@ impl Effects {
         if self.daemon {
             return Some(Effect::Daemon);
         }
-        let engine = self.engine.iter().next_back().copied();
-        if self.storage {
-            return engine.max(Some(Effect::Storage));
-        }
-        engine
+        self.engine.iter().next_back().copied()
     }
 
     /// Whether the engines execute `effect`.
@@ -292,15 +282,15 @@ mod tests {
         let epoch = Effects::of(&change(&[Effect::Step, Effect::Epoch, Effect::Program]));
         assert_eq!(epoch.engine, BTreeSet::from([Effect::Epoch]));
 
-        let storage = Effects::of(&change(&[Effect::Step, Effect::Storage]));
-        assert!(storage.storage);
-        assert_eq!(storage.engine, BTreeSet::from([Effect::Epoch]));
-        assert_eq!(storage.heaviest(), Some(Effect::Epoch));
+        let daemon = Effects::of(&change(&[Effect::Step, Effect::Daemon]));
+        assert!(daemon.daemon);
+        assert_eq!(daemon.engine, BTreeSet::from([Effect::Step]));
+        assert_eq!(daemon.heaviest(), Some(Effect::Daemon));
 
         assert_eq!(Effects::of(&[]).heaviest(), None);
     }
 
-    /// Taking one effect's options moves exactly those, so a daemon's successor serves the new
+    /// Taking one effect's options moves exactly those, so a daemon's next image serves the new
     /// daemon options beside the old engine options.
     #[test]
     fn taking_an_effect_moves_its_options_alone() {

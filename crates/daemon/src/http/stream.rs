@@ -1,8 +1,8 @@
-//! The response bodies a daemon produces itself, and freezes for a successor.
+//! The response bodies a daemon produces itself, and freezes for the next image.
 //!
 //! A streamed response is not hyper's to write: the daemon owns the connection
-//! (see [`crate::http::conn`]), so that a hot restart can stop a response
-//! between two body frames, hand the socket and the state to the successor,
+//! (see [`crate::http::conn`]), so that an exec can stop a response
+//! between two body frames, hand the socket and the state to the next image,
 //! and go on writing elsewhere. This module is the body's side of that: a
 //! [`Session`] drives one response from a request's engine events, one event
 //! boundary at a time, and a [`ResponseStream`] is the handle the connection
@@ -16,7 +16,7 @@
 //!   channel before each step, so a pause stops production at the boundary
 //!   just reached;
 //! - a pause asks the session for its state, answers with it, and produces
-//!   nothing until the connection says the successor failed (`Resume`) or the
+//!   nothing until the connection says the next image failed (`Resume`) or the
 //!   response is adopted (`Adopted`);
 //! - a migration of the request's engine stream is performed outside the
 //!   cancellation of the control poll, so an engine that moves the request
@@ -26,10 +26,10 @@
 //!   the session waits for.
 //!
 //! The connection translates each frame a body yields into HTTP/1.1 framing,
-//! so a frame always ends in the socket or in the predecessor's unwritten
+//! so a frame always ends in the socket or in the previous image's unwritten
 //! bytes, never half-written.
 //!
-//! Every response the daemon produces has a state a successor continues
+//! Every response the daemon produces has a state the next image continues
 //! from: a chat completion streamed as server-sent events (the decoder, the
 //! output processors, the assembler and the emitted-chunk counters), a chat
 //! completion answered as one body, and a video artifact's byte position. A
@@ -78,9 +78,9 @@ enum Control {
     /// Stop at the boundary just reached and answer with the frozen state, or
     /// with `None` when this response cannot be handed over.
     Pause(oneshot::Sender<Option<Application>>),
-    /// The successor did not take the response over: go on producing.
+    /// The next image did not take the response over: go on producing.
     Resume,
-    /// The successor owns the response: stop, releasing the request's engine
+    /// The next image owns the response: stop, releasing the request's engine
     /// stream to it (never cancelling the request).
     Adopted,
     /// The connection answered the response without its body, because the
@@ -101,7 +101,7 @@ const CONTROL_DEPTH: usize = 1;
 )]
 pub(crate) enum Pause {
     /// The response stopped at an event boundary; this is the state a
-    /// successor resumes it from.
+    /// next resumes it from.
     Frozen(Application),
     /// The response's session reported no state at its boundary, so it cannot
     /// be handed over; its driver ended it, and its connection ends too.
@@ -338,14 +338,14 @@ impl ResponseStream {
         Pause::Frozen(state)
     }
 
-    /// The successor did not take the response over: go on from the pause.
+    /// The next image did not take the response over: go on from the pause.
     pub(crate) async fn resume(&mut self) {
         let _ = self.control.send(Control::Resume).await;
     }
 
-    /// The successor owns the response: stop driving it and give the
+    /// The next image owns the response: stop driving it and give the
     /// request's engine stream up without cancelling it, so the engine sends
-    /// the successor the events after the position this process consumed.
+    /// the next image the events after the position this process consumed.
     ///
     /// Waits for the driver: the caller is ending the body, so it cannot
     /// deadlock, and a dropped message would leave the request running here.
@@ -354,14 +354,14 @@ impl ResponseStream {
     }
 }
 
-/// A response body a hot restart can move to a successor: the frames the
+/// A response body an exec can move to the next image: the frames the
 /// connection writes, the registry entry that pauses the response, the request
 /// identity the pause record names, and the body's length when the route
 /// knows it.
 pub(crate) struct Handed {
     /// The frames the body is written from.
     pub(crate) stream: ResponseStream,
-    /// The registry entry the restart pauses this response through.
+    /// The registry entry an exec pauses this response through.
     pub(crate) registration: Arc<Registration>,
     /// The request's identity as the deployment named it.
     pub(crate) request_id: String,
@@ -506,7 +506,7 @@ async fn drive(
                 loop {
                     match control.recv().await {
                         Some(Control::Resume) => break,
-                        // Adopted: the successor consumes the request's events
+                        // Adopted: the next image consumes the request's events
                         // from here on, and the request keeps generating.
                         Some(Control::Adopted) => {
                             session.detach();

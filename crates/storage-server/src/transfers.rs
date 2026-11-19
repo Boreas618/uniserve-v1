@@ -130,8 +130,8 @@ pub(super) struct Transfers {
     /// What each deployment's tasks copied since the server started, by
     /// priority (indexed by [`Priority::rank`]): the bytes of the tasks
     /// submitted, and the bytes copied of them as the Transfer Server
-    /// reported its progress. A restart in place passes them over, so an epoch
-    /// change's head reads how much its update moved across restarts.
+    /// reported its progress. An exec of the process passes them over, so an
+    /// epoch change's head reads how much its update moved across execs.
     totals: BTreeMap<String, [Total; Priority::COUNT]>,
 }
 
@@ -179,7 +179,7 @@ impl Transfers {
             .collect()
     }
 
-    /// Every deployment's totals, as a restart in place passes them over.
+    /// Every deployment's totals, as an exec of the process passes them over.
     pub(super) fn task_totals(&self) -> Vec<(String, Vec<TaskTotal>)> {
         self.totals
             .keys()
