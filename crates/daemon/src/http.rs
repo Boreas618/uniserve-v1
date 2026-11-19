@@ -16,7 +16,7 @@ pub(crate) mod handoff;
 pub(crate) mod listener;
 mod middleware;
 pub(crate) mod node;
-pub(crate) mod served;
+pub(crate) mod state;
 pub(crate) mod stream;
 
 use std::sync::Arc;
@@ -304,25 +304,25 @@ pub(crate) fn router(
         None => router,
     };
 
-    let served = served::Served::shared(
+    let app = state::AppState::shared(
         Arc::clone(&engine),
         Arc::clone(&handoff),
         server.stream_keep_alive,
     );
     let mut generation = Router::new();
-    let mut api = openai::models_router(Arc::clone(&served));
+    let mut api = openai::models_router(Arc::clone(&app));
     for task in engine.supported_tasks() {
         match task {
             Task::Generate => {
-                generation = generation.merge(chat_completions::router(Arc::clone(&served)));
+                generation = generation.merge(chat_completions::router(Arc::clone(&app)));
             }
             Task::VideoGeneration => {
                 generation = generation.merge(videos::generation_router(
-                    Arc::clone(&served),
+                    Arc::clone(&app),
                     video_body_limit,
                 ));
                 api = api.merge(videos::job_router(
-                    Arc::clone(&served),
+                    Arc::clone(&app),
                     Arc::clone(&jobs),
                     video_body_limit,
                 ));

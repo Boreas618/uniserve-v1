@@ -20,9 +20,9 @@ use tracing::{Level, debug, trace};
 
 use super::logprobs::{decode_logprobs, decode_prompt_logprobs};
 use crate::api::error::Error;
-use crate::api::output::events::{FinishReason, PromptInfo, StopReason};
+use crate::api::output::events::{FinishReason, StopReason};
 use crate::api::tokenizer::{DynTokenizer, IncrementalDecoder};
-use proto::handoff::DecodedLogprobs;
+use proto::handoff::{DecodedLogprobs, DecodedPromptLogprobs};
 
 /// Decoded output of one generation request.
 ///
@@ -33,8 +33,10 @@ use proto::handoff::DecodedLogprobs;
 pub enum DecodedTextEvent {
     /// The engine scheduled the request and its prompt metadata is complete.
     Start {
-        /// The prompt, with its log-probabilities when requested.
-        prompt: PromptInfo,
+        /// Prompt token IDs submitted to the engine.
+        prompt_token_ids: Arc<[u32]>,
+        /// Per-position prompt log-probabilities, when requested.
+        prompt_logprobs: Option<DecodedPromptLogprobs>,
         /// Engine wall-clock time, in UNIX seconds, at which the request
         /// entered the engine queue.
         queued_at: f64,
@@ -199,10 +201,8 @@ impl DecodeStream {
             .transpose()?;
         self.started = true;
         Ok(Some(DecodedTextEvent::Start {
-            prompt: PromptInfo {
-                token_ids: Arc::from(prompt_token_ids),
-                logprobs,
-            },
+            prompt_token_ids: Arc::from(prompt_token_ids),
+            prompt_logprobs: logprobs,
             queued_at,
             scheduled_at,
         }))

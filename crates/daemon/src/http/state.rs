@@ -11,11 +11,12 @@ use axum::response::Response;
 use crate::api::body::{Opening, Session};
 use crate::api::openai::ApiError;
 use crate::http::handoff::Handoff;
-use crate::http::stream::{HandedBody, ResponseStream, attach};
+use crate::http::stream::{ResponseStream, attach};
 use crate::leader::Leader;
 
-/// The leader, with the registry an exec pauses its responses through.
-pub(crate) struct Served {
+/// The state the API's routes share: the leader, with the registry an exec
+/// pauses their responses through.
+pub(crate) struct AppState {
     /// The served model, which the routes submit requests to.
     pub(crate) leader: Arc<Leader>,
     handoff: Arc<Handoff>,
@@ -24,7 +25,7 @@ pub(crate) struct Served {
     keep_alive: Duration,
 }
 
-impl Served {
+impl AppState {
     /// The routes' state over `leader`, whose response bodies register with
     /// `handoff`; a server-sent-events body writes a keep-alive comment after
     /// `keep_alive` without output.
@@ -73,17 +74,14 @@ impl Served {
             .transpose()?;
         // The response registers before it writes a frame, so an exec
         // pauses it at its next engine event boundary.
-        let registration = self.handoff.register();
+        let registration = self.handoff.register(request_id);
         let stream = match opening {
             Opening::Held => ResponseStream::start_held(session),
             Opening::Streamed { keep_alive } => {
                 ResponseStream::start(session, keep_alive.then_some(self.keep_alive))
             }
         };
-        attach(
-            response,
-            HandedBody::new(stream, registration, request_id, length),
-        );
+        attach(response, stream, registration, length);
         Ok(())
     }
 }

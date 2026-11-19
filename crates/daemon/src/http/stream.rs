@@ -44,7 +44,6 @@
 //! terminator.
 
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
 use axum::response::Response;
@@ -111,52 +110,13 @@ pub(crate) enum Pause {
     Complete,
 }
 
-/// A pause's outcome with the frames the body produced before the boundary,
-/// which are the response's whatever the outcome.
-pub(crate) struct Paused {
-    /// What the pause found.
-    pub(crate) pause: Pause,
-    /// The frames produced before the boundary, in order.
-    pub(crate) frames: Vec<Bytes>,
-}
-
-/// What a response's driver hands its connection.
-enum Produced {
-    /// A body frame.
-    Frame(Bytes),
-    /// The response failed before its head was written: the connection states
-    /// the failure in the head it has not sent yet.
-    Failed {
-        error: crate::api::openai::error::ApiError,
-        frames: Vec<Bytes>,
-    },
-}
-
-impl Produced {
-    /// The body frames this is: a frame, or a failure's document read as
-    /// frames of a response whose head is written.
-    fn into_frames(self) -> Vec<Bytes> {
-        match self {
-            Self::Frame(frame) => vec![frame],
-            Self::Failed { frames, .. } => frames,
-        }
-    }
-}
-
-/// What a response body produces first, for a connection that has not written
-/// the response head yet.
-pub(crate) enum Opened {
-    /// The body's first frame.
-    Frame(Bytes),
-    /// The body failed before producing anything: the head states the outcome.
-    Failed(crate::api::openai::error::ApiError, Vec<Bytes>),
-    /// The body ended without producing anything.
-    Ended,
-}
-
 /// The handle a connection writes one handoffable response body from.
 pub(crate) struct ResponseStream {
-    frames: mpsc::Receiver<Produced>,
+    /// What the driver produces: a body frame, or the failure of a response
+    /// whose head is not written yet, with the sink's document for it. The
+    /// connection states such a failure in the head it has not sent; one that
+    /// already wrote the head reads the document as the body's last frames.
+    frames: mpsc::Receiver<Result<Bytes, (ApiError, Vec<Bytes>)>>,
     /// Frames taken from a failure the connection reads as body frames.
     produced: std::collections::VecDeque<Bytes>,
     /// Whether the response's head waits for the body's first output: one
@@ -221,13 +181,15 @@ impl ResponseStream {
     }
 
     /// What the body produces first, for a connection whose head is not
-    /// written yet.
+    /// written yet: its first frame, or the failure the head states instead
+    /// with the document for it. One document is promised, so a body that ends
+    /// before producing one is a failure rather than an empty success.
     ///
     /// Cancel safe: the head's deadline is a point in time, so a call that
     /// starts again after a cancelled one waits for the same deadline.
-    pub(crate) async fn opened(&mut self) -> Opened {
+    pub(crate) async fn opened(&mut self) -> Result<Bytes, (ApiError, Vec<Bytes>)> {
         if let Some(frame) = self.produced.pop_front() {
-            return Opened::Frame(frame);
+            return Ok(frame);
         }
         let produced = match &self.head_deadline {
             // An output already produced wins over a deadline that passed
@@ -243,21 +205,23 @@ impl ResponseStream {
             }
             None => self.frames.recv().await,
         };
-        match produced {
-            Some(Produced::Frame(frame)) => Opened::Frame(frame),
-            Some(Produced::Failed { error, frames }) => Opened::Failed(error, frames),
-            None => Opened::Ended,
-        }
+        produced.unwrap_or_else(|| {
+            let error = ApiError::server_error(
+                "the response ended before it wrote its document".to_owned(),
+            );
+            let document = failure_document(&error);
+            Err((error, vec![document]))
+        })
     }
 
     /// The held head's deadline passed before the body produced anything:
     /// the driver cancels the request, and the response answers `error` with
     /// its document.
-    async fn expired(&mut self, error: ApiError) -> Opened {
+    async fn expired(&mut self, error: ApiError) -> Result<Bytes, (ApiError, Vec<Bytes>)> {
         // A driver that already ended has no request left to cancel.
         let _ = self.control.send(Control::Abort).await;
         let document = failure_document(&error);
-        Opened::Failed(error, vec![document])
+        Err((error, vec![document]))
     }
 
     /// The next body frame; `None` once the body ended.
@@ -273,10 +237,10 @@ impl ResponseStream {
             },
         };
         match frame? {
-            Produced::Frame(frame) => Some(frame),
+            Ok(frame) => Some(frame),
             // A failure the connection is reading as body frames: its head is
             // already written, so the sink's document is all that is left.
-            Produced::Failed { frames, .. } => {
+            Err((_, frames)) => {
                 self.produced.extend(frames);
                 self.produced.pop_front()
             }
@@ -286,17 +250,21 @@ impl ResponseStream {
     /// Freezes the response at the boundary just reached.
     ///
     /// Returns what the pause found with every frame produced before the
-    /// boundary. Nothing is produced until [`Self::resume`] or
-    /// [`Self::adopt`].
-    pub(crate) async fn pause(&mut self) -> Paused {
+    /// boundary, in order: those frames are the response's whatever the pause
+    /// found. Nothing is produced until [`Self::resume`] or [`Self::adopt`].
+    pub(crate) async fn pause(&mut self) -> (Pause, Vec<Bytes>) {
         let mut frames = Vec::new();
         let pause = self.pause_into(&mut frames).await;
-        Paused { pause, frames }
+        (pause, frames)
     }
 
     /// [`Self::pause`], collecting the frames into `frames`.
     async fn pause_into(&mut self, frames: &mut Vec<Bytes>) -> Pause {
-        let mut keep = |produced: Produced| frames.extend(produced.into_frames());
+        // A failure is read as frames of a response whose head is written.
+        let mut keep = |produced: Result<Bytes, (ApiError, Vec<Bytes>)>| match produced {
+            Ok(frame) => frames.push(frame),
+            Err((_, failure)) => frames.extend(failure),
+        };
         let (answer, paused) = oneshot::channel();
         if self.control.send(Control::Pause(answer)).await.is_err() {
             // The driver ended: the body is over, so there is nothing to
@@ -354,58 +322,37 @@ impl ResponseStream {
     }
 }
 
-/// A response body an exec can move to the next image: the frames the
-/// connection writes, the registry entry that pauses the response, the request
-/// identity the pause record names, and the body's length when the route
-/// knows it.
-pub(crate) struct Handed {
-    /// The frames the body is written from.
-    pub(crate) stream: ResponseStream,
+/// The body of a response this daemon produces itself and an exec can move to
+/// the next image, carried in the response's extensions: the frames the
+/// connection writes, with the registry entry an exec pauses the response
+/// through.
+///
+/// A response that carries one has no body of its own: the session produces
+/// every frame, and the connection takes the body out once, before it writes
+/// the response, so the body can be paused between two frames.
+#[derive(Clone)]
+pub(crate) struct ResponseBody {
+    /// The frames the body is written from, until the connection takes them.
+    stream: Arc<std::sync::Mutex<Option<ResponseStream>>>,
     /// The registry entry an exec pauses this response through.
-    pub(crate) registration: Arc<Registration>,
-    /// The request's identity as the deployment named it.
-    pub(crate) request_id: String,
+    registration: Arc<Registration>,
     /// The body's exact length in bytes, which its head states; `None` for a
     /// body of unknown length, which is chunked.
     pub(crate) length: Option<u64>,
 }
 
-/// The connection's handle on a handoffable body, carried in the response's
-/// extensions.
-///
-/// A response that carries one has no body of its own: the session produces
-/// every frame, and the connection takes the handle out before it writes the
-/// response, so the body can be paused between two frames.
-#[derive(Clone)]
-pub(crate) struct HandedBody(Arc<std::sync::Mutex<Option<Handed>>>);
-
-impl HandedBody {
-    /// The handle of one handoffable response body of `length` bytes, or of
-    /// unknown length.
-    pub(crate) fn new(
-        stream: ResponseStream,
-        registration: Arc<Registration>,
-        request_id: String,
-        length: Option<u64>,
-    ) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Some(Handed {
-            stream,
-            registration,
-            request_id,
-            length,
-        }))))
-    }
-
+impl ResponseBody {
     /// Takes the body out; the connection owns it from then on.
-    pub(crate) fn take(&self) -> Option<Handed> {
-        service::lock(&self.0).take()
+    pub(crate) fn take(&self) -> Option<(ResponseStream, Arc<Registration>)> {
+        let stream = service::lock(&self.stream).take()?;
+        Some((stream, Arc::clone(&self.registration)))
     }
 
     /// Bounds the wait for the body's held head by `deadline`, past which
     /// the response answers `error` ([`ResponseStream::bound_head`]).
     pub(crate) fn bound_head(&self, deadline: tokio::time::Instant, error: ApiError) {
-        if let Some(handed) = service::lock(&self.0).as_mut() {
-            handed.stream.bound_head(deadline, error);
+        if let Some(stream) = service::lock(&self.stream).as_mut() {
+            stream.bound_head(deadline, error);
         }
     }
 }
@@ -421,9 +368,20 @@ pub(crate) fn failure_document(error: &ApiError) -> Bytes {
     Bytes::from(document)
 }
 
-/// Attaches a handoffable body to `response`: the connection writes the body
-/// from it, in place of the response's own.
-pub(crate) fn attach(response: &mut Response, body: HandedBody) {
+/// Makes `stream` the body of `response`, of `length` bytes or of unknown
+/// length, paused through `registration`: the connection writes the body from
+/// it, in place of the response's own.
+pub(crate) fn attach(
+    response: &mut Response,
+    stream: ResponseStream,
+    registration: Arc<Registration>,
+    length: Option<u64>,
+) {
+    let body = ResponseBody {
+        stream: Arc::new(std::sync::Mutex::new(Some(stream))),
+        registration,
+        length,
+    };
     response.extensions_mut().insert(body);
 }
 
@@ -431,27 +389,72 @@ pub(crate) fn attach(response: &mut Response, body: HandedBody) {
 /// messages before each step.
 async fn drive(
     mut session: Box<dyn Session>,
-    frames: mpsc::Sender<Produced>,
+    frames: mpsc::Sender<Result<Bytes, (ApiError, Vec<Bytes>)>>,
     mut control: mpsc::Receiver<Control>,
 ) {
     loop {
-        let step = std::future::poll_fn(|cx| {
-            // A message takes precedence, so a pause stops at the boundary
-            // just reached rather than after the next event.
-            match control.poll_recv(cx) {
-                Poll::Ready(Some(message)) => return Poll::Ready(Driven::Message(message)),
-                // The connection dropped its handle without a decision: its
-                // client left, or it failed, and nothing writes this body any
-                // more. The request ends now, as an abort ends it, rather
-                // than when its next output finds no reader.
-                Poll::Ready(None) => return Poll::Ready(Driven::Message(Control::Abort)),
-                Poll::Pending => {}
-            }
-            session.poll_step(cx).map(Driven::Step)
-        })
-        .await;
+        // A message takes precedence, so a pause stops at the boundary just
+        // reached rather than after the next event. The step's future is
+        // dropped before either branch runs, so a migration below is never
+        // cancelled by a message.
+        let step = tokio::select! {
+            biased;
+            // The connection dropped its handle without a decision: its client
+            // left, or it failed, and nothing writes this body any more. The
+            // request ends now, as an abort ends it, rather than when its next
+            // output finds no reader.
+            message = control.recv() => match message.unwrap_or(Control::Abort) {
+                Control::Pause(answer) => {
+                    let frozen = session.freeze();
+                    let handable = frozen.is_some();
+                    let _ = answer.send(frozen);
+                    if !handable {
+                        // A response whose state cannot be frozen must not keep
+                        // running here: the process that hands the deployment over
+                        // does not wait for a response to end (design §7.5.1). End
+                        // it, and let the connection see the body end.
+                        tracing::error!(
+                            "a response in flight cannot be handed over; ending it rather than keeping it"
+                        );
+                        session.abort();
+                        return;
+                    }
+                    loop {
+                        match control.recv().await {
+                            Some(Control::Resume) => break,
+                            // Adopted: the next image consumes the request's events
+                            // from here on, and the request keeps generating.
+                            Some(Control::Adopted) => {
+                                session.detach();
+                                return;
+                            }
+                            // A second pause request finds the response already
+                            // frozen; dropping its answer tells the caller that it
+                            // cannot be frozen again.
+                            Some(Control::Pause(_)) => continue,
+                            // The connection went away without a decision: the
+                            // client is gone, so the request ends with it. An
+                            // abort ends it the same way.
+                            Some(Control::Abort) | None => {
+                                session.abort();
+                                return;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // The connection answered without the body: the request ends.
+                Control::Abort => {
+                    session.abort();
+                    return;
+                }
+                // A message while no pause is in flight carries nothing to do.
+                Control::Resume | Control::Adopted => continue,
+            },
+            step = std::future::poll_fn(|cx| session.poll_step(cx)) => step,
+        };
         match step {
-            Driven::Step(Step::Frames(produced)) => {
+            Step::Frames(produced) => {
                 // Sending a step's frames lasts until the connection took the last of them.
                 let trace = session.trace();
                 let sending = produced.iter().any(|frame| !frame.is_empty());
@@ -459,7 +462,7 @@ async fn drive(
                     service::span::begin(service::span::Stage::Send, trace);
                 }
                 for frame in produced.into_iter().filter(|frame| !frame.is_empty()) {
-                    if frames.send(Produced::Frame(frame)).await.is_err() {
+                    if frames.send(Ok(frame)).await.is_err() {
                         // The connection is gone; cancel the request.
                         session.abort();
                         return;
@@ -469,76 +472,20 @@ async fn drive(
                     service::span::end(service::span::Stage::Send, trace);
                 }
             }
-            Driven::Step(Step::Migrate) => session.migrate().await,
-            Driven::Step(Step::Ended) => {
+            Step::Migrate => session.migrate().await,
+            Step::Ended => {
                 session.abort();
                 return;
             }
-            Driven::Step(Step::Failed {
+            Step::Failed {
                 error,
                 frames: produced,
-            }) => {
+            } => {
                 // The connection has not written the head, so it states the
                 // failure there: this step is the body's last.
-                let _ = frames
-                    .send(Produced::Failed {
-                        error,
-                        frames: produced,
-                    })
-                    .await;
+                let _ = frames.send(Err((error, produced))).await;
                 return;
             }
-            Driven::Message(Control::Pause(answer)) => {
-                let frozen = session.freeze();
-                let handable = frozen.is_some();
-                let _ = answer.send(frozen);
-                if !handable {
-                    // A response whose state cannot be frozen must not keep
-                    // running here: the process that hands the deployment over
-                    // does not wait for a response to end (design §7.5.1). End
-                    // it, and let the connection see the body end.
-                    tracing::error!(
-                        "a response in flight cannot be handed over; ending it rather than keeping it"
-                    );
-                    session.abort();
-                    return;
-                }
-                loop {
-                    match control.recv().await {
-                        Some(Control::Resume) => break,
-                        // Adopted: the next image consumes the request's events
-                        // from here on, and the request keeps generating.
-                        Some(Control::Adopted) => {
-                            session.detach();
-                            return;
-                        }
-                        // A second pause request finds the response already
-                        // frozen; dropping its answer tells the caller that it
-                        // cannot be frozen again.
-                        Some(Control::Pause(_)) => continue,
-                        // The connection went away without a decision: the
-                        // client is gone, so the request ends with it. An
-                        // abort ends it the same way.
-                        Some(Control::Abort) | None => {
-                            session.abort();
-                            return;
-                        }
-                    }
-                }
-            }
-            // The connection answered without the body: the request ends.
-            Driven::Message(Control::Abort) => {
-                session.abort();
-                return;
-            }
-            // A message while no pause is in flight carries nothing to do.
-            Driven::Message(Control::Resume | Control::Adopted) => {}
         }
     }
-}
-
-/// What a driver poll resolved to.
-enum Driven {
-    Step(Step),
-    Message(Control),
 }

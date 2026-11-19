@@ -2,7 +2,7 @@
 //! bodies the handlers write.
 //!
 //! Each endpoint module builds its own router over the served model and the
-//! daemon's connections (`crate::http::served::Served`: the leader, and the
+//! daemon's connections (`crate::http::state::AppState`: the leader, and the
 //! registry a response body is attached through); the HTTP layer registers
 //! the routers of the tasks the engine serves (`chat_completions`,
 //! `videos`).
@@ -31,7 +31,7 @@ use service::span::{self, Stage};
 use validator::Validate;
 
 use crate::api::protocol::{ListModelsResponse, ModelObject};
-use crate::http::served::Served;
+use crate::http::state::AppState;
 
 pub use error::{ApiError, Result};
 
@@ -51,10 +51,10 @@ pub struct RequestId(pub String);
 pub struct Trace(pub u64);
 
 /// The model listing route, `GET /v1/models`.
-pub(crate) fn models_router(served: Arc<Served>) -> Router {
+pub(crate) fn models_router(app: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/models", get(list_models))
-        .with_state(served)
+        .with_state(app)
 }
 
 /// Returns the served model, and every LoRA adapter its workers hold, in
@@ -63,7 +63,7 @@ pub(crate) fn models_router(served: Arc<Served>) -> Router {
 /// A server serves exactly one model, named by `Leader::served_model_name`,
 /// which a request names for the base model alone and an adapter's name
 /// for the model with that adapter, as vLLM lists them.
-async fn list_models(State(served): State<Arc<Served>>) -> Json<ListModelsResponse> {
+async fn list_models(State(app): State<Arc<AppState>>) -> Json<ListModelsResponse> {
     // OpenAI clients expect `created` to be a real Unix timestamp; the listing
     // reports the time it was produced.
     let created = crate::api::since_epoch().as_secs() as i64;
@@ -75,8 +75,8 @@ async fn list_models(State(served): State<Arc<Served>>) -> Json<ListModelsRespon
     };
     Json(ListModelsResponse {
         object: "list".to_string(),
-        data: std::iter::once(served.leader.served_model_name().to_string())
-            .chain(served.leader.adapter_names())
+        data: std::iter::once(app.leader.served_model_name().to_string())
+            .chain(app.leader.adapter_names())
             .map(model)
             .collect(),
     })

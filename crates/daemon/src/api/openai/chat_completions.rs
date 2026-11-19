@@ -52,17 +52,17 @@ use crate::api::protocol::{
     ChatFinishReason, ChatLogProbs, ChatLogProbsContent, ChatMessageDelta, FunctionCallDelta,
     FunctionCallResponse, ToolCall, ToolCallDelta, TopLogProb, Usage,
 };
-use crate::http::served::Served;
+use crate::http::state::AppState;
 
 /// The chat completions route.
 ///
 /// Every response's body is attached to the daemon's connection
-/// ([`Served::attach`]), so an exec freezes it at an engine event
+/// ([`AppState::attach`]), so an exec freezes it at an engine event
 /// boundary and the next image goes on writing it.
-pub(crate) fn router(served: Arc<Served>) -> Router {
+pub(crate) fn router(app: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
-        .with_state(served)
+        .with_state(app)
 }
 
 /// Runs one chat completion request through the engine.
@@ -72,7 +72,7 @@ pub(crate) fn router(served: Arc<Served>) -> Router {
 /// answered as one document, become `ApiError` responses; errors after an SSE
 /// stream has started are reported inside the stream.
 async fn chat_completions(
-    State(served): State<Arc<Served>>,
+    State(app): State<Arc<AppState>>,
     Extension(RequestId(base_id)): Extension<RequestId>,
     Extension(Trace(trace)): Extension<Trace>,
     ValidatedJson(body): ValidatedJson<ChatCompletionRequest>,
@@ -82,9 +82,9 @@ async fn chat_completions(
 
     // A request names the served model, or a loaded LoRA adapter, which it
     // then computes with and its response names.
-    let adapter = served.leader.adapter(&body.model);
+    let adapter = app.leader.adapter(&body.model);
     if adapter.is_none()
-        && let Err(error) = check_model_served(&body.model, &served.leader.served_model_name())
+        && let Err(error) = check_model_served(&body.model, &app.leader.served_model_name())
     {
         return error.into_response();
     }
@@ -94,7 +94,7 @@ async fn chat_completions(
         request_id = %request_id,
         engine_request_id = tracing::field::Empty,
     );
-    let (events, output) = match served
+    let (events, output) = match app
         .leader
         .generate(request_id.clone(), body, adapter, trace)
         .instrument(request_span.clone())
@@ -136,7 +136,7 @@ async fn chat_completions(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     // The response registers before it writes a frame, so an exec
     // pauses it at its next engine event boundary.
-    match served.attach(&mut response, session, opening, request_id) {
+    match app.attach(&mut response, session, opening, request_id) {
         Ok(()) => response,
         Err(error) => error.into_response(),
     }
@@ -299,9 +299,12 @@ impl ChatCollector {
     /// Fails as the response does: a rejected or failed request.
     pub fn push(&mut self, output: &RequestOutput) -> Result<(), ApiError> {
         match output {
-            RequestOutput::Accepted(prompt) => {
-                self.prompt_token_ids = prompt.token_ids.to_vec();
-                self.prompt_logprobs = prompt.logprobs.clone();
+            RequestOutput::Accepted {
+                prompt_token_ids,
+                prompt_logprobs,
+            } => {
+                self.prompt_token_ids = prompt_token_ids.to_vec();
+                self.prompt_logprobs = prompt_logprobs.clone();
             }
             RequestOutput::TokenDelta {
                 token_ids,
@@ -448,14 +451,16 @@ impl ChatStreamEmitter {
     ) -> Result<Vec<ChatCompletionStreamResponse>, ApiError> {
         let mut chunks = Vec::new();
         match output {
-            RequestOutput::Accepted(prompt) => {
+            RequestOutput::Accepted {
+                prompt_token_ids, ..
+            } => {
                 let mut chunk = start_chunk(
                     &self.response.request_id,
                     &self.response.response_model,
                     self.response.created,
                 );
                 if self.response.return_token_ids {
-                    chunk.prompt_token_ids = Some(prompt.token_ids.to_vec());
+                    chunk.prompt_token_ids = Some(prompt_token_ids.to_vec());
                 }
                 chunks.push(chunk);
             }
@@ -1114,7 +1119,7 @@ mod tests {
     use super::ChatStreamEmitter;
     use super::chat_response;
     use crate::api::output::chat::AssistantBlockKind;
-    use crate::api::output::{FinishReason, PromptInfo, RequestOutput, RequestUsage};
+    use crate::api::output::{FinishReason, RequestOutput, RequestUsage};
     use crate::api::protocol::ChatCompletionStreamResponse;
     use proto::handoff::assistant_block::Block;
     use proto::handoff::{DecodedLogprobs, DecodedPositionLogprobs, DecodedTokenLogprob};
@@ -1139,10 +1144,10 @@ mod tests {
     /// answer before its `TokenDelta` arrives.
     fn thinking_response() -> Vec<Result<RequestOutput, crate::api::output::OutputError>> {
         vec![
-            Ok(RequestOutput::Accepted(PromptInfo {
-                token_ids: vec![1].into(),
-                logprobs: None,
-            })),
+            Ok(RequestOutput::Accepted {
+                prompt_token_ids: vec![1].into(),
+                prompt_logprobs: None,
+            }),
             Ok(RequestOutput::OutputBlockStart {
                 index: 0,
                 kind: AssistantBlockKind::Reasoning,

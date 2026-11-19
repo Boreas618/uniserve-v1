@@ -249,12 +249,16 @@ impl OutputProcessor {
         for event in decoded {
             match event {
                 DecodedTextEvent::Start {
-                    prompt,
+                    prompt_token_ids,
+                    prompt_logprobs,
                     queued_at,
                     scheduled_at,
                 } => {
                     self.clock.scheduled(queued_at, scheduled_at);
-                    outputs.push(RequestOutput::Accepted(prompt));
+                    outputs.push(RequestOutput::Accepted {
+                        prompt_token_ids,
+                        prompt_logprobs,
+                    });
                     outputs.push(RequestOutput::Scheduled {
                         queued_at,
                         scheduled_at,

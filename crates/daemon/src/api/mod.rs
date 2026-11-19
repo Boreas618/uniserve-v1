@@ -6,7 +6,7 @@
 //! completion is parsed) is the built-in processor's, or the processor the deployment's module
 //! registers for the checkpoint's architecture ([`processing`]). The route
 //! handlers reach the served model through the leader ([`crate::Leader`]) and write their bodies
-//! on the daemon's own connections (`crate::http::served::Served`); output processing reads the
+//! on the daemon's own connections (`crate::http::state::AppState`); output processing reads the
 //! engine's side of a request through [`events::Events`] and [`events::Stats`], which the engine
 //! client implements and the tests replace. A request passes through its layers in one direction,
 //! route handler, `Processor`, the leader's hold and an engine, `OutputProcessor`, response: input

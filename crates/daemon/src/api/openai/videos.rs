@@ -37,13 +37,13 @@ use crate::api::openai::{ApiError, check_model_served};
 use crate::api::openai::{RequestId, Trace};
 use crate::api::output::video::ArtifactCollector;
 use crate::api::protocol::{VideoGenerationRequest, from_form};
-use crate::http::served::Served;
+use crate::http::state::AppState;
 use String;
 
 /// The state of the asynchronous video job routes.
 #[derive(Clone)]
 struct JobState {
-    served: Arc<Served>,
+    app: Arc<AppState>,
     jobs: Arc<VideoJobs>,
 }
 
@@ -51,20 +51,20 @@ struct JobState {
 ///
 /// Its body may carry condition media inline, so its body limit is
 /// `body_limit`, the configured media total.
-pub(crate) fn generation_router(served: Arc<Served>, body_limit: usize) -> Router {
+pub(crate) fn generation_router(app: Arc<AppState>, body_limit: usize) -> Router {
     Router::new()
         .route(
             "/v1/videos/sync",
             post(videos_sync).layer(DefaultBodyLimit::max(body_limit)),
         )
-        .with_state(served)
+        .with_state(app)
 }
 
 /// The asynchronous video job routes and `GET /v1/capabilities`.
 ///
 /// Job creation takes condition media inline like the synchronous route, so
 /// `POST /v1/videos` has the same `body_limit`.
-pub(crate) fn job_router(served: Arc<Served>, jobs: Arc<VideoJobs>, body_limit: usize) -> Router {
+pub(crate) fn job_router(app: Arc<AppState>, jobs: Arc<VideoJobs>, body_limit: usize) -> Router {
     Router::new()
         .route(
             "/v1/videos",
@@ -76,7 +76,7 @@ pub(crate) fn job_router(served: Arc<Served>, jobs: Arc<VideoJobs>, body_limit: 
         .route("/v1/videos/{id}", get(videos_get).delete(videos_delete))
         .route("/v1/videos/{id}/content", get(videos_content))
         .route("/v1/capabilities", get(capabilities))
-        .with_state(JobState { served, jobs })
+        .with_state(JobState { app, jobs })
 }
 
 /// Validates and streams one completed video artifact synchronously.
@@ -88,7 +88,7 @@ pub(crate) fn job_router(served: Arc<Served>, jobs: Arc<VideoJobs>, body_limit: 
 /// `503` for a rejection); any other stream that ends without an artifact is
 /// a `500`.
 async fn videos_sync(
-    State(served): State<Arc<Served>>,
+    State(app): State<Arc<AppState>>,
     Extension(RequestId(base_id)): Extension<RequestId>,
     Extension(Trace(trace)): Extension<Trace>,
     VideoBody(body): VideoBody,
@@ -96,11 +96,10 @@ async fn videos_sync(
     let started_at = Instant::now();
     let request_id = format!("vid-{base_id}");
 
-    if let Err(error) = check_model_served(&body.model, &served.leader.served_model_name()) {
+    if let Err(error) = check_model_served(&body.model, &app.leader.served_model_name()) {
         return error.into_response();
     }
-    let (processed, mut stream) = match served.leader.generate_video(request_id, body, trace).await
-    {
+    let (processed, mut stream) = match app.leader.generate_video(request_id, body, trace).await {
         Ok(generation) => generation,
         Err(error) => return ApiError::from(error).into_response(),
     };
@@ -272,16 +271,16 @@ impl VideoBody {
 /// consumes the request's stream and publishes progress and the final result,
 /// so the job continues after the HTTP response is sent or dropped.
 async fn videos_create(
-    State(JobState { served, jobs }): State<JobState>,
+    State(JobState { app, jobs }): State<JobState>,
     Extension(RequestId(base_id)): Extension<RequestId>,
     Extension(Trace(trace)): Extension<Trace>,
     VideoBody(body): VideoBody,
 ) -> Response {
     let request_id = format!("vid-{base_id}");
-    if let Err(error) = check_model_served(&body.model, &served.leader.served_model_name()) {
+    if let Err(error) = check_model_served(&body.model, &app.leader.served_model_name()) {
         return error.into_response();
     }
-    let (prepared, mut stream) = match served.leader.generate_video(request_id, body, trace).await {
+    let (prepared, mut stream) = match app.leader.generate_video(request_id, body, trace).await {
         Ok(generation) => generation,
         Err(error) => return ApiError::from(error).into_response(),
     };
@@ -292,7 +291,7 @@ async fn videos_create(
     let record = VideoJob {
         id: id.clone(),
         object: "video".to_owned(),
-        model: served.leader.served_model_name().to_string(),
+        model: app.leader.served_model_name().to_string(),
         created_at: crate::api::since_epoch().as_secs(),
         completed_at: None,
         expires_at: None,
@@ -304,7 +303,7 @@ async fn videos_create(
         phase: None,
         completed_steps: 0,
         // The deployment's denoiser fixes every request's step count.
-        total_steps: served
+        total_steps: app
             .leader
             .processor()
             .video_service()
@@ -410,10 +409,7 @@ async fn videos_content(State(state): State<JobState>, Path(id): Path<String>) -
     let body =
         crate::api::openai::run::VideoContentRun::new(id.clone(), "video/mp4".to_owned(), media);
     let opening = crate::api::body::Opening::Streamed { keep_alive: false };
-    match state
-        .served
-        .attach(&mut response, Box::new(body), opening, id)
-    {
+    match state.app.attach(&mut response, Box::new(body), opening, id) {
         Ok(()) => response,
         Err(error) => error.into_response(),
     }
@@ -452,8 +448,8 @@ fn media_body<M: AsRef<[u8]> + Send + Sync + 'static>(media: Arc<M>) -> Body {
 async fn capabilities(State(state): State<JobState>) -> Json<Value> {
     let settings = state.jobs.settings();
     Json(json!({
-        "model": state.served.leader.served_model_name().to_string(),
-        "video": state.served.leader.processor().video_capabilities(),
+        "model": state.app.leader.served_model_name().to_string(),
+        "video": state.app.leader.processor().video_capabilities(),
         "video_jobs": {
             "max_retained_bytes": settings.max_bytes,
             "retention_seconds": settings.retention.as_secs(),
