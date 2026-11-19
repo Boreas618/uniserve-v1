@@ -86,6 +86,12 @@ CHECKPOINTS: dict[str, Checkpoint] = {
     "qwen3-dense": Checkpoint(
         "Qwen/Qwen3-32B", "9216db5781bf21249d130ec9da846c4624c16137"
     ),
+    # Qwen3.8 Flash Next with its routed experts in NVFP4
+    # (`Qwen4ExpForConditionalGeneration`), the n-gram family's chat case.
+    "qwen3.8-flash-next-nvfp4": Checkpoint(
+        "RadixArk/Qwen3.8-Flash-Next-NVFP4",
+        "7b719225242aacd3dbd3f9407468c2ee9a9d2594",
+    ),
     # The same model's files with other weight values, which a weight
     # update moves a deployment to.
     "qwen3-other-weights": Checkpoint(
