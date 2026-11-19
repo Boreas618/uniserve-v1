@@ -2,9 +2,8 @@
 
 Every CUDA package's module is compiled here, one way:
 
-- a package that declares its compilation (``[compile]`` in its manifest,
-  ``crates/build-server/src/compile.rs``) is compiled by :func:`build` from its
-  request alone, with no code of its own;
+- a package that declares its compilation in its request is compiled by
+  :func:`build` from the request alone, with no code of its own;
 - a package whose compilation is computed from what it compiles against (a
   vendor's kernel table it selects from, a launcher another compiler exports,
   a pinned source tree) keeps a build module, ``src/build.py``, whose
@@ -30,7 +29,7 @@ Every compilation runs the nvcc of the request's toolchain description at
 ``-O3`` for the request's target, compiles position-independent host code
 with the include directories every native compile gets, runs at most the
 request's ``jobs`` compiler processes at once, keeps its intermediates in a
-scratch directory of the output the Build Server does not publish, and prints
+scratch directory of the output the compile cache does not publish, and prints
 each command and the compiler's whole output into the build's log; a failed
 step refuses the build, naming it.
 """
@@ -55,7 +54,7 @@ from uniserve_compile.request import Request
 OPTIMIZATION = "-O3"
 
 #: The name ``ops`` loads a native module by, and a cubin module and its
-#: launch metadata by (``crates/build-server/src/source.rs``).
+#: launch metadata by.
 MODULE_SO = "module.so"
 MODULE_CUBIN = "module.cubin"
 METADATA = "metadata.json"
@@ -140,7 +139,7 @@ def includes(request: Request) -> list[pathlib.Path]:
 
 def library(request: Request, name: str) -> Library:
     """Where the request's toolchain description states the library ``name``
-    (the names ``crates/build-server/src/compile.rs`` declares).
+    (the names a request's toolchain description states).
 
     ``cuda`` is the driver API, linked against the toolkit's stub so the
     serving process loads the driver's own library; ``cublasLt`` is a library
@@ -167,7 +166,7 @@ def library(request: Request, name: str) -> Library:
 @contextlib.contextmanager
 def scratch(request: Request) -> Iterator[pathlib.Path]:
     """A directory for the build's intermediates, removed when it ends: a dot
-    directory of the request's output, which the Build Server does not publish.
+    directory of the request's output, which the compile cache does not publish.
     """  # noqa: D205
     with tempfile.TemporaryDirectory(dir=request.output, prefix=".") as made:
         yield pathlib.Path(made)
