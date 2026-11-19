@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::executor::peers::Operate;
-use crate::executor::peers::messages::{DataOperation, FencesSwitched, RankOperation, RankReports};
+use crate::executor::peers::messages::{DataOperation, RankOperation, RankReports};
 use crate::process::binding::WeightsUpdated;
 use anyhow::{Context as _, Result, anyhow, bail};
 use arc_swap::ArcSwap;
@@ -408,34 +408,15 @@ fn here(binding: &Arc<WeightBinding>, operation: &RankOperation) -> Result<RankR
         // snapshot, which the scheduler node stores at `Tune` and a peer as it is relayed
         // ([`operate`]).
         RankOperation::Tune(_) => RankReports::None,
-        RankOperation::StartProfile(start) => {
-            RankReports::ProfileStarts(binding.start_profile(start)?)
-        }
-        RankOperation::StopProfile { session, reason } => {
-            RankReports::ProfileStops(binding.stop_profile(*session, reason)?)
-        }
-        RankOperation::ReleaseProfile {
-            session,
-            collector,
-            reason,
-        } => RankReports::ProfileReleases(binding.release_profile(*session, *collector, reason)?),
-        RankOperation::SwitchFences {
-            enabled,
-            off,
-            kernels,
-        } => RankReports::Fences(vec![switch_fences(*enabled, off, *kernels)?]),
         RankOperation::ReadSpans { since } => RankReports::Spans(vec![read_spans(*since)]),
     })
 }
 
 /// The spans this process keeps in its rings (`docs/profiling.md`) that ended at or after
-/// `since` (nanoseconds since the Unix epoch): its control thread's, its schedulers', its
-/// workers' and the timed kernels of its devices, which the range markers name by their sites.
+/// `since` (nanoseconds since the Unix epoch): its control thread's, its schedulers' and its
+/// workers'.
 fn read_spans(since: u64) -> Vec<service::span::Span> {
-    let markers = crate::profiling::markers::Markers::installed();
-    let mut spans = service::span::spans(&service::span::records(), |site| {
-        markers.and_then(|markers| markers.kernel(site))
-    });
+    let mut spans = service::span::spans(&service::span::records(), |_| None);
     spans.retain(|span| span.end >= since);
     spans
 }
@@ -580,21 +561,6 @@ fn prepared(preparations: &Receiver<Preparation>, generation: u64, bound: Durati
             ),
         }
     }
-}
-
-/// Writes the fence probes' device switch (`docs/profiling.md`): on when `enabled`, with the
-/// probed module classes `off` names switched off whatever `enabled` says, and the kernel probes
-/// on while both `enabled` and `kernels` are. The range markers read it in device storage, and
-/// writing it waits for nothing. A process without range markers says so.
-fn switch_fences(enabled: bool, off: &[String], kernels: bool) -> Result<FencesSwitched> {
-    let switched = crate::profiling::markers::Markers::installed()
-        .map(|markers| markers.switch(enabled, off, kernels))
-        .transpose()?;
-    Ok(FencesSwitched {
-        probes: switched.is_some(),
-        enabled,
-        off: switched.unwrap_or_default(),
-    })
 }
 
 #[cfg(test)]

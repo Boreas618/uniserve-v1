@@ -34,7 +34,6 @@
 //!   capture thread **captured**, which is installed in its runner's graphs; buckets to
 //!   **switch** to a prepared generation ahead of the others, or the generation to switch to
 //!   whole; a generation to **commit** and to **roll back**, each on every runner of the device;
-//! - a change of the device's **profiling session**;
 //! - a **wait** for stream events, which deferred storage release hangs on;
 //! - a **control operation**: a closure the worker calls with its runners. This is how a
 //!   memory owner or the engine runs what must happen at a batch boundary, with nothing in
@@ -174,7 +173,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 use ops::Generation;
 use platform::DeviceId;
 use platform::cupti::blocking::{Calls, Watched};
@@ -194,7 +193,6 @@ pub(crate) use self::queue::Queue;
 pub use self::sequences::Sequences;
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::profiling;
-use crate::profiling::session::{Change, ProfileAnswer, Session};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graph;
 use crate::runner::{GraphOptions, Runner};
@@ -327,12 +325,6 @@ pub(crate) enum Job {
     /// Roll the generation of this number back, on trial or prepared and never switched to: its
     /// graphs are released, and after a trial the generation it replaced serves again.
     Rollback(u64),
-    /// Change the device's profiling session; the rank's response to the daemon's operation is
-    /// sent to `response`.
-    Profile {
-        change: Change,
-        response: Sender<ProfileAnswer>,
-    },
     /// Call `operation` with the runners, once the device has passed everything they issued.
     Control {
         /// What the operation does, for a stall report and a failure.
@@ -387,7 +379,6 @@ impl Job {
             Self::Switch(_) => c"uniserve.worker.switch",
             Self::Commit(_) => c"uniserve.worker.commit",
             Self::Rollback(_) => c"uniserve.worker.rollback",
-            Self::Profile { .. } => c"uniserve.worker.profile",
             Self::Control { .. } => c"uniserve.worker.control",
         }
     }
@@ -443,7 +434,6 @@ impl std::fmt::Display for Job {
             Self::Switch(number) => write!(formatter, "switching to generation {number}"),
             Self::Commit(number) => write!(formatter, "committing generation {number}"),
             Self::Rollback(number) => write!(formatter, "rolling back generation {number}"),
-            Self::Profile { .. } => formatter.write_str("changing the profiling session"),
             Self::Control { label, .. } => formatter.write_str(label),
         }
     }
@@ -479,7 +469,7 @@ fn empty(batch: &Batch) -> bool {
 }
 
 /// Whether `batch` runs a forward on the device: it has rows, and its work is not the host's. Only
-/// such a batch is a step of a profiling session and marks one.
+/// such a batch is a step its graphs' probe points name.
 fn forwards(batch: &Batch) -> bool {
     !empty(batch) && !batch.shape.variant.host()
 }
@@ -533,8 +523,6 @@ pub struct Worker {
     counters: Arc<Counters>,
     /// What the generation update in flight has no comparison for; see [`Worker::uncompared`].
     uncompared: Arc<Mutex<Vec<String>>>,
-    /// Whether the device records a profiling session; see [`Worker::profiled`].
-    profiled: Arc<std::sync::atomic::AtomicBool>,
     /// The device's fault, which the worker thread settles; see [`Worker::on_fault`].
     fault: Arc<Fault>,
     thread: Option<JoinHandle<()>>,
@@ -552,8 +540,7 @@ impl Worker {
     ///
     /// `device` is the CUDA device the runners issue on: the worker keeps its context current on
     /// the thread and checks it for a sticky error. `None` is a worker of runners that hold no
-    /// device (host work, or graphs made by [`Graphs::meta`](crate::runner::graphs::Graphs::meta)),
-    /// which records no profiling session.
+    /// device (host work, or graphs made by [`Graphs::meta`](crate::runner::graphs::Graphs::meta)).
     ///
     /// From this call on the runners and the tables are the worker thread's alone.
     ///
@@ -614,7 +601,6 @@ impl Worker {
         let first = kernels.number();
         let counters = Arc::new(Counters::default());
         let uncompared = Arc::new(Mutex::new(Vec::new()));
-        let profiled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fault = Arc::new(Fault::default());
 
         let state = Thread {
@@ -628,11 +614,9 @@ impl Worker {
             cancelled: BTreeMap::new(),
             counters: Arc::clone(&counters),
             uncompared: Arc::clone(&uncompared),
-            profiled: Arc::clone(&profiled),
             compared: (Vec::new(), 0.0),
             sticky: None,
             fault: Arc::clone(&fault),
-            session: None,
             blocking: Calls::default(),
             forwards: (0, 0),
             counts_stated: std::time::Instant::now(),
@@ -660,7 +644,6 @@ impl Worker {
             queue,
             counters,
             uncompared,
-            profiled,
             fault,
             thread: Some(thread),
         })
@@ -965,27 +948,6 @@ impl Worker {
         self.queue.submit(Job::Rollback(number))
     }
 
-    /// Whether the device records a profiling session now: what a kernel generation that
-    /// switches CUPTI's PC sampling waits for the end of, since a session's collectors were
-    /// chosen against the mode it started under.
-    pub(crate) fn profiled(&self) -> bool {
-        self.profiled.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Changes the device's profiling session between two batches and returns the rank's
-    /// response to the daemon's operation. It waits for the worker, so it is a work thread's
-    /// call and never the control thread's.
-    ///
-    /// # Errors
-    ///
-    /// When the session refuses the change, the worker has no device, or the queue is closed.
-    pub(crate) fn profile(&self, change: Change) -> Result<ProfileAnswer> {
-        let (response, responded) = crossbeam_channel::bounded(1);
-        let submission = self.queue.submit(Job::Profile { change, response })?;
-
-        returned(&submission, &responded)
-    }
-
     /// Submits the control operation `operation`, named `label` in a stall report and a failure:
     /// the worker calls it between the jobs submitted before and after it, once the device
     /// has passed everything the runners issued.
@@ -1159,8 +1121,6 @@ struct Thread {
     cancelled: BTreeMap<u64, Arc<std::sync::atomic::AtomicBool>>,
     counters: Arc<Counters>,
     uncompared: Arc<Mutex<Vec<String>>>,
-    /// Whether `session` holds a session, as [`Worker::profiled`] states it.
-    profiled: Arc<std::sync::atomic::AtomicBool>,
     /// The functions the generation being prepared changes and its tolerance ([`Reshape`]):
     /// what its paired forwards compare, when it changes the model.
     compared: (Vec<String>, f32),
@@ -1169,8 +1129,6 @@ struct Thread {
     sticky: Option<platform::Error>,
     /// The device's fault, settled with the sticky error once it was seen.
     fault: Arc<Fault>,
-    /// The profiling session that records the device, while one does.
-    session: Option<Session>,
     /// This thread's driver calls that waited for the device, when its last batch output left.
     blocking: Calls,
     /// The runners' serving forwards, graphs replayed and forwards run eagerly, summed over the
@@ -1239,11 +1197,6 @@ impl Thread {
             rank: u32::try_from(self.rank).unwrap_or(u32::MAX),
         };
         service::span::label(label);
-        if let (Some(device), Some(markers)) =
-            (self.device, profiling::markers::Markers::installed())
-        {
-            markers.label(device, label);
-        }
 
         while let Some(Entry {
             job,
@@ -1523,22 +1476,6 @@ impl Thread {
                 self.rollback(number)?;
                 Ok(done)
             }
-            Job::Profile { change, response } => {
-                let device = self.device.ok_or(Error::State(
-                    "a worker with no device records no profiling session",
-                ))?;
-
-                // A session's collectors start and stop with nothing of the device in flight.
-                self.settle()?;
-                let changed = Session::change(&mut self.session, change, device);
-                self.profiled
-                    .store(self.session.is_some(), std::sync::atomic::Ordering::Release);
-                let changed = changed?;
-
-                // A caller that stopped waiting has nothing to be told.
-                let _ = response.send(changed);
-                Ok(done)
-            }
             Job::Control { operation, .. } => {
                 self.settle()?;
                 operation(&mut self.runners)?;
@@ -1564,8 +1501,7 @@ impl Thread {
     /// copy budget admits start with a numbered batch every rank of the group runs. Returns the
     /// output and the stamped `Finish` of each copy that ran, or, when the runner started the
     /// batch's host work ([`Runner::start`]), the batch's remainder, which waits for that work.
-    /// A batch with no rows and a host batch are no step of a profiling session and mark none:
-    /// their runner runs no forward.
+    /// A batch with no rows and a host batch mark no step: their runner runs no forward.
     ///
     /// # Errors
     ///
@@ -1581,17 +1517,6 @@ impl Thread {
         let step = batch.id.0;
         let queued = (queued, Instant::now());
 
-        // A session's window is made of whole steps: its collectors are armed and disarmed
-        // between two steps, with nothing of the device in flight.
-        let stage = batch.shape.variant.stage().name();
-        if forwards(&batch)
-            && self
-                .session
-                .as_mut()
-                .is_some_and(|session| session.begin(step, stage))
-        {
-            self.apply_session()?;
-        }
         self.write_tables()?;
         let copies = if sequence.is_some() && alone(&batch)?.is_none() {
             self.start_copies(index, batch.copy_budget)
@@ -1602,7 +1527,7 @@ impl Thread {
         // The step's range markers are launched by the graphs, around the forward itself, which
         // `start` may issue.
         if forwards(&batch) {
-            self.runners[index].graphs().mark_step(step, stage);
+            self.runners[index].graphs().mark_step(step);
         }
         // Every forward of the batch replays graphs of at most the generation its scheduler
         // stamped it with.
@@ -1658,8 +1583,6 @@ impl Thread {
         (copies, issuers): Started,
         (queued, started): (Duration, Instant),
     ) -> Result<(BatchOutput, Vec<Request>)> {
-        let step = batch.id.0;
-
         // The batch ends with its copies, whichever runners issued them.
         let output = output.and_then(|output| {
             for &index in &issuers {
@@ -1671,15 +1594,6 @@ impl Thread {
             Ok(output) => output,
             Err(error) => return Err(self.failed(error, Some(sequence), copies)),
         };
-
-        if forwards(batch)
-            && self
-                .session
-                .as_mut()
-                .is_some_and(|session| session.end(step))
-        {
-            self.apply_session()?;
-        }
 
         // The batch ended, and the copies with it.
         let finished = self.finish(copies, sequence)?;
@@ -1703,7 +1617,6 @@ impl Thread {
                 .saturating_add(output.timing.host_us);
             output.forward_stats = profiling::forward_stats(
                 device,
-                self.session.as_mut(),
                 &mut self.blocking,
                 ran,
                 step_us,
@@ -1746,7 +1659,7 @@ impl Thread {
             tracing::info!(
                 device = ?self.device,
                 phase = ?batch.phase,
-                batch = step,
+                batch = batch.id.0,
                 queued_ms = queued.as_millis() as u64,
                 total_ms = started.elapsed().as_millis() as u64,
                 "a media batch was executed"
@@ -2369,17 +2282,6 @@ impl Thread {
         for runner in &mut self.runners {
             runner.graphs().wait()?;
             runner.wait_copies()?;
-        }
-        Ok(())
-    }
-
-    /// Changes the session's collectors as its window asks, with nothing of the device in
-    /// flight.
-    fn apply_session(&mut self) -> Result<()> {
-        self.settle()?;
-
-        if let Some(session) = self.session.as_mut() {
-            session.apply();
         }
         Ok(())
     }

@@ -135,24 +135,6 @@ fn update(recorder: &Recorder, report: &UpdateReport) {
     log(recorder, "update", labels, fields_of(report), message);
 }
 
-/// Records that replica `replica`'s profiling session `session` entered the state it states.
-pub(crate) fn profile(recorder: &Recorder, replica: usize, session: &crate::profiling::Session) {
-    let labels = [
-        ("replica".to_owned(), replica.to_string()),
-        ("session".to_owned(), session.id.to_string()),
-    ]
-    .into();
-    let message = match &session.end_reason {
-        Some(reason) => format!("profiling session {} ended: {reason}", session.id),
-        None => format!(
-            "profiling session {} is {}",
-            session.id,
-            name_of(&session.state)
-        ),
-    };
-    log(recorder, "profile", labels, fields_of(session), message);
-}
-
 /// Records the transitions of `leader` and samples its gauges until `stop` is cancelled: every
 /// phase its updates enter, every change of a replica's serving state, and the gauges every
 /// [`PERIOD`].

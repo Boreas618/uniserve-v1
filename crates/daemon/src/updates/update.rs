@@ -846,20 +846,12 @@ impl Update {
         }
     }
 
-    /// `Prepare` to every serving engine, with the target's policy, where its
-    /// kernel probes lie, and the options its graphs are captured for.
+    /// `Prepare` to every serving engine, with the target's policy and the options its graphs
+    /// are captured for, its package among them, whose probes place the graphs' probe points.
     fn prepare_generation(&mut self, processes: &mut Processes) {
         let modules = &self.target.modules;
         let prepare = command(command::Kind::Prepare(process::Prepare {
             policy: Some((&modules.policy).into()),
-            kernel_instance: self.target.engine.profiling.kernel_instance,
-            fence_modules: self
-                .target
-                .engine
-                .profiling
-                .fence_modules
-                .clone()
-                .map(|patterns| process::FenceModules { patterns }),
             graphs: Some((&self.target.engine.graph_options()).into()),
         }));
         for node in &self.nodes {

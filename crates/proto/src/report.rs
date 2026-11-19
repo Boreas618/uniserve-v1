@@ -15,7 +15,7 @@ mod forward;
 mod wire;
 
 pub use forward::{
-    BlockingCall, FenceStep, ForwardStats, KernelLaunch, ProfileProgress, StreamTime,
+    BlockingCall, ForwardStats, KernelLaunch, StreamTime,
 };
 use serde::{Deserialize, Serialize};
 
@@ -187,6 +187,19 @@ pub struct SchedulerStats {
     pub device_pages: Pages,
     /// The KV cache's pages on the host tier (gauge); zero without a host tier.
     pub host_pages: Pages,
+    /// The values the engine's probes wrote in the interval, in the order written: the
+    /// deployment's time series take them (`specs/design.md` §9).
+    pub samples: Vec<Sample>,
+}
+
+/// One value a probe wrote: a counter's increase (`kind` 0), a gauge's reading (1) or a
+/// histogram's observation (2), under its metric's name and labels.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sample {
+    pub kind: u32,
+    pub name: String,
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub value: f64,
 }
 
 /// The pages of one tier of a scheduler's KV cache: a page is a block of one cache class,

@@ -982,16 +982,16 @@ impl MainProcess {
             Ok(generation) => generation,
             Err(report) => return self.report(report),
         };
-        // Where the generation places its kernel probes and which module classes carry its
-        // fence probes, which every capture of it follows: a bucket whose serving graph holds
-        // them elsewhere is captured again.
+        // The device functions the probes of the generation's package attach to, whose stamps
+        // every capture of it carries: a bucket whose serving graph holds other stamps is
+        // captured again.
         if let Some(markers) = crate::profiling::markers::Markers::installed() {
-            markers.place(generation, prepare.kernel_instance);
-            let classes = prepare
-                .fence_modules
-                .as_ref()
-                .map(|modules| modules.patterns.clone());
-            markers.place_classes(generation, classes);
+            let package = prepare
+                .graphs
+                .clone()
+                .and_then(|graphs| proto::config::GraphOptions::try_from(graphs).ok())
+                .map_or_else(|| self.options.package.clone(), |graphs| graphs.package);
+            markers.place(generation, crate::probes::device(package.as_ref()));
         }
         let shaped = match self.shaped(prepare.graphs.clone()) {
             Ok(shaped) => shaped,
@@ -1061,41 +1061,7 @@ impl MainProcess {
             options: options.stated,
             bounds,
         });
-        // A generation that switches CUPTI's PC sampling captures every graph under the mode
-        // it serves in, which the devices take before its captures and give back with it.
-        let sampling = options
-            .as_ref()
-            .filter(|options| options.recapture)
-            .map(|options| {
-                let devices: Vec<platform::DeviceId> = workers
-                    .iter()
-                    .filter_map(|worker| worker.device())
-                    .collect();
-                (
-                    options.stated.graph_pc_sampling,
-                    devices,
-                    Arc::clone(&engine.counters),
-                    Arc::clone(&engine.streams),
-                )
-            });
         self.work(Box::new(move || {
-            if let Some((on, devices, counters, streams)) = &sampling {
-                let profiled = workers.iter().any(|worker| worker.profiled());
-                let switched = match profiled {
-                    true => Err(anyhow::anyhow!(
-                        "a profiling session records a device, whose collectors were chosen \
-                         against CUPTI's mode: end it before profiling_config.graph_pc_sampling \
-                         changes"
-                    )),
-                    false => {
-                        crate::profiling::pc_sampling::switch(devices, *on, (counters, streams))
-                            .map_err(anyhow::Error::from)
-                    }
-                };
-                if let Err(error) = switched {
-                    return done(move |main| main.prepared(generation, Err(error)));
-                }
-            }
             let prepared =
                 generation::kernels(&workers, (generation, options.as_ref()), &binding, &room)
                     .and_then(|()| {
@@ -1119,12 +1085,6 @@ impl MainProcess {
                         };
                         Ok((prepared, uncompared))
                     });
-            if let (Err(_), Some((on, devices, counters, streams))) = (&prepared, &sampling) {
-                let back = crate::profiling::pc_sampling::switch(devices, !on, (counters, streams));
-                if let Err(error) = back {
-                    tracing::warn!(%error, "CUPTI's PC sampling was not switched back");
-                }
-            }
             done(move |main| main.prepared(generation, prepared))
         }));
     }
@@ -1157,7 +1117,10 @@ impl MainProcess {
         let runners = shapes::runner_options(config, &stated)
             .map_err(|error| format!("the generation's graph options: {error:#}"))?;
         let bounds = engine.bounds().under(config, &runners, stated.max_logprobs);
-        let recapture = stated.graph_pc_sampling != self.options.graph_pc_sampling;
+        // A generation whose package's probes attach to other device functions captures every
+        // graph again, with the stamps moved.
+        let recapture = crate::probes::device(stated.package.as_ref())
+            != crate::probes::device(self.options.package.as_ref());
         let compared = compared(&self.options, &stated, &self.launch.engine_config)?;
         Ok(Some((
             generation::Options {
@@ -1168,30 +1131,6 @@ impl MainProcess {
             },
             bounds,
         )))
-    }
-
-    /// Switches CUPTI's PC sampling of this process's devices' graphs to `on` on the operations
-    /// thread, for a generation given back whose graphs were captured under the other mode
-    /// (`crate::profiling::pc_sampling::switch`).
-    fn sample_graphs(&mut self, on: bool) {
-        let Some(engine) = self.engine.as_ref() else {
-            return;
-        };
-        let devices: Vec<platform::DeviceId> = engine
-            .workers
-            .iter()
-            .filter_map(|worker| worker.device())
-            .collect();
-        let (counters, streams) = (Arc::clone(&engine.counters), Arc::clone(&engine.streams));
-        self.serial(Box::new(move || {
-            let switched =
-                crate::profiling::pc_sampling::switch(&devices, on, (&counters, &streams));
-            done(move |_| {
-                if let Err(error) = switched {
-                    tracing::warn!(%error, on, "CUPTI's PC sampling was not switched back");
-                }
-            })
-        }));
     }
 
     fn prepared(&mut self, generation: u64, prepared: Result<(Prepared, Vec<String>)>) {
@@ -1230,14 +1169,9 @@ impl MainProcess {
         }
     }
 
-    /// Discards `generation`, prepared or being prepared, on the operations thread. A prepared
-    /// generation that switched CUPTI's PC sampling switches it back.
+    /// Discards `generation`, prepared or being prepared, on the operations thread.
     fn discard(&mut self, generation: u64) {
-        let switched = self
-            .prepared
-            .take()
-            .and_then(|prepared| prepared.shaped)
-            .filter(|shaped| shaped.options.graph_pc_sampling != self.options.graph_pc_sampling);
+        self.prepared = None;
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
@@ -1252,9 +1186,6 @@ impl MainProcess {
                 }
             })
         }));
-        if switched.is_some() {
-            self.sample_graphs(self.options.graph_pc_sampling);
-        }
     }
 
     /// `Switch`: the prepared generation's policy executes from one batch boundary of every
@@ -1335,6 +1266,8 @@ impl MainProcess {
             engine.set_bounds(shaped.bounds);
             self.kept_options = Some(kept);
             self.announce(true);
+            // The probes of the package that serves from now on close the spans.
+            crate::probes::serve(self.options.package.as_ref());
         }
         self.report(lifecycle::report(proto::process::report::Kind::Switched(
             proto::process::Switched { generation },
@@ -1474,13 +1407,10 @@ impl MainProcess {
         if let (Some((options, bounds)), Some(engine)) =
             (self.kept_options.take(), self.engine.as_mut())
         {
-            let sampled = options.graph_pc_sampling != self.options.graph_pc_sampling;
             self.options = options;
             engine.set_bounds(bounds);
             self.announce(true);
-            if sampled {
-                self.sample_graphs(self.options.graph_pc_sampling);
-            }
+            crate::probes::serve(self.options.package.as_ref());
         }
         self.grow_after_update();
         self.report(lifecycle::rolled_back(reason));
@@ -1724,41 +1654,6 @@ impl MainProcess {
                 let operation = RankOperation::UnloadAdapter { slot: unload.slot };
                 self.on_ranks(front, unload.id, Ok(operation));
             }
-            Kind::StartProfile(start) => {
-                let operation = start
-                    .session
-                    .as_ref()
-                    .ok_or_else(|| "a profiling start states no session".to_owned())
-                    .and_then(proto::profile::SessionStart::try_from)
-                    .map(|session| RankOperation::StartProfile(Box::new(session)));
-                self.on_ranks(front, start.id, operation);
-            }
-            Kind::StopProfile(stop) => {
-                let operation = RankOperation::StopProfile {
-                    session: stop.session,
-                    reason: stop.reason,
-                };
-                self.on_ranks(front, stop.id, Ok(operation));
-            }
-            Kind::ReleaseProfile(release) => {
-                let operation =
-                    proto::profile::Collector::from_wire(release.collector).map(|collector| {
-                        RankOperation::ReleaseProfile {
-                            session: release.session,
-                            collector,
-                            reason: release.reason,
-                        }
-                    });
-                self.on_ranks(front, release.id, operation);
-            }
-            Kind::SwitchFences(switch) => {
-                let operation = RankOperation::SwitchFences {
-                    enabled: switch.enabled,
-                    off: switch.off,
-                    kernels: switch.kernels,
-                };
-                self.on_ranks(front, switch.id, Ok(operation));
-            }
             Kind::ReadSpans(read) => self.read_spans(front, read.id, read.since),
             Kind::Tune(tune) => self.tune(front, &tune),
             Kind::MeasureRoom(measure) => self.measure_room(front, measure),
@@ -1852,7 +1747,10 @@ impl MainProcess {
         let options = stated.and_then(|stated| match stated {
             Some(stated) if stated != self.options => {
                 let runners = shapes::runner_options(&self.launch.engine_config, &stated)?;
-                let recapture = stated.graph_pc_sampling != self.options.graph_pc_sampling;
+                // A generation whose package's probes attach to other device functions captures every
+        // graph again, with the stamps moved.
+        let recapture = crate::probes::device(stated.package.as_ref())
+            != crate::probes::device(self.options.package.as_ref());
                 let compared = compared(&self.options, &stated, &self.launch.engine_config)
                     .map_err(anyhow::Error::msg)?;
                 Ok(Some(generation::Options {
@@ -1910,7 +1808,7 @@ impl MainProcess {
         worker.compare_timeout = tuning.compare_timeout;
         self.launch.engine_config.profiling.nvtx_ranges = tuning.nvtx_ranges;
         self.next_metrics = self.next_metrics.min(Instant::now() + tuning.report_period);
-        crate::profiling::collectors::configure_nvtx(tuning.nvtx_ranges);
+        crate::profiling::ranges::set_enabled(tuning.nvtx_ranges);
         self.tuned = Some(tuning);
     }
 
@@ -2198,27 +2096,8 @@ fn rank_reports(reports: RankReports) -> Option<wire::operated::Reports> {
                 })
                 .collect(),
         }),
-        RankReports::ProfileStarts(ranks) => Reports::ProfileStarts(wire::ProfileStarts {
-            ranks: ranks.iter().map(wire::ProfileStart::from).collect(),
-        }),
-        RankReports::ProfileStops(ranks) => Reports::ProfileStops(wire::ProfileStops {
-            ranks: ranks.iter().map(wire::ProfileStop::from).collect(),
-        }),
-        RankReports::ProfileReleases(ranks) => Reports::ProfileReleases(wire::ProfileReleases {
-            ranks: ranks.iter().map(wire::ProfileRelease::from).collect(),
-        }),
         // A read of the spans answers with its own message ([`Main::read_spans`]).
         RankReports::Spans(_) => return None,
-        RankReports::Fences(processes) => Reports::FenceSwitches(wire::FenceSwitches {
-            processes: processes
-                .into_iter()
-                .map(|switched| wire::FencesSwitched {
-                    probes: switched.probes,
-                    enabled: switched.enabled,
-                    off: switched.off,
-                })
-                .collect(),
-        }),
     })
 }
 

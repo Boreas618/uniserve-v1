@@ -31,7 +31,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use proto::profile::{Collector, RankRelease, RankStart, RankStop, SessionStart};
 use serde::{Deserialize, Serialize};
 use storage::runtime::{Completion, GroupId, Open, Opened, Request, RequestId, Segments};
 
@@ -319,25 +318,6 @@ pub enum RankOperation {
     /// control thread takes what it reads itself (its watchdog's bound, its report period, its
     /// comparison bound, its NVTX ranges). Answers [`RankReports::None`].
     Tune(Box<proto::config::Tuning>),
-    /// Starts a profiling session. Answers [`RankReports::ProfileStarts`].
-    StartProfile(Box<SessionStart>),
-    /// Ends profiling session `session` for `reason`. Answers [`RankReports::ProfileStops`].
-    StopProfile { session: u64, reason: String },
-    /// Turns `collector` of profiling session `session` off for `reason`. Answers
-    /// [`RankReports::ProfileReleases`].
-    ReleaseProfile {
-        session: u64,
-        collector: Collector,
-        reason: String,
-    },
-    /// Switches the fence probes on or off, the module classes `off` names off whatever
-    /// `enabled` says, and the kernel probes as `kernels` says while `enabled` holds. Answers
-    /// [`RankReports::Fences`].
-    SwitchFences {
-        enabled: bool,
-        off: Vec<String>,
-        kernels: bool,
-    },
     /// Reads the spans the process keeps in its rings that ended at or after `since`
     /// (nanoseconds since the Unix epoch). Answers [`RankReports::Spans`].
     ReadSpans { since: u64 },
@@ -352,11 +332,6 @@ pub(crate) enum RankReports {
     None,
     ExpertAllocations(Vec<ExpertAllocation>),
     Adapters(Vec<AdapterReport>),
-    ProfileStarts(Vec<RankStart>),
-    ProfileStops(Vec<RankStop>),
-    ProfileReleases(Vec<RankRelease>),
-    /// Each process's switch of its fence probes.
-    Fences(Vec<FencesSwitched>),
     /// Each process's spans, as it named them.
     Spans(Vec<Vec<service::span::Span>>),
 }
@@ -372,10 +347,6 @@ impl RankReports {
             (Self::None, Self::None) => {}
             (Self::ExpertAllocations(ours), Self::ExpertAllocations(theirs)) => ours.extend(theirs),
             (Self::Adapters(ours), Self::Adapters(theirs)) => ours.extend(theirs),
-            (Self::ProfileStarts(ours), Self::ProfileStarts(theirs)) => ours.extend(theirs),
-            (Self::ProfileStops(ours), Self::ProfileStops(theirs)) => ours.extend(theirs),
-            (Self::ProfileReleases(ours), Self::ProfileReleases(theirs)) => ours.extend(theirs),
-            (Self::Fences(ours), Self::Fences(theirs)) => ours.extend(theirs),
             (Self::Spans(ours), Self::Spans(theirs)) => ours.extend(theirs),
             (ours, theirs) => {
                 return Err(format!(
@@ -401,15 +372,6 @@ pub(crate) struct ExpertAllocation {
 pub(crate) struct AdapterReport {
     pub(crate) slot: u32,
     pub(crate) tensors: Option<u32>,
-}
-
-/// One process's switch of its fence probes: whether its graphs hold probes at all, the switch
-/// it applied, and the probed classes it switched off.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct FencesSwitched {
-    pub(crate) probes: bool,
-    pub(crate) enabled: bool,
-    pub(crate) off: Vec<String>,
 }
 
 /// Kind discriminator carried by each worker response frame.

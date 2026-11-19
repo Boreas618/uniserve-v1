@@ -151,6 +151,9 @@ processing = { path = "crates/processing" }
 processing-testing = { path = "crates/processing/testing" }
 program = { path = "crates/program" }
 registry = { path = "crates/registry" }
+# The built-in probes: the request probes the daemon runs, the step probes the engine runs.
+request-probes = { path = "packages/request-probes" }
+step-probes = { path = "packages/step-probes" }
 build-server = { path = "crates/build-server" }
 compile = { path = "crates/compile" }
 kernels = { path = "crates/kernels" }
@@ -262,8 +265,8 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 # (`storage::events`).
 rmp = "0.8.15"
 rmp-serde = "1.3.1"
-# A profiling session's file: SQLite, built from its amalgamation so the
-# engine depends on no system SQLite.
+# An Nsight Systems export (`uniserve-profile trace`): SQLite, built from its
+# amalgamation so the tree depends on no system SQLite.
 rusqlite = { version = "0.41.0", features = ["bundled"] }
 # The safetensors format: the header a checkpoint file starts with, and its tensors.
 safetensors = "0.8.0"

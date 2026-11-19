@@ -10,8 +10,6 @@
 //! - [`request`]: what the leader daemon submits to an engine process and the
 //!   events it receives back, as the Rust values both ends work with.
 //! - [`report`]: the schedulers' statistics an engine reports to its daemon.
-//! - [`profile`]: the profiling sessions the leader daemon starts on the
-//!   workers, JSON in worker hooks.
 //! - [`module`]: the package revisions an epoch fills its operators with, the phases
 //!   and slots they fill, and the operators a build has.
 //! - [`admin`]: the fields of the observation rows a node's admin API answers, JSON, which
@@ -37,7 +35,6 @@ pub mod config;
 pub mod histogram;
 pub mod media;
 pub mod module;
-pub mod profile;
 pub mod reload;
 pub mod report;
 pub mod request;

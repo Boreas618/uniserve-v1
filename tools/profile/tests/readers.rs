@@ -1,14 +1,11 @@
 //! The readers of `profile` at their public boundary: an Nsight Systems export's
-//! hints (`nsys::analyze`), a cProfile capture's call edges (`calls::analyze`),
-//! and a profiling session's file read through `uniserve-profile`.
+//! hints (`nsys::analyze`) and a cProfile capture's call edges (`calls::analyze`).
 
 #![cfg(test)]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use profile::{calls, nsys};
-use serde_json::Value;
 
 /// A fragment of an Nsight Systems export: two threads of one process share a
 /// correlation id; the first thread's Runtime wait has a backtrace record of its
@@ -191,84 +188,4 @@ fn native_callbacks_and_python_calls_have_separate_directions() {
             .iter()
             .any(|note| note.contains("coverage is unknown"))
     );
-}
-
-/// A session file in the engine's schema (`crates/engine/src/profiling/schema.sql`)
-/// of rank 0: one kernel, and one probed module call of step 3 on device 0
-/// whose `%globaltimer` clock sample aligns it 1000 ns later on CUPTI's clock.
-fn session(directory: &Path) -> PathBuf {
-    let path = directory.join("profile-1-epoch1-rank0.sqlite");
-    let db = rusqlite::Connection::open(&path).expect("a session file");
-    db.execute_batch(include_str!(
-        "../../../crates/engine/src/profiling/schema.sql"
-    ))
-    .expect("the schema");
-    db.execute_batch(
-        "INSERT INTO metadata VALUES ('rank', '0'), ('session', '1'), ('epoch', '1'), ('device', '0');
-         INSERT INTO strings VALUES (1, 'gemm_kernel');
-         INSERT INTO collectors VALUES ('timeline', 'prepared', 1, ''), ('timeline', 'ended', 9, '');
-         INSERT INTO kernel (start, end, device, context, stream, correlation, name)
-             VALUES (5000, 6000, 0, 1, 7, 11, 1);
-         INSERT INTO clocks (source, device, gpu, realtime, cupti, uncertainty)
-             VALUES ('globaltimer', 0, 0, 0, 1000, 10);
-         INSERT INTO fence_probe VALUES (0, 0, 'forward', 'model.layers.0', 'TransformerLayer');
-         INSERT INTO fence VALUES (0, 2000, 0, 3), (0, 2500, 1, 3);",
-    )
-    .expect("the session's records");
-    path
-}
-
-/// `summary` states the file's worker, collectors and rows by table, and
-/// `perfetto` writes a trace with the kernel on its stream's track and the
-/// probed module's call on its device's fence track, aligned to CUPTI's clock.
-#[test]
-fn a_session_file_is_summarized_and_converted() {
-    let directory = tempfile::tempdir().expect("a scratch directory");
-    let path = session(directory.path());
-    let command = env!("CARGO_BIN_EXE_uniserve-profile");
-
-    let output = Command::new(command)
-        .arg("summary")
-        .arg(&path)
-        .output()
-        .expect("the reader runs");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let summary: Value = serde_json::from_slice(&output.stdout).expect("a JSON summary");
-    assert_eq!(summary[0]["rank"], 0);
-    assert_eq!(summary[0]["session"], 1);
-    assert_eq!(summary[0]["rows"]["kernel"], 1);
-    assert_eq!(summary[0]["rows"]["fence"], 2);
-    assert_eq!(summary[0]["collectors"].as_array().map(Vec::len), Some(2));
-
-    let trace = directory.path().join("trace.json");
-    let status = Command::new(command)
-        .arg("perfetto")
-        .arg(&path)
-        .arg("-o")
-        .arg(&trace)
-        .status()
-        .expect("the converter runs");
-    assert!(status.success());
-    let trace: Value =
-        serde_json::from_str(&std::fs::read_to_string(&trace).expect("a trace")).expect("JSON");
-    let events = trace["traceEvents"].as_array().expect("events");
-    let slice = |name: &str| {
-        events
-            .iter()
-            .find(|event| event["ph"] == "X" && event["name"] == name)
-            .unwrap_or_else(|| panic!("no slice {name}"))
-    };
-    // Times start at the earliest event (the module's call, at 2000 + 1000 ns),
-    // in microseconds.
-    let layer = slice("TransformerLayer");
-    assert_eq!(layer["ts"], 0.0);
-    assert_eq!(layer["dur"], 0.5);
-    assert_eq!(layer["args"]["path"], "model.layers.0");
-    let kernel = slice("gemm_kernel");
-    assert_eq!(kernel["ts"], 2.0);
-    assert_eq!(kernel["dur"], 1.0);
 }

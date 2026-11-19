@@ -76,7 +76,6 @@ use crate::qwen3::Qwen3VlModel;
 pub const FAMILY: Family = Family {
     request: processing::minimax_h3::FAMILY,
     model: Model::Video(&MinimaxH3Family),
-    step_stack: crate::minimax_h3::transformer::TRANSFORMER,
 };
 
 /// The family's value, which [`FAMILY`] refers to.

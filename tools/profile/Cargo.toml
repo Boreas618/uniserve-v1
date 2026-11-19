@@ -1,6 +1,6 @@
 [package]
 name = "profile"
-description = "Reads profiling evidence: a deployment's `span` events through its admin socket, as a Perfetto trace; a session's per-worker SQLite files, as a summary or a Perfetto trace; Nsight Systems exports and cProfile call graphs, as advisory execution hints."
+description = "Reads profiling evidence: a deployment's `span` events through its admin socket, as a Perfetto trace; Nsight Systems exports and cProfile call graphs, as advisory execution hints."
 version = "2.0.0"
 edition = "2024"
 publish = false

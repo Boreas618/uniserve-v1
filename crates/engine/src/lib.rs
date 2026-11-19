@@ -35,6 +35,7 @@ pub mod memory;
 pub mod modules;
 mod package;
 mod parallel;
+mod probes;
 mod process;
 mod profiling;
 pub mod runner;

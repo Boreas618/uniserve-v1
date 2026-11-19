@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use futures::{Stream, StreamExt as _};
 
 use proto::admin::ManagedProcess;
-use proto::report::{DomainSchedulerStats, ForwardStats, SchedulerStats};
+use proto::report::{DomainSchedulerStats, ForwardStats, Sample, SchedulerStats};
 use proto::request::wire::DeviceMemory;
 use tracing::{info, warn};
 
@@ -178,6 +178,22 @@ impl Recorder {
         );
     }
 
+    /// Records the values probes wrote (`specs/design.md` §9) as the deployment's time series:
+    /// a counter's increase adds, a gauge's reading replaces, a histogram's observation joins its
+    /// distribution, each under its metric's name and labels beside `labels`, where it was
+    /// measured, and the configuration revision `revision`.
+    pub(crate) fn samples(&self, labels: &Labels, revision: u64, samples: &[Sample]) {
+        for sample in samples {
+            let mut at = labels.clone();
+            at.extend(sample.labels.clone());
+            match sample.kind {
+                0 => self.add(&sample.name, &at, revision, sample.value),
+                1 => self.set(&sample.name, &at, revision, sample.value),
+                _ => self.observe(&sample.name, &at, revision, sample.value),
+            }
+        }
+    }
+
     /// Records one scheduler's interval report under where it was measured. Its counters are the
     /// interval's deltas and add; its occupancy and lifetime maxima are gauges.
     pub(crate) fn scheduler(&self, at: Scheduler, stats: &SchedulerStats) {
@@ -185,6 +201,7 @@ impl Recorder {
 
         let labels = at.labels();
         let revision = stats.revision;
+        self.samples(&labels, revision, &stats.samples);
         let seconds = |us: u64| us as f64 * 1e-6;
 
         for (name, value) in [
@@ -378,10 +395,6 @@ impl Recorder {
                 seconds(worker.attention_us),
             ),
             (
-                "uniserve_fence_records_lost_total",
-                worker.fence_records_lost as f64,
-            ),
-            (
                 "uniserve_graph_captures_total",
                 worker.cuda_graph_captures as f64,
             ),
@@ -530,18 +543,6 @@ impl Recorder {
             let mut at = with(labels, "thread", &call.thread);
             at.insert("call".to_owned(), call.call.clone());
             self.add("uniserve_blocking_calls_total", &at, revision, count as f64);
-        }
-        // The fence probes' step durations: module `step` is the whole step between its
-        // markers, any other the step's summed durations of that module class's instances.
-        for (step, histogram) in &worker.fence_seconds {
-            let mut at = with(labels, "phase", &step.stage);
-            at.insert("module".to_owned(), step.module.clone());
-            written(
-                "uniserve_step_device_seconds",
-                self.inner
-                    .store
-                    .merge("uniserve_step_device_seconds", &at, revision, histogram),
-            );
         }
     }
 
@@ -998,17 +999,21 @@ mod tests {
         assert_eq!(moved[0]["n"], 0);
     }
 
-    /// A domain's calls and times are counted under their domain and kind, the fence probes'
-    /// step durations are one histogram per phase and module class, in seconds, the kernel
+    /// A domain's calls and times are counted under their domain and kind, a probe's
+    /// observations are one histogram per label set beside where they were measured, the kernel
     /// inventory is one counter per operator and kernel, and the experts' tokens one
     /// counter per routed layer and expert.
     #[tokio::test]
     async fn breakdowns_are_labelled_by_their_keys() {
         let recorder = recorder();
-        let mut fence = proto::histogram::Histogram::new();
-        fence.observe(0.002);
-        fence.observe(0.004);
+        let observed = |value| Sample {
+            kind: 2,
+            name: "kernel_seconds".to_owned(),
+            labels: [("kernel".to_owned(), "kernel::gemm".to_owned())].into(),
+            value,
+        };
         let stats = SchedulerStats {
+            samples: vec![observed(0.002), observed(0.004)],
             revision: 1,
             domain_stats: vec![DomainSchedulerStats {
                 domain: "decode".to_owned(),
@@ -1017,14 +1022,6 @@ mod tests {
                 ..DomainSchedulerStats::default()
             }],
             worker_forward_stats: Some(ForwardStats {
-                fence_seconds: [(
-                    proto::report::FenceStep {
-                        stage: "decode".to_owned(),
-                        module: "step".to_owned(),
-                    },
-                    fence,
-                )]
-                .into(),
                 kernel_launches: [(
                     proto::report::KernelLaunch {
                         operator: "gemm".to_owned(),
@@ -1061,14 +1058,14 @@ mod tests {
         )
         .await;
         assert_eq!(device[0]["value"], 1.5);
-        let step = rows(
+        let kernel = rows(
             store,
-            "SELECT histogram FROM stats WHERE name = 'uniserve_step_device_seconds' \
-             AND labels['phase'] = 'decode' AND labels['module'] = 'step' AND revision = 1",
+            "SELECT histogram FROM stats WHERE name = 'kernel_seconds' \
+             AND labels['kernel'] = 'kernel::gemm' AND labels['replica'] = '0' AND revision = 1",
         )
         .await;
-        assert_eq!(step[0]["histogram"]["count"], 2);
-        assert_eq!(step[0]["histogram"]["max"], 0.004);
+        assert_eq!(kernel[0]["histogram"]["count"], 2);
+        assert_eq!(kernel[0]["histogram"]["max"], 0.004);
         let kernels = rows(
             store,
             "SELECT labels['op'] AS op, labels['kernel'] AS kernel, sum(value) AS launches \
