@@ -81,6 +81,11 @@ CHECKPOINTS: dict[str, Checkpoint] = {
     "qwen3.6": Checkpoint(
         "Qwen/Qwen3.6-35B-A3B", "345d467b117d1fd5eda9b879a5988de9ae5f47a7"
     ),
+    # Qwen3-32B in BF16, a dense Qwen3 (`Qwen3ForCausalLM`), which the model
+    # package cases serve natively and as a package.
+    "qwen3-dense": Checkpoint(
+        "Qwen/Qwen3-32B", "9216db5781bf21249d130ec9da846c4624c16137"
+    ),
     # The same model's files with other weight values, which a weight
     # update moves a deployment to.
     "qwen3-other-weights": Checkpoint(
