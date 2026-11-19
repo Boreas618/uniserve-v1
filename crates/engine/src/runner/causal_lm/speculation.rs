@@ -1328,7 +1328,7 @@ impl CausalLmRunner {
         let stepped = self.model.step(
             &batch,
             (&ids, &batch.logits_rows, &parameters),
-            (&cache, state.as_ref()),
+            (&cache, state.as_ref(), None),
             &mut select,
         );
         let hidden = match stepped {

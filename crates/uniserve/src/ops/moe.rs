@@ -10,6 +10,10 @@
 //! out          = moe_unpermute(products, weights)  Σ_routes weight · product per token
 //! ```
 //!
+//! Over an expert group whose ranks each hold a batch of their own, the sort, the products and
+//! the sum run on the ranks that hold the routes' experts: [`ExpertExchange`] sends each route
+//! there and takes each token's sum back.
+//!
 //! A route names the slot its expert is held in. Where each expert is held is the base's: the
 //! base reads the block's expert order, writes each route as its slot, and counts the routes of
 //! the block's live tokens into its expert load, by the block's name.
@@ -185,6 +189,50 @@ impl Op for MoeUnpermute {
             Arg::Read(arguments.products),
             Arg::Read(arguments.maps),
             Arg::Read(arguments.weights),
+            Arg::Write(arguments.out),
+        ]
+    }
+}
+
+/// The routed experts of a block whose experts are split over an expert group of ranks that
+/// each hold a batch of their own: each route of `hidden`'s tokens travels to the rank that
+/// holds its expert, every rank runs its experts (`up_gate`, `down`, as [`GatherGemm`] and
+/// [`RouteGemm`] read them) over the routes it received, and each token's weighted sum comes
+/// back, `out` `[tokens, hidden]` in `hidden`'s type. The group is the base's: which ranks it
+/// spans and the rows they exchange are execution's, and a module states the tensors alone.
+pub struct ExpertExchange;
+
+pub struct ExpertExchangeArgs<'a> {
+    /// `[tokens, hidden]`.
+    pub hidden: &'a Tensor,
+    /// `[tokens, top]` U32: each route's slot, as [`TopkSoftmax`] wrote it.
+    pub ids: &'a Tensor,
+    /// `[tokens, top]` FP32.
+    pub weights: &'a Tensor,
+    /// `[held, 2 · intermediate, hidden]`: this rank's window of the experts.
+    pub up_gate: &'a Tensor,
+    /// `[held, hidden, intermediate]`.
+    pub down: &'a Tensor,
+    /// The router's experts, every rank's windows together.
+    pub experts: usize,
+    /// The activation of the gated product ([`activation`](crate::ops::activation)).
+    pub activation: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for ExpertExchange {
+    const NAME: &'static str = "expert_exchange";
+    type Args<'a> = ExpertExchangeArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut ExpertExchangeArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.hidden),
+            Arg::Read(arguments.ids),
+            Arg::Read(arguments.weights),
+            Arg::Read(arguments.up_gate),
+            Arg::Read(arguments.down),
+            Arg::Integer(arguments.experts),
+            Arg::Integer(arguments.activation),
             Arg::Write(arguments.out),
         ]
     }

@@ -52,18 +52,18 @@ impl DecoderLayer {
         block: String,
     ) -> Result<Self> {
         let eps = config.rms_norm_eps;
-        let parts = mesh.tensor.parts as usize;
 
         let mixer = match kind {
             LayerType::FullAttention => Mixer::Attention(GatedAttention::new(
                 weights.at("self_attn"),
                 mesh,
                 Heads {
-                    heads: config.num_attention_heads / parts,
-                    kv_heads: config.num_key_value_heads / parts,
+                    heads: config.num_attention_heads,
+                    kv_heads: config.num_key_value_heads,
                     head_dim: config.head_dim,
                     max_kv_len: config.max_position_embeddings,
-                },
+                }
+                .split(mesh.tensor)?,
                 eps,
             )?),
             LayerType::LinearAttention => {
@@ -225,7 +225,8 @@ impl Model for Qwen36 {
                 layer
             })
             .collect::<Result<Vec<_>>>()?;
-        let embed_tokens = Embedding::new(weights.at("embed_tokens"))?;
+        let embed_tokens =
+            Embedding::vocab_parallel(weights.at("embed_tokens"), text.vocab_size, mesh.tensor)?;
 
         // A tied head reads the embedding table.
         let head = match text.tie_word_embeddings {
@@ -240,7 +241,7 @@ impl Model for Qwen36 {
         let rope = &text.rope_parameters;
 
         Ok(Self {
-            lm_head: Head::new(head, text.vocab_size)?,
+            lm_head: Head::vocab_parallel(head, text.vocab_size, mesh.tensor)?,
             norm: RmsNorm::centred(weights.at("norm"), text.rms_norm_eps)?,
             rotary: Rotary::new(rope.rope_theta, text.rotary_dim())?,
             mrope: Rotary::interleaved(rope.rope_theta, text.rotary_dim(), &rope.mrope_section)?,

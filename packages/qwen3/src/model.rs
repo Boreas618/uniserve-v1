@@ -45,13 +45,13 @@ impl DecoderLayer {
             1 => Parallel::None,
             _ => Parallel::Column(mesh.tensor),
         };
-        let parts = mesh.tensor.parts as usize;
         let heads = Heads {
-            heads: config.num_attention_heads / parts,
-            kv_heads: config.num_key_value_heads / parts,
+            heads: config.num_attention_heads,
+            kv_heads: config.num_key_value_heads,
             head_dim: config.head_dim,
             max_kv_len: config.max_position_embeddings,
-        };
+        }
+        .split(mesh.tensor)?;
 
         Ok(Self {
             input_layernorm: RmsNorm::new(weights.at("input_layernorm"), config.rms_norm_eps)?,
@@ -75,24 +75,39 @@ impl DecoderLayer {
 
 /// The routed experts of decoder layer `layer` at `weights` (`<layer>.mlp`), at the rank `mesh`
 /// places. The checkpoint stores one module an expert (`experts.<e>.{gate,up,down}_proj`): the
-/// rank reads its experts' up rows, then their gate rows, as one stack, and their down
-/// projections as another, each its block of the intermediate width.
+/// rank reads its window of the experts' up rows, then their gate rows, as one stack, and their
+/// down projections as another, each its block of the intermediate width
+/// ([`DeviceMesh::expert_tensor`]).
 fn experts(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, layer: usize) -> Result<Moe> {
     let (experts, intermediate) = (config.num_experts, config.moe_intermediate_size);
-    if intermediate % mesh.tensor.parts as usize != 0 || experts % mesh.experts.parts as usize != 0
-    {
+    if experts % mesh.experts.parts as usize != 0 {
         return Err(Error::new(format!(
-            "{experts} experts of {intermediate} columns over {} tensor and {} expert ranks",
-            mesh.tensor.parts, mesh.experts.parts
+            "{experts} experts over {} expert ranks",
+            mesh.experts.parts
         )));
     }
-    let columns = [mesh.tensor.range(intermediate)];
+    // Each expert's block of the intermediate width: whole when the expert axis divides the
+    // experts over the tensor group.
+    let width = mesh.expert_tensor();
+    if intermediate % width.parts as usize != 0 {
+        return Err(Error::new(format!(
+            "experts of {intermediate} columns over {} tensor ranks",
+            width.parts
+        )));
+    }
+    let columns = [width.range(intermediate)];
     let list = weights.at("experts");
 
-    let held = mesh.experts.range(experts);
+    let routing = Routing {
+        experts,
+        top: config.num_experts_per_tok,
+        renormalize: config.norm_topk_prob,
+        block: format!("layers.{layer}.mlp.experts"),
+    };
+    let held = routing.held(mesh)?;
     let mut up_gate = Vec::with_capacity(2 * held.len());
     let mut down = Vec::with_capacity(held.len());
-    for expert in held {
+    for &expert in &held {
         let module = list.at(expert);
         up_gate.push(module.at("up_proj").at("weight"));
         up_gate.push(module.at("gate_proj").at("weight"));
@@ -111,16 +126,10 @@ fn experts(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, layer: usiz
 
     // The concatenations are `[held · 2 · intermediate, hidden]` and `[held · hidden,
     // intermediate]`: viewed as one matrix an expert.
-    let (held, block) = (experts / mesh.experts.parts as usize, columns[0].len());
+    let (held, block) = (held.len(), columns[0].len());
     let up_gate = Weights::concat(&up_gate)?.reshape(&[held, 2 * block, config.hidden_size])?;
     let down = Weights::concat(&down)?.reshape(&[held, config.hidden_size, block])?;
 
-    let routing = Routing {
-        experts,
-        top: config.num_experts_per_tok,
-        renormalize: config.norm_topk_prob,
-        block: format!("layers.{layer}.mlp.experts"),
-    };
     Ok(Moe::new(
         Linear::new(weights.at("gate"), Parallel::None)?,
         (up_gate, down),
@@ -149,7 +158,8 @@ impl Model for Qwen3 {
         let layers = (0..config.num_hidden_layers)
             .map(|index| DecoderLayer::new(&config, weights.at("layers").at(index), mesh, index))
             .collect::<Result<Vec<_>>>()?;
-        let embed_tokens = Embedding::new(weights.at("embed_tokens"))?;
+        let embed_tokens =
+            Embedding::vocab_parallel(weights.at("embed_tokens"), config.vocab_size, mesh.tensor)?;
 
         // A tied head reads the embedding table.
         let head = match config.tie_word_embeddings {
@@ -159,7 +169,7 @@ impl Model for Qwen3 {
         let kv_heads = config.num_key_value_heads / mesh.tensor.parts as usize;
 
         Ok(Self {
-            lm_head: Head::new(head, config.vocab_size)?,
+            lm_head: Head::vocab_parallel(head, config.vocab_size, mesh.tensor)?,
             norm: RmsNorm::new(weights.at("norm"), config.rms_norm_eps)?,
             rotary: Rotary::new(config.rope_theta, config.head_dim)?,
             kv_bytes: config.kv_bytes(kv_heads, embed_tokens.dtype().size()),

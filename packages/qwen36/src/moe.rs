@@ -13,9 +13,12 @@
 //! gate rows, so the stack is read with its halves in that order.
 //!
 //! Over a tensor-parallel group a rank holds its block of every expert's intermediate width and
-//! sums its partial output over the group; over an expert-parallel group it holds a contiguous
-//! window of the experts, gives the routes to the others no row, and the group sums the ranks'
-//! outputs likewise.
+//! sums its partial output over the group; over an expert axis it holds a contiguous window of
+//! the experts at their whole width (`DeviceMesh::expert_tensor`): the tensor group's own ranks
+//! give the routes to the others no row and sum their outputs, and an expert group's ranks
+//! exchange each token's routes (`uniserve::nn::Moe`).
+
+use std::ops::Range;
 
 use uniserve::nn::{Linear, Mlp, Moe, Routing};
 use uniserve::ops::{SigmoidGatedAdd, SigmoidGatedAddArgs};
@@ -31,6 +34,19 @@ pub struct SparseMoe {
     shared_expert_gate: Linear,
 }
 
+/// `experts` as runs of consecutive ids, in their order: the selection that reads them from a
+/// stack of every expert.
+fn runs(experts: &[usize]) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for &expert in experts {
+        match runs.last_mut() {
+            Some(run) if run.end == expert => run.end += 1,
+            _ => runs.push(expert..expert + 1),
+        }
+    }
+    runs
+}
+
 impl SparseMoe {
     /// The block at `weights` (`<layer>.mlp`) of decoder layer `layer` named `block`, at the
     /// rank `mesh` places. `block` is empty for a block outside the decoder stack.
@@ -41,7 +57,7 @@ impl SparseMoe {
         block: String,
     ) -> Result<Self> {
         let (experts, intermediate) = (config.num_experts, config.moe_intermediate_size);
-        let (tensor, window) = (mesh.tensor, mesh.experts);
+        let (tensor, window) = (mesh.expert_tensor(), mesh.experts);
         if intermediate % tensor.parts as usize != 0 || experts % window.parts as usize != 0 {
             return Err(Error::new(format!(
                 "{experts} experts of {intermediate} columns over {} tensor and {} expert ranks",
@@ -49,9 +65,17 @@ impl SparseMoe {
             )));
         }
 
-        // This rank's experts, and its block of each one's columns: the up half's block, then
-        // the gate half's, along the stacked first projection's rows.
-        let held = window.range(experts);
+        let routing = Routing {
+            experts,
+            top: config.num_experts_per_tok,
+            renormalize: true,
+            block,
+        };
+
+        // This rank's experts in slot order, as runs of the stacks' first axis, and its block of
+        // each one's columns: the up half's block, then the gate half's, along the stacked first
+        // projection's rows.
+        let held = runs(&routing.held(mesh)?);
         let columns = tensor.range(intermediate);
         let halves = [
             intermediate + columns.start..intermediate + columns.end,
@@ -60,27 +84,19 @@ impl SparseMoe {
         let stacks = weights.at("experts");
         let up_gate = stacks
             .at("gate_up_proj")
-            .select(&[(0, std::slice::from_ref(&held)), (1, &halves)])?;
+            .select(&[(0, &held), (1, &halves)])?;
         let down = match tensor.parts {
-            1 => stacks
-                .at("down_proj")
-                .select(&[(0, std::slice::from_ref(&held))])?,
+            1 => stacks.at("down_proj").select(&[(0, &held)])?,
             _ => stacks
                 .at("down_proj")
-                .select(&[(0, std::slice::from_ref(&held)), (2, &[columns])])?,
+                .select(&[(0, &held), (2, &[columns])])?,
         };
 
-        let shared = match tensor.parts {
+        // The shared expert is split as every dense layer is, over the whole tensor group.
+        let shared = match mesh.tensor.parts {
             1 => Parallel::None,
-            _ => Parallel::Column(tensor),
+            _ => Parallel::Column(mesh.tensor),
         };
-        let routing = Routing {
-            experts,
-            top: config.num_experts_per_tok,
-            renormalize: true,
-            block,
-        };
-
         Ok(Self {
             experts: Moe::new(
                 Linear::new(weights.at("gate"), Parallel::None)?,

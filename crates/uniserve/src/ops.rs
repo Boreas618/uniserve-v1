@@ -178,12 +178,15 @@ impl Op for Cat {
     }
 }
 
-/// `out[i] = table[ids[i]]`.
+/// `out[i] = table[ids[i] - first]`, and zeros for an id outside the table's rows: the rows of
+/// a vocabulary shard whose first id is `first` (zero for a whole table).
 pub struct Embedding;
 
 pub struct EmbeddingArgs<'a> {
     pub ids: &'a Tensor,
     pub table: &'a Tensor,
+    /// The vocabulary id of the table's first row.
+    pub first: usize,
     pub out: &'a mut Tensor,
 }
 
@@ -195,6 +198,7 @@ impl Op for Embedding {
         vec![
             Arg::Read(arguments.ids),
             Arg::Read(arguments.table),
+            Arg::Integer(arguments.first),
             Arg::Write(arguments.out),
         ]
     }
@@ -536,13 +540,17 @@ impl Op for PagedAttention {
     }
 }
 
-/// The logits of a head's projection over the vocabulary, FP32 `[rows, vocabulary]`: the
-/// columns of `projected` beyond the vocabulary (the padding of a split head) dropped.
+/// The logits of a head's projection over the vocabulary, FP32 `[rows, vocabulary]`:
+/// `projected` holds `ranks` equal vocabulary shards side by side in each row (one whole shard
+/// for a head of one rank), read back into vocabulary order with the columns beyond the
+/// vocabulary (the padding of the last shard) dropped.
 pub struct VocabUnpad;
 
 pub struct VocabUnpadArgs<'a> {
     pub projected: &'a Tensor,
     pub vocabulary: usize,
+    /// The shards side by side in a row of `projected`.
+    pub ranks: usize,
     pub out: &'a mut Tensor,
 }
 
@@ -554,6 +562,7 @@ impl Op for VocabUnpad {
         vec![
             Arg::Read(arguments.projected),
             Arg::Integer(arguments.vocabulary),
+            Arg::Integer(arguments.ranks),
             Arg::Write(arguments.out),
         ]
     }

@@ -13,6 +13,14 @@ scores its prompt computes in the package's own forward), are held to the
 native family's on the same GPU and buckets by vLLM's near-tie rule. Both
 deployments' answers are written to the case's directory
 (``answers.json``).
+
+Qwen3-30B-A3B is held to the native family the same way in each parallel
+shape the native family serves it in on two GPUs: a tensor split of two
+ranks (each rank's share of the heads, the vocabulary and every expert's
+width, its context laid out by its share of the key/value heads), and two
+one-rank schedulers whose experts are split between them
+(``data_parallel_size`` 2 with ``moe_config.expert_parallel``: each rank
+holds half the experts, and the ranks exchange every token's routes).
 """
 
 from __future__ import annotations
@@ -163,6 +171,62 @@ def test_the_qwen3_package_answers_as_the_native_family(
     )
     # The rank served the package's model, built from the crate.
     assert SERVED in log
+    for index, (expected, actual) in enumerate(
+        zip(native, answers, strict=True)
+    ):
+        chat.assert_logprobs_close(expected, actual, f"prompt {index}")
+    chat.assert_logprobs_close(
+        _prompt_ranked(native_scored), _prompt_ranked(scored), "the prompt"
+    )
+    chat.assert_logprobs_close(
+        chat.ranked_tokens(native_scored),
+        chat.ranked_tokens(scored),
+        "the scored answer",
+    )
+
+
+# The parallel shapes of two GPUs the native family serves Qwen3-30B-A3B in,
+# as deployment options.
+SPLITS = {
+    "tensor": {"tensor_parallel_size": 2},
+    "experts": {
+        "data_parallel_size": 2,
+        "moe_config": {"expert_parallel": True},
+    },
+}
+
+
+@pytest.mark.model("qwen3")
+@pytest.mark.gpus(2)
+@pytest.mark.parametrize("split", sorted(SPLITS))
+def test_the_qwen3_package_answers_as_the_native_family_in_a_split(
+    deployments: Deployments, repository: Path, split: str
+):
+    options = {**_options("qwen3"), **SPLITS[split]}
+    with deployments.serve(options, name="native") as server:
+        native, native_scored = _answers(server.base_url)
+
+    with deployments.serve(
+        options,
+        name="package",
+        dependencies=_dependencies(repository),
+        main=MAIN,
+    ) as server:
+        answers, scored = _answers(server.base_url)
+        log = Path(server.log_path).read_text(errors="replace")
+
+    (deployments.directory / "answers.json").write_text(
+        json.dumps(
+            {
+                "native": {"answers": native, "scored": native_scored},
+                "package": {"answers": answers, "scored": scored},
+            },
+            default=sorted,
+            indent=1,
+        )
+    )
+    # Both ranks served the package's model, each at its place in the mesh.
+    assert log.count(SERVED) >= 2, log.count(SERVED)
     for index, (expected, actual) in enumerate(
         zip(native, answers, strict=True)
     ):

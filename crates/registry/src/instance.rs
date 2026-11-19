@@ -6,7 +6,7 @@ use std::time::Instant as Clock;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uniserve::abi::{self, ARG_ENTRY, ArgKind};
-use uniserve::mesh::DeviceMesh;
+use uniserve::mesh::Split;
 use wasmtime::{Caller, Linker, Memory, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
 use crate::table::{Entry, Table};
@@ -604,16 +604,27 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
          checkpoint: u32,
          name: u32,
          len: u32,
-         mesh: u32,
-         mesh_len: u32| {
+         shard: u32,
+         shard_len: u32| {
             let name = text(&mut caller, name, len)?;
-            let mesh: DeviceMesh = abi::decode(&read(&mut caller, mesh, mesh_len)?)
+            let (axis, split): (u32, Split) = abi::decode(&read(&mut caller, shard, shard_len)?)
                 .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
             let result = caller
                 .data_mut()
                 .host
-                .checkpoint_tensor(checkpoint, &name, &mesh);
+                .checkpoint_tensor(checkpoint, &name, axis, split);
             Ok(handle(&mut caller, result))
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        "expert_order",
+        |mut caller: Caller<'_, State<H>>, block: u32, len: u32| {
+            let block = text(&mut caller, block, len)?;
+            let order = caller.data_mut().host.expert_order(&block);
+            let bytes: Vec<u8> = order.iter().flat_map(|slot| slot.to_le_bytes()).collect();
+            give(&mut caller, &bytes)
         },
     )?;
 

@@ -9,9 +9,13 @@
 //! A model reads its experts' stacks from the checkpoint in the arrangement the products read
 //! (`[held, 2 · intermediate, hidden]`, each expert's up rows before its gate rows, and `[held,
 //! hidden, intermediate]`), however the checkpoint stores them. Over a tensor-parallel group a
-//! rank holds its block of every expert's intermediate width; over an expert-parallel group a
-//! window of the experts, giving the routes to the others no row. Either way the ranks route the
-//! same tokens and the group sums their partial outputs.
+//! rank holds its block of every expert's intermediate width ([`DeviceMesh::expert_tensor`]), or
+//! a window of whole experts when the expert axis is the tensor group's own, giving the routes
+//! to the others no row: either way the ranks route the same tokens and the group sums their
+//! partial outputs. Over an expert group whose ranks each hold a batch of their own
+//! ([`DeviceMesh::exchanges_experts`]) a rank holds a window of the experts and the routes are
+//! exchanged ([`ExpertExchange`]): each route is computed by the rank that holds its expert and
+//! each token's sum comes back.
 
 use std::ops::Range;
 
@@ -20,8 +24,9 @@ use crate::compute::collective;
 use crate::mesh::DeviceMesh;
 use crate::nn::Linear;
 use crate::ops::{
-    GatherGemm, GatherGemmArgs, MoeSort, MoeSortArgs, MoeUnpermute, MoeUnpermuteArgs, RouteGemm,
-    RouteGemmArgs, TopkSoftmax, TopkSoftmaxArgs, activation, call,
+    ExpertExchange, ExpertExchangeArgs, GatherGemm, GatherGemmArgs, MoeSort, MoeSortArgs,
+    MoeUnpermute, MoeUnpermuteArgs, RouteGemm, RouteGemmArgs, TopkSoftmax, TopkSoftmaxArgs,
+    activation, call,
 };
 use crate::tensor::{DType, Tensor};
 
@@ -37,6 +42,41 @@ pub struct Routing {
     pub block: String,
 }
 
+impl Routing {
+    /// The experts this rank's slots hold, in slot order: the expert axis's window of the
+    /// block's slots (`mesh`), each slot holding the expert the deployment's order places there
+    /// (`moe_config.expert_order`), the checkpoint's own order when it states none. A model
+    /// reads these experts' weights into its stacks, a stack's `i`-th expert the window's
+    /// `i`-th slot.
+    ///
+    /// # Errors
+    ///
+    /// An order that is no permutation of the block's experts.
+    pub fn held(&self, mesh: &DeviceMesh) -> Result<Vec<usize>> {
+        let window = mesh.experts.range(self.experts);
+        let order = match self.block.as_str() {
+            "" => Vec::new(),
+            block => crate::base::expert_order(block)?,
+        };
+        if order.is_empty() {
+            return Ok(window.collect());
+        }
+
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        if !sorted.iter().copied().eq(0..self.experts as u32) {
+            return Err(crate::Error::new(format!(
+                "the order of {} is no permutation of its {} experts",
+                self.block, self.experts
+            )));
+        }
+        Ok(order[window]
+            .iter()
+            .map(|expert| *expert as usize)
+            .collect())
+    }
+}
+
 /// A block of routed experts on one rank.
 pub struct Moe {
     router: Linear,
@@ -49,12 +89,15 @@ pub struct Moe {
     held: Range<usize>,
     /// Whether the routed output is this rank's partial sum, which the group adds.
     reduces: bool,
+    /// Whether the routes are exchanged with the expert group's ranks, which hold the other
+    /// windows and batches of their own.
+    exchanges: bool,
 }
 
 impl Moe {
     /// The block of `router` and the expert stacks `(up_gate, down)` this rank holds, routing as
     /// `routing` states, at the rank `mesh` places: its window of the experts is the expert
-    /// axis's share of them.
+    /// axis's share of them, and each expert's width is [`DeviceMesh::expert_tensor`]'s share.
     pub fn new(
         router: Linear,
         (up_gate, down): (Tensor, Tensor),
@@ -63,7 +106,10 @@ impl Moe {
     ) -> Self {
         Self {
             held: mesh.experts.range(routing.experts),
-            reduces: mesh.tensor.parts > 1 || mesh.experts.parts > 1,
+            // A tensor group's ranks route the same tokens over their blocks or windows of the
+            // experts; an expert group's ranks route their own.
+            reduces: mesh.tensor.parts > 1,
+            exchanges: mesh.exchanges_experts(),
             router,
             up_gate,
             down,
@@ -89,6 +135,21 @@ impl Moe {
             weights: &mut weights,
         })?;
         drop(scores);
+
+        if self.exchanges {
+            let mut routed = x.like();
+            call::<ExpertExchange>(ExpertExchangeArgs {
+                hidden: x,
+                ids: &ids,
+                weights: &weights,
+                up_gate: &self.up_gate,
+                down: &self.down,
+                experts: self.routing.experts,
+                activation: activation::SILU,
+                out: &mut routed,
+            })?;
+            return Ok(routed);
+        }
 
         let mut maps = Tensor::unbound();
         call::<MoeSort>(MoeSortArgs {

@@ -15,24 +15,58 @@ impl Split {
     /// An axis that is not split.
     pub const WHOLE: Self = Self { parts: 1, index: 0 };
 
-    /// This rank's share of `total` equal items along the axis.
+    /// This rank's share of `total` items along the axis: `ceil(total / parts)` items a part,
+    /// the last part holding what remains (Megatron's and vLLM's vocabulary shards). For a
+    /// total the parts divide, every part holds `total / parts` items.
     pub fn range(&self, total: usize) -> Range<usize> {
-        let share = total / self.parts as usize;
-        let start = share * self.index as usize;
+        let share = total.div_ceil(self.parts.max(1) as usize);
+        let start = (share * self.index as usize).min(total);
 
-        start..start + share
+        start..(start + share).min(total)
     }
 }
 
 /// The mesh the base hands a model in `open`: this rank's part of the tensor, pipeline, sequence
 /// and expert axes. Data parallelism is not an axis of it: it is several groups, which a
 /// schedule chooses among.
+///
+/// The expert axis divides a model's routed experts into windows, one a rank. Its ranks are
+/// either the tensor axis's own (`experts == tensor`: each rank of the tensor group holds whole
+/// experts of its window and runs them over the group's tokens, the group summing the ranks'
+/// outputs), or a group whose ranks each hold a batch of their own (`tensor` whole), which
+/// exchange each token's routes with the ranks that hold its experts. Any other rank of a
+/// tensor group holds its block of every expert's width ([`DeviceMesh::expert_tensor`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceMesh {
     pub tensor: Split,
     pub pipeline: Split,
     pub sequence: Split,
     pub experts: Split,
+}
+
+impl DeviceMesh {
+    /// One rank holding the whole model.
+    pub const WHOLE: Self = Self {
+        tensor: Split::WHOLE,
+        pipeline: Split::WHOLE,
+        sequence: Split::WHOLE,
+        experts: Split::WHOLE,
+    };
+
+    /// The split of each routed expert's intermediate width: the tensor axis, or whole when the
+    /// expert axis divides the experts over the tensor group's own ranks.
+    pub fn expert_tensor(&self) -> Split {
+        match self.experts == self.tensor {
+            true => Split::WHOLE,
+            false => self.tensor,
+        }
+    }
+
+    /// Whether the routed experts are split over ranks that each hold a batch of their own, so
+    /// a token's routes are exchanged with the ranks that hold its experts.
+    pub fn exchanges_experts(&self) -> bool {
+        self.experts.parts > 1 && self.experts != self.tensor
+    }
 }
 
 /// How a layer shards its weight along the tensor axis.
@@ -44,4 +78,17 @@ pub enum Parallel {
     Column(Split),
     /// The input features are split: each rank computes a partial sum, which is all-reduced.
     Row(Split),
+}
+
+impl Parallel {
+    /// The axis of a `[out_features, in_features]` weight this sharding splits, and the split:
+    /// the output features' rows for a column-parallel layer, the input features' columns for a
+    /// row-parallel one, and none of them whole.
+    pub fn shard(self) -> (u32, Split) {
+        match self {
+            Self::None => (0, Split::WHOLE),
+            Self::Column(split) => (0, split),
+            Self::Row(split) => (1, split),
+        }
+    }
 }

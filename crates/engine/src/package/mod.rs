@@ -36,7 +36,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use nn::family::{
-    CacheShape, ExpertShape, StateField, StateRows, StateShape, TextModel, TokenHistory,
+    CacheShape, ExpertOrder, ExpertShape, StateField, StateRows, StateShape, TextModel,
+    TextPlacement, TokenHistory,
 };
 use nn::{
     CausalLm, ExpertExchange, KvCache, PatchFormat, PixelNorm, RecurrentState, TokenBatch, Vision,
@@ -51,7 +52,7 @@ use uniserve::mesh::{DeviceMesh, Split};
 use uniserve::model::Outputs;
 use uniserve::request::{Request, RequestId};
 
-use host::{Keys, Overwritten, Record, Select, ShapeHost, TensorHost};
+use host::{ExchangedLayer, Keys, Overwritten, Record, Select, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
 const MODEL: &str = "Model";
@@ -72,12 +73,7 @@ const ENCODE: &str = "encode";
 const GRID: &str = "grid";
 
 /// A rank that holds every part of every tensor.
-const WHOLE: DeviceMesh = DeviceMesh {
-    tensor: Split::WHOLE,
-    pipeline: Split::WHOLE,
-    sequence: Split::WHOLE,
-    experts: Split::WHOLE,
-};
+const WHOLE: DeviceMesh = DeviceMesh::WHOLE;
 
 /// The error of a call into the module, as the model library states a refusal.
 fn refused(error: impl std::fmt::Display) -> nn::Error {
@@ -216,14 +212,14 @@ pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BT
 pub(crate) fn load(
     module: &Module,
     (architecture, family): (&str, &processing::Family),
-    checkpoint: &nn::Checkpoint,
+    (checkpoint, mesh, order): (&nn::Checkpoint, DeviceMesh, &ExpertOrder),
     loader: &WeightLoader<'_>,
     bracketed: &[String],
 ) -> nn::Result<Arc<dyn TextModel>> {
     let opened = nn::Checkpoint::open(checkpoint.root())?;
-    let mut shapes =
-        Instance::new(module, ShapeHost::new(opened), Budget::MODEL).map_err(refused)?;
-    let contexts = forward_one_token(&mut shapes, architecture)?;
+    let shapes = ShapeHost::new(opened).ordered(order.clone());
+    let mut shapes = Instance::new(module, shapes, Budget::MODEL).map_err(refused)?;
+    let contexts = forward_one_token(&mut shapes, architecture, mesh)?;
     let host = shapes.host();
 
     let (table, dtype) = host
@@ -240,6 +236,7 @@ pub(crate) fn load(
         (&contexts, row_bytes(&table, dtype)?),
     )?;
     let experts = host.experts.clone();
+    let (routed, exchanged) = (host.routed, host.exchanged.clone());
 
     // A model that encodes images sizes and lays them out by its family's image processor.
     let encodes = backings
@@ -256,15 +253,18 @@ pub(crate) fn load(
     };
     let mut instance = Instance::new(
         &served,
-        TensorHost::new(checkpoint.root().to_path_buf()).bracketing(bracketed.to_vec()),
+        TensorHost::new(checkpoint.root().to_path_buf())
+            .bracketing(bracketed.to_vec())
+            .placed(mesh, order.clone()),
         Budget::MODEL,
     )
     .map_err(refused)?;
 
     // SAFETY: the loader outlives the `open` below, after which the lending ends.
     unsafe { instance.host_mut().lend_loader(loader) };
-    let model = instance.call::<_, u64>(MODEL, architecture, OPEN, &(1u32, WHOLE));
-    // The routed blocks' experts are held in the checkpoint's order, each in its own slot.
+    let model = instance.call::<_, u64>(MODEL, architecture, OPEN, &(1u32, mesh));
+    // Each routed block's experts are held in the slots its order states, the checkpoint's order
+    // when the deployment states none.
     let held = instance.host_mut().hold_experts(&experts);
     instance.host_mut().end_lending();
     held.map_err(refused)?;
@@ -272,6 +272,7 @@ pub(crate) fn load(
     let model = model.map_err(refused)?;
     tracing::info!(
         %architecture,
+        ?mesh,
         contexts = ?backings,
         "the deployment's model package serves the checkpoint's architecture"
     );
@@ -303,6 +304,14 @@ pub(crate) fn load(
         bracketed: bracketed.to_vec(),
         root: checkpoint.root().to_path_buf(),
         architecture: architecture.to_owned(),
+        mesh,
+        order: order.clone(),
+        routed: routed.map(|routed| ExpertShape {
+            // An expert's whole width: the rank holds its block of it under the mesh.
+            intermediate: routed.intermediate * mesh.expert_tensor().parts,
+            ..routed
+        }),
+        exchanged,
         hidden: table.get(1).copied().unwrap_or(0) as u32,
         vocabulary: vocabulary as u32,
         dtype,
@@ -315,6 +324,28 @@ pub(crate) fn load(
             ..rules
         }),
     }))
+}
+
+/// The rank's place in the mesh a model package is opened at (`Model::open`), from the
+/// placement the native families take: its tensor, pipeline and sequence splits, and its window
+/// of the routed experts, which is the tensor group's own when that group holds whole experts
+/// (`TextPlacement::tensor_experts`) and the expert group's otherwise.
+pub(crate) fn mesh(placement: &TextPlacement) -> DeviceMesh {
+    let split = |split: nn::Split| Split {
+        parts: split.size(),
+        index: split.rank(),
+    };
+    let tensor = split(placement.tensor);
+
+    DeviceMesh {
+        tensor,
+        pipeline: split(placement.pipeline),
+        sequence: split(placement.sequence.split),
+        experts: match placement.tensor_experts && tensor.parts > 1 {
+            true => tensor,
+            false => split(placement.experts),
+        },
+    }
 }
 
 /// The bytes of one row of the model's width, the embedding table `table` (`[vocabulary,
@@ -404,15 +435,16 @@ impl Images {
     }
 }
 
-/// Opens the model in `instance`, over extents, and runs its forward of one token and its draft
-/// of one token: the contexts it declares. A model whose forward is every function it computes
+/// Opens the model in `instance` at the rank `mesh` places, over extents, and runs its forward
+/// of one token and its draft of one token: the contexts it declares, as the rank holds them. A model whose forward is every function it computes
 /// writes its own cache in the draft as well, and keeps no drafter's.
 fn forward_one_token(
     instance: &mut Instance<ShapeHost>,
     architecture: &str,
+    mesh: DeviceMesh,
 ) -> nn::Result<Vec<(String, Context)>> {
     let model: u64 = instance
-        .call(MODEL, architecture, OPEN, &(1u32, WHOLE))
+        .call(MODEL, architecture, OPEN, &(1u32, mesh))
         .map_err(refused)?;
     let contexts: Vec<(String, Context)> = instance
         .call(MODEL, architecture, STATE, &model)
@@ -705,6 +737,16 @@ struct PackageModel {
     bracketed: Vec<String>,
     root: PathBuf,
     architecture: String,
+    /// The rank's place in the mesh the model is opened at, and the order its routed blocks'
+    /// experts are held in.
+    mesh: DeviceMesh,
+    order: ExpertOrder,
+    /// What the model's routed blocks state of their experts, `None` for a model that routes
+    /// none.
+    routed: Option<ExpertShape>,
+    /// The routed layers an expert group exchanges, which a step with no tokens of this rank's
+    /// own runs ([`CausalLm::join_expert_step`]).
+    exchanged: Vec<ExchangedLayer>,
     hidden: u32,
     vocabulary: u32,
     dtype: DType,
@@ -722,12 +764,13 @@ struct PackageModel {
 }
 
 /// What one call of the model's function computes over: the batch, its token ids, the rows
-/// whose logits it computes and its sampling parameters, the cache its attention layers read,
-/// the recurrent state of a model that keeps one, and the rows a draft continues from.
+/// whose logits it computes and its sampling parameters, the cache its attention layers read
+/// with the expert group's exchange of a model whose experts it exchanges, the recurrent state
+/// of a model that keeps one, and the rows a draft continues from.
 type Over<'a> = (
     &'a TokenBatch,
     (&'a Tensor, &'a Tensor, &'a Tensor),
-    &'a [KvCache],
+    (&'a [KvCache], Option<&'a ExpertExchange>),
     Option<&'a RecurrentState>,
     Option<&'a Tensor>,
 );
@@ -830,12 +873,14 @@ impl PackageModel {
         let opened = loaded.0.host_mut().take_opened();
         let mut instance = Instance::new(
             &self.module,
-            TensorHost::reopened(self.root.clone(), opened).bracketing(self.bracketed.clone()),
+            TensorHost::reopened(self.root.clone(), opened)
+                .bracketing(self.bracketed.clone())
+                .placed(self.mesh, self.order.clone()),
             Budget::MODEL,
         )
         .map_err(refused)?;
         let model = instance
-            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(1u32, WHOLE))
+            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(1u32, self.mesh))
             .map_err(refused);
         instance.host_mut().end_lending();
         let (ended, _) = std::mem::replace(loaded, (instance, model?));
@@ -848,7 +893,7 @@ impl PackageModel {
         &self,
         loaded: &mut (Instance<TensorHost>, u64),
         function: &str,
-        (batch, (ids, logits, sampling), cache, state, rows): Over<'_>,
+        (batch, (ids, logits, sampling), (cache, exchange), state, rows): Over<'_>,
         select: &mut Select<'_>,
     ) -> nn::Result<(Tensor, Tensor)> {
         let (instance, model) = (&mut loaded.0, loaded.1);
@@ -931,7 +976,7 @@ impl PackageModel {
 
         // SAFETY: the batch, the cache, the state and the selection outlive the call below,
         // after which the lending ends.
-        unsafe { host.lend_step(batch, cache, (state, overwritten), select) };
+        unsafe { host.lend_step(batch, (cache, exchange), (state, overwritten), select) };
         host.lend_rows(kept);
         let computed: Result<Outputs, _> = instance.call(
             MODEL,
@@ -1004,10 +1049,28 @@ impl CausalLm for PackageModel {
         &self,
         batch: &TokenBatch,
         inputs: (&Tensor, &Tensor, &Tensor),
-        (cache, state): (&[KvCache], Option<&RecurrentState>),
+        (cache, state, exchange): (&[KvCache], Option<&RecurrentState>, Option<&ExpertExchange>),
         select: &mut dyn FnMut(&Tensor) -> nn::Result<Tensor>,
     ) -> Option<nn::Result<(Tensor, Tensor)>> {
-        Some(self.call("forward", (batch, inputs, cache, state, None), select))
+        Some(self.call(
+            "forward",
+            (batch, inputs, (cache, exchange), state, None),
+            select,
+        ))
+    }
+
+    /// The routed layers the model's forward exchanges, each with no tokens of this rank's own,
+    /// in the forward's order: what the forward's `expert_exchange` calls compute of them.
+    fn join_expert_step(&self, exchange: &ExpertExchange) -> nn::Result<()> {
+        if self.exchanged.is_empty() {
+            return Err(nn::Error::Unsupported(format!(
+                "{} exchanges no routed layer at this rank's place in the mesh, so it has no \
+                 expert step to join",
+                self.architecture
+            )));
+        }
+        let loaded = lock(&self.instance);
+        loaded.0.host().join(&self.exchanged, exchange)
     }
 }
 
@@ -1047,7 +1110,7 @@ impl nn::Drafter for PackageModel {
         let over = (
             batch,
             (ids, logits, ids),
-            std::slice::from_ref(cache),
+            (std::slice::from_ref(cache), None),
             None,
             Some(hidden),
         );
@@ -1077,7 +1140,7 @@ impl TextModel for PackageModel {
     }
 
     fn experts(&self) -> Option<ExpertShape> {
-        None
+        self.routed
     }
 
     fn drafter(&self) -> Option<&dyn nn::Drafter> {

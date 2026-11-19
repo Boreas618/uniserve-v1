@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use serde::de::DeserializeOwned;
 
-use crate::mesh::{DeviceMesh, Parallel};
+use crate::mesh::Parallel;
 use crate::ops::{Load, LoadArgs, call};
 use crate::tensor::Tensor;
 use crate::{Error, Result, base};
@@ -74,7 +74,8 @@ impl Weights<'_> {
     }
 
     /// The tensor at this position, as this rank computes with it: whole, or its shard under
-    /// `parallel`. The base reads the shard from the checkpoint, and the `load` operator
+    /// `parallel` (the rows of a column-parallel weight, the columns of a row-parallel one, each
+    /// rank's [`crate::mesh::Split::range`] of them). The base reads the shard from the checkpoint, and the `load` operator
     /// brings it onto the device, so a package that registers a `load` kernel decides its
     /// representation there. The loaded tensor lives in shared blocks and is read-only.
     ///
@@ -82,22 +83,7 @@ impl Weights<'_> {
     ///
     /// No tensor of this name, or a kernel that loads nothing.
     pub fn tensor(&self, parallel: Parallel) -> Result<Tensor> {
-        let mesh = match parallel {
-            Parallel::None => DeviceMesh {
-                tensor: crate::mesh::Split::WHOLE,
-                pipeline: crate::mesh::Split::WHOLE,
-                sequence: crate::mesh::Split::WHOLE,
-                experts: crate::mesh::Split::WHOLE,
-            },
-            Parallel::Column(split) | Parallel::Row(split) => DeviceMesh {
-                tensor: split,
-                pipeline: crate::mesh::Split::WHOLE,
-                sequence: crate::mesh::Split::WHOLE,
-                experts: crate::mesh::Split::WHOLE,
-            },
-        };
-
-        let stored = base::checkpoint_tensor(self.checkpoint, &self.path, &mesh)?;
+        let stored = base::checkpoint_tensor(self.checkpoint, &self.path, parallel.shard())?;
         self.load(stored)
     }
 
