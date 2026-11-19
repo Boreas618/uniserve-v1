@@ -1,30 +1,34 @@
 """Short causal convolution with state: the Triton source of the ``causal_conv1d`` operator.
 
 A gated delta network mixes each channel of its projected queries, keys and
-values through ``K`` taps of a depthwise causal convolution and a SiLU:
+values through ``K`` taps of a depthwise causal convolution and a SiLU, and a
+PLE layer convolves its gated values through ``K`` taps ``D`` inputs apart and
+activates the rounded sum itself:
 
-    out[t, c] = silu(Σ_j w[c, j] · x[t − (K − 1) + j, c])        j < K
+    out[t, c] = act(Σ_j w[c, j] · x[t − (K − 1 − j) · D, c])        j < K
 
-over a batch of rows that continue from their request slots' last inputs. Row
-``r``'s new tokens are ``x[offsets[r] .. offsets[r + 1]]`` at absolute positions
+with ``act`` the SiLU when ``ACTIVATION`` is set and the identity otherwise,
+over a batch of rows that continue from their request slots' last inputs. A
+token's history is the ``H = (K − 1) · D`` inputs before it. Row ``r``'s new
+tokens are ``x[offsets[r] .. offsets[r + 1]]`` at absolute positions
 ``start .. end`` with ``end = seq_lens[r]``; an input before ``start`` is the
-slot's state (``[slots, K − 1, channels]``, oldest first) when ``start > 0`` and
-zero otherwise. After the row the slot's state holds its last ``K − 1`` inputs,
-and a row whose ``checkpoints[r]`` falls in ``(start, end]`` also writes the
-``K − 1`` inputs before that position into its slot of the checkpoint bank. A row
-of a negative slot is padding: its output rows are zero and no state is touched.
+slot's state (``[slots, H, channels]``, oldest first) when ``start > 0`` and
+zero otherwise. After the row the slot's state holds its last ``H`` inputs, and
+a row whose ``checkpoints[r]`` falls in ``(start, end]`` also writes the ``H``
+inputs before that position into its slot of the checkpoint bank. A row of a
+negative slot is padding: its output rows are zero and no state is touched.
 
-When ``trailing`` is set the row also keeps its **trail**: the ``K − 1`` inputs before each of its
-positions ``start + 1 .. end`` go into row ``t`` of ``trail`` (``[tokens, K − 1, channels]``) for
-the row's token ``t``, the state the slot would hold had the row ended at that token, so a caller
-that learns afterwards how many of the row's tokens stand (a speculative verification) can take the
+When ``trailing`` is set the row also keeps its **trail**: the ``H`` inputs before each of its
+positions ``start + 1 .. end`` go into row ``t`` of ``trail`` (``[tokens, H, channels]``) for the
+row's token ``t``, the state the slot would hold had the row ended at that token, so a caller that
+learns afterwards how many of the row's tokens stand (a speculative verification) can take the
 slot's state after any of them.
 
 One program owns ``BLOCK`` channels of one row and walks its tokens in tiles of
 ``TOKENS``; each output reads its ``K`` inputs straight from the row's inputs or
 the slot's state, so a program reads every state value it needs before it
-writes the row's new state. The taps and the sum are FP32 and the activated
-value rounds once.
+writes the row's new state. The taps and the sum are FP32 and the output rounds
+once.
 
 The kernel body imports nothing but Triton: the operand checks and the launch
 stay with the operator's Rust side.
@@ -47,7 +51,7 @@ def _inputs(
     slot,
     x_row_stride,
     CHANNELS: tl.constexpr,  # noqa: N803
-    WIDTH: tl.constexpr,  # noqa: N803
+    HISTORY: tl.constexpr,  # noqa: N803
 ):
     """The FP32 inputs at absolute ``positions`` (``[P]``) of the program's ``channels``.
 
@@ -63,11 +67,11 @@ def _inputs(
         other=0.0,
     ).to(tl.float32)
     kept = valid & (positions < start) & (start > 0)
-    # The state's entry `j` is the input at `start − (K − 1) + j`.
-    entry = (positions - start + (WIDTH - 1)).to(tl.int64)
+    # The state's entry `j` is the input at `start − H + j`.
+    entry = (positions - start + HISTORY).to(tl.int64)
     remembered = tl.load(
         state_ptr
-        + slot.to(tl.int64) * ((WIDTH - 1) * CHANNELS)
+        + slot.to(tl.int64) * (HISTORY * CHANNELS)
         + entry[:, None] * CHANNELS
         + channels[None, :],
         mask=kept[:, None] & live[None, :],
@@ -92,15 +96,19 @@ def _causal_conv1d_kernel(
     trailing,
     CHANNELS: tl.constexpr,  # noqa: N803
     WIDTH: tl.constexpr,  # noqa: N803
+    DILATION: tl.constexpr,  # noqa: N803
+    ACTIVATION: tl.constexpr,  # noqa: N803
     KEPT: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
     TOKENS: tl.constexpr,  # noqa: N803
 ):
     """Convolve ``BLOCK`` channels of one row.
 
-    Grid: ``(ceil(CHANNELS / BLOCK), rows)``. ``KEPT`` is ``K − 1`` rounded up to a
-    power of two, the lanes of one state tile.
+    Grid: ``(ceil(CHANNELS / BLOCK), rows)``. ``KEPT`` is the history
+    ``H = (WIDTH − 1) · DILATION`` rounded up to a power of two, the lanes of one
+    state tile.
     """
+    HISTORY = (WIDTH - 1) * DILATION  # noqa: N806
     block = tl.program_id(0)
     row = tl.program_id(1)
     channels = block * BLOCK + tl.arange(0, BLOCK)
@@ -134,10 +142,11 @@ def _causal_conv1d_kernel(
                 weight = tl.load(
                     weight_ptr + channels * WIDTH + tap, mask=live, other=0.0
                 ).to(tl.float32)
+                # Tap `j` reads the input `(K − 1 − j) · D` tokens back.
                 inputs = _inputs(
                     x_ptr,
                     state_ptr,
-                    position - (WIDTH - 1) + tap,
+                    position - HISTORY + tap * DILATION,
                     valid,
                     channels,
                     live,
@@ -146,20 +155,21 @@ def _causal_conv1d_kernel(
                     slot,
                     x_row_stride,
                     CHANNELS,
-                    WIDTH,
+                    HISTORY,
                 )
                 total += inputs * weight[None, :]
-            activated = total / (1.0 + tl.exp(-total))
+            if ACTIVATION:
+                total = total / (1.0 + tl.exp(-total))
             rows = (first + token).to(tl.int64)
             tl.store(
                 out_ptr + rows[:, None] * CHANNELS + channels[None, :],
-                activated,
+                total,
                 mask=valid[:, None] & live[None, :],
             )
 
         entry = tl.arange(0, KEPT)
-        held = entry < WIDTH - 1
-        bank = slot.to(tl.int64) * ((WIDTH - 1) * CHANNELS)
+        held = entry < HISTORY
+        bank = slot.to(tl.int64) * (HISTORY * CHANNELS)
         stored = bank + entry[:, None].to(tl.int64) * CHANNELS + channels[None, :]
         # The checkpoint and the new state may both read the slot's old state, and the thread that
         # stores an entry is not the one that read it: every read lands before the barrier and
@@ -168,7 +178,7 @@ def _causal_conv1d_kernel(
         kept = _inputs(
             x_ptr,
             state_ptr,
-            checkpoint - (WIDTH - 1) + entry,
+            checkpoint - HISTORY + entry,
             held & keeps,
             channels,
             live,
@@ -177,12 +187,12 @@ def _causal_conv1d_kernel(
             slot,
             x_row_stride,
             CHANNELS,
-            WIDTH,
+            HISTORY,
         )
         last = _inputs(
             x_ptr,
             state_ptr,
-            end - (WIDTH - 1) + entry,
+            end - HISTORY + entry,
             held,
             channels,
             live,
@@ -191,16 +201,16 @@ def _causal_conv1d_kernel(
             slot,
             x_row_stride,
             CHANNELS,
-            WIDTH,
+            HISTORY,
         )
         # The trail reads the slot's old state too, so it lands before the barrier as well: the
-        # window after token `t` is the `K − 1` inputs ending at its position.
+        # window after token `t` is the `H` inputs ending at its position.
         if trailing != 0:
             for index in range(0, count):
                 window = _inputs(
                     x_ptr,
                     state_ptr,
-                    start + index + 1 - (WIDTH - 1) + entry,
+                    start + index + 1 - HISTORY + entry,
                     held,
                     channels,
                     live,
@@ -209,10 +219,10 @@ def _causal_conv1d_kernel(
                     slot,
                     x_row_stride,
                     CHANNELS,
-                    WIDTH,
+                    HISTORY,
                 )
                 trailed = (
-                    (first + index).to(tl.int64) * ((WIDTH - 1) * CHANNELS)
+                    (first + index).to(tl.int64) * (HISTORY * CHANNELS)
                     + entry[:, None].to(tl.int64) * CHANNELS
                     + channels[None, :]
                 )

@@ -2,10 +2,10 @@
 //! block of channels of a row, and the gated delta rule, one Triton program a block of value
 //! columns of one head of a row, in its recurrent walk or its chunked form.
 //!
-//! Both programs compute the plain operators: an undilated convolution with its SiLU over a
-//! window that is its history, and a rule over states of key rows in one slot per request. A call
-//! of a deployment whose requests own several slots, or of a dilated convolution or one without
-//! its activation, is refused here; a package covers it by registering a kernel at the operator.
+//! Both programs keep one slot per request: a convolution of any dilation, with or without its
+//! SiLU, over a window that is its history, and a rule over states of key rows or of value rows. A
+//! call of a deployment whose requests own several slots is refused here; a package covers it by
+//! registering a kernel at the operator.
 
 use ops::compute::{self, Arg, File, Source, Value};
 use ops::recurrent::{
@@ -143,20 +143,14 @@ fn unsupported(operator: &'static str, reason: &str) -> Error {
     }
 }
 
-/// `causal_conv1d` on its Triton program: the undilated convolution with its SiLU over a slot's
-/// last inputs.
+/// `causal_conv1d` on its Triton program: the convolution of any dilation, with or without its
+/// SiLU, over a slot's last inputs.
 struct CausalConv1dTriton;
 
 impl Kernel<CausalConv1d> for CausalConv1dTriton {
     fn launch(&self, args: CausalConv1dArgs) -> Result<()> {
         const NAME: &str = "causal_conv1d";
 
-        if args.dilation != 1 || !args.activation {
-            return Err(unsupported(
-                NAME,
-                "the built-in program convolves adjacent inputs and applies its SiLU",
-            ));
-        }
         if args.slots.is_some() || args.stepwise {
             return Err(unsupported(
                 NAME,
@@ -170,10 +164,14 @@ impl Kernel<CausalConv1d> for CausalConv1dTriton {
         let tokens = args.x.dim(0);
         let channels = args.x.last();
         let width = args.weight.last();
-        if width < 2 || channels == 0 {
+        if width < 2 || channels == 0 || args.dilation == 0 {
             return Err(Error::argument(
                 NAME,
-                format!("a convolution of {width} taps over {channels} channels keeps no state"),
+                format!(
+                    "a convolution of {width} taps {} inputs apart over {channels} channels keeps \
+                     no state",
+                    args.dilation
+                ),
             ));
         }
         if !matches!(dtype, DType::BF16 | DType::F16 | DType::F32) {
@@ -196,8 +194,8 @@ impl Kernel<CausalConv1d> for CausalConv1dTriton {
         args.weight.require_shape(NAME, &[channels, width])?;
         args.weight.require_row(NAME, dtype, width)?;
 
-        // A window is the history alone: one slot per request.
-        let history = width - 1;
+        // A window is the history alone, `(K − 1) · dilation` inputs: one slot per request.
+        let history = (width - 1) * u64::from(args.dilation);
         let dims = [history, channels];
         let slots = bank(NAME, "state", &args.state, dtype, &dims)?;
         let kept = bank(NAME, "checkpoint", &args.checkpoint, dtype, &dims)?;
@@ -218,7 +216,8 @@ impl Kernel<CausalConv1d> for CausalConv1dTriton {
 
         // The tensors read and written in whole channel rows are aligned; the taps, read at a
         // stride of `width`, are not. `KEPT` is the history rounded up to a power of two, the
-        // lanes of one state tile.
+        // lanes of one state tile; the program derives the history from the width and the
+        // dilation.
         let block = channels.next_power_of_two().min(CONV_BLOCK);
         let module = compute::module(
             &CAUSAL_CONV1D,
@@ -237,6 +236,8 @@ impl Kernel<CausalConv1d> for CausalConv1dTriton {
                 ("trailing", Value::of("i32")),
                 ("CHANNELS", channels.into()),
                 ("WIDTH", width.into()),
+                ("DILATION", u64::from(args.dilation).into()),
+                ("ACTIVATION", args.activation.into()),
                 ("KEPT", history.next_power_of_two().into()),
                 ("BLOCK", block.into()),
                 ("TOKENS", CONV_TOKENS.into()),
@@ -266,17 +267,18 @@ impl Kernel<CausalConv1d> for CausalConv1dTriton {
     }
 }
 
-/// `gated_delta_rule` on its Triton program, over states of key rows in one slot per request.
+/// `gated_delta_rule` on its Triton program, over states of key rows or of value rows in one slot
+/// per request.
 struct GatedDeltaRuleTriton;
 
 impl Kernel<GatedDeltaRule> for GatedDeltaRuleTriton {
     fn launch(&self, args: GatedDeltaRuleArgs) -> Result<()> {
         const NAME: &str = "gated_delta_rule";
 
-        if args.axes != StateAxes::KeyValue || args.slots.is_some() {
+        if args.slots.is_some() {
             return Err(unsupported(
                 NAME,
-                "the built-in program advances states of key rows in one slot per request",
+                "the built-in program advances one state per request",
             ));
         }
 
@@ -358,7 +360,10 @@ impl Kernel<GatedDeltaRule> for GatedDeltaRuleTriton {
             ));
         }
 
-        let dims = [value_heads, key_dim, value_dim];
+        let dims = match args.axes {
+            StateAxes::KeyValue => [value_heads, key_dim, value_dim],
+            StateAxes::ValueKey => [value_heads, value_dim, key_dim],
+        };
         let slots = bank(NAME, "state", &args.state, DType::F32, &dims)?;
         let kept = bank(NAME, "checkpoint", &args.checkpoint, DType::F32, &dims)?;
         if kept != slots {
@@ -419,6 +424,7 @@ impl Kernel<GatedDeltaRule> for GatedDeltaRuleTriton {
                 ("BLOCK", block.into()),
                 ("CHUNK", chunk.into()),
                 ("LEVELS", u64::from(chunk.trailing_zeros()).into()),
+                ("VALUE_ROWS", (args.axes == StateAxes::ValueKey).into()),
                 ("num_warps", (if chunk >= 2 { 8_i64 } else { 4 }).into()),
             ],
         )?;
