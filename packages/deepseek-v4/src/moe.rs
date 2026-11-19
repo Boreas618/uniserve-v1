@@ -22,7 +22,7 @@ use uniserve::prelude::*;
 use crate::config::Config;
 use crate::kernels::{
     AddRound, AddRoundArgs, Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownArgs,
-    ExpertUp, ExpertUpArgs, Grouping, Route, RouteArgs, Swiglu, SwigluArgs, run,
+    ExpertUp, ExpertUpArgs, Grouping, Route, RouteArgs, Swiglu, SwigluArgs,
 };
 use crate::linear::BlockScaled;
 
@@ -167,7 +167,7 @@ impl Experts {
             Selector::Hashed(table) => (&logits, table, 1),
             Selector::Scored(bias) => (bias, &logits, 0),
         };
-        run::<Route>(RouteArgs {
+        call::<Route>(RouteArgs {
             logits: &logits,
             bias,
             table,
@@ -181,7 +181,7 @@ impl Experts {
         // The routes to this rank's experts, grouped by expert in whole tiles.
         let grouping = Grouping::new(tokens * top, held);
         let mut aligned = Tensor::temporary(&[grouping.elements()], DType::I32);
-        run::<Align>(AlignArgs {
+        call::<Align>(AlignArgs {
             routes: &routes,
             first: self.held.start,
             held,
@@ -190,7 +190,7 @@ impl Experts {
 
         let intermediate = self.down.0.width() * 2;
         let mut h = Tensor::temporary(&[grouping.capacity, intermediate], DType::Bf16);
-        run::<ExpertUp>(ExpertUpArgs {
+        call::<ExpertUp>(ExpertUpArgs {
             x,
             aligned: &aligned,
             routes: &routes,
@@ -200,7 +200,7 @@ impl Experts {
             out: &mut h,
         })?;
         let mut products = Tensor::temporary(&[tokens * top, x.width()], DType::Bf16);
-        run::<ExpertDown>(ExpertDownArgs {
+        call::<ExpertDown>(ExpertDownArgs {
             h: &h,
             aligned: &aligned,
             down: &self.down.0,
@@ -210,7 +210,7 @@ impl Experts {
         drop((h, aligned));
 
         let mut routed = Tensor::temporary(&[tokens, x.width()], DType::F32);
-        run::<Combine>(CombineArgs {
+        call::<Combine>(CombineArgs {
             products: &products,
             routes: &routes,
             first: self.held.start,
@@ -224,7 +224,7 @@ impl Experts {
 
         let shared = self.shared(x)?;
         let mut out = x.like();
-        run::<AddRound>(AddRoundArgs {
+        call::<AddRound>(AddRoundArgs {
             sum: &routed,
             x: &shared,
             out: &mut out,
@@ -237,7 +237,7 @@ impl Experts {
         let up_gate = self.shared_up_gate.forward(x, DType::Bf16)?;
         let mut h = Tensor::temporary(&[x.len(), up_gate.width() / 2], DType::Bf16);
 
-        run::<Swiglu>(SwigluArgs {
+        call::<Swiglu>(SwigluArgs {
             x: &up_gate,
             limit: self.limit,
             out: &mut h,
