@@ -206,16 +206,33 @@ def metrics(server: Server) -> dict[str, float]:
     return samples
 
 
+def total(samples: dict[str, float], name: str) -> float | None:
+    """The sum of the sample `name` over its label sets: the probes of the
+    engine write under the replica and scheduler that measured; `None` when
+    no label set holds it.
+    """  # noqa: D205
+    found = [
+        value
+        for key, value in samples.items()
+        if key == name or key.startswith(name + "{")
+    ]
+    return sum(found) if found else None
+
+
 def counts(
     samples: dict[str, float], name: str, label: str
 ) -> dict[str, float]:
-    """The observations of the histogram `name`, by its label `label`."""
+    """The observations of the histogram `name` by the value of its label
+    `label`, summed over its other labels.
+    """  # noqa: D205
     found: dict[str, float] = {}
-    pattern = re.compile(rf'^{name}_count\{{{label}="([^"]+)"\}}$')
+    pattern = re.compile(rf'{label}="([^"]+)"')
     for key, value in samples.items():
-        match = pattern.match(key)
+        if not key.startswith(f"{name}_count{{"):
+            continue
+        match = pattern.search(key)
         if match is not None:
-            found[match[1]] = value
+            found[match[1]] = found.get(match[1], 0) + value
     return found
 
 
@@ -313,20 +330,16 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
 
             # 1. The built-in probes, with no package attaching them.
             built_in = metrics(server)
+            seen = sorted(built_in)
             for name in BUILT_IN:
-                assert built_in.get(f"{name}_count", 0) > 0, (
-                    name,
-                    sorted(built_in),
-                )
-            assert built_in.get("generation_tokens_total", 0) > 0, sorted(
-                built_in
-            )
-            assert built_in.get("prompt_tokens_total", 0) > 0, sorted(built_in)
-            assert built_in.get("request_success_total", 0) >= 2 * len(PROMPTS)
-            assert "num_requests_running" in built_in, sorted(built_in)
-            assert built_in.get("iteration_tokens_total_count", 0) > 0, sorted(
-                built_in
-            )
+                assert (total(built_in, f"{name}_count") or 0) > 0, (name, seen)
+            for name in ["generation_tokens_total", "prompt_tokens_total"]:
+                assert (total(built_in, name) or 0) > 0, (name, seen)
+            succeeded = total(built_in, "request_success_total") or 0
+            assert succeeded >= 2 * len(PROMPTS), seen
+            assert total(built_in, "num_requests_running") is not None, seen
+            iterations = total(built_in, "iteration_tokens_total_count") or 0
+            assert iterations > 0, seen
             assert not kernel_counts(built_in)
             record_property(
                 "built_in",
@@ -397,8 +410,8 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
             )
             admin.revision(judged)
             samples = metrics(server)
-            compared = samples.get("compared_tokens_total", 0)
-            differing = samples.get("differing_tokens_total", 0)
+            compared = total(samples, "compared_tokens_total") or 0
+            differing = total(samples, "differing_tokens_total") or 0
             assert compared > 0, sorted(samples)
             record_property(
                 "agreement",

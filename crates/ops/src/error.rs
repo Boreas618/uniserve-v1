@@ -180,7 +180,7 @@ pub enum Error {
     },
 
     /// The profiler could not launch a kernel's probe ([`Profiler::launch`](crate::Profiler::launch)).
-    #[error("kernel probe: {0}")]
+    #[error("probe point: {0}")]
     Probe(Box<dyn std::error::Error + Send + Sync>),
 
     /// A tensor or a device of another backend, or of the CPU, where one of this backend's is

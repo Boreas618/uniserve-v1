@@ -1112,7 +1112,7 @@ impl Graphs {
     /// states its launches for the capture's check.
     ///
     /// The bucket is captured when it has no graph, its launch table changed, a launch's kernel
-    /// is another in `next`, or `next` places the kernel probes elsewhere. It is rehearsed first
+    /// is another in `next`, or `next` places other probe points. It is rehearsed first
     /// when it launches a native kernel whose first use at the bucket's shapes a capture cannot
     /// record: one `serving` does not hold under the same key, and any native kernel of a bucket
     /// with no graph yet or whose launch table changed, since a native entry builds its plan
@@ -1159,8 +1159,7 @@ impl Graphs {
             ));
         }
 
-        // A bucket whose kernel probes or fence probes the generation moves is captured again
-        // with them.
+        // A bucket whose probe points the generation moves is captured again with them.
         let probes_moved = |serving: &Generation| {
             crate::profiling::markers::Markers::installed()
                 .is_some_and(|markers| markers.moved(serving.number(), next.number()))

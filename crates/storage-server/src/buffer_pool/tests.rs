@@ -1545,7 +1545,7 @@ fn an_import_spans_its_handoff_with_the_bytes_it_writes() {
     let id = fixture.submit(QUEUE, traced);
     fixture.pool.ended((QUEUE, id), true);
 
-    let spans: Vec<service::span::Span> = service::span::spans(&service::span::records(), |_| None)
+    let spans: Vec<service::span::Span> = service::span::spans(&service::span::records())
         .into_iter()
         .filter(|span| span.request == Some(TRACE))
         .collect();

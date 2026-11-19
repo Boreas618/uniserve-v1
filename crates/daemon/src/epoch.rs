@@ -346,7 +346,7 @@ impl Epoch {
 /// ([`proto::reload`]) and the module sets both fix: the daemon's own options
 /// first, then an epoch (an option that builds the engine, a replaced Storage
 /// Server or another build of the engines), then the policy, the options a
-/// generation takes and the kernel probes' placement. A change of options that take effect at the
+/// generation takes, its package's among them. A change of options that take effect at the
 /// next step alone is `None`: no update moves it.
 pub fn change(previous: &Epoch, next: &Epoch) -> Change {
     let effects = proto::reload::Effects::of(&proto::reload::changes(

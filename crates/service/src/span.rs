@@ -3,21 +3,19 @@
 //!
 //! **Records.** A stage writes two records of 16 bytes, one as it begins and one as it ends:
 //! the host's `CLOCK_REALTIME` in nanoseconds, and one word holding the owner's id (a request's
-//! trace id or a batch id, 48 bits), the point (14 bits: a [`Stage`] or, from [`KERNEL`] on, a
-//! timed kernel) and the record's mark (2 bits: begin, end, a request's membership of a batch,
+//! trace id or a batch id, 48 bits), the point (14 bits: a [`Stage`]) and the record's mark (2 bits: begin, end, a request's membership of a batch,
 //! or a byte count). Writing one is a clock read and three stores into the writer's own ring:
 //! no lock is taken and nothing is allocated.
 //!
 //! **Rings.** Each thread writes the ring it claimed at its first record ([`begin`], [`end`],
 //! [`member`], [`bytes`]), which it releases when it exits for the next thread to claim, so a
-//! process holds as many rings as it ran threads at once. A device's reader writes a ring of its
-//! own ([`Ring::new`]). A ring keeps its last [`Ring::capacity`] records and overwrites the
+//! process holds as many rings as it ran threads at once. A ring keeps its last [`Ring::capacity`] records and overwrites the
 //! oldest; a reader copies every ring without stopping its writer ([`records`]) and drops the
 //! records its writer overwrote meanwhile. Each ring carries the place its records come from
 //! ([`Label`]: a worker's group and rank, a scheduler's index).
 //!
-//! **Spans.** A process turns its records into [`Span`]s itself ([`spans`]), naming each stage
-//! and kernel, so a reader of another build reads its spans by name. A begin pairs with the
+//! **Spans.** A process turns its records into [`Span`]s itself ([`spans`]), naming each stage,
+//! so a reader of another build reads its spans by name. A begin pairs with the
 //! next end of the same owner and point in time order, whichever thread wrote either, so a
 //! stage may begin and end on different threads of an asynchronous runtime; a begin whose end
 //! is not written yet, and an end whose begin was overwritten, make no span. A membership record
@@ -41,10 +39,6 @@ use crate::lock;
 /// The records a thread's ring holds: 1 MiB of records, the last tens of thousands of stages a
 /// thread passed through.
 pub const THREAD_RECORDS: usize = 1 << 16;
-
-/// The first point of a timed kernel: points below it are stages ([`Stage`]), and point
-/// `KERNEL + site` is the kernel at a site the process names ([`spans`]).
-pub const KERNEL: u16 = 1024;
 
 /// The points a record can name: 14 bits.
 pub const POINTS: u16 = 1 << 14;
@@ -75,7 +69,7 @@ pub enum Process {
     Daemon,
     /// A main process's scheduler, and its control thread's hand-over of a request to it.
     Scheduler,
-    /// A main process's worker of one device, and that device's timed kernels.
+    /// A main process's worker of one device.
     Worker,
     /// A node's Storage Server.
     Storage,
@@ -509,27 +503,11 @@ pub fn records() -> Vec<(Label, Vec<Record>)> {
         .collect()
 }
 
-/// A kernel a process timed, as it names the site of a [`KERNEL`] point.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Kernel {
-    /// The operator the launch table names.
-    pub op: String,
-    /// The kernel the launch resolved to, as the launch table's entry states it: the path it
-    /// resolved at, the kernel's identity and the key of every module the launch reached.
-    pub kernel: String,
-    /// The module path the launch is inside; empty outside every module.
-    pub module: String,
-    /// The layers of the kind whose representative instance holds the launch: what the
-    /// kernel's time stands for in a step, once for a kernel outside every layer.
-    pub layers: u32,
-}
-
-/// What a span names: a stage, or a timed kernel.
+/// What a span names: a stage.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Name {
     Stage(String),
-    Kernel(Kernel),
 }
 
 /// One span of a process, as the process names it: what a reader writes as one `span` event.
@@ -544,7 +522,7 @@ pub struct Span {
     pub name: Name,
     /// The request's trace id, for a stage of a request and a membership record.
     pub request: Option<u64>,
-    /// The batch id, for a stage of a batch, a kernel and a membership record.
+    /// The batch id, for a stage of a batch and a membership record.
     pub batch: Option<u64>,
     /// The bytes the stage moved, when it states them.
     pub bytes: Option<u64>,
@@ -562,12 +540,8 @@ struct Edge {
 
 /// The spans of `records`, the rings of a process ([`records`]): each begin paired with the next
 /// end of the same id and point in time order, the members of each batch over its
-/// [`Stage::Batch`] span, and every kernel point named by `kernels` (a point it names no kernel
-/// of makes no span). In the order the spans began.
-pub fn spans(
-    records: &[(Label, Vec<Record>)],
-    kernels: impl Fn(u16) -> Option<Kernel>,
-) -> Vec<Span> {
+/// [`Stage::Batch`] span. In the order the spans began.
+pub fn spans(records: &[(Label, Vec<Record>)]) -> Vec<Span> {
     let mut edges = Vec::new();
     let mut members = Vec::new();
     for (label, ring) in records {
@@ -617,19 +591,15 @@ pub fn spans(
         else {
             continue;
         };
-        let named = match Stage::of(edge.point) {
-            Some(stage) => Some((
-                stage.process(),
-                Name::Stage(stage.name().to_owned()),
-                stage.owner(),
-            )),
-            None if edge.point >= KERNEL => kernels(edge.point - KERNEL)
-                .map(|kernel| (Process::Worker, Name::Kernel(kernel), Owner::Batch)),
-            None => None,
-        };
-        let Some((process, name, owner)) = named else {
+        // A point that names no stage of this build makes no span.
+        let Some(stage) = Stage::of(edge.point) else {
             continue;
         };
+        let (process, name, owner) = (
+            stage.process(),
+            Name::Stage(stage.name().to_owned()),
+            stage.owner(),
+        );
         // A stage handed between threads, such as a request's from a main process's control
         // thread to its scheduler, is placed where it ended when it began nowhere in particular.
         let label = match begin.label {
@@ -760,14 +730,14 @@ mod tests {
         assert_eq!(Record::of(1, wide.word()).id, 5);
     }
 
-    /// Every stage has its own point below the kernels' points, and is found by it.
+    /// Every stage has its own point among the points a record names, and is found by it.
     #[test]
-    fn each_stage_has_its_own_point_below_the_kernels() {
+    fn each_stage_has_its_own_point() {
         let mut points: Vec<u16> = Stage::ALL.iter().map(|stage| stage.point()).collect();
         points.dedup();
         assert_eq!(points.len(), Stage::ALL.len());
         for &stage in Stage::ALL {
-            assert!(stage.point() < KERNEL);
+            assert!(stage.point() < POINTS);
             assert_eq!(Stage::of(stage.point()), Some(stage));
         }
     }
@@ -865,7 +835,7 @@ mod tests {
             (Label::Worker { group: 0, rank: 1 }, other),
         ];
 
-        let spans = spans(&records, |_| None);
+        let spans = spans(&records);
         assert_eq!(spans.len(), 2);
         assert_eq!(
             (
@@ -902,7 +872,7 @@ mod tests {
             ],
         )];
 
-        let spans: Vec<(u64, u64)> = spans(&records, |_| None)
+        let spans: Vec<(u64, u64)> = spans(&records)
             .iter()
             .map(|span| (span.start, span.end))
             .collect();
@@ -931,7 +901,7 @@ mod tests {
         ];
         let records = vec![(Label::Scheduler(2), scheduler)];
 
-        let spans = spans(&records, |_| None);
+        let spans = spans(&records);
         let member: Vec<&Span> = spans.iter().filter(|span| span.request.is_some()).collect();
         assert_eq!(member.len(), 1);
         assert_eq!(
@@ -945,40 +915,6 @@ mod tests {
         );
         assert_eq!(member[0].label, Label::Scheduler(2));
         assert_eq!(member[0].process, Process::Scheduler);
-    }
-
-    /// A kernel point is named by the process's sites, and one it names nothing of is dropped.
-    #[test]
-    fn a_kernel_point_takes_its_sites_name() {
-        let point = |site: u16| KERNEL + site;
-        let kernel = |site, mark, time| Record {
-            time,
-            id: 5,
-            point: point(site),
-            mark,
-        };
-        let records = vec![(
-            Label::Worker { group: 0, rank: 0 },
-            vec![
-                kernel(0, Mark::Begin, 1),
-                kernel(0, Mark::End, 2),
-                kernel(1, Mark::Begin, 3),
-                kernel(1, Mark::End, 4),
-            ],
-        )];
-
-        let spans = spans(&records, |site| {
-            (site == 0).then(|| Kernel {
-                op: "gemm".to_owned(),
-                kernel: "bf16".to_owned(),
-                module: "model.layers.0.mlp".to_owned(),
-                layers: 48,
-            })
-        });
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].batch, Some(5));
-        assert_eq!(spans[0].process, Process::Worker);
-        assert!(matches!(&spans[0].name, Name::Kernel(kernel) if kernel.layers == 48));
     }
 
     /// A read of many spans pages them: every page's encoding fits the bytes it is given, the

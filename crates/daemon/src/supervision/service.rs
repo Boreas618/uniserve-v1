@@ -256,7 +256,7 @@ impl Local {
             Some(request::Kind::Spans(query)) => {
                 let read = self.claims.spans(&query.deployment, query.since);
                 match read.and_then(|mut spans| {
-                    let mut daemon = service::span::spans(&service::span::records(), |_| None);
+                    let mut daemon = service::span::spans(&service::span::records());
                     spans.append(&mut daemon);
                     let (spans, next) =
                         service::span::page(spans, query.since, proto::SPAN_PAGE_BYTES)?;

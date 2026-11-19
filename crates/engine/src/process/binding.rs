@@ -1,8 +1,8 @@
 //! The weight binding of a serving epoch: the operations thread's changes to what its ranks hold
 //! on their devices inside the epoch. A redistribution of the routed experts is copied beside the
 //! serving batches and bound at a batch boundary in place of the stacks it replaces; the KV
-//! planes' segments, the graph pools, LoRA adapters, profiling sessions and the process's
-//! reservation in its GPUs' quotas change through the same ranks.
+//! planes' segments, the graph pools, LoRA adapters and the process's reservation in its GPUs'
+//! quotas change through the same ranks.
 //!
 //! Every change reaches a device as a control operation of the rank's worker
 //! ([`Worker::control`]), which runs between the jobs submitted before and after it, once the
@@ -22,11 +22,9 @@
 //!   same two batches.
 //! - **Beside the serving batches**: copying another arrangement of the routed experts
 //!   ([`WeightBinding::prepare_experts`], [`WeightBinding::start_experts`]), published at the
-//!   Storage Server while requests go on; LoRA adapters; profiling sessions, which each rank's
-//!   worker starts and ends between two of its batches.
+//!   Storage Server while requests go on; LoRA adapters.
 //! - **The quota**: what the process holds on each device beside its pools and the Storage
-//!   Server's storages, reserved in the GPU's quota ([`WeightBinding::reserve_serving`]) with
-//!   what a profiling session's collectors hold.
+//!   Server's storages, reserved in the GPU's quota ([`WeightBinding::reserve_serving`]).
 //!
 //! A weight is never written after it is published, by anyone. A commit changes which published
 //! allocation an address maps: the graphs captured over that address stay valid, the mapping
@@ -180,7 +178,7 @@ pub(crate) type Released = Vec<(Option<u32>, Vec<u32>)>;
 /// What the weight binding holds of one rank: the owners of its device's storage, which the rank's
 /// start opened, and the worker every change of them goes through.
 pub(crate) struct Rank {
-    /// The rank's number in its epoch, as a profiling session's `workers` name it.
+    /// The rank's number in its epoch.
     pub rank: u32,
     /// The rank's worker. Weak, because the epoch's close joins the worker's thread and owns
     /// the last handle.

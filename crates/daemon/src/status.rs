@@ -9,9 +9,7 @@
 //! - `engine`: a replica's engine changed its serving state (label `replica`; fields `from`, `to`,
 //!   `reason`);
 //! - `update`: an update entered a phase (label `update`; the fields of its report,
-//!   [`proto::admin::UpdateReport`]);
-//! - `profile`: a replica's profiling session entered a state (labels `replica`, `session`; the
-//!   fields of the session).
+//!   [`proto::admin::UpdateReport`]).
 //!
 //! What stands at a moment is a gauge the leader samples every [`PERIOD`] ([`watch`]): the
 //! requests the daemon holds and each replica's in flight, each replica's state, epoch, serving

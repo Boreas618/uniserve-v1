@@ -190,7 +190,7 @@ pub struct BatchOutput {
     /// `device_us` the replay's launch to the stream's completion, and `host_us` the rest of the
     /// step on the host. `copy_us` is zero in-process: nothing is transferred for the output.
     pub timing: TimingCounters,
-    /// What the rank's counters, probes and profiling session accumulated since its last output,
+    /// What the rank's counters accumulated since its last output,
     /// which the scheduler adds into its statistics. Absent while nothing observes it.
     pub forward_stats: Option<ForwardStats>,
 }
@@ -650,8 +650,8 @@ pub enum Variant {
     Draft,
 }
 
-/// The stage a forward is measured under: the variants of one computation together, as a
-/// profiling session's `stages` select steps and the fence probes' histograms group them.
+/// The stage a forward is measured under: the variants of one computation together, as the
+/// worker's host ranges and a media batch's log line name it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Stage {
     Decode,
@@ -672,7 +672,7 @@ pub enum Stage {
 }
 
 impl Stage {
-    /// The stage's name, as a profiling session's request selects it and its file records it.
+    /// The stage's name, as a log line and a range name it.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Decode => "decode",

@@ -1909,7 +1909,7 @@ impl MainProcess {
         tracing::info!(daemon = address, front, "a daemon attached to this engine");
     }
 
-    /// `ResizeCache`: a sleep, a wake, a growth or room made for a profiling session, each on the
+    /// `ResizeCache`: a sleep, a wake, a growth or room made in the devices' quotas, each on the
     /// operations thread, answered with `Hooked`.
     fn resize_cache(&mut self, front: usize, resize: &wire::ResizeCache) {
         let id = resize.id;

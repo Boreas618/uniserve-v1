@@ -3,9 +3,8 @@
 //! `ForwardStats::blocking_calls` and `ForwardStats::stream_us` ([`super::forward_stats`]).
 //!
 //! The process subscribes to CUPTI as it starts ([`subscribe`]), before it loads a module or
-//! captures a graph, so that collectors observe their CUDA resources' lifetimes. The counters
-//! start once the process's ranks serve ([`Counters::start`]) and stay on: they share the
-//! subscription with the session collectors. Their record of each graph launch as a whole is
+//! captures a graph, so that the counters observe their CUDA resources' lifetimes. The counters
+//! start once the process's ranks serve ([`Counters::start`]) and stay on. Their record of each graph launch as a whole is
 //! held from before the warm-up's captures ([`record_whole_graphs`]), so that the executables are
 //! instantiated in the mode they serve in. A profiler that holds CUPTI's one subscription
 //! (Nsight Systems) leaves the process without them.
@@ -27,8 +26,7 @@ pub(crate) fn subscribe() {
     match platform::cupti::subscriber::subscribe() {
         Ok(()) => tracing::info!("CUPTI is subscribed ({})", platform::cupti::library()),
         Err(error) => tracing::warn!(
-            "CUPTI is not subscribed, and no CUPTI counter or profiling session is \
-             available: {error}"
+            "CUPTI is not subscribed, and no CUPTI counter is available: {error}"
         ),
     }
 }

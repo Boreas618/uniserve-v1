@@ -76,8 +76,8 @@
 //! request slots whose storages fit beside its warm process ([`excess`]) and gives the storages
 //! of the rest back; a text rank gives back the tail segments of its cache whose bytes cover the
 //! same excess; then the process's first rank on each device reserves [`storage::Item::Process`]
-//! at that figure, the process's whole there, and its other ranks on the device reserve none, each
-//! with whatever a profiling session's collectors hold, through
+//! at that figure, the process's whole there, and its other ranks on the device reserve none,
+//! through
 //! [`StorageClient::reserve`](super::client::StorageClient::reserve). The growth is measured,
 //! never estimated.
 //!
