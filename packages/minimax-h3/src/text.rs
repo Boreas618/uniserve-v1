@@ -12,12 +12,16 @@
 //! features          = hidden + res
 //! ```
 //!
-//! A text prompt's coordinates are its token index on every axis.
+//! A text prompt's coordinates are its token index on every axis. A prompt that presents images
+//! holds a run of placeholders for each, which the vision tower's merged rows replace before the
+//! first layer, its DeepStack features added to the first layers' outputs.
 
 use serde_json::Value;
 use uniserve::nn::{Embedding, Linear, Mlp, RmsNorm, Rotary};
 use uniserve::ops::{DenseAttentionVarlen, DenseAttentionVarlenArgs, QkNormRope, QkNormRopeArgs};
 use uniserve::prelude::*;
+
+use crate::vision::{VisionConfig, VisionTower, rope_index, vision_rows};
 
 /// The layers whose output the denoiser reads.
 const RETAINED_LAYERS: usize = 50;
@@ -50,7 +54,9 @@ impl TextConfig {
                 .and_then(Value::as_f64)
                 .ok_or_else(|| Error::new(format!("{file} states no number `{name}`")))
         };
-        let scaling = text.get("rope_scaling").or_else(|| text.get("rope_parameters"));
+        let scaling = text
+            .get("rope_scaling")
+            .or_else(|| text.get("rope_parameters"));
         let mrope_section = scaling
             .and_then(|scaling| scaling.get("mrope_section"))
             .and_then(Value::as_array)
@@ -100,6 +106,8 @@ struct Layer {
 
 /// The text encoder's language model, its retained layers.
 pub(crate) struct TextEncoder {
+    visual: VisionTower,
+    vision: VisionConfig,
     embed_tokens: Embedding,
     rotary: Rotary,
     layers: Vec<Layer>,
@@ -108,7 +116,10 @@ pub(crate) struct TextEncoder {
 
 impl TextEncoder {
     /// The encoder at `weights` (the text encoder's directory).
-    pub(crate) fn new(config: TextConfig, weights: &Weights<'_>) -> Result<Self> {
+    pub(crate) fn new(
+        (config, vision): (TextConfig, VisionConfig),
+        weights: &Weights<'_>,
+    ) -> Result<Self> {
         let model = weights.at("model").at("language_model");
         let eps = config.eps;
 
@@ -138,12 +149,10 @@ impl TextEncoder {
             .collect::<Result<Vec<_>>>()?;
 
         Ok(Self {
+            visual: VisionTower::new(vision.clone(), &weights.at("model").at("visual"))?,
+            vision,
             embed_tokens: Embedding::new(model.at("embed_tokens"))?,
-            rotary: Rotary::interleaved(
-                config.rope_theta,
-                config.head_dim,
-                &config.mrope_section,
-            )?,
+            rotary: Rotary::interleaved(config.rope_theta, config.head_dim, &config.mrope_section)?,
             layers,
             config,
         })
@@ -165,9 +174,18 @@ impl TextEncoder {
         } = self.config;
         let tokens = x.len();
 
-        let mut query = attention.query.forward(x)?.reshape(&[tokens, heads, head_dim])?;
-        let mut key = attention.key.forward(x)?.reshape(&[tokens, kv_heads, head_dim])?;
-        let value = attention.value.forward(x)?.reshape(&[tokens, kv_heads, head_dim])?;
+        let mut query = attention
+            .query
+            .forward(x)?
+            .reshape(&[tokens, heads, head_dim])?;
+        let mut key = attention
+            .key
+            .forward(x)?
+            .reshape(&[tokens, kv_heads, head_dim])?;
+        let value = attention
+            .value
+            .forward(x)?
+            .reshape(&[tokens, kv_heads, head_dim])?;
 
         call::<QkNormRope>(QkNormRopeArgs {
             query: &mut query,
@@ -200,18 +218,57 @@ impl TextEncoder {
     }
 
     /// Encodes the prompt `ids` (`[tokens]` U32 on the device, one sequence whose rows
-    /// `offsets` states) into the first rows of `out`, `[rows, hidden]`.
-    pub(crate) fn encode(&self, ids: &Tensor, offsets: &Tensor, out: &mut Tensor) -> Result<()> {
+    /// `offsets` states; `prompt` the same ids on the host) into the first rows of `out`,
+    /// `[rows, hidden]`. `images` holds the pixels of the images the prompt presents, their
+    /// `[patches, tubelet]` rows one image after another, each of the patch grid of `grids`.
+    pub(crate) fn encode(
+        &self,
+        (prompt, ids, offsets): (&[u32], &Tensor, &Tensor),
+        (grids, images): (&[[usize; 3]], &Tensor),
+        out: &mut Tensor,
+    ) -> Result<()> {
         let tokens = ids.len();
+        let width = out.width();
 
-        // A text prompt's coordinates: its token index on each of the three axes.
-        let coordinates: Vec<i32> = (0..3).flat_map(|_| 0..tokens as i32).collect();
+        let coordinates = rope_index(prompt, grids, &self.vision)?;
         let positions = Tensor::host(&coordinates, &[3, tokens])?.to_device(ids)?;
         let (cos, sin) = self.rotary.forward(&positions)?;
 
         let mut hidden = self.embed_tokens.forward(ids)?;
+
+        // Each image's features, its merged rows set in place of its placeholders.
+        let mut vision: Option<(Tensor, Tensor)> = None;
+        if !grids.is_empty() {
+            let mut features = Vec::with_capacity(grids.len());
+            let mut first = 0;
+            for grid in grids {
+                let patches = grid.iter().product::<usize>();
+                let pixels = images.narrow(0, first, patches)?;
+                features.push(self.visual.forward(*grid, &pixels)?);
+                first += patches;
+            }
+            let features = Tensor::concat(&features.iter().collect::<Vec<_>>(), 0)?;
+            let merged = features.len();
+
+            let rows = vision_rows(prompt, &self.vision);
+            if rows.len() != merged {
+                return Err(Error::new(format!(
+                    "the images merge to {merged} rows and the prompt holds {} placeholders",
+                    rows.len()
+                )));
+            }
+            let rows = Tensor::host(&rows, &[merged])?.to_device(ids)?;
+            let index = rows
+                .reshape(&[merged, 1])?
+                .broadcast_as(&[merged, width])?
+                .contiguous()?;
+            hidden = hidden.scatter(&index, &features.narrow(1, 0, width)?.contiguous()?, 0)?;
+            vision = Some((rows, features));
+        }
+
+        let deepstack = self.vision.deepstack();
         let mut residual: Option<Tensor> = None;
-        for layer in &self.layers {
+        for (index, layer) in self.layers.iter().enumerate() {
             let normalized = match residual.as_mut() {
                 None => {
                     let normalized = layer.input_layernorm.forward(&hidden)?;
@@ -229,6 +286,14 @@ impl TextEncoder {
             let normalized = layer.post_attention_layernorm.add(&mixed, stream)?;
             drop(mixed);
             hidden = layer.mlp.forward(&normalized)?;
+
+            // The first layers' outputs take the images' DeepStack features at their rows.
+            if let Some((rows, features)) = vision.as_ref().filter(|_| index < deepstack) {
+                let feature = features
+                    .narrow(1, (index + 1) * width, width)?
+                    .contiguous()?;
+                hidden = hidden.index_add(rows, &feature, 0)?;
+            }
         }
 
         let residual = residual.ok_or_else(|| Error::new("a decoder stack of no layers"))?;

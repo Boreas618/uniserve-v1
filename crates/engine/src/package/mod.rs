@@ -196,8 +196,10 @@ pub(crate) fn serves(
     checkpoint: &nn::Checkpoint,
     architecture: &str,
 ) -> nn::Result<bool> {
-    let opened = nn::Checkpoint::open(checkpoint.root())?;
-    let instance = Instance::new(module, ShapeHost::new(opened), Budget::MODEL).map_err(refused)?;
+    // Registration reads no weight, so the instance's host opens nothing: a pipeline's root,
+    // whose components hold the shards, is asked the same way as a transformers checkpoint.
+    let host = TensorHost::new(checkpoint.root().to_path_buf());
+    let instance = Instance::new(module, host, Budget::MODEL).map_err(refused)?;
     Ok(instance.table().resolve(MODEL, architecture).is_some())
 }
 

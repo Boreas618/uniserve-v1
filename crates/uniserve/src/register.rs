@@ -81,8 +81,7 @@ impl Interface for dyn Architecture {
                     Vec<(String, u32, u32)>,
                     Vec<Request>,
                 );
-                let (model, function, id, inputs, contexts, requests): Lent =
-                    abi::decode(input)?;
+                let (model, function, id, inputs, contexts, requests): Lent = abi::decode(input)?;
                 let [ids, positions, offsets, logits, sampling] = inputs.map(Tensor::from_handle);
                 let contexts = contexts
                     .into_iter()

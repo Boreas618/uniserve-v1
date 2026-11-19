@@ -339,6 +339,19 @@ impl ModelRunner {
             let module = crate::package::module(package)?;
             let architecture = crate::package::architecture(&opened)?;
             if crate::package::serves(&module, &opened, &architecture)? {
+                // A package's model reads its tensors whole and computes a request's rows on
+                // one rank.
+                if placement.denoiser != nn::family::DenoiserSplit::WHOLE
+                    || placement.tensor.size() > 1
+                {
+                    bail!(
+                        "{architecture} of the deployment's module computes a pipeline whole on \
+                         each rank, and the deployment splits it ({:?}, a tensor split of {})",
+                        placement.denoiser,
+                        placement.tensor.size()
+                    );
+                }
+
                 // The family's pipeline over extents alone states its rules; the package's
                 // model computes every stage of it.
                 let meta = nn::MetaWeights::new();

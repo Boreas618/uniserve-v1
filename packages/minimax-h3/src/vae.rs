@@ -84,7 +84,13 @@ impl VideoVaeConfig {
             value
                 .get(name)
                 .and_then(Value::as_array)
-                .map(|values| values.iter().filter_map(Value::as_f64).map(|v| v as f32).collect())
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_f64)
+                        .map(|v| v as f32)
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         let head_dim = count("decoder_attention_head_dim")?;
@@ -280,7 +286,8 @@ impl DecoderBlock {
             .output
             .forward(&attended.reshape(&[rows, self.heads * self.head_dim])?)?;
 
-        let (normalized, hidden) = residual(&hidden, &attended, &self.scale1, &self.norm2, self.eps)?;
+        let (normalized, hidden) =
+            residual(&hidden, &attended, &self.scale1, &self.norm2, self.eps)?;
         drop(attended);
 
         let packed = self.packed.forward(&normalized)?;
@@ -372,7 +379,8 @@ impl VideoDecoder {
                 decoder.at("norm_out").at("weight").tensor(Parallel::None)?,
                 decoder.at("norm_out").at("bias").tensor(Parallel::None)?,
             ),
-            proj_out: Linear::biased(decoder.at("proj_out"), Parallel::None)?.to_dtype(ACTIVATION)?,
+            proj_out: Linear::biased(decoder.at("proj_out"), Parallel::None)?
+                .to_dtype(ACTIVATION)?,
             rotary: Rotary::repeated(config.rope_theta, config.rotated as usize, 3)?,
             config,
         })
@@ -470,7 +478,9 @@ impl VideoDecoder {
         })?;
         let trailing = Tensor::host(&vec![0.0_f32; 3 * suffix], &[3, suffix])?;
         let positions = Tensor::concat(&[&grid, &trailing], 1)?.to_device(latents)?;
-        let offsets: Vec<u32> = (0..=tiles as u32).map(|tile| tile * sequence as u32).collect();
+        let offsets: Vec<u32> = (0..=tiles as u32)
+            .map(|tile| tile * sequence as u32)
+            .collect();
         let offsets = Tensor::host(&offsets, &[offsets.len()])?.to_device(latents)?;
 
         // Every tile reads the same positions: one tile's factors, repeated over the tiles.

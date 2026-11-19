@@ -243,7 +243,11 @@ impl Transformer {
             audio_proj_in: projection("audio_proj_in")?,
             rotary: Rotary::repeated(transformer.rope_theta, transformer.rotated() as usize, 3)?,
             blocks,
-            norm_out: AdaLnOut::new(weights.at("norm_out").at("norm"), hidden, transformer.norm_eps)?,
+            norm_out: AdaLnOut::new(
+                weights.at("norm_out").at("norm"),
+                hidden,
+                transformer.norm_eps,
+            )?,
             proj_out: projection("proj_out")?,
             audio_proj_out: projection("audio_proj_out")?,
             hidden,
@@ -259,7 +263,9 @@ impl Transformer {
     /// channels · 4]`, each a `2 x 2` patch of every channel, channel-major.
     pub(crate) fn patchify(latent: &Tensor) -> Result<Tensor> {
         let &[channels, frames, height, width] = latent.shape().as_slice() else {
-            return Err(Error::new("a video latent is [channels, frames, height, width]"));
+            return Err(Error::new(
+                "a video latent is [channels, frames, height, width]",
+            ));
         };
         let (rows, columns) = (height / 2, width / 2);
 
@@ -272,7 +278,9 @@ impl Transformer {
     /// Patch rows back as the latent `[channels, frames, height, width]` of `dims`.
     pub(crate) fn unpatchify(rows: &Tensor, dims: &[usize]) -> Result<Tensor> {
         let &[channels, frames, height, width] = dims else {
-            return Err(Error::new("a video latent is [channels, frames, height, width]"));
+            return Err(Error::new(
+                "a video latent is [channels, frames, height, width]",
+            ));
         };
         let (patch_rows, patch_columns) = (height / 2, width / 2);
 
@@ -306,10 +314,10 @@ impl Transformer {
         let mut hidden = hidden;
 
         for (index, block) in self.blocks.iter().enumerate() {
-            let table = modulation.block(index)?.take(entries, 0)?.reshape(&[
-                groups * TAGS,
-                AdaLnBlock::VECTORS * self.hidden,
-            ])?;
+            let table = modulation
+                .block(index)?
+                .take(entries, 0)?
+                .reshape(&[groups * TAGS, AdaLnBlock::VECTORS * self.hidden])?;
 
             let normalized = block.adaln.attention_input(&table, rows, &hidden)?;
             let update = block.attention.forward(&normalized, factors, tables)?;
@@ -391,7 +399,9 @@ impl Modulation {
             .map(|row| {
                 row.iter()
                     .map(|level| {
-                        let known = times.iter().position(|time| time.to_bits() == level.to_bits());
+                        let known = times
+                            .iter()
+                            .position(|time| time.to_bits() == level.to_bits());
                         known.unwrap_or_else(|| {
                             times.push(*level);
                             times.len() - 1
@@ -424,10 +434,12 @@ impl Modulation {
 
     /// The step's entries, `[groups]` U32 on the device `like` lies on.
     pub(crate) fn entries(&self, step: usize, like: &Tensor) -> Result<Tensor> {
-        let row = self
-            .entries
-            .get(step)
-            .ok_or_else(|| Error::new(format!("step {step} of a schedule of {}", self.entries.len())))?;
+        let row = self.entries.get(step).ok_or_else(|| {
+            Error::new(format!(
+                "step {step} of a schedule of {}",
+                self.entries.len()
+            ))
+        })?;
 
         Tensor::host(row, &[row.len()])?.to_device(like)
     }
@@ -523,7 +535,8 @@ impl Refiner {
     /// prompt's: every row a query, the prompt's rows the keys.
     pub(crate) fn forward(&self, features: &Tensor, prompt: u32) -> Result<Tensor> {
         let rows = features.len() as u32;
-        let offsets = |end: u32| -> Result<Tensor> { Tensor::host(&[0, end], &[2])?.to_device(features) };
+        let offsets =
+            |end: u32| -> Result<Tensor> { Tensor::host(&[0, end], &[2])?.to_device(features) };
         let (queries, keys) = (offsets(rows)?, offsets(prompt)?);
 
         let mut x = self.input.forward(features)?;

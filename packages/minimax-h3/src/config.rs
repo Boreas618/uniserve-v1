@@ -34,6 +34,9 @@ const UNIFORM_GRID_POINTS: usize = 50;
 /// A student's contract, beside its network.
 const CONTRACT: &str = "fastvideo_inference.json";
 
+/// A ModelOpt export's manifest of its packed projections.
+const MODELOPT_MANIFEST: &str = "modelopt_manifest.json";
+
 /// The tile shapes `[frames, rows, columns]` of the sparse attention's tile sizes.
 const TILE_SHAPES: [(u32, [u32; 3]); 2] = [(64, [4, 4, 4]), (128, [4, 4, 8])];
 
@@ -228,7 +231,10 @@ impl ScheduleConfig {
                 // The shift is evaluated in FP32 on the FP32 level.
                 let (value, shift) = (value as f32, shift);
                 let level = shift * value / (1.0 + (shift - 1.0) * value);
-                if levels.last().is_none_or(|last| last.to_bits() != level.to_bits()) {
+                if levels
+                    .last()
+                    .is_none_or(|last| last.to_bits() != level.to_bits())
+                {
                     levels.push(level);
                 }
             }
@@ -286,6 +292,14 @@ impl DenoiserConfig {
             Ok(number(&sidecar(checkpoint, &file)?, &file, "shift")? as f32)
         };
         let shifts = (shift("scheduler")?, shift("audio_scheduler")?);
+
+        // A ModelOpt export stores its projections packed, which this model reads as dense.
+        if checkpoint.file(MODELOPT_MANIFEST).is_ok() {
+            return Err(Error::new(format!(
+                "the checkpoint is a ModelOpt export ({MODELOPT_MANIFEST}): its packed NVFP4 \
+                 projections are not this package's representation of the weights"
+            )));
+        }
 
         let contract = checkpoint.file(CONTRACT).ok();
         let (network, schedule, vsa) = match contract {

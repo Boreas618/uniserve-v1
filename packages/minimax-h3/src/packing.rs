@@ -115,7 +115,6 @@ impl Layout {
     pub(crate) fn zero_row(&self) -> usize {
         (self.text_rows + self.condition_rows) as usize
     }
-
 }
 
 fn is_keyframe(condition: &Condition) -> bool {
@@ -532,7 +531,13 @@ fn tile_runs(
 
 /// The rows of a video segment from document row `first` over `grid`, cut into tiles of
 /// `shape`: each tile's cells in raster order, then `pad` for the cells past the grid.
-fn video_tile_rows(first: usize, grid: [usize; 3], shape: [u32; 3], pad: usize, out: &mut Vec<u32>) {
+fn video_tile_rows(
+    first: usize,
+    grid: [usize; 3],
+    shape: [u32; 3],
+    pad: usize,
+    out: &mut Vec<u32>,
+) {
     let [frames, height, width] = grid;
     let [tile_frames, tile_height, tile_width] = shape.map(|extent| extent as usize);
     let across = [
@@ -571,7 +576,10 @@ pub(crate) fn tiled_rows(request: &VideoRequest, layout: &Layout, vsa: &VsaConfi
     tile_runs(request, layout, vsa, |first_tile, rows, grid| {
         // The tiles a capacity leaves between two segments hold padding.
         let filled = out.len();
-        out.extend(std::iter::repeat_n(document as u32, first_tile * tile - filled));
+        out.extend(std::iter::repeat_n(
+            document as u32,
+            first_tile * tile - filled,
+        ));
 
         match grid {
             Some(grid) => video_tile_rows(rows.start, grid, shape, document, &mut out),
