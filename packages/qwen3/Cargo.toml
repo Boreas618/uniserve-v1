@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The dense Qwen3 model (`Qwen3ForCausalLM`) as a package: attention with q/k RMS norms fused into the rotation, a gated MLP, one appended context of every layer's keys and values."
+description = "The Qwen3 model (`Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`) as a package: attention with q/k RMS norms fused into the rotation, a gated MLP or routed experts, one appended context of every layer's keys and values."
 
 [dependencies]
 serde.workspace = true

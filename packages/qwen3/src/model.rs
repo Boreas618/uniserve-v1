@@ -1,6 +1,8 @@
 //! The model: open, declare, next, forward.
 
-use uniserve::nn::{Attention, Embedding, Head, Heads, Mlp, RmsNorm, Rotary, sample};
+use uniserve::nn::{
+    Attention, Embedding, Head, Heads, Linear, Mlp, Moe, RmsNorm, Rotary, Routing, sample,
+};
 use uniserve::prelude::*;
 
 use crate::config::Config;
@@ -12,16 +14,33 @@ pub struct Qwen3State {
     pub kv: Context,
 }
 
+/// What a decoder layer feeds its tokens forward through.
+enum FeedForward {
+    /// The gated MLP.
+    Dense(Mlp),
+    /// Routed experts (`Qwen3MoeSparseMoeBlock`).
+    Routed(Moe),
+}
+
+impl FeedForward {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(mlp) => mlp.forward(x),
+            Self::Routed(experts) => experts.forward(x),
+        }
+    }
+}
+
 /// One decoder layer.
 struct DecoderLayer {
     input_layernorm: RmsNorm,
     self_attn: Attention,
     post_attention_layernorm: RmsNorm,
-    mlp: Mlp,
+    mlp: FeedForward,
 }
 
 impl DecoderLayer {
-    fn new(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh) -> Result<Self> {
+    fn new(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, layer: usize) -> Result<Self> {
         let parallel = match mesh.tensor.parts {
             1 => Parallel::None,
             _ => Parallel::Column(mesh.tensor),
@@ -46,9 +65,68 @@ impl DecoderLayer {
                 weights.at("post_attention_layernorm"),
                 config.rms_norm_eps,
             )?,
-            mlp: Mlp::new(weights.at("mlp"), parallel)?,
+            mlp: match config.routes(layer) {
+                true => FeedForward::Routed(experts(config, weights.at("mlp"), mesh, layer)?),
+                false => FeedForward::Dense(Mlp::new(weights.at("mlp"), parallel)?),
+            },
         })
     }
+}
+
+/// The routed experts of decoder layer `layer` at `weights` (`<layer>.mlp`), at the rank `mesh`
+/// places. The checkpoint stores one module an expert (`experts.<e>.{gate,up,down}_proj`): the
+/// rank reads its experts' up rows, then their gate rows, as one stack, and their down
+/// projections as another, each its block of the intermediate width.
+fn experts(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, layer: usize) -> Result<Moe> {
+    let (experts, intermediate) = (config.num_experts, config.moe_intermediate_size);
+    if intermediate % mesh.tensor.parts as usize != 0 || experts % mesh.experts.parts as usize != 0
+    {
+        return Err(Error::new(format!(
+            "{experts} experts of {intermediate} columns over {} tensor and {} expert ranks",
+            mesh.tensor.parts, mesh.experts.parts
+        )));
+    }
+    let columns = [mesh.tensor.range(intermediate)];
+    let list = weights.at("experts");
+
+    let held = mesh.experts.range(experts);
+    let mut up_gate = Vec::with_capacity(2 * held.len());
+    let mut down = Vec::with_capacity(held.len());
+    for expert in held {
+        let module = list.at(expert);
+        up_gate.push(module.at("up_proj").at("weight"));
+        up_gate.push(module.at("gate_proj").at("weight"));
+        down.push(module.at("down_proj").at("weight"));
+    }
+    let by_rows = [(0, &columns[..])];
+    let by_columns = [(1, &columns[..])];
+    let up_gate: Vec<_> = up_gate
+        .into_iter()
+        .map(|weights| (weights, &by_rows[..]))
+        .collect();
+    let down: Vec<_> = down
+        .into_iter()
+        .map(|weights| (weights, &by_columns[..]))
+        .collect();
+
+    // The concatenations are `[held · 2 · intermediate, hidden]` and `[held · hidden,
+    // intermediate]`: viewed as one matrix an expert.
+    let (held, block) = (experts / mesh.experts.parts as usize, columns[0].len());
+    let up_gate = Weights::concat(&up_gate)?.reshape(&[held, 2 * block, config.hidden_size])?;
+    let down = Weights::concat(&down)?.reshape(&[held, config.hidden_size, block])?;
+
+    let routing = Routing {
+        experts,
+        top: config.num_experts_per_tok,
+        renormalize: config.norm_topk_prob,
+        block: format!("layers.{layer}.mlp.experts"),
+    };
+    Ok(Moe::new(
+        Linear::new(weights.at("gate"), Parallel::None)?,
+        (up_gate, down),
+        routing,
+        mesh,
+    ))
 }
 
 /// Qwen3 on one rank.
@@ -69,7 +147,7 @@ impl Model for Qwen3 {
         let weights = checkpoint.weights().at("model");
 
         let layers = (0..config.num_hidden_layers)
-            .map(|index| DecoderLayer::new(&config, weights.at("layers").at(index), mesh))
+            .map(|index| DecoderLayer::new(&config, weights.at("layers").at(index), mesh, index))
             .collect::<Result<Vec<_>>>()?;
         let embed_tokens = Embedding::new(weights.at("embed_tokens"))?;
 
@@ -105,13 +183,13 @@ impl Model for Qwen3 {
     }
 
     fn forward(&self, batch: &mut Batch<Qwen3State>) -> Result<Outputs> {
-        // Every layer turns its queries and keys by the factors of the batch's positions.
-        let (cos, sin) = self.rotary.forward(batch.positions)?;
-
         // The first layer normalizes the embeddings alone, which open the residual stream;
         // every later norm adds the previous layer's output into the stream first.
         let mut hidden = self.embed_tokens.forward(batch.ids)?;
         let mut residual: Option<Tensor> = None;
+
+        // Every layer turns its queries and keys by the factors of the batch's positions.
+        let (cos, sin) = self.rotary.forward(batch.positions)?;
 
         for (index, layer) in self.layers.iter().enumerate() {
             let normalized = match residual.as_mut() {

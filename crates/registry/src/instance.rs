@@ -605,20 +605,11 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
     linker.func_wrap(
         M,
         "checkpoint_select",
-        |mut caller: Caller<'_, State<H>>,
-         checkpoint: u32,
-         name: u32,
-         len: u32,
-         selection: u32,
-         selection_len: u32| {
-            let name = text(&mut caller, name, len)?;
-            let selection: Vec<(u32, Vec<(u64, u64)>)> =
-                abi::decode(&read(&mut caller, selection, selection_len)?)
+        |mut caller: Caller<'_, State<H>>, checkpoint: u32, parts: u32, parts_len: u32| {
+            let parts: Vec<uniserve::base::Part> =
+                abi::decode(&read(&mut caller, parts, parts_len)?)
                     .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
-            let result = caller
-                .data_mut()
-                .host
-                .checkpoint_select(checkpoint, &name, &selection);
+            let result = caller.data_mut().host.checkpoint_select(checkpoint, &parts);
             Ok(handle(&mut caller, result))
         },
     )?;

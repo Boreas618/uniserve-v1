@@ -20,8 +20,10 @@ use crate::ops::{
 use crate::tensor::{DType, Tensor};
 
 mod diffusion;
+mod moe;
 
 pub use diffusion::*;
+pub use moe::*;
 
 /// A token embedding table.
 pub struct Embedding {

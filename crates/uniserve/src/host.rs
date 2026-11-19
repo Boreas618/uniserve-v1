@@ -52,15 +52,15 @@ pub trait Host: Send + 'static {
         Err(self.absent("checkpoint_tensor"))
     }
 
-    /// The entries of the checkpoint's tensor `name` that `selection` names: along each axis
-    /// it lists, its runs `(start, length)` in their order, every other axis whole.
+    /// The parts of the checkpoint's tensors that `parts` names, concatenated along their
+    /// first axis: each a tensor by name and, along each axis its selection lists, the runs
+    /// `(start, length)` of that axis in their order, every other axis whole.
     fn checkpoint_select(
         &mut self,
         checkpoint: u32,
-        name: &str,
-        selection: &[(u32, Vec<(u64, u64)>)],
+        parts: &[crate::base::Part],
     ) -> Result<u32, String> {
-        let _ = (checkpoint, name, selection);
+        let _ = (checkpoint, parts);
         Err(self.absent("checkpoint_select"))
     }
 

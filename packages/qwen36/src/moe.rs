@@ -17,37 +17,18 @@
 //! window of the experts, gives the routes to the others no row, and the group sums the ranks'
 //! outputs likewise.
 
-use std::ops::Range;
-
-use uniserve::compute::collective;
-use uniserve::nn::{Linear, Mlp};
-use uniserve::ops::{
-    GatherGemm, GatherGemmArgs, MoeSort, MoeSortArgs, MoeUnpermute, MoeUnpermuteArgs, RouteGemm,
-    RouteGemmArgs, SigmoidGatedAdd, SigmoidGatedAddArgs, TopkSoftmax, TopkSoftmaxArgs, activation,
-};
+use uniserve::nn::{Linear, Mlp, Moe, Routing};
+use uniserve::ops::{SigmoidGatedAdd, SigmoidGatedAddArgs};
 use uniserve::prelude::*;
 
 use crate::config::TextConfig;
 
 /// A layer's routed experts and its shared expert, on one rank.
 pub struct SparseMoe {
-    router: Linear,
-    /// `[held, 2 · intermediate, hidden]`: each held expert's up rows, then its gate rows.
-    up_gate: Tensor,
-    /// `[held, hidden, intermediate]`.
-    down: Tensor,
+    experts: Moe,
     shared_expert: Mlp,
     /// `[1, hidden]`: one logit a token, the shared expert's gate.
     shared_expert_gate: Linear,
-    experts: usize,
-    top: usize,
-    /// The experts this rank holds: a window of them.
-    held: Range<usize>,
-    /// Whether the routed output is this rank's partial sum, its block of every expert's width
-    /// or its window of the experts, which the group adds.
-    reduces: bool,
-    /// The block's name among the model's routed layers.
-    block: String,
 }
 
 impl SparseMoe {
@@ -93,81 +74,28 @@ impl SparseMoe {
             1 => Parallel::None,
             _ => Parallel::Column(tensor),
         };
-
-        Ok(Self {
-            router: Linear::new(weights.at("gate"), Parallel::None)?,
-            up_gate,
-            down,
-            shared_expert: Mlp::new(weights.at("shared_expert"), shared)?,
-            shared_expert_gate: Linear::new(weights.at("shared_expert_gate"), Parallel::None)?,
+        let routing = Routing {
             experts,
             top: config.num_experts_per_tok,
-            held,
-            reduces: tensor.parts > 1 || window.parts > 1,
+            renormalize: true,
             block,
+        };
+
+        Ok(Self {
+            experts: Moe::new(
+                Linear::new(weights.at("gate"), Parallel::None)?,
+                (up_gate, down),
+                routing,
+                mesh,
+            ),
+            shared_expert: Mlp::new(weights.at("shared_expert"), shared)?,
+            shared_expert_gate: Linear::new(weights.at("shared_expert_gate"), Parallel::None)?,
         })
     }
 
     /// The block over `x`, `[tokens, hidden]`: `[tokens, hidden]` in `x`'s element type.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let tokens = x.len();
-        let scores = self.router.forward(x)?;
-
-        let mut ids = Tensor::temporary(&[tokens, self.top], DType::U32);
-        let mut weights = Tensor::temporary(&[tokens, self.top], DType::F32);
-        call::<TopkSoftmax>(TopkSoftmaxArgs {
-            scores: &scores,
-            top: self.top,
-            renormalize: true,
-            block: &self.block,
-            ids: &mut ids,
-            weights: &mut weights,
-        })?;
-        drop(scores);
-
-        let mut maps = Tensor::unbound();
-        call::<MoeSort>(MoeSortArgs {
-            ids: &ids,
-            weights: &weights,
-            experts: self.experts,
-            first: self.held.start,
-            held: self.held.len(),
-            maps: &mut maps,
-        })?;
-
-        let mut gated = Tensor::unbound();
-        call::<GatherGemm>(GatherGemmArgs {
-            hidden: x,
-            up_gate: &self.up_gate,
-            ids: &ids,
-            maps: &maps,
-            activation: activation::SILU,
-            out: &mut gated,
-        })?;
-        let mut products = Tensor::unbound();
-        call::<RouteGemm>(RouteGemmArgs {
-            gated: &gated,
-            down: &self.down,
-            ids: &ids,
-            maps: &maps,
-            out: &mut products,
-        })?;
-        drop(gated);
-
-        let mut routed = x.like();
-        call::<MoeUnpermute>(MoeUnpermuteArgs {
-            products: &products,
-            maps: &maps,
-            weights: &weights,
-            out: &mut routed,
-        })?;
-        drop((products, maps, ids, weights));
-
-        // Every rank routes the same tokens over its share of the experts: the group sums the
-        // ranks' partial outputs.
-        if self.reduces {
-            collective::all_reduce(&mut routed)?;
-        }
+        let mut routed = self.experts.forward(x)?;
 
         let update = self.shared_expert.forward(x)?;
         let gate = self.shared_expert_gate.forward(x)?;

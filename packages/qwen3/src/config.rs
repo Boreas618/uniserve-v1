@@ -2,7 +2,8 @@
 
 use serde::Deserialize;
 
-/// A Qwen3 checkpoint's configuration, as Hugging Face's `Qwen3Config` states it.
+/// A Qwen3 checkpoint's configuration, as Hugging Face's `Qwen3Config` states it, with the
+/// routed experts `Qwen3MoeConfig` states beside them.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
     pub hidden_size: usize,
@@ -17,9 +18,37 @@ pub struct Config {
     pub vocab_size: usize,
     #[serde(default)]
     pub tie_word_embeddings: bool,
+
+    /// Routed experts of a layer that routes; none for a dense stack.
+    #[serde(default)]
+    pub num_experts: usize,
+    #[serde(default)]
+    pub num_experts_per_tok: usize,
+    #[serde(default)]
+    pub moe_intermediate_size: usize,
+    /// Whether a token's top-k weights renormalize to sum to one.
+    #[serde(default)]
+    pub norm_topk_prob: bool,
+    /// Every `decoder_sparse_step`-th layer routes, unless it is one of `mlp_only_layers`.
+    #[serde(default = "every_layer")]
+    pub decoder_sparse_step: usize,
+    #[serde(default)]
+    pub mlp_only_layers: Vec<usize>,
+}
+
+fn every_layer() -> usize {
+    1
 }
 
 impl Config {
+    /// Whether decoder layer `layer` routes its tokens over experts rather than through the
+    /// dense MLP (`Qwen3MoeSparseMoeBlock`'s placement).
+    pub fn routes(&self, layer: usize) -> bool {
+        self.num_experts > 0
+            && !self.mlp_only_layers.contains(&layer)
+            && (layer + 1).is_multiple_of(self.decoder_sparse_step.max(1))
+    }
+
     /// The bytes one token's keys and values take over every layer on a rank that holds
     /// `kv_heads` of the heads, in an element of `element` bytes.
     pub fn kv_bytes(&self, kv_heads: usize, element: usize) -> usize {
