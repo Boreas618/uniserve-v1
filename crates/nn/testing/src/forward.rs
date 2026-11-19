@@ -18,6 +18,10 @@ pub type Launch = (&'static str, String);
 pub struct Recording {
     /// The launches, in launch order.
     pub launches: Vec<Launch>,
+    /// The compilation of each launch, in launch order: the kernel's path and the keys of the
+    /// modules its call reached, two launches stating one text exactly when they run the same
+    /// kernel compiled alike.
+    pub compilations: Vec<Launch>,
     /// The peak of the context's allocator, in bytes: the activations the forward needs.
     pub peak: u64,
     /// The peak of the host values the forward moved to the device, in bytes.
@@ -70,14 +74,19 @@ pub fn record<T>(
         let _guard = context.enter();
         forward()
     };
-    let launches = context
-        .take_launches()
-        .into_iter()
-        .map(|(operator, key, ..)| (operator, kernel(key)))
+    let table = context.take_launches();
+    let launches = table
+        .iter()
+        .map(|(operator, key, ..)| (*operator, kernel(key.clone())))
+        .collect();
+    let compilations = table
+        .iter()
+        .map(|(operator, key, ..)| (*operator, compilation(key)))
         .collect();
 
     let recording = Recording {
         launches,
+        compilations,
         peak: context.peak(),
         host_bytes: context.input_peak(),
     };
@@ -105,6 +114,17 @@ fn kernel(entry: String) -> String {
         Some((path, _)) => path.to_owned(),
         None => entry,
     }
+}
+
+/// What a launch table's entry states of a call's compilation: its kernel's path and the keys of
+/// the modules it reached, its kernel's identity left out.
+fn compilation(entry: &str) -> String {
+    let mut words = entry.split(' ');
+    let path = words.next().unwrap_or_default();
+    std::iter::once(path)
+        .chain(words.skip(1))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The operators of `launches`, in launch order.
@@ -175,6 +195,7 @@ pub fn report(run: &str, recording: &Recording) {
         launches,
         peak,
         host_bytes,
+        ..
     } = recording;
     assert_generic(run, launches);
 

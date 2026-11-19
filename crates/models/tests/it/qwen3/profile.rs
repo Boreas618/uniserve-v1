@@ -61,7 +61,7 @@ fn load(release: Release, placement: &TextPlacement) -> Arc<dyn TextModel> {
 
 /// The distinct kernels of `recording`.
 fn keys(recording: &Recording) -> Keys {
-    recording.launches.iter().cloned().collect()
+    recording.compilations.iter().cloned().collect()
 }
 
 /// The index columns of a meta batch of `rows` rows of `tokens` tokens in all, whose rows may
