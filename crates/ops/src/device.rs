@@ -14,9 +14,10 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use tensor::backend::{BackendDevice, BackendStorage};
+use tensor::backend::{BackendDevice, BackendStorage, Recording};
 use tensor::{CpuStorage, DType, Device, DeviceLocation, Layout, Shape};
 
+use crate::capture::{CudaRecording, MetaRecording};
 use crate::primitives;
 use crate::storage::CudaStorage;
 use crate::{Error, Result, context, input};
@@ -114,6 +115,31 @@ impl BackendDevice for CudaDevice {
     fn synchronize(&self) -> tensor::Result<()> {
         Ok(synchronize()?)
     }
+
+    /// Records `forward`'s launches on the stream of the context installed on this thread as
+    /// CUDA graphs, one per stretch between graph breaks ([`crate::capture`]).
+    fn capture(
+        &self,
+        forward: &mut dyn FnMut() -> tensor::Result<()>,
+    ) -> tensor::Result<Box<dyn Recording>> {
+        Ok(Box::new(CudaRecording::capture(forward)?))
+    }
+
+    /// Launches `recording`'s graphs on the stream of the context installed on this thread.
+    fn replay(&self, recording: &dyn Recording) -> tensor::Result<()> {
+        let recording = recording
+            .as_any()
+            .downcast_ref::<CudaRecording>()
+            .ok_or(Error::Break(
+                "a CUDA device replays a recording another device made".into(),
+            ))?;
+        let context = context::current("a replay")?;
+        let stream = context
+            .stream()
+            .ok_or(Error::Break("a meta context replays no CUDA graph".into()))?;
+
+        Ok(recording.launch(stream)?)
+    }
 }
 
 impl BackendDevice for MetaDevice {
@@ -156,6 +182,24 @@ impl BackendDevice for MetaDevice {
 
     fn synchronize(&self) -> tensor::Result<()> {
         Ok(synchronize()?)
+    }
+
+    /// Runs `forward` under the meta context installed on this thread, which launches nothing,
+    /// and records nothing: what it would launch is what the context records of its launches.
+    fn capture(
+        &self,
+        forward: &mut dyn FnMut() -> tensor::Result<()>,
+    ) -> tensor::Result<Box<dyn Recording>> {
+        forward()?;
+        Ok(Box::new(MetaRecording))
+    }
+
+    /// Performs nothing: a meta recording holds no work.
+    fn replay(&self, recording: &dyn Recording) -> tensor::Result<()> {
+        if recording.as_any().is::<MetaRecording>() {
+            return Ok(());
+        }
+        Err(Error::Break("the meta device replays a recording another device made".into()).into())
     }
 }
 

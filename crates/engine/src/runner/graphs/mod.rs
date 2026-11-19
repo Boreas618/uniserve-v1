@@ -87,14 +87,14 @@ use std::time::{Duration, Instant};
 
 use ops::Generation;
 use ops::allocator::ALIGNMENT;
-use ops::breaks::{BREAK, HostWork};
+use ops::breaks::BREAK;
 use ops::collective::Meet;
 use ops::moe::ExchangeTransport;
 use ops::{Context, ContextGuard, Group};
 use platform::{DeviceAllocation, DeviceRange, Event, EventFlags, Stream};
 use tensor::{DType, Device, Shape, Tensor};
 
-use self::capture::{Executable, Recording, kernels_of, take_break};
+use self::capture::{Executable, kernels_of};
 use self::input_buffer::InputBuffer;
 use self::load::Counters;
 use crate::runner::Forward;
@@ -1009,8 +1009,11 @@ impl Graphs {
         )?;
         buffer.release(slot, &cuda.stream)?;
 
+        // The backend launches the recording on the stream of the context installed here.
         let step = step.take();
-        bracket(&cuda.stream, step, || executable.launch(&cuda.stream))??;
+        let backend = backend(&cuda.stream)?;
+        let _guard = cuda.launching.enter();
+        bracket(&cuda.stream, step, || executable.launch(&*backend))??;
         cuda.done.record(&cuda.stream)?;
         *launches += executable.kernel_nodes();
         *replays += 1;
@@ -1292,13 +1295,14 @@ impl Graphs {
         self.lend_values(&cuda.launching, slot)?;
         cuda.launching.reset();
         cuda.launching.record_launches();
-        let breaks: Arc<dyn Fn(HostWork) -> ops::Result<()> + Send + Sync> = Arc::new(take_break);
-        cuda.launching.set_breaks(Some(breaks));
 
+        // The device's backend records the forward's launches on the capturing stream, the
+        // launching context's, and takes its graph breaks.
+        let backend = backend(&cuda.stream)?;
         let began = Instant::now();
         let captured = {
             let _guard = cuda.launching.enter();
-            Recording::capture(&cuda.stream, || {
+            capture::capture(&*backend, || {
                 // A captured forward carries the range markers of the modules it enters and the
                 // probes of the kernels its generation places, which every replay then runs; the
                 // process's markers are a profiler only while the stream captures.
@@ -1313,7 +1317,6 @@ impl Graphs {
         };
         let capture = began.elapsed();
         cuda.launching.set_profiler(None);
-        cuda.launching.set_breaks(None);
 
         let (table, _) = shadowed(cuda.launching.take_launches());
         let copies = cuda.launching.take_input_copies();
@@ -1338,7 +1341,7 @@ impl Graphs {
         let device = cuda.stream.device();
         let free = device.memory_info()?.free;
         let began = Instant::now();
-        let executable = recording.instantiate(kernels_of(kernels, &table)?)?;
+        let executable = Executable::instantiate(recording, kernels_of(kernels, &table)?)?;
         let instantiate = began.elapsed();
         let bytes = free.saturating_sub(device.memory_info()?.free);
 
@@ -2114,6 +2117,18 @@ fn host_tokens(tokens: &Tensor) -> Result<Vec<u32>> {
 
 /// Runs `run`, a step's launches on `stream`, between the step's range markers when the worker
 /// stated a step and the process holds range markers (`Markers::bracket`), and alone otherwise.
+/// The device backend of the GPU `stream` issues on: what captures and replays its graphs.
+fn backend(stream: &Stream) -> Result<Arc<dyn tensor::backend::BackendDevice>> {
+    let ordinal = usize::try_from(stream.device().0)
+        .map_err(|_| Error::Invariant(format!("a stream of device {}", stream.device().0)))?;
+    match ops::cuda(ordinal) {
+        Device::Backend(backend) => Ok(backend),
+        Device::Cpu => Err(Error::Invariant(
+            "the CUDA device is not a backend device".into(),
+        )),
+    }
+}
+
 fn bracket<T>(stream: &Stream, step: Option<u64>, run: impl FnOnce() -> T) -> Result<T> {
     match (step, crate::profiling::markers::Markers::installed()) {
         (Some(step), Some(markers)) => markers.bracket(stream, step, run),
