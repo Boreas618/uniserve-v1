@@ -4,7 +4,7 @@ Each case serves a deployment crate whose ``main`` is the one of
 ``tests/deployments/<package>``, registering the schedule package of
 ``packages/`` at ``schedule``, with the engine's own family computing the
 model, and shows the package's decision from outside, through what the HTTP
-answers and the observation store (``/admin/query``) state:
+responds and the observation store (``/admin/query``) state:
 
 - **shortest-first.** One request runs alone (``max_running_requests = 1``)
   while prompts of several lengths arrive longest first; they complete
@@ -17,7 +17,7 @@ answers and the observation store (``/admin/query``) state:
 - **prefill-share.** The same with the chunk unbounded and a step budget of
   1024 tokens, of which the package gives prompts a quarter: a token of the
   decode for each quarter of a budget the prompt took.
-- **cache-aware.** Two data-parallel replicas; a prompt answered once is
+- **cache-aware.** Two data-parallel replicas; a prompt responded once is
   asked again several times, one at a time, and every repetition is routed
   to the replica whose prefix cache holds it, reading it from there.
 - **disaggregation.** Two data-parallel replicas: replica 0 computes every
@@ -26,23 +26,23 @@ answers and the observation store (``/admin/query``) state:
   a request whose drafts the target keeps accepting is granted more drafts
   per verification than the one draft every request starts with.
 - **reclaim.** A KV cache too small for the requests that arrive together:
-  the cached blocks of an answered prompt are given up before any request,
-  and the requests given up are the lowest priority; every answer is the
-  greedy answer the request gets alone.
+  the cached blocks of a completed request are given up before any request,
+  and the requests given up are the lowest priority; every response is the
+  greedy response the request gets alone.
 
 - **a trap.** A deployment whose schedule is the built-in one wrapped so
   that an instance of its module traps in a step, after its first, that
   holds a request of priority ``-3`` at sixteen generated tokens: the
   scheduler serves a fresh instance of the module, the requests in flight go
   on with their contexts as they were, none is preempted, resumed or
-  computed again, and every answer is the greedy answer the request gets
-  alone.
+  computed again, and every response is the greedy response the request
+  gets alone.
 - **a refused value.** A deployment served by the built-in schedule is
   updated to a module whose schedule asks one token more than a request has
   pending for the requests of priority ``-2``, while requests of that
   priority arrive: the scheduler refuses the value as the package's fault,
   serves the schedule the trial kept, and the update rolls back; every
-  request is answered.
+  request is responded to.
 
 Each case records what it observed as the junit property ``observed``.
 """
@@ -121,7 +121,7 @@ def deployment(
 def ask(
     base_url: str, prompt: str, max_tokens: int, **fields: Any
 ) -> dict[str, Any]:
-    """The greedy answer to `prompt`, exactly `max_tokens` tokens long."""
+    """The greedy response to `prompt`, exactly `max_tokens` tokens long."""
     return chat.complete(
         base_url,
         chat.body(
@@ -137,7 +137,7 @@ def ask(
 
 
 class Stream:
-    """A streamed greedy answer read on a thread: the monotonic time each
+    """A streamed greedy response read on a thread: the monotonic time each
     of its tokens arrived.
     """  # noqa: D205
 
@@ -195,17 +195,17 @@ class Stream:
         return self.arrivals[0]
 
     def join(self) -> None:
-        """Wait for the answer's end."""
+        """Wait for the response's end."""
         self._thread.join(chat.COMPLETION_S)
         assert self.failure is None, self.failure
 
 
-def answered_in_order(
+def responded_in_order(
     base_url: str, requests: list[tuple[str, dict[str, Any]]]
 ) -> list[str]:
-    """Send `requests`, each a label and the fields of a short greedy answer
+    """Send `requests`, each a label and the fields of a short greedy response
     (its ``prompt`` among them), one after another, and return the labels in
-    the order their answers completed.
+    the order their responses completed.
     """  # noqa: D205
     order: list[str] = []
     failures: list[str] = []
@@ -261,7 +261,7 @@ def test_shortest_first_admits_the_shortest_waiting_prompt_first(
         config, name="shortest-first", **crate(repository, "shortest-first")
     ) as server:
         holder = holding(server.base_url)
-        order = answered_in_order(
+        order = responded_in_order(
             server.base_url,
             [
                 (str(records), {"prompt": chat.long_prompt(records)})
@@ -288,7 +288,7 @@ def test_priority_serves_waiting_requests_in_priority_order(
         config, name="priority", **crate(repository, "priority")
     ) as server:
         holder = holding(server.base_url)
-        order = answered_in_order(
+        order = responded_in_order(
             server.base_url,
             [
                 (
@@ -381,15 +381,16 @@ def test_prefill_share_bounds_prompts_to_a_quarter_of_a_step(
     assert observed["decoded_during_prefill"] > whole + 1, observed
 
 
-#: Each replica's scheduler, by its label.
-SCHEDULERS = ("0", "1")
+#: The two replicas, by the ``replica`` label of their rows: each an engine
+#: of its own whose one scheduler is labelled ``scheduler="0"``.
+REPLICAS = ("0", "1")
 
 
 def per_scheduler(server: Server, name: str) -> dict[str, float]:
     """The counter `name` of each replica's scheduler."""
     return {
-        scheduler: admin.counter(server, name, scheduler=scheduler)
-        for scheduler in SCHEDULERS
+        replica: admin.counter(server, name, replica=replica)
+        for replica in REPLICAS
     }
 
 
@@ -489,16 +490,16 @@ def test_disaggregation_prefills_on_one_replica_and_decodes_on_the_other(
         calibration=deployments.calibration(),
     ) as server:
         before = per_scheduler(server, IMPORTS)
-        answers = [
+        responses = [
             chat.content(ask(server.base_url, prompt, 32)) for prompt in prompts
         ]
         imported = reported(server, IMPORTS, before, len(prompts))
 
     record_property(
-        "observed", json.dumps({"imported": imported, "answers": answers})
+        "observed", json.dumps({"imported": imported, "responses": responses})
     )
     assert imported == {"0": 0, "1": len(prompts)}, imported
-    assert all(answers), answers
+    assert all(responses), responses
 
 
 @pytest.mark.model("qwen3.6")
@@ -548,21 +549,21 @@ PREEMPTED = "uniserve_scheduler_preempted_requests_total"
 
 
 #: The tokens each request of the reclaim case generates.
-ANSWER = 2048
+OUTPUT_TOKENS = 2048
 
 
 def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
     deployments: Deployments, repository: Path, record_property: Record
 ) -> None:
     """In a KV cache too small for the requests that arrive together, the
-    cached blocks of an answered prompt are given up first and then the
-    lowest-priority request; every answer is the one it gets alone.
+    cached blocks of a completed request are given up first and then the
+    lowest-priority request; every response is the one it gets alone.
     """  # noqa: D205
     # A prompt that shares no page with the four below, which are prefixes
     # of one another's records.
     cached = "Recite the records backwards. " + chat.long_prompt(60)
     # Four prompts the cache admits together beside the cached one, whose
-    # answers grow past what it holds: their decodes run it short.
+    # responds grow past what it holds: their decodes run it short.
     prompts = [
         chat.long_prompt(records) + f" ({index})"
         for index, records in enumerate((20, 20, 20, 20))
@@ -570,17 +571,17 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
     priorities = [0, 0, 9, 0]
     config = deployment(
         # Room for the cached prompt and the four prompts, not for their
-        # answers, and no host tier to keep the blocks a shortage gives up.
+        # responds, and no host tier to keep the blocks a shortage gives up.
         kv_cache_config={"max_tokens": 4096, "host_tier": False},
     )
     with deployments.serve(
         config, name="reclaim", **crate(repository, "reclaim"), host_gib=None
     ) as server:
         alone = [
-            chat.content(ask(server.base_url, prompt, ANSWER))
+            chat.content(ask(server.base_url, prompt, OUTPUT_TOKENS))
             for prompt in prompts
         ]
-        # The blocks the answers alone left cached are revoked: the cached
+        # The blocks the responses alone left cached are revoked: the cached
         # prompt's are then the only blocks no request holds.
         admin.flush(server)
         ask(server.base_url, cached, 4)
@@ -594,13 +595,13 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
         finished: list[int] = []
 
         def send(index: int) -> None:
-            answer = ask(
+            response = ask(
                 server.base_url,
                 prompts[index],
-                ANSWER,
+                OUTPUT_TOKENS,
                 priority=priorities[index],
             )
-            together[index] = chat.content(answer)
+            together[index] = chat.content(response)
             finished.append(index)
 
         threads = [
@@ -680,7 +681,7 @@ def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
 ) -> None:
     """An update to a schedule that asks more tokens than a request has
     pending rolls back once such a request arrives, and every request is
-    answered.
+    responded.
     """  # noqa: D205
     config = deployment(update_config={"trial": "60s"})
     # The deployment starts on the built-in schedule, registered by its
@@ -689,7 +690,7 @@ def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
         "uniserve": {"path": str(repository / "crates" / "uniserve")},
         "arrival": {"path": str(repository / "packages" / "arrival")},
     }
-    answers: list[str] = []
+    responses: list[str] = []
     failures: list[str] = []
     done = threading.Event()
 
@@ -703,10 +704,10 @@ def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
         def ask_marked() -> None:
             while not done.is_set():
                 try:
-                    answer = ask(
+                    response = ask(
                         server.base_url, "Count to five.", 8, priority=-2
                     )
-                    answers.append(chat.content(answer))
+                    responses.append(chat.content(response))
                 except Exception as error:  # noqa: BLE001
                     failures.append(repr(error))
                 time.sleep(0.5)
@@ -726,17 +727,19 @@ def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
         "observed",
         json.dumps(
             {
-                "result": applied.record and applied.record["result"],
-                "answered": len(answers),
+                "refused": applied.refused,
+                "responded": len(responses),
                 "failures": failures,
                 "faulted": log.count("the schedule faulted"),
             }
         ),
     )
-    assert applied.record is not None, applied.output
-    assert applied.record["result"] == "rolled_back", applied.record
+    # The update is refused by the rollback the schedule's fault took, and
+    # the deployment serves on at the revision it served.
+    assert applied.code != 0, applied.output
+    assert (applied.refused or "").startswith("schedule_rolled_back"), applied
     assert "the schedule faulted" in log
-    assert answers
+    assert responses
     assert not failures, failures
 
 
@@ -777,7 +780,7 @@ fn main() {
 }
 """
 
-#: The prompts the trap case answers together: the first is the marked one.
+#: The prompts the trap case sends together: the first is the marked one.
 TRAP_PROMPTS = (
     "Count from one upwards, one number per line.",
     "Name the planets of the solar system in order from the sun.",
@@ -785,8 +788,8 @@ TRAP_PROMPTS = (
     "Write one sentence about the sea.",
 )
 
-#: The tokens each answer of the trap case generates.
-TRAP_ANSWER = 48
+#: The tokens each response of the trap case generates.
+TRAP_OUTPUT_TOKENS = 48
 
 #: The counters of a request's contexts computed again: the positions a
 #: resumed request reached and the positions it computed again.
@@ -819,13 +822,13 @@ def test_a_schedule_that_traps_is_served_again_and_its_requests_go_on(
 
         def send(index: int) -> None:
             try:
-                answer = ask(
+                response = ask(
                     server.base_url,
                     TRAP_PROMPTS[index],
-                    TRAP_ANSWER,
+                    TRAP_OUTPUT_TOKENS,
                     priority=-3 if index == 0 else 0,
                 )
-                together[index] = chat.content(answer)
+                together[index] = chat.content(response)
             except httpx.HTTPError as error:
                 failures.append(f"{index}: {error!r}")
 
@@ -843,10 +846,10 @@ def test_a_schedule_that_traps_is_served_again_and_its_requests_go_on(
         }
         log = Path(server.log_path).read_text(errors="replace")
 
-        # The answers each prompt gets alone, marked as none: no step of
+        # The responses each prompt gets alone, marked as none: no step of
         # theirs traps.
         alone = [
-            chat.content(ask(server.base_url, prompt, TRAP_ANSWER))
+            chat.content(ask(server.base_url, prompt, TRAP_OUTPUT_TOKENS))
             for prompt in TRAP_PROMPTS
         ]
 
