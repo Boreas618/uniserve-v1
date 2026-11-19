@@ -8,8 +8,11 @@ publish = false
 
 # The compile cache links no device driver and no part of the computation library: a compile job
 # is a process of the compile environment (`python/`), and what the cache reads of a device (its
-# target and model) its caller hands it.
+# target and model) its caller hands it, as it hands the deployment's options of the cache.
 [dependencies]
+# The deployment's options of the cache, its roots and its jobs' bounds
+# (`proto::config::CompileConfig`, `compile_config`).
+proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

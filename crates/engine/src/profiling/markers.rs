@@ -1761,7 +1761,8 @@ mod tests {
         compile::Jobs::new(
             compile::Cache::new(Vec::new(), root.join("modules")).unwrap(),
             Some(&tree),
-            compile::Limits::new(root.join("slots")),
+            &proto::config::CompileConfig::default(),
+            root.join("slots"),
             root.join("pins"),
             compile::Target::arch(device.compute_capability().unwrap()).unwrap(),
             device.name().unwrap(),

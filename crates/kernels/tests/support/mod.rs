@@ -18,9 +18,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use compile::{Build, Cache, Jobs, Key, Limits, Target};
+use compile::{Build, Cache, Jobs, Key, Target};
 use ops::{Context, Generation, Image, Registry};
 use platform::{DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Stream};
+use proto::config::{CompileConfig, positive};
 
 /// The bytes of one chunk of device memory the runs allocate their tensors in.
 const CHUNK: usize = 2 << 30;
@@ -74,10 +75,11 @@ impl Bench {
         let jobs = Jobs::new(
             cache,
             Some(&tree),
-            Limits {
-                max_jobs: 8,
-                ..Limits::new(scratch.join("slots"))
+            &CompileConfig {
+                max_jobs: positive(8),
+                ..CompileConfig::default()
             },
+            scratch.join("slots"),
             scratch.join("pins"),
             target,
             name,

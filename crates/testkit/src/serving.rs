@@ -215,6 +215,7 @@ pub fn launch() -> EngineArgs {
             decode_batch_sizes: sizes(&[1, 2]),
             prefill_token_sizes: sizes(&[16, 32]),
         },
+        compile: Default::default(),
         worker: Default::default(),
         speculative: Default::default(),
         video: Default::default(),

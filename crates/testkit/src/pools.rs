@@ -126,6 +126,7 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
         kv_cache: Default::default(),
         moe: Default::default(),
         cuda_graph: Default::default(),
+        compile: Default::default(),
         worker: Default::default(),
         speculative: Default::default(),
         video: Default::default(),

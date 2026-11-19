@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use compile::{Jobs, Key, Limits, Target};
+use compile::{Jobs, Key, Target};
 use ops::Generation;
 use platform::{DeviceAllocation, DeviceId, Stream};
 use tensor::{DType, Tensor};
@@ -40,10 +40,11 @@ impl Kernels {
         let jobs = Jobs::new(
             cache,
             Some(&tree),
-            Limits {
-                max_jobs: 8,
-                ..Limits::new(scratch.join("slots"))
+            &proto::config::CompileConfig {
+                max_jobs: proto::config::positive(8),
+                ..proto::config::CompileConfig::default()
             },
+            scratch.join("slots"),
             scratch.join("pins"),
             target,
             name,

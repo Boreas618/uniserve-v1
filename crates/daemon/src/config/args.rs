@@ -247,6 +247,46 @@ role = \"prefill\"
         assert_eq!(config.max_running_requests.get(), 128);
     }
 
+    /// The compile cache's options reach every engine as the package states them, each unstated
+    /// one at its default, and a change of any of them starts the engines again.
+    #[test]
+    fn compile_options_reach_the_engines_and_take_an_epoch() {
+        let (config, engine) = lowered(&package(
+            "[compile_config]\nread_only_roots = [\"/opt/release/modules\", \"/srv/shared\"]\n\
+             max_jobs = 2\nhost_reserve = \"16GiB\"\npeak_memory = { cute_dsl = \"12GiB\" }\n",
+        ))
+        .unwrap();
+        let compile = &engine.compile;
+        assert_eq!(
+            compile.read_only_roots,
+            [
+                std::path::PathBuf::from("/opt/release/modules"),
+                "/srv/shared".into()
+            ]
+        );
+        assert_eq!(compile.writable_root, None);
+        assert_eq!(compile.max_jobs.get(), 2);
+        assert_eq!(compile.host_reserve, 16 << 30);
+        assert_eq!(
+            compile.peak_memory,
+            proto::config::PeakMemory {
+                cute_dsl: 12 << 30,
+                ..proto::config::PeakMemory::default()
+            }
+        );
+
+        let mut next = config.clone();
+        next.compile_config.writable_root = Some("/scratch/modules".into());
+        let changes = proto::reload::changes(Some(&config), &next);
+        assert_eq!(
+            changes,
+            [proto::reload::Change::new(
+                "compile_config".to_owned(),
+                proto::reload::Effect::Epoch
+            )]
+        );
+    }
+
     /// An unknown option and a value its option does not take are refused, naming the path.
     #[test]
     fn malformed_options_are_refused_by_path() {

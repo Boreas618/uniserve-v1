@@ -28,6 +28,8 @@ expect-test.workspace = true
 libm = "0.2.15"
 # The device checks run the layers' functions on device tensors and compare them with the CPU's.
 nn.workspace = true
+# The compile cache's options the device checks compile under (`proto::config::CompileConfig`).
+proto.workspace = true
 
 [lints]
 workspace = true

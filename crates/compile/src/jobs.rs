@@ -6,11 +6,14 @@
 //! host are bounded twice:
 //!
 //! - **in parallelism**: a job runs only while it holds one of the host's `max_jobs` slots, a
-//!   lock file of the host's job directory ([`Limits::slots`], `flock`), so every process of the
-//!   host that compiles (the engines of every deployment, a prebuild) shares one bound;
+//!   lock file of the host's job directory (`flock`), so every process of the host that compiles
+//!   (the engines of every deployment, a prebuild) shares one bound;
 //! - **in memory**: a job starts only when the host's available memory, less the reserve the
-//!   host keeps for serving ([`Limits::host_reserve`]), holds the peak one job of its toolchain
-//!   reserves ([`PeakMemory`]), so compilation never exhausts the host.
+//!   host keeps for serving (`host_reserve`), holds the peak one job of its toolchain reserves
+//!   (`peak_memory`), so compilation never exhausts the host.
+//!
+//! The bounds are the deployment's options of the cache (`compile_config`,
+//! [`proto::config::CompileConfig`]).
 //!
 //! A key is compiled once whichever process asks first ([`crate::Cache::hold`]), and the module
 //! is published atomically into the writable root ([`crate::Cache::publish`]).
@@ -22,6 +25,7 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use proto::config::{CompileConfig, PeakMemory};
 use serde::Serialize;
 
 use crate::cache::{Cache, Record};
@@ -34,64 +38,12 @@ use crate::{Error, Result};
 /// How long a job waits before it looks again for a free slot or for room in the host's memory.
 const WAIT: Duration = Duration::from_millis(200);
 
-/// The peak host memory of one compile job of each toolchain, in bytes: what a job reserves
-/// before it starts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PeakMemory {
-    pub triton: u64,
-    pub cute_dsl: u64,
-    pub nvcc: u64,
-}
-
-impl Default for PeakMemory {
-    /// Triton holds a kernel's IR, its LLVM module and ptxas at once: 8 GiB. The CuTe DSL traces
-    /// the kernel in its interpreter and runs ptxas and the host link: 10 GiB. nvcc, cicc and
-    /// ptxas over one translation unit: 4 GiB.
-    fn default() -> Self {
-        const GIB: u64 = 1 << 30;
-        Self {
-            triton: 8 * GIB,
-            cute_dsl: 10 * GIB,
-            nvcc: 4 * GIB,
-        }
-    }
-}
-
-impl PeakMemory {
-    /// The reservation of one job of toolchain `kind`.
-    pub const fn of(&self, kind: Kind) -> u64 {
-        match kind {
-            Kind::Triton => self.triton,
-            Kind::CuteDsl => self.cute_dsl,
-            Kind::Nvcc => self.nvcc,
-        }
-    }
-}
-
-/// The bounds of a host's compile jobs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Limits {
-    /// The jobs the host runs at once, and the compiler processes each job may run.
-    pub max_jobs: usize,
-    /// The host memory in bytes the jobs leave free.
-    pub host_reserve: u64,
-    /// The memory one job of each toolchain reserves.
-    pub peak_memory: PeakMemory,
-    /// The host's directory of job slots, on a file system of this host alone: every process of
-    /// the host that compiles shares the slots it holds.
-    pub slots: PathBuf,
-}
-
-impl Limits {
-    /// Four jobs at once, 8 GiB of the host's memory left free, the default peaks, and the slots
-    /// in `slots`.
-    pub fn new(slots: PathBuf) -> Self {
-        Self {
-            max_jobs: 4,
-            host_reserve: 8 << 30,
-            peak_memory: PeakMemory::default(),
-            slots,
-        }
+/// The reservation of one compile job of toolchain `kind` under `peak_memory`.
+const fn peak(peak_memory: &PeakMemory, kind: Kind) -> u64 {
+    match kind {
+        Kind::Triton => peak_memory.triton,
+        Kind::CuteDsl => peak_memory.cute_dsl,
+        Kind::Nvcc => peak_memory.cuda,
     }
 }
 
@@ -126,7 +78,15 @@ pub struct Jobs {
     cache: Cache,
     /// The environment and its description, or why the host has none.
     environment: Result<(Environment, Toolchain)>,
-    limits: Limits,
+    /// The jobs the host runs at once, and the compiler processes each job may run.
+    max_jobs: usize,
+    /// The host memory in bytes the jobs leave free.
+    host_reserve: u64,
+    /// The memory one job of each toolchain reserves.
+    peak_memory: PeakMemory,
+    /// The host's directory of job slots, on a file system of this host alone: every process of
+    /// the host that compiles shares the slots it holds.
+    slots: PathBuf,
     /// The cache of pinned third-party sources a build module fetches into.
     pins: PathBuf,
     target: Target,
@@ -135,8 +95,9 @@ pub struct Jobs {
 
 impl Jobs {
     /// The jobs that compile for `target` on a device of model `device`, with the compile
-    /// environment of the source tree `source` (none without one), publishing into `cache` and
-    /// fetching pinned sources into `pins`.
+    /// environment of the source tree `source` (none without one), publishing into `cache`,
+    /// bounded by `config`'s `max_jobs`, `host_reserve` and `peak_memory` over the host's job
+    /// slots in `slots`, and fetching pinned sources into `pins`.
     ///
     /// Keys are computed against the environment's toolchain identity, or, on a host without an
     /// environment, against the identity a read-only root of `cache` records, so a host without
@@ -149,7 +110,8 @@ impl Jobs {
     pub fn new(
         cache: Cache,
         source: Option<&Path>,
-        limits: Limits,
+        config: &CompileConfig,
+        slots: PathBuf,
         pins: PathBuf,
         target: Target,
         device: String,
@@ -188,11 +150,14 @@ impl Jobs {
             target: target.as_str().to_owned(),
             device,
         };
-        std::fs::create_dir_all(&limits.slots).map_err(|error| Error::io(&limits.slots, error))?;
+        std::fs::create_dir_all(&slots).map_err(|error| Error::io(&slots, error))?;
         Ok(Self {
             cache,
             environment,
-            limits,
+            max_jobs: config.max_jobs.get(),
+            host_reserve: config.host_reserve,
+            peak_memory: config.peak_memory,
+            slots,
             pins,
             target,
             build,
@@ -232,7 +197,7 @@ impl Jobs {
             Mutex::new((0..requests.len()).map(|_| None).collect());
 
         std::thread::scope(|scope| {
-            for _ in 0..self.limits.max_jobs.clamp(1, requests.len().max(1)) {
+            for _ in 0..self.max_jobs.clamp(1, requests.len().max(1)) {
                 scope.spawn(|| {
                     loop {
                         let index = {
@@ -353,7 +318,7 @@ impl Jobs {
             package: workspace,
             output,
             target: serde_json::Value::Object(target),
-            jobs: self.limits.max_jobs,
+            jobs: self.max_jobs,
             cache: &self.pins,
             toolchain,
         };
@@ -409,10 +374,10 @@ impl Jobs {
     /// One of the host's job slots, held until the returned file drops, taken once the host's
     /// memory holds one job of `kind` beside its reserve.
     fn slot(&self, kind: Kind) -> Result<File> {
-        let needed = self.limits.host_reserve + self.limits.peak_memory.of(kind);
+        let needed = self.host_reserve + peak(&self.peak_memory, kind);
         loop {
-            for index in 0..self.limits.max_jobs.max(1) {
-                let path = self.limits.slots.join(format!("{index}.lock"));
+            for index in 0..self.max_jobs.max(1) {
+                let path = self.slots.join(format!("{index}.lock"));
                 let file = File::create(&path).map_err(|error| Error::io(&path, error))?;
                 if file.try_lock().is_err() {
                     continue;
