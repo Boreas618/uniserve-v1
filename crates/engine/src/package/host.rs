@@ -275,7 +275,11 @@ impl TensorHost {
 
     /// A constant `open` computes on the host and keeps as long as the model, `values` in FP32,
     /// read through the loader under `name` the first time.
-    pub(crate) fn opened_constant(&mut self, name: String, values: &[f32]) -> Result<Tensor, String> {
+    pub(crate) fn opened_constant(
+        &mut self,
+        name: String,
+        values: &[f32],
+    ) -> Result<Tensor, String> {
         self.opened(name.clone(), |loader| {
             loader
                 .root()
@@ -948,7 +952,11 @@ impl Host for TensorHost {
     }
 
     fn request_extra(&mut self, request: u64, name: &str) -> Option<String> {
-        self.requests.get(request as usize)?.extra.get(name).cloned()
+        self.requests
+            .get(request as usize)?
+            .extra
+            .get(name)
+            .cloned()
     }
 
     fn checkpoint_select(

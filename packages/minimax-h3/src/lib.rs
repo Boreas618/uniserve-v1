@@ -13,6 +13,8 @@
 //! | `initialize` | every level's modulation, once after the weights are read |
 //! | `noise` | the request's initial latents: its seed's normal draws |
 //! | `condition` | the refined prompt rows the network reads |
+//! | `condition_noise` | a visual condition's anchoring draw, leading the request's stream |
+//! | `condition_media` | a visual condition's rows: its latent anchored at its draw, projected |
 //! | `denoise` | one evaluation of the network and the solver's step of both latents |
 //! | `gather_video` | a clip's latent block, its tiles' voxels gathered from the trajectory |
 //! | `decode_video` | a clip's frames from its latent block |
@@ -25,23 +27,25 @@
 
 mod audio;
 mod config;
+mod encoder;
 mod network;
 mod packing;
 mod splice;
 mod text;
 mod vae;
+mod vision;
 
-use uniserve::ops::{
-    EulerStep, EulerStepArgs, PhiloxNormal, PhiloxNormalArgs,
-};
+use uniserve::ops::{EulerStep, EulerStepArgs, PhiloxNormal, PhiloxNormalArgs};
 use uniserve::prelude::*;
 
 use crate::audio::{AudioDecoder, AudioVaeConfig};
 use crate::config::{AUDIO_CHANNELS, DenoiserConfig, FRAMES, LATENT_COMPRESSION, VsaConfig};
+use crate::encoder::{EncoderConfig, VideoEncoder};
 use crate::network::{Modulation, Refiner, Transformer, levels};
 use crate::packing::{Condition, Layout, Role, VideoRequest};
 use crate::text::{TextConfig, TextEncoder};
 use crate::vae::{VideoDecoder, VideoVaeConfig};
+use crate::vision::VisionConfig;
 
 /// The pipeline class a checkpoint's `model_index.json` names.
 pub const ARCHITECTURE: &str = "MiniMaxH3ModularPipeline";
@@ -80,6 +84,7 @@ pub struct MinimaxH3 {
     modulation: Modulation,
     video_decoder: VideoDecoder,
     audio_decoder: AudioDecoder,
+    video_encoder: VideoEncoder,
 }
 
 /// The field `name` of a request's record, parsed.
@@ -181,6 +186,21 @@ fn tiled_layout_rows(layout: &Layout, vsa: &VsaConfig) -> usize {
         rows += step;
     }
     rows
+}
+
+/// The field `name` of a request's record as a list of values separated by `separator`.
+fn list<T: std::str::FromStr>(request: &Request, name: &str, separator: &str) -> Result<Vec<T>> {
+    request
+        .extra(name)
+        .unwrap_or_default()
+        .split(separator)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|_| Error::new(format!("the record's `{name}` holds `{value}`")))
+        })
+        .collect()
 }
 
 /// The latent extents `(frames, height, width)` of the clip a decode's record states.
@@ -297,6 +317,48 @@ impl MinimaxH3 {
         Ok(Outputs::default())
     }
 
+    /// Draws a visual condition's anchoring noise into its draw: the request's stream at the
+    /// condition's place in it.
+    fn condition_noise(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
+        let record = Self::request(batch)?;
+        let (seed, offset): (u64, usize) = (field(record, "seed")?, field(record, "offset")?);
+
+        let (_, draw) = batch.state.video.split();
+        call::<PhiloxNormal>(PhiloxNormalArgs {
+            out: draw,
+            seed_low: seed as u32 as usize,
+            seed_high: (seed >> 32) as usize,
+            offset,
+        })?;
+        Ok(Outputs::default())
+    }
+
+    /// Writes a visual condition's rows into the conditioning from row `start`: its pixels
+    /// encoded to its latent, anchored at its draw (`t · clean + (1 − t) · draw` at the visual
+    /// condition's time), as patch rows projected by the network's input projection.
+    fn condition_media(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
+        let start: usize = field(Self::request(batch)?, "start")?;
+
+        let (pixels, draw) = batch.state.video.split();
+        let latent = self.video_encoder.encode(pixels)?;
+        let clean = Transformer::patchify(&latent)?;
+        let anchor = Transformer::patchify(draw)?;
+        drop(latent);
+        let mut anchored = Tensor::unbound();
+        call::<uniserve::ops::AddNoise>(uniserve::ops::AddNoiseArgs {
+            sample: &clean,
+            noise: &anchor,
+            t: network::VISUAL_CONDITION_TIME,
+            out: &mut anchored,
+        })?;
+        let rows = self.transformer.project_video(&anchored)?;
+
+        let (_, conditioning) = batch.state.conditioning.split();
+        let dtype = conditioning.dtype();
+        conditioning.slice_set(&rows.to_dtype(dtype)?, 0, start)?;
+        Ok(Outputs::default())
+    }
+
     /// One evaluation of the network on the request's latents, and the solver's step of each.
     fn denoise(&self, batch: &mut Batch<'_, H3State>) -> Result<Outputs> {
         let record = Self::request(batch)?;
@@ -345,11 +407,7 @@ impl MinimaxH3 {
         let upload = |values: &[u32]| -> Result<Tensor> {
             Tensor::host(values, &[values.len()])?.to_device(video)
         };
-        let positions = packing::packed(
-            &packing::positions(&request, &layout),
-            &rows,
-            [0.0; 3],
-        );
+        let positions = packing::packed(&packing::positions(&request, &layout), &rows, [0.0; 3]);
         let positions: Vec<f32> = (0..3)
             .flat_map(|axis| positions.iter().map(move |row| row[axis] as f32))
             .collect();
@@ -375,8 +433,7 @@ impl MinimaxH3 {
                 upload(&[0, document as u32])?,
             ],
             Some(vsa) => {
-                let (sizes, segments, keep) =
-                    packing::tile_table(&rows, &request, &layout, vsa);
+                let (sizes, segments, keep) = packing::tile_table(&rows, &request, &layout, vsa);
                 vec![
                     upload(&sizes)?,
                     Tensor::host(&segments, &[segments.len()])?.to_device(video)?,
@@ -412,8 +469,8 @@ impl MinimaxH3 {
             .project_audio(&audio_latent)?
             .to_dtype(stack)?;
         drop(audio_latent);
-        let hidden = Tensor::concat(&[conditioning, &audio_hidden, &video_hidden], 0)?
-            .take(&embedded, 0)?;
+        let hidden =
+            Tensor::concat(&[conditioning, &audio_hidden, &video_hidden], 0)?.take(&embedded, 0)?;
         drop((audio_hidden, video_hidden));
 
         // The stack, modulated by the step's levels, over the sequence's rotary factors.
@@ -434,13 +491,16 @@ impl MinimaxH3 {
 
         // Each modality's velocity rows in its own order, and the Euler step of its latents.
         let (sigma, sigma_next) = (schedule.video_sigmas[step], schedule.video_sigmas[step + 1]);
-        let velocity = Transformer::unpatchify(&video_velocity.take(&video_places, 0)?, &video_dims)?;
+        let velocity =
+            Transformer::unpatchify(&video_velocity.take(&video_places, 0)?, &video_dims)?;
         let (_, video) = batch.state.video.split();
         let advanced = euler_step(video, &velocity, (sigma, sigma_next))?;
         video.slice_set(&advanced, 0, 0)?;
 
         let (sigma, sigma_next) = (schedule.audio_sigmas[step], schedule.audio_sigmas[step + 1]);
-        let velocity = audio_velocity.take(&audio_places, 0)?.reshape(&audio_shape)?;
+        let velocity = audio_velocity
+            .take(&audio_places, 0)?
+            .reshape(&audio_shape)?;
         let (_, audio) = batch.state.audio.split();
         let advanced = euler_step(audio, &velocity, (sigma, sigma_next))?;
         audio.slice_set(&advanced, 0, 0)?;
@@ -450,7 +510,11 @@ impl MinimaxH3 {
 }
 
 /// `sample + velocity · (sigma − sigma_next)` in FP32.
-fn euler_step(sample: &Tensor, velocity: &Tensor, (sigma, sigma_next): (f32, f32)) -> Result<Tensor> {
+fn euler_step(
+    sample: &Tensor,
+    velocity: &Tensor,
+    (sigma, sigma_next): (f32, f32),
+) -> Result<Tensor> {
     let mut out = Tensor::unbound();
     call::<EulerStep>(EulerStepArgs {
         sample,
@@ -474,7 +538,10 @@ impl Model for MinimaxH3 {
         let levels = levels(&config.schedule, true);
         Ok(Self {
             text_encoder: TextEncoder::new(
-                TextConfig::read(checkpoint)?,
+                (
+                    TextConfig::read(checkpoint)?,
+                    VisionConfig::read(checkpoint)?,
+                ),
                 &checkpoint.weights().at("text_encoder"),
             )?,
             transformer: Transformer::new(&config, weights.clone())?,
@@ -487,6 +554,10 @@ impl Model for MinimaxH3 {
             audio_decoder: AudioDecoder::new(
                 AudioVaeConfig::read(checkpoint)?,
                 &checkpoint.weights().at("audio_vae"),
+            )?,
+            video_encoder: VideoEncoder::new(
+                EncoderConfig::read(checkpoint)?,
+                &checkpoint.weights().at("vae"),
             )?,
             config,
         })
@@ -525,8 +596,30 @@ impl Model for MinimaxH3 {
     fn forward(&self, batch: &mut Batch<H3State>) -> Result<Outputs> {
         match batch.function() {
             "encode" => {
-                let (_, features) = batch.state.text.split();
-                self.text_encoder.encode(batch.ids, batch.offsets, features)?;
+                // The prompt's ids on the host and the patch grids of the images it presents.
+                let record = Self::request(batch)?;
+                let prompt: Vec<u32> = list(record, "prompt", ",")?;
+                let grids: Vec<[usize; 3]> = record
+                    .extra("images")
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter(|grid| !grid.is_empty())
+                    .map(|grid| {
+                        let extents: Vec<usize> = grid
+                            .split(':')
+                            .filter_map(|extent| extent.parse().ok())
+                            .collect();
+                        <[usize; 3]>::try_from(extents)
+                            .map_err(|_| Error::new(format!("an image grid `{grid}`")))
+                    })
+                    .collect::<Result<_>>()?;
+
+                let (images, features) = batch.state.text.split();
+                self.text_encoder.encode(
+                    (&prompt, batch.ids, batch.offsets),
+                    (&grids, images),
+                    features,
+                )?;
                 Ok(Outputs::default())
             }
             "initialize" => {
@@ -537,6 +630,8 @@ impl Model for MinimaxH3 {
             // The released grid and the DMD ladders start from unit noise.
             "start" => Ok(Outputs::default()),
             "condition" => self.condition(batch),
+            "condition_noise" => self.condition_noise(batch),
+            "condition_media" => self.condition_media(batch),
             "denoise" => self.denoise(batch),
             "gather_video" => {
                 let record = Self::request(batch)?;
@@ -572,7 +667,9 @@ impl Model for MinimaxH3 {
                 self.video_decoder.decode(clip, latents, raster)?;
                 Ok(Outputs::default())
             }
-            other => Err(Error::new(format!("MiniMax-H3 computes no function `{other}`"))),
+            other => Err(Error::new(format!(
+                "MiniMax-H3 computes no function `{other}`"
+            ))),
         }
     }
 }

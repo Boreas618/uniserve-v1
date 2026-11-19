@@ -399,3 +399,179 @@ operator! {
         out: output,
     }
 }
+
+/// How a padding fills past an edge: the `padding` argument of [`CausalPad`] and
+/// [`FrameNormPad`].
+pub mod padding {
+    /// Mirror the rows and columns inside the edge.
+    pub const REFLECT: usize = 0;
+    /// Repeat the edge row and column.
+    pub const REPLICATE: usize = 1;
+}
+
+/// How a convolution forms products of FP32 operands: the `precision` argument of [`Conv3d`].
+pub mod precision {
+    /// Every product is formed in FP32.
+    pub const EXACT: usize = 0;
+    /// A product may be formed from the operands rounded to TF32.
+    pub const TF32: usize = 1;
+}
+
+/// A three-dimensional convolution of `x` (`[batch, channels, frames, rows, columns]`) by
+/// `weight`, with `bias` when it is bound.
+pub struct Conv3d;
+
+/// The arguments of [`Conv3d`].
+pub struct Conv3dArgs<'a> {
+    pub x: &'a crate::tensor::Tensor,
+    pub weight: &'a crate::tensor::Tensor,
+    pub bias: &'a crate::tensor::Tensor,
+    /// The stride, padding and dilation of each axis, written `"1,2,2;0,0,0;1,1,1"`.
+    pub geometry: &'a str,
+    pub groups: usize,
+    /// One of [`precision`].
+    pub precision: usize,
+    pub out: &'a mut crate::tensor::Tensor,
+}
+
+impl crate::ops::Op for Conv3d {
+    const NAME: &'static str = "conv3d";
+    type Args<'a> = Conv3dArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut Conv3dArgs<'_>) -> Vec<crate::compute::Arg<'a>> {
+        use crate::compute::Arg;
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.weight),
+            Arg::Read(arguments.bias),
+            Arg::Text(arguments.geometry),
+            Arg::Integer(arguments.groups),
+            Arg::Integer(arguments.precision),
+            Arg::Output(arguments.out),
+        ]
+    }
+}
+
+/// `x` (`[batch, channels, frames, rows, columns]`) padded causally: `front` frames before the
+/// first, and the rows and columns `spatial` states (top, bottom, left, right), filled by
+/// `padding`.
+pub struct CausalPad;
+
+/// The arguments of [`CausalPad`].
+pub struct CausalPadArgs<'a> {
+    pub x: &'a crate::tensor::Tensor,
+    /// `"top,bottom,left,right"`.
+    pub spatial: &'a str,
+    pub front: usize,
+    /// One of [`padding`].
+    pub padding: usize,
+    pub out: &'a mut crate::tensor::Tensor,
+}
+
+impl crate::ops::Op for CausalPad {
+    const NAME: &'static str = "causal_pad";
+    type Args<'a> = CausalPadArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut CausalPadArgs<'_>) -> Vec<crate::compute::Arg<'a>> {
+        use crate::compute::Arg;
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Text(arguments.spatial),
+            Arg::Integer(arguments.front),
+            Arg::Integer(arguments.padding),
+            Arg::Output(arguments.out),
+        ]
+    }
+}
+
+/// A group normalization of each frame of `x` (`[batch, channels, frames, rows, columns]`)
+/// with its affine `weight` and `bias`, followed by SiLU and the causal padding of
+/// [`CausalPad`]: the input of a causal convolution.
+pub struct FrameNormPad;
+
+/// The arguments of [`FrameNormPad`].
+pub struct FrameNormPadArgs<'a> {
+    pub x: &'a crate::tensor::Tensor,
+    pub weight: &'a crate::tensor::Tensor,
+    pub bias: &'a crate::tensor::Tensor,
+    pub groups: usize,
+    pub eps: f32,
+    /// `"top,bottom,left,right"`.
+    pub spatial: &'a str,
+    pub front: usize,
+    pub padding: usize,
+    pub out: &'a mut crate::tensor::Tensor,
+}
+
+impl crate::ops::Op for FrameNormPad {
+    const NAME: &'static str = "frame_norm_pad";
+    type Args<'a> = FrameNormPadArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut FrameNormPadArgs<'_>) -> Vec<crate::compute::Arg<'a>> {
+        use crate::compute::Arg;
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.weight),
+            Arg::Read(arguments.bias),
+            Arg::Integer(arguments.groups),
+            Arg::Float(arguments.eps),
+            Arg::Text(arguments.spatial),
+            Arg::Integer(arguments.front),
+            Arg::Integer(arguments.padding),
+            Arg::Output(arguments.out),
+        ]
+    }
+}
+
+operator! {
+    /// Standard normal draws of the counter-based stream of `seed` in `like`'s shape and type,
+    /// element `i` the draw at `offset + i`.
+    PhiloxNormalLike, PhiloxNormalLikeArgs = "philox_normal_like" {
+        like: read,
+        seed_low: integer,
+        seed_high: integer,
+        offset: integer,
+        out: output,
+    }
+}
+
+operator! {
+    /// `out = min(max(x, low), high)`.
+    Clamp, ClampArgs = "clamp" { x: read, low: float, high: float, out: output }
+}
+
+operator! {
+    /// `out = e^x`.
+    Exp, ExpArgs = "exp" { x: read, out: output }
+}
+
+operator! {
+    /// `out = x · mul + add`, in `x`'s type.
+    Affine, AffineArgs = "affine" { x: read, mul: float, add: float, out: output }
+}
+
+operator! {
+    /// `out = (x − mean) / sqrt(var + eps) · weight + bias` over the last axis.
+    LayerNorm, LayerNormArgs = "layer_norm" { x: read, weight: read, bias: read, eps: float, out: output }
+}
+
+operator! {
+    /// The exact GELU, `x · Φ(x)`.
+    Gelu, GeluArgs = "gelu" { x: read, out: output }
+}
+
+operator! {
+    /// GELU's tanh approximation.
+    GeluTanh, GeluTanhArgs = "gelu_tanh" { x: read, out: output }
+}
+
+operator! {
+    /// Each head of `x`, `[tokens, heads, head_dim]`, rotated by the factor tables (vLLM's
+    /// `apply_rotary_emb`).
+    ApplyRotaryEmb, ApplyRotaryEmbArgs = "apply_rotary_emb" {
+        x: read,
+        cos: read,
+        sin: read,
+        out: output,
+    }
+}

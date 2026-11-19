@@ -1,0 +1,503 @@
+//! The text encoder's vision tower: Qwen3-VL's ViT, whose merged patch rows replace a prompt's
+//! image placeholders and whose DeepStack features join the first layers' output.
+//!
+//! ```text
+//! hidden   = patch_embed(pixels) + position_embedding(grid)   the table bilinearly sampled
+//! block i:   hidden += attn(norm1(hidden))     bidirectional within a frame, 2-d RoPE
+//!            hidden += fc2(gelu_tanh(fc1(norm2(hidden))))
+//! features = [merger(hidden), deepstack_merger_k(hidden after block k)...]
+//! ```
+//!
+//! The prompt's coordinates (Qwen3-VL's `get_rope_index`), a grid's patch coordinates, the
+//! position table's taps and weights and the frames' offsets are host arithmetic over the grid.
+
+use serde_json::Value;
+use uniserve::nn::{Linear, Rotary};
+use uniserve::ops::{
+    ApplyRotaryEmb, ApplyRotaryEmbArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, Gelu,
+    GeluArgs, GeluTanh, GeluTanhArgs, LayerNorm as LayerNormOp, LayerNormArgs,
+};
+use uniserve::prelude::*;
+
+/// The tower's normalizations' variance floor, and its rotary base.
+const LAYER_NORM_EPS: f32 = 1e-6;
+const ROPE_THETA: f32 = 10_000.0;
+
+/// A tensor the operator `launch` binds.
+fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
+    let mut out = Tensor::unbound();
+    launch(&mut out)?;
+    Ok(out)
+}
+
+/// What the tower reads of `text_encoder/config.json`'s `vision_config`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct VisionConfig {
+    depth: usize,
+    hidden: usize,
+    heads: usize,
+    merge: usize,
+    side: usize,
+    deepstack: Vec<usize>,
+    /// The prompt's placeholder ids of an image's and a video's merged patches.
+    pub(crate) image_token: u32,
+    pub(crate) video_token: u32,
+}
+
+impl VisionConfig {
+    pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
+        let file = "text_encoder/config.json";
+        let value: Value = serde_json::from_slice(&checkpoint.file(file)?)?;
+        let vision = value
+            .get("vision_config")
+            .ok_or_else(|| Error::new(format!("{file} states no vision_config")))?;
+        let count = |value: &Value, name: &str| -> Result<usize> {
+            value
+                .get(name)
+                .and_then(Value::as_u64)
+                .map(|count| count as usize)
+                .ok_or_else(|| Error::new(format!("{file} states no count `{name}`")))
+        };
+
+        Ok(Self {
+            depth: count(vision, "depth")?,
+            hidden: count(vision, "hidden_size")?,
+            heads: count(vision, "num_heads")?,
+            merge: count(vision, "spatial_merge_size")?,
+            side: (count(vision, "num_position_embeddings")? as f64)
+                .sqrt()
+                .round() as usize,
+            deepstack: vision
+                .get("deepstack_visual_indexes")
+                .and_then(Value::as_array)
+                .map(|indexes| {
+                    indexes
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .map(|index| index as usize)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            image_token: count(&value, "image_token_id")? as u32,
+            video_token: count(&value, "video_token_id")? as u32,
+        })
+    }
+
+    /// The DeepStack features the tower writes beside its merged rows.
+    pub(crate) fn deepstack(&self) -> usize {
+        self.deepstack.len()
+    }
+}
+
+/// `values` of a `[height, width]` grid in merge order: each `merge × merge` block's cells
+/// together, blocks in raster order.
+fn merge_order<T: Copy>(values: &[T], (height, width): (usize, usize), merge: usize) -> Vec<T> {
+    let mut ordered = Vec::with_capacity(values.len());
+    for block_row in 0..height / merge {
+        for block_column in 0..width / merge {
+            for row in 0..merge {
+                for column in 0..merge {
+                    let (row, column) = (block_row * merge + row, block_column * merge + column);
+                    ordered.push(values[row * width + column]);
+                }
+            }
+        }
+    }
+    ordered
+}
+
+/// The merged block of a grid `[time, height, width]` at the clock `origin`: `[3, rows]`
+/// axis-major, each axis's index along its own extent of the block.
+fn vision_block([time, height, width]: [usize; 3], merge: usize, origin: i32) -> [Vec<i32>; 3] {
+    let (rows, columns) = (height / merge, width / merge);
+    let mut block = [Vec::new(), Vec::new(), Vec::new()];
+    for t in 0..time {
+        for row in 0..rows {
+            for column in 0..columns {
+                block[0].push(t as i32 + origin);
+                block[1].push(row as i32 + origin);
+                block[2].push(column as i32 + origin);
+            }
+        }
+    }
+    block
+}
+
+/// The rotary coordinates `[3, tokens]` (axis-major) of a prompt whose image placeholder runs
+/// present `grids`, in order: text advances one clock step a token on every axis, an image block
+/// takes its grid's coordinates from the clock and advances it by its wider side.
+pub(crate) fn rope_index(
+    ids: &[u32],
+    grids: &[[usize; 3]],
+    config: &VisionConfig,
+) -> Result<Vec<i32>> {
+    let placeholder = |id: u32| id == config.image_token || id == config.video_token;
+    let mut grids = grids.iter();
+    let mut axes = [Vec::new(), Vec::new(), Vec::new()];
+    let mut origin = 0_i32;
+
+    for run in ids.chunk_by(|left, right| placeholder(*left) == placeholder(*right)) {
+        if !placeholder(run[0]) {
+            for axis in &mut axes {
+                axis.extend(origin..origin + run.len() as i32);
+            }
+            origin += run.len() as i32;
+            continue;
+        }
+        let grid = grids
+            .next()
+            .ok_or_else(|| Error::new("an image placeholder run has no grid"))?;
+        let block = vision_block(*grid, config.merge, origin);
+        if block[0].len() != run.len() {
+            return Err(Error::new(format!(
+                "a placeholder run of {} tokens for a grid of {grid:?}",
+                run.len()
+            )));
+        }
+        for (axis, values) in axes.iter_mut().zip(block) {
+            axis.extend(values);
+        }
+        origin += (grid[1].max(grid[2]) / config.merge) as i32;
+    }
+    Ok(axes.concat())
+}
+
+/// The prompt rows an image's merged patches replace.
+pub(crate) fn vision_rows(ids: &[u32], config: &VisionConfig) -> Vec<u32> {
+    (0_u32..)
+        .zip(ids)
+        .filter(|(_, id)| **id == config.image_token || **id == config.video_token)
+        .map(|(row, _)| row)
+        .collect()
+}
+
+/// `steps` points from 0 to `end` as the reference's FP32 `linspace` evaluates them: the first
+/// half ascending by the step, the second descending from the end.
+fn linspace(end: usize, steps: usize) -> Vec<f32> {
+    let index: Vec<f32> = (0..steps).map(|index| index as f32).collect();
+    if steps == 1 {
+        return index;
+    }
+    let end = end as f32;
+    let step = end / (steps - 1) as f32;
+    let halfway = (steps / 2) as f32;
+
+    index
+        .iter()
+        .map(|&i| match i < halfway {
+            true => i * step + 0.0,
+            false => ((-i + (steps - 1) as f32) * -step + 0.0) + end,
+        })
+        .collect()
+}
+
+/// The table rows of the four corners each patch of a `height × width` grid samples, `[4,
+/// patches]` corner-major, in merge order.
+fn position_taps(side: usize, (height, width): (usize, usize), merge: usize) -> Vec<u32> {
+    let floor =
+        |size: usize| -> Vec<u32> { linspace(side - 1, size).iter().map(|v| *v as u32).collect() };
+    let ceil = |floor: &[u32]| -> Vec<u32> {
+        floor.iter().map(|v| (v + 1).min(side as u32 - 1)).collect()
+    };
+    let (top, left) = (floor(height), floor(width));
+    let (bottom, right) = (ceil(&top), ceil(&left));
+
+    let corner = |rows: &[u32], columns: &[u32]| -> Vec<u32> {
+        let grid: Vec<u32> = rows
+            .iter()
+            .flat_map(|row| columns.iter().map(move |column| row * side as u32 + column))
+            .collect();
+        merge_order(&grid, (height, width), merge)
+    };
+    [
+        corner(&top, &left),
+        corner(&top, &right),
+        corner(&bottom, &left),
+        corner(&bottom, &right),
+    ]
+    .concat()
+}
+
+/// The bilinear weight of each of the four corners of each patch, `[4, patches]`, in merge
+/// order.
+fn position_weights(side: usize, (height, width): (usize, usize), merge: usize) -> Vec<f32> {
+    let fraction = |size: usize| -> Vec<f32> {
+        linspace(side - 1, size)
+            .iter()
+            .map(|v| v - (*v as u32) as f32)
+            .collect()
+    };
+    let (down, across) = (fraction(height), fraction(width));
+    let complement = |values: &[f32]| -> Vec<f32> { values.iter().map(|v| -v + 1.0).collect() };
+    let (up, back) = (complement(&down), complement(&across));
+
+    let corner = |vertical: &[f32], horizontal: &[f32]| -> Vec<f32> {
+        let grid: Vec<f32> = vertical
+            .iter()
+            .flat_map(|v| horizontal.iter().map(move |h| v * h))
+            .collect();
+        merge_order(&grid, (height, width), merge)
+    };
+    [
+        corner(&up, &back),
+        corner(&up, &across),
+        corner(&down, &back),
+        corner(&down, &across),
+    ]
+    .concat()
+}
+
+/// A layer normalization with its bias.
+struct LayerNorm {
+    weight: Tensor,
+    bias: Tensor,
+}
+
+impl LayerNorm {
+    fn new(weights: &Weights<'_>) -> Result<Self> {
+        Ok(Self {
+            weight: weights.at("weight").tensor(Parallel::None)?,
+            bias: weights.at("bias").tensor(Parallel::None)?,
+        })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        made(|out| {
+            call::<LayerNormOp>(LayerNormArgs {
+                x,
+                weight: &self.weight,
+                bias: &self.bias,
+                eps: LAYER_NORM_EPS,
+                out,
+            })
+        })
+    }
+}
+
+/// One block of the tower.
+struct VisionBlock {
+    norm1: LayerNorm,
+    /// The fused `qkv` projection's rows and bias, and the output projection.
+    qkv: (Tensor, Tensor),
+    proj: Linear,
+    norm2: LayerNorm,
+    fc1: Linear,
+    fc2: Linear,
+}
+
+/// A patch merger: four neighbouring patches' rows as one, projected into the language model's
+/// width.
+struct PatchMerger {
+    norm: LayerNorm,
+    fc1: Linear,
+    fc2: Linear,
+    /// Whether the merged rows are normalized (the DeepStack mergers) rather than the patches.
+    postshuffle: bool,
+}
+
+impl PatchMerger {
+    fn forward(&self, hidden: &Tensor, width: usize) -> Result<Tensor> {
+        let rows = hidden.len() * hidden.width() / width;
+        let normalized = match self.postshuffle {
+            true => self.norm.forward(&hidden.reshape(&[rows, width])?)?,
+            false => self.norm.forward(hidden)?.reshape(&[rows, width])?,
+        };
+        let projected = self.fc1.forward(&normalized)?;
+        let activated = made(|out| call::<Gelu>(GeluArgs { x: &projected, out }))?;
+        self.fc2.forward(&activated)
+    }
+}
+
+/// The vision tower.
+pub(crate) struct VisionTower {
+    patch_embed: Linear,
+    pos_embed: Tensor,
+    rotary: Rotary,
+    blocks: Vec<VisionBlock>,
+    merger: PatchMerger,
+    deepstack_mergers: Vec<PatchMerger>,
+    config: VisionConfig,
+}
+
+impl VisionTower {
+    /// The tower at `weights` (`model.visual`).
+    pub(crate) fn new(config: VisionConfig, weights: &Weights<'_>) -> Result<Self> {
+        let linear = |weights: Weights<'_>| Linear::biased(weights, Parallel::None);
+        let merger = |weights: Weights<'_>, postshuffle: bool| -> Result<PatchMerger> {
+            Ok(PatchMerger {
+                norm: LayerNorm::new(&weights.at("norm"))?,
+                fc1: linear(weights.at("linear_fc1"))?,
+                fc2: linear(weights.at("linear_fc2"))?,
+                postshuffle,
+            })
+        };
+
+        let blocks = (0..config.depth)
+            .map(|index| {
+                let block = weights.at("blocks").at(index);
+                let qkv = block.at("attn").at("qkv");
+                Ok(VisionBlock {
+                    norm1: LayerNorm::new(&block.at("norm1"))?,
+                    qkv: (
+                        qkv.at("weight").tensor(Parallel::None)?,
+                        qkv.at("bias").tensor(Parallel::None)?,
+                    ),
+                    proj: linear(block.at("attn").at("proj"))?,
+                    norm2: LayerNorm::new(&block.at("norm2"))?,
+                    fc1: linear(block.at("mlp").at("linear_fc1"))?,
+                    fc2: linear(block.at("mlp").at("linear_fc2"))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let deepstack_mergers = (0..config.deepstack.len())
+            .map(|index| merger(weights.at("deepstack_merger_list").at(index), true))
+            .collect::<Result<Vec<_>>>()?;
+        let head_dim = config.hidden / config.heads;
+
+        Ok(Self {
+            patch_embed: linear(weights.at("patch_embed.proj"))?,
+            pos_embed: weights
+                .at("pos_embed")
+                .at("weight")
+                .tensor(Parallel::None)?,
+            rotary: Rotary::repeated(ROPE_THETA, head_dim, 2)?,
+            blocks,
+            merger: merger(weights.at("merger"), false)?,
+            deepstack_mergers,
+            config,
+        })
+    }
+
+    /// The position embedding of a grid: the table's rows at the four corners each patch
+    /// samples, weighed bilinearly in FP32, repeated over the grid's frames.
+    fn position_embedding(&self, [time, height, width]: [usize; 3]) -> Result<Tensor> {
+        let (side, merge, hidden) = (self.config.side, self.config.merge, self.config.hidden);
+        let frame = height * width;
+
+        let taps = position_taps(side, (height, width), merge);
+        let weights = position_weights(side, (height, width), merge);
+        let taps = Tensor::host(&taps, &[taps.len()])?.to_device(&self.pos_embed)?;
+        let weights = Tensor::host(&weights, &[4, frame, 1])?.to_device(&self.pos_embed)?;
+
+        let rows = self
+            .pos_embed
+            .take(&taps, 0)?
+            .reshape(&[4, frame, hidden])?
+            .to_dtype(DType::F32)?;
+        let blended = rows
+            .broadcast_mul(&weights)?
+            .sum(0)?
+            .to_dtype(self.pos_embed.dtype())?;
+        let frames: Vec<&Tensor> = (0..time).map(|_| &blended).collect();
+        Tensor::concat(&frames, 0)
+    }
+
+    /// The features of one image of the patch grid `grid` from its `[patches, tubelet]` pixels:
+    /// `[merged rows, width · (1 + deepstack)]`, the merged rows and then each DeepStack
+    /// feature.
+    pub(crate) fn forward(&self, grid: [usize; 3], pixels: &Tensor) -> Result<Tensor> {
+        let [time, height, width] = grid;
+        let (merge, heads) = (self.config.merge, self.config.heads);
+        let hidden_width = self.config.hidden;
+        let head_dim = hidden_width / heads;
+        let patches = time * height * width;
+
+        let embedded = self.patch_embed.forward(pixels)?;
+        let mut hidden = embedded.broadcast_add(&self.position_embedding(grid)?)?;
+        drop(embedded);
+
+        // Each patch's (row, column) in merge order, repeated over the frames, and the frames'
+        // row offsets.
+        let rows: Vec<i32> = (0..height * width)
+            .map(|cell| (cell / width) as i32)
+            .collect();
+        let columns: Vec<i32> = (0..height * width)
+            .map(|cell| (cell % width) as i32)
+            .collect();
+        let coordinates: Vec<i32> = [
+            merge_order(&rows, (height, width), merge),
+            merge_order(&columns, (height, width), merge),
+        ]
+        .iter()
+        .flat_map(|axis| (0..time).flat_map(move |_| axis.iter().copied()))
+        .collect();
+        let coordinates = Tensor::host(&coordinates, &[2, patches])?.to_device(pixels)?;
+        let (cos, sin) = self.rotary.forward(&coordinates)?;
+        let offsets: Vec<u32> = (0..=time)
+            .map(|frame| (frame * height * width) as u32)
+            .collect();
+        let offsets = Tensor::host(&offsets, &[offsets.len()])?.to_device(pixels)?;
+
+        let merged_width = hidden_width * merge * merge;
+        let mut deepstack = Vec::new();
+        for (index, block) in self.blocks.iter().enumerate() {
+            let normalized = block.norm1.forward(&hidden)?;
+            let window = |first: usize| -> Result<Tensor> {
+                let weight = block.qkv.0.narrow(0, first, hidden_width)?;
+                let bias = block.qkv.1.narrow(0, first, hidden_width)?;
+                let projected = made(|out| {
+                    call::<uniserve::ops::Linear>(uniserve::ops::LinearArgs {
+                        x: &normalized,
+                        weight: &weight,
+                        bias: &bias,
+                        out,
+                    })
+                })?;
+                projected.reshape(&[patches, heads, head_dim])
+            };
+            let turned = |x: Tensor| -> Result<Tensor> {
+                made(|out| {
+                    call::<ApplyRotaryEmb>(ApplyRotaryEmbArgs {
+                        x: &x,
+                        cos: &cos,
+                        sin: &sin,
+                        out,
+                    })
+                })
+            };
+            let query = turned(window(0)?)?;
+            let key = turned(window(hidden_width)?)?;
+            let value = window(2 * hidden_width)?;
+            drop(normalized);
+
+            let attended = made(|out| {
+                call::<DenseAttentionVarlen>(DenseAttentionVarlenArgs {
+                    query: &query,
+                    key: &key,
+                    value: &value,
+                    query_offsets: &offsets,
+                    key_offsets: &offsets,
+                    max_kv_len: patches,
+                    max_seqlen_q: height * width,
+                    scale: 1.0 / (head_dim as f32).sqrt(),
+                    causal: 0,
+                    out,
+                })
+            })?;
+            drop((query, key, value));
+            let attended = block
+                .proj
+                .forward(&attended.reshape(&[patches, hidden_width])?)?;
+            hidden = hidden.broadcast_add(&attended)?;
+            drop(attended);
+
+            let projected = block.fc1.forward(&block.norm2.forward(&hidden)?)?;
+            let activated = made(|out| call::<GeluTanh>(GeluTanhArgs { x: &projected, out }))?;
+            drop(projected);
+            hidden = hidden.broadcast_add(&block.fc2.forward(&activated)?)?;
+
+            if let Some(slot) = self
+                .config
+                .deepstack
+                .iter()
+                .position(|block| *block == index)
+            {
+                deepstack.push(self.deepstack_mergers[slot].forward(&hidden, merged_width)?);
+            }
+        }
+
+        let mut features = vec![self.merger.forward(&hidden, merged_width)?];
+        features.extend(deepstack);
+        Tensor::concat(&features.iter().collect::<Vec<_>>(), 1)
+    }
+}

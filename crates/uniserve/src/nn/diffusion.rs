@@ -218,7 +218,12 @@ impl AdaLnBlock {
 
     /// The attention's input: `hidden` normalized and modulated by the table's first two vectors
     /// at each row's modulation row `rows`.
-    pub fn attention_input(&self, table: &Tensor, rows: &Tensor, hidden: &Tensor) -> Result<Tensor> {
+    pub fn attention_input(
+        &self,
+        table: &Tensor,
+        rows: &Tensor,
+        hidden: &Tensor,
+    ) -> Result<Tensor> {
         let (shift, scale) = (vector(table, self.width, 0)?, vector(table, self.width, 1)?);
 
         modulated(hidden, &self.norm1, (&shift, &scale), rows, self.eps)

@@ -69,6 +69,39 @@ operator! {
 }
 
 operator! {
+    /// `out = lhs / rhs` elementwise, the shapes broadcast against each other.
+    BroadcastDiv, BroadcastDivArgs = "broadcast_div" { lhs: read, rhs: read, out: output }
+}
+
+operator! {
+    /// `out = Σ x` along `axis`, the axis removed.
+    Sum, SumArgs = "sum" { x: read, axis: integer, out: output }
+}
+
+operator! {
+    /// `out = x` with `out[..., indices[i], ...] = src[..., i, ...]` along `axis`
+    /// (`Tensor.scatter`).
+    Scatter, ScatterArgs = "scatter" {
+        x: read,
+        indices: read,
+        src: read,
+        axis: integer,
+        out: output,
+    }
+}
+
+operator! {
+    /// `out = x` with `src`'s entries added at `indices` along `axis` (`Tensor.index_add`).
+    IndexAdd, IndexAddArgs = "index_add" {
+        x: read,
+        indices: read,
+        src: read,
+        axis: integer,
+        out: output,
+    }
+}
+
+operator! {
     /// `out = lhs @ rhs`: the matrix product of the last two axes.
     Matmul, MatmulArgs = "matmul" { lhs: read, rhs: read, out: output }
 }
@@ -335,13 +368,77 @@ impl Tensor {
         })
     }
 
+    /// `self / rhs` elementwise, broadcast.
+    ///
+    /// # Errors
+    ///
+    /// Shapes that do not broadcast.
+    pub fn broadcast_div(&self, rhs: &Tensor) -> Result<Tensor> {
+        made(|out| {
+            call::<BroadcastDiv>(BroadcastDivArgs {
+                lhs: self,
+                rhs,
+                out,
+            })
+        })
+    }
+
+    /// The sum along `axis`, the axis removed.
+    ///
+    /// # Errors
+    ///
+    /// An axis past the tensor's.
+    pub fn sum(&self, axis: usize) -> Result<Tensor> {
+        made(|out| call::<Sum>(SumArgs { x: self, axis, out }))
+    }
+
+    /// The tensor with `src` written at `indices` along `axis`.
+    ///
+    /// # Errors
+    ///
+    /// Indices or a source of other extents.
+    pub fn scatter(&self, indices: &Tensor, src: &Tensor, axis: usize) -> Result<Tensor> {
+        made(|out| {
+            call::<Scatter>(ScatterArgs {
+                x: self,
+                indices,
+                src,
+                axis,
+                out,
+            })
+        })
+    }
+
+    /// The tensor with `src` added at `indices` along `axis`.
+    ///
+    /// # Errors
+    ///
+    /// Indices or a source of other extents.
+    pub fn index_add(&self, indices: &Tensor, src: &Tensor, axis: usize) -> Result<Tensor> {
+        made(|out| {
+            call::<IndexAdd>(IndexAddArgs {
+                x: self,
+                indices,
+                src,
+                axis,
+                out,
+            })
+        })
+    }
+
     /// `self @ rhs`.
     ///
     /// # Errors
     ///
     /// Inner extents that differ.
     pub fn matmul(&self, rhs: &Tensor) -> Result<Tensor> {
-        made(|out| call::<Matmul>(MatmulArgs { lhs: self, rhs, out }))
+        made(|out| {
+            call::<Matmul>(MatmulArgs {
+                lhs: self,
+                rhs,
+                out,
+            })
+        })
     }
 
     /// This host tensor's values on the device `like` lies on.

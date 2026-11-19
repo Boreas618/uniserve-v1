@@ -42,7 +42,10 @@ pub(crate) const NETWORKS: [&str; 2] = ["transformer", "transformer_ref"];
 
 /// What one call lends: each context's two halves by its place in [`CONTEXTS`], and the record
 /// of the call's request.
-type Lent<'a> = ([(Option<&'a Tensor>, Option<&'a Tensor>); 4], Option<Record>);
+type Lent<'a> = (
+    [(Option<&'a Tensor>, Option<&'a Tensor>); 4],
+    Option<Record>,
+);
 
 /// A batch's tensors a call lends beside its contexts: the token ids, the positions, the offsets
 /// of its sequences, the rows whose tokens are chosen and the sampling parameters.
@@ -460,7 +463,12 @@ impl Splicer for PackageSplicer {
             "splice",
             NO_INPUTS,
             (
-                [(None, None), (None, None), (previous, Some(clip)), (None, None)],
+                [
+                    (None, None),
+                    (None, None),
+                    (previous, Some(clip)),
+                    (None, None),
+                ],
                 Some(record(&[
                     ("keep", splice.keep.to_string()),
                     ("overlap", splice.overlap.to_string()),
@@ -499,27 +507,43 @@ impl Encoder for PackageEncoder {
         self.rules.layout(batch, images)
     }
 
+    /// The prompt's ids and the patch grids of its images are lent in its record, the images'
+    /// packed patches as the prompt's context's earlier half, one image after another.
     fn encode(
         &self,
-        _prompt: &[u32],
+        prompt: &[u32],
         ids: &Tensor,
         batch: &nn::TokenBatch,
         images: &[Tensor],
-        _layout: &nn::EncoderLayout,
+        layout: &nn::EncoderLayout,
         out: &Tensor,
     ) -> nn::Result<()> {
-        if !images.is_empty() {
-            return Err(refused(format!(
-                "{} encodes no image of a prompt",
-                self.model.architecture
-            )));
-        }
+        let joined = match images {
+            [] => None,
+            [image] => Some(image.clone()),
+            images => Some(Tensor::cat(images, 0)?),
+        };
+        let prompt: Vec<String> = prompt.iter().map(u32::to_string).collect();
+        let grids: Vec<String> = layout
+            .images
+            .iter()
+            .map(|[time, height, width]| format!("{time}:{height}:{width}"))
+            .collect();
+
         self.model.call_with(
             "encode",
             [Some(ids), None, Some(&batch.query_offsets), None, None],
             (
-                [(None, Some(out)), (None, None), (None, None), (None, None)],
-                None,
+                [
+                    (joined.as_ref(), Some(out)),
+                    (None, None),
+                    (None, None),
+                    (None, None),
+                ],
+                Some(record(&[
+                    ("prompt", prompt.join(",")),
+                    ("images", grids.join(",")),
+                ])),
             ),
         )
     }
@@ -655,7 +679,12 @@ impl nn::Denoiser for PackageDenoiser {
         self.call(
             "noise",
             (
-                [(None, None), (None, None), (None, Some(video)), (None, audio)],
+                [
+                    (None, None),
+                    (None, None),
+                    (None, Some(video)),
+                    (None, audio),
+                ],
                 Some(record),
             ),
         )
@@ -674,21 +703,41 @@ impl nn::Denoiser for PackageDenoiser {
         self.call(
             "start",
             (
-                [(None, None), (None, None), (None, Some(video)), (None, audio)],
+                [
+                    (None, None),
+                    (None, None),
+                    (None, Some(video)),
+                    (None, audio),
+                ],
                 None,
             ),
         )
     }
 
+    fn draw_condition_noise(
+        &self,
+        seed: u64,
+        piece: &ConditionPiece,
+        out: &Tensor,
+    ) -> nn::Result<()> {
+        self.call(
+            "condition_noise",
+            (
+                [(None, None), (None, None), (None, Some(out)), (None, None)],
+                Some(record(&[
+                    ("seed", seed.to_string()),
+                    ("offset", piece.draw_offset.to_string()),
+                ])),
+            ),
+        )
+    }
+
+    /// The refined prompt rows, then each condition's rows after the prompt's capacity in the
+    /// order of the pieces, a visual condition's encoded from its pixels and anchored at its
+    /// draw.
     fn prepare_conditioning(&self, request: &VideoRequest, cond: &Conditioning) -> nn::Result<()> {
-        if !cond.media.is_empty() {
-            return Err(refused(format!(
-                "{} encodes no condition media",
-                self.model.architecture
-            )));
-        }
         let layout = self.rules.layout(request)?;
-        let record = self.record(request, &layout, (0, 0));
+        let facts = self.record(request, &layout, (0, 0));
 
         self.call(
             "condition",
@@ -699,9 +748,42 @@ impl nn::Denoiser for PackageDenoiser {
                     (None, None),
                     (None, None),
                 ],
-                Some(record),
+                Some(facts),
             ),
-        )
+        )?;
+
+        let mut start = layout.text_rows;
+        for piece in &cond.media {
+            if piece.audio_rows > 0 {
+                return Err(refused(format!(
+                    "{} encodes no condition's soundtrack",
+                    self.model.architecture
+                )));
+            }
+            if piece.rows == 0 {
+                continue;
+            }
+            let (Some(pixels), Some(draw)) = (&piece.pixels, &piece.noise) else {
+                return Err(refused(format!(
+                    "condition {:?} states {} visual rows without its pixels and its draw",
+                    piece.role, piece.rows
+                )));
+            };
+            self.call(
+                "condition_media",
+                (
+                    [
+                        (None, None),
+                        (None, Some(&cond.text)),
+                        (Some(pixels), Some(draw)),
+                        (None, None),
+                    ],
+                    Some(record(&[("start", start.to_string())])),
+                ),
+            )?;
+            start += piece.rows;
+        }
+        Ok(())
     }
 
     fn forward(

@@ -49,7 +49,13 @@ impl AudioVaeConfig {
         let counts = |value: &Value| -> Vec<u32> {
             value
                 .as_array()
-                .map(|counts| counts.iter().filter_map(Value::as_u64).map(|c| c as u32).collect())
+                .map(|counts| {
+                    counts
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .map(|c| c as u32)
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         let field = |name: &str| -> Result<&Value> {
@@ -60,7 +66,13 @@ impl AudioVaeConfig {
         let statistics = |name: &str| -> Result<Vec<f32>> {
             Ok(field(name)?
                 .as_array()
-                .map(|values| values.iter().filter_map(Value::as_f64).map(|v| v as f32).collect())
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_f64)
+                        .map(|v| v as f32)
+                        .collect()
+                })
                 .unwrap_or_default())
         };
 
@@ -91,7 +103,10 @@ struct Convolution {
 }
 
 impl Convolution {
-    fn new(weights: &Weights<'_>, (stride, padding, dilation): (usize, usize, usize)) -> Result<Self> {
+    fn new(
+        weights: &Weights<'_>,
+        (stride, padding, dilation): (usize, usize, usize),
+    ) -> Result<Self> {
         Ok(Self {
             weight: weights.at("weight").tensor(Parallel::None)?,
             bias: None,
@@ -280,7 +295,9 @@ impl AudioDecoder {
 
     /// The samples a track of `frames` latent frames decodes to.
     fn samples(&self, frames: usize) -> usize {
-        self.rates.iter().fold(frames, |samples, rate| samples * *rate as usize)
+        self.rates
+            .iter()
+            .fold(frames, |samples, rate| samples * *rate as usize)
     }
 
     /// Decodes a track of `frames` latent frames from `latents` (its denoiser rows, channel-major:
@@ -297,7 +314,9 @@ impl AudioDecoder {
             .broadcast_add(&self.latents_mean)?;
         drop(track);
 
-        let mut current = self.conv_pre.forward(&self.dec_in_proj.forward(&restored)?)?;
+        let mut current = self
+            .conv_pre
+            .forward(&self.dec_in_proj.forward(&restored)?)?;
         drop(restored);
         for stage in &self.stages {
             let upsampled = stage.upsample.forward(&current)?;
