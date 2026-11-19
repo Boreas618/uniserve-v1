@@ -156,8 +156,9 @@ impl fmt::Display for HubAsset {
 /// What the Hub is reached with: the standard Hugging Face environment's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubSettings {
-    /// The cache snapshots are read from and downloaded into: `$HF_HOME/hub`, or
-    /// `~/.cache/huggingface/hub` when `HF_HOME` is unset.
+    /// The cache snapshots are read from and downloaded into, by `huggingface_hub`'s rule:
+    /// `HF_HUB_CACHE`, else `$HF_HOME/hub`, else `huggingface/hub` in `XDG_CACHE_HOME` or in
+    /// `~/.cache`.
     pub cache: PathBuf,
     /// The Hub's address (`HF_ENDPOINT`), for a mirror; `None` reaches the Hub itself.
     pub endpoint: Option<String>,
@@ -170,16 +171,26 @@ pub struct HubSettings {
 }
 
 impl HubSettings {
-    /// The settings the process environment states, read once for the process's [`Hub`]: the
-    /// cache by `hf_hub`'s own rule, and `HF_ENDPOINT`, `HF_TOKEN` and `HF_HUB_OFFLINE` by
-    /// `huggingface_hub`'s, which reads an empty variable as unset.
+    /// The settings the process environment states, read once for the process's [`Hub`]
+    /// ([`HubSettings::from_variables`] over the process's variables).
+    ///
+    /// # Errors
+    ///
+    /// As [`HubSettings::from_variables`].
+    pub fn from_env() -> Result<Self> {
+        Self::from_variables(|name| std::env::var(name).ok())
+    }
+
+    /// The settings the variables `variable` reads state: the cache, `HF_ENDPOINT`, `HF_TOKEN`
+    /// and `HF_HUB_OFFLINE`, by `huggingface_hub`'s rules, which read an empty variable as
+    /// unset, so a deployment's daemon and the Python tools of one environment share a cache.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Invalid`] when `HF_HUB_OFFLINE` holds a value that is neither true
     /// (`1`, `ON`, `YES`, `TRUE`) nor false (`0`, `OFF`, `NO`, `FALSE`), in any case.
-    pub fn from_env() -> Result<Self> {
-        let variable = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    pub fn from_variables(variable: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let variable = |name: &str| variable(name).filter(|value| !value.is_empty());
         let offline = match variable("HF_HUB_OFFLINE")
             .map(|value| value.to_ascii_uppercase())
             .as_deref()
@@ -192,8 +203,16 @@ impl HubSettings {
                 )));
             }
         };
+        let home = variable("HF_HOME").map(PathBuf::from).unwrap_or_else(|| {
+            variable("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| variable("HOME").map(|home| Path::new(&home).join(".cache")))
+                .unwrap_or_else(|| PathBuf::from(".cache"))
+                .join("huggingface")
+        });
+        let cache = variable("HF_HUB_CACHE").map_or_else(|| home.join("hub"), PathBuf::from);
         Ok(Self {
-            cache: Cache::from_env().path().clone(),
+            cache,
             endpoint: variable("HF_ENDPOINT"),
             token: variable("HF_TOKEN"),
             offline,
@@ -451,6 +470,39 @@ mod tests {
     use crate::api::model::assets::hub_stub::{COMMIT, HubStub, seed_snapshot};
 
     const REPO: &str = "org/model";
+
+    /// The cache is `huggingface_hub`'s: `HF_HUB_CACHE` first, then `HF_HOME`'s `hub`, then
+    /// the user's cache directory's `huggingface/hub`; an empty variable is unset.
+    #[test]
+    fn the_cache_follows_the_hugging_face_variables() {
+        let cache = |variables: &[(&str, &str)]| {
+            let variables: std::collections::BTreeMap<String, String> = variables
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            HubSettings::from_variables(|name| variables.get(name).cloned())
+                .unwrap()
+                .cache
+        };
+        let home = [("HOME", "/home/u")];
+        assert_eq!(cache(&home), Path::new("/home/u/.cache/huggingface/hub"));
+        assert_eq!(
+            cache(&[("HOME", "/home/u"), ("XDG_CACHE_HOME", "/x")]),
+            Path::new("/x/huggingface/hub")
+        );
+        assert_eq!(
+            cache(&[("HOME", "/home/u"), ("HF_HOME", "/hf")]),
+            Path::new("/hf/hub")
+        );
+        assert_eq!(
+            cache(&[("HF_HOME", "/hf"), ("HF_HUB_CACHE", "/shared/hub")]),
+            Path::new("/shared/hub")
+        );
+        assert_eq!(
+            cache(&[("HOME", "/home/u"), ("HF_HUB_CACHE", "")]),
+            Path::new("/home/u/.cache/huggingface/hub")
+        );
+    }
 
     #[test]
     fn an_asset_names_a_repository_at_a_revision() {
