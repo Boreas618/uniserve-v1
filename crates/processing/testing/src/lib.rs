@@ -1,5 +1,5 @@
-//! A processing program of the daemon tests' families, served by the processing crate's own
-//! machinery ([`processing::program::Program`]):
+//! The daemon tests' families, served by the processing crate's own machinery
+//! ([`processing::processor::Processor`]):
 //!
 //! - [`CHAT`] (`ChatForCausalLM` in `config.json`): `<think>` reasoning and JSON tool calls,
 //!   its template in `chat_template.jinja`, else in `tokenizer_config.json`, its context length
@@ -11,10 +11,9 @@
 //! - [`VIDEO`] (`TestVideoPipeline` in `modular_model_index.json`): a video family of one rule
 //!   and plain inputs ([`TestProcessor`]).
 //!
-//! The daemon's tests build the crate for wasm32 and load its module as an epoch's processing
-//! program, as they would the release's.
+//! The daemon's tests bind them through the built-in processor ([`FAMILIES`]), as a deployment
+//! binds the release's.
 
-use processing::program::{Families, Program};
 use processing::{
     BasePin, ChatCheckpoint, ChatProfile, ChatTemplate, ConditionInput, Family, ImageBlock,
     ImageFamily, ImageProcessor, InputError, Length, MediaMetadata, ReasoningFormat, RootFile,
@@ -98,16 +97,8 @@ pub const VIDEO: Family = Family {
     serving: Serving::Video(&TestVideo),
 };
 
-/// The families of the tests' program.
-pub struct Tested;
-
-impl Families for Tested {
-    fn families() -> &'static [Family] {
-        &[CHAT, PLAIN, TAGS, VISION, VIDEO]
-    }
-}
-
-scheduling::export_processing!(Program<Tested>);
+/// The tests' families.
+pub const FAMILIES: [Family; 5] = [CHAT, PLAIN, TAGS, VISION, VIDEO];
 
 /// The image side of [`VISION`]: an image is a block of one merged token per 32-pixel square,
 /// spanning the larger side's tokens, as a Qwen-VL processor states a block, which replaces the

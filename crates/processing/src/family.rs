@@ -47,10 +47,9 @@ impl PartialEq for Family {
 
 impl Eq for Family {}
 
-/// The request-processing side of every model family this tree serves: what the tree's processing
-/// program serves (`crate::program::Release`), which the leader daemon loads without linking a
-/// model. The engine executable registers the numerical side of the same families, each of which
-/// holds its value of this list.
+/// The request-processing side of every model family this tree serves: the families the built-in
+/// processor binds (`crate::processor`) on the leader daemon. The engine executable registers the
+/// numerical side of the same families, each of which holds its value of this list.
 pub const FAMILIES: [Family; 4] = [
     crate::qwen::QWEN3,
     crate::qwen::QWEN3_5_MOE,

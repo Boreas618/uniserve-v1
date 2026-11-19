@@ -26,8 +26,8 @@
 //! - `observation`: the deployment's observation store, the `stats` and
 //!   `events` tables queried with SQL, and its writers (`observation::record`);
 //! - `origins`: where the modules each replica runs come from (`uniserve_replica_module`);
-//! - `programs`: the policy package's control and routing programs, which the leader runs in
-//!   the program host, and the KV program it hands the Storage Servers;
+//! - `controllers`: the controllers the deployment's module registers, which the leader calls
+//!   every period and whose returned options it submits as updates;
 //! - `exec`: the daemon executes its next image in place, keeping its process id and
 //!   every connection, record and block;
 //! - `sidecar`: the deployment's registration in Dynamo, whose frontends and planner reach
@@ -35,7 +35,7 @@
 
 pub mod api;
 pub mod config;
-pub(crate) mod directory;
+pub(crate) mod controllers;
 pub mod engine;
 pub mod epoch;
 pub mod exec;
@@ -48,8 +48,6 @@ pub mod observation;
 pub mod observe;
 pub(crate) mod origins;
 pub mod package;
-pub mod profiling;
-pub(crate) mod programs;
 pub(crate) mod sidecar;
 pub mod standby;
 pub(crate) mod status;

@@ -54,22 +54,19 @@ use crate::observation::record::Recorder;
 use crate::observation::{Format, Kind};
 use crate::package::Package;
 use crate::package::revision::{KEPT, Outcome, Record, Revisions};
-use crate::programs::{Current, Output, Programs, States};
+use crate::controllers::{Controllers, Current, Output};
 use crate::status::{self, NodeState};
 use crate::supervision::{Daemon, Starting};
 use crate::updates::change::Applied;
 
-/// The writer a revision records for the package a node started with.
+/// The submitter a revision records for the package a node started with.
 const START: &str = "start";
 
-/// The writer a revision records for a package a command submitted.
+/// The submitter a revision records for a package a command submitted.
 const OPERATOR: &str = "operator";
 
 /// Why a change ended when the command that submitted it ended first.
 const INTERRUPTED: &str = "the command that submitted the change ended before it converged";
-
-/// How often the leader reads what the Storage Servers recorded of the KV program.
-const KV_RECORDS: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What the node serves.
 enum Serving {
@@ -91,8 +88,8 @@ struct Routes {
     /// The daemon's service, which an exec hands over.
     daemon: Arc<Mutex<Option<Daemon>>>,
     stated: Stated,
-    /// The policy package's programs the leader runs.
-    programs: Arc<Programs>,
+    /// The deployment's controllers, which the leader runs.
+    controllers: Arc<Controllers>,
 }
 
 /// A deployment brought up and not yet served: what [`Node::serve`] serves, whether the node's
@@ -602,9 +599,7 @@ impl Node {
         self.set(Serving::Starting);
         status::node(&self.recorder, NodeState::Starting, &name, None);
         let brought = async {
-            // The package's programs are fixed before the rest of the module set, of which the
-            // scheduling program is the engines' policy.
-            let named = self.named(package, lock).await?;
+            let named = lock.unwrap_or_else(|| crate::epoch::modules_of(&package.config));
             Box::pin(self.bring_up(config, stated, revision, join, Some(named))).await
         };
         let brought = Box::pin(brought).await;
@@ -634,64 +629,6 @@ impl Node {
             }
         }
         brought
-    }
-
-    /// The module set `package` names, with its programs fixed at the deployment's Build Server
-    /// on this node ([`crate::programs::fix`]): `lock`, the set a revision's apply fixed, when the
-    /// revision starts again, whose programs keep the revisions it recorded.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the Build Server cannot be started or reached, or a program cannot be fixed.
-    async fn named(
-        &self,
-        package: &Package,
-        lock: Option<crate::epoch::ModuleSet>,
-    ) -> Result<crate::epoch::ModuleSet> {
-        // The deployment comes up with the package's options, so the daemon that serves it
-        // serves with the package's Build Server settings.
-        let fixed = self
-            .fix_programs(package, &package.config.build_config, lock.as_ref())
-            .await?;
-        let named = lock.unwrap_or_else(|| crate::epoch::modules_of(&package.config));
-        Ok(crate::epoch::with_programs(
-            named,
-            &package.config,
-            fixed.programs,
-        ))
-    }
-
-    /// The programs of `package` fixed at the deployment's Build Server on this node, which
-    /// serves with `settings`, the settings of the daemon that serves the node, and is started
-    /// with them when none serves there (`ensure_build_server`); those `lock` records keep their
-    /// revisions. A package of no program needs no Build Server for them.
-    ///
-    /// # Errors
-    ///
-    /// As [`Node::named`].
-    async fn fix_programs(
-        &self,
-        package: &Package,
-        settings: &build_server::command::Settings,
-        lock: Option<&crate::epoch::ModuleSet>,
-    ) -> Result<crate::programs::fix::Fixed> {
-        if package.config.programs.is_empty() {
-            return Ok(crate::programs::fix::Fixed::default());
-        }
-        let runtime =
-            service::RuntimeDirectory::of_user().context("finding the user's runtime directory")?;
-        let deployment = self.deployment.clone();
-        let package = package.clone();
-        let settings = settings.clone();
-        let locked = lock.map(|lock| lock.programs.clone()).unwrap_or_default();
-        tokio::task::spawn_blocking(move || {
-            let socket =
-                crate::engine::control::ensure_build_server(&runtime, &deployment, &settings)?;
-            crate::programs::fix::fix(&socket, &package, &locked)
-                .context("fixing the package's programs")
-        })
-        .await
-        .context("fixing the package's programs did not complete")?
     }
 
     /// The bring-up of [`Node::bring`].
@@ -814,12 +751,12 @@ impl Node {
             leader.updates.trace_to(trace);
         }
         let name = leader.served_model_name().to_string();
-        let programs = Arc::clone(&self).run_programs(&leader);
+        let controllers = Arc::clone(&self).run_controllers();
         // The deployment's registration in Dynamo, when its package states one.
         let sidecar = crate::sidecar::Sidecar::start(
             &config.dynamo_config,
             Arc::clone(&leader),
-            Arc::clone(&programs),
+            Arc::clone(&controllers),
         );
         let daemon = Arc::new(Mutex::new(daemon));
         status::watch(&leader, &token);
@@ -843,7 +780,7 @@ impl Node {
             jobs: Arc::clone(&jobs),
             daemon: Arc::clone(&daemon),
             stated,
-            programs: Arc::clone(&programs),
+            controllers: Arc::clone(&controllers),
         })));
         {
             let mut ready = service::lock(&self.ready);
@@ -885,12 +822,11 @@ impl Node {
         }
         jobs.wait().await;
         let ended = finish(&leader, daemon).await;
-        // Dynamo reaches the deployment's workers no more, and the programs end with their
-        // states saved, which the next start's instances restore.
+        // Dynamo reaches the deployment's workers no more, and the controllers end.
         if let Some(sidecar) = sidecar {
             sidecar.stop().await;
         }
-        programs.stop().await;
+        controllers.stop().await;
         match &ended {
             Ok(()) => status::node(&self.recorder, NodeState::Idle, &name, None),
             Err(error) => status::node(
@@ -906,10 +842,10 @@ impl Node {
         ended
     }
 
-    /// Changes the serving deployment to `package`, which `writer` wrote, as one change: the
-    /// next revision, executed by its effects and made current once the deployment converged to
-    /// it (module documentation). `expected` is the revision the writer read the deployment at
-    /// (`If-Match`): a change since refuses this one. `force` applies a target a rollback marked
+    /// Changes the serving deployment to `package`, which `submitter` submitted, as one change:
+    /// the next revision, executed by its effects and made current once the deployment converged
+    /// to it (module documentation). `expected` is the revision the submitter read the deployment
+    /// at (`If-Match`): a change since refuses this one. `force` applies a target a rollback marked
     /// unavailable.
     ///
     /// Changes converge one after another: one that arrives while another converges waits for
@@ -920,7 +856,7 @@ impl Node {
     async fn apply(
         &self,
         package: Package,
-        writer: &str,
+        submitter: &str,
         expected: Option<u64>,
         force: bool,
         submission: Option<&Submission>,
@@ -946,47 +882,34 @@ impl Node {
             .map(|number| self.revisions.load(number))
             .transpose()
             .map_err(Refused::state)?;
-        // The current package again changes nothing unless a kernel or program `latest` now
-        // resolves to another revision: every write resolves it anew, and an exec never does.
-        // An engine or processing revision it leaves unset stays the serving epoch's.
+        // The current package again changes nothing unless the serving engines run another
+        // build than this daemon's image, or the policy resolves to another revision.
         let image = submission.and_then(Submission::other_image).cloned();
         if let Some(stored) = &stored
             && stored.package.same(&package)
             && image.is_none()
         {
-            // A program installed at the Build Server may have a later revision too.
-            let fixed = self
-                .fix_programs(&package, &routes.leader.build_settings(), None)
+            let reselects = routes
+                .leader
+                .reselects(&package.config)
                 .await
-                .map_err(|error| Refused::new(StatusCode::CONFLICT, format!("{error:#}")))?;
-            let locked = stored.lock.as_ref().map(|lock| &lock.programs);
-            let reselects = locked != Some(&fixed.programs)
-                || routes
-                    .leader
-                    .reselects(&package.config, fixed.programs)
-                    .await
-                    .map_err(|error| {
-                        Refused::new(
-                            super::admin::update_status(&error),
-                            format!("{:#}", anyhow::Error::from(error)),
-                        )
-                    })?;
+                .map_err(|error| {
+                    Refused::new(
+                        super::admin::update_status(&error),
+                        format!("{:#}", anyhow::Error::from(error)),
+                    )
+                })?;
             if !reselects {
                 return Ok(stored.record.clone());
             }
         }
         let previous = stored.as_ref().map(|stored| &stored.package);
-        // The revision records what the change does to the deployment as it runs: stating the
-        // engine or processing revision the serving epoch runs, or no longer stating it, changes
-        // nothing (`Epochs::changes`).
-        let changes = routes
-            .leader
-            .updates
-            .epochs()
-            .changes(previous.map(|previous| &previous.config), &package.config);
+        // The revision records what the change does to the deployment.
+        let changes =
+            proto::reload::changes(previous.map(|previous| &previous.config), &package.config);
         let number = self
             .revisions
-            .begin(&package, writer, previous, &changes, image.is_some())
+            .begin(&package, submitter, previous, &changes, image.is_some())
             .map_err(Refused::state)?;
         Box::pin(self.converge(&routes, number, package, force, submission, image)).await
     }
@@ -1032,26 +955,10 @@ impl Node {
         } else {
             Ok(())
         };
-        // The package's programs are fixed first: the scheduling program among them is the
-        // engines' policy, and the others' instances are replaced once the change converged.
-        // They are fixed at the Build Server the daemon serves with. A package of other Build
-        // Server settings executes the daemon again, whose next image fixes them at the server
-        // of those settings once it took the deployment over.
-        let serving_build = leader.build_settings();
-        let fixed = match configured {
-            Ok(()) if package.config.build_config != serving_build => {
-                Ok(crate::programs::fix::Fixed::default())
-            }
-            Ok(()) => self
-                .fix_programs(&package, &serving_build, None)
-                .await
-                .map_err(|error| crate::leader::UpdateError::Refused(format!("{error:#}"))),
-            Err(error) => Err(crate::leader::UpdateError::Refused(format!("{error:#}"))),
-        };
-        let applied = match &fixed {
+        let applied = match configured {
             // The slow path: the image the change names takes the daemon's options of the target
             // first and converges the rest.
-            Ok(_) if image.is_some() || storage_execs => {
+            Ok(()) if image.is_some() || storage_execs => {
                 let mut next = service::lock(&leader.replicas()[0].config).clone();
                 proto::reload::Reload::take(
                     &mut next,
@@ -1062,18 +969,17 @@ impl Node {
                     config: Box::new(next),
                 })
             }
-            Ok(fixed) => {
+            Ok(()) => {
                 Box::pin(leader.apply(
                     package.config.clone(),
                     package.stated.clone(),
                     force,
                     id,
                     number,
-                    fixed.programs.clone(),
                 ))
                 .await
             }
-            Err(error) => Err(crate::leader::UpdateError::Refused(error.to_string())),
+            Err(error) => Err(crate::leader::UpdateError::Refused(format!("{error:#}"))),
         };
         let held = submission.map(|submission| submission.held.clone());
         let ended = match applied {
@@ -1178,20 +1084,25 @@ impl Node {
         let seconds = began.elapsed().as_secs_f64();
         let recorded = match &ended {
             Ok(()) => {
-                let fixed = fixed.unwrap_or_default();
-                if let Some(mut modules) = leader.modules() {
-                    // A change of the leader's programs alone moves no engine.
-                    modules.programs = fixed.programs.clone();
+                if let Some(modules) = leader.modules() {
                     self.revisions
                         .lock(number, &modules)
                         .map_err(Refused::state)?;
                 }
-                routes.programs.set_current(Current {
-                    revision: number,
-                    package: package.clone(),
-                });
-                routes.programs.replace(&fixed.loaded).await;
-                Self::run_kv(leader, &fixed.loaded).await;
+                // A change of the module may register other processors: new requests take them.
+                let previous = routes.controllers.current();
+                if previous.package.config.package != package.config.package
+                    && let Err(error) = leader.reprocess(&package.config, &package.stated).await
+                {
+                    warn!("the deployment's processors are not reloaded: {error:#}");
+                }
+                routes
+                    .controllers
+                    .replace(Current {
+                        revision: number,
+                        package: package.clone(),
+                    })
+                    .await;
                 self.observe_modules(leader, number).await;
                 self.revisions.converged(number, seconds, KEPT)
             }
@@ -1233,14 +1144,12 @@ impl Node {
         let current = self.revisions.current().map_err(Refused::state)?;
         if let Some(current) = current {
             let stored = self.revisions.load(current).map_err(Refused::state)?;
-            let programs = stored.lock.map(|lock| lock.programs).unwrap_or_default();
             let restored = Box::pin(routes.leader.apply(
                 stored.package.config,
                 stored.package.stated,
                 true,
                 number,
                 current,
-                programs,
             ))
             .await;
             if let Err(error) = restored {
@@ -1507,137 +1416,51 @@ impl Node {
         .context("starting the deployment's Build Server did not complete")?
     }
 
-    /// The programs of the revision that serves, which start in the background
-    /// ([`Node::start_programs`]) so the deployment serves at once, and the task that writes
-    /// their outputs through [`Node::apply`].
-    fn run_programs(self: Arc<Self>, leader: &Arc<Leader>) -> Arc<Programs> {
+    /// The controllers of the revision that serves, which start in the background
+    /// ([`Controllers::replace`]) so the deployment serves at once, and the task that submits
+    /// their options through [`Node::apply`].
+    fn run_controllers(self: Arc<Self>) -> Arc<Controllers> {
         let (outputs, written) = tokio::sync::mpsc::unbounded_channel();
-        let states = States::new(self.revisions.program_state());
         let stored = self.revisions.current().and_then(|current| {
             current
                 .map(|number| self.revisions.load(number))
                 .transpose()
         });
-        let (current, lock) = match stored {
-            Ok(Some(stored)) => {
-                let current = Current {
-                    revision: stored.record.revision,
-                    package: stored.package,
-                };
-                (current, stored.lock)
-            }
+        let current = match stored {
+            Ok(Some(stored)) => Current {
+                revision: stored.record.revision,
+                package: stored.package,
+            },
             Ok(None) | Err(_) => {
                 if let Err(error) = &stored {
-                    warn!("the current revision does not read, so no program runs: {error:#}");
+                    warn!("the current revision does not read, so no controller runs: {error:#}");
                 }
                 let package = Package::of(&self.deployment, crate::config::Config::default())
                     .unwrap_or_else(|_| unreachable!("the default configuration prints"));
-                let current = Current {
+                Current {
                     revision: 0,
                     package,
-                };
-                (current, None)
-            }
-        };
-        let package = current.package.clone();
-        // A control program steps on a blocking thread, which waits here while the engines
-        // measure what a kernel generation would take of their devices.
-        let measuring = Arc::clone(leader);
-        let measure: crate::programs::Measure = Arc::new(move |target| {
-            let rooms = tokio::runtime::Handle::current()
-                .block_on(measuring.rooms(target))
-                .map_err(|error| format!("{:#}", anyhow::Error::from(error)))?;
-            Ok(rooms
-                .into_iter()
-                .map(|room| program::Room {
-                    gpu: room.gpu.iter().map(|byte| format!("{byte:02x}")).collect(),
-                    extra_bytes: room.extra,
-                    room_bytes: room.room,
-                    kv_pages: room.kv_units,
-                })
-                .collect())
-        });
-        let programs = Arc::new(Programs::new(
-            self.recorder.store().clone(),
-            states,
-            current,
-            outputs,
-            Arc::clone(leader.router()),
-            measure,
-            Arc::clone(leader.updates.epochs()),
-        ));
-        tokio::spawn(Arc::clone(&self).start_programs(
-            Arc::clone(leader),
-            Arc::clone(&programs),
-            package,
-            lock,
-        ));
-        tokio::spawn(Self::read_kv(Arc::clone(leader), Arc::clone(&programs)));
-        tokio::spawn(self.write_outputs(written));
-        programs
-    }
-
-    /// Starts `package`'s programs with the revisions `lock` recorded: the control and routing
-    /// programs here, the KV program at the Storage Servers; then states the replicas' modules.
-    /// It holds the turn of a change, so a change that arrives meanwhile replaces the programs
-    /// after they started. A program that cannot be fixed or started is recorded, and the
-    /// deployment serves without it.
-    async fn start_programs(
-        self: Arc<Self>,
-        leader: Arc<Leader>,
-        programs: Arc<Programs>,
-        package: Package,
-        lock: Option<crate::epoch::ModuleSet>,
-    ) {
-        let _turn = self.applying.lock().await;
-        // A deployment that came down meanwhile starts no program.
-        if programs.ended().is_cancelled() {
-            return;
-        }
-        // The programs run at the Build Server the daemon serves with, which after an exec is the
-        // next image's own, whatever the current revision's package states.
-        let fixed = match self
-            .fix_programs(&package, &leader.build_settings(), lock.as_ref())
-            .await
-        {
-            Ok(fixed) => fixed,
-            Err(error) => {
-                warn!("the deployment's programs do not run: {error:#}");
-                crate::programs::fix::Fixed::default()
-            }
-        };
-        programs.replace(&fixed.loaded).await;
-        Self::run_kv(&leader, &fixed.loaded).await;
-        self.observe_modules(&leader, programs.current().revision)
-            .await;
-    }
-
-    /// Has every node's Storage Server run the KV program among `loaded`, or none; a failure is
-    /// logged, the deployment serves on with the servers' default rules.
-    async fn run_kv(leader: &Leader, loaded: &[crate::programs::Loaded]) {
-        if let Err(error) = leader.set_kv_program(Programs::kv(loaded)).await {
-            warn!("the Storage Servers do not run the KV program: {error:#}");
-        }
-    }
-
-    /// Reads what the Storage Servers recorded of the KV program into the observation store,
-    /// every [`KV_RECORDS`], until the programs end.
-    async fn read_kv(leader: Arc<Leader>, programs: Arc<Programs>) {
-        let ended = programs.ended();
-        loop {
-            tokio::select! {
-                () = ended.cancelled() => return,
-                () = tokio::time::sleep(KV_RECORDS) => {}
-            }
-            match leader.kv_records().await {
-                Ok(records) => {
-                    for (host, record) in records {
-                        programs.record(&host, record);
-                    }
                 }
-                Err(error) => warn!("reading the KV program's records failed: {error:#}"),
             }
-        }
+        };
+        let controllers = Arc::new(Controllers::new(
+            self.recorder.store().clone(),
+            Current {
+                revision: current.revision,
+                package: current.package.clone(),
+            },
+            outputs,
+        ));
+        tokio::spawn(Arc::clone(&self).start_controllers(Arc::clone(&controllers), current));
+        tokio::spawn(self.write_outputs(written));
+        controllers
+    }
+
+    /// Starts the controllers `current`'s module registers. It holds the turn of a change, so a
+    /// change that arrives meanwhile replaces them after they started.
+    async fn start_controllers(self: Arc<Self>, controllers: Arc<Controllers>, current: Current) {
+        let _turn = self.applying.lock().await;
+        controllers.replace(current).await;
     }
 
     /// States the modules each replica of `leader` runs at revision `revision`, with where they
@@ -1670,10 +1493,11 @@ impl Node {
         }
     }
 
-    /// Writes the control programs' outputs, each as a change [`Node::apply`] makes with the
-    /// program as its writer, until no program writes any more. An output is merged option by
-    /// option into the revision that serves when it is applied ([`crate::programs::merge`]), and
-    /// refused without a revision when it does not validate; the program learns either way.
+    /// Submits the controllers' options, each as a change [`Node::apply`] makes with the
+    /// controller as its submitter, until no controller runs any more. An output is merged option
+    /// by option into the revision that serves when it is applied
+    /// ([`crate::controllers::merge`]), and refused without a revision when it does not validate
+    /// as a start would; the controller learns either way.
     async fn write_outputs(
         self: Arc<Self>,
         mut written: tokio::sync::mpsc::UnboundedReceiver<Output>,
@@ -1700,26 +1524,20 @@ impl Node {
                 .map_err(|error| format!("{error:#}"))?
                 .ok_or("the deployment has no revision to change")?;
             let merged =
-                crate::programs::merge(&output.input, &output.output, &stored.package.config)
+                crate::controllers::merge(&output.input, &output.output, &stored.package.config)
                     .map_err(|error| format!("the output does not merge: {error:#}"))?;
-            let current_state = Current {
-                revision: stored.record.revision,
-                package: stored.package.clone(),
-            };
-            let json = serde_json::to_value(&merged)
-                .map_err(|error| format!("the output has no JSON form: {error}"))?;
-            // Refused by the validation a start runs, the output writes no revision.
-            let epochs = self
-                .routes()
-                .map(|routes| Arc::clone(routes.leader.updates.epochs()))
-                .unwrap_or_default();
-            crate::programs::validate(&current_state, &epochs, &program::Config(json), None)?;
             let package = stored
                 .package
                 .with_config(merged)
                 .map_err(|error| format!("{error:#}"))?;
+            // Refused by the validation a start runs, the output writes no revision.
+            package
+                .config
+                .validate(&package.stated)
+                .and_then(|()| package.config.engine_config().map(drop))
+                .map_err(|error| format!("{error:#}"))?;
             match self
-                .apply(package, &output.writer, current, false, None)
+                .apply(package, &output.submitter, current, false, None)
                 .await
             {
                 Ok(record) => return Ok(record.revision),
@@ -1730,8 +1548,8 @@ impl Node {
     }
 
     /// Records how revision `number`'s change ended as a `revision` event of the observation
-    /// store: its writer as a label, and its record's fields (the changed options, their effect,
-    /// its result, reason and duration), so a program reads whether its write held.
+    /// store: its submitter as a label, and its record's fields (the changed options, their
+    /// effect, its result, reason and duration).
     fn observe_revision(&self, number: u64) {
         let record = match self.revisions.record(number) {
             Ok(record) => record,
@@ -1747,7 +1565,11 @@ impl Node {
             Ok(serde_json::Value::Object(fields)) => fields,
             _ => serde_json::Map::new(),
         };
-        let labels = [(crate::observation::WRITER.to_owned(), record.writer.clone())].into();
+        let labels = [(
+            crate::observation::SUBMITTER.to_owned(),
+            record.submitter.clone(),
+        )]
+        .into();
         self.recorder
             .store()
             .append(Kind::Revision, labels, fields, number);

@@ -72,139 +72,39 @@ Every package a deployment converged to is a revision, numbered upward and kept 
     41/  source/  lock.toml  revision.toml
     42/  source/  lock.toml  revision.toml
   current -> revisions/42
-  program-state/
 ```
 
-`source/` holds the root package's own files (`Cargo.toml` with its options, `Cargo.lock`, `src/`, the directories of its program crates), build products and nested repositories left out. `lock.toml` holds the module revisions the apply fixed at the Build Server, the programs' included, so a revision named `latest` is resolved once, when it is applied, and never again on a restart. `revision.toml` records the change: when it began (`time`); who submitted it (`writer`: `start` for the package a node started with, `operator` for a run of the command while the deployment serves, or the name of the controller whose returned options it is); where the package was read from (`source`: its `address`, its `directory`, the git `commit` it resolved to or the commit of the repository it lies in, and the `digest` of what its module is built from); the checkpoint's revision (`checkpoint`: the commit of the Hugging Face snapshot `model` resolves to); the version of `uniserve` that converged it with the digest of its executable (`uniserve`); each option it changed with its effect and its value before and after (`changes`); its heaviest effect (`effect`, `daemon` for a change that runs another `uniserve` executable, whatever options it changes); how it ended (`result`: `converging`, `converged`, `rolled_back` or `abandoned`); why it did not converge (`reason`); and how long it took (`seconds`). A change writes its revision's directory and syncs it before it executes, and replaces `current` with a link to it in one rename once the deployment converged; a change that did not converge records why and leaves `current` where it was. A revision a leader left converging when it ended is recorded `abandoned` when the deployment starts again. The newest 64 revisions are kept beside `current` and the one that converges. To undo a change that converged, run the command on the package of the revision before it (its `source/`, or its address at its commit).
+`source/` holds the root package's own files (`Cargo.toml` with its options, `Cargo.lock`, `src/`), build products and nested repositories left out. `lock.toml` holds the module revisions the apply fixed, so a revision named `latest` is resolved once, when it is applied, and never again on a restart. `revision.toml` records the change: when it began (`time`); who submitted it (`submitter`: `start` for the package a node started with, `operator` for a run of the command while the deployment serves, the name of the controller whose returned options it is ([Controllers](#controllers)), or `dynamo` for a decision of Dynamo's planner); where the package was read from (`source`: its `address`, its `directory`, the git `commit` it resolved to or the commit of the repository it lies in, and the `digest` of what its module is built from); the checkpoint's revision (`checkpoint`: the commit of the Hugging Face snapshot `model` resolves to); the version of `uniserve` that converged it with the digest of its executable (`uniserve`); each option it changed with its effect and its value before and after (`changes`); its heaviest effect (`effect`, `daemon` for a change that runs another `uniserve` executable, whatever options it changes); how it ended (`result`: `converging`, `converged`, `rolled_back` or `abandoned`); why it did not converge (`reason`); and how long it took (`seconds`). A change writes its revision's directory and syncs it before it executes, and replaces `current` with a link to it in one rename once the deployment converged; a change that did not converge records why and leaves `current` where it was. A revision a leader left converging when it ended is recorded `abandoned` when the deployment starts again. The newest 64 revisions are kept beside `current` and the one that converges. To undo a change that converged, run the command on the package of the revision before it (its `source/`, or its address at its commit).
 
 A node started with the package its current revision holds starts that revision with the modules its `lock.toml` fixed. A node started with another package starts it as a change of the current revision: it becomes current once the deployment serves, and the current revision starts instead when it does not come up.
 
-### Programs
+### Controllers
 
-The package's programs are listed by name in `[programs.<name>]` tables, and their crates live in `programs/`:
+A controller is a package that proposes the deployment's next options: an implementation of `uniserve::controller::Controller` (`period`, `tune`) that a package registers under its name with `uniserve::register::controller`, from the `main` of the deployment's root package. The leader's daemon builds the deployment's module, as the engines do, loads it into an instance of its own, and calls every registered controller: every `period` it calls `tune` with the options that serve (`uniserve::options::Options`: `model`, `max_model_len`, `max_num_batched_tokens`, `max_running_requests`, `chunked_prefill_size`, `tensor_parallel_size`, `data_parallel_size`, an unset count reading `0` and an unset chunk the step's whole token budget), and the controller reads the deployment's time series through `uniserve::stats::stats(name)` (the observation store's `stats` table by metric name: `.window(span).p99()`, `.p50()`, `.rate()`; a window of no observation is not a number). What `tune` returns, unless it is `None` or the same options, is the next package: the daemon submits it as an update whose revision names the controller as its `submitter`, on trial as any update and with the effects its options declare ([Effects](#effects)). The options it changed take its values and every other option keeps the value of the revision that serves when the update is applied, so submitters that change different options do not undo one another; options a start would refuse write no revision. A controller's calls do not overlap: its next call waits for its update to end and reads what it did. A controller's fields are its soft state: a change of the deployment's module starts its controllers anew, and a controller whose instance traps is loaded again at its next period.
 
-```toml
-[programs.chunk]
-source = "programs/chunk"
-period = "10s"
-args = { tpot = "50ms", ttft = "1s", low = 512, high = 8192, cooldown = "1h" }
-
-[programs.arrival]
-source = "uniserve:arrival"
-args = { order = "priority" }
+```rust
+// The deployment's main: halve the chunk while p99 TPOT misses 50 ms, double it while p99 TTFT
+// misses 1 s, within [512, 8192].
+fn main() {
+    chunk::register(chunk::Bounds {
+        tpot: std::time::Duration::from_millis(50),
+        ttft: std::time::Duration::from_secs(1),
+        low: 512,
+        high: 8192,
+    });
+}
 ```
 
-| Key | Meaning |
-| --- | --- |
-| `source` | Where the program's module comes from: `programs/<dir>`, the crate in the package's `programs/<dir>`, which the deployment's Build Server compiles to a wasm32 module (installed there as the program package `programs.<dir>`, a new revision whenever its files change), or `uniserve:<package>`, a program package installed at the Build Server, at its latest revision when the package is applied |
-| `period` | How often the program's host steps it: a control program on the leader daemon, and a KV program's tiering hook on the leader node's Storage Server, which a control or KV program states. A routing program's state is saved this often (every minute unless stated) |
-| `args` | The table the program's `new` receives as its `Args` |
+The tree's controller packages, each a library crate under `packages/` a deployment depends on:
 
-A program's name is one plain name (letters, digits, `-`, `_`, `.`), which names the revisions it writes and its saved state. Its kind is not stated: the module states it (the program SDK writes it from the program's `Input` type), so the same table runs a control program, a routing program, a scheduling program or a KV program. A package runs any number of control programs and at most one scheduling, one routing and one KV program; one that lists more, or a control or KV program without a `period`, is refused when it is applied. A package that lists no scheduling program runs `uniserve:arrival`. The program packages and module digests an apply fixed are recorded in the revision's `lock.toml` with the rest of the module set, so a restart runs the same programs and resolves `uniserve:` sources only when a package is applied.
-
-Each program runs in an instance of its own of the program host (wasmtime, no WASI, a fuel budget per call), where its kind says:
-
-- A **control program** runs on the leader daemon and is stepped every `period`. Its input is `State`: the program's name in the package (`state.name`, the writer of its revisions), the instant, the current revision's whole configuration (every option, as JSON of the configuration's types), and lazy views of the observation store's `stats` and `events` (`state.stats["uniserve_tpot_seconds"].window(secs(10)).p99()`; `.by("replica").p99()` for one value per value of a label, as PromQL's `by`, and `.values("descriptor")` for the values a label takes; `state.events["revision"].writer(&state.name).last()`); `state.validate(&config)` reports the heaviest effect of a configuration and whether serving would stop, or why it is refused, without applying it, and `state.rolled_back(span)` whether the program's latest revision was rolled back within `span`. Its output, a new configuration or none, is applied as a revision whose writer is the program's name: the options it changed of the configuration it read take its values, and every other option keeps the value of the revision that serves when the change is applied, so writers that change different options do not undo one another. An output the validation of a start refuses writes no revision. A program's calls do not overlap: its next step reads what its last output's change did.
-- The **routing program** runs on the leader's request path and is stepped for every request, with the request and the replicas (each engine's schedulers, with their roles and requests in flight); it chooses the replica that computes the prompt and the one that decodes it. A route of an index outside the replicas or of a replica of the wrong role is refused, and the request goes to the replica with the fewest requests in flight, equally loaded replicas taking requests in turn, as every request does while no routing program runs.
-- The **scheduling program** is every scheduler's scheduling policy in the engines, its `args` the policy's arguments; a change of its module or arguments is a generation of the engines.
-- The **KV program** runs in every node's Storage Server: its handoff hook where a handoff's decode side is, its tiering hook every `period` on the leader node's Storage Server.
-
-A program that panics, runs past its fuel or breaks the call convention is ended: its host calls it no more, what it wrote stays, and the default rules decide in its place until a change gives it another entry or module. Its log (the `log` crate's records), its failures and its refused outputs are `log` events of the observation store with the program's name as their `writer`, and the outcome of each of its writes is its revision's `revision` event. A program's own fields are its state: its host saves it in the deployment's `program-state/`, as `<name>.state` with the arguments it ran with, after every periodic step (a routing program every `period`, and every program when it ends), and a new instance of the program with the same arguments restores it when it decodes as the program's type, after a restart of the leader and after a change of its module; a program of other arguments is created from them. A change keeps the instance of every program whose source, arguments and module are unchanged, and replaces the others between two of their calls.
-
-#### The release's programs
-
-UniServe releases these programs as program packages (`crates/scheduling/policies/<name>`), which a Build Server started with a `source` tree installs, or `uniserve build-server install --deployment NAME crates/scheduling/policies/<name>` installs; a package names one as `uniserve:<name>`. Every control program among them outputs a change only when `state.validate` accepts it and reports that serving goes on, holds back for its `pause` after a change of its own was rolled back, and keeps in its state (`program-state/<name>.state`) everything it needs across restarts. Durations are written as text (`"10s"`, `"15m"`, `"1h"`).
-
-```toml
-[programs.chunk]
-source = "uniserve:chunk"
-period = "10s"
-args = { tpot = "50ms", ttft = "1s", low = 512, high = 8192 }
-
-[programs.expert-order]
-source = "uniserve:expert-order"
-period = "10m"
-args = { ranks = 4 }
-```
-
-| Program | Kind | Reads | Writes |
-| --- | --- | --- | --- |
-| `arrival` | scheduling | its scheduler's queue | the batch (the default scheduling program) |
-| `chunk` | control | `uniserve_ttft_seconds` and `uniserve_tpot_seconds` p99 by `replica` | `scheduler_config.chunked_prefill_size` |
-| `expert-order` | control | `uniserve_expert_tokens_total` by `layer` and `expert` | `moe_config.expert_order` |
-| `layout` | control | `uniserve_scheduler_running_requests` mean, `uniserve_generation_tokens_total` rate | the options of the named layouts (`worker_groups`, ...) |
-| `role` | control (planning) | `uniserve_ttft_seconds` and `uniserve_tpot_seconds` p99, `uniserve_scheduler_running_requests` by `replica` | `replicas.<id>.role` |
-| `ttft` | routing | each request and the replicas' roles, queued prefill tokens, remaining batch time, running requests, reservable pages and prefix hits | the request's prefill and decode replicas |
-
-**`chunk`** trades time to first token against time per output token through the prefill chunk. Every period it reads each replica's p99 TTFT and TPOT over the last `window`: while any replica's TPOT is over `tpot` it halves the chunk, down to `low`; while no replica's TPOT is and any replica's TTFT is over `ttft` it doubles it, up to `high`; otherwise it changes nothing. An unset chunk is the step's whole token budget, read as `max_num_batched_tokens` when that is stated and as `high` otherwise. The chunk takes effect at each scheduler's next step.
-
-| Argument | Default | Meaning |
+| Package | Reads | Returns |
 | --- | --- | --- |
-| `tpot` | Required | The p99 time per output token target |
-| `ttft` | Required | The p99 time to first token target |
-| `low` | Required | The smallest chunk, in tokens |
-| `high` | Required | The largest chunk, in tokens |
-| `window` | `"10s"` | The span the p99s are read over |
-| `pause` | `"1h"` | How long a rolled-back change holds the program back |
+| `chunk` | `uniserve_tpot_seconds` and `uniserve_ttft_seconds` p99 over 10 s, every 10 s | `chunked_prefill_size`: halved while TPOT is over `tpot`, down to `low`; doubled while TTFT is over `ttft` and TPOT is not, up to `high` and the step's token budget |
+| `layout` | `uniserve_scheduler_running_requests` median over `window`, `uniserve_generation_tokens_total` rate over a minute, every minute | `tensor_parallel_size` and `data_parallel_size` of the listed layout whose average throughput at the running requests' range (`running` bounds it) exceeds the serving one's by more than `margin` once both averaged `samples` values; options of no listed layout stay the operator's |
 
-**`expert-order`** balances each routed layer's expert ranks. A layer's slots divide among its `ranks` expert ranks in equal contiguous blocks, and `moe_config.expert_order` names the logical expert in each slot (a layer it does not name holds the checkpoint's order). Every period the program reads the tokens each layer's experts took over the last `window`; a layer whose busiest rank took more than `imbalance` times the ranks' mean gets the order that gives the experts, heaviest first, to the rank with the fewest tokens that has a slot left, each expert that stays on its rank keeping its slot, and the order is written when it lowers the layer's busiest rank. The order takes effect at one computation boundary (`order`), the epoch, graphs and requests staying.
+### Processors
 
-| Argument | Default | Meaning |
-| --- | --- | --- |
-| `ranks` | Required | The expert ranks each layer's slots divide among |
-| `window` | `"10m"` | The span the tokens are counted over |
-| `imbalance` | `1.1` | The multiple of the ranks' mean a layer's busiest rank may take before the layer is reordered |
-| `pause` | `"1h"` | How long a rolled-back change holds the program back |
-
-**`layout`** chooses the parallel layout by concurrency among the layouts its arguments name. The layout that serves is the first whose every option the configuration states at its value. Every period the program reads the mean running requests over the last `window` and the output token rate over the last `rate`; once a layout served a whole `window`, the rate is averaged into its record for the range of running requests (`bounds`) the mean falls in, and these records are its state. When another layout's record in the current range averages at least `samples` values and exceeds the serving layout's by more than `margin`, the program writes that layout's options; a layout change takes effect as an epoch. A configuration that is none of the named layouts is left as it is.
-
-```toml
-[programs.layout]
-source = "uniserve:layout"
-period = "1m"
-
-[programs.layout.args]
-bounds = [32]
-
-[programs.layout.args.layouts.tp8]
-worker_groups = [{ id = "model", ranks = ["cuda:0-7"], blocks = { model = { tensor_parallel_size = 8 } } }]
-
-[programs.layout.args.layouts.tp4x2]
-worker_groups = [
-    { id = "a", ranks = ["cuda:0-3"], blocks = { model = { tensor_parallel_size = 4 } } },
-    { id = "b", ranks = ["cuda:4-7"], blocks = { model = { tensor_parallel_size = 4 } } },
-]
-```
-
-| Argument | Default | Meaning |
-| --- | --- | --- |
-| `layouts` | Required | The layouts, by name: each the options that make it, by their paths, at their values |
-| `bounds` | Required | The ascending bounds of the ranges of running requests (`[32]`: below 32, and 32 or more) |
-| `window` | `"15m"` | The span the running requests are averaged over, and that a layout serves before its throughput counts |
-| `rate` | `"1m"` | The span the throughput is measured over |
-| `margin` | `0.05` | How much higher, as a fraction of the serving layout's, another layout's record must be |
-| `samples` | `3` | The values a record averages before it is compared |
-| `weight` | `0.2` | The weight of each new throughput in a record's moving average |
-| `pause` | `"1h"` | How long a rolled-back change holds the program back |
-
-**`role`** plans the replicas' roles in place. Every period it reads the deployment's p99 TTFT and TPOT over the last `window`: when TTFT is over `ttft` while TPOT is below `(1 - room)` times `tpot`, the decode replica with the fewest running requests becomes a prefill replica; when TPOT is over `tpot` while TTFT is below `(1 - room)` times `ttft`, the prefill replica with the fewest running requests becomes a decode replica. Each role keeps at least `keep` replicas, mixed replicas never change, and a change waits `interval` after the program's last one. A replica is built mixed, so the change takes effect at its next step: it finishes the requests of its former role and admits those of its new one, its process, weights and KV staying.
-
-| Argument | Default | Meaning |
-| --- | --- | --- |
-| `ttft` | Required | The p99 time to first token target |
-| `tpot` | Required | The p99 time per output token target |
-| `room` | `0.2` | The fraction below its target the other side's p99 must be for it to give a replica |
-| `window` | `"1m"` | The span the p99s and running requests are read over |
-| `interval` | `"5m"` | The least time between two changes of the program's own |
-| `keep` | `1` | The replicas each role keeps at least |
-| `pause` | `"1h"` | How long a rolled-back change holds the program back |
-
-**`ttft`** routes each request to the prefill replica predicted to give its first token soonest: the replica's running batch completes (`remaining`), then its queued prefill tokens and the prompt's tokens it does not hold (its longest prefix hit on any tier) are computed at `rate` tokens per second; ties go to fewer running requests, then to the first replica. A replica that also decodes decodes what it computed; otherwise the decode replica is the one with the fewest running requests among those that can reserve the prompt's pages (`page` tokens each), which a push of its KV needs, or among every decode replica when none can. A deployment without a replica of a role gets a route the leader refuses and replaces by its own rule, and the program logs why.
-
-| Argument | Default | Meaning |
-| --- | --- | --- |
-| `rate` | Required | A replica's prefill throughput, in tokens per second |
-| `page` | Required | The tokens of a KV page |
+A chat request is rendered into a prompt and its response parsed into reasoning, content and tool calls by the processor of the checkpoint's architecture (the first of `architectures` in its `config.json`). The base's built-in processor serves every architecture the base serves natively: the model families of `crates/processing` bind to the checkpoint's files (its tokenizer, its chat template, its generation defaults), render with its template and parse with the reasoning and tool-call formats the family names; a video family's request rules are its own. A package covers it for an architecture by registering an implementation of `uniserve::handler::Processor` (`render`, `parse`) at that architecture with `uniserve::register::processor`: the daemon then renders every chat request of the architecture with `render` (the conversation as JSON: `messages`, `tools`, `chat_template_kwargs`, `reasoning_effort`) and tokenizes the text it returns, and while the response streams it calls `parse` with the text generated so far and whether generation ended, and sends what the returned message (`content`, `reasoning_content`, `tool_calls`) gained since the previous call. A parse that takes back what it returned before fails the response. The model's facts (its end-of-sequence tokens, its context length, its sampling defaults) stay the checkpoint's as its family states them. A change of the deployment's module that registers another processor processes the requests that arrive after it converged with the new one; the requests in flight keep the one they arrived with.
 
 ### Effects
 
@@ -214,12 +114,12 @@ Every option declares how a change of it takes effect, and a change takes the le
 | --- | --- |
 | `step` | Each scheduler reads the new value at its next step, and every main process of the epoch the values it reads beside its batches at the next turn of its control loop (`proto::config::Tuning`, which the scheduler node relays to its peers before its schedulers read it); an option only a start reads (`worker_config.join_timeout`) is read by the next start of a process; an operation the daemon applies itself (`paused`, `asleep`, `flush`, `adapters`, `served_model_name`, `profiling_config.session`) takes effect as the [admin API](admin.md#operations) states |
 | `order` | The experts' new order is prepared beside the batches and committed at one computation boundary |
-| `program` | The changed programs are replaced between two of their calls ([Programs](#programs)): the leader's by the leader, the KV program by the Storage Servers, and the scheduling program by a generation of the engines, as an update on trial |
+| `program` | The scheduling policy's arguments are replaced by a generation of the engines, as an update on trial |
 | `generation` | The serving engines prepare the new kernel modules, capture their graphs in the background and switch to them, as an update on trial |
 | `epoch` | A new epoch's engines start beside the serving ones, take over its requests, and the previous epoch drains, as an update on trial. The daemon starts every engine from its own image, so an apply by a daemon whose image is of another build than the serving epoch's engines is an epoch too, whatever options it changes ([Updates](admin.md#updates)) |
 | `daemon` | The daemon executes its image again in place ([The daemon's exec](admin.md#the-daemons-exec)), keeping its process id, every connection, the request records and every block, and its next image applies the rest of the change; a command of another `uniserve` executable executes that executable instead |
 
-The effects are the two paths a change takes. On the fast path, `step`, `order`, `program` and `generation`, the serving engine process takes the change. On the slow path the daemon executes its image again (`daemon`) and a new engine process starts beside the serving one (`epoch`); a command of another `uniserve` executable takes both, its engines being of the new image's build. An update on trial commits by itself once it served for `update_config.trial` with no fault and no threshold rolling it back ([`update_config`](#update_config)); its change converges then. On an engine, an epoch includes every lighter effect, and the daemon executes first, its next image applying the rest. The option tables below name each option's owner: what builds a main process takes an epoch, a module selection a generation, a package parameter the policy's program, and an option of the daemon's own the daemon's exec.
+The effects are the two paths a change takes. On the fast path, `step`, `order`, `program` and `generation`, the serving engine process takes the change; a change of the deployment's module is a `generation`, after which the leader calls the module's controllers and processors. On the slow path the daemon executes its image again (`daemon`) and a new engine process starts beside the serving one (`epoch`); a command of another `uniserve` executable takes both, its engines being of the new image's build. An update on trial commits by itself once it served for `update_config.trial` with no fault and no threshold rolling it back ([`update_config`](#update_config)); its change converges then. On an engine, an epoch includes every lighter effect, and the daemon executes first, its next image applying the rest. The option tables below name each option's owner: what builds a main process takes an epoch, a module selection a generation, a package parameter the policy's program, and an option of the daemon's own the daemon's exec.
 
 ### A deployment's servers
 
@@ -372,7 +272,7 @@ The Transfer Server copies by its host's calibration, which `uniserve storage-se
 
 ### `scheduler_config`
 
-**Destination, per field:** the scheduling policy is the package's scheduling program ([Programs](#programs)), whose `args` are its arguments; `max_queued_requests`, `chunked_prefill_size`, `max_batch` and `max_num_batched_tokens` are package parameters of that policy, bounded by the build config's limits, and the same numbers are the limit each scheduler obeys, which a change applies at each scheduler's next step within the batch the running processes were started for; `policy_budget` is what the engine's policy host runs the module within: the fuel of each call and the bounds of the limits a policy may declare.
+**Destination, per field:** the scheduling policy is the installed `arrival` policy; `max_queued_requests`, `chunked_prefill_size`, `max_batch` and `max_num_batched_tokens` are package parameters of that policy, bounded by the build config's limits, and the same numbers are the limit each scheduler obeys, which a change applies at each scheduler's next step within the batch the running processes were started for; `policy_budget` is what the engine's policy host runs the module within: the fuel of each call and the bounds of the limits a policy may declare.
 
 **Read at:** the options are the schedulers' limits (`proto::config::SchedulerConfig::of`), where the captured decode graphs' rows and the deployment's resident requests bound `max_batch`; a `max_num_batched_tokens` above the catalog is refused at load rather than clamped.
 
@@ -489,13 +389,11 @@ Each entry is the median over the point's reports of the step time over its run'
 
 ### `worker_config`
 
-**Destination, per field:** `processing`, `processing_revision`, `mesh`, `standby`, `standby_storage`, `host_threads` and `host_queue_depth` are build config. `watchdog_timeout`, `compare_timeout`, `report_period` and `copy_budget` take effect at the engines' next step (`step`): every main process takes the bounds and the period at the next turn of its control loop, and every batch carries the copy budget of the step that assembled it, so every rank of a group starts the same copies with it. `join_timeout` is read only as processes start, so a change of it bounds the next start (a relaunch, a standby, another epoch) and moves no process. The media pool (`host_threads`, `host_queue_depth`) is a pool of threads of the main process, which a video epoch creates with the host phase's request capacity the scheduler admits under, so a change of it takes a new epoch.
+**Destination, per field:** `mesh`, `standby`, `standby_storage`, `host_threads` and `host_queue_depth` are build config. `watchdog_timeout`, `compare_timeout`, `report_period` and `copy_budget` take effect at the engines' next step (`step`): every main process takes the bounds and the period at the next turn of its control loop, and every batch carries the copy budget of the step that assembled it, so every rank of a group starts the same copies with it. `join_timeout` is read only as processes start, so a change of it bounds the next start (a relaunch, a standby, another epoch) and moves no process. The media pool (`host_threads`, `host_queue_depth`) is a pool of threads of the main process, which a video epoch creates with the host phase's request capacity the scheduler admits under, so a change of it takes a new epoch.
 
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `processing` | `processing` | The processing program the leader daemon serves the epoch's requests through: the name of a program package installed at the Build Server (`crates/processing/program/package.toml` is `processing`), the request side of the model families (which classes a family claims, how a chat request becomes a prompt, how a completion is parsed into reasoning, content and tool calls, a video family's request rules). A source tree's Build Server installs it. The daemon fixes its revision when the configuration is applied and loads its wasm32 module; a checkpoint no family of it claims is refused. A change of it is an epoch switch, whose target processes new requests through it from the switch on |
-| `processing_revision` | unset | The revision of the processing program to run. Unset takes the latest installed revision when the deployment starts and keeps the serving one afterwards: a revision installed later runs only once a configuration names it here, and a change of other options, an epoch's included, runs the serving revision. Stating the serving revision changes nothing; stating another one is an epoch switch |
 | `watchdog_timeout` | `"150s"` | Time a job may stay in flight on a worker before the worker reports it stalled, which fails the epoch: the worker group is replaced, and an update on trial rolls back |
 | `join_timeout` | `"5m"` | How long the main processes of an epoch whose ranks span several hosts wait for one another as they start: the scheduler node for every peer's registration, a peer for the scheduler node's acceptance, and every process for the others at the ranks' host-group rendezvous. A process that connected and then exits or loses its host fails the start at once; the bound covers a process that never arrives |
 | `compare_timeout` | `"5m"` | Time a generation update's shadow pass waits for the running requests of every scheduler to run a step its changed kernels are compared on, and for every peer main process to end its own preparation of the generation; an update not compared within it is abandoned |
@@ -675,7 +573,7 @@ role = "prefill"
 role = "decode"
 ```
 
-The leader routes every new request through the routing program ([Programs](#programs)), whose input states each replica's role, its queued prompt tokens, the time of its running batch, its running requests, its KV pages in use by tier and the pages it could reserve, from its scheduler's latest report, and the request's prefix it holds, from the cluster directory (`storage_config`): the leading tokens of the prompt's pages, keyed as the replica's serving epoch keys them (cache group 0 at `block_size`), that its node's device caches and host KV cache hold, and that Mooncake Store holds; without one, or when its route is refused, the leader routes by its own rule: the least loaded replica that computes prompts, by requests in flight, equally loaded replicas in turn (each tie goes to the first of them after the replica the previous request went to, in the order of the replica ids), generated there when it is mixed and otherwise handed off to the least loaded replica that generates tokens. A route that names two replicas is a handoff:
+The leader routes every new request by its own rule: the least loaded replica that computes prompts, by requests in flight, equally loaded replicas in turn (each tie goes to the first of them after the replica the previous request went to, in the order of the replica ids), generated there when it is mixed and otherwise handed off to the least loaded replica that generates tokens. A route that names two replicas is a handoff:
 
 1. The prefill replica computes the prompt and samples the first token, which the client receives; its buffer pool then lends the request's pages (`Lend`, stamped by its workers) for at most `kv_cache_config.lease`, and the request leaves it as migratable with the lend.
 2. The decode replica's engine asks its host's Storage Server how the pages arrive, which the KV program's handoff hook decides (`crates/scheduling/src/kv.rs`) from the pages and the tail, the leading pages the decode replica's tiers already hold, whether the lend lies on this host, and the transports: a directed push, the lender's host writing the pages into the decode replica's (a WRITE); a direct read, the decode replica's host reading them (a READ, or a device copy on one host); or a pull by key, the decode replica reading the full pages from a tier that holds them as any admission reads a prefix and computing the tail. A push or a read between two hosts names its transport, one of `storage_config.handoff_transports`: NIXL or Mooncake Transfer Engine. Without a hook, or for an output the handoff cannot take, the pages are pushed over the first of `handoff_transports`.

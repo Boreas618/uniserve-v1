@@ -3,15 +3,12 @@
 //!
 //! The target is a whole configuration, compared with the current one option by option
 //! ([`proto::reload::changes`]) and merged into the effects each component executes
-//! ([`proto::reload::Effects`]). Both are compared as the deployment runs them
-//! ([`crate::epoch::Epochs::kept`]): an engine or processing revision a configuration leaves
-//! unset is the serving epoch's, so a change keeps the epoch's engine and request side unless a
-//! configuration names another revision.
+//! ([`proto::reload::Effects`]).
 //!
 //! - the daemon's own options: an exec of the daemon, whose next image applies what else
 //!   the change states;
-//! - an epoch (engines of another build than the daemon's image, the processing program, the
-//!   build configuration, the checkpoint) or a replaced Storage Server: an update in its epoch form, target engines
+//! - an epoch (engines of another build than the daemon's image, the build configuration, the
+//!   checkpoint) or a replaced Storage Server: an update in its epoch form, target engines
 //!   started beside the serving ones;
 //! - the root package's module, the policy, the graphs' options or the kernel probes'
 //!   placement: an update in its generation form, inside the serving engines, once the target's
@@ -40,26 +37,15 @@ use crate::leader::{Leader, Replica, UpdateError};
 use crate::updates::change::Applied;
 use crate::updates::update::{EpochSwitch, Node, Update};
 
-/// The options the workers switch in place, at the engine's next step boundary: the fence
-/// probes' switch, the classes whose probes stay off and the kernel probes' switch. The other
-/// profiling options of the engines shape the CUDA graphs they capture.
-const FENCE_SWITCHES: [&str; 3] = [
-    "profiling_config.fence_probes",
-    "profiling_config.fence_probes_off",
-    "profiling_config.kernel_probes",
-];
-
 /// The options that take effect at a step which the daemon applies itself, rather than the
 /// schedulers reading them from their next step's snapshot: the deployment's name, admission and
-/// sleep, its prefix cache's flush, its adapters, its profiling session and how far back a read
-/// of its spans reaches.
-const DAEMON_STEPS: [&str; 7] = [
+/// sleep, its prefix cache's flush, its adapters and how far back a read of its spans reaches.
+const DAEMON_STEPS: [&str; 6] = [
     "served_model_name",
     "paused",
     "asleep",
     "flush",
     "adapters",
-    "profiling_config.session",
     "profiling_config.span_window",
 ];
 
@@ -72,27 +58,17 @@ fn takes_generation(changes: &[proto::reload::Change]) -> bool {
         .any(|change| change.effect == Effect::Generation)
 }
 
-/// Whether `target`'s graphs are captured otherwise than `serving`'s: it places the kernel probes
-/// elsewhere, or states other graph options (`EngineConfig::graph_options`). A kernel
-/// generation, which captures every graph again.
+/// Whether `target`'s graphs are captured otherwise than `serving`'s: it states other graph
+/// options (`EngineConfig::graph_options`), its package's among them, whose probes place the
+/// graphs' probe points. A kernel generation, which captures every graph again.
 fn graphs_move(serving: &EngineConfig, target: &EngineConfig) -> bool {
-    serving.profiling.kernel_instance != target.profiling.kernel_instance
-        || serving.graph_options() != target.graph_options()
-}
-
-/// Whether `changes` switch the fence probes.
-fn switches_probes(changes: &[proto::reload::Change]) -> bool {
-    changes
-        .iter()
-        .any(|change| FENCE_SWITCHES.contains(&change.path.as_str()))
+    serving.graph_options() != target.graph_options()
 }
 
 /// Whether `changes` move a step value the schedulers read from their next step's snapshot.
 fn tunes(changes: &[proto::reload::Change]) -> bool {
     changes.iter().any(|change| {
-        change.effect == Effect::Step
-            && !FENCE_SWITCHES.contains(&change.path.as_str())
-            && !DAEMON_STEPS.contains(&change.path.as_str())
+        change.effect == Effect::Step && !DAEMON_STEPS.contains(&change.path.as_str())
     })
 }
 
@@ -293,10 +269,8 @@ fn retain_devices(served: &EngineConfig, target: &mut EngineConfig) {
 }
 
 impl Leader {
-    /// Changes the deployment to `target`, whose `config.toml` states `stated`, as operation
-    /// `number`, with the package's `programs` as its apply fixed them: the least its declared
-    /// effects need (module documentation). The scheduling program among the programs is the
-    /// engines' policy; a change of the others' alone moves no engine.
+    /// Changes the deployment to `target`, whose package states `stated`, as operation
+    /// `number`: the least its declared effects need (module documentation).
     ///
     /// An update it starts runs on after this returns: its phases end on the engines'
     /// acknowledgements, it commits by itself at its trial's end, and its `log` events of
@@ -314,7 +288,6 @@ impl Leader {
         force: bool,
         number: u64,
         revision: u64,
-        programs: BTreeMap<String, proto::module::Program>,
     ) -> Result<Applied, UpdateError> {
         let _replacing = self
             .replicas
@@ -327,22 +300,17 @@ impl Leader {
         }
         let current = service::lock(&replicas[0].config).clone();
         // The one selection of an apply: every interface's revision is fixed at the Build
-        // Servers before anything is compared, so a program revision installed since the serving
-        // epoch was applied is a change. A processing revision either configuration
-        // leaves unset is the serving epoch's (`Epochs::kept`): one installed since runs only
-        // once a configuration names it, and stating the serving one changes nothing. The
-        // daemon's own options change first, by an exec whose next image applies the change
-        // again, so nothing is selected for them.
-        let epochs = self.updates.epochs();
+        // Servers before anything is compared. The daemon's own options change first, by an exec
+        // whose next image applies the change again, so nothing is selected for them.
         let named = crate::epoch::change(
-            &crate::leader::deployment(&epochs.kept(&current))?,
-            &crate::leader::deployment(&epochs.kept(&target))?,
+            &crate::leader::deployment(&current)?,
+            &crate::leader::deployment(&target)?,
         );
         if named == Change::Host {
             return self.apply_in_place(target, stated, revision).await;
         }
         let mut next = crate::leader::deployment(&target)?;
-        next.modules = self.fix_modules(&target, programs).await?;
+        next.modules = self.fix_modules(&target).await?;
         let Some((serving, record)) = self.updates.epochs().serving() else {
             return self.apply_in_place(target, stated, revision).await;
         };
@@ -352,12 +320,9 @@ impl Leader {
         // Engines of another build than this daemon's image are an epoch: the daemon starts
         // the target's engines from its own image, beside the serving ones, which run the build
         // of the image that started them (the slow path).
-        let form = if named == Change::Epoch
-            || record.config.executable != next.engine.executable
-            || record.processing != next.modules.processing
-        {
+        let form = if named == Change::Epoch || record.config.executable != next.engine.executable {
             Effect::Epoch
-        } else if takes_generation(&epochs.changes(Some(&current), &target))
+        } else if takes_generation(&proto::reload::changes(Some(&current), &target))
             || record.policy != next.modules.policy
             || graphs_move(&record.config, &next.engine)
         {
@@ -386,82 +351,22 @@ impl Leader {
         }
     }
 
-    /// What a generation update to `target` would take on every serving engine's devices beside
-    /// the graphs they serve: each replica's engine measuring the graphs `target` would capture
-    /// again (`MeasureRoom`), every bucket for probes placed elsewhere and every bucket of the
-    /// shapes other graph options give the runners. Empty when `target` captures no graph
-    /// again, or no engine serves.
-    ///
-    /// # Errors
-    ///
-    /// An engine's failure to measure.
-    pub(crate) async fn rooms(
-        &self,
-        target: &Config,
-    ) -> Result<Vec<proto::request::wire::DeviceRoom>, UpdateError> {
-        if self.updates.epochs().serving().is_none() || self.replicas()[0].control.get().is_none() {
-            return Ok(Vec::new());
-        }
-        // A generation that places the probes elsewhere captures every bucket again, and one of
-        // other graph options every bucket of the shapes they give the runners.
-        let probes = |engine: &EngineConfig| {
-            (
-                engine.profiling.kernel_instance,
-                engine.profiling.fence_modules.clone(),
-            )
-        };
-        let current = service::lock(&self.replicas()[0].config).engine_config();
-        let (recapture, graphs) = match (target.engine_config(), current) {
-            (Ok(target), Ok(current)) => {
-                let options = target.graph_options();
-                let graphs = (options != current.graph_options()).then_some(options);
-                (probes(&target) != probes(&current), graphs)
-            }
-            _ => (false, None),
-        };
-        if !recapture && graphs.is_none() {
-            return Ok(Vec::new());
-        }
-        let mut rooms = Vec::new();
-        for replica in self.replicas() {
-            let Some(client) = replica.hold().client() else {
-                continue;
-            };
-            let measured = client
-                .measure_room(recapture, graphs.as_ref())
-                .await
-                .map_err(|error| {
-                    UpdateError::Failed(anyhow::anyhow!("measuring the generation's room: {error}"))
-                })?;
-            rooms.extend(measured);
-        }
-        Ok(rooms)
-    }
-
     /// Whether `target`, the current configuration again, selects other module revisions than
-    /// the serving epoch runs: an installed program package the Build Servers resolve to a
-    /// revision installed since the serving epoch's apply. Such a
-    /// target is a change though no option changed (`specs/configuration.md` §8), and so is a
-    /// serving epoch whose engines run another build than this daemon's image ([`proto::BUILD`]),
-    /// as after the daemon moved to a new image: the target's engines run this one. A processing
-    /// revision it leaves unset stays the serving epoch's ([`Self::fix_modules`]), so a later
-    /// processing revision installed meanwhile reselects nothing.
+    /// the serving epoch runs: an installed policy package the Build Servers resolve to a
+    /// revision installed since the serving epoch's apply. Such a target is a change though no
+    /// option changed, and so is a serving epoch whose engines run another build than this
+    /// daemon's image ([`proto::BUILD`]), as after the daemon moved to a new image: the target's
+    /// engines run this one.
     ///
     /// # Errors
     ///
     /// As [`Leader::apply`] when the module set cannot be fixed.
-    pub(crate) async fn reselects(
-        &self,
-        target: &Config,
-        programs: BTreeMap<String, proto::module::Program>,
-    ) -> Result<bool, UpdateError> {
-        let modules = self.fix_modules(target, programs).await?;
+    pub(crate) async fn reselects(&self, target: &Config) -> Result<bool, UpdateError> {
+        let modules = self.fix_modules(target).await?;
         let Some((_, record)) = self.updates.epochs().serving() else {
             return Ok(false);
         };
-        Ok(record.config.executable != proto::BUILD
-            || record.policy != modules.policy
-            || record.processing != modules.processing)
+        Ok(record.config.executable != proto::BUILD || record.policy != modules.policy)
     }
 
     /// The per-replica path of a change that starts no update: the daemon's own options (a
@@ -499,15 +404,9 @@ impl Leader {
 
     /// Fixes the module set `target` runs: every interface's revision, as
     /// the deployment's Build Server on this node holds it, prepared on every host `target`'s
-    /// processes run on before anything starts from it. An engine or processing revision `target` leaves unset is the serving epoch's
-    /// ([`crate::epoch::Epochs::kept`]), which the Build Server checks is installed.
-    async fn fix_modules(
-        &self,
-        target: &Config,
-        programs: BTreeMap<String, proto::module::Program>,
-    ) -> Result<crate::epoch::ModuleSet, UpdateError> {
-        let target = &self.updates.epochs().kept(target);
-        let named = crate::epoch::with_programs(crate::epoch::modules_of(target), target, programs);
+    /// processes run on before anything starts from it.
+    async fn fix_modules(&self, target: &Config) -> Result<crate::epoch::ModuleSet, UpdateError> {
+        let named = crate::epoch::modules_of(target);
         // A daemon that starts no engine of its own has no Build Server to
         // select at, no daemons of other hosts to reach, and no engine to move.
         let control = Arc::clone(
@@ -655,16 +554,21 @@ impl Leader {
             .unwrap_or(serving.number())
             + 1;
 
-        // The target's request side is the processing program its module set fixed, built from
-        // the same tree as its engine; its checkpoint resolves among that program's families.
-        let program = crate::leader::load_program(control.build_server(), &next.modules)
-            .await
-            .map_err(refused)?;
+        // The target's request side: the built-in processor's families, which its checkpoint
+        // resolves among, and the processors its module registers; the serving ones while the
+        // module is the same.
+        let serving_processors = Arc::clone(self.processor().processors());
+        let same_module = target.package == service::lock(&replicas[0].config).package;
+        let processors = if same_module {
+            Arc::clone(&serving_processors)
+        } else {
+            crate::leader::processors(target).await.map_err(refused)?
+        };
         // The target's engine configuration is resolved as a deployment's
         // start resolves it: the options state the scheduler and the rank
         // layout, and the model's files complete what they determine.
         let prepared = Leader::prepare(
-            &program,
+            &processors,
             target,
             &crate::config::Stated::from_paths(Vec::new()),
         )
@@ -677,11 +581,10 @@ impl Leader {
         // epoch holds continue nowhere else: it runs every one to its end (a complete drain),
         // none migrating, and a rollback does the same the other way.
         let served = service::lock(&replicas[0].served).clone();
-        let serving_program = Arc::clone(self.processor().program());
         let processes_otherwise = match served {
             Some(served) if served.engine_config.model.model != engine.model.model => {
                 let files = crate::leader::same_processing(
-                    &serving_program,
+                    &serving_processors,
                     &served.engine_config.model.model,
                     &engine.model.model,
                 )
@@ -697,15 +600,15 @@ impl Leader {
                  of its own, and the serving epoch runs its requests to their ends"
             );
         }
-        // Another processing program processes the target's new requests: from the switch on
-        // they render and parse in it, while the requests the serving epoch holds keep the
-        // instances of the program they arrived with, whichever engine computes them.
-        let reprocesses = processes_otherwise || program.digest() != serving_program.digest();
+        // Other processors process the target's new requests: from the switch on they render
+        // and parse in them, while the requests the serving epoch holds keep the processors they
+        // arrived with, whichever engine computes them.
+        let reprocesses =
+            processes_otherwise || processors.identity() != serving_processors.identity();
         if reprocesses && !processes_otherwise {
             info!(
-                program = %format!("{}@{}", program.revision().backend, program.revision().revision),
-                "the target processes requests through another processing program from its \
-                 switch on"
+                processors = processors.identity(),
+                "the target processes requests through other processors from its switch on"
             );
         }
 
@@ -803,7 +706,6 @@ impl Leader {
         let mut record = serving_record;
         record.config = next.engine.clone();
         record.policy = next.modules.policy.clone();
-        record.processing = next.modules.processing.clone();
         record.previous = None;
         // The target's generation is set only by its own engines' reports.
         record.generation = None;
@@ -830,9 +732,6 @@ impl Leader {
             },
             options.trial,
         );
-        // A profiling session does not cross epochs: its ranks write their
-        // files while the epoch still executes, before the switch drains it.
-        self.end_profiles("epoch change").await;
         let report = self.updates.apply(update)?;
         replicas[0].follow(
             Arc::clone(&self.updates),
@@ -853,9 +752,8 @@ impl Leader {
 
     /// Takes at a start what of `config` the daemon executes itself rather than the engines'
     /// launch: a start is a change from nothing, so the deployment comes up holding new requests
-    /// (`paused`), with its adapters (`adapters`) and profiling session
-    /// (`profiling_config.session`), and asleep (`asleep`) last, as a change to `config` would
-    /// leave it.
+    /// (`paused`), with its adapters (`adapters`), and asleep (`asleep`) last, as a change to
+    /// `config` would leave it.
     ///
     /// # Errors
     ///
@@ -864,10 +762,6 @@ impl Leader {
         for replica in self.replicas() {
             if config.paused {
                 replica.pause();
-            }
-            if let Some(session) = &config.profiling_config.session {
-                let client = replica.hold().client().ok_or(UpdateError::NoEngine)?;
-                replica.profile(&client, Some(session.clone())).await?;
             }
         }
         if !config.adapters.is_empty() {
@@ -881,21 +775,13 @@ impl Leader {
         }
         Ok(())
     }
-
-    /// Ends every replica's running profiling session, because its epoch stops executing.
-    async fn end_profiles(&self, reason: &str) {
-        for replica in self.replicas() {
-            let client = replica.hold().client();
-            crate::profiling::end_for_epoch(&replica, client.as_deref(), reason).await;
-        }
-    }
 }
 
 impl Replica {
     /// Applies what of `target` no update moves: nothing for the current configuration; the
     /// daemon's own options, by an exec; and, in place, the replica's step and order
-    /// options: its admission (`paused`) and sleep (`asleep`), the fence probes' switch, the
-    /// experts' order, the prefix cache's flush, the profiling session, and the step values the
+    /// options: its admission (`paused`) and sleep (`asleep`), the experts' order, the prefix
+    /// cache's flush, and the step values the
     /// schedulers read from their next step's snapshot. An engine that wakes does so before
     /// anything else of the change reaches it, and one that falls asleep does so last.
     ///
@@ -914,23 +800,7 @@ impl Replica {
             .try_lock()
             .map_err(|_| UpdateError::InProgress)?;
         let current = service::lock(&self.config).clone();
-        // Both configurations are compared as the deployment runs them: a revision either leaves
-        // unset is the serving epoch's, so stating the serving one changes nothing here either.
-        let changes = match self
-            .registry
-            .upgrade()
-            .and_then(|registry| registry.updates.upgrade())
-        {
-            Some(updates) => updates.epochs().changes(Some(&current), &target),
-            None => proto::reload::changes(Some(&current), &target),
-        };
-        // The programs are replaced by their hosts between two calls: the leader's by the node,
-        // the scheduling program by a generation of its module, the KV program by the Storage
-        // Servers. No engine moves for them here.
-        let changes: Vec<_> = changes
-            .into_iter()
-            .filter(|change| change.effect != Effect::Program)
-            .collect();
+        let changes = proto::reload::changes(Some(&current), &target);
         if changes.is_empty() {
             *service::lock(&self.config) = target;
             return Ok(Applied::Unchanged);
@@ -950,13 +820,13 @@ impl Replica {
         // The target's engine configuration is resolved as a deployment's start resolves it:
         // from the options, completed by what the model's files determine, and divided into the
         // deployment's replicas.
-        // An in-place change keeps the serving epoch, and with it the epoch's processing program.
-        let program = self
+        // An in-place change keeps the serving epoch, and with it its processors.
+        let processors = self
             .registry
             .upgrade()
-            .map(|replicas| Arc::clone(replicas.processor().program()))
+            .map(|replicas| Arc::clone(replicas.processor().processors()))
             .ok_or(UpdateError::NoEngine)?;
-        let prepared = Leader::prepare(&program, &target, &stated)
+        let prepared = Leader::prepare(&processors, &target, &stated)
             .await
             .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
         let replicas = crate::leader::replica_configs(&prepared.engine)
@@ -1035,25 +905,6 @@ impl Replica {
                 self.resume();
             }
         }
-        // The fence probes' switch: every worker writes its device switch at the engine's next
-        // step boundary, and the graphs that captured the probes stay.
-        if switches_probes(changes) {
-            let enabled = target_engine.profiling.fence_probes;
-            let off = target_engine.profiling.fence_probes_off.clone();
-            let kernels = target_engine.profiling.kernel_probes;
-            running
-                .switch_fences(enabled, off.clone(), kernels)
-                .await
-                .map_err(|error| {
-                    anyhow::anyhow!("the workers did not switch the probes: {error}")
-                })?;
-            info!(
-                enabled,
-                ?off,
-                kernels,
-                "the workers switched the fence probes in place"
-            );
-        }
         if current.moe_config.expert_order != target.moe_config.expert_order {
             crate::experts::reorder(
                 self,
@@ -1094,10 +945,6 @@ impl Replica {
                 ?groups,
                 "the engine took the lower shares of the GPUs"
             );
-        }
-        if current.profiling_config.session != target.profiling_config.session {
-            self.profile(&running, target.profiling_config.session.clone())
-                .await?;
         }
         // The step values: every scheduler reads them from its next step on, and its batches
         // name the revision they are of.
@@ -1264,58 +1111,6 @@ mod tests {
         leader.shutdown().await.unwrap();
     }
 
-    /// The fence probes' switch, and a module's probes switched off, change in place; the
-    /// probed modules shape the captured graphs and take a kernel generation, and PC sampling,
-    /// the process's one CUPTI mode every graph is instantiated under, a new epoch.
-    #[test]
-    fn only_the_fence_probes_switch_changes_profiling_in_place() {
-        let profiled = |profiling: proto::config::ProfilingConfig| Config {
-            profiling_config: profiling,
-            ..Config::default()
-        };
-        let served = profiled(proto::config::ProfilingConfig {
-            fence_probes: true,
-            fence_modules: Some(vec!["*.Transformer".to_owned()]),
-            ..proto::config::ProfilingConfig::default()
-        });
-        let changed = |target: &Config| proto::reload::changes(Some(&served), target);
-        let switched = profiled(proto::config::ProfilingConfig {
-            fence_probes: false,
-            ..served.profiling_config.clone()
-        });
-        assert!(switches_probes(&changed(&switched)));
-        assert!(!tunes(&changed(&switched)));
-        // A module's probes switch off in place too.
-        let thinned = profiled(proto::config::ProfilingConfig {
-            fence_probes_off: vec!["*.Attention".to_owned()],
-            ..served.profiling_config.clone()
-        });
-        assert!(switches_probes(&changed(&thinned)));
-        let sampled = changed(&profiled(proto::config::ProfilingConfig {
-            graph_pc_sampling: true,
-            ..served.profiling_config.clone()
-        }));
-        // CUPTI attributes the graphs captured while it samples: a kernel generation captures
-        // them again.
-        assert!(!switches_probes(&sampled));
-        assert_eq!(Effects::of(&sampled).heaviest(), Some(Effect::Generation));
-        // The probed modules are captured into the graphs, again by a kernel generation.
-        let moved = changed(&profiled(proto::config::ProfilingConfig {
-            fence_modules: Some(vec!["*.TransformerLayer".to_owned()]),
-            ..served.profiling_config.clone()
-        }));
-        assert!(!switches_probes(&moved));
-        assert_eq!(Effects::of(&moved).heaviest(), Some(Effect::Generation));
-        // From no probe, a new epoch installs the range markers.
-        let unprobed = profiled(proto::config::ProfilingConfig {
-            fence_modules: Some(Vec::new()),
-            ..served.profiling_config.clone()
-        });
-        let probed = proto::reload::changes(Some(&unprobed), &served);
-        assert_eq!(Effects::of(&probed).heaviest(), Some(Effect::Epoch));
-        assert!(!switches_probes(&[]));
-    }
-
     /// The options the daemon applies itself take effect at a step and send the schedulers no
     /// step values; a scheduling limit does, and the experts' order is its own effect.
     #[test]
@@ -1335,9 +1130,6 @@ mod tests {
                 target
                     .adapters
                     .insert("sql".to_owned(), "/adapters/sql".to_owned());
-            }),
-            changed(&|target| {
-                target.profiling_config.session = Some(proto::profile::SessionRequest::default());
             }),
         ] {
             assert_eq!(
@@ -1500,26 +1292,21 @@ mod tests {
     }
 
     /// A leader that serves epoch 1 of the test engine's configuration, whose module set its
-    /// start fixed at its Build Server, which held the scheduling program and the processing
-    /// program at revision 1 each; and that Build Server, at which a later processing program,
-    /// revision 2, is installed since.
-    async fn serving_with_later_revisions_installed(
-        directory: &std::path::Path,
-    ) -> (Leader, BuildServer) {
+    /// start fixed at its Build Server, which holds the scheduling program at revision 1; and
+    /// that Build Server.
+    async fn serving(directory: &std::path::Path) -> (Leader, BuildServer) {
         let build_server = BuildServer::serve(directory);
         let leader = serving_at(directory, &build_server).await;
-        build_server.install(proto::module::PROGRAM, proto::config::DEFAULT_PROCESSING, 2);
         (leader, build_server)
     }
 
     /// A leader that serves epoch 1 of the test engine's configuration, whose module set its
-    /// start fixed at `build_server`, which holds the scheduling program and the processing
-    /// program at revision 1 each beside what the test installed there.
+    /// start fixed at `build_server`, which holds the scheduling program at revision 1 beside
+    /// what the test installed there.
     async fn serving_at(directory: &std::path::Path, build_server: &BuildServer) -> Leader {
         let leader = crate::test_support::served_engine(crate::test_support::CHAT);
         let config = service::lock(&leader.replicas()[0].config).clone();
         build_server.install(proto::module::PROGRAM, proto::config::DEFAULT_SCHEDULING, 1);
-        build_server.install(proto::module::PROGRAM, proto::config::DEFAULT_PROCESSING, 1);
 
         let control = crate::engine::control::EngineControl::new(
             &directory.join("requests.sock"),
@@ -1543,16 +1330,12 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(
-            started.processing.as_ref().map(|package| package.revision),
-            Some(1)
-        );
+        assert_eq!(started.policy.revision, 1);
         leader.updates.epochs().record(
             1,
             crate::epoch::EpochRecord {
                 config: config.engine_config().unwrap(),
                 policy: started.policy,
-                processing: started.processing,
                 previous: None,
                 status: proto::admin::EpochState::Serving,
                 generation: Some(1),
@@ -1568,23 +1351,21 @@ mod tests {
         config
     }
 
-    /// Applies `target` to `leader` as a change of no programs.
+    /// Applies `target` to `leader`.
     async fn apply(leader: &Leader, target: Config) -> Result<Applied, UpdateError> {
         let stated = crate::config::Stated::from_paths(Vec::new());
-        Box::pin(leader.apply(target, stated, false, 2, 2, BTreeMap::new())).await
+        Box::pin(leader.apply(target, stated, false, 2, 2)).await
     }
 
-    /// The deployment's own package again, once a later processing program was installed at its
-    /// Build Server, selects nothing new and converges unchanged: no epoch moves the deployment
-    /// onto the later revision, which runs only once a package names it. A change of another
-    /// option that takes an epoch fixes its modules once more.
+    /// The deployment's own package again selects nothing new and converges unchanged. A change
+    /// of another option that takes an epoch fixes its modules once more.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_unchanged_package_keeps_the_serving_revisions_installed_later_ones_aside() {
+    async fn an_unchanged_package_converges_unchanged() {
         let directory = tempfile::tempdir().unwrap();
-        let (leader, build_server) = serving_with_later_revisions_installed(directory.path()).await;
+        let (leader, build_server) = serving(directory.path()).await;
         let current = changed(&leader, |_| {});
 
-        let reselects = leader.reselects(&current, BTreeMap::new()).await.unwrap();
+        let reselects = leader.reselects(&current).await.unwrap();
         assert!(
             !reselects,
             "the package again selects the serving revisions"
@@ -1605,50 +1386,13 @@ mod tests {
         assert_eq!(build_server.prepared(), 3);
     }
 
-    /// A package that comes to state the processing revision the serving epoch runs changes
-    /// nothing.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn stating_the_serving_revisions_changes_nothing() {
-        let directory = tempfile::tempdir().unwrap();
-        let (leader, build_server) = serving_with_later_revisions_installed(directory.path()).await;
-        let stated = changed(&leader, |config| {
-            config.worker_config.processing_revision = Some(1);
-        });
-
-        let applied = apply(&leader, stated.clone()).await.unwrap();
-        assert_eq!(applied, Applied::Unchanged);
-        assert!(leader.updates.in_flight().is_none(), "no update started");
-        assert_eq!(build_server.prepared(), 1);
-        // The replica serves the package as it states it.
-        assert_eq!(*service::lock(&leader.replicas()[0].config), stated);
-    }
-
-    /// A package that states another processing revision moves the deployment to it, an epoch,
-    /// and takes nothing in place.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_stated_later_revision_is_an_epoch() {
-        let directory = tempfile::tempdir().unwrap();
-        let (leader, _build_server) =
-            serving_with_later_revisions_installed(directory.path()).await;
-        let later = changed(&leader, |config| {
-            config.worker_config.processing_revision = Some(2);
-        });
-
-        let applied = apply(&leader, later).await;
-        assert!(
-            !matches!(applied, Ok(Applied::Unchanged | Applied::InPlace)),
-            "another processing revision is an epoch: {applied:?}"
-        );
-    }
-
     /// The serving epoch's engines run another build than this daemon's image, as after the
     /// daemon moved to a new image: the deployment's own package again is an epoch, whose
     /// engines this daemon starts from its image, and takes nothing in place.
     #[tokio::test(flavor = "multi_thread")]
     async fn engines_of_another_build_than_the_daemons_image_are_an_epoch() {
         let directory = tempfile::tempdir().unwrap();
-        let (leader, _build_server) =
-            serving_with_later_revisions_installed(directory.path()).await;
+        let (leader, _build_server) = serving(directory.path()).await;
         let epochs = leader.updates.epochs();
         let (serving, mut record) = epochs.serving().unwrap();
         record.config.executable = "1.0.0+0123456789abcdef".to_owned();
@@ -1656,7 +1400,7 @@ mod tests {
 
         let current = changed(&leader, |_| {});
         assert!(
-            leader.reselects(&current, BTreeMap::new()).await.unwrap(),
+            leader.reselects(&current).await.unwrap(),
             "the package again moves the engines to this daemon's build"
         );
         let applied = apply(&leader, current).await;

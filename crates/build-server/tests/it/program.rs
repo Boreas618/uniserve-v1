@@ -72,7 +72,7 @@ fn a_program_crate_is_installed_and_built_in_the_sdk() {
     let bytes = support::file_of(&module, MODULE_WASM);
     assert_eq!(
         program::kind(&bytes).unwrap(),
-        (Kind::Routing, scheduling::program::INTERFACE_VERSION)
+        (Kind::Kv, scheduling::program::INTERFACE_VERSION)
     );
     assert_eq!(
         module.interface,

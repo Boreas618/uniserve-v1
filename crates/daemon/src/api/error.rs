@@ -52,7 +52,7 @@ pub enum Error {
     },
     /// The epoch's processing program failed: the request's instance ended.
     #[error(transparent)]
-    Processing(#[from] crate::api::program::Error),
+    Processing(#[from] crate::api::processing::Error),
 }
 
 impl Error {

@@ -562,7 +562,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::api::program::Session as Instance;
+    use crate::api::processing::Session as Instance;
     use crate::api::test_support::{ChannelEvents, Unrecorded};
 
     /// Drives a body to its end as its connection does and answers what it

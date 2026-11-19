@@ -32,9 +32,6 @@ pub struct EpochRecord {
     pub config: proto::config::EngineConfig,
     /// The scheduling policy package.
     pub policy: PackageRevision,
-    /// The processing program the leader daemon serves the epoch's requests through, at the
-    /// revision fixed when the epoch's configuration was applied.
-    pub processing: Option<PackageRevision>,
     /// The scheduling policy package a generation's trial keeps as the
     /// previous generation's: a rollback returns to it, and a commit drops it.
     pub previous: Option<PackageRevision>,
@@ -168,7 +165,6 @@ impl Epochs {
             EpochRecord {
                 config: deployment.engine.clone(),
                 policy: deployment.modules.policy.clone(),
-                processing: deployment.modules.processing.clone(),
                 previous: None,
                 status: EpochState::Serving,
                 generation: generations.first().copied(),
@@ -194,38 +190,6 @@ impl Epochs {
             .rev()
             .find(|(_, record)| matches!(record.status, EpochState::Serving | EpochState::Trial))
             .map(|(epoch, record)| (Recorded(*epoch), record.clone()))
-    }
-
-    /// `config` as the deployment runs it while an epoch serves ([`Self::serving`]): the
-    /// processing revision it leaves unset stated as the revision the serving epoch runs of the
-    /// same package, so a change keeps it, and a revision installed since runs only once a
-    /// configuration names it (`docs/configuration.md`, `worker_config`).
-    ///
-    /// With no epoch serving, a start, `config` is returned as it is, and the apply fixes an
-    /// unset revision at the latest installed one ([`modules_of`]). A package the serving epoch
-    /// does not run, another `worker_config.processing`, is left unset too: the epoch that
-    /// changes to it runs its latest installed revision.
-    pub fn kept(&self, config: &Config) -> Config {
-        let mut kept = config.clone();
-        if let Some((_, serving)) = self.serving() {
-            let worker = &mut kept.worker_config;
-            keep(
-                &mut worker.processing_revision,
-                &worker.processing,
-                serving.processing.as_ref(),
-            );
-        }
-        kept
-    }
-
-    /// Every option `next` changes of `previous` ([`proto::reload::changes`]), each
-    /// configuration as the deployment runs it ([`Self::kept`]): a configuration that comes to
-    /// state the processing revision the serving epoch runs, or ceases to state it,
-    /// changes nothing, and one that states another revision changes it, an epoch. With no
-    /// previous configuration, a start, every option of `next` is a change.
-    pub fn changes(&self, previous: Option<&Config>, next: &Config) -> Vec<proto::reload::Change> {
-        let previous = previous.map(|previous| self.kept(previous));
-        proto::reload::changes(previous.as_ref(), &self.kept(next))
     }
 
     /// Records `adopted`, a process the daemon's next image took over: the
@@ -277,71 +241,18 @@ impl Epochs {
     }
 }
 
-/// States `revision`, a configuration's revision of the package `backend`, as `serving`'s, the
-/// revision the serving epoch runs of its package, when the configuration leaves it unset and
-/// the epoch runs that package. A revision of zero is none fixed: an epoch adopted from a daemon
-/// that handed no module set over records its configuration's unset revisions so, and the apply
-/// fixes them afresh.
-fn keep(revision: &mut Option<u32>, backend: &str, serving: Option<&PackageRevision>) {
-    if let Some(serving) = serving
-        && revision.is_none()
-        && serving.backend == backend
-        && serving.revision != 0
-    {
-        *revision = Some(serving.revision);
-    }
-}
-
-/// The module set `config` names: the scheduling policy's package and the processing program.
+/// The module set `config` names: the scheduling policy's package.
 ///
-/// The revisions are fixed when the configuration is applied, at the Build Server: a package's
-/// `revision` is zero until then, unless the configuration states one. An apply to a deployment
-/// that serves names the set of the configuration as it runs there ([`Epochs::kept`]), whose
-/// processing revision is the serving epoch's where the configuration leaves it unset, so only a
-/// start fixes it at the latest installed revision.
+/// The revision is fixed when the configuration is applied, at the Build Server: a package's
+/// `revision` is zero until then.
 pub fn modules_of(config: &Config) -> ModuleSet {
     ModuleSet {
-        // The installed default until the package's programs are fixed ([`with_programs`]).
         policy: PackageRevision {
             backend: proto::config::DEFAULT_SCHEDULING.to_owned(),
             revision: 0,
             arguments: policy_arguments(config),
         },
-        programs: Default::default(),
-        // The request side of the model families, whose revision the apply fixes.
-        processing: Some(PackageRevision {
-            backend: config.worker_config.processing.clone(),
-            revision: config.worker_config.processing_revision.unwrap_or(0),
-            arguments: toml::Table::new(),
-        }),
     }
-}
-
-/// `named`, the module set of `config` ([`modules_of`]), with the package's programs as their
-/// apply fixed them: every program recorded, and the scheduling program, when the package lists
-/// one, the engines' policy, its `args` over the configuration's policy arguments. A package
-/// that lists none keeps the installed default.
-pub fn with_programs(
-    mut named: ModuleSet,
-    config: &Config,
-    programs: BTreeMap<String, proto::module::Program>,
-) -> ModuleSet {
-    let scheduling = programs
-        .iter()
-        .find(|(_, program)| program.kind == scheduling::program::Kind::Scheduling);
-    if let Some((name, program)) = scheduling {
-        let mut arguments = policy_arguments(config);
-        if let Some(entry) = config.programs.get(name) {
-            arguments.extend(entry.args.clone());
-        }
-        named.policy = PackageRevision {
-            backend: program.backend.clone(),
-            revision: program.revision,
-            arguments,
-        };
-    }
-    named.programs = programs;
-    named
 }
 
 /// The scheduling policy's arguments the configuration states beside its program's `args`: the
@@ -434,12 +345,9 @@ impl Epoch {
 /// What `next` changes of `previous`, by the effects its options declare
 /// ([`proto::reload`]) and the module sets both fix: the daemon's own options
 /// first, then an epoch (an option that builds the engine, a replaced Storage
-/// Server, another build of the engines, or another processing program, the
-/// request side of the model families), then the program modules, the options
-/// a generation takes and the kernel probes' placement. A change of options that take effect at the
-/// next step alone is `None`: no update moves it. An apply compares both configurations as the
-/// deployment runs them ([`Epochs::kept`]), so a revision one leaves unset compares as the
-/// serving epoch's.
+/// Server or another build of the engines), then the policy, the options a
+/// generation takes and the kernel probes' placement. A change of options that take effect at the
+/// next step alone is `None`: no update moves it.
 pub fn change(previous: &Epoch, next: &Epoch) -> Change {
     let effects = proto::reload::Effects::of(&proto::reload::changes(
         Some(&previous.config),
@@ -449,18 +357,14 @@ pub fn change(previous: &Epoch, next: &Epoch) -> Change {
         Change::Host
     } else if effects.has(proto::reload::Effect::Epoch)
         || previous.engine.executable != next.engine.executable
-        || previous.modules.processing != next.modules.processing
     {
         // Engines of another build run another image: they are started beside the serving
-        // ones. Another processing program is another request side, which an epoch serves
-        // with its engines.
+        // ones.
         Change::Epoch
-    } else if effects.has(proto::reload::Effect::Generation)
-        || previous.modules != next.modules
-        || previous.engine.profiling.kernel_instance != next.engine.profiling.kernel_instance
+    } else if effects.has(proto::reload::Effect::Generation) || previous.modules != next.modules
     {
-        // Another policy or program, another root package's module, or the kernel probes placed
-        // elsewhere: the graphs are captured again.
+        // Another policy or another root package's module, whose model and probes the graphs
+        // launch: the graphs are captured again.
         Change::Generation
     } else {
         Change::None
@@ -489,7 +393,6 @@ mod tests {
         EpochRecord {
             config: config.engine_config().expect("the configuration resolves"),
             policy: package("fcfs"),
-            processing: Some(package("processing")),
             previous: None,
             status: EpochState::Serving,
             generation: None,
@@ -527,39 +430,6 @@ mod tests {
         let mut serving = next.clone();
         serving.engine.executable = "1.0.0+0123456789abcdef".to_owned();
         assert_eq!(change(&serving, &next), Change::Epoch);
-    }
-
-    /// While an epoch serves, a configuration that leaves its processing revision unset runs the
-    /// serving epoch's: coming to state it, or ceasing to, changes no option, and stating another
-    /// revision is an epoch change. Another processing program keeps no revision of the serving
-    /// one, and with no epoch serving a configuration runs what it states.
-    #[test]
-    fn an_unset_revision_compares_as_the_serving_epochs() {
-        let stating = |processing: Option<u32>| {
-            let mut config = Config::default();
-            config.worker_config.processing_revision = processing;
-            config
-        };
-        let unset = stating(None);
-        let epochs = Epochs::default();
-        assert_eq!(epochs.kept(&unset), unset, "a start runs what it states");
-
-        // The serving epoch runs revision 1 of the default processing program.
-        epochs.record(1, record());
-        assert_eq!(epochs.kept(&unset), stating(Some(1)));
-        let effect = |previous: &Config, next: &Config| {
-            proto::reload::Effects::of(&epochs.changes(Some(previous), next)).heaviest()
-        };
-        assert_eq!(effect(&unset, &stating(Some(1))), None);
-        assert_eq!(effect(&stating(Some(1)), &unset), None);
-        let epoch = Some(proto::reload::Effect::Epoch);
-        assert_eq!(effect(&unset, &stating(Some(2))), epoch);
-        assert_eq!(effect(&stating(Some(1)), &stating(Some(2))), epoch);
-
-        let mut other = unset.clone();
-        other.worker_config.processing = "other".to_owned();
-        assert_eq!(epochs.kept(&other).worker_config.processing_revision, None);
-        assert_eq!(effect(&unset, &other), epoch);
     }
 
     /// The records report the node's process table as the daemon's supervision keeps it: every
@@ -643,50 +513,6 @@ mod tests {
         assert_eq!(tuning.chunked_prefill_size, NonZeroUsize::new(1024));
         assert_eq!(tuning.max_batch.get(), 16);
         assert_eq!(tuning.max_queued_requests, NonZeroUsize::new(8));
-    }
-
-    /// The package's scheduling program is the engines' policy, its `args` the policy's
-    /// arguments over the configuration's; a package that lists none runs the installed default,
-    /// and its other programs are recorded without changing the policy.
-    #[test]
-    fn the_scheduling_program_is_the_engines_policy() {
-        let program = |kind, backend: &str| proto::module::Program {
-            source: format!("uniserve:{backend}"),
-            backend: backend.to_owned(),
-            revision: 3,
-            kind,
-            digest: "ab".repeat(32),
-        };
-        let mut config = Config::default();
-        config.speculative_config.expected_speedup = Some(2.0);
-        let chunk = BTreeMap::from([(
-            "chunk".to_owned(),
-            program(scheduling::program::Kind::Control, "chunk"),
-        )]);
-        let named = with_programs(modules_of(&config), &config, chunk.clone());
-        assert_eq!(named.policy.backend, proto::config::DEFAULT_SCHEDULING);
-        assert_eq!(named.programs, chunk);
-
-        config.programs.insert(
-            "fair".to_owned(),
-            toml::from_str("source = \"uniserve:fair\"\nargs = { order = \"priority\" }\n")
-                .unwrap(),
-        );
-        let mut programs = chunk;
-        programs.insert(
-            "fair".to_owned(),
-            program(scheduling::program::Kind::Scheduling, "fair"),
-        );
-        let named = with_programs(modules_of(&config), &config, programs);
-        assert_eq!(
-            (named.policy.backend.as_str(), named.policy.revision),
-            ("fair", 3)
-        );
-        assert_eq!(named.policy.arguments["order"].as_str(), Some("priority"));
-        assert_eq!(
-            named.policy.arguments["expected_speedup"].as_float(),
-            Some(2.0)
-        );
     }
 
     /// Which [`Change`] a change takes is decided by what it moves, never by
@@ -777,13 +603,6 @@ mod tests {
             }),
             ("moe_config.microbatches", |config: &mut Config| {
                 config.moe_config.microbatches = NonZeroU32::new(2).unwrap()
-            }),
-            (
-                "profiling_config.graph_pc_sampling",
-                |config: &mut Config| config.profiling_config.graph_pc_sampling = true,
-            ),
-            ("profiling_config.fence_modules", |config: &mut Config| {
-                config.profiling_config.fence_modules = Some(vec!["*.Attention".to_owned()])
             }),
         ];
 
@@ -951,14 +770,10 @@ mod tests {
     }
 
     /// The modules a configuration fills are the scheduling policy's package, which carries the
-    /// values that only inform its decisions, and the processing program.
+    /// values that only inform its decisions.
     #[test]
-    fn the_filled_modules_are_the_policy_and_the_processing_program() {
+    fn the_filled_modules_are_the_policy() {
         let modules = crate::epoch::modules_of(&Config::default());
-        assert_eq!(
-            modules.processing.map(|processing| processing.backend),
-            Some(Config::default().worker_config.processing)
-        );
 
         // The scheduling policy package's backend is the policy's name, and its
         // parameters are the configuration's values it reads, as TOML values.

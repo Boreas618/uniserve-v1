@@ -480,7 +480,5 @@ pub(crate) fn module_set() -> proto::module::ModuleSet {
     };
     proto::module::ModuleSet {
         policy: package("fcfs", 2),
-        programs: Default::default(),
-        processing: None,
     }
 }

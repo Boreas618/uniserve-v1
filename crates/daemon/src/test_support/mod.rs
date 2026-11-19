@@ -367,7 +367,7 @@ pub(crate) fn scripted_client_with(
 /// The test model's facts: the tests' processing program's family `family`, with a 4096-token
 /// context and `<|im_end|>` (2) its end of sequence.
 pub(crate) fn test_model(family: &str) -> ModelConfig {
-    let declared = crate::api::test_support::program()
+    let declared = crate::api::test_support::processors()
         .families()
         .iter()
         .find(|declared| declared.id == family)

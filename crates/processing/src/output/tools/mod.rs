@@ -40,7 +40,7 @@ pub enum State {
 ///
 /// Call [`Self::parse_into`] for each text chunk and [`Self::finish`] once at the end of
 /// generation.
-pub trait ToolParser {
+pub trait ToolParser: Send {
     /// Parses one text chunk into an existing output accumulator.
     ///
     /// # Errors

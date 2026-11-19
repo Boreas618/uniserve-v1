@@ -68,9 +68,12 @@ pub use proto::histogram::Histogram;
 /// phase and bucket.
 pub type Labels = BTreeMap<String, String>;
 
-/// The label of an event's writer: the start, the operator, the Dynamo
-/// sidecar or a program (`Events::writer`).
+/// The label of a `log` event's writer: the part of the daemon or the process that wrote it.
 pub const WRITER: &str = "writer";
+
+/// The label of a `revision` event's submitter: `start`, `operator`, a controller's name, or
+/// `dynamo` for the Dynamo sidecar's planner.
+pub const SUBMITTER: &str = "submitter";
 
 /// The most events one SSE message is computed over, which bounds the
 /// memory of a subscription that resumes far behind.
@@ -386,7 +389,7 @@ impl Store {
         }
     }
 
-    /// The `stats` view of control programs.
+    /// The `stats` view controllers read.
     pub fn stats(&self) -> Stats {
         Stats::new(self.clone())
     }

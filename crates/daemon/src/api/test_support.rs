@@ -3,23 +3,21 @@
 //! `configured_tokenizer` builds the deterministic byte tokenizer the serving
 //! tests decode with: every printable ASCII character is one token whose ID is
 //! its code point, and the chat, vision and thinking special tokens encode
-//! atomically. [`program`] is the processing program those tests serve, the
-//! test families' (`processing-testing`), built for wasm32 by the cargo that
-//! runs the tests and loaded as an epoch's program is: [`CHAT`] and [`VIDEO`]
-//! name the families of it the serving tests bind ([`binding`],
+//! atomically. [`processors`] are the processors those tests serve, the built-in
+//! processor over the test families (`processing-testing`): [`CHAT`] and
+//! [`VIDEO`] name the families the serving tests bind ([`binding`],
 //! [`test_video_service`]). It is compiled for the daemon's tests alone.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use proto::module::PackageRevision;
 use scheduling::processing::{Bind, ChatOptions, Open};
 use tokenizers::AddedToken;
 use tokenizers::Tokenizer as TokenizerBuilder;
 use tokenizers::models::bpe::{BPE, Vocab};
 
 use crate::api::input::video::VideoService;
-use crate::api::program::{Binding, Program, Session};
+use crate::api::processing::{Binding, Processors, Session};
 use crate::api::tokenizer::{DynTokenizer, HuggingFaceTokenizer};
 
 /// Loads a `tokenizers` definition in storage, as the frontend loads a
@@ -77,15 +75,15 @@ pub fn configured_tokenizer() -> DynTokenizer {
     Arc::new(load_tokenizer(&tokenizer))
 }
 
-/// The test program's chat family: `<think>` reasoning and JSON tool calls, its template in its
+/// The tests' chat family: `<think>` reasoning and JSON tool calls, its template in its
 /// tokenizer configuration, its class `ChatForCausalLM`.
 pub const CHAT: &str = "chat";
 
-/// The test program's family that writes tool calls as function and parameter tags, typed by
+/// The tests' family that writes tool calls as function and parameter tags, typed by
 /// the request's tool schemas, and delimits no reasoning. Its class is `TagsForCausalLM`.
 pub const TAGS: &str = "tags";
 
-/// The test program's video family, of one rule and plain inputs: a request shorter than a
+/// The tests' video family, of one rule and plain inputs: a request shorter than a
 /// second is refused before its media is fetched, and every image reference is one condition
 /// whose rows are its height. Its class is `TestVideoPipeline`.
 pub const VIDEO: &str = "video";
@@ -93,32 +91,14 @@ pub const VIDEO: &str = "video";
 /// The template the serving tests' chat checkpoints keep: the first message's content.
 pub const FIRST_MESSAGE: &str = "{{ messages[0].content }}";
 
-/// The processing program of the tests' families, loaded once per test process.
-pub fn program() -> Arc<Program> {
-    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+/// The processors of the tests' families: the built-in processor over them, with no module.
+pub fn processors() -> Arc<Processors> {
+    static PROCESSORS: OnceLock<Arc<Processors>> = OnceLock::new();
 
-    let program = PROGRAM.get_or_init(|| {
-        // The test executable is `<target>/<profile>/deps/<name>`: the module is built into a
-        // target directory beside the tests' own.
-        let target = std::env::current_exe()
-            .expect("the test executable")
-            .ancestors()
-            .nth(3)
-            .expect("the test's target directory")
-            .to_path_buf();
-        let bytes = program_testing::build(
-            std::path::Path::new(env!("CARGO")),
-            &target,
-            "processing-testing",
-        );
-        let revision = PackageRevision {
-            backend: "processing-testing".to_owned(),
-            revision: 1,
-            arguments: toml::Table::new(),
-        };
-        Program::load(&bytes, revision).expect("the tests' processing program loads")
+    let processors = PROCESSORS.get_or_init(|| {
+        Processors::load(&processing_testing::FAMILIES, None).expect("the tests' families load")
     });
-    Arc::clone(program)
+    Arc::clone(processors)
 }
 
 /// The files of a checkpoint of the chat family `family` (by its class): a 4096-token context
@@ -137,7 +117,7 @@ pub fn chat_files(class: &str, template: &str) -> BTreeMap<String, String> {
     ])
 }
 
-/// The test program's family `family` bound to a checkpoint whose template is
+/// The tests' family `family` bound to a checkpoint whose template is
 /// [`FIRST_MESSAGE`] and whose tokenizer is [`configured_tokenizer`], answering no reasoning
 /// apart from content, as the serving tests' deployments do.
 pub fn binding(family: &str) -> Arc<Binding> {
@@ -147,8 +127,8 @@ pub fn binding(family: &str) -> Arc<Binding> {
         chat: ChatOptions::default(),
         ..Bind::default()
     };
-    program()
-        .bind(bind, configured_tokenizer())
+    processors()
+        .bind(bind, configured_tokenizer(), None)
         .expect("the test family binds")
 }
 
@@ -184,8 +164,8 @@ pub fn video_binding() -> Arc<Binding> {
         }),
         ..Bind::default()
     };
-    program()
-        .bind(bind, configured_tokenizer())
+    processors()
+        .bind(bind, configured_tokenizer(), None)
         .expect("the test video family binds")
 }
 

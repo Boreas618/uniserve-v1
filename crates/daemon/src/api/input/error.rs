@@ -97,7 +97,7 @@ pub enum ServeError {
     Video(#[from] scheduling::processing::video::InputError),
     /// The epoch's processing program failed processing the request: its instance ended.
     #[error(transparent)]
-    Processing(#[from] crate::api::program::Error),
+    Processing(#[from] crate::api::processing::Error),
     /// Request tokenization fails before engine submission.
     #[error("request `{request_id}` cannot be tokenized")]
     Tokenize {

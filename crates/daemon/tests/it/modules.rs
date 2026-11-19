@@ -1,6 +1,5 @@
-//! The module set an apply fixes at a real Build Server: every program the deployment names at
-//! the revision it states, else at its latest installed one, so a newer installed package moves
-//! the set, and a revision that is not installed is refused.
+//! The module set an apply fixes at a real Build Server: the policy at its latest installed
+//! revision, so a newer installed package moves the set.
 
 use std::io::Write as _;
 use std::os::unix::net::UnixStream;
@@ -23,13 +22,12 @@ fn write(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
-/// A source tree of the two programs every apply fixes, as a workspace of two crates: the default
-/// scheduling policy's program package and the default processing program's package. Neither is
-/// built: fixing a module set selects among installed revisions and builds nothing. Two writes
-/// with other `contents` of the policy's source are two revisions of its package.
+/// A source tree of the program every apply fixes, as a workspace of one crate: the default
+/// scheduling policy's program package. It is not built: fixing a module set selects among
+/// installed revisions and builds nothing. Two writes with other `contents` of the policy's source
+/// are two revisions of its package.
 struct Tree {
     policy: PathBuf,
-    processing: PathBuf,
 }
 
 impl Tree {
@@ -38,16 +36,12 @@ impl Tree {
             "op = \"program\"\nbackend = \"{}\"\n",
             proto::config::DEFAULT_SCHEDULING
         );
-        let processing = format!(
-            "op = \"program\"\nbackend = \"{}\"\n",
-            proto::config::DEFAULT_PROCESSING
-        );
         write(
             root,
             &[
                 (
                     "Cargo.toml",
-                    "[workspace]\nmembers = [\"policy\", \"processing\"]\nresolver = \"2\"\n",
+                    "[workspace]\nmembers = [\"policy\"]\nresolver = \"2\"\n",
                 ),
                 (
                     "policy/Cargo.toml",
@@ -56,18 +50,10 @@ impl Tree {
                 ),
                 ("policy/src/lib.rs", contents),
                 ("policy/package.toml", &policy),
-                (
-                    "processing/Cargo.toml",
-                    "[package]\nname = \"processing-fixture\"\nversion = \"0.1.0\"\n\
-                     edition = \"2024\"\npublish = false\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
-                ),
-                ("processing/src/lib.rs", ""),
-                ("processing/package.toml", &processing),
             ],
         );
         Self {
             policy: root.join("policy"),
-            processing: root.join("processing"),
         }
     }
 }
@@ -150,26 +136,18 @@ fn deployment() -> Config {
     }
 }
 
-/// The module set is fixed at the latest installed revision of every program the deployment
-/// leaves unset, a newer installed package moves it as a generation, and a revision the
-/// deployment states that is not installed is refused, naming it.
+/// The module set is fixed at the latest installed revision of the policy, and a newer installed
+/// package moves it as a generation.
 #[test]
 fn the_module_set_is_fixed_at_the_installed_revisions() {
     let directory = tempfile::tempdir().unwrap();
     let tree = Tree::write(&directory.path().join("tree"), "");
-    let serving = Serving::start(
-        &directory.path().join("server"),
-        &[&tree.policy, &tree.processing],
-    );
+    let serving = Serving::start(&directory.path().join("server"), &[&tree.policy]);
 
     let config = deployment();
     let named = daemon::epoch::modules_of(&config);
     let fixed = with_store_modules(&serving.local(), &named).unwrap();
     assert_eq!(fixed.policy.revision, 1);
-    assert_eq!(
-        fixed.processing.as_ref().map(|package| package.revision),
-        Some(1)
-    );
 
     // A newer policy is installed: the next apply of the same configuration fixes it, a change
     // of the modules alone, which the serving engines take as a generation.
@@ -188,12 +166,4 @@ fn the_module_set_is_fixed_at_the_installed_revisions() {
         ),
         Change::Generation
     );
-
-    // A processing revision the deployment states and the Build Server does not hold is refused.
-    let mut stated = config;
-    stated.worker_config.processing_revision = Some(9);
-    let refused = with_store_modules(&serving.local(), &daemon::epoch::modules_of(&stated))
-        .expect_err("no such revision is installed");
-    let refused = format!("{refused:#}");
-    assert!(refused.contains("revision 9"), "{refused}");
 }

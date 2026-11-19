@@ -11,9 +11,10 @@ publish = false
 # the OpenAI-compatible routes, input processing, output processing,
 # tokenizers and the wire protocol), the served model over the engine
 # processes, and the client of their request interface. The API server runs
-# no numerical code and links no model family: a family's request side is the
-# epoch's processing program (`api::program`), which the daemon loads with each
-# epoch's module set.
+# no numerical code: a family's request side is the built-in processor
+# (`processing`), or the processor the deployment's module registers for the
+# checkpoint's architecture (`api::processing`); the module's controllers run
+# here too (`controllers`).
 [dependencies]
 anyhow.workspace = true
 # The record batches of the observation tables and their JSON and Arrow IPC encodings.
@@ -58,13 +59,16 @@ build-server.workspace = true
 # The OTLP messages of the observation store's push (`observation::export`).
 opentelemetry-proto.workspace = true
 prost.workspace = true
-# The program host, which runs the policy package's control and routing programs and each
-# epoch's processing program on the leader (`programs`, `api::program`), and the program SDK
-# whose inputs and outputs they read and give.
-program.workspace = true
+# The built-in processor: the request side of the families the base serves, linked natively
+# (`api::processing`).
+processing.workspace = true
+# The messages of request processing between the daemon and a family (`scheduling::processing`).
 scheduling.workspace = true
 proto.workspace = true
 service.workspace = true
+# The base's side of the one mechanism: the deployment's module, whose controllers and processors
+# the leader calls.
+registry.workspace = true
 reqwest = { workspace = true, features = ["http2", "rustls-tls"] }
 # The header of a checkpoint's safetensors file, read without its tensors.
 safetensors.workspace = true
@@ -88,6 +92,8 @@ thiserror-ext.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
+# The interface crate: the messages of a controller's and a processor's calls.
+uniserve.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
@@ -106,9 +112,8 @@ validator.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
-# The wasm32 modules of the processing programs the tests serve (`api::test_support::program`),
-# built by the cargo that runs the tests.
-program-testing.workspace = true
+# The families the tests serve through the built-in processor (`api::test_support::processors`).
+processing-testing.workspace = true
 # The paused clock of the tests that wait on a deadline (`tokio::time::pause`).
 tokio = { workspace = true, features = ["test-util"] }
 expect-test.workspace = true

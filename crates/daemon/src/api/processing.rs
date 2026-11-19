@@ -1,0 +1,752 @@
+//! The request side of the served model on the leader daemon: the processor a chat request is
+//! rendered and its response parsed with (`specs/design.md` §3.4, §4.2).
+//!
+//! - [`Processors`] is what a deployment's requests are processed with: the families of the
+//!   built-in processor (`processing::processor`, linked natively), which a checkpoint resolves
+//!   by and which state the model's facts, and the processors the deployment's module registers
+//!   (`uniserve::register::processor`), each at the architecture it covers. The built-in
+//!   processor covers every architecture; a registration of the module covers the architectures
+//!   under its key, as the most specific registration wins.
+//! - [`Binding`] is one family bound to one checkpoint: the binding's facts, the pool of built-in
+//!   processors bound to it, and the architecture the module's processor serves it at when the
+//!   module registers one for it.
+//! - [`Session`] is one request's processor, checked out of its binding when the request arrives
+//!   and returned when its response ends: the request's render, its parser and its video rules
+//!   run in it, one call at a time, so a parser needs no identity.
+//!
+//! A built-in processor reaches the checkpoint's tokenizer through the daemon's ([`Vocabulary`]).
+//! The module's processor renders a conversation into text and parses everything generated so
+//! far into the message the API returns; a session sends what the message gained since the
+//! previous parse as events ([`gained`]).
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use processing::VocabularyError;
+use processing::processor::Processor as Builtin;
+use registry::{Budget, Module, Registry};
+use scheduling::processing::video::{InputError, Process, VideoInput, VideoSpec};
+use scheduling::processing::{
+    Bind, Bound, Event, Family, Open, Prompt, Refusal, Render, ResolveError, RootFile, Segment,
+};
+use serde::{Deserialize, Serialize};
+use uniserve::handler::{Completion, Messages};
+
+use crate::api::tokenizer::DynTokenizer;
+
+/// The interface a processor is registered under.
+const PROCESSOR: &str = "Processor";
+
+/// The methods of `Processor` in their declaration order.
+const RENDER: u32 = 0;
+const PARSE: u32 = 1;
+
+/// The most idle built-in processors a binding keeps: what serves the requests that arrive at
+/// once without binding another, beyond which an ended request's processor is dropped.
+pub const IDLE_PROCESSORS: usize = 256;
+
+/// What tells the built-in processor's sessions apart from a module's: a parser's state saved
+/// under one is restored only under the same.
+const BUILTIN: &str = "builtin";
+
+/// Why the request side does not load, bind, or answer a call.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The deployment's module does not build or load, or a call into its processor failed.
+    #[error("the deployment's processor failed: {0}")]
+    Module(String),
+    /// The family refused the checkpoint or the options it was bound with.
+    #[error("the {family} family refuses the checkpoint: {message}")]
+    Bind {
+        /// The family.
+        family: String,
+        /// Its refusal.
+        message: String,
+    },
+    /// A processor bound later stated other facts than the binding's first.
+    #[error("a processor of the {family} family stated other facts than its binding's first")]
+    Facts {
+        /// The family.
+        family: String,
+    },
+}
+
+/// The daemon's tokenizer as a built-in processor reads it.
+struct Vocabulary<'a>(&'a DynTokenizer);
+
+impl processing::Vocabulary for Vocabulary<'_> {
+    fn token_id(&self, token: &str) -> Option<u32> {
+        self.0.token_to_id(token)
+    }
+
+    fn encode(&self, text: &str) -> Result<Vec<u32>, VocabularyError> {
+        self.0
+            .encode(text, false)
+            .map_err(|error| VocabularyError(error.to_string().into()))
+    }
+}
+
+/// The base's side of a processor's calls: a processor reads nothing of the base.
+struct Nothing;
+
+impl uniserve::host::Host for Nothing {}
+
+/// The deployment's module as its processors are called: one instance, called one call at a
+/// time, and what the module is built from.
+struct Deployed {
+    registry: Mutex<Registry<Nothing>>,
+    digest: String,
+}
+
+/// What a deployment's requests are processed with.
+pub struct Processors {
+    /// The built-in processor's families, natively.
+    families: &'static [processing::Family],
+    /// Their declarations, which a checkpoint resolves by.
+    declared: Vec<Family>,
+    /// The deployment's module, when it registers a processor.
+    module: Option<Deployed>,
+}
+
+impl std::fmt::Debug for Processors {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Processors")
+            .field("identity", &self.identity())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Processors {
+    /// The processors of a deployment whose built-in processor serves `families` and whose
+    /// module is built from `package`. Builds and loads the module, so it runs off the
+    /// runtime's threads.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Module`] when the module does not build or load.
+    pub fn load(
+        families: &'static [processing::Family],
+        package: Option<&proto::config::Package>,
+    ) -> Result<Arc<Self>, Error> {
+        let module = match package {
+            Some(package) => load(package)?,
+            None => None,
+        };
+        Ok(Arc::new(Self {
+            families,
+            declared: families
+                .iter()
+                .map(processing::processor::declare)
+                .collect(),
+            module,
+        }))
+    }
+
+    /// What tells two deployments' processors apart: the built-in processor's, or the digest
+    /// of the module whose processors serve.
+    pub fn identity(&self) -> &str {
+        self.module
+            .as_ref()
+            .map_or(BUILTIN, |module| module.digest.as_str())
+    }
+
+    /// The families the built-in processor serves.
+    pub fn families(&self) -> &[Family] {
+        &self.declared
+    }
+
+    /// The root files the families declare their classes in, each once.
+    pub fn root_files(&self) -> Vec<RootFile> {
+        scheduling::processing::root_files(&self.declared)
+    }
+
+    /// The family a checkpoint declares in its root files: `files` holds the text of each of
+    /// [`Self::root_files`] the checkpoint publishes.
+    ///
+    /// # Errors
+    ///
+    /// As `scheduling::processing::resolve`: a checkpoint no family claims is refused, naming
+    /// what the families serve.
+    pub fn resolve<'t>(
+        &self,
+        files: impl IntoIterator<Item = (RootFile, &'t str)>,
+    ) -> Result<&Family, ResolveError> {
+        scheduling::processing::resolve(&self.declared, files)
+    }
+
+    /// Whether the module registers a processor covering `architecture`.
+    fn covers(&self, architecture: &str) -> bool {
+        self.module.as_ref().is_some_and(|module| {
+            service::lock(&module.registry).resolves(PROCESSOR, architecture)
+        })
+    }
+
+    /// Binds `bind.family` to the checkpoint `bind` states, whose tokenizer is `tokenizer` and
+    /// whose architecture is `architecture`: the binding new requests check their processors
+    /// out of, and its facts. A chat family of an architecture the module's processor covers is
+    /// rendered and parsed by it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bind`] for the family's refusal.
+    pub fn bind(
+        self: &Arc<Self>,
+        bind: Bind,
+        tokenizer: DynTokenizer,
+        architecture: Option<&str>,
+    ) -> Result<Arc<Binding>, Error> {
+        let (builtin, facts) = self.bound(&bind, &tokenizer)?;
+        let architecture = architecture
+            .filter(|_| matches!(facts, Bound::Chat(_)))
+            .filter(|architecture| self.covers(architecture))
+            .map(str::to_owned);
+        if let Some(architecture) = &architecture {
+            tracing::info!(
+                architecture,
+                "the deployment's processor renders and parses the architecture's requests"
+            );
+        }
+        Ok(Arc::new(Binding {
+            processors: Arc::clone(self),
+            bind,
+            tokenizer,
+            facts,
+            idle: Mutex::new(vec![builtin]),
+            architecture,
+        }))
+    }
+
+    /// A built-in processor bound with `bind`, and the facts it states.
+    fn bound(&self, bind: &Bind, tokenizer: &DynTokenizer) -> Result<(Builtin, Bound), Error> {
+        Builtin::bind(self.families, bind.clone(), &Vocabulary(tokenizer)).map_err(|message| {
+            Error::Bind {
+                family: bind.family.clone(),
+                message,
+            }
+        })
+    }
+
+    /// Calls method `method` of the processor at `architecture` on `arguments`.
+    fn call<A: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        architecture: &str,
+        method: u32,
+        arguments: &A,
+    ) -> Result<R, Error> {
+        let module = self
+            .module
+            .as_ref()
+            .ok_or_else(|| Error::Module("the deployment registers no processor".to_owned()))?;
+
+        service::lock(&module.registry)
+            .call(PROCESSOR, architecture, method, arguments)
+            .map_err(|error| Error::Module(error.to_string()))
+    }
+}
+
+/// The instance of the module `package` builds, when its `main` registers a processor.
+fn load(package: &proto::config::Package) -> Result<Option<Deployed>, Error> {
+    let cache = service::cache_directory()
+        .map_err(|error| Error::Module(format!("finding the user's cache directory: {error}")))?
+        .join("packages");
+    let module = Module::build(Path::new(&package.directory), &cache)
+        .map_err(|error| Error::Module(error.to_string()))?;
+    let registry = Registry::new(&[], Some(&module), || Nothing, Budget::DAEMON)
+        .map_err(|error| Error::Module(error.to_string()))?;
+    if registry.keys(PROCESSOR).is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Deployed {
+        registry: Mutex::new(registry),
+        digest: package.digest.clone(),
+    }))
+}
+
+/// One family bound to one checkpoint, and the pool of its built-in processors.
+pub struct Binding {
+    processors: Arc<Processors>,
+    /// What every built-in processor is bound with.
+    bind: Bind,
+    tokenizer: DynTokenizer,
+    /// The facts the first built-in processor stated.
+    facts: Bound,
+    /// The built-in processors no request holds, bound and ready.
+    idle: Mutex<Vec<Builtin>>,
+    /// The architecture the module's processor renders and parses this binding's requests at;
+    /// `None` when the built-in processor does.
+    architecture: Option<String>,
+}
+
+impl std::fmt::Debug for Binding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Binding")
+            .field("family", &self.bind.family)
+            .field("architecture", &self.architecture)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Binding {
+    /// The processors it is bound among.
+    pub fn processors(&self) -> &Arc<Processors> {
+        &self.processors
+    }
+
+    /// The bound family's declaration.
+    pub fn family(&self) -> Option<&Family> {
+        self.processors
+            .declared
+            .iter()
+            .find(|family| family.id == self.bind.family)
+    }
+
+    /// The facts the binding states.
+    pub fn facts(&self) -> &Bound {
+        &self.facts
+    }
+
+    /// What tells the processor of this binding's sessions apart: a parser's state saved by one
+    /// is restored by the same.
+    pub fn identity(&self) -> &str {
+        match &self.architecture {
+            Some(_) => self.processors.identity(),
+            None => BUILTIN,
+        }
+    }
+
+    /// A processor for one request: the module's, or an idle built-in one, or one bound now.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a new built-in processor does not bind as the binding's first did.
+    pub fn checkout(self: &Arc<Self>) -> Result<Session, Error> {
+        let processor = match &self.architecture {
+            Some(architecture) => Processor::Module {
+                architecture: architecture.clone(),
+                parsed: Parsed::default(),
+                text: String::new(),
+            },
+            None => {
+                let idle = service::lock(&self.idle).pop();
+                let builtin = match idle {
+                    Some(builtin) => builtin,
+                    None => {
+                        let (builtin, facts) = self.processors.bound(&self.bind, &self.tokenizer)?;
+                        if facts != self.facts {
+                            return Err(Error::Facts {
+                                family: self.bind.family.clone(),
+                            });
+                        }
+                        builtin
+                    }
+                };
+                Processor::Builtin(Box::new(builtin))
+            }
+        };
+        Ok(Session {
+            processor: Some(processor),
+            binding: Arc::clone(self),
+        })
+    }
+
+    /// Takes `builtin` back from the request that ends with it, unless the pool is full.
+    fn release(&self, builtin: Builtin) {
+        let mut idle = service::lock(&self.idle);
+        if idle.len() < IDLE_PROCESSORS {
+            idle.push(builtin);
+        }
+    }
+}
+
+/// What a module's processor returned of a completion so far: the message's reasoning, its
+/// content and its tool calls, each a name and its arguments.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Parsed {
+    reasoning: String,
+    content: String,
+    calls: Vec<(String, String)>,
+}
+
+impl Parsed {
+    /// The message JSON a processor's `parse` returned.
+    fn of(message: &[u8]) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Function {
+            name: String,
+            #[serde(default)]
+            arguments: String,
+        }
+        #[derive(Deserialize)]
+        struct Call {
+            function: Function,
+        }
+        #[derive(Deserialize)]
+        struct Message {
+            #[serde(default)]
+            content: Option<String>,
+            #[serde(default)]
+            reasoning_content: Option<String>,
+            #[serde(default)]
+            tool_calls: Vec<Call>,
+        }
+
+        let message: Message = serde_json::from_slice(message)
+            .map_err(|error| format!("the processor's parse is no message: {error}"))?;
+        Ok(Self {
+            reasoning: message.reasoning_content.unwrap_or_default(),
+            content: message.content.unwrap_or_default(),
+            calls: message
+                .tool_calls
+                .into_iter()
+                .map(|call| (call.function.name, call.function.arguments))
+                .collect(),
+        })
+    }
+}
+
+/// The events that take a response from `before` to `after`: the reasoning and content each
+/// gained, each new call opened with its arguments so far, and the arguments the last call
+/// gained.
+///
+/// # Errors
+///
+/// A parse that changed what an earlier parse returned, which a stream cannot take back.
+fn gained(before: &Parsed, after: &Parsed) -> Result<Vec<Event>, String> {
+    let suffix = |field: &str, before: &str, after: &'_ str| -> Result<String, String> {
+        after
+            .strip_prefix(before)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("the processor's parse changed the {field} it returned"))
+    };
+    let mut events = Vec::new();
+
+    let reasoning = suffix("reasoning", &before.reasoning, &after.reasoning)?;
+    if !reasoning.is_empty() {
+        events.push(Event::Reasoning(reasoning));
+    }
+    let content = suffix("content", &before.content, &after.content)?;
+    if !content.is_empty() {
+        events.push(Event::Content(content));
+    }
+
+    if after.calls.len() < before.calls.len() {
+        return Err("the processor's parse dropped a tool call it returned".to_owned());
+    }
+    for (index, (name, arguments)) in after.calls.iter().enumerate() {
+        let gained = match before.calls.get(index) {
+            Some((before_name, before_arguments)) => {
+                if before_name != name {
+                    return Err("the processor's parse renamed a tool call".to_owned());
+                }
+                suffix("tool call's arguments", before_arguments, arguments)?
+            }
+            None => {
+                events.push(Event::ToolCall { name: name.clone() });
+                arguments.clone()
+            }
+        };
+        if !gained.is_empty() {
+            events.push(Event::Arguments(gained));
+        }
+    }
+    Ok(events)
+}
+
+/// One request's processor.
+enum Processor {
+    /// A built-in processor of the binding's pool.
+    Builtin(Box<Builtin>),
+    /// The module's processor at `architecture`: the text generated so far and what its last
+    /// parse returned.
+    Module {
+        architecture: String,
+        text: String,
+        parsed: Parsed,
+    },
+}
+
+/// What a module processor's session saves: the text generated so far and its last parse.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    text: String,
+    parsed: Parsed,
+}
+
+/// One request's processor of its binding, a built-in one returned to the pool when the session
+/// drops.
+pub struct Session {
+    /// The processor, `None` only while it is dropped.
+    processor: Option<Processor>,
+    binding: Arc<Binding>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Session")
+            .field("binding", &self.binding)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    /// The binding the session's processor is of.
+    pub fn binding(&self) -> &Arc<Binding> {
+        &self.binding
+    }
+
+    /// The session's processor.
+    fn processor(&mut self) -> Result<&mut Processor, Error> {
+        // The processor is taken only as the session drops.
+        self.processor
+            .as_mut()
+            .ok_or_else(|| Error::Module("the session's processor is gone".to_owned()))
+    }
+
+    /// The module processor's parse of `text` so far, and the events it gained.
+    fn parse(&mut self, more: &str, finished: bool) -> Result<Result<Vec<Event>, String>, Error> {
+        let processors = Arc::clone(&self.binding.processors);
+        let Processor::Module {
+            architecture,
+            text,
+            parsed,
+        } = self.processor()?
+        else {
+            return Err(Error::Module("the session's processor is built in".to_owned()));
+        };
+        text.push_str(more);
+
+        let message: Vec<u8> = processors.call(
+            architecture,
+            PARSE,
+            &(Completion::new(text.as_str(), finished),),
+        )?;
+        let next = match Parsed::of(&message) {
+            Ok(next) => next,
+            Err(error) => return Ok(Err(error)),
+        };
+        let events = gained(parsed, &next);
+        *parsed = next;
+        Ok(events)
+    }
+
+    /// The prompt of one chat request, or the family's refusal of it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Module`] when the module's processor fails.
+    pub fn render(&mut self, render: &Render) -> Result<Result<Prompt, Refusal>, Error> {
+        let processors = Arc::clone(&self.binding.processors);
+        match self.processor()? {
+            Processor::Builtin(builtin) => Ok(builtin.render(render.clone())),
+            Processor::Module { architecture, .. } => {
+                if !render.images.is_empty() {
+                    return Ok(Err(Refusal::new(
+                        "the deployment's processor renders text: the request's images are \
+                         rendered by none",
+                    )));
+                }
+                let conversation = serde_json::json!({
+                    "messages": render.messages,
+                    "tools": render.tools,
+                    "chat_template_kwargs": render.template_kwargs,
+                    "reasoning_effort": render.reasoning_effort,
+                });
+                let messages = Messages::new(conversation.to_string().into_bytes());
+                let text: String = processors.call(architecture, RENDER, &(messages,))?;
+
+                Ok(Ok(Prompt {
+                    segments: vec![Segment::Text(text)],
+                }))
+            }
+        }
+    }
+
+    /// Opens the response's parser; `Ok(Err(..))` when the request's tools cannot be parsed
+    /// against.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Module`] when the session's processor is gone.
+    pub fn open(&mut self, open: &Open) -> Result<Result<(), String>, Error> {
+        Ok(match self.processor()? {
+            Processor::Builtin(builtin) => builtin.open(open.clone()),
+            Processor::Module { text, parsed, .. } => {
+                text.clear();
+                *parsed = Parsed::default();
+                Ok(())
+            }
+        })
+    }
+
+    /// The events one decoded update parses into, or the malformed output that fails the
+    /// response.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Module`] when the module's processor fails.
+    pub fn push(&mut self, text: &str) -> Result<Result<Vec<Event>, String>, Error> {
+        match self.processor()? {
+            Processor::Builtin(builtin) => Ok(builtin.push(text)),
+            Processor::Module { .. } => self.parse(text, false),
+        }
+    }
+
+    /// The events the parser held back, at the end of generation.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Module`] when the module's processor fails.
+    pub fn finish(&mut self) -> Result<Result<Vec<Event>, String>, Error> {
+        match self.processor()? {
+            Processor::Builtin(builtin) => Ok(builtin.finish()),
+            Processor::Module { .. } => self.parse("", true),
+        }
+    }
+
+    /// The parser's state, which [`Self::restore`] takes back in a session of a binding of the
+    /// same [`Binding::identity`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Module`] when the session's processor is gone.
+    pub fn save(&mut self) -> Result<Vec<u8>, Error> {
+        Ok(match self.processor()? {
+            Processor::Builtin(builtin) => builtin.save(),
+            Processor::Module { text, parsed, .. } => serde_json::to_vec(&Saved {
+                text: text.clone(),
+                parsed: parsed.clone(),
+            })
+            .unwrap_or_default(),
+        })
+    }
+
+    /// Restores the parser `state` states; `Ok(Err(..))` when it is not this processor's.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Module`] when the session's processor is gone.
+    pub fn restore(&mut self, state: &[u8]) -> Result<Result<(), String>, Error> {
+        Ok(match self.processor()? {
+            Processor::Builtin(builtin) => builtin.restore(state),
+            Processor::Module { text, parsed, .. } => match serde_json::from_slice::<Saved>(state)
+            {
+                Ok(saved) => {
+                    *text = saved.text;
+                    *parsed = saved.parsed;
+                    Ok(())
+                }
+                Err(error) => Err(format!("the parser's state does not decode: {error}")),
+            },
+        })
+    }
+
+    /// Applies the bound video family's rules that need no media.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Module`] when the session's processor is gone.
+    pub fn check_video(&mut self, spec: &VideoSpec) -> Result<Result<(), InputError>, Error> {
+        Ok(match self.processor()? {
+            Processor::Builtin(builtin) => builtin.check_video(spec),
+            Processor::Module { .. } => Err(serves_chat()),
+        })
+    }
+
+    /// Processes a video request whose references were probed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Module`] when the session's processor is gone.
+    pub fn process_video(
+        &mut self,
+        process: &Process,
+    ) -> Result<Result<VideoInput, InputError>, Error> {
+        let tokenizer = Arc::clone(&self.binding.tokenizer);
+        Ok(match self.processor()? {
+            Processor::Builtin(builtin) => builtin.process_video(process, &Vocabulary(&tokenizer)),
+            Processor::Module { .. } => Err(serves_chat()),
+        })
+    }
+}
+
+/// The refusal of a video call to a session of the module's processor, which binds chat alone.
+fn serves_chat() -> InputError {
+    InputError::Internal("the deployment's processor serves chat, not video".to_owned())
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(Processor::Builtin(builtin)) = self.processor.take() {
+            self.binding.release(*builtin);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(reasoning: &str, content: &str, calls: &[(&str, &str)]) -> Parsed {
+        Parsed {
+            reasoning: reasoning.to_owned(),
+            content: content.to_owned(),
+            calls: calls
+                .iter()
+                .map(|(name, arguments)| ((*name).to_owned(), (*arguments).to_owned()))
+                .collect(),
+        }
+    }
+
+    /// Successive parses stream as what each gained: text appended, a call opened with its
+    /// arguments so far, and the arguments the call gained after.
+    #[test]
+    fn a_parse_streams_what_it_gained() {
+        let first = parsed("thin", "", &[]);
+        let second = parsed("think", "Hi", &[("get", "{\"a\"")]);
+        let third = parsed("think", "Hi", &[("get", "{\"a\": 1}")]);
+
+        assert_eq!(
+            gained(&Parsed::default(), &first).unwrap(),
+            [Event::Reasoning("thin".to_owned())]
+        );
+        assert_eq!(
+            gained(&first, &second).unwrap(),
+            [
+                Event::Reasoning("k".to_owned()),
+                Event::Content("Hi".to_owned()),
+                Event::ToolCall {
+                    name: "get".to_owned()
+                },
+                Event::Arguments("{\"a\"".to_owned()),
+            ]
+        );
+        assert_eq!(
+            gained(&second, &third).unwrap(),
+            [Event::Arguments(": 1}".to_owned())]
+        );
+        assert!(gained(&third, &third).unwrap().is_empty());
+    }
+
+    /// A parse that takes back what an earlier one returned fails the response.
+    #[test]
+    fn a_parse_that_takes_text_back_is_refused() {
+        let before = parsed("", "Hello", &[]);
+        assert!(gained(&before, &parsed("", "Help", &[])).is_err());
+        assert!(gained(&parsed("", "", &[("a", "")]), &parsed("", "", &[])).is_err());
+    }
+
+    /// A message parses from OpenAI's shape, its absent fields empty.
+    #[test]
+    fn a_message_parses_from_the_api_shape() {
+        let message = br#"{"content": "Hi", "tool_calls": [{"type": "function",
+            "function": {"name": "get", "arguments": "{}"}}]}"#;
+        assert_eq!(
+            Parsed::of(message).unwrap(),
+            parsed("", "Hi", &[("get", "{}")])
+        );
+        assert!(Parsed::of(b"[1]").is_err());
+    }
+}

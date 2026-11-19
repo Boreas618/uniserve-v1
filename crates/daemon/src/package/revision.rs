@@ -8,7 +8,6 @@
 //!     41/  source/  lock.toml  revision.toml
 //!     42/  source/  lock.toml  revision.toml
 //!   current -> revisions/41
-//!   program-state/
 //! ```
 //!
 //! `source/` holds the root package's own files (its `Cargo.toml` and `Cargo.lock` among them);
@@ -55,9 +54,6 @@ const CURRENT: &str = "current";
 /// The directory of the revisions.
 const REVISIONS: &str = "revisions";
 
-/// The directory of the programs' saved states, which belong to no revision.
-pub const PROGRAM_STATE: &str = "program-state";
-
 /// The revisions a state directory keeps when no option states another number, beside the
 /// current one and the one that converges.
 pub const KEPT: usize = 64;
@@ -89,7 +85,7 @@ pub struct Changed {
     pub next: Option<toml::Value>,
 }
 
-/// What a revision's `revision.toml` records: when and by whom it was written, what it changed
+/// What a revision's `revision.toml` records: when it was written and who submitted it, what it changed
 /// and how, and how its change ended.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Record {
@@ -100,7 +96,7 @@ pub struct Record {
     /// Who submitted it: `start` for the package a node started with, `operator` for a run of
     /// `uniserve serve` while the deployment serves, or the name of the controller whose
     /// returned options it is.
-    pub writer: String,
+    pub submitter: String,
     /// Where the package was read from: its address, the directory, the commit and the digest
     /// of what its module is built from.
     pub source: super::Source,
@@ -167,8 +163,6 @@ impl Revisions {
     /// Fails when the directory cannot be created.
     pub fn open(root: PathBuf) -> anyhow::Result<Self> {
         std::fs::create_dir_all(root.join(REVISIONS))
-            .with_context(|| format!("creating the state directory {}", root.display()))?;
-        std::fs::create_dir_all(root.join(PROGRAM_STATE))
             .with_context(|| format!("creating the state directory {}", root.display()))?;
         Ok(Self {
             root,
@@ -249,11 +243,6 @@ impl Revisions {
     /// The state directory.
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    /// The directory of the programs' saved states.
-    pub fn program_state(&self) -> PathBuf {
-        self.root.join(PROGRAM_STATE)
     }
 
     /// The directory of revision `number`.
@@ -345,7 +334,7 @@ impl Revisions {
         })
     }
 
-    /// Writes the next revision, `package` as `writer` wrote it, with the `changes` it makes of
+    /// Writes the next revision, `package` as `submitter` submitted it, with the `changes` it makes of
     /// `previous` (the current revision's package, `None` for a deployment that starts from
     /// nothing), synced, and returns its number. `image` states that the change runs another
     /// `uniserve` executable, which the daemon's exec takes whatever options change. Its change
@@ -357,7 +346,7 @@ impl Revisions {
     pub fn begin(
         &self,
         package: &Package,
-        writer: &str,
+        submitter: &str,
         previous: Option<&Package>,
         changes: &[Change],
         image: bool,
@@ -376,7 +365,7 @@ impl Revisions {
         let record = Record {
             revision: number,
             time: humantime::format_rfc3339_millis(SystemTime::now()).to_string(),
-            writer: writer.to_owned(),
+            submitter: submitter.to_owned(),
             source: package.source.clone(),
             checkpoint: package
                 .config
@@ -599,7 +588,7 @@ mod tests {
             .begin(&second, "chunk", Some(&first), &changes, false)
             .unwrap();
         let record = revisions.record(two).unwrap();
-        assert_eq!(record.writer, "chunk");
+        assert_eq!(record.submitter, "chunk");
         assert_eq!(record.effect, Some(Effect::Step));
         assert_eq!(
             record.changes,
@@ -681,12 +670,6 @@ mod tests {
                 revision: 1,
                 arguments: toml::Table::new(),
             },
-            programs: Default::default(),
-            processing: Some(proto::module::PackageRevision {
-                backend: "processing".to_owned(),
-                revision: 2,
-                arguments: toml::Table::new(),
-            }),
         };
         revisions.lock(one, &modules).unwrap();
         assert_eq!(revisions.load(one).unwrap().lock, Some(modules));

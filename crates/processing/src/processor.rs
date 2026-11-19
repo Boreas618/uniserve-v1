@@ -1,26 +1,24 @@
-//! The processing program: a build's families served through the processing interface
-//! (`scheduling::processing`), as the leader daemon loads it per epoch.
+//! The built-in processor: the request side of the families the base serves natively, a family
+//! bound to one checkpoint.
 //!
-//! [`Program`] implements the interface over a list of families ([`Families`]), which a program
-//! crate exports: the release's (`crates/processing/program`) over [`Release`], `crate::FAMILIES`,
-//! and the daemon tests' (`crates/processing/testing`) over its test families. An instance is
-//! bound to one family and one checkpoint ([`Program::bind_with`]): a chat family's binding reads
-//! the checkpoint's files the family declared ([`declare`]), compiles its template and states the
+//! [`Processor::bind`] binds one family of a list (`crate::FAMILIES` when the daemon serves, a
+//! test's own list in the daemon's tests) to one checkpoint: a chat family's binding reads the
+//! checkpoint's files the family declared ([`declare`]), compiles its template and states the
 //! model's facts; a video family's binds the family's processor to what the workers described.
-//! The bound instance renders chat requests, parses one response at a time and applies a video
-//! family's rules.
+//! The bound processor renders chat requests, parses one response at a time and applies a video
+//! family's rules. The daemon links it natively and calls it on its request path; a deployment's
+//! module that registers a `uniserve::handler::Processor` for the checkpoint's architecture
+//! renders and parses its chat requests in its place.
 //!
-//! The vocabulary of the bound checkpoint's tokenizer is the daemon's, which a module reaches
-//! through its host functions ([`HostVocabulary`]); the calls that read it take it as a value,
-//! so a native build of the crate drives the same code with a vocabulary of its own.
+//! The vocabulary of the bound checkpoint's tokenizer is the daemon's, which the calls that read
+//! it take as a value.
 
 use std::collections::BTreeSet;
-use std::marker::PhantomData;
 
 use scheduling::processing::video::{self, Facts, InputError, Process, VideoInput, VideoSpec};
 use scheduling::processing::{
-    self as interface, Bind, Bound, ChatFacts, CheckpointFile, Event, ImageSize, Open, Processing,
-    Prompt, Refusal, Render, SamplingDefaults, Segment,
+    self as interface, Bind, Bound, ChatFacts, CheckpointFile, Event, ImageSize, Open, Prompt,
+    Refusal, Render, SamplingDefaults, Segment,
 };
 use serde_json::Value;
 
@@ -31,30 +29,12 @@ use crate::image::ImageProcessor;
 use crate::output::{self, Delimiters, Options, Parser};
 use crate::serving::{ChatProfile, ChatTemplate, Serving};
 use crate::video::{VideoBinding, VideoProcessor};
-use crate::vocabulary::{Vocabulary, VocabularyError};
+use crate::vocabulary::Vocabulary;
 
-/// The families a processing program serves.
-pub trait Families: 'static {
-    /// The families, in the order the program declares them.
-    fn families() -> &'static [Family];
-}
-
-/// The release's families (`crate::FAMILIES`), which the release's program
-/// (`crates/processing/program`) exports and the native tests and bench drive.
-pub struct Release;
-
-impl Families for Release {
-    fn families() -> &'static [Family] {
-        &crate::FAMILIES
-    }
-}
-
-/// One instance of the processing program over the families `F`: the family it is bound to and
-/// the parser of the response it serves.
-pub struct Program<F> {
+/// A family bound to one checkpoint, and the parser of the response it serves.
+pub struct Processor {
     binding: Binding,
     parser: Option<Parser>,
-    families: PhantomData<F>,
 }
 
 /// What an instance is bound to.
@@ -100,8 +80,8 @@ impl Chat {
     }
 }
 
-/// The declaration of `family` the program states (`families`): its identity, its claims, and
-/// the files of a checkpoint its binding reads.
+/// The declaration of `family`: its identity, its claims, and the files of a checkpoint its
+/// binding reads.
 pub fn declare(family: &Family) -> interface::Family {
     let serving = match family.serving {
         Serving::Chat(profile) => interface::Serving::Chat {
@@ -168,23 +148,27 @@ fn chat_files(profile: ChatProfile) -> Vec<CheckpointFile> {
     files
 }
 
-impl<F: Families> Program<F> {
-    /// Binds `bind.family` to the checkpoint `bind` states, resolving the control tokens the
-    /// family names through `vocabulary`, the checkpoint's tokenizer; and the facts the daemon
-    /// serves the model with.
+impl Processor {
+    /// Binds `bind.family`, one of `families`, to the checkpoint `bind` states, resolving the
+    /// control tokens the family names through `vocabulary`, the checkpoint's tokenizer; and the
+    /// facts the daemon serves the model with.
     ///
     /// # Errors
     ///
-    /// Names the family when the program serves none of its identity, a file the family reads
+    /// Names the family when `families` holds none of its identity, a file the family reads
     /// that the checkpoint does not publish or that does not parse, a context length the
     /// configuration does not state where the family keeps it, a template that is missing or
     /// does not compile, processor options the family does not take, and a video family's
     /// description or processor files that are not its own.
-    pub fn bind_with(bind: Bind, vocabulary: &dyn Vocabulary) -> Result<(Self, Bound), String> {
-        let family = F::families()
+    pub fn bind(
+        families: &[Family],
+        bind: Bind,
+        vocabulary: &dyn Vocabulary,
+    ) -> Result<(Self, Bound), String> {
+        let family = families
             .iter()
             .find(|family| family.id == bind.family)
-            .ok_or_else(|| format!("this program serves no family {:?}", bind.family))?;
+            .ok_or_else(|| format!("no family {:?} is served", bind.family))?;
         let (binding, bound) = match family.serving {
             Serving::Chat(profile) => {
                 let (chat, facts) = bind_chat(family, profile, &bind, vocabulary)?;
@@ -223,7 +207,6 @@ impl<F: Families> Program<F> {
             Self {
                 binding,
                 parser: None,
-                families: PhantomData,
             },
             bound,
         ))
@@ -236,7 +219,7 @@ impl<F: Families> Program<F> {
     ///
     /// The bound family's refusal, and an internal failure for an instance bound to a chat
     /// family.
-    pub fn process_with(
+    pub fn process_video(
         &self,
         process: &Process,
         vocabulary: &dyn Vocabulary,
@@ -494,16 +477,13 @@ fn prompt(
     Ok(Prompt { segments })
 }
 
-impl<F: Families> Processing for Program<F> {
-    fn families() -> Vec<interface::Family> {
-        F::families().iter().map(declare).collect()
-    }
-
-    fn bind(bind: Bind) -> Result<(Self, Bound), String> {
-        Self::bind_with(bind, &HostVocabulary)
-    }
-
-    fn render(&mut self, render: Render) -> Result<Prompt, Refusal> {
+impl Processor {
+    /// The prompt of one chat request.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a request the family's prompt cannot be made of.
+    pub fn render(&mut self, render: Render) -> Result<Prompt, Refusal> {
         let chat = self.chat().map_err(Refusal::new)?;
         let text = chat
             .renderer
@@ -511,7 +491,12 @@ impl<F: Families> Processing for Program<F> {
         prompt(text, &render.images, chat.images.as_deref())
     }
 
-    fn open(&mut self, open: Open) -> Result<(), String> {
+    /// Opens the parser of one response, replacing the one the processor held.
+    ///
+    /// # Errors
+    ///
+    /// Why the request's tools cannot be parsed against.
+    pub fn open(&mut self, open: Open) -> Result<(), String> {
         let chat = self.chat()?;
         let options = Options {
             reasoning: chat.reasoning && chat.profile.reasoning.is_some(),
@@ -528,23 +513,39 @@ impl<F: Families> Processing for Program<F> {
         Ok(())
     }
 
-    fn push(&mut self, text: &str) -> Result<Vec<Event>, String> {
+    /// The events one decoded update parses into.
+    ///
+    /// # Errors
+    ///
+    /// Fails the response, naming the malformed output.
+    pub fn push(&mut self, text: &str) -> Result<Vec<Event>, String> {
         self.parser()?.push(text).map_err(|error| error.report())
     }
 
-    fn finish(&mut self) -> Result<Vec<Event>, String> {
+    /// The events the parser held back, at the end of generation.
+    ///
+    /// # Errors
+    ///
+    /// Fails the response when the output ended inside a structure.
+    pub fn finish(&mut self) -> Result<Vec<Event>, String> {
         let events = self.parser()?.finish().map_err(|error| error.report());
         self.parser = None;
         events
     }
 
-    fn save(&self) -> Vec<u8> {
+    /// The open parser's state, which [`Self::restore`] takes back.
+    pub fn save(&self) -> Vec<u8> {
         let state = self.parser.as_ref().map(Parser::save);
         // A state of strings, flags and counts always encodes.
         serde_json::to_vec(&state).unwrap_or_default()
     }
 
-    fn restore(&mut self, state: &[u8]) -> Result<(), String> {
+    /// Restores a parser from the state [`Self::save`] returned.
+    ///
+    /// # Errors
+    ///
+    /// Why the state is not one a processor saved.
+    pub fn restore(&mut self, state: &[u8]) -> Result<(), String> {
         let state: Option<output::State> = serde_json::from_slice(state)
             .map_err(|error| format!("the parser's state does not decode: {error}"))?;
         let Some(state) = state else {
@@ -558,26 +559,13 @@ impl<F: Families> Processing for Program<F> {
         Ok(())
     }
 
-    fn check_video(&self, spec: &VideoSpec) -> Result<(), InputError> {
+    /// Applies the bound video family's rules that need no media.
+    ///
+    /// # Errors
+    ///
+    /// Refuses the request, naming the parameter at fault.
+    pub fn check_video(&self, spec: &VideoSpec) -> Result<(), InputError> {
         self.video()?.check(spec)
-    }
-
-    fn process_video(&self, process: Process) -> Result<VideoInput, InputError> {
-        self.process_with(&process, &HostVocabulary)
-    }
-}
-
-/// The vocabulary of the bound checkpoint's tokenizer, which the daemon holds and a module
-/// reaches through `uniserve.token` and `uniserve.encode`.
-pub struct HostVocabulary;
-
-impl Vocabulary for HostVocabulary {
-    fn token_id(&self, token: &str) -> Option<u32> {
-        interface::guest::token(token)
-    }
-
-    fn encode(&self, text: &str) -> Result<Vec<u32>, VocabularyError> {
-        interface::guest::encode_text(text).map_err(|error| VocabularyError(error.into()))
     }
 }
 

@@ -4,7 +4,7 @@
 // directory) and reads the files its family declares. The server identifies the served model
 // family from the checkpoint itself, by what its root `config.json` or, for a diffusers pipeline,
 // its root index declares, among the families the epoch's processing program declares
-// (`crate::api::program::Program::resolve`). The result is one [`ModelConfig`], built at startup
+// (`crate::api::processing::Processors::resolve`). The result is one [`ModelConfig`], built at startup
 // by `ModelConfig::load` in `input::processor` from what the program's binding of the family
 // states. The leader's startup reads it, and `Processor::new` then binds the worker's
 // capabilities onto it before request preprocessing and discovery share it immutably.
@@ -244,7 +244,7 @@ mod tests {
             max_model_len.and_then(std::num::NonZeroU32::new),
             &proto::config::ChatConfig::default(),
             &serde_json::Map::new(),
-            &crate::api::test_support::program(),
+            &crate::api::test_support::processors(),
         )
         .await
         .map(|loaded| loaded.config)
@@ -305,7 +305,7 @@ mod tests {
     /// none is refused: no checkpoint figure implies one; a chat family has no pipeline form.
     #[test]
     fn a_pipeline_admits_the_prompt_length_its_deployment_states() {
-        let program = crate::api::test_support::program();
+        let program = crate::api::test_support::processors();
         let family = |id: &str| {
             program
                 .families()

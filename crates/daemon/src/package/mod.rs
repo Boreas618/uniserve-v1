@@ -28,7 +28,6 @@ use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
-use crate::config::program::Source as ProgramSource;
 use crate::config::{Config, Stated};
 
 /// The package's manifest.
@@ -39,10 +38,6 @@ pub const LOCKFILE: &str = "Cargo.lock";
 
 /// The key of the manifest's `[package.metadata]` that holds the deployment's options.
 pub const METADATA: &str = "uniserve";
-
-/// The directory of the package that holds its program crates (`[programs.<name>]`'s
-/// `source = "programs/<dir>"`).
-const PROGRAMS: &str = "programs";
 
 /// The interface crate: a package that depends on it registers implementations of interfaces,
 /// so it has a module the engines build and load.
@@ -173,15 +168,13 @@ impl Package {
             directory: source.directory.to_string_lossy().into_owned(),
             digest: source.digest.clone(),
         });
-        let package = Self {
+        Ok(Self {
             name,
             source,
             config,
             stated,
             files,
-        };
-        package.check_programs()?;
-        Ok(package)
+        })
     }
 
     /// A package named `name` of `config`'s options and no source but its manifest: what a
@@ -209,8 +202,7 @@ impl Package {
     ///
     /// # Errors
     ///
-    /// Fails when the manifest does not parse, the configuration has no TOML form, or it takes a
-    /// program from a directory the package lacks.
+    /// Fails when the manifest does not parse, or the configuration has no TOML form.
     pub fn with_config(&self, config: Config) -> anyhow::Result<Self> {
         let text = self
             .files
@@ -245,22 +237,6 @@ impl Package {
         Ok(package)
     }
 
-    /// Checks that every program the configuration takes from the package has its crate there:
-    /// a `Cargo.toml` in its directory under `programs/`.
-    fn check_programs(&self) -> anyhow::Result<()> {
-        for (name, program) in &self.config.programs {
-            if let ProgramSource::Package(directory) = &program.source {
-                ensure!(
-                    self.files
-                        .contains_key(&Path::new(PROGRAMS).join(directory).join(MANIFEST)),
-                    "`programs.{name}` takes its source from `{PROGRAMS}/{directory}`, where the \
-                     package holds no `{MANIFEST}`"
-                );
-            }
-        }
-        Ok(())
-    }
-
     /// Whether `other` is this package as a deployment serves it: the same name, options,
     /// files, address and digest of its module's source. The commit of the repository a local
     /// directory lies in is a record and no part of it: another commit of that repository that
@@ -280,19 +256,6 @@ impl Package {
             && *config == other.config
             && *stated == other.stated
             && *files == other.files
-    }
-
-    /// The files of the crate in the package's `programs/<directory>`, by their path relative to
-    /// that directory: what a program is compiled from.
-    pub fn crate_files(&self, directory: &str) -> BTreeMap<PathBuf, Vec<u8>> {
-        let root = Path::new(PROGRAMS).join(directory);
-        self.files
-            .iter()
-            .filter_map(|(path, contents)| {
-                let relative = path.strip_prefix(&root).ok()?;
-                Some((relative.to_owned(), contents.clone()))
-            })
-            .collect()
     }
 
     /// The package's options as TOML: its configuration's non-default options, the table its

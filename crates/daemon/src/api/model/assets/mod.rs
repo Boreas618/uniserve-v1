@@ -6,8 +6,8 @@
 //! Either way a checkpoint is read from a local directory, which is also what the engines open
 //! ([`Checkpoint`]).
 //!
-//! Which files of that directory are read is what the checkpoint's family declares in the
-//! epoch's processing program: the root files that declare the family ([`declared_family`]); a
+//! Which files of that directory are read is what the checkpoint's family declares to the
+//! built-in processor: the root files that declare the family ([`declared_family`]); a
 //! chat checkpoint's tokenizer and the files its family's binding reads ([`ChatFiles`]); a
 //! diffusers pipeline's stage folders, over the release a layered checkpoint pins
 //! ([`PipelineCheckpoint`]). Every failure is this module's [`Error`].
@@ -15,9 +15,9 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use scheduling::processing::Family;
+use scheduling::processing::{Family, RootFile};
 
-use crate::api::program::Program;
+use crate::api::processing::Processors;
 
 pub mod error;
 mod files;
@@ -129,22 +129,41 @@ fn optional_text(directory: &Path, name: &str) -> Result<Option<String>> {
         .transpose()
 }
 
-/// The family of `program` the checkpoint in `directory` declares in the root files the
-/// program's families declare their classes in ([`Program::root_files`]), under the processing
-/// interface's one rule ([`Program::resolve`]).
+/// The family of `processors` the checkpoint in `directory` declares in the root files the
+/// families declare their classes in ([`Processors::root_files`]), under the one rule of
+/// resolution ([`Processors::resolve`]).
 ///
 /// # Errors
 ///
-/// Returns [`Error::Family`] when the checkpoint declares no family `program` serves, and the
+/// Returns [`Error::Family`] when the checkpoint declares no family `processors` serves, and the
 /// errors of reading the root files.
-pub fn declared_family(directory: &Path, program: &Program) -> Result<Family> {
+pub fn declared_family(directory: &Path, processors: &Processors) -> Result<Family> {
     let mut files = Vec::new();
-    for file in program.root_files() {
+    for file in processors.root_files() {
         if let Some(text) = optional_text(directory, file.name())? {
             files.push((file, text));
         }
     }
-    Ok(program
+    Ok(processors
         .resolve(files.iter().map(|(file, text)| (*file, text.as_str())))?
         .clone())
+}
+
+/// The architecture the checkpoint in `directory` states (`specs/design.md` §3.4): the first of
+/// `architectures` in its `config.json`; `None` for a checkpoint that publishes none or states
+/// none there.
+///
+/// # Errors
+///
+/// The errors of reading the file.
+pub fn architecture(directory: &Path) -> Result<Option<String>> {
+    let Some(text) = optional_text(directory, RootFile::Config.name())? else {
+        return Ok(None);
+    };
+    let config: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+
+    Ok(config
+        .pointer("/architectures/0")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned))
 }

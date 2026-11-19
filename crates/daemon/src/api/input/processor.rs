@@ -1,25 +1,26 @@
 //! Load-time model resolution and the lowering of requests into engine requests.
 //!
-//! `ModelConfig::load` resolves the checkpoint's family among the families the epoch's
-//! processing program declares (`crate::api::program::Program::resolve`), reads the files the
-//! family declares and the tokenizer, and binds the family to them in the program: a chat
-//! family's binding states the model's facts; a video family binds once its workers described
-//! the placed denoiser ([`LoadedBinding`]). [`Processor::new`] then binds the generation limits
+//! `ModelConfig::load` resolves the checkpoint's family among the families the built-in
+//! processor serves (`crate::api::processing::Processors::resolve`), reads the files the family
+//! declares and the tokenizer, and binds the family to them: a chat family's binding states the
+//! model's facts, and is rendered and parsed by the deployment's processor when its module
+//! registers one for the checkpoint's architecture; a video family binds once its workers
+//! described the placed denoiser ([`LoadedBinding`]). [`Processor::new`] then binds the generation limits
 //! the started workers report, and the result is shared immutably by the serving runtime.
 //!
 //! [`Processor`] is the deployment's input processing, as vLLM's `Processor` is: it binds the
-//! tokenizer, the program's binding, the generation limits and the sampling defaults, and
+//! tokenizer, the family's binding, the generation limits and the sampling defaults, and
 //! [`Processor::process`] turns one parsed chat request into the engine's
 //! [`GenerationRequest`], the lowering its output processing is built from
-//! (`proto::handoff::Lowering`), and the request's instance of the program
-//! ([`Session`]), which rendered its prompt and parses its response. A video deployment's
-//! `VideoService` produces its `DiffusionRequest`s through the same program.
+//! (`proto::handoff::Lowering`), and the request's processor ([`Session`]), which rendered its
+//! prompt and parses its response. A video deployment's `VideoService` produces its
+//! `DiffusionRequest`s through the same binding.
 
 use std::sync::Arc;
 
 use crate::api::model::ModelConfig;
 use crate::api::model::assets::{self, ChatFiles, Checkpoint, Hub, PipelineCheckpoint, Source};
-use crate::api::program::{Binding, Program, Session};
+use crate::api::processing::{Binding, Processors, Session};
 use crate::api::tokenizer::{DynTokenizer, HuggingFaceTokenizer, TokenizerError};
 use proto::handoff;
 use proto::request::{
@@ -36,7 +37,7 @@ use crate::api::protocol::{
     ChatCompletionRequest, ChatMessage, ChatModality, ChatToolChoice, ContentPart, MessageContent,
 };
 
-/// The deployment's input processing: the tokenizer and the program binding that turn a parsed
+/// The deployment's input processing: the tokenizer and the family's binding that turn a parsed
 /// request into the engine's request. Runtime capabilities are fixed at construction, before
 /// this value is shared.
 ///
@@ -45,8 +46,7 @@ use crate::api::protocol::{
 pub struct Processor {
     pub(super) config: ModelConfig,
     pub(super) tokenizer: DynTokenizer,
-    /// The family bound to the checkpoint in the epoch's processing program, whose instances
-    /// requests check out.
+    /// The family bound to the checkpoint, whose processors requests check out.
     binding: Arc<Binding>,
     /// The video service of a video deployment.
     video: Option<VideoService>,
@@ -81,7 +81,7 @@ pub enum ModelResolutionError {
         source: std::io::Error,
     },
     /// Model files or profile metadata cannot be resolved, or the checkpoint declares no family
-    /// the epoch's processing program serves.
+    /// the built-in processor serves.
     #[error(transparent)]
     Assets(#[from] crate::api::model::assets::Error),
     /// A family that serves video is declared by a checkpoint with no pipeline index.
@@ -93,9 +93,9 @@ pub enum ModelResolutionError {
     /// The model tokenizer cannot be loaded.
     #[error(transparent)]
     Tokenizer(#[from] TokenizerError),
-    /// The processing program refuses the checkpoint or the options, or fails.
+    /// The family refuses the checkpoint or the options, or the deployment's processor fails.
     #[error(transparent)]
-    Program(#[from] crate::api::program::Error),
+    Processing(#[from] crate::api::processing::Error),
     /// A binding states facts of another kind than its family serves.
     #[error("the {family} family's binding states facts of another kind than it serves")]
     Facts {
@@ -118,21 +118,21 @@ pub struct LoadedModel {
     pub config: ModelConfig,
     /// The prompt tokenizer.
     pub tokenizer: DynTokenizer,
-    /// The family bound, or to bind, in the epoch's processing program.
+    /// The family bound, or to bind.
     pub binding: LoadedBinding,
     /// The checkpoint in the local directories its engines open.
     pub checkpoint: Checkpoint,
 }
 
-/// A loaded checkpoint's family in the epoch's processing program.
+/// A loaded checkpoint's family.
 pub enum LoadedBinding {
     /// A chat family, bound to the checkpoint.
     Chat(Arc<Binding>),
     /// A video family, with what it binds with beside the description its workers state once
     /// they started.
     Video {
-        /// The program.
-        program: Arc<Program>,
+        /// The processors it binds among.
+        processors: Arc<Processors>,
         /// The pipeline files and options it binds with.
         bind: Box<Bind>,
     },
@@ -150,7 +150,7 @@ pub fn pipeline_tokenizer(
     Ok(HuggingFaceTokenizer::load(&directory)?)
 }
 
-/// The deployment's chat options as the processing program reads them: the configured template's
+/// The deployment's chat options as the built-in processor reads them: the configured template's
 /// source (a file's read exactly as written), its arguments, its content shape, and whether
 /// reasoning is answered apart from content.
 ///
@@ -197,10 +197,11 @@ fn chat_options(
 
 impl ModelConfig {
     /// Loads the checkpoint `model` states, with the adapter `adapter` states: its facts, the
-    /// tokenizer, its family bound in the epoch's processing `program`, and the local
-    /// directories its engines open.
+    /// tokenizer, its family bound among `processors`, and the local directories its engines
+    /// open.
     ///
-    /// The checkpoint's root files declare its family among the program's, which decides what
+    /// The checkpoint's root files declare its family among the built-in processor's, which
+    /// decides what
     /// else is read: a chat checkpoint's every file (its engines read it whole), its tokenizer
     /// and the files its family declares, which the family is bound to with the deployment's
     /// chat options (`chat`) and processor options (`mm_processor_kwargs`); a diffusers
@@ -212,7 +213,7 @@ impl ModelConfig {
     ///
     /// # Errors
     ///
-    /// Fails when the checkpoint's files cannot be resolved or read, no family of `program`
+    /// Fails when the checkpoint's files cannot be resolved or read, no family of `processors`
     /// serves it, or the family refuses the checkpoint or the options.
     pub async fn load(
         hub: &Hub,
@@ -221,13 +222,13 @@ impl ModelConfig {
         max_model_len: Option<std::num::NonZeroU32>,
         chat: &proto::config::ChatConfig,
         processor_options: &serde_json::Map<String, serde_json::Value>,
-        program: &Arc<Program>,
+        processors: &Arc<Processors>,
     ) -> std::result::Result<LoadedModel, ModelResolutionError> {
         let max_model_len = max_model_len.map(std::num::NonZeroU32::get);
         let snapshot = model.locate(hub).await?;
         snapshot.fetch(assets::root_file).await?;
         let directory = snapshot.directory();
-        let family = assets::declared_family(directory, program)?;
+        let family = assets::declared_family(directory, processors)?;
         let adapter = match adapter {
             Some(adapter) => Some(adapter.directory(hub).await?),
             None => None,
@@ -267,7 +268,7 @@ impl ModelConfig {
                     config: Self::from_pipeline(family, max_model_len)?,
                     tokenizer,
                     binding: LoadedBinding::Video {
-                        program: Arc::clone(program),
+                        processors: Arc::clone(processors),
                         bind: Box::new(bind),
                     },
                     checkpoint: Checkpoint {
@@ -291,7 +292,8 @@ impl ModelConfig {
             max_model_len,
             video: None,
         };
-        let binding = program.bind(bind, Arc::clone(&tokenizer))?;
+        let architecture = assets::architecture(directory)?;
+        let binding = processors.bind(bind, Arc::clone(&tokenizer), architecture.as_deref())?;
         let Bound::Chat(facts) = binding.facts() else {
             return Err(ModelResolutionError::Facts { family: family.id });
         };
@@ -316,21 +318,20 @@ impl Processor {
         Arc::clone(&self.tokenizer)
     }
 
-    /// The family's binding in the epoch's processing program, whose instances its requests
-    /// check out.
+    /// The family's binding, whose processors its requests check out.
     pub fn binding(&self) -> &Arc<Binding> {
         &self.binding
     }
 
-    /// The epoch's processing program.
-    pub fn program(&self) -> &Arc<Program> {
-        self.binding.program()
+    /// The processors the deployment's requests are processed with.
+    pub fn processors(&self) -> &Arc<Processors> {
+        self.binding.processors()
     }
 
     /// Binds model resources to the generation limits the started workers
     /// report in their handshake, without rebuilding model data.
     ///
-    /// `binding` is the family bound in the epoch's processing program; `video` the video
+    /// `binding` is the family bound to the checkpoint; `video` the video
     /// service a video pipeline's denoiser handshake built.
     ///
     /// # Errors
@@ -447,7 +448,7 @@ impl Processor {
     }
 
     /// Lowers one chat completion request into its engine request, the lowering its output
-    /// processing is built from, and the request's instance of the processing program.
+    /// processing is built from, and the request's processor.
     ///
     /// The engine request carries the rendered and tokenized prompt, the sampling parameters
     /// (each of the request's controls over the checkpoint's defaults), the generation length,
@@ -465,7 +466,7 @@ impl Processor {
     /// # Errors
     ///
     /// Returns `ServeError::UnsupportedFeature` for a feature the deployment does not serve,
-    /// `ServeError::Processing` when the program fails, and `ServeError::Tokenize` for every
+    /// `ServeError::Processing` when the processor fails, and `ServeError::Tokenize` for every
     /// failure of lowering, rendering, tokenization, validation and resource sizing.
     pub fn process(
         &self,
@@ -564,7 +565,7 @@ impl Processor {
 }
 
 /// The prompt's ids from its last special token on, the whole prompt when it holds none: what
-/// decides the region a response's generation starts in, as the processing program reads it
+/// decides the region a response's generation starts in, as the built-in processor reads it
 /// (`scheduling::processing::Open::prompt`).
 pub fn prompt_tail<'p>(tokenizer: &HuggingFaceTokenizer, prompt: &'p [u32]) -> &'p [u32] {
     let start = prompt
@@ -717,7 +718,7 @@ impl Processor {
     /// Renders `request`'s prompt in `session` and tokenizes it into `generation`, with its
     /// image blocks, its generation length and its stop tokens.
     ///
-    /// The program states the prompt as text segments, each tokenized here without special
+    /// The processor states the prompt as text segments, each tokenized here without special
     /// tokens (the tokenizer splits the added tokens a segment's text names), and the blocks of
     /// the request's images, each written where its segment stands, in the order the images were
     /// fetched. An image's digest, which keys its encodings, covers its bytes and the request's
@@ -925,7 +926,7 @@ mod tests {
             None,
             &proto::config::ChatConfig::default(),
             &serde_json::Map::new(),
-            &crate::api::test_support::program(),
+            &crate::api::test_support::processors(),
         )
         .await
         .unwrap();
