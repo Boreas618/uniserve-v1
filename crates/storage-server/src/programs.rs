@@ -184,10 +184,10 @@ fn state_file(directory: &FilePath, name: &str) -> PathBuf {
     directory.join(format!("{name}.state"))
 }
 
-/// A saved state as its file holds it: the arguments the program ran with, and the JSON of its
-/// fields, as its `save` replied them.
+/// A program's state as its file holds it: the arguments the program ran with, and the JSON of
+/// its fields, as its `save` replied them.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Saved {
+struct Snapshot {
     args: serde_json::Value,
     state: serde_json::Value,
 }
@@ -200,13 +200,13 @@ fn write_state(
     args: &serde_json::Value,
     state: &[u8],
 ) -> io::Result<()> {
-    let saved = Saved {
+    let snapshot = Snapshot {
         args: args.clone(),
         state: serde_json::from_slice(state)?,
     };
     std::fs::create_dir_all(directory)?;
     let temporary = directory.join(format!(".{name}.state.new"));
-    std::fs::write(&temporary, serde_json::to_vec(&saved)?)?;
+    std::fs::write(&temporary, serde_json::to_vec(&snapshot)?)?;
     std::fs::File::open(&temporary)?.sync_all()?;
     std::fs::rename(&temporary, state_file(directory, name))
 }
@@ -224,12 +224,12 @@ fn read_state(setup: &KvProgram) -> Result<Option<Vec<u8>>, String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("reading {}: {error}", file.display())),
     };
-    let saved: Saved = serde_json::from_slice(&text)
+    let snapshot: Snapshot = serde_json::from_slice(&text)
         .map_err(|error| format!("{} holds no saved state: {error}", file.display()))?;
-    if saved.args != setup.args {
+    if snapshot.args != setup.args {
         return Ok(None);
     }
-    serde_json::to_vec(&saved.state)
+    serde_json::to_vec(&snapshot.state)
         .map(Some)
         .map_err(|error| error.to_string())
 }
@@ -406,13 +406,9 @@ impl Programs {
         running.save();
 
         for found in moves.unwrap_or_default() {
-            match carried(&tiering.directory, found) {
-                Carried::Upload(key) => upload.keys.push(::storage::protocol::Key(key.0)),
-                Carried::Refused(reason) => running.note(ProgramEvent::Refused {
-                    hook: "tiering".to_owned(),
-                    reason,
-                }),
-                Carried::Skipped(reason) => running.note(ProgramEvent::Skipped { reason }),
+            match carry(&tiering.directory, found) {
+                Ok(key) => upload.keys.push(::storage::protocol::Key(key.0)),
+                Err(event) => running.note(event),
             }
         }
         upload
@@ -570,18 +566,16 @@ fn transport_name(transport: Transport) -> &'static str {
     }
 }
 
-/// What the server does with one move of the tiering hook.
-enum Carried {
-    /// A copy of a host page of this node into Mooncake Store.
-    Upload(Key),
-    /// A move between places the directory does not have.
-    Refused(String),
-    /// A move this server cannot make.
-    Skipped(String),
-}
-
-/// What the server does with `found`, a move over `directory`.
-fn carried(directory: &Directory, found: Move) -> Carried {
+/// What the server does with `found`, a move of the tiering hook over `directory`: the key of a
+/// host page of this node it copies into Mooncake Store, or the event the program is told
+/// instead: `Refused` for a move between places the directory does not have, `Skipped` for a
+/// move this server cannot make.
+fn carry(directory: &Directory, found: Move) -> Result<Key, ProgramEvent> {
+    let refused = |reason| ProgramEvent::Refused {
+        hook: "tiering".to_owned(),
+        reason,
+    };
+    let skipped = |reason| ProgramEvent::Skipped { reason };
     let Move {
         key,
         from,
@@ -590,13 +584,13 @@ fn carried(directory: &Directory, found: Move) -> Carried {
     } = found;
     let named = |location: Location| directory.nodes.get(location.node).map(|node| &node.name);
     let (Some(_), Some(_)) = (named(from), named(to)) else {
-        return Carried::Refused(format!(
+        return Err(refused(format!(
             "the move of {key:?} names a node the directory of {} node(s) does not",
             directory.nodes.len()
-        ));
+        )));
     };
     if from == to {
-        return Carried::Refused(format!("the move of {key:?} goes nowhere"));
+        return Err(refused(format!("the move of {key:?} goes nowhere")));
     }
     let local = |location: Location| location.node == 0;
     match (from.tier, to.tier) {
@@ -607,23 +601,23 @@ fn carried(directory: &Directory, found: Move) -> Carried {
                     "the host copy stays until the pool evicts it: a move to Mooncake Store copies"
                 );
             }
-            Carried::Upload(key)
+            Ok(key)
         }
-        (Tier::Device, _) | (_, Tier::Device) => Carried::Skipped(format!(
+        (Tier::Device, _) | (_, Tier::Device) => Err(skipped(format!(
             "the move of {key:?} touches device memory, which only its engine moves"
-        )),
-        (_, Tier::Host) => Carried::Skipped(format!(
+        ))),
+        (_, Tier::Host) => Err(skipped(format!(
             "the move of {key:?} reads into host memory, whose blocks only a scheduler's prefetch \
              allocates"
-        )),
-        (Tier::Host, Tier::Store) => Carried::Skipped(format!(
+        ))),
+        (Tier::Host, Tier::Store) => Err(skipped(format!(
             "the move of {key:?} copies a host page of node {}, whose own server holds it",
             from.node
-        )),
-        _ => Carried::Skipped(format!(
+        ))),
+        _ => Err(skipped(format!(
             "the move of {key:?} goes between nodes or out of Mooncake Store, which no server \
              carries out"
-        )),
+        ))),
     }
 }
 
