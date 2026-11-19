@@ -1,0 +1,14 @@
+[package]
+name = "qwen36-mtp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Speculative decoding for the hybrid Qwen3.6 model: the model composed with its multi-token-prediction module into one model with a `verify` and a `draft` function."
+
+[dependencies]
+qwen36 = { path = "../qwen36" }
+uniserve.workspace = true
+
+[lints]
+workspace = true

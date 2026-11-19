@@ -1928,10 +1928,16 @@ impl CausalLmRunner {
     /// the candidates' `[values, ids]` when the sampler reports any, each over the bucket's
     /// tokens.
     ///
-    /// Every token is projected, in chunks of [`SCORE_ROWS`], so the working set does not grow
-    /// with the bucket: a chunk is a fixed sequence of launches and the graph holds one per
-    /// chunk. A token that names no target is projected all the same and reports rank zero.
-    fn score_prompt(&self, bucket: &Bucket, hidden: &Tensor) -> Result<Vec<Tensor>> {
+    /// Every token's logits are `logits(start, count)`, the bucket's tokens `start..start +
+    /// count`: projected in chunks of [`SCORE_ROWS`] by the model's head, so the working set does
+    /// not grow with the bucket (a chunk is a fixed sequence of launches and the graph holds one
+    /// per chunk), or the rows of the logits a model that computes its step whole computed. A
+    /// token that names no target is scored all the same and reports rank zero.
+    fn score_prompt(
+        &self,
+        bucket: &Bucket,
+        logits: impl Fn(usize, usize) -> Result<Tensor>,
+    ) -> Result<Vec<Tensor>> {
         let tokens = bucket.tokens as usize;
         let targets = self.column(Column::Targets, tokens)?;
 
@@ -1943,9 +1949,7 @@ impl CausalLmRunner {
             // The chunk's logits are returned to the allocator before the next chunk's are
             // taken.
             let scores = {
-                let logits = self
-                    .model
-                    .compute_logits(&hidden.narrow(0, start, count)?)?;
+                let logits = logits(start, count)?;
                 self.sampler
                     .score(&logits, &targets.narrow(0, start, count)?)?
             };
@@ -2087,6 +2091,18 @@ impl Forward for CausalLmRunner {
             false => Some(self.column(Column::Draws, rows)?),
         };
 
+        // A model that computes its step whole scores the prompt of a scoring bucket in its own
+        // forward: its head computes the logits of every token (the logits rows it is given are
+        // every token's own), the selection scores each against its target and chooses each
+        // row's token from the rows' logits.
+        let scored = bucket.variant.scores();
+        let logits_rows = match scored {
+            true => self.column(Column::TokenRows, tokens)?,
+            false => batch.logits_rows.clone(),
+        };
+        let in_step = Cell::new(false);
+        let mut prompt_scores = None;
+
         // A bucket whose rows are all greedy takes each row's largest shaped logit; any other
         // draws, and serves a greedy row as a draw over its one largest candidate. A greedy
         // selection reports no validity, and every task of it counts. The selection keeps what
@@ -2094,6 +2110,25 @@ impl Forward for CausalLmRunner {
         let mut selection = None;
         let mut failure = None;
         let mut select = |logits: &Tensor| -> nn::Result<Tensor> {
+            let rows_logits;
+            let logits = match scored && in_step.get() {
+                true => {
+                    let scores = self
+                        .score_prompt(bucket, |start, count| Ok(logits.narrow(0, start, count)?));
+                    match scores {
+                        Ok(scores) => prompt_scores = Some(scores),
+                        Err(error) => {
+                            let refusal =
+                                nn::Error::Unsupported(format!("scoring the prompt: {error}"));
+                            failure = Some(error);
+                            return Err(refusal);
+                        }
+                    }
+                    rows_logits = logits.index_select(&batch.logits_rows, 0)?;
+                    &rows_logits
+                }
+                false => logits,
+            };
             let chosen = (|| -> Result<(Tensor, Option<Tensor>)> {
                 Ok(match &draws {
                     None => {
@@ -2146,12 +2181,15 @@ impl Forward for CausalLmRunner {
         let stepped = images
             .is_none()
             .then(|| {
-                self.model.step(
+                in_step.set(true);
+                let stepped = self.model.step(
                     &batch,
-                    (&ids, &parameters),
+                    (&ids, &logits_rows, &parameters),
                     (&cache, state.as_ref()),
                     &mut select,
-                )
+                );
+                in_step.set(false);
+                stepped
             })
             .flatten();
         let hidden = match stepped {
@@ -2186,10 +2224,14 @@ impl Forward for CausalLmRunner {
             Error::Invariant(format!("bucket {bucket}'s forward chose no tokens"))
         })?;
 
-        let prompt = if bucket.variant.scores() {
-            self.score_prompt(bucket, &hidden)?
-        } else {
-            Vec::new()
+        let prompt = match (scored, prompt_scores) {
+            (true, Some(scores)) => scores,
+            (true, None) => self.score_prompt(bucket, |start, count| {
+                Ok(self
+                    .model
+                    .compute_logits(&hidden.narrow(0, start, count)?)?)
+            })?,
+            (false, _) => Vec::new(),
         };
 
         // ---- The commit, and each call's positions after it ----

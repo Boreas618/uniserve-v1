@@ -17,6 +17,7 @@
 //! | [`Column::Positions`] | I32 `[T]` | rotary positions | `0` |
 //! | [`Column::SlotMapping`] | U32 `[T]` | the cache slot each token writes ([`slot_mapping`]) | [`NO_SLOT`] |
 //! | [`Column::Targets`] | U32 `[T]` | the prompt token each token's logits score | [`NO_SLOT`] |
+//! | [`Column::TokenRows`] | U32 `[T]` | each token's own row, `0..T`: the logits rows of a model that scores every token in its own forward | its row |
 //! | [`Column::SeqLens`] | U32 `[R]` | keys visible to each row's last query | `0` |
 //! | [`Column::QueryOffsets`] | U32 `[R + 1]` | packed query offsets | the batch's token count |
 //! | [`Column::LogitsRows`] | U32 `[R]` | the hidden row each row's logits are computed from | `0` |
@@ -176,6 +177,7 @@ pub(crate) enum Column {
     Positions,
     SlotMapping,
     Targets,
+    TokenRows,
     SeqLens,
     QueryOffsets,
     LogitsRows,
@@ -264,6 +266,7 @@ impl Column {
             | Self::Positions
             | Self::SlotMapping
             | Self::Targets
+            | Self::TokenRows
             | Self::Drafts
             | Self::NextIds
             | Self::NextRows
@@ -688,6 +691,9 @@ pub(crate) fn fill(
         *target = index(*held, NO_SLOT);
     }
     layout.put(block, Column::Targets, &targets)?;
+
+    let token_rows: Vec<u32> = (0..bucket_tokens as u32).collect();
+    layout.put(block, Column::TokenRows, &token_rows)?;
 
     layout.put(block, Column::LiveTokens, &[tokens as u32])?;
 

@@ -2225,6 +2225,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "deployment-qwen36-mtp"
+version = "2.0.0"
+dependencies = [
+ "qwen36-mtp",
+ "uniserve",
+]
+
+[[package]]
 name = "deployment-qwen36-trap"
 version = "2.0.0"
 dependencies = [
@@ -5371,6 +5379,14 @@ name = "qwen36"
 version = "2.0.0"
 dependencies = [
  "serde",
+ "uniserve",
+]
+
+[[package]]
+name = "qwen36-mtp"
+version = "2.0.0"
+dependencies = [
+ "qwen36",
  "uniserve",
 ]
 
