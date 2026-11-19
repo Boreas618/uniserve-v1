@@ -606,13 +606,37 @@ fn digest(directory: &Path) -> anyhow::Result<String> {
     for root in directories {
         let mut files = BTreeMap::new();
         collect(root, root, &mut files)?;
-        for (path, contents) in files {
+        for (path, mut contents) in files {
+            if path == Path::new(MANIFEST) {
+                contents = without_options(&contents)
+                    .with_context(|| format!("reading {}", root.join(&path).display()))?;
+            }
             hasher.update(root.join(&path).to_string_lossy().as_bytes());
             hasher.update((contents.len() as u64).to_le_bytes());
             hasher.update(&contents);
         }
     }
     Ok(hex(&hasher.finalize()))
+}
+
+/// A package's manifest `manifest` as its module is built from it: without the deployment's
+/// options (`[package.metadata.uniserve]`), which cargo neither reads nor hands to a build, so a
+/// change of options alone is no change of the module and takes the effect its options state.
+/// The rest is the manifest's table as TOML, in its keys' order.
+fn without_options(manifest: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let text = std::str::from_utf8(manifest).context("the manifest is not UTF-8")?;
+    let mut table: toml::Table = toml::from_str(text).context("the manifest is not TOML")?;
+    if let Some(metadata) = table
+        .get_mut("package")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|package| package.get_mut("metadata"))
+        .and_then(toml::Value::as_table_mut)
+    {
+        metadata.remove(METADATA);
+    }
+    Ok(toml::to_string(&table)
+        .context("writing the manifest as TOML")?
+        .into_bytes())
 }
 
 /// Collects every file under `directory` into `files`, by its path relative to `root`, build
@@ -715,6 +739,53 @@ mod tests {
         assert_ne!(
             Package::read(&address).unwrap().source.digest,
             first.source.digest
+        );
+    }
+
+    /// The deployment's options are not its module's source: a package that depends on the
+    /// interface crate keeps its module's digest when its options alone change, so a change of
+    /// a replica's role reaches the serving engines at their next step and builds no kernel
+    /// generation; a change of the manifest's own dependencies is a change of the module.
+    #[test]
+    fn a_change_of_options_alone_keeps_the_module() {
+        let directory = tempfile::tempdir().unwrap();
+        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../uniserve");
+        let write = |role: &str, extra: &str| {
+            write_package(
+                directory.path(),
+                "d",
+                &format!(
+                    "model = \"m\"\ndata_parallel_size = 2\n\
+                     [package.metadata.uniserve.replicas.0]\nrole = \"{role}\"\n\
+                     [package.metadata.uniserve.replicas.1]\nrole = \"decode\"\n\
+                     [dependencies]\nuniserve = {{ path = \"{}\" }}\n{extra}",
+                    interface.display()
+                ),
+                &[],
+            );
+        };
+        let address = directory.path().to_string_lossy().into_owned();
+        write("prefill", "");
+        let served = Package::read(&address).unwrap();
+        assert!(served.config.package.is_some(), "the package has a module");
+
+        write("mixed", "");
+        let switched = Package::read(&address).unwrap();
+        assert_eq!(switched.source.digest, served.source.digest);
+        assert!(!switched.same(&served));
+        let changes = proto::reload::changes(Some(&served.config), &switched.config);
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| (change.path.as_str(), change.effect))
+                .collect::<Vec<_>>(),
+            [("replicas", proto::reload::Effect::Step)]
+        );
+
+        write("mixed", "serde = \"1\"\n");
+        assert_ne!(
+            Package::read(&address).unwrap().source.digest,
+            served.source.digest
         );
     }
 
