@@ -54,11 +54,11 @@ test-python-gpu *pytest:
 
 # Every deployment runs `uniserve` under memcheck (tests/python/sanitizer/uniserve),
 # its engines included, with more of each device left free
-# (tests/python/sanitizer/config.toml) and every wait stretched (docs/testing.md).
+# (tests/python/sanitizer/options.toml) and every wait stretched (docs/testing.md).
 [doc("The missing-state tests (GPU) under compute-sanitizer's memcheck; arguments go to pytest")]
 test-python-sanitizer *pytest:
     {{ just_executable() }} e2e="{{ e2e }}" test-python-gpu --uniserve tests/python/sanitizer/uniserve --time-scale 20 \
-        --serve-config tests/python/sanitizer/config.toml \
+        --serve-config tests/python/sanitizer/options.toml \
         -m "e2e and gpu and missing_state" "$@"
 
 [doc("Run all checks")]
