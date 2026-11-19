@@ -142,10 +142,20 @@ impl TensorHost {
 
         let result = match (operator, arguments) {
             ("cast", [Read(x), Integer(code), Output]) => (|| {
-                let cast = self
-                    .tensor(*x)?
-                    .to_dtype(element(*code)?)
-                    .map_err(tensor_fail)?;
+                let dtype = element(*code)?;
+
+                // A checkpoint tensor `open` casts is read converted: the model's representation
+                // of a weight is decided at load, as a module's pinned type is.
+                if let Some(name) = self.read_name(*x).cloned() {
+                    let extents = self.tensor(*x)?.dims().to_vec();
+                    let made = self
+                        .opened_as(&name, dtype)?
+                        .reshape(Shape::from(extents))
+                        .map_err(tensor_fail)?;
+                    return Ok(vec![self.made(made)]);
+                }
+
+                let cast = self.tensor(*x)?.to_dtype(dtype).map_err(tensor_fail)?;
                 Ok(vec![self.made(cast)])
             })(),
 
@@ -226,6 +236,14 @@ impl TensorHost {
             })(),
 
             ("to_device", [Read(x), Read(like), Output]) => (|| {
+                // Host values `open` moves are a constant of the model, published at load; a
+                // forward's are an input copy of its step.
+                if self.opening() {
+                    let values = self.tensor(*x)?.clone();
+                    let made = self.opened_values(&values)?;
+                    return Ok(vec![self.made(made)]);
+                }
+
                 let device = self.tensor(*like)?.device().clone();
                 let made = self.tensor(*x)?.to_device(&device).map_err(tensor_fail)?;
                 Ok(vec![self.made(made)])

@@ -230,6 +230,10 @@ pub(crate) struct Reshape {
     /// Whether every bucket of the runners the options shape nothing of is captured again as
     /// well: CUPTI samples the graphs' program counters otherwise than for the serving ones.
     pub(crate) recapture: bool,
+    /// The functions the generation's model changes, by the paths their kernels are registered
+    /// at, and the difference a call of one may show against the function it replaces: what
+    /// the generation's paired forwards compute with both sides (`specs/design.md` §5.4).
+    pub(crate) compared: (Vec<String>, f32),
 }
 
 /// One runner's shape under a generation's graph options, measured by a profile run of its
@@ -632,6 +636,7 @@ impl Worker {
             uncompared: Arc::clone(&uncompared),
             profiled: Arc::clone(&profiled),
             unmeasured: Vec::new(),
+            compared: (Vec::new(), 0.0),
             sticky: None,
             fault: Arc::clone(&fault),
             session: None,
@@ -1166,6 +1171,9 @@ struct Thread {
     profiled: Arc<std::sync::atomic::AtomicBool>,
     /// The kernels the generation being prepared adds, which nothing serving is compared with.
     unmeasured: Vec<String>,
+    /// The functions the generation being prepared changes and its tolerance ([`Reshape`]):
+    /// what its paired forwards compare, when it changes the model.
+    compared: (Vec<String>, f32),
     /// The context's sticky error, once one was seen: every launch after it fails, so the
     /// worker issues nothing more and fails each job with this error.
     sticky: Option<platform::Error>,
@@ -1944,6 +1952,35 @@ impl Thread {
         // The inputs are prepared again for each paired forward, which issues them; a paired
         // forward writes scratch memory only, which the runner's shadow inputs state.
         let bucket = runner.prepare_shadow_inputs(batch, &self.tables)?;
+
+        // A generation of another model compares the functions it changes, every one in one
+        // paired forward of the prepared model over the serving shape's inputs.
+        if !self.compared.0.is_empty() {
+            let graphs = runner.graphs();
+            let Some(forward) = runner.compared(graphs.beside()?)? else {
+                return Ok(false);
+            };
+            // Each call was logged as it was compared; the forward's summary is its count and
+            // its largest difference.
+            let calls = graphs
+                .compare(&*forward, &bucket, (&self.compared.0, self.compared.1))?
+                .unwrap_or_default();
+            let largest = calls
+                .iter()
+                .map(|call| call.difference)
+                .fold(0.0_f32, f32::max);
+            tracing::info!(
+                device = ?self.device,
+                runner = index,
+                calls = calls.len(),
+                largest,
+                %bucket,
+                generation = batch.kernels,
+                "a paired forward compared the changed functions with the ones they replace"
+            );
+            self.publish_uncompared();
+            return Ok(false);
+        }
         let operators = runner.graphs().replaced(&bucket);
         let Some(operator) = operators.get(compared).copied() else {
             return Ok(false);
@@ -2062,6 +2099,8 @@ impl Thread {
         // The update's evidence starts empty, but for the kernels it adds: nothing serving
         // computes them, so no paired forward will compare them.
         self.unmeasured = added_kernels(&serving, next);
+        self.compared =
+            reshape.map_or_else(|| (Vec::new(), 0.0), |reshape| reshape.compared.clone());
         self.kernels.insert(number, Arc::clone(next));
         self.publish_uncompared();
 

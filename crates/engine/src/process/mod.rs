@@ -76,7 +76,6 @@ pub use start::Engine;
 
 use crate::memory::client::StorageClient;
 use crate::modules::load;
-use crate::modules::select::changed_operators;
 use crate::scheduler::{Message, Output};
 use proto::config::Tuning;
 
@@ -1034,7 +1033,7 @@ impl MainProcess {
                 }),
             Err(error) => Err(format!("{error:#}")),
         };
-        let (engine, build, named, policy) = match parts {
+        let (engine, build, _, policy) = match parts {
             Ok(parts) => parts,
             Err(reason) => {
                 lifecycle::prepare_ended(&mut self.update, generation);
@@ -1122,8 +1121,7 @@ impl MainProcess {
             }
             let prepared = generation::kernels(
                 &workers,
-                &build,
-                (&named, &serving),
+                &serving,
                 (generation, options.as_ref()),
                 &binding,
                 &room,
@@ -1131,9 +1129,13 @@ impl MainProcess {
             .and_then(|kernels| {
                 let (module, parameters) =
                     generation::policy(&build.0, &policy, (&ceilings, &budget))?;
-                // Only an operator whose package changed has an old kernel to compare with.
-                // Every peer prepares the generation from its own daemon's command.
-                let changed = changed_operators(&kernels, &serving);
+                // The functions a generation of another deployment module changes are compared
+                // with what serves them now; every peer prepares the generation from its own
+                // daemon's command.
+                let changed = options
+                    .as_ref()
+                    .map(|options| options.compared.0.clone())
+                    .unwrap_or_default();
                 let uncompared =
                     generation::compare(&shadows, &workers, &binding, generation, &changed, bound)?;
                 let mut packages = kernels;
@@ -1185,11 +1187,13 @@ impl MainProcess {
             .map_err(|error| format!("the generation's graph options: {error:#}"))?;
         let bounds = engine.bounds().under(config, &runners, stated.max_logprobs);
         let recapture = stated.graph_pc_sampling != self.options.graph_pc_sampling;
+        let compared = compared(&self.options, &stated, &self.launch.engine_config)?;
         Ok(Some((
             generation::Options {
                 stated,
                 runners,
                 recapture,
+                compared,
             },
             bounds,
         )))
@@ -1900,10 +1904,13 @@ impl MainProcess {
             Some(stated) if stated != self.options => {
                 let runners = shapes::runner_options(&self.launch.engine_config, &stated)?;
                 let recapture = stated.graph_pc_sampling != self.options.graph_pc_sampling;
+                let compared = compared(&self.options, &stated, &self.launch.engine_config)
+                    .map_err(anyhow::Error::msg)?;
                 Ok(Some(generation::Options {
                     stated,
                     runners,
                     recapture,
+                    compared,
                 }))
             }
             _ => Ok(None),
@@ -2290,4 +2297,28 @@ fn device_bytes(devices: &[wire::DeviceBytes]) -> Result<BTreeMap<[u8; 16], u64>
             Ok((gpu, device.bytes))
         })
         .collect()
+}
+
+/// The functions a generation of the graph options `stated` changes against the serving ones,
+/// `serving`: the paths the kernels of its deployment module are registered at that the serving
+/// module registers no kernel at, whose calls the serving side computes with the base's own; and
+/// the deployment's tolerance of their difference (`worker_config.compare_tolerance`).
+///
+/// # Errors
+///
+/// A deployment module that does not build or whose `main` fails.
+fn compared(
+    serving: &proto::config::GraphOptions,
+    stated: &proto::config::GraphOptions,
+    config: &proto::config::EngineConfig,
+) -> std::result::Result<(Vec<String>, f32), String> {
+    if serving.package == stated.package {
+        return Ok((Vec::new(), 0.0));
+    }
+    let held =
+        crate::package::kernels(serving.package.as_ref()).map_err(|error| error.to_string())?;
+    let next =
+        crate::package::kernels(stated.package.as_ref()).map_err(|error| error.to_string())?;
+    let changed = next.difference(&held).cloned().collect();
+    Ok((changed, config.worker.compare_tolerance))
 }

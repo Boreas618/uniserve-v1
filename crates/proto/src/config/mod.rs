@@ -1174,6 +1174,12 @@ pub struct WorkerConfig {
     #[serde(with = "values::duration")]
     #[reload(step)]
     pub compare_timeout: Duration,
+    /// The largest difference an update's changed function may show against the function it
+    /// replaces when the two compute the same inputs (`specs/design.md` §5.4): each written
+    /// tensor's `max |candidate - reference|` over its largest `|reference|`. An update with a
+    /// call beyond it is refused while it prepares.
+    #[reload(epoch)]
+    pub compare_tolerance: f32,
     /// `tower=gen:<device>` places the generation tower on another device
     /// than the rank's.
     #[reload(epoch)]
@@ -1238,6 +1244,7 @@ impl Default for WorkerConfig {
             watchdog_timeout: DEFAULT_WATCHDOG_TIMEOUT,
             join_timeout: DEFAULT_JOIN_TIMEOUT,
             compare_timeout: DEFAULT_COMPARE_TIMEOUT,
+            compare_tolerance: DEFAULT_COMPARE_TOLERANCE,
             mesh: None,
             standby: false,
             standby_storage: StandbyStorage::Auto,
@@ -1274,6 +1281,12 @@ pub const DEFAULT_HOST_QUEUE_DEPTH: usize = 4;
 /// longest video, a prefill of the longest prompt) and below what an operator waits before
 /// replacing a stuck group by hand.
 pub const DEFAULT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// The difference an update's changed function may show against the one it replaces when a
+/// deployment states none (`worker_config.compare_tolerance`): 1.6e-2, the relative tolerance
+/// `torch.testing.assert_close` holds BF16 results to, here relative to the tensor's largest
+/// magnitude, which two correct implementations' roundings in BF16 stay within.
+pub const DEFAULT_COMPARE_TOLERANCE: f32 = 1.6e-2;
 
 /// How long a generation update's shadow pass waits for a step of the running requests, when the
 /// deployment states no bound (`worker_config.compare_timeout`): five minutes, long enough for an
@@ -2195,6 +2208,7 @@ impl EngineConfig {
             watchdog_timeout: _,
             join_timeout: _,
             compare_timeout: _,
+            compare_tolerance: _,
             mesh,
             standby,
             standby_storage,

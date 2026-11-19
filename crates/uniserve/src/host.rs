@@ -126,6 +126,63 @@ pub trait Host: Send + 'static {
         Err(format!("no kernel covers `{key}`"))
     }
 
+    /// The kernel the module registered at `path` begins a call at `key`: what the base records
+    /// of the call begins.
+    fn entered(&mut self, key: &str, path: &str) {
+        let _ = (key, path);
+    }
+
+    /// The call [`Host::entered`] began ended.
+    fn exited(&mut self, key: &str, path: &str) {
+        let _ = (key, path);
+    }
+
+    /// Whether the call at `key` is computed by both sides of an update here: a call, in the
+    /// paired forward of an update, of a function the update changed (`specs/design.md` §5.4).
+    fn compares(&mut self, key: &str) -> bool {
+        let _ = key;
+        false
+    }
+
+    /// Lends the candidate side twins of the tensors `written`, each holding its tensor's bytes:
+    /// the handles name the twins until [`Host::restore`].
+    fn lend(&mut self, written: &[u32]) -> Result<(), String> {
+        let _ = written;
+        Err(self.absent("lend"))
+    }
+
+    /// Gives the handles `written` their tensors back once the candidate ran.
+    fn restore(&mut self, written: &[u32]) -> Result<(), String> {
+        let _ = written;
+        Err(self.absent("restore"))
+    }
+
+    /// Compares the twins the candidate wrote with the tensors the reference wrote at the
+    /// handles `written` for the call at `key`, and records the pair.
+    fn compare(&mut self, key: &str, written: &[u32]) -> Result<(), String> {
+        let _ = (key, written);
+        Err(self.absent("compare"))
+    }
+
+    /// The module of a kernel's source compiled with its constants, `message` being the
+    /// `(Source, constants)` pair [`crate::compute::module`] encodes: the handle a launch names.
+    fn module(&mut self, message: &[u8]) -> Result<u32, String> {
+        let _ = message;
+        Err(self.absent("module"))
+    }
+
+    /// Launches the module `module` over `grid` with `arguments`, in the kernel's parameter
+    /// order.
+    fn launch(
+        &mut self,
+        module: u32,
+        grid: [u64; 3],
+        arguments: &[Argument],
+    ) -> Result<(), String> {
+        let _ = (module, grid, arguments);
+        Err(self.absent("launch"))
+    }
+
     /// The operator call `key` of a built-in package, whose typed arguments lie at `typed`
     /// and whose entries are `arguments`: a kernel registered natively at the longest path
     /// takes the typed arguments, and otherwise the base's kernel launches ([`Host::call`]).

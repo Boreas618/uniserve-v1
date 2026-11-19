@@ -268,15 +268,13 @@ fn a_selection_a_product_and_a_composed_expression_state_their_kernels() {
         Ok(())
     });
 
-    let gemm = ("gemm", "gemm".to_owned());
-
     assert_eq!(
         table_of,
         table(&[
             kernel("elementwise_binary"),
             kernel("elementwise_where"),
-            gemm.clone(),
-            gemm,
+            kernel("gemm"),
+            kernel("gemm"),
             kernel("elementwise_unary"),
             kernel("elementwise_unary"),
             kernel("elementwise_unary"),
@@ -576,7 +574,7 @@ fn operands_a_product_or_a_convolution_cannot_read_in_place_are_made_contiguous_
         Ok(())
     });
 
-    let gemm = ("gemm", "gemm".to_owned());
+    let gemm = kernel("gemm");
     let conv = kernel("conv");
     assert_eq!(
         table_of,
@@ -614,7 +612,7 @@ fn a_batch_of_distinct_matrices_is_one_product_per_member() {
         Ok(())
     });
 
-    assert_eq!(table_of, vec![("gemm", "gemm".to_owned()); 4]);
+    assert_eq!(table_of, vec![kernel("gemm"); 4]);
 }
 
 #[test]

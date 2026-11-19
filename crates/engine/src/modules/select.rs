@@ -109,7 +109,7 @@ pub(crate) fn selected_slots(
 ///
 /// The Build Server selects each key's package alone, so the packages the devices' selections
 /// name are those an update's selection over all their keys names, and an operator an update
-/// keeps compares as unchanged ([`replaced_operators`], [`changed_operators`]) however the
+/// keeps compares as unchanged ([`replaced_operators`]) however the
 /// devices' keys divided it. A package is its backend: the module set fixes one revision of each.
 pub(crate) fn served<'a>(selections: impl IntoIterator<Item = &'a Packages>) -> Packages {
     let mut by_operator: BTreeMap<&str, BTreeMap<&str, &PackageRevision>> = BTreeMap::new();
@@ -196,35 +196,6 @@ pub(crate) fn replaced_operators(selected: &Packages, serving: &Packages) -> BTr
         .collect()
 }
 
-/// The operators whose packages differ between what serves and what a precopy prepared.
-///
-/// `changed` is not `new`. An operator the prepared generation holds and the serving one does not
-/// has no old kernel to pair a shadowed step against, so it is not changed; the set is exactly the
-/// intersection where the packages differ. It is empty when nothing serves yet - there is no old
-/// kernel then either - which is what makes an epoch's first precopy pass without a shadow stage,
-/// and why no rule here needs a generation number.
-///
-/// An operator is one operator however many packages fill it, so the comparison is between the two
-/// sides' *sets* of packages per operator, not between slots that a division may have renamed.
-pub(crate) fn changed_operators(prepared: &Packages, serving: &Packages) -> Vec<String> {
-    let operators: BTreeSet<&str> = prepared
-        .keys()
-        .chain(serving.keys())
-        .map(|slot| slot.op.as_str())
-        .collect();
-    operators
-        .into_iter()
-        .filter(|op| {
-            let next = held(prepared, op);
-            let old = held(serving, op);
-            // An operator either side does not hold is new or retired, not changed: neither has a
-            // pair of packages to compare.
-            !next.is_empty() && !old.is_empty() && next != old
-        })
-        .map(str::to_owned)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,7 +216,6 @@ mod tests {
         let mut prepared = Packages::new();
         prepared.insert(ModuleSlot::all("paged_attention"), package("fa4", 3));
 
-        assert!(changed_operators(&prepared, &Packages::new()).is_empty());
         assert_eq!(
             replaced_operators(&prepared, &Packages::new()),
             BTreeSet::from(["paged_attention".to_owned()]),
@@ -266,7 +236,6 @@ mod tests {
         prepared.insert(ModuleSlot::all("gemm"), package("cublas", 2));
         prepared.insert(ModuleSlot::all("rms_norm"), package("reference", 1));
 
-        assert_eq!(changed_operators(&prepared, &serving), vec!["gemm"]);
         assert_eq!(
             replaced_operators(&prepared, &serving),
             BTreeSet::from(["gemm".to_owned(), "rms_norm".to_owned()])
@@ -288,11 +257,6 @@ mod tests {
         prepared.insert(part("trtllm"), package("trtllm", 3));
         prepared.insert(part("triton"), package("triton", 7));
 
-        assert_eq!(
-            changed_operators(&prepared, &serving),
-            vec!["paged_attention"]
-        );
-        assert!(changed_operators(&prepared, &prepared).is_empty());
         assert!(replaced_operators(&prepared, &prepared).is_empty());
     }
 
@@ -398,7 +362,6 @@ mod tests {
         let update = selection(&coverage(&[("f32", &[f32]), ("fa4", &[bf16])], &[]));
         assert_eq!(serving, update);
         assert!(replaced_operators(&update, &serving).is_empty());
-        assert!(changed_operators(&update, &serving).is_empty());
 
         // Alone, the first device serves its one package in the operator's single slot.
         assert_eq!(

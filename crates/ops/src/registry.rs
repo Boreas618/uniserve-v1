@@ -201,6 +201,47 @@ pub fn call<'t, O: Operator>(arguments: O::Args<'t>) -> Result<()> {
     launched
 }
 
+/// Begins recording a call whose kernel runs elsewhere than [`call`] (a kernel of a deployment's
+/// module, which reaches this backend through `module` and `launch` alone): the modules it
+/// reaches from now on are its, until [`end_call`].
+pub fn begin_call() {
+    if let Some(context) = context::installed() {
+        let mut state = context.state();
+        if state.launches.is_some() {
+            state.reached = Some(Vec::new());
+        }
+    }
+}
+
+/// Ends the call [`begin_call`] began, which resolved to the kernel `identity` registered at
+/// `path`: while the context records a launch table, the call adds the entry [`call`] adds for
+/// its own calls, under the operator its path names.
+pub fn end_call(path: &str, identity: &str) {
+    let Some(context) = context::installed() else {
+        return;
+    };
+    if context.state().launches.is_none() {
+        return;
+    }
+    let operator = path.split('/').next().unwrap_or(path);
+    record(&context, interned(operator), path, identity);
+}
+
+/// The process's one copy of an operator's name a module's kernel is called by.
+fn interned(name: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static NAMES: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Mutex::default);
+    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(held) = names.get(name) {
+        return held;
+    }
+    let held: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.insert(held);
+    held
+}
+
 /// Adds the call of `operator`'s kernel at `path` to the launch table `context` is recording,
 /// with the modules its launch reached.
 fn record(context: &Context, operator: &'static str, path: &str, identity: &str) {

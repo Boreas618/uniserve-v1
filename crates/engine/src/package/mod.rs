@@ -15,13 +15,14 @@
 //! A step is the model's own forward, whole: token ids in, each row's token out, the base's
 //! `sample` kernel being the runner's selection ([`nn::CausalLm::step`]).
 
+mod compute;
 mod host;
 mod operators;
 #[cfg(test)]
 mod profile;
 pub(crate) mod video;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -201,6 +202,27 @@ pub(crate) fn serves(
     let host = TensorHost::new(checkpoint.root().to_path_buf());
     let instance = Instance::new(module, host, Budget::MODEL).map_err(refused)?;
     Ok(instance.table().resolve(MODEL, architecture).is_some())
+}
+
+/// The paths `package`'s module registers kernels at (the interface `Kernel`), its `main`
+/// having run in an instance over no checkpoint; none for no package. What an update from one
+/// package to another changes of the kernels its calls resolve to is the difference of the two.
+///
+/// # Errors
+///
+/// A crate that does not build, or a module whose `main` fails.
+pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BTreeSet<String>> {
+    let Some(package) = package else {
+        return Ok(BTreeSet::new());
+    };
+    let module = module(package)?;
+    let host = TensorHost::new(PathBuf::new());
+    let instance = Instance::new(&module, host, Budget::MODEL).map_err(refused)?;
+    Ok(instance
+        .table()
+        .all("Kernel")
+        .map(|(path, _)| path.to_owned())
+        .collect())
 }
 
 /// The model `module` registers for `architecture`, opened on this rank over `loader`'s

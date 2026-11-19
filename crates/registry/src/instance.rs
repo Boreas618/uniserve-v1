@@ -442,6 +442,58 @@ fn launch_module<H: Host>(
         .map_err(|error| error.to_string()))
 }
 
+/// A call at `key` of a function an update changed, computed by both sides on the same inputs
+/// (`specs/design.md` §5.4): the module's kernel `entry`, the candidate, writes twins of the
+/// tensors the call writes, each holding its tensor's bytes; the base's kernel at the key, the
+/// reference the serving side computes it with, then writes the tensors themselves; and the host
+/// compares the pair.
+fn compared<H: Host>(
+    caller: &mut Caller<'_, State<H>>,
+    key: &str,
+    entry: Entry,
+    typed: u32,
+    (entries, count): (u32, u32),
+) -> wasmtime::Result<std::result::Result<(), String>> {
+    let (arguments, outputs) = arguments(caller, entries, count)?;
+    if !outputs.is_empty() {
+        return Ok(Err(format!(
+            "the call at `{key}` makes tensors, which a comparison of its two sides cannot lend"
+        )));
+    }
+    let written: Vec<u32> = arguments
+        .iter()
+        .filter_map(|argument| match argument {
+            Argument::Write(handle) => Some(*handle),
+            _ => None,
+        })
+        .collect();
+
+    if let Err(error) = caller.data_mut().host.lend(&written) {
+        return Ok(Err(error));
+    }
+    let start = Clock::now();
+    let candidate = launch_module(caller, entry, typed)?;
+    observe(
+        caller.data_mut(),
+        &Span {
+            interface: "Kernel".to_owned(),
+            key: key.to_owned(),
+            method: 0,
+            module: true,
+            start,
+            end: Clock::now(),
+        },
+    );
+    let host = &mut caller.data_mut().host;
+    let restored = host.restore(&written);
+    if let Err(error) = candidate.and(restored) {
+        return Ok(Err(error));
+    }
+
+    let reference = host.call(key, &arguments).map(drop);
+    Ok(reference.and_then(|()| host.compare(key, &written)))
+}
+
 /// The arguments of an operator call to a kernel of the base, decoded from their entries, with
 /// the addresses the handles of its outputs are written to.
 fn arguments<H: Host>(
@@ -692,7 +744,16 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
                 .resolve("Kernel", &key)
                 .map(|(path, entry)| (path.to_owned(), entry));
             let (path, module, result) = match resolved {
-                Some((path, entry)) => (path, true, launch_module(&mut caller, entry, typed)?),
+                Some((path, entry)) => {
+                    caller.data_mut().host.entered(&key, &path);
+                    let result = if caller.data_mut().host.compares(&key) {
+                        compared(&mut caller, &key, entry, typed, (entries, count))?
+                    } else {
+                        launch_module(&mut caller, entry, typed)?
+                    };
+                    caller.data_mut().host.exited(&key, &path);
+                    (path, true, result)
+                }
                 None => {
                     let (arguments, outputs) = arguments(&mut caller, entries, count)?;
                     let result = caller.data_mut().host.call(&key, &arguments);
@@ -728,6 +789,28 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
                 end: Clock::now(),
             };
             observe(caller.data_mut(), &span);
+            Ok(status(&mut caller, result))
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        "module",
+        |mut caller: Caller<'_, State<H>>, message: u32, len: u32| {
+            let message = read(&mut caller, message, len)?;
+            let result = caller.data_mut().host.module(&message);
+            Ok(handle(&mut caller, result))
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        "launch",
+        |mut caller: Caller<'_, State<H>>, module: u32, grid: u32, entries: u32, count: u32| {
+            let grid = extents(&mut caller, grid, 3)?;
+            let grid = [grid[0], grid[1], grid[2]];
+            let (arguments, _) = arguments(&mut caller, entries, count)?;
+            let result = caller.data_mut().host.launch(module, grid, &arguments);
             Ok(status(&mut caller, result))
         },
     )?;
