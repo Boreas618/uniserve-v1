@@ -83,7 +83,10 @@ impl Kernel<Fp8Quantize> for QuantizeTriton {
         args.out.require_shape(NAME, &[m, k])?;
         args.out.require_row(NAME, DType::F8E4M3, k)?;
         if !args.out.is_row_major() {
-            return Err(Error::argument(NAME, "the codes are not contiguous".to_owned()));
+            return Err(Error::argument(
+                NAME,
+                "the codes are not contiguous".to_owned(),
+            ));
         }
         args.encode.require_shape(NAME, &[1])?;
         args.encode.require_row(NAME, DType::F32, 1)?;
@@ -130,7 +133,10 @@ impl Kernel<Fp8Gemm> for GemmTriton {
         let (n, k) = (args.weight.dim(0), args.weight.dim(1));
         args.weight.require_row(NAME, DType::F8E4M3, k)?;
         if !args.weight.is_row_major() {
-            return Err(Error::argument(NAME, "the weight is not contiguous".to_owned()));
+            return Err(Error::argument(
+                NAME,
+                "the weight is not contiguous".to_owned(),
+            ));
         }
         args.input.require_rank(NAME, 2)?;
         args.input.require_row(NAME, DType::F8E4M3, k)?;
@@ -140,7 +146,10 @@ impl Kernel<Fp8Gemm> for GemmTriton {
         args.out.require_shape(NAME, &[m, n])?;
         args.out.require_row(NAME, dtype, n)?;
         if !args.out.is_row_major() {
-            return Err(Error::argument(NAME, "the output is not contiguous".to_owned()));
+            return Err(Error::argument(
+                NAME,
+                "the output is not contiguous".to_owned(),
+            ));
         }
         if let Some(bias) = &args.bias {
             bias.require_shape(NAME, &[n])?;

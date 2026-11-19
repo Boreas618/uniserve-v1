@@ -16,8 +16,8 @@ use ops::Tolerance;
 use ops::tolerance::{VALUE_ENVELOPE, accumulate, underflow, unit_roundoff};
 use support::Bench;
 use support::operands::{
-    View,     self, FLOATS, INTEGERS, LAYOUTS, Layout, assert_close, assert_integers, assert_same, integers,
-    real, reals, values, whole,
+    self, FLOATS, INTEGERS, LAYOUTS, Layout, View, assert_close, assert_integers, assert_same,
+    integers, real, reals, values, whole,
 };
 
 /// Runs `compute` on device copies of `inputs` and returns its result on the CPU.
@@ -160,9 +160,7 @@ fn formula(function: &str, x: f64, (a, b): (f64, f64)) -> f64 {
         "sqrt" => x.sqrt(),
         "abs" => x.abs(),
         // `0.5·(1 + tanh(u))` is the logistic of `2u`: the sum is taken whole.
-        "gelu" => {
-            x * logistic((8.0 / std::f64::consts::PI).sqrt() * x * (1.0 + 0.044715 * x * x))
-        }
+        "gelu" => x * logistic((8.0 / std::f64::consts::PI).sqrt() * x * (1.0 + 0.044715 * x * x)),
         "gelu_erf" => exact_gelu(x),
         "erf" => libm::erf(x),
         "relu" => x.max(0.0),
@@ -267,13 +265,20 @@ fn check_unary(bench: &mut Bench, function: &str, name: &str, base: &Tensor, vie
     if dtype.is_float() {
         let base = in_domain(function, base);
         let scalars = scalars(function);
-        let out = launched(bench, &[&base], |inputs| unary(function, &view(&inputs[0])?, scalars));
+        let out = launched(bench, &[&base], |inputs| {
+            unary(function, &view(&inputs[0])?, scalars)
+        });
         let expected: Vec<f64> = real(&view(&base).unwrap())
             .into_iter()
             .map(|x| formula(function, x, scalars))
             .collect();
         let roundings = UNARY.iter().find(|(name, _)| *name == function).unwrap().1;
-        assert_close(&label, &out, &expected, unary_bound(function, roundings, dtype));
+        assert_close(
+            &label,
+            &out,
+            &expected,
+            unary_bound(function, roundings, dtype),
+        );
         return;
     }
 
@@ -325,13 +330,20 @@ fn a_base_of_either_sign_takes_a_whole_power() {
     // The positive domain of the other cases leaves this one out.
     for dtype in [DType::F32, DType::F64] {
         let signed = values(dtype, &[6, 5], 7);
-        let out = launched(&mut bench, &[&signed], |inputs| Ok(inputs[0].t()?.powf(3.0)?));
+        let out = launched(&mut bench, &[&signed], |inputs| {
+            Ok(inputs[0].t()?.powf(3.0)?)
+        });
         let expected: Vec<f64> = real(&signed.t().unwrap())
             .into_iter()
             .map(|x| x.powf(3.0))
             .collect();
         let bound = unary_bound("powf", 1, dtype);
-        assert_close(&format!("powf {dtype:?} whole exponent"), &out, &expected, bound);
+        assert_close(
+            &format!("powf {dtype:?} whole exponent"),
+            &out,
+            &expected,
+            bound,
+        );
     }
 }
 
@@ -528,7 +540,11 @@ fn check_binary(
     let (left, right) = (left_view(left).unwrap(), right_view(right).unwrap());
 
     let compares = matches!(function, "eq" | "ne" | "lt" | "le" | "gt" | "ge");
-    assert_eq!(out.dtype(), if compares { DType::U8 } else { dtype }, "{label}");
+    assert_eq!(
+        out.dtype(),
+        if compares { DType::U8 } else { dtype },
+        "{label}"
+    );
     if dtype.is_float() {
         let expected: Vec<f64> = real(&left)
             .into_iter()
@@ -587,12 +603,24 @@ fn every_binary_function_matches_its_formula_on_every_element_type() {
             let seed = seed as u64;
             let left = values(dtype, &[5, 7], seed);
             let right = defined(function, &values(dtype, &[5, 7], seed + 50));
-            check_binary(&mut bench, function, "contiguous", (&left, &itself), (&right, &itself));
+            check_binary(
+                &mut bench,
+                function,
+                "contiguous",
+                (&left, &itself),
+                (&right, &itself),
+            );
 
             // A permuted left operand against one row repeated over its leading axes.
             let left = values(dtype, &[3, 4, 5], seed + 100);
             let right = defined(function, &values(dtype, &[1, 1, 4], seed + 150));
-            check_binary(&mut bench, function, "permuted against a row", (&left, &permuted), (&right, &row));
+            check_binary(
+                &mut bench,
+                function,
+                "permuted against a row",
+                (&left, &permuted),
+                (&right, &row),
+            );
         }
     }
 }
@@ -604,13 +632,41 @@ fn a_comparison_and_an_extremum_decide_nans_equal_values_and_signed_zeros() {
     };
 
     let nan = f64::NAN;
-    let special = [nan, 1.0, 1.0, 0.0, -0.0, f64::INFINITY, -2.0, 3.0, nan, -1.0];
-    let against = [1.0, nan, 1.0, -0.0, 0.0, f64::INFINITY, 3.0, -2.0, nan, -1.0];
+    let special = [
+        nan,
+        1.0,
+        1.0,
+        0.0,
+        -0.0,
+        f64::INFINITY,
+        -2.0,
+        3.0,
+        nan,
+        -1.0,
+    ];
+    let against = [
+        1.0,
+        nan,
+        1.0,
+        -0.0,
+        0.0,
+        f64::INFINITY,
+        3.0,
+        -2.0,
+        nan,
+        -1.0,
+    ];
     for dtype in FLOATS {
         let left = reals(&special, &[special.len()], dtype);
         let right = reals(&against, &[against.len()], dtype);
         for function in &BINARY[4..] {
-            check_binary(&mut bench, function, "decided values", (&left, &itself), (&right, &itself));
+            check_binary(
+                &mut bench,
+                function,
+                "decided values",
+                (&left, &itself),
+                (&right, &itself),
+            );
         }
     }
 }
@@ -624,16 +680,34 @@ fn integer_arithmetic_wraps_at_the_types_edges() {
     // A sum and a product that wrap, and a quotient whose operands differ in sign.
     let edges: [(DType, [i64; 5], [i64; 5]); 5] = [
         (DType::U8, [250, 255, 16, 7, 0], [10, 255, 16, 2, 9]),
-        (DType::U32, [4_294_967_295, 65536, 7, 0, 123_456_789], [2, 65536, 2, 5, 1000]),
+        (
+            DType::U32,
+            [4_294_967_295, 65536, 7, 0, 123_456_789],
+            [2, 65536, 2, 5, 1000],
+        ),
         (DType::I16, [32767, -32768, -7, 7, -7], [1, 2, -2, -2, 2]),
-        (DType::I32, [2_147_483_647, -2_147_483_647, -7, 7, -7], [2, 3, -2, -2, 2]),
-        (DType::I64, [i64::MAX, -i64::MAX, -7, 7, -7], [2, 3, -2, -2, 2]),
+        (
+            DType::I32,
+            [2_147_483_647, -2_147_483_647, -7, 7, -7],
+            [2, 3, -2, -2, 2],
+        ),
+        (
+            DType::I64,
+            [i64::MAX, -i64::MAX, -7, 7, -7],
+            [2, 3, -2, -2, 2],
+        ),
     ];
     for (dtype, numbers, others) in edges {
         let left = integers(&numbers, &[5], dtype);
         let right = integers(&others, &[5], dtype);
         for function in ["add", "sub", "mul", "div"] {
-            check_binary(&mut bench, function, "the type's edges", (&left, &itself), (&right, &itself));
+            check_binary(
+                &mut bench,
+                function,
+                "the type's edges",
+                (&left, &itself),
+                (&right, &itself),
+            );
         }
     }
 }
@@ -649,11 +723,23 @@ fn every_integer_function_matches_its_formula() {
             let seed = seed as u64;
             let left = values(dtype, &[5, 7], seed + 200);
             let right = defined(function, &values(dtype, &[5, 7], seed + 250));
-            check_binary(&mut bench, function, "contiguous", (&left, &itself), (&right, &itself));
+            check_binary(
+                &mut bench,
+                function,
+                "contiguous",
+                (&left, &itself),
+                (&right, &itself),
+            );
 
             let left = values(dtype, &[3, 4, 5], seed + 300);
             let right = defined(function, &values(dtype, &[1, 1, 4], seed + 350));
-            check_binary(&mut bench, function, "permuted against a row", (&left, &permuted), (&right, &row));
+            check_binary(
+                &mut bench,
+                function,
+                "permuted against a row",
+                (&left, &permuted),
+                (&right, &row),
+            );
         }
     }
 }
@@ -666,8 +752,19 @@ fn extremes(dtype: DType) -> (Vec<i64>, i64, i64) {
     } else {
         (0, (1_i128 << width) - 1)
     };
-    let patterns = [0, 1, -1, low, high, 0x5555_5555_5555_5555, 0xAAAA_AAAA_AAAA_AAAA_u64 as i128];
-    let patterns = patterns.iter().map(|&pattern| wrapped(pattern, dtype)).collect();
+    let patterns = [
+        0,
+        1,
+        -1,
+        low,
+        high,
+        0x5555_5555_5555_5555,
+        0xAAAA_AAAA_AAAA_AAAA_u64 as i128,
+    ];
+    let patterns = patterns
+        .iter()
+        .map(|&pattern| wrapped(pattern, dtype))
+        .collect();
     (patterns, wrapped(low, dtype), wrapped(high, dtype))
 }
 
@@ -694,7 +791,13 @@ fn a_remainder_takes_the_divisors_sign() {
         };
         let left = integers(&dividends, &[dividends.len()], dtype);
         let right = integers(&divisors, &[divisors.len()], dtype);
-        check_binary(&mut bench, "remainder", "both signs and the type's ends", (&left, &itself), (&right, &itself));
+        check_binary(
+            &mut bench,
+            "remainder",
+            "both signs and the type's ends",
+            (&left, &itself),
+            (&right, &itself),
+        );
     }
 }
 
@@ -711,7 +814,8 @@ fn a_bitwise_combination_of_every_pair_of_extreme_patterns_and_every_shift() {
         // Each pattern down a column against each one along a row.
         let column = integers(&patterns, &[count, 1], dtype);
         let across = integers(&patterns, &[1, count], dtype);
-        let square = move |t: &Tensor| -> nn::Result<Tensor> { Ok(t.broadcast_as((count, count))?) };
+        let square =
+            move |t: &Tensor| -> nn::Result<Tensor> { Ok(t.broadcast_as((count, count))?) };
         for function in ["bitwise_and", "bitwise_or", "bitwise_xor"] {
             check_binary(
                 &mut bench,
@@ -766,13 +870,32 @@ fn every_layout_is_combined_with_every_broadcast() {
             *last.last_mut().unwrap() = *viewed.last().unwrap();
 
             let target = viewed.clone();
-            let spread = move |t: &Tensor| -> nn::Result<Tensor> { Ok(t.broadcast_as(target.as_slice())?) };
+            let spread =
+                move |t: &Tensor| -> nn::Result<Tensor> { Ok(t.broadcast_as(target.as_slice())?) };
             let contiguous = values(dtype, &viewed, 71);
-            check_binary(&mut bench, function, &format!("{name} against contiguous"), (&left, &view), (&contiguous, &itself));
+            check_binary(
+                &mut bench,
+                function,
+                &format!("{name} against contiguous"),
+                (&left, &view),
+                (&contiguous, &itself),
+            );
             let one = values(dtype, &ones, 72);
-            check_binary(&mut bench, function, &format!("{name} against one value"), (&left, &view), (&one, &spread));
+            check_binary(
+                &mut bench,
+                function,
+                &format!("{name} against one value"),
+                (&left, &view),
+                (&one, &spread),
+            );
             let one_row = values(dtype, &last, 73);
-            check_binary(&mut bench, function, &format!("{name} against one row"), (&left, &view), (&one_row, &spread));
+            check_binary(
+                &mut bench,
+                function,
+                &format!("{name} against one row"),
+                (&left, &view),
+                (&one_row, &spread),
+            );
         }
     }
 }
@@ -788,7 +911,9 @@ fn conditions(dtype: DType, shape: &[usize], seed: u64) -> Tensor {
     };
     let mut draw = operands::Draw::new(seed);
     let count: usize = shape.iter().product();
-    let drawn: Vec<i64> = (0..count).map(|_| truths[(draw.next() % 5) as usize]).collect();
+    let drawn: Vec<i64> = (0..count)
+        .map(|_| truths[(draw.next() % 5) as usize])
+        .collect();
     integers(&drawn, shape, dtype)
 }
 
@@ -801,13 +926,21 @@ fn check_where(
     on_true: (&Tensor, View<'_>),
     on_false: (&Tensor, View<'_>),
 ) {
-    let label = format!("{:?} under {:?} {name}", on_true.0.dtype(), condition.0.dtype());
+    let label = format!(
+        "{:?} under {:?} {name}",
+        on_true.0.dtype(),
+        condition.0.dtype()
+    );
     let out = launched(bench, &[condition.0, on_true.0, on_false.0], |inputs| {
-        Ok((condition.1)(&inputs[0])?.where_cond(&(on_true.1)(&inputs[1])?, &(on_false.1)(&inputs[2])?)?)
+        Ok((condition.1)(&inputs[0])?
+            .where_cond(&(on_true.1)(&inputs[1])?, &(on_false.1)(&inputs[2])?)?)
     });
     let expected = (condition.1)(condition.0)
         .unwrap()
-        .where_cond(&(on_true.1)(on_true.0).unwrap(), &(on_false.1)(on_false.0).unwrap())
+        .where_cond(
+            &(on_true.1)(on_true.0).unwrap(),
+            &(on_false.1)(on_false.0).unwrap(),
+        )
         .unwrap();
     assert_same(&label, &out, &expected);
 }
@@ -825,7 +958,13 @@ fn every_value_type_is_selected_under_every_condition_type() {
             let condition = conditions(condition, &[5, 7], seed);
             let on_true = values(dtype, &[5, 7], seed + 10);
             let on_false = values(dtype, &[5, 7], seed + 20);
-            check_where(&mut bench, "contiguous", (&condition, &itself), (&on_true, &itself), (&on_false, &itself));
+            check_where(
+                &mut bench,
+                "contiguous",
+                (&condition, &itself),
+                (&on_true, &itself),
+                (&on_false, &itself),
+            );
         }
     }
 }
@@ -841,7 +980,13 @@ fn a_nan_and_a_negative_zero_are_selected_as_they_are() {
         let on_false = reals(&[0.0, 0.0, f64::NAN, -0.0], &[4], dtype);
         for pattern in [[1, 1, 0, 0], [0, 0, 1, 1], [1, 0, 1, 0]] {
             let condition = integers(&pattern, &[4], DType::U8);
-            check_where(&mut bench, "a NaN and a negative zero", (&condition, &itself), (&on_true, &itself), (&on_false, &itself));
+            check_where(
+                &mut bench,
+                "a NaN and a negative zero",
+                (&condition, &itself),
+                (&on_true, &itself),
+                (&on_false, &itself),
+            );
         }
     }
 }
@@ -873,18 +1018,33 @@ fn every_layout_is_a_condition() {
             let on_true = values(dtype, shape, 105 + seed);
             let viewed = view(&condition).unwrap().dims().to_vec();
             let target = viewed.clone();
-            let spread = move |t: &Tensor| -> nn::Result<Tensor> { Ok(t.broadcast_as(target.as_slice())?) };
+            let spread =
+                move |t: &Tensor| -> nn::Result<Tensor> { Ok(t.broadcast_as(target.as_slice())?) };
             let on_false = values(dtype, &vec![1; viewed.len()], 205);
-            check_where(&mut bench, name, (&condition, &view), (&on_true, &view), (&on_false, &spread));
+            check_where(
+                &mut bench,
+                name,
+                (&condition, &view),
+                (&on_true, &view),
+                (&on_false, &spread),
+            );
 
             // The same condition repeated along its last axis, over contiguous values.
             let last = viewed.len() - 1;
             let repeat_target = viewed.clone();
             let repeated = move |t: &Tensor| -> nn::Result<Tensor> {
-                Ok(view(t)?.narrow(last, 0, 1)?.broadcast_as(repeat_target.as_slice())?)
+                Ok(view(t)?
+                    .narrow(last, 0, 1)?
+                    .broadcast_as(repeat_target.as_slice())?)
             };
             let contiguous = values(dtype, &viewed, 305);
-            check_where(&mut bench, &format!("{name}, repeated"), (&condition, &repeated), (&contiguous, &itself), (&on_false, &spread));
+            check_where(
+                &mut bench,
+                &format!("{name}, repeated"),
+                (&condition, &repeated),
+                (&contiguous, &itself),
+                (&on_false, &spread),
+            );
         }
     }
 }

@@ -703,7 +703,7 @@ pub(crate) fn start(
     // captures and instantiates, so they precede the warm-up's captures, whose executables are
     // current at the tracing mode's renewal count of their instantiation.
     if !meta {
-        instrument(launch, &model_runner, build.as_ref())?;
+        instrument(launch, &model_runner, compiler.as_deref())?;
     }
     let registers = |group: GroupId| head.completed_registers(group, &pairs);
     let (route, workers) = spawn(&mut ranks, (&open, &opened), &registers, remotes.clone())?;
@@ -958,7 +958,7 @@ fn start_peer(
 
     // What attaches to the graphs precedes the workers and the warm-up, as on the scheduler node.
     if launch.engine_config.device.device != DeviceKind::Meta {
-        instrument(launch, model_runner, build.as_ref())?;
+        instrument(launch, model_runner, crate::modules::kernels::compiler())?;
     }
     // A peer holds no queue pair: its ended sequences reach the scheduler node over its link.
     let (route, workers) = spawn(
@@ -1229,23 +1229,21 @@ fn weight_binding(
 /// states: the range markers of the classes `profiling_config.fence_modules` names,
 /// or of the family's step stack when it names none ([`ModelRunner::step_stack`]), and the
 /// kernel probes of the layers of the step stack `profiling_config.kernel_instance` places, with
-/// their kernels resolved through `build`, the Build Server's client and the devices' targets, as
-/// every operator's are; and PC sampling when `graph_pc_sampling` keeps it on, which CUPTI attributes
-/// to a graph only when enabled before its capture; otherwise the counters' record of each graph
-/// launch as a whole, in which the executables are then instantiated
-/// ([`crate::profiling::counters::record_whole_graphs`]).
+/// their modules compiled through `compiler`, the compile cache of the devices; and PC sampling
+/// when `graph_pc_sampling` keeps it on, which CUPTI attributes to a graph only when enabled before
+/// its capture; otherwise the counters' record of each graph launch as a whole, in which the
+/// executables are then instantiated ([`crate::profiling::counters::record_whole_graphs`]).
 ///
 /// Called before the ranks' workers start and capture the warm-up's graphs.
 ///
 /// # Errors
 ///
-/// A deployment that places markers with no Build Server client, the Build Server's refusal to
-/// select or build the markers' package, or a device that cannot load its kernels or enable
-/// sampling.
+/// A deployment that places markers on a start of no device, a marker module that does not
+/// compile or load, or a device that cannot enable sampling.
 fn instrument(
     launch: &EngineArgs,
     model_runner: &ModelRunner,
-    build: Option<&(Arc<Mutex<build_server::Client>>, Vec<Target>)>,
+    compiler: Option<&crate::modules::kernels::Compiler>,
 ) -> Result<()> {
     let profiling = &launch.engine_config.profiling;
     crate::profiling::ranges::set_enabled(profiling.nvtx_ranges);
@@ -1253,22 +1251,27 @@ fn instrument(
     let classes = crate::profiling::markers::classes(profiling, model_runner.step_stack());
     // The kernel probes are stamps of the range markers too.
     if !classes.is_empty() || profiling.kernel_instance.is_some() {
-        let (client, targets) =
-            build.context("the start holds no Build Server client to resolve the range markers")?;
-        let mut client = service::lock(client);
-        let (packages, routes) = load::select(
-            &mut client,
-            targets,
-            &launch.modules.kernels,
-            &crate::profiling::markers::keys(),
-        )?;
+        let compiler =
+            compiler.context("the range markers are placed on a start that holds no device")?;
+        let sources = [
+            (
+                kernels::range_marker::SOURCE,
+                kernels::range_marker::stamp(),
+            ),
+            (
+                kernels::range_marker::SOURCE,
+                kernels::range_marker::clock(),
+            ),
+        ];
         let kernels = devices
             .iter()
             .map(|&device| {
-                Ok((
-                    device,
-                    load::install(&mut client, device, &packages, &routes)?,
-                ))
+                let images = compiler.images(device, &sources)?;
+                let kernels = crate::profiling::markers::Kernels {
+                    stamp: Arc::clone(&images[0]),
+                    clock: Arc::clone(&images[1]),
+                };
+                Ok((device, kernels))
             })
             .collect::<Result<Vec<_>>>()?;
         crate::profiling::markers::Markers::install(

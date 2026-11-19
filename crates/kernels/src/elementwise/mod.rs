@@ -116,7 +116,11 @@ impl Kernel<ElementwiseUnary> for UnaryTriton {
         arguments.extend(strided::extents(&out));
         arguments.extend(strided::strides(&x));
         arguments.extend(args.scalars.map(|value| scalar(dtype, value)));
-        compute::launch(&module, LaunchGrid::covering(elements, BLOCK)?, &mut arguments)
+        compute::launch(
+            &module,
+            LaunchGrid::covering(elements, BLOCK)?,
+            &mut arguments,
+        )
     }
 }
 
@@ -178,7 +182,11 @@ impl Kernel<ElementwiseBinary> for BinaryTriton {
         arguments.extend(strided::extents(&out));
         arguments.extend(strided::strides(&lhs));
         arguments.extend(strided::strides(&rhs));
-        compute::launch(&module, LaunchGrid::covering(elements, BLOCK)?, &mut arguments)
+        compute::launch(
+            &module,
+            LaunchGrid::covering(elements, BLOCK)?,
+            &mut arguments,
+        )
     }
 }
 
@@ -194,10 +202,7 @@ impl Kernel<ElementwiseWhere> for WhereTriton {
         strided::require_element(NAME, "dtype", dtype, &MOVED)?;
         strided::require_element(NAME, "condition", condition, &INDICES)?;
         let shape = args.condition.dims();
-        for (name, operand) in [
-            ("on_false", &args.on_false),
-            ("out", &args.out),
-        ] {
+        for (name, operand) in [("on_false", &args.on_false), ("out", &args.out)] {
             strided::require_dtype(NAME, name, operand, dtype)?;
         }
         for (name, operand) in [
@@ -239,6 +244,10 @@ impl Kernel<ElementwiseWhere> for WhereTriton {
         arguments.extend(strided::strides(&condition_view));
         arguments.extend(strided::strides(&on_true));
         arguments.extend(strided::strides(&on_false));
-        compute::launch(&module, LaunchGrid::covering(elements, BLOCK)?, &mut arguments)
+        compute::launch(
+            &module,
+            LaunchGrid::covering(elements, BLOCK)?,
+            &mut arguments,
+        )
     }
 }

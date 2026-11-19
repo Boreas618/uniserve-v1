@@ -12,10 +12,10 @@
 
 #[cfg(test)]
 mod headers;
-#[cfg(test)]
-mod testing;
 mod raster;
 mod strided;
+#[cfg(test)]
+mod testing;
 mod triton;
 
 mod activation;
@@ -49,7 +49,7 @@ mod patch;
 mod pcm;
 mod position;
 mod posterior;
-mod range_marker;
+pub mod range_marker;
 mod recurrent;
 mod reduce;
 mod residual;
@@ -62,7 +62,6 @@ mod tile_stitch;
 mod transpose;
 mod unpatchify;
 mod vsa;
-
 
 use std::sync::Arc;
 
@@ -104,7 +103,6 @@ pub fn register(registry: &mut Registry) {
     pcm::register(registry);
     position::register(registry);
     posterior::register(registry);
-    range_marker::register(registry);
     recurrent::register(registry);
     reduce::register(registry);
     residual::register(registry);

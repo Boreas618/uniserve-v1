@@ -94,7 +94,10 @@ impl Kernel<Transpose> for TransposeTriton {
         if !matches!(dtype, DType::F32 | DType::BF16 | DType::F16) {
             return Err(Error::argument(
                 NAME,
-                format!("expected f32, bf16 or f16 elements, found {}", abi::name(dtype)),
+                format!(
+                    "expected f32, bf16 or f16 elements, found {}",
+                    abi::name(dtype)
+                ),
             ));
         }
         let (rows, columns) = matrix(&args.input, "input", dtype)?;
@@ -174,7 +177,10 @@ mod tests {
         let message = refusal(input, view(DType::F32, &[8, 4], &[1, 8]));
         assert!(message.contains("must be contiguous"), "{message}");
 
-        let message = refusal(view(DType::F32, &[4, 8], &[16, 1]), view(DType::F32, &[8, 4], &[4, 1]));
+        let message = refusal(
+            view(DType::F32, &[4, 8], &[16, 1]),
+            view(DType::F32, &[8, 4], &[4, 1]),
+        );
         assert!(message.contains("[16, 1]"), "{message}");
     }
 
@@ -184,22 +190,37 @@ mod tests {
         // would refuse a one-frame clip.
         let one_row = view(DType::F32, &[1, 8], &[999, 1]);
         let out = view(DType::F32, &[8, 1], &[1, 1]);
-        crate::testing::meta(|| ops::call::<Transpose>(Args { input: one_row, out })).unwrap();
+        crate::testing::meta(|| {
+            ops::call::<Transpose>(Args {
+                input: one_row,
+                out,
+            })
+        })
+        .unwrap();
         assert!(!contiguous(&view(DType::F32, &[2, 8], &[4, 1])));
     }
 
     #[test]
     fn only_nonempty_matrices_of_one_floating_type_are_transposed() {
-        let message = refusal(view(DType::F32, &[4, 8], &[8, 1]), view(DType::BF16, &[8, 4], &[4, 1]));
+        let message = refusal(
+            view(DType::F32, &[4, 8], &[8, 1]),
+            view(DType::BF16, &[8, 4], &[4, 1]),
+        );
         assert!(message.contains("expected f32 out"), "{message}");
 
         let message = refusal(view(DType::F32, &[8], &[1]), view(DType::F32, &[8], &[1]));
         assert!(message.contains("expected 2 axes"), "{message}");
 
-        let message = refusal(view(DType::F32, &[0, 8], &[8, 1]), view(DType::F32, &[8, 0], &[1, 1]));
+        let message = refusal(
+            view(DType::F32, &[0, 8], &[8, 1]),
+            view(DType::F32, &[8, 0], &[1, 1]),
+        );
         assert!(message.contains("nothing to move"), "{message}");
 
-        let message = refusal(view(DType::I32, &[4, 8], &[8, 1]), view(DType::I32, &[8, 4], &[4, 1]));
+        let message = refusal(
+            view(DType::I32, &[4, 8], &[8, 1]),
+            view(DType::I32, &[8, 4], &[4, 1]),
+        );
         assert!(message.contains("expected f32, bf16 or f16"), "{message}");
     }
 }

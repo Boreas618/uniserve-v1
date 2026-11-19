@@ -164,6 +164,10 @@ impl Kernel<Reduce> for ReduceTriton {
         arguments.extend(strided::extents(&reduced));
         arguments.extend(strided::strides(&reduced));
         // One program folds `rows` outputs.
-        compute::launch(&module, LaunchGrid::covering(outputs, rows)?, &mut arguments)
+        compute::launch(
+            &module,
+            LaunchGrid::covering(outputs, rows)?,
+            &mut arguments,
+        )
     }
 }

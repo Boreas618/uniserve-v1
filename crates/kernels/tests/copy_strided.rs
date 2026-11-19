@@ -23,8 +23,8 @@ use nn::{DType, Tensor};
 use ops::copy_strided::{Args, CopyStrided};
 use support::Bench;
 use support::operands::{
-    View,     FLOATS, INTEGERS, LAYOUTS, Layout, Range, assert_same, bits, placed, positions, reals, values,
-    window,
+    FLOATS, INTEGERS, LAYOUTS, Layout, Range, View, assert_same, bits, placed, positions, reals,
+    values, window,
 };
 
 /// Every element type a copy moves.
@@ -52,7 +52,11 @@ fn check(
         let source = ops::operand(&view(&device_source)?)?;
         let whole = ops::operand(&device_buffer)?;
         let destination = window(&whole, ranges).reshape(
-            &source.dims().iter().map(|&dim| dim as u64).collect::<Vec<_>>(),
+            &source
+                .dims()
+                .iter()
+                .map(|&dim| dim as u64)
+                .collect::<Vec<_>>(),
         );
         ops::call::<CopyStrided>(Args {
             source,
@@ -79,7 +83,13 @@ fn a_strided_source_of_every_layout_is_made_contiguous_at_an_offset() {
     };
 
     let mut index = 0;
-    for dtype in [DType::BF16, DType::F32, DType::I64, DType::U8, DType::F8E4M3] {
+    for dtype in [
+        DType::BF16,
+        DType::F32,
+        DType::I64,
+        DType::U8,
+        DType::F8E4M3,
+    ] {
         for Layout {
             name,
             shape,
@@ -94,7 +104,13 @@ fn a_strided_source_of_every_layout_is_made_contiguous_at_an_offset() {
             // contiguous, so the call is the one `copy_strided_src` makes.
             let buffer = sentinel(dtype, &[count + 11], index);
             let label = format!("contiguous at an offset, {name}");
-            check(&mut bench, &label, (&source, &view), &buffer, &[(5, count, 1)]);
+            check(
+                &mut bench,
+                &label,
+                (&source, &view),
+                &buffer,
+                &[(5, count, 1)],
+            );
         }
     }
 }
@@ -111,18 +127,36 @@ fn a_permuted_a_broadcast_and_a_row_strided_source_are_copied() {
         let spread = values(dtype, &[3, 4, 5], seed);
         let buffer = sentinel(dtype, &[5, 3, 4], seed);
         let whole = [(0, 5, 1), (0, 3, 1), (0, 4, 1)];
-        check(&mut bench, "permuted", (&spread, &|t| Ok(t.permute((2, 0, 1))?)), &buffer, &whole);
+        check(
+            &mut bench,
+            "permuted",
+            (&spread, &|t| Ok(t.permute((2, 0, 1))?)),
+            &buffer,
+            &whole,
+        );
 
         let row = values(dtype, &[1, 6], seed + 20);
         let buffer = sentinel(dtype, &[4, 6], seed + 20);
-        check(&mut bench, "broadcast", (&row, &|t| Ok(t.broadcast_as((4, 6))?)), &buffer, &[(0, 4, 1), (0, 6, 1)]);
+        check(
+            &mut bench,
+            "broadcast",
+            (&row, &|t| Ok(t.broadcast_as((4, 6))?)),
+            &buffer,
+            &[(0, 4, 1), (0, 6, 1)],
+        );
 
         // Rows read from an offset of a wider source and written at an offset of a wider
         // destination, the two row strides differing.
         let wide = values(dtype, &[6, 9], seed + 40);
         let buffer = sentinel(dtype, &[5, 12], seed + 40);
         let rows = |t: &Tensor| -> nn::Result<Tensor> { Ok(t.narrow(0, 1, 3)?.narrow(1, 2, 5)?) };
-        check(&mut bench, "rows of differing strides", (&wide, &rows), &buffer, &[(2, 3, 1), (4, 5, 1)]);
+        check(
+            &mut bench,
+            "rows of differing strides",
+            (&wide, &rows),
+            &buffer,
+            &[(2, 3, 1), (4, 5, 1)],
+        );
     }
 }
 
@@ -171,7 +205,12 @@ fn a_source_is_written_into_an_interior_block() {
     type Case = (DType, &'static [usize], &'static [usize], &'static [Range]);
     let cases: [Case; 4] = [
         (DType::F32, &[3, 4], &[5, 9], &[(1, 3, 1), (2, 4, 1)]),
-        (DType::BF16, &[2, 3, 4], &[4, 6, 8], &[(1, 2, 1), (2, 3, 1), (3, 4, 1)]),
+        (
+            DType::BF16,
+            &[2, 3, 4],
+            &[4, 6, 8],
+            &[(1, 2, 1), (2, 3, 1), (3, 4, 1)],
+        ),
         (
             DType::U32,
             &[2, 3, 2, 3],
@@ -192,7 +231,13 @@ fn a_source_is_written_into_an_interior_block() {
         let source = values(dtype, &swapped, 71);
         let buffer = sentinel(dtype, outer, 72);
         let view = move |t: &Tensor| -> nn::Result<Tensor> { Ok(t.transpose(0, last)?) };
-        check(&mut bench, "an interior block", (&source, &view), &buffer, ranges);
+        check(
+            &mut bench,
+            "an interior block",
+            (&source, &view),
+            &buffer,
+            ranges,
+        );
     }
 }
 
@@ -209,6 +254,12 @@ fn values_a_bitwise_comparison_tells_apart_are_copied() {
             dtype,
         );
         let buffer = sentinel(dtype, &[2, 6], 81);
-        check(&mut bench, "special values", (&special, &itself), &buffer, &[(1, 1, 1), (0, 6, 1)]);
+        check(
+            &mut bench,
+            "special values",
+            (&special, &itself),
+            &buffer,
+            &[(1, 1, 1), (0, 6, 1)],
+        );
     }
 }

@@ -7,7 +7,7 @@
 //!   device and the record of its streams' device time.
 //! - [`markers`]: the range markers at the entry and exit of the model's profiler ranges
 //!   (`nn::profiler::range`), the process's `ops::Profiler`, exported as per-step module
-//!   times, whose device code is the `range_marker` operator's package.
+//!   times, whose device code the built-in package states (`kernels::range_marker`).
 //! - [`pc_sampling`]: CUPTI's PC sampling, enabled for a rank's life when the deployment profiles
 //!   its CUDA graphs' kernels.
 //! - [`session`]: a profiling session's window on one rank, its collectors and its file.

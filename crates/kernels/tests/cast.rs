@@ -18,8 +18,8 @@ use nn::{DType, Tensor};
 use ops::Tolerance;
 use support::Bench;
 use support::operands::{
-    View,     self, Draw, FLOATS, INTEGERS, LAYOUTS, Layout, assert_close, assert_integers, integers, real,
-    reals, whole,
+    self, Draw, FLOATS, INTEGERS, LAYOUTS, Layout, View, assert_close, assert_integers, integers,
+    real, reals, whole,
 };
 
 /// The bits a value of each type is exact to: an integer's value bits, a float's significand.
@@ -84,13 +84,7 @@ fn inputs(source: DType, shape: &[usize], seed: u64, target: DType) -> Tensor {
 
 /// One conversion of the view `view` of the contiguous `base` into `target`, held to the stated
 /// conversion.
-fn check(
-    bench: &mut Bench,
-    target: DType,
-    name: &str,
-    base: &Tensor,
-    view: View<'_>,
-) {
+fn check(bench: &mut Bench, target: DType, name: &str, base: &Tensor, view: View<'_>) {
     let source = base.dtype();
     let label = format!("{source:?} to {target:?} {name}");
     let device = bench.upload(base);
@@ -107,7 +101,10 @@ fn check(
         };
         assert_close(&label, &out, &real(&x), bound);
     } else if source.is_float() {
-        let expected: Vec<i64> = real(&x).into_iter().map(|value| value.trunc() as i64).collect();
+        let expected: Vec<i64> = real(&x)
+            .into_iter()
+            .map(|value| value.trunc() as i64)
+            .collect();
         assert_integers(&label, &out, &expected);
     } else {
         // The low bits, as the CPU's own conversion keeps them.
@@ -138,7 +135,9 @@ fn every_pair_of_element_types_is_converted_as_the_operator_states() {
             let contiguous = inputs(source, &[5, 7], seed, target);
             check(&mut bench, target, "contiguous", &contiguous, &itself);
             let spread = inputs(source, &[3, 4, 5], seed + 500, target);
-            check(&mut bench, target, "permuted", &spread, &|t| Ok(t.permute((2, 0, 1))?));
+            check(&mut bench, target, "permuted", &spread, &|t| {
+                Ok(t.permute((2, 0, 1))?)
+            });
         }
     }
 }

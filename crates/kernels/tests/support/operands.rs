@@ -11,7 +11,6 @@
 //! `ops::Tolerance` (`crates/ops/src/tolerance.rs`). A value past the element type's largest
 //! finite one is stored as an infinity and matched as one; a NaN matches a NaN.
 
-
 // The helpers below unwrap, as tests do (`clippy.toml`).
 #![cfg(test)]
 

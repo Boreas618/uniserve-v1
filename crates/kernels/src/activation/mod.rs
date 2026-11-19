@@ -65,7 +65,11 @@ fn aligned(view: &Operand) -> bool {
 /// The launch type `word` of an integer argument of `value`, aligned when it is a multiple of
 /// sixteen.
 fn word_of(word: &'static str, value: u64) -> Value {
-    if value.is_multiple_of(16) { Value::aligned(word) } else { Value::of(word) }
+    if value.is_multiple_of(16) {
+        Value::aligned(word)
+    } else {
+        Value::of(word)
+    }
 }
 
 /// Check that `dtype`, the output's, is one a gated activation computes on.
@@ -92,14 +96,26 @@ fn half(
     if view.rows() != rows {
         return Err(Error::argument(
             operator,
-            format!("the {name} half holds {} rows, the output {rows}", view.rows()),
+            format!(
+                "the {name} half holds {} rows, the output {rows}",
+                view.rows()
+            ),
         ));
     }
-    Ok(if view.rank() > 1 { view.stride(0) } else { width })
+    Ok(if view.rank() > 1 {
+        view.stride(0)
+    } else {
+        width
+    })
 }
 
 /// Check that an optional operand is present as `[width]` of `dtype`, or absent.
-fn require_vector(operator: &'static str, vector: Option<&Operand>, dtype: DType, width: u64) -> Result<()> {
+fn require_vector(
+    operator: &'static str,
+    vector: Option<&Operand>,
+    dtype: DType,
+    width: u64,
+) -> Result<()> {
     if let Some(vector) = vector {
         vector.require_shape(operator, &[width])?;
         vector.require_row(operator, dtype, width)?;
@@ -108,7 +124,11 @@ fn require_vector(operator: &'static str, vector: Option<&Operand>, dtype: DType
 }
 
 /// Check that the magnitude buffer, when present, holds one FP32 element per program.
-fn require_partials(operator: &'static str, partials: Option<&Operand>, programs: u64) -> Result<()> {
+fn require_partials(
+    operator: &'static str,
+    partials: Option<&Operand>,
+    programs: u64,
+) -> Result<()> {
     if let Some(partials) = partials {
         partials.require_shape(operator, &[programs])?;
         partials.require_row(operator, DType::F32, programs)?;
@@ -127,7 +147,10 @@ impl Kernel<ActAndMul> for ActAndMulTriton {
         require_float(NAME, dtype)?;
         let width = args.out.last();
         if width == 0 {
-            return Err(Error::argument(NAME, "a row of zero elements has no activation".to_owned()));
+            return Err(Error::argument(
+                NAME,
+                "a row of zero elements has no activation".to_owned(),
+            ));
         }
         args.out.require_row(NAME, dtype, width)?;
         let rows = args.out.rows();
@@ -164,7 +187,11 @@ impl Kernel<ActAndMul> for ActAndMulTriton {
         )?;
 
         let words = [elements, gate_stride, value_stride].map(|value| {
-            if wide { Arg::I64(value as i64) } else { Arg::I32(value as i32) }
+            if wide {
+                Arg::I64(value as i64)
+            } else {
+                Arg::I32(value as i32)
+            }
         });
         let [elements_word, gate_word, value_word] = words;
         compute::launch(
@@ -193,7 +220,10 @@ impl Kernel<ValueFirstSwiglu> for ValueFirstSwigluTriton {
         require_float(NAME, dtype)?;
         let width = args.out.last();
         if width == 0 {
-            return Err(Error::argument(NAME, "a row of zero elements computes nothing".to_owned()));
+            return Err(Error::argument(
+                NAME,
+                "a row of zero elements computes nothing".to_owned(),
+            ));
         }
         args.out.require_row(NAME, dtype, width)?;
         let rows = args.out.rows();
@@ -204,15 +234,25 @@ impl Kernel<ValueFirstSwiglu> for ValueFirstSwigluTriton {
         require_partials(NAME, args.partials.as_ref(), programs)?;
         let narrow = |name: &str, value: u64| {
             i32::try_from(value).map_err(|_| {
-                Error::argument(NAME, format!("the {name} {value} does not fit the kernel's int32"))
+                Error::argument(
+                    NAME,
+                    format!("the {name} {value} does not fit the kernel's int32"),
+                )
             })
         };
-        let (elements_word, stride_word) = (narrow("element count", elements)?, narrow("packed row stride", stride)?);
+        let (elements_word, stride_word) = (
+            narrow("element count", elements)?,
+            narrow("packed row stride", stride)?,
+        );
 
         // The count and the packed row stride are stated aligned together, when the rows start on
         // whole sixteen-element vectors.
         let whole_rows = width.is_multiple_of(16) && stride.is_multiple_of(16);
-        let word = if whole_rows { Value::aligned("i32") } else { Value::of("i32") };
+        let word = if whole_rows {
+            Value::aligned("i32")
+        } else {
+            Value::of("i32")
+        };
         let module = compute::module(
             &VALUE_FIRST_SWIGLU,
             &[
@@ -259,7 +299,10 @@ impl Kernel<Swiglu> for SwigluTriton {
         require_float(NAME, dtype)?;
         let width = args.out.last();
         if width == 0 {
-            return Err(Error::argument(NAME, "a row of zero elements computes nothing".to_owned()));
+            return Err(Error::argument(
+                NAME,
+                "a row of zero elements computes nothing".to_owned(),
+            ));
         }
         args.out.require_row(NAME, dtype, width)?;
         let rows = args.out.rows();
@@ -272,7 +315,10 @@ impl Kernel<Swiglu> for SwigluTriton {
         let block = width.next_power_of_two();
         let elements = rows * width;
         let elements_word = i32::try_from(elements).map_err(|_| {
-            Error::argument(NAME, format!("{elements} elements do not fit the kernel's int32 count"))
+            Error::argument(
+                NAME,
+                format!("{elements} elements do not fit the kernel's int32 count"),
+            )
         })?;
         let programs = elements.div_ceil(block);
         require_partials(NAME, args.partials.as_ref(), programs)?;
