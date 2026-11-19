@@ -4,7 +4,7 @@
 # One entry per property: its identifier, the module that states it, its kind, its statement,
 # the formulas that state it, the hazards that violate it, the neighbours it is a guarantee to,
 # and its status: checked (TLC on the configurations named, every one searched completely, log.md
-# entry 6), or running (the searches named in `running` are under way). Nothing here is proved.
+# entry 6). Nothing here is proved.
 
 [[property]]
 id = "S1"
@@ -19,8 +19,7 @@ formulas = ["QuotaBound"]
 violated_by = ["ShrinkingLimit", "UnadmittedReplace", "NoAdmission"]
 guarantee_to = []
 status = "checked"
-configurations = ["MC_Claims", "MC_Tasks", "MC_Restart", "MC_Foreign"]
-running = ["MC_Quota"]
+configurations = ["MC_Claims", "MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Quota"]
 
 [[property]]
 id = "S2"
@@ -35,8 +34,7 @@ formulas = ["Scoped", "OneWriter"]
 violated_by = ["StaleAccess", "UnheldEpoch", "BlindPromote", "ForeignRead", "TrialVisible", "UnfencedWriter"]
 guarantee_to = []
 status = "checked"
-configurations = ["MC_Claims", "MC_Tasks", "MC_Restart", "MC_Foreign"]
-running = ["MC_Quota"]
+configurations = ["MC_Claims", "MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Quota"]
 
 [[property]]
 id = "S3"
@@ -77,8 +75,7 @@ formulas = ["Retired"]
 violated_by = []
 guarantee_to = []
 status = "checked"
-configurations = ["MC_Claims", "MC_Tasks", "MC_Restart", "MC_Foreign"]
-running = ["MC_Quota"]
+configurations = ["MC_Claims", "MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Quota"]
 
 [[property]]
 id = "S6"
