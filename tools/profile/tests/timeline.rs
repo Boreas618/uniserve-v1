@@ -16,21 +16,21 @@ fn spans(rows: &Value) -> Vec<Span> {
 }
 
 /// A request's path: the daemon's stages, the scheduler's membership record
-/// of the request in batch 7, and batch 7's kernels on two worker ranks (the
-/// rank 1 kernel listed first, and its rank 0 kernels one inside the
+/// of the request in batch 7, and batch 7's stages on two worker ranks (the
+/// rank 1 stage listed first, and its rank 0 stages one inside the
 /// other). Times are nanoseconds since the Unix epoch.
 fn request_path() -> Value {
     json!([
-        {"labels": {"process": "worker", "replica": "0", "rank": "1", "op": "gemm", "kernel": "bf16"},
-         "fields": {"start": "1000004000", "end": "1000006000", "batch": "7"}},
+        {"labels": {"process": "worker", "replica": "0", "rank": "1"},
+         "fields": {"start": "1000004000", "end": "1000006000", "batch": "7", "stage": "copy_in"}},
         {"labels": {"process": "daemon"},
          "fields": {"start": "1000000000", "end": "1000001000", "request": "r1", "stage": "tokenize"}},
         {"labels": {"process": "scheduler", "replica": "0"},
          "fields": {"start": "1000002000", "end": "1000002500", "request": "r1", "batch": "7"}},
         {"labels": {"process": "worker", "replica": "0", "rank": "0"},
          "fields": {"start": "1000003000", "end": "1000008000", "batch": "7", "stage": "launch"}},
-        {"labels": {"process": "worker", "replica": "0", "rank": "0", "op": "gemm", "kernel": "bf16"},
-         "fields": {"start": "1000004000", "end": "1000005000", "batch": "7"}},
+        {"labels": {"process": "worker", "replica": "0", "rank": "0"},
+         "fields": {"start": "1000004000", "end": "1000005000", "batch": "7", "stage": "copy_in"}},
         {"labels": {"process": "daemon"},
          "fields": {"start": "1000009000", "end": "1000009500", "request": "r1", "stage": "detokenize"}}
     ])
@@ -109,7 +109,7 @@ fn slices(trace: &Value, pid: i64) -> Vec<(String, String, f64, f64)> {
 /// A request's timeline is a process per place in the request's path, in
 /// that order; the request's spans share its track; the membership record
 /// is a slice on that track whose arrows reach batch 7's first span on each
-/// rank; a kernel keeps its operator and kernel; times start at the
+/// rank; a stage keeps its fields; times start at the
 /// earliest span, in microseconds.
 #[test]
 fn a_request_timeline_links_the_request_to_its_batch_on_every_rank() {
@@ -145,22 +145,22 @@ fn a_request_timeline_links_the_request_to_its_batch_on_every_rank() {
     // Both rank 0 spans nest on one track.
     let rank0 = pid(&trace, "worker (replica 0, rank 0)");
     let rank1 = pid(&trace, "worker (replica 0, rank 1)");
-    let mut kernels = slices(&trace, rank0);
-    kernels.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let mut stages = slices(&trace, rank0);
+    stages.sort_by(|a, b| a.2.total_cmp(&b.2));
     assert_eq!(
-        kernels,
+        stages,
         vec![
             ("batches".into(), "launch".into(), 3.0, 5.0),
-            ("batches".into(), "gemm".into(), 4.0, 1.0),
+            ("batches".into(), "copy_in".into(), 4.0, 1.0),
         ]
     );
-    let gemm = events(&trace)
+    let copy_in = events(&trace)
         .iter()
         .find(|event| event["ph"] == "X" && event["pid"] == rank1)
-        .expect("the rank 1 kernel");
+        .expect("the rank 1 stage");
     assert_eq!(
-        gemm["args"],
-        json!({"op": "gemm", "kernel": "bf16", "batch": "7"})
+        copy_in["args"],
+        json!({"batch": "7", "stage": "copy_in"})
     );
 
     // Each arrow starts on the membership record and ends on the batch's

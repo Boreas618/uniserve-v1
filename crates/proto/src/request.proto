@@ -662,7 +662,7 @@ enum CacheChange {
   // quota has room for.
   CACHE_CHANGE_GROW = 4;
   // Give back the tail of the KV cache until each device's quota
-  // has room for `room_bytes` (a profiling session's device storage): the
+  // has room for `room_bytes`: the
   // requests that hold the tail run on. Fails, changing nothing, when even
   // the segments the cache cannot give back leave too little room.
   CACHE_CHANGE_MAKE_ROOM = 7;

@@ -559,9 +559,7 @@ pub enum Item {
     /// What a worker process holds on the device beside the storages the
     /// server retains and its graph pool: its CUDA context, communicator
     /// buffers, PyTorch's allocations, Rust's arenas and tables, the
-    /// product storage it has yet to make resident, and the device storage
-    /// a profiling session's collectors hold while it runs. Reserved by the
-    /// worker.
+    /// product storage it has yet to make resident. Reserved by the worker.
     Process,
     /// Device storage a process holds to stage transfers. Reserved by the
     /// process.

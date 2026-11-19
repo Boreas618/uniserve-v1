@@ -260,7 +260,7 @@ const ENDED_PHASES: [&str; 3] = ["committed", "rolled_back", "abandoned"];
 /// socket does not answer.
 const EVENT_RETRY_S: f64 = 1.0;
 /// The deployment's events a timeline records, as the store's subscription
-/// streams them: what its node, engines, updates and profiling sessions log
+/// streams them: what its node, engines and updates log
 /// (`log`), its engine processes' transitions (`process`) and its revisions
 /// (`revision`); request and span events are the records' and profiles' own.
 /// `time` is nanoseconds since the Unix epoch on the host's clock.

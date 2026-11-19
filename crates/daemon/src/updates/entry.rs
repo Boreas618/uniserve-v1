@@ -10,8 +10,8 @@
 //! - an epoch (engines of another build than the daemon's image, the build configuration, the
 //!   checkpoint) or a replaced Storage Server: an update in its epoch form, target engines
 //!   started beside the serving ones;
-//! - the root package's module, the policy, the graphs' options or the kernel probes'
-//!   placement: an update in its generation form, inside the serving engines, once the target's
+//! - the root package's module (its model, kernels and probes), the policy or the graphs'
+//!   options: an update in its generation form, inside the serving engines, once the target's
 //!   module set is fixed at the Build Servers, so a policy revision installed since the serving
 //!   epoch's apply is a change too;
 //! - step options: in place, at the engines' next step.
@@ -861,9 +861,8 @@ impl Replica {
 
     /// Takes in place the changes `changes` of `current` that `target` makes, `target_engine`
     /// being the engine configuration it resolves to and `served` the launch the serving engine
-    /// serves with: the replica's admission (`paused`) and sleep (`asleep`), the fence probes'
-    /// switch, the experts' order, the prefix cache's flush, the profiling session, and the step
-    /// values the schedulers read from their next step's snapshot. An engine that wakes does so
+    /// serves with: the replica's admission (`paused`) and sleep (`asleep`), the experts' order,
+    /// the prefix cache's flush, and the step values the schedulers read from their next step's snapshot. An engine that wakes does so
     /// before anything else of the change reaches it, and one that falls asleep does so last.
     /// The replica then serves `target`, and a relaunch or a standby starts from the launch with
     /// `target_engine` of revision `revision`. The caller holds the replica while no engine

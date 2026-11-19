@@ -1,17 +1,17 @@
 //! NVTX ranges of the `uniserve.worker` domain, switched at run time.
 //!
-//! A timeline (`docs/profiling.md`) shows each host phase of a batch and each storage job beside
-//! the kernels they issue, and when the scheduler applies a batch's output and the control thread
-//! writes its events to the daemon. These ranges mark what a thread of the engine does on the
-//! host; the time a module of the model takes on the device is measured by the range markers
-//! ([`super::markers`]). Ranges are cheap and switched: the switch starts as the launch's
-//! `profiling_config.nvtx_ranges` states, set as the start instruments the devices, and a
-//! timeline session changes it while the process serves ([`set_enabled`]).
+//! An external profiler's timeline (Nsight Systems, `docs/profiling.md`) shows each host phase of
+//! a batch and each storage job beside the kernels they issue, and when the scheduler applies a
+//! batch's output and the control thread writes its events to the daemon. These ranges mark what
+//! a thread of the engine does on the host; the time a kernel or a function of the model takes on
+//! the device is a probe's ([`super::markers`]). Ranges are cheap and switched: the switch starts
+//! as the launch's `profiling_config.nvtx_ranges` states, set as the start instruments the
+//! devices, and the step values change it while the process serves ([`set_enabled`]).
 //!
 //! NVTX reaches a tool through its injection when the process makes its first NVTX call: the
 //! `uniserve` executable registers the CUPTI the process loads as NVTX's static injection
 //! ([`platform::cupti::initialize_nvtx_injection`]), which a profiler that names its own injection
-//! library (Nsight Systems) overrides, so a timeline session's CUPTI records the ranges.
+//! library (Nsight Systems) overrides, so that profiler records the ranges.
 
 use std::ffi::CStr;
 use std::sync::OnceLock;

@@ -1,7 +1,6 @@
-//! The instrumentation an epoch change and a profiling session read: the schedulers' statistics
-//! kept over the spans their consumers read back, the rates an epoch computes at, and the samples
-//! they are read from. It is not part of the change mechanism; the mechanism reads it, and
-//! profiling reports through it.
+//! The instrumentation an epoch change reads: the schedulers' statistics kept over the spans their
+//! consumers read back, the rates an epoch computes at, and the samples they are read from. It is
+//! not part of the change mechanism; the mechanism reads it.
 //!
 //! Every record notifies the readers ([`Observer::records`]): a consumer decides as each report
 //! arrives, never at an interval of its own. The span a report covers is the time since its
@@ -39,7 +38,7 @@ struct Kept {
 
 /// The schedulers' statistics of every epoch of one replica, kept for the longest span a reader
 /// reads back ([`Observer::retain`]), from which a trial reads the previous epoch's baseline and
-/// its own rates, the transfers' control their step times, and a profiling session its guard.
+/// its own rates, and the transfers' control their step times.
 pub(crate) struct Observer {
     kept: std::sync::Mutex<Kept>,
     /// Counts the records, which every reader waits on to decide as each one arrives.

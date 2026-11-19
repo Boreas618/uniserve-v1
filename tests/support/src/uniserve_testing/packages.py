@@ -56,7 +56,7 @@ def merged(*configs: Config) -> dict[str, Any]:
 
 def without(config: Config, *removed: str) -> dict[str, Any]:
     """`config` less the options `removed` names, each a dotted path of
-    tables to an option or a table (``profiling_config.session``); a path
+    tables to an option or a table (``moe_config.expert_order``); a path
     `config` does not state is no change.
     """  # noqa: D205
     result = merged(config)

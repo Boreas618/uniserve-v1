@@ -220,7 +220,7 @@ def change(
 ) -> Applied:
     """Apply `changes` over the deployment's current options: the options
     :func:`current` reads less the options `removed` names (dotted paths,
-    such as ``profiling_config.session``, which then take their defaults)
+    such as ``moe_config.expert_order``, which then take their defaults)
     and with `changes` merged over them
     (:func:`uniserve_testing.packages.merged`) (:func:`apply`).
     """  # noqa: D205
@@ -521,8 +521,7 @@ def wait_for_log(
     `after` holding `labels` whose every field of `fields` is the value
     stated, or one of the values a tuple states: an update entering one of
     its phases (``wait_for_log(server, "update", after=t, phase=("trial",
-    "rolled_back"))``), an engine's lifecycle change, a profiling session's
-    state.
+    "rolled_back"))``) or an engine's lifecycle change.
     """  # noqa: D205
 
     def held(event: Event) -> bool:

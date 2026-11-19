@@ -1,5 +1,5 @@
-//! A distribution of observed values, as the observation store keeps a histogram stat and as an
-//! engine reports one (the fence probes' step durations, `report::ForwardStats::fence_seconds`).
+//! A distribution of observed values, as the observation store keeps a histogram stat, a probe's
+//! observations among them.
 //!
 //! Every histogram shares one bucket scheme, so any two merge without
 //! agreeing on bounds first: a bucket is an interval between consecutive

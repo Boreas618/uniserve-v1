@@ -1,15 +1,13 @@
 //! A deployment's `span` events as one trace in the Trace Event Format, which
 //! the Perfetto UI opens (`docs/profiling.md`).
 //!
-//! The engine-side timeline writes every host stage and every timed kernel as
-//! a row of the observation store's `events` table with `kind = 'span'`:
+//! The engine-side timeline writes every host stage as a row of the observation store's `events` table with `kind = 'span'`:
 //! labels `process` (`daemon`, `scheduler`, `worker`, `storage`), an engine's
 //! `replica`, a daemon's or Storage Server's `host`, a scheduler's `scheduler`
 //! and a worker's `group` and `rank`; fields `start` and `end` (nanoseconds
 //! since the Unix epoch on the host clock), `request` (a request's trace id)
-//! or `batch` (`<epoch>.<batch id>`), and `stage` (a host stage's name); a
-//! kernel's span is labelled `op` (its operator), `kernel` and `module`, and
-//! is named by its operator. A row that names both a request and a batch is
+//! or `batch` (`<epoch>.<batch id>`), and `stage` (a host stage's name). A
+//! row that names both a request and a batch is
 //! the scheduler's membership record of the request in the batch.
 //!
 //! The trace has a process per place a span ran (replica, host, process,
@@ -19,7 +17,7 @@
 //! track without nesting in it takes another track of the same name. A
 //! membership record is a slice on its request's track, and a flow arrow
 //! joins it to the first span of its batch in every process, so a request's
-//! batches and their kernels are one click away. Times start at the earliest
+//! batches are one click away. Times start at the earliest
 //! span, in microseconds.
 
 use std::cmp::Reverse;
@@ -245,7 +243,6 @@ impl Entry {
         let name = span
             .fields
             .get("stage")
-            .or_else(|| span.labels.get("op"))
             .cloned()
             .or_else(|| batch.as_ref().map(|id| format!("batch {id}")))
             .unwrap_or_else(|| "span".to_owned());

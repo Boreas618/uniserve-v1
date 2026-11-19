@@ -1,4 +1,4 @@
-//! The `span` events of the `events` table: the stages and timed kernels of every request, which
+//! The `span` events of the `events` table: the stages of every request and batch, which
 //! stay in the rings of the processes that recorded them (`service::span`) until a query reads
 //! them.
 //!
@@ -12,11 +12,9 @@
 //!
 //! A span's labels are where it ran: `process` (`daemon`, `scheduler`, `worker`, `storage`), the
 //! `replica` of an engine's, the `host` of a daemon's or a Storage Server's, a scheduler's
-//! `scheduler`, a worker's `group` and `rank`, and a kernel's `op`, `kernel` and `module`.
-//! Its fields are `start` and `end` (nanoseconds since the Unix epoch on the host clock), the
+//! `scheduler`, and a worker's `group` and `rank`. Its fields are `start` and `end` (nanoseconds since the Unix epoch on the host clock), the
 //! `request` (the trace id the daemon gave the request) or the `batch` (`<epoch>.<batch id>`,
-//! which names one batch in the deployment), a stage's `stage` or a kernel's `kernel` (its
-//! operator) with the `layers` it stands for, and the `bytes` a stage moved.
+//! which names one batch in the deployment), its `stage`, and the `bytes` a stage moved.
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -83,12 +81,6 @@ pub(crate) fn event(span: &Span, place: Place<'_>, revision: u64) -> Event {
         Name::Stage(stage) => {
             fields.insert("stage".to_owned(), stage.clone().into());
         }
-        Name::Kernel(kernel) => {
-            labels.insert("op".to_owned(), kernel.op.clone());
-            labels.insert("kernel".to_owned(), kernel.kernel.clone());
-            labels.insert("module".to_owned(), kernel.module.clone());
-            fields.insert("layers".to_owned(), kernel.layers.to_string().into());
-        }
     }
     if let Some(bytes) = span.bytes {
         fields.insert("bytes".to_owned(), bytes.to_string().into());
@@ -133,7 +125,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
-    use service::span::{Kernel, Process};
+    use service::span::Process;
 
     use super::super::{Retention, Store, System};
     use super::*;
@@ -155,22 +147,16 @@ mod tests {
         Name::Stage(name.to_owned())
     }
 
-    /// A worker's kernel span is labelled with its replica, group, rank, operator, kernel and
-    /// module, and its batch is qualified by its epoch; a Storage Server's names its host
-    /// and states its bytes.
+    /// A worker's span is labelled with its replica, group and rank, and its batch is qualified
+    /// by its epoch; a Storage Server's names its host and states its bytes.
     #[test]
     fn a_span_is_labelled_by_where_it_ran() {
-        let kernel = Span {
+        let launch = Span {
             batch: Some(41),
             ..span(
                 Process::Worker,
                 Label::Worker { group: 1, rank: 3 },
-                Name::Kernel(Kernel {
-                    op: "gemm".to_owned(),
-                    kernel: "bf16_4096".to_owned(),
-                    module: "model.layers.0.mlp".to_owned(),
-                    layers: 48,
-                }),
+                stage("launch"),
                 1_000,
             )
         };
@@ -179,20 +165,16 @@ mod tests {
             epoch: Some(7),
             host: None,
         };
-        let event = event(&kernel, place, 5);
+        let event = event(&launch, place, 5);
 
         let label = |key: &str| event.labels.get(key).map(String::as_str);
         assert_eq!(label("process"), Some("worker"));
         assert_eq!(label("replica"), Some("2"));
         assert_eq!((label("group"), label("rank")), (Some("1"), Some("3")));
-        assert_eq!(
-            (label("op"), label("kernel"), label("module")),
-            (Some("gemm"), Some("bf16_4096"), Some("model.layers.0.mlp"))
-        );
         let field = |key: &str| event.fields.get(key).and_then(|value| value.as_str());
         assert_eq!((field("start"), field("end")), (Some("1000"), Some("1010")));
         assert_eq!(field("batch"), Some("7.41"));
-        assert_eq!(field("layers"), Some("48"));
+        assert_eq!(field("stage"), Some("launch"));
         assert_eq!(field("request"), None);
         assert_eq!(event.kind, Kind::Span);
         assert_eq!(event.revision, 5);

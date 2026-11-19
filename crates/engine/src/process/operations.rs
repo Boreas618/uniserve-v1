@@ -1,8 +1,7 @@
-//! The operator's operations inside an epoch (`docs/admin.md`): sleep and wake, the room a
-//! profiling session's storage takes from the KV cache, a cache flush, the commit of an expert
-//! redistribution, the operations every rank runs beside the batches (LoRA adapters, the experts'
-//! copies, profiling sessions, the fence probes' switch: [`on_ranks`]), and the scheduling
-//! limits.
+//! The operator's operations inside an epoch (`docs/admin.md`): sleep and wake, the room the KV
+//! cache makes in its devices' quotas, a cache flush, the commit of an expert redistribution, the
+//! operations every rank runs beside the batches (LoRA adapters, the experts' copies:
+//! [`on_ranks`]), and the scheduling limits.
 //!
 //! Each operation is a job: a function of the parts it reads, which returns once the operation
 //! ended and touches nothing of the control thread's. One that changes what a batch reads does so
@@ -177,8 +176,7 @@ pub(crate) fn wake(
 
 /// Gives the KV cache's tail segments back until every device of the engine has the room the
 /// device's quota must hold beside everything it reserves: `bytes`, or for a GPU `devices` names
-/// by its identity, the bytes stated for it (`ResizeCache { MakeRoom }`, a profiling session's
-/// storage). The requests that hold the tail run on, and the release takes it once they let it
+/// by its identity, the bytes stated for it (`ResizeCache { MakeRoom }`). The requests that hold the tail run on, and the release takes it once they let it
 /// go; [`epoch::grow`] takes it back. With `demote`, as a generation update's room asks, each
 /// region's scheduler first stores to the host tier the cached blocks its shrink evicts that have
 /// no host copy (`Message::Demote`), so the prefixes the yield takes from the device stay
@@ -416,7 +414,7 @@ fn here(binding: &Arc<WeightBinding>, operation: &RankOperation) -> Result<RankR
 /// `since` (nanoseconds since the Unix epoch): its control thread's, its schedulers' and its
 /// workers'.
 fn read_spans(since: u64) -> Vec<service::span::Span> {
-    let mut spans = service::span::spans(&service::span::records(), |_| None);
+    let mut spans = service::span::spans(&service::span::records());
     spans.retain(|span| span.end >= since);
     spans
 }
