@@ -495,7 +495,7 @@ impl Node {
             .map(|number| self.revisions.load(number))
             .transpose()?;
         if let Some(stored) = &stored
-            && stored.package == package
+            && stored.package.same(&package)
         {
             info!(
                 revision = stored.record.revision,
@@ -951,7 +951,7 @@ impl Node {
         // An engine or processing revision it leaves unset stays the serving epoch's.
         let image = submission.and_then(Submission::other_image).cloned();
         if let Some(stored) = &stored
-            && stored.package == package
+            && stored.package.same(&package)
             && image.is_none()
         {
             // A program installed at the Build Server may have a later revision too.

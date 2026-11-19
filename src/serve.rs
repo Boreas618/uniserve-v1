@@ -75,6 +75,13 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
 /// Submits `package` to the daemon at `stream` as the deployment's next package and follows the
 /// change to its end: success when it converged.
 fn update(stream: UnixStream, package: &Package) -> Result<ExitCode> {
+    // The command's end before the change converged is its rollback, so an interrupt ends it
+    // however it was started: a shell starts a command in the background with SIGINT ignored.
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: restoring a signal's default action touches no memory of this process, and no
+        // thread of it has started.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
     let image = std::env::current_exe().context("finding this command's executable")?;
     let submit = Submit::Package {
         address: package.source.address.clone(),

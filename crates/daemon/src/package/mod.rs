@@ -261,6 +261,27 @@ impl Package {
         Ok(())
     }
 
+    /// Whether `other` is this package as a deployment serves it: the same name, options,
+    /// files, address and digest of its module's source. The commit of the repository a local
+    /// directory lies in is a record and no part of it: another commit of that repository that
+    /// leaves the package's files alone is the same package.
+    pub fn same(&self, other: &Self) -> bool {
+        let Self {
+            name,
+            source,
+            config,
+            stated,
+            files,
+        } = self;
+        *name == other.name
+            && source.address == other.source.address
+            && source.directory == other.source.directory
+            && source.digest == other.source.digest
+            && *config == other.config
+            && *stated == other.stated
+            && *files == other.files
+    }
+
     /// The files of the crate in the package's `programs/<directory>`, by their path relative to
     /// that directory: what a program is compiled from.
     pub fn crate_files(&self, directory: &str) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -716,6 +737,10 @@ mod tests {
         let address = directory.path().to_string_lossy().into_owned();
         let first = Package::read(&address).unwrap();
         assert_eq!(Package::read(&address).unwrap(), first);
+        // A record of another commit of the enclosing repository is the same package.
+        let mut recorded = first.clone();
+        recorded.source.commit = Some("0123abc".to_owned());
+        assert!(recorded.same(&first));
 
         std::fs::write(directory.path().join("target/x"), "2").unwrap();
         assert_eq!(
