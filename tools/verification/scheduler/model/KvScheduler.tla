@@ -6,7 +6,7 @@
 (* its installed head), its capacity view (`available`), admission, the    *)
 (* running requests' asks ahead (`allocate_ahead`), a shortage and its     *)
 (* victims (`preempt`), the policy's choice of a step's work over its view *)
-(* of each request (the `arrival` policy's prefill and token passes), the  *)
+(* of each request (the `arrival` schedule's two passes), the             *)
 (* step's batch, the requests it submits through the queue pair with the   *)
 (* completion queue's room (`post`), `Victims`, `List`, and what it offers *)
 (* the host tier (the write policy and its offers again).                  *)
@@ -187,7 +187,7 @@ Ready(ss, xx, r) ==
     /\ ss.comp[r] >= ss.shr[r]
     /\ xx.batch = {}
 
-\* The phase the policy's view of a request states (`view::view`): the call it is ready for.
+\* The phase the policy's view of a request states (`package::pending`): the call it is ready for.
 \* By the design, a prompt chunk is stated only when the block it writes is held
 \* (`Request::callable`); a decode is stated whatever it holds, since the policy's token pass
 \* names every token call. The hazard `ViewUnheld` states a prompt chunk whatever it holds.
