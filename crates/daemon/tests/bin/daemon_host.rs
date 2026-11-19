@@ -2,8 +2,8 @@
 //! that is killed, and of what a node holds at the storage server its daemon serves.
 //!
 //! `daemon-host --socket PATH` starts the daemon of a single node `node` of the deployment
-//! `deployment`, whose process socket is `PATH`, whose deployment's Build Server serves in the
-//! process's runtime directory and whose storage server the daemon serves there, writes the line
+//! `deployment`, whose process socket is `PATH` and whose storage server the daemon serves in the
+//! process's runtime directory, writes the line
 //! `serving` to its standard output once the daemon serves, and serves until the process is
 //! killed.
 //!
@@ -77,7 +77,6 @@ fn main() -> anyhow::Result<()> {
             dist_init_addr,
             socket: PathBuf::from(required(&arguments, "--socket")?),
             join_timeout: daemon::JOIN_TIMEOUT,
-            build_server: build_server::command::Settings::default(),
             storage: storage::Settings::default(),
             // The node's engines are the test crate's stand-in engine, beside this binary.
             image: std::env::current_exe()

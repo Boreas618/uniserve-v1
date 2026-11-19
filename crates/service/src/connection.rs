@@ -3,7 +3,7 @@
 //!
 //! A [`Connection`] carries the frames of [`crate::frame`], the one frame layout of every
 //! protocol: the daemon's interfaces with the engine and the hot-restart handoff, the engines'
-//! peer link, and the Storage Server's and the Build Server's connections. The codec is each
+//! peer link, and the Storage Server's connections. The codec is each
 //! protocol's: its envelope types implement [`Message`], which encodes a message into a frame's
 //! payload. One connection carries the messages of one protocol.
 //!

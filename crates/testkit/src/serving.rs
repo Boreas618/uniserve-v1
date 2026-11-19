@@ -19,8 +19,7 @@ pub const LONG: Duration = Duration::from_secs(60);
 
 /// A kernel a test's generation holds and never launches: the C library's `getpid`, which takes
 /// no argument and touches no state, stands in for a package's launch entry, so a runner's
-/// generation, its graphs' bindings and their comparisons hold entries without a device or a
-/// Build Server.
+/// generation, its graphs' bindings and their comparisons hold entries without a device.
 ///
 /// # Panics
 ///

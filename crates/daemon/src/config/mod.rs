@@ -121,7 +121,6 @@ impl Config {
             quantization: Every,
             mm_processor_kwargs: Every,
             package: Every,
-            build_config: Every,
             max_running_requests: Every,
             max_num_batched_tokens: Of(Kind::Chat),
             max_logprobs: Every,
@@ -305,13 +304,6 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(generation)]
     pub package: Option<proto::config::Package>,
-    /// The deployment's Build Server on each node (`build_config`): the settings the node's
-    /// daemon starts it with, which builds the deployment's programs and resolves its engines'
-    /// kernels in the deployment's own directories. The daemon reads it alone: a change of it is an exec,
-    /// whose next image replaces the Build Server, which serves with other settings, once it
-    /// went on with the deployment; an image that refuses the exec leaves the server as it was.
-    #[reload(daemon)]
-    pub build_config: build_server::command::Settings,
     /// Concurrently resident requests, clamped to what the workers hold.
     #[reload(epoch)]
     pub max_running_requests: NonZeroUsize,
@@ -461,7 +453,6 @@ impl Default for Config {
             quantization: proto::config::Quantization::default(),
             mm_processor_kwargs: serde_json::Map::new(),
             package: None,
-            build_config: build_server::command::Settings::default(),
             max_running_requests: positive(128),
             max_num_batched_tokens: None,
             // The most the OpenAI API admits per position (`top_logprobs` lies in 0..=20), so
@@ -1079,9 +1070,8 @@ impl Config {
 
     /// The options of this node's daemon of the deployment `deployment`, whose runtime directory
     /// is `runtime`. The leader's process socket lies in the daemon's instance directory
-    /// `instance`; the deployment's Storage Server
-    /// on the node serves with the deployment's [`Config::storage_settings`], and its Build Server
-    /// with `build_config`.
+    /// `instance`; the deployment's Storage Server on the node serves with the deployment's
+    /// [`Config::storage_settings`].
     pub fn daemon_options(
         &self,
         identity: &Identity,
@@ -1099,7 +1089,6 @@ impl Config {
             dist_init_addr: identity.join.clone(),
             socket: instance.join("process.sock"),
             join_timeout: crate::supervision::JOIN_TIMEOUT,
-            build_server: self.build_config.clone(),
             storage: self.storage_settings(),
             image: PathBuf::from(crate::supervision::RUNNING_IMAGE),
         }

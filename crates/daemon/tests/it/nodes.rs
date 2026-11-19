@@ -8,10 +8,9 @@ use daemon::engine::control::EngineControl;
 use daemon::{Daemon, DaemonOptions};
 use proto::process::{Claim, Exit, NodesQuery, Scope, ThrottleTransfers, reply, request};
 
-use crate::support::{BuildServerStandIn, Engine, launch, model, sleeper};
+use crate::support::{Engine, launch, model, runtime, sleeper};
 
-/// A leader on host `leader` and a member on host `member`, each host with its stand-in Build
-/// Server.
+/// A leader on host `leader` and a member on host `member`, each host with its runtime directory.
 struct Deployment {
     // The member is dropped first: dropping the leader first ends the
     // member's service, which is what `the_members_processes_end_with_the_leader`
@@ -19,34 +18,18 @@ struct Deployment {
     member: Option<Daemon>,
     leader: Option<Daemon>,
     address: String,
-    _build_servers: Vec<BuildServerStandIn>,
-    _directories: Vec<tempfile::TempDir>,
+    _directory: tempfile::TempDir,
 }
 
 impl Deployment {
     fn start() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let member = BuildServerStandIn::serve(&directory.path().join("member"));
-        let mut deployment = Self::with_member_build_server(&member);
-        deployment._build_servers.push(member);
-        deployment._directories.push(directory);
-        deployment
-    }
-
-    /// A deployment whose member's host is served by the Build Server `member`.
-    fn with_member_build_server(member: &BuildServerStandIn) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let leader = BuildServerStandIn::serve(&directory.path().join("leader"));
         // The leader's join listener, bound on a port the kernel picks; the member joins at the
         // endpoint it bound.
         let (join, endpoint) = Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap();
         let options = |node_rank: u32, host: &str| DaemonOptions {
             deployment: crate::support::DEPLOYMENT.to_owned(),
-            runtime: if host == "member" {
-                member.runtime()
-            } else {
-                leader.runtime()
-            },
+            runtime: runtime(&directory.path().join(host)),
             gpus: directory.path().join(format!("{host}.gpus")),
             nnodes: 2,
             node_rank,
@@ -54,11 +37,6 @@ impl Deployment {
             dist_init_addr: Some(endpoint.clone()),
             socket: directory.path().join(format!("{host}.sock")),
             join_timeout: daemon::JOIN_TIMEOUT,
-            build_server: if host == "member" {
-                member.settings()
-            } else {
-                leader.settings()
-            },
             storage: storage::Settings::default(),
             image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
         };
@@ -80,8 +58,7 @@ impl Deployment {
             address: leader_daemon.address().unwrap().to_owned(),
             member: Some(member_daemon),
             leader: Some(leader_daemon),
-            _build_servers: vec![leader],
-            _directories: vec![directory],
+            _directory: directory,
         }
     }
 }
@@ -160,11 +137,11 @@ fn the_members_processes_end_with_the_leader() {
 #[test]
 fn a_node_joins_a_running_deployment_and_the_next_engine_runs_processes_there() {
     let directory = tempfile::tempdir().unwrap();
-    let build_server = BuildServerStandIn::serve(directory.path());
+    let node = runtime(directory.path());
     let (join, endpoint) = Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap();
     let options = |nnodes: u32, node_rank: u32, host: &str| DaemonOptions {
         deployment: crate::support::DEPLOYMENT.to_owned(),
-        runtime: build_server.runtime(),
+        runtime: node.clone(),
         gpus: directory.path().join(format!("{host}.gpus")),
         nnodes,
         node_rank,
@@ -172,7 +149,6 @@ fn a_node_joins_a_running_deployment_and_the_next_engine_runs_processes_there() 
         dist_init_addr: Some(endpoint.clone()),
         socket: directory.path().join(format!("{host}.sock")),
         join_timeout: daemon::JOIN_TIMEOUT,
-        build_server: build_server.settings(),
         storage: storage::Settings::default(),
         image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
     };
@@ -228,15 +204,13 @@ fn a_node_joins_a_running_deployment_and_the_next_engine_runs_processes_there() 
 
 /// A deployment of two hosts, `leader` and `member`, each node's daemon in a process of its own
 /// (the `daemon-host` binary) whose runtime directory is its host's, where the daemon serves the
-/// host's storage and a Build Server stand-in serves: a claim and a publication at a node reach
+/// host's storage: a claim and a publication at a node reach
 /// that host's storage server alone, as on two machines.
 struct Hosts {
     /// The address engines reach the leader at.
     address: String,
     /// The node processes, the member's last.
     processes: Vec<std::process::Child>,
-    /// Each host's Build Server, the leader's first.
-    build_servers: Vec<BuildServerStandIn>,
     directory: tempfile::TempDir,
 }
 
@@ -248,8 +222,6 @@ impl Hosts {
             std::fs::create_dir_all(&runtime).unwrap();
             runtime
         };
-        let build = |host: &str| BuildServerStandIn::serve(&runtime(host));
-        let build_servers = vec![build("leader"), build("member")];
 
         // Each line a node process writes, as it writes it.
         let node = |node_rank: u32, host: &str, join: &str| {
@@ -286,7 +258,6 @@ impl Hosts {
         Self {
             address,
             processes: vec![leader_process, member_process],
-            build_servers,
             directory,
         }
     }
@@ -298,7 +269,6 @@ impl Hosts {
             self.address.clone(),
             "leader".into(),
             "deployment".into(),
-            self.build_servers[0].socket(),
         )
         .unwrap()
     }

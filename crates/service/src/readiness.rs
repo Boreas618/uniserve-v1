@@ -46,8 +46,6 @@ pub struct Endpoints {
     pub storage: Option<Endpoint>,
     /// A Storage Server's TCP endpoint for other hosts' heads and peers.
     pub peer: Option<Endpoint>,
-    /// A Build Server's socket.
-    pub build: Option<Endpoint>,
 }
 
 /// What a server reports of itself: how far its start has come, its process, its instance
@@ -149,13 +147,6 @@ impl ReadyFd {
     /// What serializing or writing fails with.
     pub fn report<S: Serialize>(&mut self, record: &Readiness<S>) -> io::Result<()> {
         self.0.write_all(&record.line()?)?;
-        self.0.flush()
-    }
-
-    /// Writes records another process reported, as they arrived: a detached server's starter
-    /// relays its child's records so ([`crate::host::detach`]).
-    pub(crate) fn write_bytes(mut self, records: &[u8]) -> io::Result<()> {
-        self.0.write_all(records)?;
         self.0.flush()
     }
 }

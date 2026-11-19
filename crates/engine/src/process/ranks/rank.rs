@@ -4,7 +4,7 @@
 //! `crate::process` is the main process itself: the control thread, the workers, the
 //! schedulers and the hot update. Everything it needs *before* it can start a thread comes from an
 //! epoch's configuration - which devices, which buckets are captured, which thread pools exist,
-//! which Build Server socket and targets this rank speaks to - and none of that belongs in
+//! which targets this rank speaks to - and none of that belongs in
 //! `proto::config::EngineConfig`: the config fixes the epoch and must not learn how the worker
 //! assembles its devices, its buckets or its graphs. It also does not hold every input, because
 //! half of what the main process needs is a property of the node it runs on (`EngineArgs`) or of
@@ -214,7 +214,7 @@ pub(crate) struct Collective {
 impl ModelRunner {
     /// The epoch `launch` builds, with this node's arguments resolved against it.
     ///
-    /// The devices and the Build Server socket are the node's, not the epoch's: the daemon
+    /// The devices are the node's, not the epoch's: the daemon
     /// starts every rank of a node with the ordinals that rank serves, and a main process that
     /// guessed its devices from the epoch's parallelism would capture graphs on another rank's
     /// device.

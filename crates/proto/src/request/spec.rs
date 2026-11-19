@@ -2,9 +2,9 @@
 //! serving option names by a word (a standby's storage, an element type).
 //!
 //! The daemon parses its options into these values, so a word no engine takes is refused while
-//! the options are read, naming its option. A word that selects a package (a scheduling policy,
-//! an expert exchange, an attention kernel) is not among them: it is the package's backend name,
-//! which the Build Server resolves among the packages it holds and refuses when it holds none.
+//! the options are read, naming its option. A word that selects a package (a schedule, an
+//! expert exchange, an attention kernel) is not among them: it is the path the package is
+//! registered at, which the registry resolves among the packages it holds.
 
 use serde::{Deserialize, Serialize};
 

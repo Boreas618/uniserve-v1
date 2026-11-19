@@ -8,29 +8,25 @@ use std::net::TcpStream;
 use daemon::Daemon;
 use proto::process::{Exit, reply, request};
 
-use crate::support::{
-    BuildServerStandIn, Engine, engine_args, launch, model, single_node, sleeper,
-};
+use crate::support::{Engine, engine_args, launch, model, runtime, single_node, sleeper};
 
-/// A single-node daemon on `host` whose process socket lies in `directory`, with the stand-in
-/// Build Server its node resolves its engines at.
+/// A single-node daemon on `host` whose process socket and runtime directory lie in `directory`.
 struct Node {
     daemon: Daemon,
-    _build_server: BuildServerStandIn,
 }
 
 impl Node {
     fn start(directory: &tempfile::TempDir, host: &str) -> Self {
-        let build_server = BuildServerStandIn::serve(directory.path());
         let daemon = Daemon::start(
-            single_node(host, directory.path().join("process.sock"), &build_server),
+            single_node(
+                host,
+                directory.path().join("process.sock"),
+                runtime(directory.path()),
+            ),
             None,
         )
         .unwrap();
-        Self {
-            daemon,
-            _build_server: build_server,
-        }
+        Self { daemon }
     }
 
     fn address(&self) -> &str {
@@ -336,11 +332,10 @@ fn a_daemon_serves_engines_in_the_newest_version_both_speak() {
 fn a_killed_daemon_takes_its_processes_with_it() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("process.sock");
-    let _build_server = BuildServerStandIn::serve(directory.path());
     let mut host = std::process::Command::new(env!("CARGO_BIN_EXE_daemon-host"))
         .arg("--socket")
         .arg(&socket)
-        // The host's runtime directory holds its deployment's Build Server, the stand-in.
+        // The host's runtime directory, which holds its GPU registration file.
         .env("XDG_RUNTIME_DIR", directory.path())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -370,16 +365,14 @@ fn a_gpu_of_another_deployment_refuses_the_engine_naming_it() {
     // Both deployments' daemons run on one node: they claim in its one registration file.
     let registration = directory.path().join("gpus");
     let start = |deployment: &str| {
-        let build_server =
-            BuildServerStandIn::serve_for(&directory.path().join(deployment), deployment);
         let mut options = single_node(
             "node",
             directory.path().join(format!("{deployment}.sock")),
-            &build_server,
+            runtime(&directory.path().join(deployment)),
         );
         options.deployment = deployment.to_owned();
         options.gpus = registration.clone();
-        (Daemon::start(options, None).unwrap(), build_server)
+        Daemon::start(options, None).unwrap()
     };
     let on_gpus = |generation: u64, gpus: Vec<u32>| {
         let mut spawn = sleeper("node", "group", 0, generation);
@@ -389,12 +382,12 @@ fn a_gpu_of_another_deployment_refuses_the_engine_naming_it() {
         spawn
     };
 
-    let (first, _first_builds) = start("first");
+    let first = start("first");
     let mut engine = Engine::connect(first.address().unwrap());
     let running = engine.start(on_gpus(1, vec![0, 1]));
     assert!(running.runs());
 
-    let (second, _second_builds) = start("second");
+    let second = start("second");
     let mut other = Engine::connect(second.address().unwrap());
     let refused = other.request(request::Kind::Spawn(on_gpus(1, vec![1])));
     assert!(refused.kind.is_none(), "{refused:?}");

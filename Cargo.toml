@@ -1,6 +1,6 @@
 # The workspace's root package is the `uniserve` executable, the one executable
-# of a deployment: the daemon, the engine process (`crates/engine`), the Storage
-# Server and the Build Server are its commands. The libraries are the members
+# of a deployment: the daemon, the engine process (`crates/engine`) and the
+# Storage Server are its commands. The libraries are the members
 # under `crates/`, a crate per process boundary or interface. The root package
 # is named `uniserve-cli`, as wasmtime's executable is the package
 # `wasmtime-cli`: the name `uniserve` is the interface crate's
@@ -24,7 +24,6 @@ members = [
     "crates/registry/tests/deployment",
     "crates/testkit/tests/deployment",
     "crates/program/tests/programs/kv",
-    "crates/build-server",
     "crates/compile",
     "crates/kernels",
     "crates/proto",
@@ -107,10 +106,9 @@ libc.workspace = true
 # directories from its `links` metadata for the executable's run path.
 media.workspace = true
 mimalloc.workspace = true
-# The host's devices, whose architectures a Build Server this executable runs builds for, and
-# the CUPTI an engine process hands its NVTX ranges to.
+# The host's devices, whose architectures a deployment's kernels build for, and the CUPTI an
+# engine process hands its NVTX ranges to.
 platform.workspace = true
-build-server.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 service.workspace = true
@@ -165,7 +163,6 @@ registry = { path = "crates/registry" }
 request-probes = { path = "packages/request-probes" }
 step-probes = { path = "packages/step-probes" }
 arrival = { path = "packages/arrival" }
-build-server = { path = "crates/build-server" }
 compile = { path = "crates/compile" }
 kernels = { path = "crates/kernels" }
 proto = { path = "crates/proto" }
@@ -331,7 +328,7 @@ url = "2.5.8"
 uuid = { version = "1.22.0", features = ["v4"] }
 validator = { version = "0.20.0", features = ["derive"] }
 # The runtime of the program modules: the program host (`crates/program`) configures it,
-# compiles the wasm32 modules the Build Server builds, instantiates them and calls them. Only the
+# compiles the wasm32 modules a deployment's package builds, instantiates them and calls them. Only the
 # JIT, the runtime, `std` and parallel compilation: no WASI, no async. A module's functions
 # compile in parallel, since a hot restart's successor and an epoch's target compile the
 # processing program, several megabytes of code, before they serve.
@@ -348,7 +345,7 @@ wat = "1.263.0"
 wasm-encoder = { version = "0.261.0", default-features = false, features = ["std", "wasmparser"] }
 # Rust's symbol demangling: the names a probe attaches to a package's functions by.
 rustc-demangle = "0.1.28"
-# The WebAssembly reader the program host and the Build Server read a program module's custom
+# The WebAssembly reader the program host and the registry read a program module's custom
 # section with (`scheduling::program::SECTION`): the version wasmtime itself parses with.
 wasmparser = { version = "0.261.0", default-features = false, features = ["std"] }
 

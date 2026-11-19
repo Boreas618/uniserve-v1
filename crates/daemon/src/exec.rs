@@ -712,8 +712,6 @@ async fn go_on(
         processes.clone(),
         config.leader_host(),
         deployment.clone(),
-        build_server::socket(&service::RuntimeDirectory::of_user()?, &deployment)
-            .with_context(|| format!("finding the Build Server socket of {deployment}"))?,
     )?;
     // The next image processes requests with the processors the deployment's module registers,
     // which it builds from the same source, and so finds in the base's cache.
@@ -753,7 +751,6 @@ async fn go_on(
     let daemon = Daemon::resume(
         config.leader_host(),
         Some(processes.clone()),
-        config.build_config.clone(),
         service,
         service_fds,
     )

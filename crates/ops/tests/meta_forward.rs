@@ -24,8 +24,7 @@ fn input(shape: impl Into<Shape>, dtype: DType) -> Tensor {
 }
 
 /// Runs `forward` under `context` while it records, and returns the launch table as
-/// `(operator, kernel)` in launch order: the descriptor key of an operator the Build Server
-/// selects, and the path a call of a registered kernel resolved to (its entry's first word, before
+/// `(operator, kernel)` in launch order: the kernel key of an operator's call, and the path a call of a registered kernel resolved to (its entry's first word, before
 /// the kernel's identity and its modules' keys).
 fn recorded(
     context: &Context,

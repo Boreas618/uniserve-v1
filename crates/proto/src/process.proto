@@ -225,8 +225,7 @@ message Spawn {
   // the descriptor number its `Reserved` named.
   repeated uint64 inherit = 8;
   // The engine's launch (`proto::config::EngineArgs` as JSON). The node's
-  // daemon states its own node's facts in it (its Build Server's socket),
-  // runs the `engine` command of its own image (`proto::ENGINE_COMMAND`), and
+  // daemon runs the `engine` command of its own image (`proto::ENGINE_COMMAND`), and
   // passes the launch as an inherited sealed memfd
   // (`--launch <fd>`), so an engine starts on any node of the deployment from
   // the same request.
@@ -476,45 +475,6 @@ message Event {
     // A command for the engine of one epoch.
     Command command = 2;
   }
-}
-
-// A package: the backend that fills an operator or the scheduling interface,
-// the revision of its package the upstream Build Server numbered, and its
-// parameters. The Rust type is `proto::module::PackageRevision`; this is its
-// wire form, which the daemon records and sends.
-message PackageRevision {
-  // The backend's name, from the configuration field that selects it.
-  string backend = 1;
-  // The revision the upstream Build Server gave the package: the same
-  // content on every host, and never overwritten.
-  uint32 revision = 2;
-  // The package's parameters, each with the type its configuration field
-  // has: `chunked_prefill_size = 4096` arrives as the integer 4096.
-  map<string, Value> arguments = 3;
-}
-
-// One package parameter's value, typed as the configuration states it.
-message Value {
-  oneof kind {
-    bool boolean = 1;
-    int64 integer = 2;
-    double float = 3;
-    string text = 4;
-    Values list = 5;
-    Table table = 6;
-    // A TOML datetime, as its RFC 3339 text.
-    string datetime = 7;
-  }
-}
-
-// A list of parameter values, in order.
-message Values {
-  repeated Value items = 1;
-}
-
-// A table of parameter values, by name.
-message Table {
-  map<string, Value> entries = 1;
 }
 
 // A command for one engine, from the daemon that supervises it. Commands go

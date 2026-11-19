@@ -1,6 +1,6 @@
 """The toolchain description: what this environment compiles with.
 
-The Build Server reads this description once when it starts, by running
+The compile cache reads this description once per environment, by running
 ``uniserve-compile toolchain --json``, and hands the part a build needs
 back to every compilation in its request (:mod:`uniserve_compile.request`),
 so a compile script never looks a compiler up itself.
@@ -131,7 +131,7 @@ class Kernels:
 
 @dataclasses.dataclass(frozen=True)
 class Toolchain:
-    """This environment's toolchains, as the Build Server reads them.
+    """This environment's toolchains, as the compile cache reads them.
 
     A toolchain is either available, with what a build needs of it, or
     missing, with the reason (:func:`available` and :func:`missing`): the
@@ -154,7 +154,7 @@ class Toolchain:
     host_compiler: dict[str, Any]
 
     def to_json(self) -> str:
-        """The description as the Build Server reads it."""
+        """The description as the compile cache reads it."""
         return json.dumps(dataclasses.asdict(self), indent=2, sort_keys=True)
 
     @classmethod

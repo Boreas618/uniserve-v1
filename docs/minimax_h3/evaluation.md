@@ -105,7 +105,7 @@ suite() {
 }
 ```
 
-`plan` prints the points a selection resolves to, with every server command and environment as it will run; `run` measures them into `<output root>/<point>`, and `--reuse-deployment` keeps one server for consecutive points of the same server. A two-host server's package lists both hosts, the leader first, and places ranks on the second, as the crate of its layout does (`hosts` in the `-two-host` crates); for each server the run starts, start `uniserve serve` with a copy of the same package on the second host, its `build_config` its own host's, as in [Two hosts](minimax_h3.md#two-hosts).
+`plan` prints the points a selection resolves to, with every server command and environment as it will run; `run` measures them into `<output root>/<point>`, and `--reuse-deployment` keeps one server for consecutive points of the same server. A two-host server's package lists both hosts, the leader first, and places ranks on the second, as the crate of its layout does (`hosts` in the `-two-host` crates); for each server the run starts, start `uniserve serve` with a copy of the same package on the second host, as in [Two hosts](minimax_h3.md#two-hosts).
 
 ## FastH3 post
 

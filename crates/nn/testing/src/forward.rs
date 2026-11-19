@@ -106,8 +106,7 @@ pub fn install_kernels() {
     }
 }
 
-/// What a launch table's entry states of a call: the kernel key of an operator the Build Server
-/// selects, and, for a call the registry's kernels compute, the path its kernel is registered at
+/// What a launch table's entry states of a call: the kernel key of an operator's call, and, for a call the registry's kernels compute, the path its kernel is registered at
 /// (`ops::call`'s entry is that path, the kernel's identity and its modules' keys).
 fn kernel(entry: String) -> String {
     match entry.split_once(' ') {

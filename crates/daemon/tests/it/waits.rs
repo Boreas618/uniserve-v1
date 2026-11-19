@@ -15,9 +15,7 @@ use daemon::engine::control::EngineControl;
 use proto::request::wire;
 use service::{Cancel, Connection};
 
-use crate::support::{
-    BuildServerStandIn, DEPLOYMENT, Engine, engine_args, launch, model, single_node,
-};
+use crate::support::{DEPLOYMENT, Engine, engine_args, launch, model, runtime, single_node};
 
 /// How long a wait whose end has come may take to return. Its end is immediate; the bound only
 /// keeps a regression from hanging the suite.
@@ -28,18 +26,20 @@ struct Leader {
     control: Arc<EngineControl>,
     requests: PathBuf,
     daemon: Daemon,
-    _build_server: BuildServerStandIn,
     directory: tempfile::TempDir,
 }
 
 impl Leader {
     fn start() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let build_server = BuildServerStandIn::serve(directory.path());
         // The host a default launch places its engine on.
         let host = daemon::config::Config::default().leader_host();
         let daemon = Daemon::start(
-            single_node(&host, directory.path().join("process.sock"), &build_server),
+            single_node(
+                &host,
+                directory.path().join("process.sock"),
+                runtime(directory.path()),
+            ),
             None,
         )
         .unwrap();
@@ -49,14 +49,12 @@ impl Leader {
             daemon.address().unwrap().to_owned(),
             host,
             DEPLOYMENT.into(),
-            build_server.socket(),
         )
         .unwrap();
         Self {
             control: Arc::new(control),
             requests,
             daemon,
-            _build_server: build_server,
             directory,
         }
     }

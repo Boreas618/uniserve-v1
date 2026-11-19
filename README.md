@@ -35,7 +35,7 @@ rustup toolchain install
 - FFmpeg 8.1 is found at build time through pkg-config, at exactly the library versions of that release: a distribution package, or an installation prefix whose `lib/pkgconfig` the build's `PKG_CONFIG_PATH` names and whose `lib` the loader configuration (`/etc/ld.so.conf.d`, then `ldconfig`) registers. A host whose distribution lacks FFmpeg 8.1 builds the FFmpeg 8.1.2 release and libx264 into such a prefix with their own build systems, configured as [the media crate](crates/media/README.md) configures them.
 - A build that runs from its target directory, such as a development or CI build, can instead build the pinned FFmpeg 8.1.2 and libx264 from source with `--features media/vendored` (it needs curl, tar, xz, make, a C compiler and, on x86-64, nasm). Its executables find those libraries through their run path into the target directory.
 
-A deployment names the source tree its Build Server builds from in its package (`build_config.source`). The host's Build Server, which the daemon starts, installs the tree's programs before it serves and builds them with cargo. The kernels compile through the compile cache's locked Python environment ([its README](crates/compile/python/README.md)) and the CUDA toolkit NVIDIA's packages register with pkg-config. The [FastH3 guide](docs/minimax_h3/minimax_h3.md#install) lists the system packages.
+A deployment's package that depends on the interface crate `uniserve` has a module, which every process that calls packages builds itself from the package's directory: cargo builds the root crate for `wasm32-unknown-unknown`, offline, with the toolchain the crate pins (its `rust-toolchain.toml`, or the one of the workspace it lies in), so the host holds rustup's cargo and the registry sources the crate's lockfile names in cargo's cache. The kernels compile through the compile cache's locked Python environment ([its README](crates/compile/python/README.md)) and the CUDA toolkit NVIDIA's packages register with pkg-config. The [FastH3 guide](docs/minimax_h3/minimax_h3.md#install) lists the system packages.
 
 For RDMA transfers between hosts, install the pinned UCX and NIXL builds described in [NIXL transfers](docs/nixl.md).
 
@@ -48,8 +48,7 @@ cp -r configs/minimax_h3/ulysses4 fasth3
 sed -i -e 's/^name = .*/name = "fasth3"/' -e '/^served_model_name/a\
 max_running_requests = 2\
 max_model_len = 2048\
-admin_config = { host = "0.0.0.0", port = 8000 }\
-build_config = { source = "." }' fasth3/Cargo.toml
+admin_config = { host = "0.0.0.0", port = 8000 }' fasth3/Cargo.toml
 uv run uniserve serve fasth3
 ```
 
@@ -227,7 +226,7 @@ A timeline load at a finite `request_rate` may shift its traffic: each `[[benchm
 The [architecture guide](docs/architecture.md) describes how the daemons, the engine process and its workers divide the work, how a main process's threads divide it, and how a request travels through them.
 
 ```text
-src/                    The root package, `uniserve`: the command line, logging, the `serve` command, and `main.rs`, which dispatches every command; the base executable holds the daemon with its storage server, the Transfer Server and the Build Server, and links no engine or model
+src/                    The root package, `uniserve`: the command line, logging, the `serve` command, and `main.rs`, which dispatches every command; the base executable holds the daemon with its storage server and the Transfer Server, and links no engine or model
 crates/engine/          The main process of a node and epoch: its control thread, one scheduler per data-parallel rank, the executor each scheduler hands its batches to, the batch vocabulary, the peer link, one worker thread per device with its runners, graphs and memory owners, the client of the daemon's storage server, and the catalogue that resolves a checkpoint to its model family
 crates/proto/           The interfaces across builds: the request interface and the process interface (Protobuf), and the video condition vocabulary
 crates/scheduling/      The KV program's interface and the messages of request processing
@@ -247,7 +246,6 @@ crates/models/          The model families, one crate with a module per family, 
 crates/daemon/          The node's daemon, its state-holding process: process supervision, the storage server and its claim, and the exec that replaces the daemon's image in place; on the leader, serving options, the HTTP server and its connections, metrics, the served model, the engine's client, and the deployment's controllers, and the API server: the OpenAI-compatible API, input processing (tokenization, media, rendering through the processor of the checkpoint's architecture) and output processing (detokenization, parsing through the processor, response bodies)
 crates/service/         Host services: the per-user socket, its owner lock, a detached start and the start of an absent service; the one connection every process interface runs on
 crates/media/           H.264/AAC output encoding and MP4 muxing, conditional media reading and host resamplers
-crates/build-server/  The Build Server: builds the program packages into wasm modules, keeps them and hands them out; one per deployment and node
 crates/registry/        The core's one mechanism on the base's side: the deployment's module built with cargo and run in wasmtime instances, its registry resolved by longest prefix, the handles a call lends, the switch at a step boundary and the spans of every call
 crates/uniserve/        The interface crate every package is written against: `register`, the standard interfaces (`Model`, `Schedule`, `Runner`, `Handler`, `Processor`, `Probe`, `Controller`, `Kernel`), `options`, `stats`, and the layer library
 packages/               Packages written against `uniserve`: models (`qwen3`, `qwen36`, `qwen36-mtp`, `minimax-h3`), schedules, kernels, and controllers (`chunk`, `layout`)

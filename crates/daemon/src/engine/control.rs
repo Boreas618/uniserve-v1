@@ -26,7 +26,7 @@
 use proto::config::EngineArgs;
 use std::collections::BTreeMap;
 use std::os::fd::AsRawFd as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context as _;
@@ -40,69 +40,6 @@ use crate::engine::client::{EngineClient, EngineInfo, EngineState, StatsSink};
 /// The worker group a daemon supervises an engine process under.
 pub(crate) const ENGINE_GROUP: &str = "engine";
 
-/// How long a Build Server that is replaced may take to stop once it was asked to: it ends its
-/// builds' compiler processes, which end at once.
-const BUILD_SERVER_STOP: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Held by this process while it makes sure its deployment's Build Server serves
-/// ([`ensure_build_server`]): the check reads the server's record and may stop the server and
-/// start another, and two of them interleaved could stop the server the other one just started.
-/// The service thread's spawns, the node's programs and module preparations and an exec's
-/// next all make sure of it, each with the settings of the daemon that serves the node.
-static ENSURING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Makes sure the Build Server of `deployment` serves on this node with `settings`, and returns
-/// its socket in the node's runtime directory `runtime` ([`build_server::socket`]): when none
-/// serves, the deployment's daemon starts it with
-/// `settings` from the running build ([`crate::supervision::RUNNING_IMAGE`],
-/// `service::host::start`), and it outlives this daemon. A server of the deployment that serves
-/// with other settings, which an earlier daemon of the deployment started, is the deployment's
-/// own: it is stopped and started again with `settings`. The start ends with the server's
-/// readiness record, or with the server's end before it served; the calls of one process run
-/// one after another.
-///
-/// `settings` are those of the daemon that serves the node: its options' `build_config`. A
-/// package's `build_config` becomes them only once a daemon serves with it, at its start or
-/// once an exec's handover committed, so a change that has not converged replaces no
-/// server.
-///
-/// # Errors
-///
-/// Fails when the deployment's Build Server cannot be stopped or started.
-pub fn ensure_build_server(
-    runtime: &service::RuntimeDirectory,
-    deployment: &str,
-    settings: &build_server::command::Settings,
-) -> anyhow::Result<PathBuf> {
-    let _ensuring = service::lock(&ENSURING);
-    let socket = build_server::socket(runtime, deployment)
-        .with_context(|| format!("finding the Build Server socket of {deployment}"))?;
-    let mut arguments = vec!["--deployment".to_owned(), deployment.to_owned()];
-    arguments.extend(settings.arguments());
-    let start = || -> anyhow::Result<build_server::Readiness> {
-        ::service::host::start(
-            Path::new(crate::supervision::RUNNING_IMAGE),
-            build_server::SERVICE,
-            &socket,
-            &arguments,
-            None,
-        )
-        .with_context(|| format!("starting the Build Server of {deployment}"))
-    };
-    let record = start()?;
-    if record.settings != *settings {
-        tracing::info!(
-            deployment,
-            pid = record.pid,
-            "the deployment's Build Server serves with other settings: it is replaced"
-        );
-        ::service::host::stop(&socket, BUILD_SERVER_STOP)
-            .with_context(|| format!("stopping the Build Server of {deployment}"))?;
-        start()?;
-    }
-    Ok(socket)
-}
-
 pub struct EngineControl {
     /// The request socket engine processes connect back to.
     requests: Listener,
@@ -113,9 +50,6 @@ pub struct EngineControl {
     host: String,
     /// The deployment the engines serve.
     deployment: String,
-    /// This node's Build Server socket, which every engine process is told
-    /// to resolve its kernels at.
-    build_server: PathBuf,
     next_engine: AtomicU64,
     /// Engine handoffs can connect in any order. Reading and assigning
     /// their greetings is serialized; each client keeps its buffered reader.
@@ -159,8 +93,7 @@ enum Exits<'a> {
 impl EngineControl {
     /// Binds the request socket at `socket` for the engines of `deployment`,
     /// which run on host `host` through the daemon whose process socket is
-    /// `processes` and resolve their kernels at the Build Server on
-    /// `build_server` ([`ensure_build_server`]).
+    /// `processes`.
     ///
     /// # Errors
     ///
@@ -170,7 +103,6 @@ impl EngineControl {
         processes: String,
         host: String,
         deployment: String,
-        build_server: PathBuf,
     ) -> anyhow::Result<Self> {
         let processes: service::Endpoint = processes.parse()?;
         // The request socket is reached as the process socket is: a Unix socket on one host (in
@@ -186,7 +118,7 @@ impl EngineControl {
         };
         let requests = Listener::bind(&endpoint)
             .with_context(|| format!("binding the request socket {endpoint}"))?;
-        Self::on(requests, processes, host, deployment, build_server)
+        Self::on(requests, processes, host, deployment)
     }
 
     /// Goes on with the request socket the process's previous image handed over, its listening
@@ -203,12 +135,11 @@ impl EngineControl {
         processes: String,
         host: String,
         deployment: String,
-        build_server: PathBuf,
     ) -> anyhow::Result<Self> {
         let endpoint: service::Endpoint = address.parse()?;
         let requests = Listener::resume(descriptor, &endpoint)
             .with_context(|| format!("going on with the request socket {endpoint}"))?;
-        Self::on(requests, processes.parse()?, host, deployment, build_server)
+        Self::on(requests, processes.parse()?, host, deployment)
     }
 
     /// A duplicate of the request socket's listening descriptor, which an exec keeps for the
@@ -227,7 +158,6 @@ impl EngineControl {
         processes: service::Endpoint,
         host: String,
         deployment: String,
-        build_server: PathBuf,
     ) -> anyhow::Result<Self> {
         let request_address = requests.endpoint().to_string();
         let (closing, closed) = Cancel::new().context("creating the request socket's close")?;
@@ -237,7 +167,6 @@ impl EngineControl {
             processes,
             host,
             deployment,
-            build_server,
             next_engine: AtomicU64::new(1),
             incoming: std::sync::Mutex::new(Incoming::default()),
             closing,
@@ -377,7 +306,6 @@ impl EngineControl {
             deployment: &self.deployment,
             requests: &self.request_address,
             processes: &processes,
-            build_server: &self.build_server,
         };
         let mut launches = place_world(args, numbers, &interfaces)?;
 
@@ -1311,8 +1239,6 @@ pub(crate) struct Interfaces<'a> {
     pub(crate) requests: &'a str,
     /// The daemon's process interface.
     pub(crate) processes: &'a str,
-    /// The Build Server's socket.
-    pub(crate) build_server: &'a Path,
 }
 
 /// The launch files of the world of `args`, one engine per host of its worker groups in
@@ -1450,8 +1376,7 @@ fn world_size(config: &proto::config::EngineConfig) -> anyhow::Result<u32> {
 }
 
 /// The launch file's contents for the process `engine` on `host`, in a world of `world_size`
-/// ranks: `args`, with the process's place and the interfaces `interfaces` states. The node that
-/// starts it states its own Build Server (`Spawn::launch`).
+/// ranks: `args`, with the process's place and the interfaces `interfaces` states.
 ///
 /// A value the file requires and the daemon cannot state is an error here rather than a default:
 /// the engine refuses a launch file that lacks one, and a default would be a fact the daemon
@@ -1480,7 +1405,6 @@ fn place_on(
     args.requests = interfaces.requests.to_owned();
     args.processes = interfaces.processes.to_owned();
     args.engine = engine;
-    args.build_server = interfaces.build_server.display().to_string();
     args.devices = host.devices.clone();
     args.group = ENGINE_GROUP.to_owned();
     args.rank = host.first;
@@ -1549,7 +1473,6 @@ mod tests {
             deployment: "",
             requests: "",
             processes: "",
-            build_server: Path::new(""),
         };
 
         let [placed] = place_world(args, &[1], &interfaces)
@@ -1565,7 +1488,6 @@ mod tests {
         assert!(placed.scheduler_node);
         assert!(placed.world.is_none());
         assert!(placed.requests.is_empty() && placed.processes.is_empty());
-        assert!(placed.build_server.is_empty());
     }
 
     /// A worker group whose ranks spread over two hosts has one engine per host, the engine
@@ -1640,7 +1562,6 @@ mod tests {
             deployment: "",
             requests: "",
             processes: "",
-            build_server: Path::new(""),
         };
 
         place_world(args, &[1, 2], &interfaces)
@@ -1709,7 +1630,6 @@ mod tests {
             service::Endpoint::unix(directory.path().join("processes.sock")).to_string(),
             "rank-0".into(),
             "model".into(),
-            directory.path().join("build-server.sock"),
         )
         .unwrap();
         let mut options = Config {
@@ -1758,7 +1678,6 @@ mod tests {
             service::Endpoint::unix(directory.path().join("processes.sock")).to_string(),
             "rank-0".into(),
             "model".into(),
-            directory.path().join("build-server.sock"),
         )
         .unwrap();
         let mut options = Config {

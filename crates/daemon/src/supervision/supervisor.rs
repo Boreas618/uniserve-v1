@@ -25,9 +25,9 @@
 //! process ends. Each process's exit reason file goes with it.
 //!
 //! An engine starts from its launch, which the spawn carries (`Spawn::launch`): the daemon of the
-//! node it runs on states its own node's Build Server in it, which the engine resolves its kernels
-//! at, and passes it as a sealed memfd (`crate::engine::launch`), so the leader
-//! starts an engine on any node of the deployment the same way.
+//! node it runs on claims the GPUs it names and passes it as a sealed memfd
+//! (`crate::engine::launch`), so the leader starts an engine on any node of the deployment the
+//! same way.
 //!
 //! A worker group's first rank serves the group's collective store. The
 //! daemon of that rank's node binds the store's socket when the engine
@@ -173,14 +173,9 @@ struct Reservation {
 pub(crate) struct Supervisor {
     /// This node's host identity, which every exit names.
     host: String,
-    /// The node's runtime directory, where the deployment's Build Server keeps its socket.
-    runtime: ::service::RuntimeDirectory,
     /// The deployment's claims of the node's GPUs, which every engine's devices are claimed in
     /// before it starts.
     gpus: super::gpus::Gpus,
-    /// The deployment whose processes these are: its Build Server on this node resolves their
-    /// modules.
-    deployment: String,
     /// The executable image every engine runs as its `engine` command: the running `uniserve`'s
     /// own ([`super::RUNNING_IMAGE`]) in a daemon, so the engines it starts run the build it runs.
     image: PathBuf,
@@ -195,11 +190,6 @@ pub(crate) struct Supervisor {
     /// another node. The asker of the process's launch is not told: it reads an exit as its
     /// engine's unexpected end, and the stop's reply already ended what it asked for.
     stopped: Vec<(Asker, Exit)>,
-    /// The settings of the deployment's Build Server on this node, which an engine started here
-    /// resolves its modules from: it is started on the first such spawn when it does not serve
-    /// yet, and its socket is the one the launch file names. `None` keeps the socket the launch
-    /// states.
-    build_server: Option<build_server::command::Settings>,
 }
 
 /// A daemon's lifeline: both ends of the pipe, close-on-exec in the
@@ -227,47 +217,33 @@ impl Lifeline {
 }
 
 impl Supervisor {
-    /// The supervisor of the processes of `deployment` on host `host`, whose runtime directory
-    /// is `runtime`, claiming the GPUs its engines run on in `gpus` and running each engine as the
-    /// `engine` command of `image`.
+    /// The supervisor of the processes on host `host`, claiming the GPUs its engines run on in
+    /// `gpus` and running each engine as the `engine` command of `image`.
     ///
     /// # Errors
     ///
     /// Fails when the lifeline's pipe cannot be created.
     pub(crate) fn new(
         host: String,
-        runtime: ::service::RuntimeDirectory,
-        deployment: String,
         gpus: super::gpus::Gpus,
         image: PathBuf,
     ) -> std::io::Result<Self> {
         Ok(Self {
             host,
-            runtime,
             gpus,
-            deployment,
             image,
             lifeline: Lifeline::new()?,
             children: HashMap::new(),
             reservations: HashMap::new(),
             next_reservation: 1,
             stopped: Vec::new(),
-            build_server: None,
         })
     }
 
-    /// States the settings of the deployment's Build Server on this node, which the engines
-    /// started here resolve their modules from.
-    #[must_use]
-    pub(crate) fn with_build_server(mut self, settings: build_server::command::Settings) -> Self {
-        self.build_server = Some(settings);
-        self
-    }
-
-    /// The launch the engine `spawn` starts reads ([`crate::engine::launch::memfd`]), with this
-    /// node's facts stated in it: its claimed GPUs and the node's Build Server.
+    /// The launch the engine `spawn` starts reads ([`crate::engine::launch::memfd`]), once the
+    /// GPUs it names are claimed for the deployment.
     fn main_process(&mut self, spawn: &Spawn) -> Result<OwnedFd, String> {
-        let mut launch: proto::config::EngineArgs =
+        let launch: proto::config::EngineArgs =
             serde_json::from_slice(&spawn.launch).map_err(|error| {
                 format!("reading the launch of engine {}: {error}", spawn.generation)
             })?;
@@ -284,15 +260,6 @@ impl Supervisor {
                 spawn.generation
             )
         })?;
-        if let Some(settings) = &self.build_server {
-            let socket = crate::engine::control::ensure_build_server(
-                &self.runtime,
-                &self.deployment,
-                settings,
-            )
-            .map_err(|error| format!("starting this node's Build Server: {error:#}"))?;
-            launch.build_server = socket.display().to_string();
-        }
         crate::engine::launch::memfd(&launch)
             .map_err(|error| format!("writing the launch of engine {}: {error}", spawn.generation))
     }
@@ -611,10 +578,7 @@ impl Supervisor {
         self.children.clear();
         Ok((
             ProcessesHandoff {
-                runtime: self.runtime.clone(),
-                deployment: self.deployment.clone(),
                 gpus,
-                build_server: self.build_server.clone(),
                 processes,
                 reservations,
                 next_reservation: self.next_reservation,
@@ -652,12 +616,9 @@ impl Supervisor {
         // The engines the next image starts run its own image, of the build it runs.
         let mut supervisor = Self::new(
             host,
-            handoff.runtime,
-            handoff.deployment,
             super::gpus::Gpus::adopt(handoff.gpus, registration),
             PathBuf::from(super::RUNNING_IMAGE),
         )?;
-        supervisor.build_server = handoff.build_server;
         let mut adopted = Vec::with_capacity(handoff.processes.len());
         for process in handoff.processes {
             let pidfd = next()?;
@@ -717,14 +678,8 @@ impl Drop for Supervisor {
 /// The processes a daemon hands the next image (`Supervisor::hand_over`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ProcessesHandoff {
-    pub(crate) runtime: ::service::RuntimeDirectory,
-    pub(crate) deployment: String,
     /// The deployment's GPU claims, whose registration descriptor is the handoff's last.
     pub(crate) gpus: super::gpus::Handoff,
-    /// The settings the node's processes start at the deployment's Build Server with: the
-    /// previous's, which the daemon that resumes the service replaces with its own
-    /// (`Daemon::resume`).
-    pub(crate) build_server: Option<build_server::command::Settings>,
     pub(crate) processes: Vec<ProcessHandoff>,
     pub(crate) reservations: Vec<ReservationHandoff>,
     pub(crate) next_reservation: u64,

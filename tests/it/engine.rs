@@ -2,11 +2,10 @@
 //! executable, end to end on the meta device.
 //!
 //! The test plays the daemon on two Unix sockets (the request interface and the process
-//! interface) and runs a Storage Server and a Build Server on threads of its own process, the
-//! Build Server holding the tree's `arrival` policy package. It starts the built `uniserve engine`
-//! with a launch of the Qwen3-MoE fixture on one rank of one group, `device = "meta"`: the
+//! interface) and runs a Storage Server on a thread of its own process. It starts the built
+//! `uniserve engine` with a launch of the Qwen3-MoE fixture on one rank of one group, `device = "meta"`: the
 //! engine says hello and `Starting`, claims the node's Storage Server, starts its rank, opens
-//! its session, resolves its policy and serves; it states its metrics, takes a request while
+//! its session, opens its schedule and serves; it states its metrics, takes a request while
 //! asleep, which it holds (a meta engine computes nothing, so no request may run on it), and
 //! exits with status 0 once shut down, its session closed. The others start an epoch of two
 //! processes of this host standing for two hosts, each with a Storage Server of its own: a text
@@ -15,16 +14,14 @@
 //! place them, a replica on each host, and one replica across both whose products cross between
 //! the two processes.
 //!
-//! No GPU is touched, but by one ignored case: an engine of the released Qwen3-30B-A3B on two GPUs
-//! of this host, its kernels and policy from the host's `device-cases` Build Server, that sleeps
-//! and is shut down asleep. Otherwise the Build Server builds the `arrival` module for wasm32 from
-//! its installed snapshot of the workspace, and the engine compiles the module when it loads it.
+//! No GPU is touched, but by the ignored cases: engines of the released Qwen3-30B-A3B on two GPUs
+//! of this host, with the kernels the executable holds, that sleep and are shut down asleep or
+//! release their expert exchange.
 use std::net::TcpListener;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use proto::config::{EngineArgs, Inherited, WorkerGroupConfig, World};
@@ -36,55 +33,16 @@ use service::{Connection, Listener};
 use testkit::LONG;
 use testkit::serving::{DEPLOYMENT, StorageServer};
 
-/// A Build Server on a thread of the test process at `directory`'s socket, as a daemon starts one
-/// before it starts the engine. The server serves until the returned stop end is dropped.
-/// Returns its socket and that end.
-fn build_server(directory: &Path) -> (PathBuf, std::os::unix::net::UnixStream) {
-    let config = build_server::server::ServerConfig {
-        package_root: directory.join("packages"),
-        store_roots: vec![build_server::store::Root {
-            path: directory.join("store"),
-            writable: true,
-        }],
-        upstream: None,
-        read_only_stores: Vec::new(),
-        limits: build_server::builder::Limits::default(),
-        cache: directory.join("cache"),
-        source: None,
-    };
-    let socket = directory.join("build-server.sock");
-    // The socket is bound before the server serves, so a client connects at once.
-    let (listener, starting) = service::host::bind::<build_server::command::Settings>(&socket)
-        .unwrap()
-        .owned(&socket)
-        .unwrap();
-    let lock = starting
-        .finish(&build_server::readiness(
-            &socket,
-            &build_server::command::Settings::default(),
-        ))
-        .unwrap();
-    let server = Arc::new(build_server::server::BuildServer::open(&config).unwrap());
-    let (stop, stopped) = std::os::unix::net::UnixStream::pair().unwrap();
-    std::thread::spawn(move || {
-        if let Err(error) = server.serve_on(listener, lock, &stopped) {
-            eprintln!("the Build Server stopped: {error}");
-        }
-    });
-    (socket, stop)
-}
-
 /// The launch of epoch 1's one main process, serving the Qwen3-MoE fixture on one rank of one
 /// group on the meta device, with one scheduler, as engine 1 of the scheduler node; its daemon's
-/// sockets are in `directory`, and its Build Server's at `build_server`.
-fn launch(directory: &Path, build_server: &Path) -> EngineArgs {
+/// sockets are in `directory`.
+fn launch(directory: &Path) -> EngineArgs {
     let mut launch = testkit::serving::launch();
     launch.engine_config.device.device = proto::config::DeviceKind::Meta;
     launch.engine = 1;
     launch.scheduler_node = true;
     launch.requests = format!("unix:{}", directory.join("requests.sock").display());
     launch.processes = format!("unix:{}", directory.join("processes.sock").display());
-    launch.build_server = build_server.to_string_lossy().into_owned();
     launch
 }
 
@@ -387,8 +345,7 @@ fn operated(requests: &mut Connection, id: u64, kind: wire::engine_command::Kind
 fn an_engine_started_on_the_meta_device_serves_and_shuts_down() {
     let directory = tempfile::tempdir().unwrap();
     let storage = StorageServer::start();
-    let (build_server, _serving) = build_server(directory.path());
-    let launch = launch(directory.path(), &build_server);
+    let launch = launch(directory.path());
     let Daemon {
         mut engine,
         mut requests,
@@ -480,13 +437,8 @@ fn an_engine_started_on_the_meta_device_serves_and_shuts_down() {
     assert!(!holds_session(&storage, launch.epoch, launch.engine));
 }
 
-/// The deployment whose Build Server serves the kernels and the policy of an engine on a device:
-/// the device cases' (`uniserve build-server serve --deployment device-cases`, which holds the
-/// tree's packages).
-const DEVICE_CASES: &str = "device-cases";
-
 /// The bound of each step of an engine on a device: its start reads and maps the release's
-/// weights and has the Build Server build the kernels its store lacks, its sleep copies the graph
+/// weights and captures its graphs, its sleep copies the graph
 /// pools to host storage, and its close waits for the devices' work.
 const DEVICE_BOUND: Duration = Duration::from_secs(1800);
 
@@ -500,13 +452,11 @@ const DEVICE_BOUND: Duration = Duration::from_secs(1800);
 /// context through freed state once another device's context was reset too, so the case takes
 /// two devices; the FP32 fixture has no kernels on a device.
 #[test]
-#[ignore = "needs GPUs 0 and 1, this host's device-cases Build Server and the released Qwen3-30B-A3B"]
+#[ignore = "needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
 fn an_engine_on_a_device_shut_down_while_asleep_exits_in_order() {
     let directory = tempfile::tempdir().unwrap();
     let storage = StorageServer::start();
-    let build_server =
-        build_server::socket(&service::RuntimeDirectory::of_user().unwrap(), DEVICE_CASES).unwrap();
-    let mut launch = launch(directory.path(), &build_server);
+    let mut launch = launch(directory.path());
     launch.engine_config.device.device = proto::config::DeviceKind::Cuda;
     launch.engine_config.model.model = testkit::assets::QWEN3_30B_A3B
         .snapshot()
@@ -588,13 +538,11 @@ fn an_engine_on_a_device_shut_down_while_asleep_exits_in_order() {
 /// `expert_exchange` keys), so none of the NCCL shared memory the serving process mapped is left
 /// in `/dev/shm` (`docs/architecture.md`, the orderly close).
 #[test]
-#[ignore = "needs GPUs 0 and 1, this host's device-cases Build Server and the released Qwen3-30B-A3B"]
+#[ignore = "needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
 fn an_engine_of_a_dedicated_expert_group_releases_its_exchange_when_it_shuts_down() {
     let directory = tempfile::tempdir().unwrap();
     let storage = StorageServer::start();
-    let build_server =
-        build_server::socket(&service::RuntimeDirectory::of_user().unwrap(), DEVICE_CASES).unwrap();
-    let mut launch = launch(directory.path(), &build_server);
+    let mut launch = launch(directory.path());
     launch.engine_config.device.device = proto::config::DeviceKind::Cuda;
     launch.engine_config.model.model = testkit::assets::QWEN3_30B_A3B
         .snapshot()
@@ -689,8 +637,8 @@ fn nccl_shared_memory(pid: u32) -> std::collections::BTreeSet<PathBuf> {
 /// device, one scheduler, as engine 1 (the scheduler node, which holds rank 0) or 2 (its peer,
 /// which holds rank 1). Both hosts are this one, each process with sockets of its own in
 /// `directory` and a Storage Server of its own.
-fn two_host_launch(directory: &Path, build_server: &Path, host: &str, world: World) -> EngineArgs {
-    let mut launch = launch(directory, build_server);
+fn two_host_launch(directory: &Path, host: &str, world: World) -> EngineArgs {
+    let mut launch = launch(directory);
     let group = WorkerGroupConfig::placed(
         &["a".to_owned(), "b".to_owned()],
         proto::config::DeviceKind::Cuda,
@@ -738,12 +686,11 @@ type Deployment = (fn(&str) -> Vec<WorkerGroupConfig>, PathBuf);
 /// process with sockets of its own in `directory` and a Storage Server of its own.
 fn media_two_host_launch(
     directory: &Path,
-    build_server: &Path,
     (layout, checkpoint): Deployment,
     host: &str,
     world: World,
 ) -> EngineArgs {
-    let mut launch = launch(directory, build_server);
+    let mut launch = launch(directory);
     let groups = layout("rank-0");
     let hosts: Vec<&str> = groups
         .iter()
@@ -863,12 +810,11 @@ fn an_epoch_of_two_processes_of_one_host_standing_for_two_hosts_serves_and_shuts
     std::fs::create_dir_all(&there).unwrap();
     // Each host's Storage Server.
     let (storage_a, storage_b) = (StorageServer::start(), StorageServer::start());
-    let (build_server, _serving) = build_server(directory.path());
 
     let reserved = Reserved::new();
     let inherited = reserved.inherited();
-    let head = two_host_launch(&here, &build_server, "a", reserved.world(Some(inherited)));
-    let peer = two_host_launch(&there, &build_server, "b", reserved.world(None));
+    let head = two_host_launch(&here, "a", reserved.world(Some(inherited)));
+    let peer = two_host_launch(&there, "b", reserved.world(None));
 
     // The scheduler node accepts its peer before its rank loads; the peer registers once its
     // daemon answered its claim.
@@ -954,14 +900,13 @@ fn media_epoch_serves_and_shuts_down(deployment: Deployment, peer_rank: u32) {
     std::fs::create_dir_all(&here).unwrap();
     std::fs::create_dir_all(&there).unwrap();
     let (storage_a, storage_b) = (StorageServer::start(), StorageServer::start());
-    let (build_server, _serving) = build_server(directory.path());
 
     let reserved = Reserved::new();
     let inherited = reserved.inherited();
     let world = reserved.world(Some(inherited));
-    let head = media_two_host_launch(&here, &build_server, deployment.clone(), "rank-0", world);
+    let head = media_two_host_launch(&here, deployment.clone(), "rank-0", world);
     let world = reserved.world(None);
-    let peer = media_two_host_launch(&there, &build_server, deployment, "rank-1", world);
+    let peer = media_two_host_launch(&there, deployment, "rank-1", world);
     assert_eq!((head.rank, peer.rank), (0, peer_rank));
 
     let mut a = started(

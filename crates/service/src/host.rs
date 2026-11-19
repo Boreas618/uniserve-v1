@@ -1,40 +1,31 @@
-//! A deployment's servers on a node and their lifetime.
+//! The servers of a deployment on a node: the socket each owns and the record it publishes.
 //!
-//! The Storage Server and the Build Server run once per deployment on each of its nodes, beside
-//! the deployment's daemon there. Each listens on a Unix socket in the deployment's runtime
-//! directory ([`crate::RuntimeDirectory::deployment`]), so only that user's processes connect and
-//! no other deployment reaches it, and outlives the processes that use it, the daemon included.
-//! Every file of a server sits beside its socket and is named after it: `NAME.sock` is the socket,
-//! `NAME.lock` the lock that makes one server the socket's owner for its life, `NAME.start` the
-//! lock its owner holds while it starts, `NAME.ready` the readiness record the owner publishes once
-//! it serves, and `NAME.log` the log of a server started detached.
+//! A deployment's storage is served once on each of its nodes, by the deployment's daemon there
+//! (`crates/storage-server`). It listens on a Unix socket in the deployment's runtime directory
+//! ([`crate::RuntimeDirectory::deployment`]), so only that user's processes connect and no other
+//! deployment reaches it. Every file of a server sits beside its socket and is named after it:
+//! `NAME.sock` is the socket, `NAME.lock` the lock that makes one server the socket's owner for
+//! its life, `NAME.start` the lock its owner holds while it starts, and `NAME.ready` the
+//! readiness record the owner publishes once it serves.
 //!
 //! A server binds with [`bind`]: it becomes the socket's owner, or learns that another server
 //! owns it and reads that server's record. Starts are serialized by the start lock, which a
 //! starting owner holds until it published its record ([`Starting::finish`]), so a second
-//! starter blocks on that lock until the first serves or dies, and never waits by probing.
-//!
-//! The deployment's daemon starts a server with [`start`]: when no server owns the socket
-//! ([`running`]), it runs the executable's `NAME serve --socket PATH --daemon` command, which
-//! leaves its starter's session and process tree ([`detach`]) and reports its readiness record
-//! on the starter's standard output; [`start`] returns that record, or the running server's.
-//! The server's settings travel in its record, so the daemon compares them with the settings
-//! its deployment states, and replaces a server of its own deployment that serves with others
-//! ([`stop`]). A server stops on its `stop` request or SIGTERM ([`crate::stop_signals`]).
+//! starter blocks on that lock until the first serves or dies, and never waits by probing. A
+//! client reads the owner's record with [`running`]; the record carries the settings the server
+//! serves with.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::io::{self, Write as _};
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::readiness::{Readiness, ReadyFd, ReadyReader, State};
+use crate::readiness::Readiness;
 
 /// The mode of a service's socket and lock files: its owner alone.
 const PRIVATE_FILE: u32 = 0o600;
@@ -330,215 +321,11 @@ fn read_published<S: DeserializeOwned>(socket: &Path) -> io::Result<Readiness<S>
     Readiness::parse(line.strip_suffix(b"\n").unwrap_or(&line))
 }
 
-/// Leaves the starter: forks, lets the parent relay the child's readiness records and exit, and
-/// makes the child the leader of a session of its own with its standard input on `/dev/null` and
-/// its standard output and error appended to `NAME.log` beside `socket`.
-///
-/// Returns, in the child, the descriptor its readiness records go to; the parent never returns.
-/// The parent writes every record the child reports to `relay` (its standard output when
-/// `None`) and exits once the child closes the descriptor: with success when the child reported
-/// a record, with failure when it ended first. Must be called before the process starts a
-/// thread: only the calling thread survives a fork.
-///
-/// # Errors
-///
-/// Fails when the log or the readiness pipe cannot be created, or the process cannot fork.
-pub fn detach(socket: &Path, relay: Option<ReadyFd>) -> io::Result<ReadyFd> {
-    let directory = socket.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "the socket has no directory")
-    })?;
-    std::fs::create_dir_all(directory)?;
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(PRIVATE_FILE)
-        .open(beside(socket, "log"))?;
-
-    let mut ends = [0; 2];
-    // SAFETY: pipe2 fills the two descriptors it creates.
-    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: pipe2 returned two new descriptors this function owns.
-    let (reader, writer) =
-        unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
-
-    // SAFETY: the caller guarantees the process has one thread, so the child may run anything.
-    match unsafe { libc::fork() } {
-        -1 => Err(io::Error::last_os_error()),
-        0 => {
-            drop(reader);
-            drop(relay);
-            // SAFETY: setsid, open, dup2 and close on descriptors this process owns.
-            unsafe {
-                libc::setsid();
-                let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-                if null >= 0 {
-                    libc::dup2(null, 0);
-                    libc::close(null);
-                }
-                libc::dup2(log.as_raw_fd(), 1);
-                libc::dup2(log.as_raw_fd(), 2);
-            }
-            Ok(ReadyFd::from_owned(writer))
-        }
-        _ => {
-            drop(writer);
-            // The child writes its records and closes the pipe once it serves; a child that
-            // dies first closes it without one.
-            let mut records = Vec::new();
-            let read = File::from(reader).read_to_end(&mut records);
-            let reported = read.is_ok() && records.contains(&b'\n');
-            let relayed = match relay {
-                Some(relay) => relay.write_bytes(&records),
-                None => io::stdout().lock().write_all(&records),
-            };
-            let started = reported && relayed.is_ok();
-            // SAFETY: `_exit` ends the starter without running handlers that belong to the
-            // child.
-            unsafe { libc::_exit(if started { 0 } else { 1 }) }
-        }
-    }
-}
-
-/// Stops the server that owns `socket`, when one does, and returns once it ended: it is sent
-/// SIGTERM, which every server stops on, and, when it has not ended `grace` later, SIGKILL. The
-/// end is read from the process's pidfd, never probed; once the process ended the kernel released
-/// its ownership lock, so the socket is free for the next server.
-///
-/// # Errors
-///
-/// Fails when the owner's record cannot be read, or its process cannot be signalled or waited for.
-pub fn stop(socket: &Path, grace: Duration) -> io::Result<()> {
-    let Some(record) = running::<serde::de::IgnoredAny>(socket)? else {
-        return Ok(());
-    };
-    let pid = rustix::process::Pid::from_raw(record.pid as i32).ok_or_else(|| {
-        io::Error::other(format!(
-            "the server on {} names no process",
-            socket.display()
-        ))
-    })?;
-    let pidfd = match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
-        Ok(pidfd) => pidfd,
-        // It ended between the record's read and now.
-        Err(rustix::io::Errno::SRCH) => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    for signal in [rustix::process::Signal::TERM, rustix::process::Signal::KILL] {
-        match rustix::process::pidfd_send_signal(&pidfd, signal) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::SRCH) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        }
-        if ended(&pidfd, grace)? {
-            tracing::info!(pid = record.pid, socket = %socket.display(), "a server stopped");
-            return Ok(());
-        }
-    }
-    // SIGKILL ends every process; the wait for it is the kernel's.
-    ended(&pidfd, Duration::MAX).map(drop)
-}
-
-/// Whether the process of `pidfd` ended within `timeout`: its pidfd turns readable then.
-fn ended(pidfd: &OwnedFd, timeout: Duration) -> io::Result<bool> {
-    let mut descriptors = [libc::pollfd {
-        fd: pidfd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    }];
-    let milliseconds = libc::c_int::try_from(timeout.as_millis()).unwrap_or(-1);
-    loop {
-        // SAFETY: poll reads and writes the one descriptor entry it is given.
-        match unsafe { libc::poll(descriptors.as_mut_ptr(), 1, milliseconds) } {
-            -1 => {
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(error);
-                }
-            }
-            ready => return Ok(ready > 0),
-        }
-    }
-}
-
-/// Makes sure the server `name` serves on `socket` and returns its readiness record: the
-/// record of the server that owns the socket ([`running`]), or, when none does, of the server
-/// started as `executable name serve --socket SOCKET --daemon ARGUMENTS` with `input` on its
-/// standard input.
-///
-/// The server runs in a session of its own, not as a child of this process, so this process's
-/// end never ends it. The starter reports the server's records on its standard output once the
-/// server serves ([`detach`]) and exits once the server closes its readiness descriptor, so the
-/// wait for them ends with the server serving or with its end, which is reported with its log.
-///
-/// # Errors
-///
-/// Fails when the server cannot be started, or ends before it serves.
-pub fn start<S: DeserializeOwned>(
-    executable: &Path,
-    name: &str,
-    socket: &Path,
-    arguments: &[String],
-    input: Option<&[u8]>,
-) -> io::Result<Readiness<S>> {
-    if let Some(record) = running(socket)? {
-        return Ok(record);
-    }
-
-    let log = beside(socket, "log");
-    let mut starter = Command::new(executable)
-        .args([name, "serve", "--socket"])
-        .arg(socket)
-        .arg("--daemon")
-        .args(arguments)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("starting {}: {error}", executable.display()),
-            )
-        })?;
-    if let (Some(input), Some(mut stdin)) = (input, starter.stdin.take()) {
-        stdin.write_all(input)?;
-    }
-    let output = starter
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("the starter's standard output was not piped"))?;
-    let record = ReadyReader::new(OwnedFd::from(output)).wait(State::Serving, Duration::MAX);
-    let status = starter.wait()?;
-    match record {
-        Ok(record) if status.success() => Ok(record),
-        Ok(_) => Err(io::Error::other(format!(
-            "{} reported a {name} on {} but exited with {status}; its log is {}",
-            executable.display(),
-            socket.display(),
-            log.display()
-        ))),
-        Err(error) => Err(io::Error::new(
-            error.kind(),
-            format!(
-                "{} did not start a {name} on {} ({status}): {error}; its log is {}",
-                executable.display(),
-                socket.display(),
-                log.display()
-            ),
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Endpoint;
-    use crate::readiness::Endpoints;
+    use crate::readiness::{Endpoints, State};
 
     fn record(socket: &Path) -> Readiness<u32> {
         Readiness::of_process(

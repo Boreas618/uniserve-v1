@@ -1379,14 +1379,6 @@ pub(crate) enum ServiceHandoff {
 }
 
 impl ServiceHandoff {
-    /// Has the resumed service start the node's processes at the deployment's Build Server with
-    /// `settings` (`Supervisor::with_build_server`) instead of the settings the previous image
-    /// served with.
-    pub(crate) fn serve_build_server(&mut self, settings: build_server::command::Settings) {
-        let (Self::Leader { local, .. } | Self::Member { local, .. }) = self;
-        local.processes.build_server = Some(settings);
-    }
-
     /// The storage server's state the handoff carries, once the node started one: what the next
     /// image checks it reads before it goes on with anything.
     pub(crate) fn storage_state(&self) -> Option<&[u8]> {

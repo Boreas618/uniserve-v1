@@ -50,7 +50,6 @@ tensor.workspace = true
 platform.workspace = true
 # The one rule a checkpoint's root files resolve to a model family by (`process::catalogue`).
 processing.workspace = true
-build-server.workspace = true
 proto.workspace = true
 # The peer link's messages between the engine processes of an epoch, in MessagePack.
 rmp-serde.workspace = true

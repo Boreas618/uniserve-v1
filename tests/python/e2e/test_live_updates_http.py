@@ -52,7 +52,6 @@ import httpx
 import pytest
 from uniserve_testing import admin, chat, updates
 from uniserve_testing.assets import CHECKPOINTS
-from uniserve_testing.builds import BuildServer
 from uniserve_testing.caching import cached_tokens
 from uniserve_testing.deployments import (
     HOST_CACHE_GIB,
@@ -159,7 +158,7 @@ def runtime(uniserve: Path, tmp_path: Path) -> Iterator[Path]:
     """The runtime directory of a case that reads or restarts its Storage
     Server, whose logs the case keeps under ``storage-server``.
     """  # noqa: D205
-    with runtime_directory(uniserve, tmp_path / "storage-server") as directory:
+    with runtime_directory(tmp_path / "storage-server") as directory:
         yield directory
 
 
@@ -591,7 +590,7 @@ def test_a_hot_restart_hands_the_deployment_to_a_successor_daemon(
         _serve(deployments, name) as server,
         updates.successors() as successors,
     ):
-        _restart_while_streaming(server, name, server.build_server, successors)
+        _restart_while_streaming(server, name, successors)
 
 
 def test_a_switch_after_a_hot_restart_finds_the_storage_of_the_epoch_before(
@@ -622,7 +621,6 @@ def test_a_switch_after_a_hot_restart_finds_the_storage_of_the_epoch_before(
 def _restart_while_streaming(
     server: Server,
     name: str,
-    build_server: BuildServer | None,
     successors: list[int],
 ) -> None:
     engines_before = _engine_pids(server)
@@ -655,16 +653,11 @@ def _restart_while_streaming(
     before_restart = [len(stream.deltas) for stream in streams]
     stopped_before = numbers("".join(stopped.deltas))
 
-    # The successor serves the same deployment, so it holds the same modules'
-    # server: a deployment reaches its scheduling policy only through it, and
-    # the successor serves the package the old process served rather than a
-    # command line of its own (design 7.5).
-    assert build_server is not None
-    inherited = admin.current(server).config
+    # The successor serves the package the old process served rather than a
+    # command line of its own.
     assert (
-        inherited["build_config"]["package_root"]
-        == build_server.settings["package_root"]
-    ), f"the successor did not inherit the modules' server: {inherited}"
+        admin.current(server).config["model"] == CHECKPOINTS["qwen3"].model
+    ), "the successor serves another package"
 
     # New requests are served while the old daemon finishes its streams.
     for _ in range(3):

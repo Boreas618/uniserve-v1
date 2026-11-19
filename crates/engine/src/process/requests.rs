@@ -724,7 +724,6 @@ mod tests {
                 Vec::new(),
             )),
             head: None,
-            build: None,
             remotes: Vec::new(),
             upstream: None,
             prepared: None,

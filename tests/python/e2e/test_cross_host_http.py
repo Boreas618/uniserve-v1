@@ -26,8 +26,6 @@ second host, which runs no other main process of the user.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import httpx
 import pytest
 from uniserve_testing import admin, chat
@@ -81,7 +79,7 @@ def _kill_serving_peer(host: RemoteHost) -> None:
 
 
 def test_a_group_over_two_hosts_promotes_its_standby_when_a_hosts_rank_is_lost(
-    deployments: Deployments, peer_host: RemoteHost, repository: Path
+    deployments: Deployments, peer_host: RemoteHost
 ):
     config = merged(
         two_hosts(peer_host),
@@ -108,7 +106,7 @@ def test_a_group_over_two_hosts_promotes_its_standby_when_a_hosts_rank_is_lost(
     usage = None
     with (
         deployments.serve(config, serving=False) as server,
-        deployments.follower(peer_host, server, repository, killed=True),
+        deployments.follower(peer_host, server, killed=True),
     ):
         # The standby epoch over both hosts parked with its graphs: the
         # leader states its launch generations once it parked.

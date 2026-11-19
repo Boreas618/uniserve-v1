@@ -276,8 +276,8 @@ impl Leader {
     /// # Errors
     ///
     /// `UpdateError::InProgress` while another change or update runs;
-    /// `UpdateError::Refused` for a target a rollback marked unavailable unless `force`, a module
-    /// set the Build Servers cannot select, or a change no form moves.
+    /// `UpdateError::Refused` for a target a rollback marked unavailable unless `force`, or a
+    /// change no form moves.
     pub(crate) async fn apply(
         &self,
         target: Config,
@@ -1161,7 +1161,6 @@ mod tests {
             service::Endpoint::unix(directory.join("processes.sock")).to_string(),
             config.leader_host(),
             "deployment".to_owned(),
-            directory.join("build-server.sock"),
         )
         .unwrap();
         let _ = leader.replicas()[0].control.set(Arc::new(control));

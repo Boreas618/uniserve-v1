@@ -3,8 +3,8 @@
 //!
 //! The daemons are peers. A daemon supervises the processes of its node
 //! (`supervisor`): it starts them as its children, reaps them and reports
-//! their exits. It keeps the deployment's Build Server and Storage Server on the
-//! node serving with the deployment's settings, and holds the node's claim at
+//! their exits. It keeps the deployment's Storage Server on the node serving
+//! with the deployment's settings, and holds the node's claim at
 //! the Storage Server (`claims`), so a claim outlives every engine.
 //!
 //! The daemons talk the process interface (`proto::process`). Each member
@@ -28,7 +28,7 @@ mod supervisor;
 pub(crate) use service::{ServiceHandoff, readable};
 
 /// The kernel's name of the executable image this process runs. The engines and the servers a
-/// daemon starts for its deployment (the Build Server and the Storage Server) are commands of the
+/// daemon starts for its deployment (the Storage Server) are commands of the
 /// running build, so the daemon starts them from its own image: the path names that image even
 /// after the file it was loaded from is replaced or removed.
 pub(crate) const RUNNING_IMAGE: &str = "/proc/self/exe";
@@ -93,12 +93,11 @@ impl<T> ToService<T> {
 /// Where a daemon runs and how it reaches the other nodes' daemons.
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
-    /// The deployment, by its policy package's name: the daemon's Storage Server and Build
-    /// Server on the node are the deployment's own.
+    /// The deployment, by its policy package's name: the daemon's Storage Server on the node is
+    /// the deployment's own.
     pub deployment: String,
     /// The node's runtime directory, the user's ([`::service::RuntimeDirectory::of_user`]):
-    /// the deployment's Storage Server and Build Server keep their sockets in the deployment's
-    /// directory there.
+    /// the deployment's Storage Server keeps its socket in the deployment's directory there.
     pub runtime: ::service::RuntimeDirectory,
     /// The node's GPU registration file, where the daemon claims the GPUs its engines run on
     /// for the deployment ([`gpus::node`] on every node).
@@ -116,9 +115,6 @@ pub struct DaemonOptions {
     pub socket: PathBuf,
     /// How long the leader waits for the members, and a member for the leader's welcome.
     pub join_timeout: Duration,
-    /// The settings of the deployment's Build Server on this node, which the engines the node
-    /// starts resolve their modules from (`build_config`).
-    pub build_server: build_server::command::Settings,
     /// The settings of the deployment's Storage Server on every node it serves on
     /// (`Config::storage_settings`). The leader gives them to every claim of the
     /// deployment, so the Storage Server a node starts for it serves with them.
@@ -477,10 +473,7 @@ impl Daemon {
 
     /// Goes on with the service the previous image handed over in an exec
     /// ([`Daemon::hand_over`]), on host `host`; `address` is the leader's process socket, `None`
-    /// on a member. The service starts the node's processes at the deployment's Build Server
-    /// with `build_server`, the settings of the image that resumes it, from then on: an exec may
-    /// change them, and the settings the previous image served with are no longer the
-    /// deployment's.
+    /// on a member.
     ///
     /// # Errors
     ///
@@ -488,11 +481,9 @@ impl Daemon {
     pub(crate) fn resume(
         host: String,
         address: Option<String>,
-        build_server: build_server::command::Settings,
-        mut service: ServiceHandoff,
+        service: ServiceHandoff,
         descriptors: Vec<OwnedFd>,
     ) -> anyhow::Result<Self> {
-        service.serve_build_server(build_server);
         let waker = Waker::new().context("creating the daemon's waker")?;
         let wake = waker.wake();
         let requested = Arc::new(AtomicBool::new(false));
@@ -677,8 +668,6 @@ fn local(
     Ok(Local::new(
         Supervisor::new(
             options.host.clone(),
-            options.runtime.clone(),
-            options.deployment.clone(),
             gpus::Gpus::open(&options.gpus, &options.deployment).with_context(|| {
                 format!(
                     "opening the GPU registration file {}",
@@ -687,8 +676,7 @@ fn local(
             })?,
             options.image.clone(),
         )
-        .context("creating the daemon's lifeline")?
-        .with_build_server(options.build_server.clone()),
+        .context("creating the daemon's lifeline")?,
         ClaimHolder::new(
             options.runtime.clone(),
             options.deployment.clone(),
@@ -898,7 +886,6 @@ mod tests {
                 dist_init_addr: join.as_ref().map(|(_, endpoint)| endpoint.clone()),
                 socket: socket.clone(),
                 join_timeout: JOIN_TIMEOUT,
-                build_server: build_server::command::Settings::default(),
                 storage: storage::Settings::default(),
                 image: PathBuf::from(RUNNING_IMAGE),
             },
@@ -944,7 +931,6 @@ mod tests {
         let mut next = Daemon::resume(
             "localhost".to_owned(),
             Some(address),
-            build_server::command::Settings::default(),
             handoff,
             descriptors,
         )

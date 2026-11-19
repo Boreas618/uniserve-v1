@@ -13,9 +13,6 @@ publish = false
 # a thread and the launch of a fixture checkpoint). Never a dependency of a serving build.
 [dependencies]
 anyhow.workspace = true
-# A policy package's manifest: by it a test finds the workspace member that is the package, and
-# reads the parameters a test engine's policy runs with.
-build-server.workspace = true
 crossbeam-channel.workspace = true
 engine.workspace = true
 # The released checkpoints an ignored test reads, resolved into the Hugging Face cache

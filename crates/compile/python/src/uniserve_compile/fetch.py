@@ -12,8 +12,8 @@ instead of carrying a copy. Every pin is one data file of this package,
   ``checksums.txt``, named by the pin's ``manifest``) or kept in this package
   (``pins/<name>.sha256``);
 - every file is verified against the manifest before it is used, and kept in
-  the Build Server's cache of pins under ``<identity>/<path>``, so a cached file
-  is reused offline and a file that does not verify is fetched again.
+  the compile cache's store of pins under ``<identity>/<path>``, so a cached
+  file is reused offline and a file that does not verify is fetched again.
 
 What differs between pins is only where a file comes from, the pin's
 ``[origin]``: a repository that serves each file under a base URL (``files``),
@@ -46,7 +46,7 @@ its identity and origin per machine (``[machine.<name>]``, by the name
 ``pins/<name>.<machine>.sha256``; a machine the pin states nothing for has no
 such pin.
 
-The cache is the Build Server's: a build is handed its root in its request
+The cache is the compile cache's: a build is handed its root in its request
 (:attr:`uniserve_compile.request.Request.cache`), and
 ``uniserve-compile provision PIN --cache DIR`` fills it by hand.
 """
@@ -392,7 +392,7 @@ def _place(
 
     ``write`` fills a file of its own beside ``path``; that file is verified
     against ``digest`` and renamed onto ``path`` only when it matches. Builds
-    that fetch the same pin at once (a Build Server builds its modules
+    that fetch the same pin at once (the compile cache builds its modules
     concurrently, and a cold cache is fetched by each of them) therefore never
     read, verify or remove another's partly written file: each renames a
     complete, verified copy, and a later rename replaces equal contents.
@@ -501,7 +501,7 @@ def stage(
     """Stages cached files of a pin into ``out`` under their manifest paths.
 
     A staged file is a hard link to the cached one: the cache and every build's
-    workspace are directories of the Build Server's one cache root, so a build
+    workspace are directories of the compile cache's one root, so a build
     holds its inputs inside its own workspace without copying gigabytes of
     cubins. ``copy`` writes files of the build's own instead, for a build that
     changes them (a patch) and must not change the cache.

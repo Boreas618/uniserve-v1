@@ -2,10 +2,9 @@
 //!
 //! One executable runs every UniServe process, each as a command. The public
 //! commands are `serve` (a node's daemon, and on the leader the application),
-//! `compile` (a read-only module root built for a package ahead of serving),
-//! `storage-server` (a deployment's Storage Server on a node) and `build-server`
-//! (a deployment's Build Server on a node); their commands are their crates' own
-//! (`storage_server::command`, `build_server::command`). `engine` (a node's
+//! `compile` (a read-only module root built for a package ahead of serving) and
+//! `storage-server` (a deployment's Storage Server on a node, whose commands are
+//! its crate's own, `storage_server::command`). `engine` (a node's
 //! main process for one epoch, `engine::command`) is started by the daemon from
 //! its own image and hidden from the help. The binary's own options, its log
 //! levels, are global; each command declares its own. `serve` takes the address
@@ -77,9 +76,6 @@ pub(crate) enum Command {
     /// The Storage Server of this host and the operator's commands against
     /// it.
     StorageServer(Box<storage_server::command::Args>),
-    /// The Build Server of this host and the operator's commands against
-    /// it.
-    BuildServer(Box<build_server::command::Args>),
 }
 
 /// `uniserve serve`'s arguments: the package's address, and the descriptors a caller or the
@@ -174,10 +170,6 @@ mod tests {
                 ],
                 "storage-server",
             ),
-            (
-                vec!["uniserve", "build-server", "list", "--deployment", "qwen3"],
-                "build-server",
-            ),
             (vec!["uniserve", "compile", "qwen3", "modules"], "compile"),
         ] {
             let cli = Cli::try_parse_from(args).expect("parses");
@@ -186,7 +178,6 @@ mod tests {
                 Command::Compile(_) => "compile",
                 Command::Engine(_) => "engine",
                 Command::StorageServer(_) => "storage-server",
-                Command::BuildServer(_) => "build-server",
             };
             assert_eq!(name, expected);
         }

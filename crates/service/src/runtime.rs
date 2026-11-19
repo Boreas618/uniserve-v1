@@ -11,10 +11,9 @@
 //! the user alone owns and enters ([`fallback`]). Every process of the user without the variable
 //! finds the same directory, so its services and their clients meet there.
 //!
-//! A deployment's servers on a node, its Storage Server and its Build Server, keep their files
-//! beside their sockets in the deployment's own directory there
-//! ([`RuntimeDirectory::deployment`], [`crate::host`]). Every other server owns an instance
-//! directory there ([`Instance`]): it
+//! A deployment's storage on a node, which its daemon serves, keeps its files beside its socket
+//! in the deployment's own directory there ([`RuntimeDirectory::deployment`], [`crate::host`]).
+//! Every other server owns an instance directory there ([`Instance`]): it
 //! creates the directory under a name no other instance holds, every socket and file of the
 //! instance lives inside it, and its owner removes it when the instance ends. A caller never
 //! derives an instance's paths: the instance reports them in its readiness record
@@ -106,8 +105,8 @@ impl RuntimeDirectory {
 
     /// The runtime directory of the deployment `name` inside this one (`deployments/<name>`,
     /// [`crate::deployment`]), created with mode 0700 when absent: where the deployment's
-    /// Storage Server and Build Server on this node keep their sockets, locks, readiness records
-    /// and logs, apart from every other deployment's.
+    /// storage server and command socket on this node keep their sockets, locks, readiness
+    /// records and logs, apart from every other deployment's.
     ///
     /// # Errors
     ///

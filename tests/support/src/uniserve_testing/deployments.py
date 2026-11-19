@@ -7,14 +7,12 @@ for a :class:`Deployments`, which writes each deployment's package
 
 - on the GPUs the case leases, which the daemon sees as ``cuda:0`` onwards
   (CUDA's device visibility, stated in its environment);
-- with a Build Server of its own (``build_config``), which reads the run's
-  store, where the tree's packages are installed, and keeps what it compiles
-  in the run's data directory under the deployment's name
-  (:func:`uniserve_testing.builds.deployment_config`);
+- with the run's cache directory (``XDG_CACHE_HOME``), where the base builds
+  each deployment's module and the compile cache keeps its kernels, so the
+  cases of a run build each crate and compile each kernel once;
 - under a runtime directory of its own (``XDG_RUNTIME_DIR``, which the
-  caller of a UniServe server creates and names), where its daemon starts
-  the deployment's Storage Server and Build Server, which serve this
-  deployment alone and which the case stops when the deployment ends;
+  caller of a UniServe server creates and names), where its daemon serves
+  the deployment's storage, for this deployment alone;
 - with the persistent state of its deployments (``XDG_STATE_HOME``, which
   holds each deployment's revisions under the package directory's name) in
   the case's directory, so that no case starts from a revision another case
@@ -28,25 +26,20 @@ The daemon binds port 0 and reports what it bound in its readiness record
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
-import fcntl
 import json
 import os
 import re
 import shutil
-import signal
 import socket
 import subprocess
 import tempfile
-import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
-from uniserve_testing import builds, packages
-from uniserve_testing.builds import BuildServer
+from uniserve_testing import packages
 from uniserve_testing.devices import Lease
 from uniserve_testing.packages import Config, merged
 from uniserve_testing.remote import RemoteHost
@@ -120,30 +113,23 @@ def two_hosts(host: RemoteHost) -> dict[str, Any]:
     }
 
 
-#: How long a deployment's Build Server may take to end once it was sent
-#: SIGTERM, in seconds: it ends its builds' compiler processes.
-BUILD_SERVER_STOP_S = 60.0
-
-
 @contextmanager
-def runtime_directory(
-    uniserve: Path, kept: Path | None = None
-) -> Iterator[Path]:
+def runtime_directory(kept: Path | None = None) -> Iterator[Path]:
     """A runtime directory (``XDG_RUNTIME_DIR``) of the caller's own, whose
-    deployments' servers are stopped when the block ends.
+    deployments' logs are kept when the block ends.
 
-    A daemon started under it starts its deployment's Storage Server and
-    Build Server there, which outlive the daemon; the block's end stops them
-    (:func:`stop_deployment_servers`), keeps the logs they wrote beside their
-    sockets in the directory `kept` when one is named, and removes the
-    runtime directory. A Unix socket's path holds at most 107 bytes, so the
-    directory lies in the system's temporary directory.
+    A daemon started under it serves its deployment's storage there, which
+    ends with the daemon; the block's end keeps the logs the deployment's
+    processes wrote beside their sockets in the directory `kept` when one is
+    named (:func:`keep_server_logs`), and removes the runtime directory. A
+    Unix socket's path holds at most 107 bytes, so the directory lies in the
+    system's temporary directory.
     """  # noqa: D205
     runtime = Path(tempfile.mkdtemp(prefix="uniserve-"))
     try:
         yield runtime
     finally:
-        stop_deployment_servers(uniserve, runtime, kept)
+        keep_server_logs(runtime, kept)
         shutil.rmtree(runtime, ignore_errors=True)
 
 
@@ -163,7 +149,13 @@ def storage_socket(runtime: Path, deployment: str | None = None) -> Path:
     """  # noqa: D205
     if deployment is None:
         (deployment,) = deployments_under(runtime)
-    return builds.deployment_socket(runtime, deployment, "storage-server")
+    return (
+        runtime
+        / "uniserve"
+        / "deployments"
+        / deployment
+        / "storage-server.sock"
+    )
 
 
 def storage_status(
@@ -194,55 +186,16 @@ def storage_status(
     return json.loads(answered.stdout)
 
 
-def stop_deployment_servers(
-    uniserve: Path, runtime: Path, kept: Path | None = None
-) -> None:
-    """Stop the servers of every deployment under `runtime` and keep the
-    logs beside their sockets in `kept` when one is named.
-
-    A Storage Server stops on its ``stop`` request, which returns once it
-    ended. A Build Server has no stop request: it ends on SIGTERM, and it
-    holds the lock beside its socket for its life, so taking the lock waits
-    until it ended, before its package root and its directory go.
+def keep_server_logs(runtime: Path, kept: Path | None) -> None:
+    """Copy the logs every deployment under `runtime` wrote beside its
+    sockets into `kept`, when one is named.
     """  # noqa: D205
+    if kept is None:
+        return
     for deployment in deployments_under(runtime):
-        if storage_status(uniserve, runtime, deployment) is not None:
-            subprocess.run(
-                [
-                    str(uniserve),
-                    "storage-server",
-                    "stop",
-                    "--socket",
-                    str(storage_socket(runtime, deployment)),
-                ],
-                env=environment(),
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-        build = builds.deployment_socket(runtime, deployment, builds.SERVICE)
-        ready = build.with_suffix(".ready")
-        if ready.exists():
-            pid = json.loads(ready.read_text())["pid"]
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGTERM)
-            with build.with_suffix(".lock").open("a") as lock:
-                deadline = time.monotonic() + BUILD_SERVER_STOP_S
-                while True:
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.monotonic() > deadline:
-                            with contextlib.suppress(ProcessLookupError):
-                                os.kill(pid, signal.SIGKILL)
-                            fcntl.flock(lock, fcntl.LOCK_EX)
-                            break
-                        time.sleep(0.1)
-        if kept is not None:
-            kept.mkdir(parents=True, exist_ok=True)
-            for log in build.parent.glob("*.log"):
-                shutil.copy(log, kept / log.name)
+        kept.mkdir(parents=True, exist_ok=True)
+        for log in storage_socket(runtime, deployment).parent.glob("*.log"):
+            shutil.copy(log, kept / log.name)
 
 
 class Deployments:
@@ -251,17 +204,17 @@ class Deployments:
     def __init__(
         self,
         uniserve: Path,
-        build_server: BuildServer | None,
+        cache: Path | None,
         settings: Settings,
         lease: Lease | None,
         directory: Path,
     ) -> None:
-        """Deployments of the executable `uniserve` at `build_server`, on
-        the GPUs of `lease`, with their packages, state and logs under
-        `directory`.
+        """Deployments of the executable `uniserve` with the run's cache
+        directory `cache`, on the GPUs of `lease`, with their packages,
+        state and logs under `directory`.
         """  # noqa: D205
         self.uniserve = uniserve
-        self.build_server = build_server
+        self.cache = cache
         self.settings = settings
         self.lease = lease
         self.directory = directory
@@ -278,19 +231,10 @@ class Deployments:
 
     def config(self, name: str, config: Config) -> dict[str, Any]:
         """The options of the deployment `name` of the run whose own
-        options are `config`: its Build Server over the run's store, with a
-        package root of the case's own
-        (:func:`uniserve_testing.builds.deployment_config`), and the run's
-        :meth:`run_config` over `config`.
+        options are `config`: the run's :meth:`run_config` over `config`.
         """  # noqa: D205
-        build = (
-            builds.deployment_config(
-                self.build_server, self.directory / f"{name}.packages"
-            )
-            if self.build_server is not None
-            else {}
-        )
-        return merged(config, build, self.run_config())
+        del name
+        return merged(config, self.run_config())
 
     def package(
         self,
@@ -315,17 +259,15 @@ class Deployments:
     def environment(self, runtime: Path) -> dict[str, str]:
         """The environment of a daemon under the runtime directory
         `runtime`: on the leased GPUs, with the case's own state directory,
-        and with the run's data directory for deployments
-        (:attr:`uniserve_testing.builds.BuildServer.data`), where each
-        deployment's Build Server keeps its modules under its name.
+        and with the run's cache directory, where the base builds the
+        deployments' modules and compiles their kernels.
         """  # noqa: D205
         declared = {
             "XDG_RUNTIME_DIR": str(runtime),
             "XDG_STATE_HOME": str(self.directory / "state"),
         }
-        if self.build_server is not None and self.build_server.data is not None:
-            declared["XDG_DATA_HOME"] = str(self.build_server.data / "data")
-            declared["XDG_CACHE_HOME"] = str(self.build_server.data / "cache")
+        if self.cache is not None:
+            declared["XDG_CACHE_HOME"] = str(self.cache)
         if self.lease is not None:
             declared["CUDA_VISIBLE_DEVICES"] = self.lease.visible
         return environment(**declared)
@@ -358,8 +300,8 @@ class Deployments:
                 case's directory, and its log's (``<name>.log``) unless
                 `log` names it. A case that starts the same deployment
                 again under one runtime directory names it alike each
-                time, so that the start finds the deployment's Storage
-                Server and Build Server, with the storage it retained.
+                time, so that the start finds the revisions its earlier
+                start recorded under that name.
             log: The name of this start's log in the case's directory
                 (``<log>.log``), for a case that starts one deployment more
                 than once and keeps each start's log.
@@ -396,9 +338,7 @@ class Deployments:
         with ExitStack() as owned:
             if runtime is None:
                 runtime = owned.enter_context(
-                    runtime_directory(
-                        self.uniserve, self.directory / f"{name}.storage"
-                    )
+                    runtime_directory(self.directory / f"{name}.storage")
                 )
             server = launch(
                 [str(self.uniserve), "serve", str(package)],
@@ -411,24 +351,11 @@ class Deployments:
             owned.callback(server.stop)
             if serving:
                 server.wait("serving", timeout_s)
-                self.bind_build_server(server)
             else:
-                # A leader starts its deployment's Build Server once the
-                # deployment's other nodes joined it: :meth:`follower` binds
-                # it once the leader serves.
+                # A leader serves once the deployment's other nodes joined
+                # it (:meth:`follower`).
                 server.wait("listening", timeout_s)
             yield server
-
-    def bind_build_server(self, server: Server) -> None:
-        """Bind the Build Server of the serving daemon `server`'s deployment
-        (``server.build_server``), which its daemon started before its
-        engines: where a case installs a revision the deployment selects
-        next.
-        """  # noqa: D205
-        assert server.package is not None and server.runtime is not None
-        server.build_server = BuildServer.of(
-            self.uniserve, server.runtime, server.package.name
-        )
 
     def calibration(self, *, reads: bool = False) -> Path:
         """The transfer calibration of the case's GPUs and this host's
@@ -478,7 +405,6 @@ class Deployments:
         self,
         host: RemoteHost,
         leader: Server,
-        repository: Path,
         *,
         timeout_s: float | None = None,
         devices: Sequence[int] | None = None,
@@ -495,14 +421,11 @@ class Deployments:
         daemon finds itself in the package's ``hosts`` by its host name and
         joins the leader at the first host's ``admin_config.join``, and the
         leader serves once it joined (within `timeout_s` seconds, scaled,
-        when stated), which this waits for before the block begins, and
-        binds the leader's ``build_server`` then. Each
+        when stated), which this waits for before the block begins. Each
         host resolves the other's name (``docs/testing.md``, Two hosts).
 
-        The second host serves the leader's package, with the deployment's
-        Build Server of that host its daemon starts from the repository's
-        packages as ``build_config``, in a package directory of the same
-        name, so the deployment is the same
+        The second host serves the leader's package, in a package directory
+        of the same name, so the deployment is the same
         on both hosts. Its daemon runs on `devices` of the host (all of its
         GPUs without them) under a runtime directory of its own there,
         which also holds its state directory. A deployment that names a
@@ -522,15 +445,7 @@ class Deployments:
         assert leader.package is not None, "the leader serves no package"
         with ExitStack() as owned:
             runtime = owned.enter_context(host.runtime_directory())
-            # The deployment's Build Server on the second host is that host's
-            # own, which its daemon starts: it installs the tree's packages
-            # from the repository's path, which the other host mounts at the
-            # same path, into a package root of the case's runtime directory.
             config = packages.read(leader.package)
-            config["build_config"] = {
-                "source": str(repository),
-                "package_root": f"{runtime}/packages",
-            }
             package = f"{runtime}/{leader.package.name}"
             host.run("mkdir", "-p", package)
             host.write(
@@ -570,7 +485,6 @@ class Deployments:
             )
             try:
                 leader.wait("serving", timeout_s)
-                self.bind_build_server(leader)
                 yield Follower(runtime=runtime)
             finally:
                 leader.stop()
@@ -622,8 +536,7 @@ def stop_remote_servers(
 ) -> None:
     """Stop the servers of the deployment `deployment` under the runtime
     directory `runtime` of `host`: its Storage Server with its ``stop``
-    request, and its Build Server, which has no stop request, with SIGTERM,
-    waiting on the lock it holds for its life until it ended.
+    request.
     """  # noqa: D205
     under = (
         "env",
@@ -637,10 +550,3 @@ def stop_remote_servers(
         pass
     else:
         host.run(*under, "stop", "--deployment", deployment)
-    build = builds.deployment_socket(Path(runtime), deployment, builds.SERVICE)
-    try:
-        record = json.loads(host.run("cat", str(build.with_suffix(".ready"))))
-    except subprocess.CalledProcessError:
-        return
-    host.run("kill", str(record["pid"]))
-    host.run("flock", str(build.with_suffix(".lock")), "true")

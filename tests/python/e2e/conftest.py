@@ -1,5 +1,4 @@
-"""The GPU leases, the Build Server and the deployments of the end-to-end
-cases.
+"""The GPU leases, the cache and the deployments of the end-to-end cases.
 
 The GPU recipe runs the end-to-end cases in parallel (``pytest -n`` with
 ``--dist loadgroup``). Each case serves on the GPUs it leases for its
@@ -19,7 +18,8 @@ A case that needs more GPUs than the run may lease (``--e2e-devices``, else
 every GPU of the host) is skipped, naming both counts. The lease is the
 ``lease`` fixture's value, and the deployments a case starts
 (``deployments``, :class:`uniserve_testing.deployments.Deployments`) serve on
-it at the run's Build Server, which holds the tree's packages.
+it with the run's cache directory, where the base builds their modules and
+compiles their kernels once for the run.
 """  # noqa: D205
 
 from __future__ import annotations
@@ -29,8 +29,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from uniserve_testing import builds
-from uniserve_testing.builds import BuildServer
 from uniserve_testing.deployments import Deployments, Settings
 from uniserve_testing.devices import Lease, lease_gpus
 
@@ -110,43 +108,24 @@ def lease(
 
 
 @pytest.fixture(scope="session")
-def build_server(
-    uniserve: Path,
-    repository: Path,
-    e2e_settings: Settings,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[BuildServer]:
-    """The run's Build Server, with every package of the tree installed
-    (:func:`uniserve_testing.builds.build_server`).
-
-    A deployment's epoch is resolved at its host's Build Server, which the
-    run starts itself so that its package root and store are the run's own.
-    A module whose cases install
-    revisions of their own overrides this fixture with a server of its own,
-    since a revision installed here is what every later deployment of the
-    session would select.
+def cache(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The run's cache directory (``XDG_CACHE_HOME`` of its daemons): where
+    the base builds each deployment's module and the compile cache keeps
+    its kernels, shared by the run's cases.
     """  # noqa: D205
-    with builds.build_server(
-        uniserve,
-        repository,
-        tmp_path_factory.mktemp("build-server"),
-        scale=e2e_settings.time_scale,
-    ) as server:
-        yield server
+    return tmp_path_factory.mktemp("cache")
 
 
 @pytest.fixture
 def deployments(
     uniserve: Path,
-    build_server: BuildServer,
+    cache: Path,
     e2e_settings: Settings,
     lease: Lease | None,
     tmp_path: Path,
 ) -> Iterator[Deployments]:
-    """The case's deployments, on its lease at the run's Build Server."""
-    deployments = Deployments(
-        uniserve, build_server, e2e_settings, lease, tmp_path
-    )
+    """The case's deployments, on its lease with the run's cache."""
+    deployments = Deployments(uniserve, cache, e2e_settings, lease, tmp_path)
     yield deployments
     deployments.close()
 
@@ -154,7 +133,7 @@ def deployments(
 @pytest.fixture(scope="module")
 def module_deployments(
     uniserve: Path,
-    build_server: BuildServer,
+    cache: Path,
     e2e_settings: Settings,
     module_lease: Lease | None,
     tmp_path_factory: pytest.TempPathFactory,
@@ -164,7 +143,7 @@ def module_deployments(
     """  # noqa: D205
     deployments = Deployments(
         uniserve,
-        build_server,
+        cache,
         e2e_settings,
         module_lease,
         tmp_path_factory.mktemp("deployments"),

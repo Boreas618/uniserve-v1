@@ -65,7 +65,6 @@ fn a_follower_joins_the_first_host() {
             dist_init_addr: Some(endpoint),
             socket: directory.path().join("leader.sock"),
             join_timeout: JOIN_TIMEOUT,
-            build_server: build_server::command::Settings::default(),
             storage: Default::default(),
             // The `uniserve` executable the follower runs: the leader starts its engines as its
             // `engine` command, as a daemon of it starts them from its own image.
