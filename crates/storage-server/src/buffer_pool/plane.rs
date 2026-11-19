@@ -212,6 +212,13 @@ fn fields(input: &Input) -> Option<Value> {
     Some(value)
 }
 
+/// The real time of the pool's clock `now`, by the offset of the last clock record: none for a
+/// pool never told the time (a new pool's image, whose clock is 0).
+fn real_time(clock: Option<(u64, u64)>, now: u64) -> Option<u64> {
+    let (mono, real) = clock.filter(|_| now > 0)?;
+    Some(real.saturating_add(now).saturating_sub(mono))
+}
+
 /// Replays the trace whose inputs are in the file `inputs` on a new buffer pool and writes, after
 /// its first state and after every input, one JSON line of the pool's view as it changed
 /// (`{"n", "mono", "real", "input", "fields", "layout", "owners", "cache", "lends", "imports"}`;
@@ -247,7 +254,7 @@ pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
         }
         if kind == HOLDINGS {
             // The node's report to the cluster directory reads the pool as it stands here.
-            let real = clock.map(|(mono, real)| real.saturating_add(pool.now).saturating_sub(mono));
+            let real = real_time(clock, pool.now);
             write(json!({ "n": replayed, "mono": pool.now, "real": real, "input": "report" }))?;
             continue;
         }
@@ -268,7 +275,7 @@ pub fn observe(inputs: &Path, out: &mut dyn Write) -> Result<u64, String> {
             "n": replayed,
             "mono": pool.now,
             // The real time of the pool's clock, by the last clock record's offset.
-            "real": clock.map(|(mono, real)| real.saturating_add(pool.now).saturating_sub(mono)),
+            "real": real_time(clock, pool.now),
             "input": text,
         });
         if let Some(found) = fields(&input) {
