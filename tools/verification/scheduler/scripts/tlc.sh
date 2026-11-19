@@ -5,9 +5,13 @@
 # With RULES=NoRn the configuration's rules are replaced by that definition of
 # the module: the mutation that leaves rule Rn out. With HAZARDS=Hn the hazard
 # Hn of the system as built is switched on. With ONLY="Inv..." the configuration's
-# invariants are replaced by TypeOK and the ones named.
+# invariants are replaced by TypeOK and the ones named. With LIVE=1 the
+# configuration is searched under `FairSpec` for S6 (`Progress`), its liveness
+# checked once the states are found.
 # The full output is kept in $TLC_LOGS (default: a temporary directory); TLC's
-# states are removed when the run ends.
+# states, in $TLC_STATES (default $TLC_LOGS), are removed when the run ends: a
+# liveness check reads its behaviour graph at random, so it belongs on a local
+# disk, not on a network file system.
 set -u
 T=${TLA_TOOLS:-/workspace/dev/tools/tla}
 module=$1; config=${2:-$1}; shift; [ $# -gt 0 ] && shift; [ "${1:-}" = "--" ] && shift
@@ -18,6 +22,14 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$here/configs"
 spec="$module.tla"; [ -f "$spec" ] || spec="$here/model/$module.tla"
 cfg="$here/configs/$config.cfg"; name="$config"
+live=()
+if [ -n "${LIVE:-}" ]; then
+    # S6 on the configuration's own constants: the fair specification and `Progress`.
+    name="$name-Live"; live=(-lncheck final)
+    awk '/^SPECIFICATION/ { print "SPECIFICATION FairSpec"; next }
+         /^CHECK_DEADLOCK/ { print "PROPERTIES"; print "    Progress" } { print }' "$cfg" > "$logs/$name.cfg"
+    cfg="$logs/$name.cfg"
+fi
 if [ -n "${RULES:-}" ]; then
     name="$name-$RULES"; sed "s/Rules <- AllRules/Rules <- $RULES/" "$cfg" > "$logs/$name.cfg"; cfg="$logs/$name.cfg"
 fi
@@ -32,12 +44,13 @@ if [ -n "${ONLY:-}" ]; then
     cfg="$logs/$name.cfg"
 fi
 log="$logs/$name.log"
+states=${TLC_STATES:-$logs}; mkdir -p "$states"
 "$T"/jdk-21.0.13+9/bin/java -XX:+UseParallelGC -Xmx${TLC_HEAP:-32g} \
     -DTLA-Library="$here/model:$here/properties:$T/tlaps/lib/tlapm/stdlib" -cp "$T/tla2tools.jar" tlc2.TLC \
-    -workers ${TLC_WORKERS:-32} -noGenerateSpecTE -metadir "$logs/states-$name" -config "$cfg" "$@" "$spec" > "$log" 2>&1
+    -workers ${TLC_WORKERS:-32} -noGenerateSpecTE -metadir "$states/states-$name" -config "$cfg" "${live[@]}" "$@" "$spec" > "$log" 2>&1
 status=$?
 # The states directory is only TLC's working store.
-rm -rf "$logs/states-$name"
+rm -rf "$states/states-$name"
 grep -E "^Error: (Invariant|Action property|Temporal|Deadlock|.*is violated)|^State [0-9]+: <|states generated,|Model checking completed|The depth of the complete|Finished in|Error: " "$log" \
     | sed -E 's/^(State [0-9]+: <[A-Za-z]+(\([^)]*\))?).*/\1>/'
 echo "exit $status, log $log"

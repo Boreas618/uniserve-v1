@@ -79,11 +79,17 @@ file = "SchedulerSafety.tla"
 name = "Every request ends"
 kind = "liveness"
 statement = """Under weak fairness of the scheduler's loop, the buffer pool and the executor, with the \
-other queue pair acting a bounded number of times, every request ends."""
+other queue pair giving back in the end what it holds and acting otherwise a bounded number of \
+times, every request ends."""
 formulas = ["Progress"]
-assumptions = ["FairSpec"]
+assumptions = ["FairSpec", "a launched batch ends (the device)", "the region's other queue pairs give back in the end what they hold (their own requests end) and act otherwise a bounded number of times"]
 violated_by = ["ViewUnheld"]
 status = "checked"
+configurations = ["MC_Step", "MC_Stale", "MC_Short", "MC_Host", "MC_Starve"]
+not_proved = """Checked in every configuration of the model under `FairSpec`, none of which has a \
+symmetry (log.md entries 11 and 12). Not proved: nothing in this model is; a proof of `Progress` ranks each \
+request's calls through the scheduler's passes, the pool's answers and the executor's batches with \
+ENABLED over the whole model, which TLAPS's support for ENABLED does not reach."""
 
 # The executor of one worker group (`KvExecutor`): its guarantees are the buffer pool
 # model's assumptions A1 to A4 (specs/buffer-pool.md §9, §17).

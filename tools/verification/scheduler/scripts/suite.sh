@@ -1,7 +1,8 @@
 #!/bin/bash
 # The suite of the scheduler's model: every configuration of the design
 # completes with no violation, every hazard violates the property stated for
-# it, and every witness of reachability is violated. Prints one line per run
+# it, every witness of reachability is violated, and S6 holds in every
+# configuration under `FairSpec`. Prints one line per run
 # and exits non-zero when a run differs from what is stated here.
 #   suite.sh [design|hazards|witnesses|finality|executor]...      (all by default)
 set -u
@@ -75,10 +76,13 @@ for part in $parts; do
                 done
             done <<< "$witnesses" ;;
         finality)
-            TLC_WORKERS=16 TLC_HEAP=32g run "MC_Finality" MC_Finality none &
-            TLC_WORKERS=8 TLC_HEAP=16g run "MC_StarveFinality" MC_StarveFinality none &
+            # S6 in every configuration of the design, under `FairSpec`.
+            for entry in $design; do
+                config=${entry%:*}; workers=${entry#*:}
+                TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g LIVE=1 run "$config FairSpec" "$config" none &
+            done
             # With `Reads` alone among the invariants, so that the stall reports as itself.
-            TLC_WORKERS=8 TLC_HEAP=16g HAZARDS=ViewUnheld ONLY=Reads run "MC_StarveFinality ViewUnheld" MC_StarveFinality Progress & ;;
+            TLC_WORKERS=8 TLC_HEAP=16g LIVE=1 HAZARDS=ViewUnheld ONLY=Reads run "MC_Starve FairSpec ViewUnheld" MC_Starve Progress & ;;
         executor)
             # The executor (`KvExecutor`): the design, each hazard with the guarantee
             # it breaks, and with that guarantee left out, the isolation it gives.
