@@ -10,13 +10,12 @@ id = "C1"
 file = "RevisionsSafety.tla"
 name = "Revisions"
 kind = "safety"
-statement = """`current` names only a converged revision whose lock is written; the module \
-revisions the locks of `current` and of a converging revision name are on disk; the deployment \
-executes only installed module revisions and, with no change converging, exactly what \
-`current`'s lock names, a start after the leader's crash included."""
-formulas = ["CurrentConverged", "LocksOnDisk", "RunsOnDisk", "RunsCurrent"]
+statement = """`current` names only a stored, converged revision whose update neither rolled back \
+nor was abandoned; the deployment executes the stored package of `current`, a start after the \
+leader's crash included."""
+formulas = ["CurrentConverged", "CurrentCommitted", "ServesCurrent"]
 configurations = ["MC_Revisions"]
-violated_by = ["EarlyCurrent", "UnlockedConverge", "PruneCurrent", "UnpinnedCollect", "LockedOnly", "ResolveAtStart"]
+violated_by = ["EarlyCurrent", "PruneCurrent", "UncheckedConverge", "StartNewest"]
 status = "checked"
 
 [[property]]

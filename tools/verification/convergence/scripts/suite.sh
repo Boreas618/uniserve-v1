@@ -31,11 +31,9 @@ MC_Epoch KeepPublishes Faithful
 MC_Epoch Rebind Holding|Faithful|KeptEpoch
 MC_Replicas RoleFlush Holding|Faithful|RoleOnly
 MC_Revisions EarlyCurrent CurrentConverged
-MC_Revisions UnlockedConverge CurrentConverged
 MC_Revisions PruneCurrent CurrentConverged
-MC_Revisions UnpinnedCollect LocksOnDisk
-MC_Revisions LockedOnly LocksOnDisk
-MC_Revisions ResolveAtStart RunsCurrent
+MC_Revisions UncheckedConverge CurrentCommitted
+MC_Revisions StartNewest ServesCurrent
 "
 
 # configuration, hazard, and the property checked alone that must be violated: the wrong

@@ -1,5 +1,4 @@
 ---------------------------- MODULE MC_Revisions ----------------------------
-(* Three revisions over two module revisions, with every crash, install,    *)
-(* collection and pruning.                                                  *)
+(* Three revisions, with every end of their updates, crash and pruning.     *)
 EXTENDS RevisionsWitness
 =============================================================================

@@ -12,7 +12,8 @@ Two sources:
 - ``steps.py enumeration DIR``: the files ``*.jsonl`` the updater's enumeration wrote
   (``crates/daemon/src/updates/enumeration.rs``), one transition per line.
 - ``steps.py trace FILE...``: daemons' traces (``update_config.trace``), each a run of records
-  ``{"input", "out", "daemon"}`` and ``{"input", "revisions"}``. A trace is replayed from its
+  ``{"input", "out", "daemon"}`` and ``{"input", "revisions"}`` (the revision `current` names and
+  each stored revision's result, ``cur`` and ``revs`` of ``Updater.tla``). A trace is replayed from its
   first record: each record's state is the state before it with the part it states replaced,
   so the transitions it yields chain, and the trace is one behaviour of the model's daemon from
   its first state. A trace whose updater opens at a deployment's start (no update, no ended
