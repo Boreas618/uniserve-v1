@@ -1,7 +1,8 @@
 //! The model: open, declare, next, forward.
 
 use uniserve::nn::{
-    Attention, Embedding, Head, Heads, Linear, Mlp, Moe, Pipeline, RmsNorm, Rotary, Routing, sample,
+    Attention, Embedding, Head, Heads, Linear, Mlp, Moe, Pipeline, RmsNorm, Rotary, Routing,
+    sample, ulysses,
 };
 use uniserve::prelude::*;
 
@@ -50,17 +51,21 @@ impl DecoderLayer {
             kv_heads: config.num_key_value_heads,
             head_dim: config.head_dim,
             max_kv_len: config.max_position_embeddings,
-        }
-        .split(mesh.tensor)?;
+        };
+        // A member of a sequence split attends its share of the heads of every row.
+        let self_attn = match mesh.sequence.parts {
+            1 => Attention::new(
+                weights.at("self_attn"),
+                parallel,
+                heads.split(mesh.tensor)?,
+                config.rms_norm_eps,
+            )?,
+            _ => Attention::sequence(weights.at("self_attn"), heads, config.rms_norm_eps, mesh)?,
+        };
 
         Ok(Self {
             input_layernorm: RmsNorm::new(weights.at("input_layernorm"), config.rms_norm_eps)?,
-            self_attn: Attention::new(
-                weights.at("self_attn"),
-                parallel,
-                heads,
-                config.rms_norm_eps,
-            )?,
+            self_attn,
             post_attention_layernorm: RmsNorm::new(
                 weights.at("post_attention_layernorm"),
                 config.rms_norm_eps,
@@ -148,6 +153,8 @@ pub struct Qwen3 {
     lm_head: Head,
     rotary: Rotary,
     kv_bytes: usize,
+    /// The sequence split this rank's member holds its share of a batch's rows of.
+    sequence: Split,
 }
 
 impl Model for Qwen3 {
@@ -156,6 +163,15 @@ impl Model for Qwen3 {
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
         let weights = checkpoint.weights().at("model");
+
+        // A forward runs over one group: at most one of the tensor, pipeline and sequence axes
+        // splits the model.
+        let splits = [mesh.tensor, mesh.pipeline, mesh.sequence];
+        if splits.iter().filter(|split| split.parts > 1).count() > 1 {
+            return Err(Error::new(format!(
+                "tensor, pipeline and sequence splits {splits:?}: one of them splits the model"
+            )));
+        }
 
         // Every layer attends: a stage of a pipeline holds its share of them.
         let pipeline = Pipeline::new(mesh.pipeline);
@@ -172,7 +188,8 @@ impl Model for Qwen3 {
             true => weights.at("embed_tokens"),
             false => checkpoint.weights().at("lm_head"),
         };
-        let kv_heads = config.num_key_value_heads / mesh.tensor.parts as usize;
+        let kv_heads =
+            config.num_key_value_heads / (mesh.tensor.parts * mesh.sequence.parts) as usize;
 
         Ok(Self {
             lm_head: Head::vocab_parallel(head, config.vocab_size, mesh.tensor)?,
@@ -182,6 +199,7 @@ impl Model for Qwen3 {
             embed_tokens,
             layers,
             pipeline,
+            sequence: mesh.sequence,
         })
     }
 
@@ -206,8 +224,15 @@ impl Model for Qwen3 {
         let embedded = self.embed_tokens.forward(batch.ids)?;
         let (mut hidden, mut residual) = self.pipeline.input(embedded)?;
 
-        // Every layer turns its queries and keys by the factors of the batch's positions.
+        // Every layer turns its queries and keys by the factors of the batch's positions: a
+        // member of a sequence split turns every row of its heads.
         let (cos, sin) = self.rotary.forward(batch.positions)?;
+
+        // A member of a sequence split computes its layers over its share of the rows.
+        let tokens = hidden.len();
+        if self.sequence.parts > 1 {
+            hidden = ulysses::share(&hidden, self.sequence)?;
+        }
 
         for (index, layer) in self.layers.iter().enumerate() {
             let normalized = match residual.as_mut() {
@@ -234,7 +259,10 @@ impl Model for Qwen3 {
         }
 
         let stream = residual.ok_or_else(|| Error::new("a decoder stack of no layers"))?;
-        let normalized = self.pipeline.output(hidden, stream, &self.norm)?;
+        let mut normalized = self.pipeline.output(hidden, stream, &self.norm)?;
+        if self.sequence.parts > 1 {
+            normalized = ulysses::gather(&normalized, self.sequence, tokens)?;
+        }
 
         let logits = self.lm_head.forward(&normalized, batch.logits)?;
         let tokens = sample(&logits, batch.sampling)?;

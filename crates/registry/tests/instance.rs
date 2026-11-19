@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use registry::{Argument, Budget, Error, Handles, Host, Instance, Module, Span};
 use uniserve::abi::dtype_code;
 use uniserve::context::Context;
-use uniserve::mesh::{DeviceMesh, Split};
+use uniserve::mesh::DeviceMesh;
 use uniserve::model::Call;
 use uniserve::request::{Request, RequestId};
 use uniserve::schedule::{Batch, Budget as StepBudget, Group, Queue};
@@ -106,12 +106,7 @@ const BUDGET: Budget = Budget {
     memory: 64 << 20,
 };
 
-const WHOLE: DeviceMesh = DeviceMesh {
-    tensor: Split::WHOLE,
-    pipeline: Split::WHOLE,
-    sequence: Split::WHOLE,
-    experts: Split::WHOLE,
-};
+const WHOLE: DeviceMesh = DeviceMesh::WHOLE;
 
 /// The model the deployment registered for `ToyForCausalLM`, opened in `instance`.
 fn open(instance: &mut Instance<Base>) -> u64 {

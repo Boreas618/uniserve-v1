@@ -20,7 +20,10 @@ ranks (each rank's share of the heads, the vocabulary and every expert's
 width, its context laid out by its share of the key/value heads), and two
 one-rank schedulers whose experts are split between them
 (``data_parallel_size`` 2 with ``moe_config.expert_parallel``: each rank
-holds half the experts, and the ranks exchange every token's routes).
+holds half the experts, and the ranks exchange every token's routes), and a
+Ulysses sequence split of two members (each computes its half of a batch's
+rows and attends half of the heads of every row, its context holding its
+share of the key/value heads), in both of its projection forms.
 """
 
 from __future__ import annotations
@@ -192,6 +195,19 @@ SPLITS = {
     "experts": {
         "data_parallel_size": 2,
         "moe_config": {"expert_parallel": True},
+    },
+    # A Ulysses sequence split of two members: each holds half of a batch's
+    # rows and attends half of the heads of every row, reaching them by
+    # gathering the members' rows or by exchanging their projections.
+    "sequence-gather": {
+        "sequence_parallel": {"kind": "ulysses", "ulysses_degree": 2}
+    },
+    "sequence-exchange": {
+        "sequence_parallel": {
+            "kind": "ulysses",
+            "ulysses_degree": 2,
+            "projection": "exchange",
+        }
     },
 }
 

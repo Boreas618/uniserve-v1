@@ -8,7 +8,7 @@ use crate::Result;
 use crate::checkpoint::Weights;
 use crate::compute::collective;
 use crate::context::Context;
-use crate::mesh::{Parallel, Split};
+use crate::mesh::{DeviceMesh, Parallel, Projection, Split};
 use crate::ops::{
     AddRmsNorm, AddRmsNormArgs, Embedding as EmbeddingOp, EmbeddingArgs, Gemm, GemmArgs,
     IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, Linear as LinearOp, LinearArgs,
@@ -506,6 +506,16 @@ impl Heads {
 /// Causal self-attention whose keys and values are a request's appended context: separate
 /// query, key and value projections, each head's query and key normalized by RMS and rotated
 /// in one operator (Qwen3's attention).
+///
+/// Over a sequence split (Ulysses, [`Attention::sequence`]) a member holds its share of the
+/// batch's rows ([`ulysses::share`]) and attends its share of the heads of every row:
+///
+/// ```text
+/// Gather     q, k, v = proj_heads(all_gather(x))         every row, this member's heads
+/// Exchange   q, k, v = all_to_all(proj(x))               the member's rows of every head, traded
+/// both       attended = attention(q, k, v)               written and read in the member's cache
+///            out = o_proj(all_to_all(attended))          the member's rows of every head again
+/// ```
 pub struct Attention {
     query: Linear,
     key: Linear,
@@ -515,6 +525,10 @@ pub struct Attention {
     key_norm: RmsNorm,
     heads: Heads,
     scale: f32,
+    /// The sequence split the member's rows are a share of, whole for none, and how the member
+    /// reaches its heads of every row.
+    sequence: Split,
+    projection: Projection,
 }
 
 impl Attention {
@@ -535,12 +549,51 @@ impl Attention {
             key_norm: RmsNorm::new(weights.at("k_norm"), eps)?,
             heads,
             scale: 1.0 / (heads.head_dim as f32).sqrt(),
+            sequence: Split::WHOLE,
+            projection: Projection::Gather,
+        })
+    }
+
+    /// The attention of a member of the sequence split `mesh.sequence`, whose heads `heads` (the
+    /// whole model's) the members share: it reaches its share of them for every row by
+    /// `mesh.projection`, with head-partitioned query, key and value weights when it gathers the
+    /// rows and whole ones when it exchanges the projections; the output projection is whole.
+    ///
+    /// # Errors
+    ///
+    /// A split that does not divide both head counts, or weights the checkpoint lacks.
+    pub fn sequence(
+        weights: Weights<'_>,
+        heads: Heads,
+        eps: f32,
+        mesh: &DeviceMesh,
+    ) -> Result<Self> {
+        let split = mesh.sequence;
+        let projections = match mesh.projection {
+            Projection::Gather => Parallel::Column(split),
+            Projection::Exchange => Parallel::None,
+        };
+
+        Ok(Self {
+            query: Linear::new(weights.at("q_proj"), projections)?,
+            key: Linear::new(weights.at("k_proj"), projections)?,
+            value: Linear::new(weights.at("v_proj"), projections)?,
+            output: Linear::new(weights.at("o_proj"), Parallel::None)?,
+            query_norm: RmsNorm::new(weights.at("q_norm"), eps)?,
+            key_norm: RmsNorm::new(weights.at("k_norm"), eps)?,
+            heads: heads.split(split)?,
+            scale: 1.0 / (heads.head_dim as f32).sqrt(),
+            sequence: split,
+            projection: mesh.projection,
         })
     }
 
     /// Attends the step's tokens `x`, `[tokens, hidden]`, over `context` as its layer `layer`:
     /// the keys and values earlier steps wrote, and the ones this step writes at the tokens'
-    /// positions. `rope` is the batch's factor tables.
+    /// positions. `rope` is the batch's factor tables, a row a token of the batch.
+    ///
+    /// Over a sequence split `x` is the member's share of the batch's rows ([`ulysses::share`])
+    /// and so is the result; the member writes and attends its heads of every row.
     pub fn forward(
         &self,
         x: &Tensor,
@@ -548,7 +601,7 @@ impl Attention {
         context: &mut Context,
         layer: usize,
     ) -> Result<Tensor> {
-        let tokens = x.len();
+        let (own, tokens) = (x.len(), rope.0.len());
         let Heads {
             heads,
             kv_heads,
@@ -556,15 +609,10 @@ impl Attention {
             max_kv_len,
         } = self.heads;
 
-        let mut query = self.query.forward(x)?.reshape(&[tokens, heads, head_dim])?;
-        let mut key = self
-            .key
-            .forward(x)?
-            .reshape(&[tokens, kv_heads, head_dim])?;
-        let value = self
-            .value
-            .forward(x)?
-            .reshape(&[tokens, kv_heads, head_dim])?;
+        let [query, key, value] = self.project(x, tokens)?;
+        let mut query = query.reshape(&[tokens, heads, head_dim])?;
+        let mut key = key.reshape(&[tokens, kv_heads, head_dim])?;
+        let value = value.reshape(&[tokens, kv_heads, head_dim])?;
 
         call::<QkNormRope>(QkNormRopeArgs {
             query: &mut query,
@@ -593,8 +641,152 @@ impl Attention {
         })?;
         drop((query, key, value));
 
-        self.output
-            .forward(&attended.reshape(&[tokens, heads * head_dim])?)
+        self.project_out(&attended.reshape(&[tokens, heads * head_dim])?, own)
+    }
+
+    /// The query, key and value projections of this rank's heads over the `rows` rows the
+    /// attention runs over, `[rows, width]` each: `x`'s own rows, or over a sequence split the
+    /// sequence's first `rows`, reached by the split's projection from `x`, the member's share.
+    fn project(&self, x: &Tensor, rows: usize) -> Result<[Tensor; 3]> {
+        let projections = [&self.query, &self.key, &self.value];
+        let members = self.sequence.parts as usize;
+        if members <= 1 {
+            let [query, key, value] = projections.map(|projection| projection.forward(x));
+            return Ok([query?, key?, value?]);
+        }
+
+        match self.projection {
+            // Every member's rows, gathered once, projected onto this member's heads.
+            Projection::Gather => {
+                let mut gathered = Tensor::temporary(&[members * x.len(), x.width()], x.dtype());
+                collective::all_gather(x, &mut gathered)?;
+                let sequence = gathered.narrow(0, 0, rows)?;
+                let [query, key, value] =
+                    projections.map(|projection| projection.forward(&sequence));
+                Ok([query?, key?, value?])
+            }
+
+            // Each member's rows projected for every head; block `m` of a projection, member
+            // `m`'s heads of this member's rows, goes to member `m`, and the blocks received
+            // are every member's rows of this member's heads, in member order: the sequence's.
+            Projection::Exchange => {
+                let own = x.len();
+                let deliver = |projection: &Linear| -> Result<Tensor> {
+                    let projected = projection.forward(x)?;
+                    let block = projected.width() / members;
+                    let blocks = projected
+                        .reshape(&[own, members, block])?
+                        .transpose(0, 1)?
+                        .contiguous()?;
+                    let mut received = blocks.like();
+                    collective::all_to_all(&blocks, &mut received)?;
+
+                    received
+                        .reshape(&[members * own, block])?
+                        .narrow(0, 0, rows)
+                };
+                let [query, key, value] = projections.map(deliver);
+                Ok([query?, key?, value?])
+            }
+        }
+    }
+
+    /// The output projection of `attended`, `[rows, heads · head_dim]`, this rank's heads of the
+    /// rows the attention ran over. Over a sequence split one all-to-all returns each member its
+    /// `own` rows of every member's heads, padded past the sequence's last row, which the whole
+    /// output projection reads: `[own, hidden]`.
+    fn project_out(&self, attended: &Tensor, own: usize) -> Result<Tensor> {
+        let members = self.sequence.parts as usize;
+        if members <= 1 {
+            return self.output.forward(attended);
+        }
+
+        let (rows, width) = (attended.len(), attended.width());
+        let padded = members * own;
+        let padding;
+        let send = match padded > rows {
+            true => {
+                padding = Tensor::concat(
+                    &[
+                        attended,
+                        &attended.zeros_on(&[padded - rows, width], attended.dtype())?,
+                    ],
+                    0,
+                )?;
+                &padding
+            }
+            false => attended,
+        };
+
+        // Block `m` of the received rows is member `m`'s heads of this member's rows: set side
+        // by side, they are every head in order.
+        let mut received = send.like();
+        collective::all_to_all(send, &mut received)?;
+        let merged = received
+            .reshape(&[members, own, width])?
+            .transpose(0, 1)?
+            .contiguous()?
+            .reshape(&[own, members * width])?;
+        self.output.forward(&merged)
+    }
+}
+
+/// The rows of a batch over a sequence split (Ulysses): each member holds a share of them, and
+/// the members' shares, in member order, are the batch's rows padded to a multiple of the
+/// members.
+pub mod ulysses {
+    use crate::Result;
+    use crate::compute::collective;
+    use crate::mesh::Split;
+    use crate::tensor::Tensor;
+
+    /// Rows of one member's share of a sequence of `tokens` rows over `members` members.
+    pub fn share_rows(tokens: usize, members: u32) -> usize {
+        tokens.div_ceil(members.max(1) as usize)
+    }
+
+    /// Member `split.index`'s share of the sequence `rows` (`[tokens, width]`): rows `index·r ..
+    /// (index + 1)·r` of the sequence padded with zero rows to `parts·r`, `r` being
+    /// [`share_rows`]. A share past the sequence's last row is zero rows alone.
+    ///
+    /// # Errors
+    ///
+    /// The kernels' refusal.
+    pub fn share(rows: &Tensor, split: Split) -> Result<Tensor> {
+        let (tokens, width) = (rows.len(), rows.width());
+        let held = share_rows(tokens, split.parts);
+        let first = split.index as usize * held;
+
+        // The sequence's own rows of the share, then the zero rows that pad it.
+        let own = tokens.saturating_sub(first).min(held);
+        let padding = held - own;
+        if padding == 0 {
+            return rows.narrow(0, first, held)?.contiguous();
+        }
+        let zeros = rows.zeros_on(&[padding, width], rows.dtype())?;
+        if own == 0 {
+            return Ok(zeros);
+        }
+        Tensor::concat(&[&rows.narrow(0, first, own)?, &zeros], 0)
+    }
+
+    /// The sequence of `tokens` rows whose share this member holds in `share`: every member's
+    /// share gathered in member order, the padding rows left out. Every member holds the same
+    /// result.
+    ///
+    /// # Errors
+    ///
+    /// The collective's refusal.
+    pub fn gather(share: &Tensor, split: Split, tokens: usize) -> Result<Tensor> {
+        if split.parts <= 1 {
+            return share.narrow(0, 0, share.len());
+        }
+        let mut gathered = Tensor::temporary(
+            &[split.parts as usize * share.len(), share.width()],
+            share.dtype(),
+        );
+        collective::all_gather(share, &mut gathered)?;
+        gathered.narrow(0, 0, tokens)
     }
 }
 

@@ -71,6 +71,18 @@ const COUNTERS: &str = "fill";
 /// The index columns of a meta batch of `rows` rows of `tokens` tokens in all, whose rows may
 /// each read `row_pages` pages.
 fn batch(phase: Phase, rows: usize, tokens: usize, row_pages: usize) -> nn::TokenBatch {
+    batch_reading(phase, rows, tokens, row_pages, None)
+}
+
+/// [`batch`] for a model that reads the ids before each entry, `history` of them a row
+/// ([`TextModel::token_history`]).
+fn batch_reading(
+    phase: Phase,
+    rows: usize,
+    tokens: usize,
+    row_pages: usize,
+    history: Option<&nn::family::TokenHistory>,
+) -> nn::TokenBatch {
     text::batch(
         phase,
         [
@@ -80,7 +92,12 @@ fn batch(phase: Phase, rows: usize, tokens: usize, row_pages: usize) -> nn::Toke
             meta(rows + 1, DType::U32),
             meta(rows, DType::U32),
         ],
-        None,
+        history.map(|history| {
+            (
+                meta(tokens, DType::U32),
+                meta((rows, history.width as usize), DType::U32),
+            )
+        }),
         PAGE_TOKENS,
         PAGE_TOKENS * row_pages as u32,
     )
@@ -271,7 +288,12 @@ fn assert_rank_agrees(
     exchanged: Option<u32>,
 ) {
     assert_eq!(package.cache(), native.cache(), "{what}");
-    assert_eq!(package.state_layers(), native.state_layers(), "{what}");
+    assert_eq!(
+        laid_out(&package.state_layers()),
+        laid_out(&native.state_layers()),
+        "{what}"
+    );
+    assert_eq!(package.token_history(), native.token_history(), "{what}");
     assert_eq!(
         (package.hidden(), package.vocabulary(), package.dtype()),
         (native.hidden(), native.vocabulary(), native.dtype()),
@@ -287,8 +309,9 @@ fn assert_rank_agrees(
     let choose = |logits: &Tensor| Ok(meta(logits.dims()[0], DType::U32));
 
     for (phase, rows, tokens) in [(Phase::Decode, 8_usize, 8_usize), (Phase::Prefill, 2, 512)] {
-        let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize);
-        let batch = batch(phase, rows, tokens, row_pages);
+        let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize).max(2);
+        let history = native.token_history();
+        let batch = batch_reading(phase, rows, tokens, row_pages, history.as_ref());
         let lent = exchanged.map(|ranks| {
             exchange(
                 ranks,
@@ -369,11 +392,15 @@ fn assert_splits_agree(
                     package.map(drop)
                 ),
             };
-            // A forward runs over one group: its tensor split, its pipeline or its expert
-            // union.
-            let (tensor, pipeline, experts) =
-                (placement.tensor, placement.pipeline, placement.experts);
-            let axes: Vec<Split> = [tensor, pipeline, experts]
+            // A forward runs over one group: its tensor split, its pipeline, its expert union or
+            // its sequence split.
+            let (tensor, pipeline, experts, sequence) = (
+                placement.tensor,
+                placement.pipeline,
+                placement.experts,
+                placement.sequence.split,
+            );
+            let axes: Vec<Split> = [tensor, pipeline, experts, sequence]
                 .into_iter()
                 .filter(|axis| axis.size() > 1)
                 .take(1)
@@ -426,6 +453,29 @@ fn expert_rank(ranks: u32, rank: u32) -> TextPlacement {
     }
 }
 
+/// A member `rank` of a sequence split of `ranks` members (Ulysses) whose attention gathers
+/// every member's rows: its share of a batch's rows, its share of the heads of every row.
+fn sequence_gather_rank(ranks: u32, rank: u32) -> TextPlacement {
+    TextPlacement {
+        sequence: nn::family::SequenceSplit {
+            split: Split::new(ranks, rank).expect("a member of the split"),
+            projection: nn::family::Projection::Gather,
+        },
+        ..TextPlacement::WHOLE
+    }
+}
+
+/// [`sequence_gather_rank`] for an attention that exchanges its members' projections.
+fn sequence_exchange_rank(ranks: u32, rank: u32) -> TextPlacement {
+    TextPlacement {
+        sequence: nn::family::SequenceSplit {
+            split: Split::new(ranks, rank).expect("a member of the split"),
+            projection: nn::family::Projection::Exchange,
+        },
+        ..TextPlacement::WHOLE
+    }
+}
+
 /// A parallel shape by name: the placement of each of its ranks, and the ranks.
 type Shape = (&'static str, fn(u32, u32) -> TextPlacement, u32);
 
@@ -448,6 +498,26 @@ const SPLITS: &[Shape] = &[
     ("expert group of 4", expert_rank, 4),
     ("pipeline of 2", pipeline_rank, 2),
     ("pipeline of 4", pipeline_rank, 4),
+    (
+        "sequence split of 2 gathering rows",
+        sequence_gather_rank,
+        2,
+    ),
+    (
+        "sequence split of 4 gathering rows",
+        sequence_gather_rank,
+        4,
+    ),
+    (
+        "sequence split of 2 exchanging projections",
+        sequence_exchange_rank,
+        2,
+    ),
+    (
+        "sequence split of 4 exchanging projections",
+        sequence_exchange_rank,
+        4,
+    ),
 ];
 
 /// Every rank of every split of Qwen3-30B-A3B launches through the Qwen3 package what the native

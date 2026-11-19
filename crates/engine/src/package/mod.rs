@@ -48,7 +48,7 @@ use registry::{Budget, Instance, Module};
 use service::lock;
 use tensor::{DType, Tensor};
 use uniserve::context::Context;
-use uniserve::mesh::{DeviceMesh, Split};
+use uniserve::mesh::{DeviceMesh, Projection, Split};
 use uniserve::model::Outputs;
 use uniserve::request::{Request, RequestId};
 
@@ -386,6 +386,10 @@ pub(crate) fn mesh(placement: &TextPlacement) -> DeviceMesh {
         tensor,
         pipeline: split(placement.pipeline),
         sequence: split(placement.sequence.split),
+        projection: match placement.sequence.projection {
+            nn::family::Projection::Gather => Projection::Gather,
+            nn::family::Projection::Exchange => Projection::Exchange,
+        },
         experts: match placement.tensor_experts && tensor.parts > 1 {
             true => tensor,
             false => split(placement.experts),
