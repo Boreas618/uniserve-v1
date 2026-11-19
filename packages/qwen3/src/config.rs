@@ -14,7 +14,11 @@ pub struct Config {
     pub head_dim: usize,
     pub max_position_embeddings: usize,
     pub rms_norm_eps: f32,
-    pub rope_theta: f32,
+    /// The rotary base: `rope_theta`, or under `rope_parameters` as Transformers 5 writes it.
+    #[serde(default)]
+    rope_theta: Option<f32>,
+    #[serde(default)]
+    rope_parameters: Option<RopeParameters>,
     pub vocab_size: usize,
     #[serde(default)]
     pub tie_word_embeddings: bool,
@@ -40,7 +44,20 @@ fn every_layer() -> usize {
     1
 }
 
+/// The rotary embedding's parameters as Transformers 5 states them (`rope_parameters`).
+#[derive(Clone, Debug, Deserialize)]
+struct RopeParameters {
+    rope_theta: f32,
+}
+
 impl Config {
+    /// The rotary base, wherever the checkpoint states it.
+    pub fn rope_theta(&self) -> Result<f32, String> {
+        self.rope_theta
+            .or(self.rope_parameters.as_ref().map(|rope| rope.rope_theta))
+            .ok_or_else(|| "the configuration states no rope_theta".to_owned())
+    }
+
     /// Whether decoder layer `layer` routes its tokens over experts rather than through the
     /// dense MLP (`Qwen3MoeSparseMoeBlock`'s placement).
     pub fn routes(&self, layer: usize) -> bool {
