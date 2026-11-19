@@ -70,32 +70,60 @@ impl Op for Accept {
     }
 }
 
-/// The runner of a speculative model: a step executes twice, verification and then drafting.
-#[derive(Default)]
-pub struct SpeculativeRunner {
-    graphs: GraphRunner,
+/// The runner of a speculating deployment: a step executes twice, the step's own function (a
+/// prefill, or the verification of each request's certain token and its drafts) and then the
+/// drafter's, `draft`, over the same rows and tokens; each by `R`'s policy, the built-in
+/// [`GraphRunner`]'s by default.
+///
+/// A deployment that does not speculate prepares no `draft` shape, and a step executes once.
+pub struct SpeculativeRunner<R: Runner = GraphRunner> {
+    steps: R,
+    /// Whether the base prepared the drafter's shapes: the deployment speculates.
+    drafts: bool,
+}
+
+impl Default for SpeculativeRunner {
+    fn default() -> Self {
+        Self::over(GraphRunner::default())
+    }
 }
 
 impl SpeculativeRunner {
-    /// A runner that captures `buckets` of the `verify` and `draft` functions.
+    /// A runner that captures `buckets` of the steps' functions and of `draft`.
     pub fn new(buckets: Vec<Bucket>) -> Self {
+        Self::over(GraphRunner::new(buckets))
+    }
+}
+
+impl<R: Runner> SpeculativeRunner<R> {
+    /// A runner that executes each function of a step by `steps`' policy: an
+    /// [`EagerRunner`](crate::runner::EagerRunner) executes both every step.
+    pub fn over(steps: R) -> Self {
         Self {
-            graphs: GraphRunner::new(buckets),
+            steps,
+            drafts: false,
         }
     }
 }
 
-impl Runner for SpeculativeRunner {
+impl<R: Runner> Runner for SpeculativeRunner<R> {
     fn warm_up(&mut self, prepared: &[Bucket]) -> Result<Vec<Bucket>> {
-        self.graphs.warm_up(prepared)
+        self.drafts = prepared.iter().any(|bucket| bucket.function == DRAFT);
+        self.steps.warm_up(prepared)
     }
 
     fn run(&mut self, call: &Call, batch: &mut Batch<'_>) -> Result<()> {
-        // Verification: the target computes each request's certain token and the drafts the
-        // schedule granted it.
-        self.graphs.run(&call.function("verify"), batch)?;
+        // The step's own function: a prefill, or the target's verification of each request's
+        // certain token and the drafts the schedule granted it.
+        self.steps.run(call, batch)?;
 
         // Drafting: the drafter proposes each request's next tokens for the next step.
-        self.graphs.run(&call.function("draft"), batch)
+        if self.drafts {
+            self.steps.run(&call.function(DRAFT), batch)?;
+        }
+        Ok(())
     }
 }
+
+/// The function of the drafter's forward.
+const DRAFT: &str = "draft";

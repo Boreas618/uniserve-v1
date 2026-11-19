@@ -11,19 +11,26 @@
 //!   the base captures exactly those ([`Policy::captures`]), and profiles the others for eager
 //!   execution.
 //! - `run` is handed each step's call (the step's function, its tokens and its requests) and
-//!   calls `replay` with one of its graphs or `execute`; the base then launches the graph of
-//!   that shape or the forward at the smallest prepared shape that holds the step
-//!   ([`Decision`]).
+//!   calls `replay` with one of its graphs or `execute`, once for each function the step
+//!   computes; the base then launches the graph of that shape or the forward at the smallest
+//!   prepared shape that holds the step ([`Decision`]), function by function.
+//!
+//! `warm_up` returns the shapes the runner serves, each one the base prepared: they are the
+//! shapes a batch is formed against, and the schedule reads them with the step time the base
+//! measures for each (`uniserve::schedule::Budget::buckets`).
 //!
 //! The built-in package `graph-runner` captures every prepared shape and replays the smallest
-//! that holds a step, today's behaviour; the deployment's module covers it at the same key. The
-//! base checks every value: a capture of a shape it did not prepare, a replay of a graph the
-//! runner did not capture or one that does not hold the step, and a `run` that neither replays
-//! nor executes are refused as the package's fault.
+//! that holds a step, the drafter's after the step's own when the deployment speculates
+//! (`uniserve::speculative::SpeculativeRunner`); the deployment's module covers it at the same
+//! key. The base checks every value: a capture of a shape it did not prepare, a served shape it
+//! did not prepare, a replay of a graph the runner did not capture or one that does not hold the
+//! step, and a `run` that leaves a function of the step neither replayed nor executed are refused
+//! as the package's fault.
 //!
 //! A step's function is the kind of step the base computes the model's `forward` in: `prefill`,
-//! `decode` or `verify`. The shapes a step runs beside its own (a drafter's, an expert join's)
-//! follow the step's and are not the runner's.
+//! `decode` or `verify`; a speculating deployment's step computes `draft` after it, the
+//! drafter's forward over the same rows and tokens. The shapes of an expert join and of an
+//! expert union's capacity classes follow the step's and are not the runner's.
 
 use std::sync::{Arc, Mutex};
 
@@ -43,7 +50,7 @@ const KEY: &str = "runner";
 const WARM_UP: u32 = 0;
 const RUN: u32 = 1;
 
-/// What the runner decided for one step.
+/// What the runner decided for one function of a step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Decision {
     /// Replay the graph captured at this shape.
@@ -52,8 +59,12 @@ pub(crate) enum Decision {
     Execute,
 }
 
+/// The function of the drafter's forward, which a speculating deployment's step computes after
+/// its own.
+pub(crate) const DRAFT: &str = "draft";
+
 /// The function of the steps a bucket serves, as the runner names it; `None` for a bucket that
-/// runs beside a step (a drafter's, an expert join's), which follows the step it runs beside.
+/// runs beside a step (an expert join's), which follows the step it runs beside.
 pub(crate) fn function(variant: Variant) -> Option<&'static str> {
     match variant {
         Variant::DecodeGreedy | Variant::DecodeSampled => Some("decode"),
@@ -62,6 +73,7 @@ pub(crate) fn function(variant: Variant) -> Option<&'static str> {
         | Variant::PrefillOutput
         | Variant::PrefillGreedy
         | Variant::PrefillScored => Some("prefill"),
+        Variant::Draft => Some(DRAFT),
         _ => None,
     }
 }
@@ -82,21 +94,64 @@ pub(crate) fn shape(bucket: &Bucket) -> Option<Shape> {
     })
 }
 
+/// A batch's shape as the runner reads it: the bucket of its function at its tokens and rows;
+/// `None` for a shape that is not the runner's ([`function`]).
+pub(crate) fn batch_shape(shape: &crate::batch::Shape) -> Option<Shape> {
+    Some(Shape {
+        function: function(shape.variant)?.into(),
+        tokens: shape.tokens,
+        requests: shape.rows,
+        micros: 0,
+    })
+}
+
 /// Whether two shapes are one, whatever step time either states.
-fn same(one: &Shape, other: &Shape) -> bool {
+pub(crate) fn same(one: &Shape, other: &Shape) -> bool {
     one.function == other.function && one.tokens == other.tokens && one.requests == other.requests
 }
 
-/// What the runner's calls to the base wrote: the shapes it captured and its last decision.
+/// What the runner's calls to the base wrote: the shapes it captured, those it serves, and its
+/// decisions for the step it runs.
 #[derive(Debug, Default)]
 struct State {
     /// The shapes the base prepared.
     prepared: Vec<Shape>,
     /// The shapes the runner captured; graph `n` is the `n`-th, from one.
     captured: Vec<Shape>,
-    /// The batch of the step the runner is running, and what it decided for it.
+    /// The shapes `warm_up` returned: those the runner serves.
+    served: Vec<Shape>,
+    /// The batch of the step the runner is running, and what it decided for each function of
+    /// it, in the order it decided.
     step: Option<u32>,
-    decision: Option<Decision>,
+    decisions: Vec<(String, Decision)>,
+}
+
+impl State {
+    /// Records `decision` for `function` of the step of batch `batch`: one decision a function.
+    fn decide(
+        &mut self,
+        batch: u32,
+        function: &str,
+        decision: Decision,
+    ) -> std::result::Result<(), String> {
+        if self.step != Some(batch) {
+            return Err(format!(
+                "the runner computes batch {batch}, which is not its step's"
+            ));
+        }
+        if self
+            .decisions
+            .iter()
+            .any(|(decided, _)| decided == function)
+        {
+            return Err(format!(
+                "the runner computes `{function}` of batch {batch} twice in one step"
+            ));
+        }
+
+        self.decisions.push((function.to_owned(), decision));
+        Ok(())
+    }
 }
 
 /// The base's side of the runner's calls: it records them, and the rank acts on them once the
@@ -137,32 +192,47 @@ impl uniserve::host::Host for Host {
 
     fn replay(&mut self, graph: u32, batch: u32) -> std::result::Result<(), String> {
         let mut state = lock(&self.0);
-        if state.step != Some(batch) {
-            return Err(format!(
-                "the runner replays on batch {batch}, which is not its step's"
-            ));
-        }
         let shape = (graph as usize)
             .checked_sub(1)
             .and_then(|index| state.captured.get(index))
             .cloned()
             .ok_or_else(|| format!("the runner replays graph {graph}, which it did not capture"))?;
 
-        state.decision = Some(Decision::Replay(shape));
-        Ok(())
+        // A graph computes the function it was captured for.
+        let function = shape.function.to_string();
+        state.decide(batch, &function, Decision::Replay(shape))
     }
 
     fn execute(&mut self, call: &[u8], batch: u32) -> std::result::Result<(), String> {
-        let _: Call = uniserve::abi::decode(call).map_err(|error| error.to_string())?;
+        let call: Call = uniserve::abi::decode(call).map_err(|error| error.to_string())?;
         let mut state = lock(&self.0);
-        if state.step != Some(batch) {
-            return Err(format!(
-                "the runner executes batch {batch}, which is not its step's"
-            ));
-        }
 
-        state.decision = Some(Decision::Execute);
-        Ok(())
+        state.decide(batch, call.name(), Decision::Execute)
+    }
+}
+
+/// What the runner decided for one step, function by function.
+#[derive(Debug, Default)]
+pub(crate) struct Decisions(Vec<(String, Decision)>);
+
+impl Decisions {
+    /// The decision for `function` of the step, which the runner must have taken.
+    ///
+    /// # Errors
+    ///
+    /// When the runner returned from the step's `run` having neither replayed nor executed
+    /// `function`.
+    pub(crate) fn of(&self, function: &str, batch: u32) -> Result<Decision> {
+        self.0
+            .iter()
+            .find(|(decided, _)| decided == function)
+            .map(|(_, decision)| decision.clone())
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "the deployment's runner returned from batch {batch} having neither \
+                     replayed nor executed its `{function}`"
+                ))
+            })
     }
 }
 
@@ -215,10 +285,39 @@ impl Policy {
         )
         .map_err(refused)?;
 
-        let _: Vec<Shape> = registry
+        // The shapes the runner serves are shapes the base prepared, each with the step time
+        // the base measures for it; what the runner states of a step time is not read.
+        let served: Vec<Shape> = registry
             .call(RUNNER, KEY, WARM_UP, &prepared)
             .map_err(refused)?;
+        {
+            let mut state = lock(&state);
+            for shape in served {
+                if !prepared.iter().any(|known| same(known, &shape)) {
+                    return Err(refused(format!(
+                        "`warm_up` returns `{}` at {} tokens and {} requests, a shape the base \
+                         did not prepare",
+                        shape.function, shape.tokens, shape.requests
+                    )));
+                }
+                if !state.served.iter().any(|known| same(known, &shape)) {
+                    state.served.push(Shape { micros: 0, ..shape });
+                }
+            }
+        }
         Ok(Self { registry, state })
+    }
+
+    /// Whether the runner serves the batch shape `shape`: a shape `warm_up` returned, or a shape
+    /// that is not the runner's ([`batch_shape`]), which follows the steps it serves.
+    pub(crate) fn serves(&self, shape: &crate::batch::Shape) -> bool {
+        match batch_shape(shape) {
+            Some(shape) => lock(&self.state)
+                .served
+                .iter()
+                .any(|served| same(served, &shape)),
+            None => true,
+        }
     }
 
     /// Whether the runner captured `bucket`: a bucket that is not the runner's ([`shape`]) is
@@ -234,22 +333,22 @@ impl Policy {
     }
 
     /// What the runner decides for the step of batch `batch`: its `function` over `tokens`
-    /// tokens of `requests`, in order.
+    /// tokens of `requests`, in order, and for each function it computes after it.
     ///
     /// # Errors
     ///
-    /// A runner that fails, traps, or returns having neither replayed nor executed the step.
+    /// A runner that fails, traps, or computes a function twice in the step.
     pub(crate) fn run(
         &mut self,
         function: &'static str,
         tokens: u32,
         requests: &[proto::request::RequestId],
         batch: u32,
-    ) -> Result<Decision> {
+    ) -> Result<Decisions> {
         {
             let mut state = lock(&self.state);
             state.step = Some(batch);
-            state.decision = None;
+            state.decisions.clear();
         }
 
         // The step's inputs stay the base's: the runner decides by its call and its requests,
@@ -271,16 +370,71 @@ impl Policy {
         let mut state = lock(&self.state);
         state.step = None;
         called?;
-        state.decision.take().ok_or_else(|| {
-            Error::Invalid(format!(
-                "the deployment's runner returned from batch {batch} having neither replayed \
-                 nor executed it"
-            ))
-        })
+        Ok(Decisions(std::mem::take(&mut state.decisions)))
     }
 }
 
 /// A refusal of the runner, as the rank reports it.
 fn refused(error: impl std::fmt::Display) -> Error {
     Error::Invalid(format!("the deployment's runner: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A verification of two rows of eight tokens, its drafter's shape, and a decode of one row.
+    fn buckets() -> [Bucket; 3] {
+        [
+            Bucket::verify(2, 3, Variant::VerifyGreedy),
+            Bucket::draft(2, 8),
+            Bucket::decode(1, Variant::DecodeGreedy),
+        ]
+    }
+
+    #[test]
+    fn the_built_in_runner_replays_a_speculating_step_and_then_its_drafter_s_shape() {
+        let buckets = buckets();
+        let mut policy = Policy::new(None, buckets.iter()).unwrap();
+        assert!(buckets.iter().all(|bucket| policy.captures(bucket)));
+
+        let requests = [proto::request::RequestId(1), proto::request::RequestId(2)];
+        let decisions = policy.run("verify", 8, &requests, 7).unwrap();
+
+        let shape = |function: &'static str| Shape {
+            function: function.into(),
+            tokens: 8,
+            requests: 2,
+            micros: 0,
+        };
+        assert_eq!(
+            decisions.of("verify", 7).unwrap(),
+            Decision::Replay(shape("verify"))
+        );
+        assert_eq!(
+            decisions.of(DRAFT, 7).unwrap(),
+            Decision::Replay(shape(DRAFT))
+        );
+    }
+
+    #[test]
+    fn a_deployment_that_prepares_no_drafter_s_shape_computes_each_step_once() {
+        let buckets = [Bucket::decode(1, Variant::DecodeGreedy)];
+        let mut policy = Policy::new(None, buckets.iter()).unwrap();
+
+        let decisions = policy
+            .run("decode", 1, &[proto::request::RequestId(1)], 3)
+            .unwrap();
+
+        assert!(matches!(decisions.of("decode", 3), Ok(Decision::Replay(_))));
+        assert!(decisions.of(DRAFT, 3).is_err());
+    }
+
+    #[test]
+    fn the_runner_serves_the_shapes_its_warm_up_returned() {
+        let buckets = buckets();
+        let policy = Policy::new(None, buckets.iter()).unwrap();
+
+        assert!(buckets.iter().all(|bucket| policy.serves(&bucket.shape())));
+    }
 }

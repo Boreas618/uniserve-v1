@@ -21,7 +21,11 @@
 //! again from one half.
 //!
 //! Every decoding request's certain token is taken first, then the drafts, in arrival order, in
-//! what the budget leaves; prompts compute after them, the running ones first, then the waiting
+//! what the budget leaves. Once the base measured the step time of the verification shapes
+//! (`budget.buckets`), the step verifies only as many drafts as pay for their time: of the
+//! measured shapes that hold the step's certain tokens, the one whose expected committed tokens
+//! (the certain tokens and the survival probabilities of the most likely drafts it holds) per
+//! microsecond is highest bounds the drafts, the most likely kept. Prompts compute after them, the running ones first, then the waiting
 //! ones in arrival order, each at most `chunked_prefill_size` tokens, admitted to the group with
 //! the most free positions while it holds the whole prompt.
 //!
@@ -88,15 +92,17 @@ impl Speculation {
         }
     }
 
-    /// The drafts worth verifying of `request`, at most `available`.
-    fn drafts(&self, request: &Request, available: u32) -> u32 {
+    /// The survival probability of each draft worth verifying of `request`, at most
+    /// `available`, in draft order: each below the one before it.
+    fn drafts(&self, request: &Request, available: u32) -> Vec<f64> {
         let survival = request.output("survival");
         if !survival.is_empty() {
             return survival
                 .iter()
                 .take(available as usize)
-                .take_while(|&&probability| f64::from(probability) >= self.keep)
-                .count() as u32;
+                .map(|&probability| f64::from(probability))
+                .take_while(|&probability| probability >= self.keep)
+                .collect();
         }
 
         let rate = self
@@ -109,8 +115,34 @@ impl Speculation {
 
         // The first draft is verified even below `keep`: one token more costs a decode step,
         // bound by memory, almost nothing, and it keeps the acceptance measured.
-        worth.max(1).min(available)
+        (1..=worth.max(1).min(available))
+            .map(|draft| rate.powi(draft as i32))
+            .collect()
     }
+}
+
+/// The most drafts a step of `certain` verified requests pays for, given each draft's survival
+/// probability: over the verification shapes of `budget` whose step time the base measured and
+/// that hold the certain tokens, the drafts of the shape with the most expected committed tokens
+/// per microsecond, the most likely drafts first. `None` while no such shape is measured.
+fn paid(budget: &Budget, certain: u32, survivals: &[f64]) -> Option<u32> {
+    let mut likely = survivals.to_vec();
+    likely.sort_by(|one, other| other.total_cmp(one));
+
+    // The expected committed tokens of a step that verifies the `drafts` most likely drafts.
+    let expected = |drafts: usize| f64::from(certain) + likely[..drafts].iter().sum::<f64>();
+
+    budget
+        .buckets
+        .iter()
+        .filter(|bucket| bucket.function == "verify" && bucket.micros > 0)
+        .filter(|bucket| bucket.tokens >= certain && bucket.requests >= certain)
+        .map(|bucket| {
+            let drafts = ((bucket.tokens - certain) as usize).min(likely.len());
+            (drafts, expected(drafts) / bucket.micros as f64)
+        })
+        .max_by(|one, other| one.1.total_cmp(&other.1))
+        .map(|(drafts, _)| drafts as u32)
 }
 
 impl Schedule for Speculation {
@@ -148,8 +180,42 @@ impl Schedule for Speculation {
             tokens -= 1;
             requests -= 1;
         }
-        for (request, work) in &mut granted {
-            let drafts = self.drafts(request, request.pending() - 1).min(tokens);
+        let survivals: Vec<Vec<f64>> = granted
+            .iter()
+            .map(|(request, _)| self.drafts(request, request.pending() - 1))
+            .collect();
+        let mut counts: Vec<u32> = survivals.iter().map(|drafts| drafts.len() as u32).collect();
+
+        // Of the drafts worth verifying, those the measured step time pays for: the most likely,
+        // in arrival order between drafts as likely, so each request keeps its first ones, as a
+        // request's drafts survive less one by one.
+        let every: Vec<f64> = survivals.iter().flatten().copied().collect();
+        if let Some(paid) = paid(budget, granted.len() as u32, &every) {
+            let mut likely: Vec<(f64, usize, usize)> = survivals
+                .iter()
+                .enumerate()
+                .flat_map(|(index, drafts)| {
+                    drafts
+                        .iter()
+                        .enumerate()
+                        .map(move |(draft, &probability)| (probability, index, draft))
+                })
+                .collect();
+            likely.sort_by(|one, other| {
+                other
+                    .0
+                    .total_cmp(&one.0)
+                    .then((one.1, one.2).cmp(&(other.1, other.2)))
+            });
+
+            counts.iter_mut().for_each(|count| *count = 0);
+            for (_, index, _) in likely.into_iter().take(paid as usize) {
+                counts[index] += 1;
+            }
+        }
+
+        for ((_, work), &count) in granted.iter_mut().zip(&counts) {
+            let drafts = count.min(tokens);
             *work += drafts;
             tokens -= drafts;
         }
@@ -233,7 +299,7 @@ pub fn register(keep: f64) {
 
 #[cfg(test)]
 mod tests {
-    use uniserve::schedule::BlockId;
+    use uniserve::schedule::{BlockId, Bucket};
     use uniserve::time::Instant;
     use uniserve_testing::{Base, Record, budget, victims, work};
 
@@ -317,6 +383,48 @@ mod tests {
         }
 
         assert!(drafts(&batches, 1) >= 4, "{:?}", work(&batches));
+    }
+
+    /// Once the verification shapes' step times are measured, a step verifies the drafts its
+    /// time pays for: here a shape of 4 tokens takes 100 µs and one of 16 tokens 400 µs, so two
+    /// requests' certain tokens and their two likeliest drafts, both request 1's (expected 3.7
+    /// tokens, 0.037 a microsecond), are worth more than all six drafts (expected 6.0, 0.015).
+    #[test]
+    fn the_measured_step_time_bounds_the_drafts_verified() {
+        let mut base = Base::default();
+        let survival = |values: &[f32]| vec![("survival".to_owned(), values.to_vec())];
+        base.record(
+            1,
+            Record {
+                outputs: survival(&[0.9, 0.8, 0.6, 0.5]),
+                ..decoding(1, 4, 4)
+            },
+        );
+        base.record(
+            2,
+            Record {
+                outputs: survival(&[0.7, 0.5]),
+                ..decoding(2, 4, 4)
+            },
+        );
+        let queue = base.queue(&[4096]);
+        let verify = |tokens, micros| Bucket {
+            function: "verify".into(),
+            tokens,
+            requests: tokens,
+            micros,
+        };
+        let measured = Budget {
+            buckets: vec![verify(4, 100), verify(16, 400)],
+            ..budget(8192, 256)
+        };
+
+        let mut schedule = Speculation::new(0.5);
+        let unmeasured = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        let bounded = base.run(|| schedule.pick(&queue, &measured));
+
+        assert_eq!(work(&unmeasured), [(0, 1, 5), (0, 2, 3)]);
+        assert_eq!(work(&bounded), [(0, 1, 3), (0, 2, 1)]);
     }
 
     /// The drafts request `id` was granted in `batches`.

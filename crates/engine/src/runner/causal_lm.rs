@@ -182,7 +182,7 @@ pub(crate) mod wiring;
 #[cfg(test)]
 mod tests;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -336,6 +336,10 @@ pub struct CausalLmRunner {
     /// Whether the runner decided to execute the step [`CausalLmRunner::choose`] chose last
     /// rather than replay its graph.
     eager: Cell<bool>,
+    /// What the runner decided for the drafter's forward behind the step
+    /// [`CausalLmRunner::choose`] chose last, for a runner that speculates; `None` for a member
+    /// of an expert union, whose drafter replays the graph behind the class the members agree.
+    drafting: RefCell<Option<Decision>>,
     /// This rank's member of the expert union, for a model whose experts are split across
     /// ranks.
     union: Option<Member>,
@@ -694,6 +698,7 @@ impl CausalLmRunner {
             buckets,
             policy: Arc::new(Mutex::new(policy)),
             eager: Cell::new(false),
+            drafting: RefCell::new(None),
             speculation,
             draft_cache: None,
             model,
@@ -1353,6 +1358,7 @@ impl CausalLmRunner {
             buckets,
             policy,
             eager: Cell::new(false),
+            drafting: RefCell::new(None),
             union: None,
             regions: self.regions.clone(),
             speculation,
@@ -1498,14 +1504,22 @@ impl CausalLmRunner {
         // now at the smallest prepared shape that holds it. A member of an expert union replays
         // the capacity class its members agree, which is the base's.
         self.eager.set(false);
+        self.drafting.replace(None);
         if self.union.is_none()
             && let Some(function) = policy::function(shape.variant)
         {
             let tokens = columns.tokens() as u32;
-            let decision =
-                lock(&self.policy).run(function, tokens, &batch.requests, batch.id.0 as u32)?;
+            let id = batch.id.0 as u32;
+            let decisions = lock(&self.policy).run(function, tokens, &batch.requests, id)?;
 
-            return match decision {
+            // A speculating step computes the drafter's forward after its own, which the runner
+            // decides as it decides the step's.
+            if self.speculation.is_some() {
+                self.drafting
+                    .replace(Some(decisions.of(policy::DRAFT, id)?));
+            }
+
+            return match decisions.of(function, id)? {
                 Decision::Replay(graph) => {
                     let replays = |bucket: &Bucket| {
                         bucket.holds(&shape)
@@ -1811,16 +1825,20 @@ impl CausalLmRunner {
         // slots its tokens write and the padding of the columns.
         let base = self.choose(batch)?;
 
-        // A runner that speculates issues the drafter's graph behind the batch's own.
+        // A runner that speculates computes the drafter's forward behind the batch's own, by its
+        // graph or now, as the deployment's runner decided. The drafter's forward reads the
+        // columns of the batch's bucket, so its graph is the one of the bucket's rows and tokens
+        // whichever drafter's graph the runner named.
         let drafter = match &self.speculation {
             Some(_) => {
                 let drafter = Bucket::draft(base.rows, base.tokens);
-                if self.graphs.select(|held| *held == drafter).is_none() {
+                let eager = matches!(self.drafting.take(), Some(Decision::Execute));
+                if !eager && self.graphs.select(|held| *held == drafter).is_none() {
                     return Err(Error::State(
                         "the drafter's bucket behind the batch's is not captured",
                     ));
                 }
-                Some(drafter)
+                Some((drafter, eager))
             }
             None => None,
         };
@@ -1878,7 +1896,11 @@ impl CausalLmRunner {
         // The drafter's columns lie in the block the batch's graph was issued with, and its
         // graph reads what that graph kept: the stream's order is their synchronization.
         let proposals = match &drafter {
-            Some(drafter) => {
+            Some((drafter, true)) => {
+                self.write_inputs(drafter)?;
+                self.graphs.eager(&*self, drafter)?
+            }
+            Some((drafter, false)) => {
                 self.write_inputs(drafter)?;
                 self.graphs.replay(drafter)?
             }
@@ -2496,6 +2518,10 @@ impl Forward for CausalLmRunner {
 }
 
 impl Runner for CausalLmRunner {
+    fn serves(&self, shape: &BatchShape) -> bool {
+        lock(&self.policy).serves(shape)
+    }
+
     fn phases(&self) -> &[Phase] {
         &self.config.phases
     }

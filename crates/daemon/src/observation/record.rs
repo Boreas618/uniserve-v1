@@ -299,6 +299,10 @@ impl Recorder {
                 stats.given_up_draft_blocks as f64,
             ),
             (
+                "uniserve_schedule_refusals_total",
+                stats.schedule_refusals as f64,
+            ),
+            (
                 "uniserve_batch_exec_seconds_total",
                 seconds(stats.worker_exec_us),
             ),

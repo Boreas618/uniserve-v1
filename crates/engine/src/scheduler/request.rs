@@ -189,7 +189,29 @@ pub(crate) struct Blocks {
     pub asked: u32,
 }
 
+/// How far a request has come, as what its model's `next` reads of it changes: the tokens
+/// computed or scheduled, those its prefix hit holds, those it generated, and whether it waits
+/// for admission. A request asked at one is asked again at any other: after a step it
+/// computed, a hit, or a preemption that sent it back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Progress {
+    computed: u32,
+    cached: u32,
+    generated: u32,
+    queued: bool,
+}
+
 impl Request {
+    /// How far the request has come in its computation ([`Progress`]).
+    pub(crate) fn computed(&self) -> Progress {
+        Progress {
+            computed: self.num_computed_tokens,
+            cached: self.num_cached_tokens,
+            generated: self.generated(),
+            queued: self.queued,
+        }
+    }
+
     /// The group the owner `owner` of this request is attached to, and its slot row there.
     pub(crate) fn attachment(&self, owner: OwnerId) -> Option<(GroupId, u32)> {
         self.attachments

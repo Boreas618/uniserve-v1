@@ -3783,6 +3783,30 @@ fn stated_group<'a>(rank: &LoadedRank, layout: &'a Open) -> Result<&'a Group> {
 }
 
 /// The session's number of `rank`'s worker group.
+/// Restricts each group's buckets in `capacities` to the shapes its ranks' runners serve, the
+/// shapes the deployment's runner returned from its warm-up (`uniserve::runner::Runner::warm_up`):
+/// a batch is formed against those alone, and a schedule reads them in its budget. `workers` are
+/// the workers of `ranks`, in their order, warmed up.
+///
+/// # Errors
+///
+/// A rank whose group the session does not state, or a worker whose queue closed.
+pub(crate) fn served(
+    capacities: &mut [(GroupId, Capacity)],
+    (ranks, workers): (&[LoadedRank], &[Arc<Worker>]),
+    layout: &Open,
+) -> Result<()> {
+    for (rank, worker) in ranks.iter().zip(workers) {
+        let id = session_group(rank, layout)?;
+        let Some((_, capacity)) = capacities.iter_mut().find(|(group, _)| *group == id) else {
+            continue;
+        };
+
+        capacity.buckets = worker.served(std::mem::take(&mut capacity.buckets))?;
+    }
+    Ok(())
+}
+
 fn session_group(rank: &LoadedRank, layout: &Open) -> Result<GroupId> {
     let config = &rank.model_runner.engine_config().parallel;
     let (numbers, _) = group_numbers(&config.worker_groups, config.data_parallel_size.get())?;

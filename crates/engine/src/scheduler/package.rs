@@ -21,17 +21,20 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use proto::request::RequestId;
 use registry::{Binding, Module, Registry};
 use service::lock;
+use uniserve::model::Call;
 use uniserve::options::Options;
 use uniserve::request::{Request as View, RequestId as ViewId};
 use uniserve::schedule::{Batch, Block, BlockId, Bucket, Budget, Group, Queue, Shortage, Victim};
 use uniserve::time::Instant as Moment;
 
 use crate::batch::Phase;
+use crate::package::{Next, Waiting};
 
 use super::{Request, RequestStatus, Scheduler, monotonic_nanos};
 
@@ -55,6 +58,9 @@ pub enum Fault {
     Package(registry::Error),
     /// The schedule returned a value the interface does not allow (`specs/design.md` §4.4).
     Illegal(String),
+    /// The model of the module did not open on the scheduler's thread, or its `next` failed or
+    /// trapped.
+    Model(String),
 }
 
 impl fmt::Display for Fault {
@@ -62,6 +68,7 @@ impl fmt::Display for Fault {
         match self {
             Self::Package(error) => error.fmt(formatter),
             Self::Illegal(reason) => write!(formatter, "the schedule returned {reason}"),
+            Self::Model(error) => write!(formatter, "the model's `next`: {error}"),
         }
     }
 }
@@ -133,10 +140,12 @@ impl registry::Host for Records {
     }
 }
 
-/// One registry and the module it was made from, which a recovery makes again.
+/// One registry and the module it was made from, which a recovery makes again, with the model
+/// the module serves as the scheduler's thread asks it what a request computes next.
 struct Served {
     registry: Registry<Records>,
     module: Option<Module>,
+    model: Option<Next>,
 }
 
 /// The schedule a scheduler serves, and the one a switch replaced until its commit.
@@ -146,6 +155,9 @@ pub(crate) struct Schedule {
     records: Records,
     /// The fuel of each call into the deployment's module.
     fuel: u64,
+    /// The checkpoint whose model each registry opens to ask `next` of; `None` for a scheduler
+    /// that asks no model.
+    checkpoint: Option<PathBuf>,
     /// Whether the serving registry was made by [`Schedule::recover`] and has not completed a
     /// `pick` since: a fault of it then ends the scheduler.
     recovering: bool,
@@ -165,12 +177,13 @@ impl Schedule {
     /// The module's `main` fails or registers what does not link.
     pub(crate) fn new(module: Option<Module>, fuel: u64) -> Result<Self, Fault> {
         let records = Records::default();
-        let served = served(module, &records, fuel)?;
+        let served = served(module, &records, fuel, None)?;
 
         Ok(Self {
             binding: Binding::new(served),
             records,
             fuel,
+            checkpoint: None,
             recovering: false,
             restored: false,
             calls: 0,
@@ -184,7 +197,7 @@ impl Schedule {
     ///
     /// The new registry's fault; the serving schedule is then untouched.
     pub(crate) fn switch(&mut self, module: Option<Module>) -> Result<(), Fault> {
-        let next = served(module, &self.records, self.fuel)?;
+        let next = served(module, &self.records, self.fuel, self.checkpoint.as_deref())?;
         self.binding.prepare(next);
         self.binding.switch();
         self.recovering = false;
@@ -219,6 +232,11 @@ impl Schedule {
         self.restored = false;
     }
 
+    /// Whether the serving schedule stands a trial: a switch kept the one it replaced.
+    pub(crate) fn on_trial(&self) -> bool {
+        self.binding.on_trial()
+    }
+
     /// Whether a fault of the serving schedule can be recovered from: unless it was made by a
     /// recovery and has not completed a `pick` since.
     pub(crate) fn recoverable(&self) -> bool {
@@ -236,12 +254,38 @@ impl Schedule {
             Some(_) => self.restored = true,
             None => {
                 let module = self.binding.serving().module.clone();
-                let fresh = served(module, &self.records, self.fuel)?;
+                let fresh = served(module, &self.records, self.fuel, self.checkpoint.as_deref())?;
                 *self.binding.serving_mut() = fresh;
             }
         }
         self.recovering = true;
         Ok(())
+    }
+
+    /// Asks every registry from here on what a request computes next of the model the
+    /// checkpoint at `checkpoint` is opened as: the serving one now, and each a switch or a
+    /// recovery makes.
+    ///
+    /// # Errors
+    ///
+    /// The model does not open; the serving registry then asks none.
+    pub(crate) fn ask_model(&mut self, checkpoint: PathBuf) -> Result<(), Fault> {
+        let module = self.binding.serving().module.clone();
+        let model = opened(module.as_ref(), &checkpoint)?;
+        self.binding.serving_mut().model = model;
+        self.checkpoint = Some(checkpoint);
+        Ok(())
+    }
+
+    /// What the serving module's model says a request computes next (`Model::next`); `None`
+    /// when the scheduler asks no model.
+    fn next(&mut self, waiting: Waiting) -> Option<Result<Option<Call>, Fault>> {
+        let model = self.binding.serving_mut().model.as_mut()?;
+        Some(
+            model
+                .next(waiting)
+                .map_err(|error| Fault::Model(error.to_string())),
+        )
     }
 
     /// `pick` of the serving schedule on `queue` and `budget`, its fields responded from
@@ -289,9 +333,20 @@ impl Schedule {
     }
 }
 
+/// The model of `module` for the checkpoint at `checkpoint` as [`Next`] opens it, or the
+/// built-in package's; `None` when neither registers one.
+fn opened(module: Option<&Module>, checkpoint: &Path) -> Result<Option<Next>, Fault> {
+    Next::open(module, checkpoint).map_err(|error| Fault::Model(error.to_string()))
+}
+
 /// The registry of the built-in package `arrival` and `module`, each side responded from
-/// `records`.
-fn served(module: Option<Module>, records: &Records, fuel: u64) -> Result<Served, Fault> {
+/// `records`, and the model of `module` for the checkpoint at `checkpoint` when one is named.
+fn served(
+    module: Option<Module>,
+    records: &Records,
+    fuel: u64,
+    checkpoint: Option<&Path>,
+) -> Result<Served, Fault> {
     let budget = registry::Budget {
         fuel,
         memory: MEMORY,
@@ -303,8 +358,16 @@ fn served(module: Option<Module>, records: &Records, fuel: u64) -> Result<Served
         budget,
     )
     .map_err(Fault::Package)?;
+    let model = match checkpoint {
+        Some(checkpoint) => opened(module.as_ref(), checkpoint)?,
+        None => None,
+    };
 
-    Ok(Served { registry, module })
+    Ok(Served {
+        registry,
+        module,
+        model,
+    })
 }
 
 /// One piece of a step's work as the scheduler applies it: the request, the group by its index
@@ -494,8 +557,13 @@ impl Scheduler {
         }
     }
 
-    /// The fields of `request` a schedule reads.
+    /// The fields of `request` a schedule reads: its `pending()` the tokens the base can compute
+    /// of it this step, within those the model's `next` said wait.
     fn fields(&self, request: &Request) -> Fields {
+        let pending = match self.next.get(&request.id) {
+            Some((_, Some(call))) => self.pending(request).min(call.tokens()),
+            _ => self.pending(request),
+        };
         Fields {
             priority: request.input.priority(),
             arrived_at: monotonic_nanos(request.arrival),
@@ -505,7 +573,7 @@ impl Scheduler {
             } else {
                 request.generated()
             },
-            pending: self.pending(request),
+            pending,
         }
     }
 
@@ -596,18 +664,100 @@ impl Scheduler {
         (Queue::new(views, queued, groups, now), stated, inputs)
     }
 
-    /// The step's budget: its tokens and calls, and the captured graph sizes as buckets whose
-    /// step time is not measured.
+    /// The shapes the groups a schedule sees serve, as the runners' warm-up returned them
+    /// (`Capacity::buckets`), each once, smallest first; their step times unmeasured.
+    fn served_shapes(&self) -> Vec<Bucket> {
+        let mut shapes: Vec<Bucket> = Vec::new();
+        for index in self.scheduled_groups() {
+            for shape in &self.groups[index].capacity.buckets {
+                let Some(shape) = crate::runner::policy::batch_shape(shape) else {
+                    continue;
+                };
+                if !shapes
+                    .iter()
+                    .any(|known| crate::runner::policy::same(known, &shape))
+                {
+                    shapes.push(shape);
+                }
+            }
+        }
+
+        shapes.sort_by(|one, other| {
+            (one.function.as_ref(), one.tokens, one.requests).cmp(&(
+                other.function.as_ref(),
+                other.tokens,
+                other.requests,
+            ))
+        });
+        shapes
+    }
+
+    /// Takes in the device time of `batch`, which `output` measured, as the step time of the
+    /// smallest shape its groups' runners serve that holds it: the shape its step ran at. The
+    /// step time of a shape is smoothed over its batches, a quarter of the weight to each new
+    /// one, so one slow batch moves it little. A batch of no runner function (a media call, a
+    /// refill, an expert join) or one that measured nothing is not taken in.
+    pub(super) fn measure_step(
+        &mut self,
+        batch: &crate::batch::Batch,
+        output: &crate::batch::BatchOutput,
+    ) {
+        let function = match batch.phase {
+            Phase::Prefill => "prefill",
+            Phase::Decode => "decode",
+            Phase::Verify => "verify",
+            _ => return,
+        };
+        let measured = output.timing.device_us;
+        if measured == 0 || output.calls.is_empty() {
+            return;
+        }
+
+        let call = uniserve::model::Call::new(function, batch.columns.tokens() as u32);
+        let requests = u32::try_from(batch.requests.len()).unwrap_or(u32::MAX);
+        let Some(shape) = Bucket::fit(&self.served_shapes(), &call, requests) else {
+            return;
+        };
+
+        let key = (shape.function.into_owned(), shape.tokens, shape.requests);
+        if !self.step_times.contains_key(&key) {
+            tracing::info!(
+                function = %key.0,
+                tokens = key.1,
+                requests = key.2,
+                micros = measured,
+                "a served shape's step time is measured"
+            );
+        }
+        let time = self.step_times.entry(key).or_insert(measured);
+        *time = (*time * 3 + measured) / 4;
+    }
+
+    /// Asks the model of the checkpoint at `checkpoint` what each request computes next, from the
+    /// next step on: the model the deployment's module registers for the checkpoint's
+    /// architecture, or the built-in package's, which switches with the schedule's module.
+    ///
+    /// # Errors
+    ///
+    /// The model does not open on the scheduler's thread.
+    pub fn serve_model(&mut self, checkpoint: &Path) -> Result<(), super::Error> {
+        self.schedule
+            .ask_model(checkpoint.to_path_buf())
+            .map_err(super::Error::Schedule)
+    }
+
+    /// The step's budget: its tokens and calls, and the shapes the groups' runners serve, each
+    /// with the step time measured at it (zero for a shape no batch ran at yet).
     pub(super) fn step_budget(&self) -> Budget {
         let buckets = self
-            .config
-            .graph_tiers
-            .iter()
-            .map(|&tokens| Bucket {
-                function: "forward".into(),
-                tokens,
-                requests: tokens,
-                micros: 0,
+            .served_shapes()
+            .into_iter()
+            .map(|shape| {
+                let key = (shape.function.to_string(), shape.tokens, shape.requests);
+                Bucket {
+                    micros: self.step_times.get(&key).copied().unwrap_or(0),
+                    ..shape
+                }
             })
             .collect();
         Budget {
@@ -636,12 +786,92 @@ impl Scheduler {
         }
     }
 
+    /// Asks the model the scheduler serves what each request computes next, of every request that
+    /// arrived or computed a step since it was last asked (`specs/design.md` §4.3 step 2): a
+    /// request's `pending()` is what `next` says waits, within what the base can compute of it
+    /// this step, and a request `next` ends is finished as stopped. A scheduler that asks no model
+    /// leaves its requests unasked.
+    ///
+    /// # Errors
+    ///
+    /// The model's fault, which faults the serving schedule's registry.
+    pub(super) fn ask_next(&mut self) -> Result<(), Fault> {
+        let requests = &self.requests;
+        self.next.retain(|id, _| requests.contains_key(id));
+
+        let unasked: Vec<RequestId> = self
+            .running
+            .iter()
+            .chain(self.waiting.iter())
+            .copied()
+            .filter(|id| {
+                self.requests.get(id).is_some_and(|request| {
+                    !request.is_video()
+                        && request.status != RequestStatus::Finished
+                        && self
+                            .next
+                            .get(id)
+                            .is_none_or(|(asked, _)| *asked != request.computed())
+                })
+            })
+            .collect();
+
+        let mut ended = Vec::new();
+        for id in unasked {
+            let Some(request) = self.requests.get(&id) else {
+                continue;
+            };
+            let computed = request.computed();
+            let waiting = Waiting {
+                prompt: request.num_prompt_tokens,
+                generated: if request.queued {
+                    0
+                } else {
+                    request.generated()
+                },
+                uncomputed: self.uncomputed(request),
+                extra: HashMap::new(),
+            };
+            let Some(next) = self.schedule.next(waiting) else {
+                return Ok(());
+            };
+            let next = next?;
+
+            if next.is_none() {
+                ended.push(id);
+            }
+            self.next.insert(id, (computed, next));
+        }
+
+        for id in ended {
+            let terminal = self.finished(id, proto::request::FinishReason::Stop, None);
+            self.finish(id, terminal);
+        }
+        Ok(())
+    }
+
+    /// The tokens of `request` the base has not computed: the rest of its prompt, or the token it
+    /// sampled last with the drafts that follow it.
+    fn uncomputed(&self, request: &Request) -> u32 {
+        let prompt_left = request
+            .num_prompt_tokens
+            .saturating_sub(request.num_computed_tokens.max(request.num_cached_tokens));
+        if prompt_left > 0 {
+            return prompt_left;
+        }
+
+        let group = request.placement[Phase::Verify.index()].and_then(|id| self.group(id));
+        let eos = group.map_or(&[][..], |group| &group.capacity.eos_token_ids[..]);
+        1 + request.drafts(eos)
+    }
+
     /// The step's work: the schedule's `pick` on the step's queue, checked.
     ///
     /// # Errors
     ///
     /// The schedule's fault.
     pub(super) fn pick(&mut self) -> Result<Vec<Work>, Fault> {
+        self.ask_next()?;
         let (queue, stated, inputs) = self.queue();
         let budget = self.step_budget();
         let batches = self.schedule.pick(inputs, &queue, &budget)?;
@@ -679,8 +909,18 @@ impl Scheduler {
     /// or with none kept a fresh instance of the serving one, and the engine is told; a fault of
     /// a fresh instance before it completed a `pick`, or one whose recovery faults, fails the
     /// scheduler.
+    ///
+    /// A value the interface refused is counted (`SchedulerStats::schedule_refusals`) and leaves
+    /// the instance whole: the step formed nothing of it, and outside a trial the serving schedule
+    /// is asked again at the next step; on trial the schedule it replaced serves again.
     pub(super) fn schedule_failed(&mut self, fault: Fault) {
         tracing::warn!(scheduler = self.index, %fault, "the schedule faulted");
+        if matches!(fault, Fault::Illegal(_)) {
+            self.stats.schedule_refusals = self.stats.schedule_refusals.saturating_add(1);
+            if !self.schedule.on_trial() {
+                return;
+            }
+        }
         if self.schedule.recoverable() && self.schedule.recover().is_ok() {
             return self.emit(super::Output::ScheduleRolledBack(fault.to_string()));
         }
