@@ -1,12 +1,6 @@
-//! What causal language model families of the transformers layout share: how a checkpoint opens
-//! and loads, how its routed experts are named and laid out, and the configuration of the
-//! sparse mixture-of-experts block their decoder layers hold.
-//!
-//! A family implements [`CausalLmConfig`] on its configuration, the one value its loading
-//! boundary normalizes a checkpoint into, and registers [`CausalLmFamily`] of it: the family
-//! value implements [`TextFamily`] and the opened checkpoint [`TextCheckpoint`] once, here,
-//! from what the configuration states. The mathematics stays the family's own: its module tree,
-//! its forward and the model its [`CausalLmConfig::build`] returns.
+//! What models of the transformers layout share of their routed experts: how they are named
+//! and laid out, and the configuration of the sparse mixture-of-experts block their decoder
+//! layers hold.
 //!
 //! ## The routed experts
 //!
@@ -17,163 +11,11 @@
 //! layer's slots follow the order the deployment states for it, the checkpoint's own where it
 //! states none.
 
-use std::collections::BTreeMap;
-use std::marker::PhantomData;
-use std::sync::Arc;
-
-use proto::config::Quantization;
-
-use crate::error::{ModelId, Result};
-use crate::family::{ExpertOrder, TextCheckpoint, TextFamily, TextModel, TextPlacement};
+use crate::error::Result;
+use crate::family::{ExpertOrder, TextPlacement};
 use crate::functional::Activation;
 use crate::modules::{ExpertLayout, MoE, MoEConfig};
-use crate::quantization::Declaration;
-use crate::{Checkpoint, ExpertExchange, VarBuilder, WeightLoader};
-
-/// A causal language model checkpoint's configuration, as its family reads it once at the
-/// loading boundary: what the shared scaffolding ([`CausalLmFamily`]) asks of a checkpoint.
-///
-/// The required methods state the checkpoint's facts and build the family's model; the provided
-/// ones are the behaviour every such family shares, implemented once over those facts.
-pub trait CausalLmConfig: Send + Sync + Sized + 'static {
-    /// The family's id, which its refusals name ([`ModelId`]).
-    const ID: ModelId;
-
-    /// Reads and normalizes `checkpoint`'s configuration: its `config.json` and the
-    /// quantization its export declares.
-    ///
-    /// # Errors
-    ///
-    /// When the configuration cannot be read or states a model the family cannot build.
-    fn open(checkpoint: &Checkpoint) -> Result<Self>;
-
-    /// What the checkpoint's export declares about its weights' representation, which every
-    /// later weight is read as.
-    fn quantization(&self) -> &Declaration;
-
-    /// The decoder layers the checkpoint holds.
-    fn layers(&self) -> u32;
-
-    /// The routed experts of the decoder stack, `None` for a dense stack.
-    fn experts(&self) -> Option<&MoeConfig>;
-
-    /// Whether the checkpoint carries a drafter for speculative decoding (multi-token
-    /// prediction layers) that a placement may load ([`TextPlacement::drafter`]). A family whose
-    /// checkpoints carry none states none.
-    fn drafter(&self) -> bool {
-        false
-    }
-
-    /// Builds the family's model of this configuration, the configuration of `checkpoint`, its
-    /// modules read under `vb` (the checkpoint's root), at the ranks `placement` states, its
-    /// routed experts in the slots `order` states.
-    ///
-    /// # Errors
-    ///
-    /// When the placement does not divide the model or a weight cannot be loaded.
-    fn build(
-        &self,
-        checkpoint: &Checkpoint,
-        vb: VarBuilder<'_, '_>,
-        placement: &TextPlacement,
-        order: &ExpertOrder,
-    ) -> Result<Arc<dyn TextModel>>;
-
-    /// Whether decoder layer `layer` routes its tokens to experts.
-    fn routes(&self, layer: u32) -> bool {
-        self.experts().is_some_and(|moe| moe.routes(layer))
-    }
-
-    /// The routed expert layers by module path ([`expert_module`]), each with its expert count:
-    /// what an expert redistribution may order. Empty for a dense stack.
-    fn expert_layers(&self) -> BTreeMap<String, u32> {
-        let Some(moe) = self.experts() else {
-            return BTreeMap::new();
-        };
-
-        (0..self.layers())
-            .filter(|layer| moe.routes(*layer))
-            .map(|layer| (expert_module(layer), moe.num_experts))
-            .collect()
-    }
-
-    /// Refuses an expert order that names a module no layer routes through.
-    ///
-    /// # Errors
-    ///
-    /// The family's refusal naming the module.
-    fn check_order(&self, order: &ExpertOrder) -> Result<()> {
-        let routed = self.expert_layers();
-
-        match order.keys().find(|module| !routed.contains_key(*module)) {
-            Some(stray) => Err(Self::ID.config(format!(
-                "{stray} is not a routed expert layer of this model"
-            ))),
-            None => Ok(()),
-        }
-    }
-}
-
-/// The family value of the configuration `C`: how a checkpoint of it opens and loads.
-pub struct CausalLmFamily<C> {
-    config: PhantomData<fn() -> C>,
-}
-
-impl<C> CausalLmFamily<C> {
-    /// The family of `C`.
-    pub const fn new() -> Self {
-        Self {
-            config: PhantomData,
-        }
-    }
-}
-
-impl<C> Default for CausalLmFamily<C> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<C: CausalLmConfig> TextFamily for CausalLmFamily<C> {
-    /// Opens the checkpoint's configuration. The family serves each checkpoint as its export
-    /// declares it, BF16 or quantized, and refuses any other policy.
-    fn open(
-        &self,
-        checkpoint: &Checkpoint,
-        quantization: &Quantization,
-    ) -> Result<Box<dyn TextCheckpoint>> {
-        crate::quantization::own_representation(C::ID.0, quantization)?;
-
-        Ok(Box::new(ConfigCheckpoint(C::open(checkpoint)?)))
-    }
-}
-
-/// A checkpoint opened as the configuration `C` reads it.
-struct ConfigCheckpoint<C>(C);
-
-impl<C: CausalLmConfig> TextCheckpoint for ConfigCheckpoint<C> {
-    fn expert_layers(&self) -> BTreeMap<String, u32> {
-        self.0.expert_layers()
-    }
-
-    fn drafter(&self) -> bool {
-        self.0.drafter()
-    }
-
-    fn load(
-        &self,
-        checkpoint: &Checkpoint,
-        loader: &mut WeightLoader<'_>,
-        placement: &TextPlacement,
-        experts: &ExpertOrder,
-    ) -> Result<Arc<dyn TextModel>> {
-        // Every later weight is read as the export declares it stored.
-        loader.declare(self.0.quantization())?;
-        self.0.check_order(experts)?;
-
-        self.0.build(checkpoint, loader.root(), placement, experts)
-    }
-}
+use crate::ExpertExchange;
 
 /// The path an [`ExpertOrder`] names the routed experts of decoder layer `layer` by.
 pub fn expert_module(layer: u32) -> String {

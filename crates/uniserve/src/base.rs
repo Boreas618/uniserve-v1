@@ -124,7 +124,7 @@ fn outside(function: &str) -> Error {
 /// arguments at `typed`, and a kernel of the base reads the entries.
 #[cfg(not(target_arch = "wasm32"))]
 fn native_call(key: &str, typed: usize, entries: &[u8], count: usize) -> Result<()> {
-    use crate::abi::{ArgKind, unpack};
+    use crate::abi::ArgKind;
     use crate::host::Argument;
 
     let mut arguments = Vec::with_capacity(count);
@@ -145,12 +145,11 @@ fn native_call(key: &str, typed: usize, entries: &[u8], count: usize) -> Result<
                 Argument::Output
             }
             Some(ArgKind::Text) => {
-                let (pointer, len) = unpack(value);
-                // SAFETY: a native text argument is a pointer and a length of a `&str` the call
-                // holds, packed by `entries`; natively it fits the packing only below 4 GiB,
-                // which `entries` checked.
+                let len = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+                // SAFETY: a native text argument is the pointer and the length of a `&str` the
+                // call's arguments borrow for its duration (`entries`).
                 let bytes = unsafe {
-                    std::slice::from_raw_parts(pointer as usize as *const u8, len as usize)
+                    std::slice::from_raw_parts(value as usize as *const u8, len as usize)
                 };
                 Argument::Text(String::from_utf8_lossy(bytes).into_owned())
             }
@@ -529,7 +528,9 @@ pub fn tensor_narrow(tensor: &Tensor, axis: usize, start: usize, len: usize) -> 
 /// The entries of an argument list, as the imports `call` and `launch` read them
 /// ([`crate::abi::ArgEntry`]), and their count.
 pub(crate) fn entries(arguments: &mut [Arg<'_>]) -> (Vec<u8>, usize) {
-    use crate::abi::{ArgKind, pack};
+    use crate::abi::ArgKind;
+    #[cfg(target_arch = "wasm32")]
+    use crate::abi::pack;
 
     let mut bytes = Vec::with_capacity(arguments.len() * crate::abi::ARG_ENTRY);
     for argument in arguments.iter_mut() {
@@ -540,13 +541,24 @@ pub(crate) fn entries(arguments: &mut [Arg<'_>]) -> (Vec<u8>, usize) {
             Arg::Integer(value) => (ArgKind::Integer, *value as u64),
             // The base writes the new tensor's handle into the tensor's one field.
             Arg::Output(tensor) => (ArgKind::Output, (&raw mut tensor.id) as usize as u64),
+            // A module's text is its pointer and length in its 32-bit memory, packed into the
+            // entry's word; a built-in package's pointer takes the whole word, and its length
+            // the entry's second field.
+            #[cfg(target_arch = "wasm32")]
             Arg::Text(text) => (
                 ArgKind::Text,
                 pack(text.as_ptr() as usize as u32, text.len() as u32),
             ),
+            #[cfg(not(target_arch = "wasm32"))]
+            Arg::Text(text) => (ArgKind::Text, text.as_ptr() as usize as u64),
+        };
+        let second: u32 = match argument {
+            #[cfg(not(target_arch = "wasm32"))]
+            Arg::Text(text) => text.len() as u32,
+            _ => 0,
         };
         bytes.extend_from_slice(&(kind as u32).to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&second.to_le_bytes());
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     (bytes, arguments.len())

@@ -1185,7 +1185,10 @@ impl TensorHost {
             return Ok(false);
         };
         let mut loaded = service::lock(&replaced);
-        let instance = &mut loaded.0;
+        // A built-in package's model registers no kernel of a deployment's module.
+        let super::Implementation::Module(instance) = &mut loaded.0 else {
+            return Ok(false);
+        };
         if instance.table().resolve("Kernel", key).is_none() {
             return Ok(false);
         }
@@ -2752,7 +2755,7 @@ fn concatenated(
 /// what the forward shows of the keys and values it writes, its embeddings and its logits.
 pub(crate) struct ShapeHost {
     tensors: Handles<(Vec<usize>, DType)>,
-    checkpoint: nn::Checkpoint,
+    checkpoint: std::sync::Arc<nn::Checkpoint>,
     /// Each attention layer's keys the model's forward writes, `[tokens, kv_heads, head_dim]`
     /// and their element type, by the context's name and the layer's index in it.
     pub(crate) keys: Keys,
@@ -2776,6 +2779,8 @@ pub(crate) struct ShapeHost {
     /// The index keys each appended context's attention layers keep beside their keys and
     /// values, `(width, ratio)`, by the context's name.
     pub(crate) index_keys: BTreeMap<String, (usize, usize)>,
+    /// The routed blocks of the decoder stack by module path, each with its experts.
+    pub(crate) routed_blocks: BTreeMap<String, u32>,
     /// The ids before each entry the forward reads, `(width, fill)`.
     pub(crate) history: Option<(usize, usize)>,
     /// What the forward's routed blocks state of their experts: the router's experts, each
@@ -2799,7 +2804,7 @@ pub(crate) struct ShapeHost {
 
 impl ShapeHost {
     /// The host of a model opened from `checkpoint`.
-    pub(crate) fn new(checkpoint: nn::Checkpoint) -> Self {
+    pub(crate) fn new(checkpoint: std::sync::Arc<nn::Checkpoint>) -> Self {
         Self {
             tensors: Handles::new(),
             checkpoint,
@@ -2812,6 +2817,7 @@ impl ShapeHost {
             states: BTreeMap::new(),
             experts: BTreeSet::new(),
             index_keys: BTreeMap::new(),
+            routed_blocks: BTreeMap::new(),
             history: None,
             routed: None,
             exchanged: Vec::new(),
@@ -3464,9 +3470,23 @@ impl Host for ShapeHost {
                 Ok(vec![self.tensors.adopt(shaped)])
             }
 
-            ("topk_softmax", [Argument::Read(scores), Argument::Integer(top), ..]) => {
+            (
+                "topk_softmax",
+                [
+                    Argument::Read(scores),
+                    Argument::Integer(top),
+                    _,
+                    Argument::Text(block),
+                    ..,
+                ],
+            ) => {
                 let experts = self.shaped(*scores)?.0.get(1).copied().unwrap_or(0);
                 self.experts.insert(experts);
+                // A block of the decoder stack is named by its module path; one outside it
+                // (a drafter's) by none.
+                if !block.is_empty() {
+                    self.routed_blocks.insert(block.clone(), experts as u32);
+                }
                 self.route(Some(experts as u32), Some(*top as u32), None);
                 Ok(Vec::new())
             }

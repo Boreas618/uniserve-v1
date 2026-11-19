@@ -72,6 +72,11 @@ pub struct DeviceMesh {
     pub sequence: Split,
     pub experts: Split,
     pub projection: Projection,
+    /// Whether the rank is a member of an expert union: its routed layers exchange each token's
+    /// routes with the members that hold its experts, as many as the expert axis's parts, beside
+    /// any leading members that hold none (dedicated expert ranks serve the experts of attention
+    /// ranks that hold none).
+    pub exchange: bool,
 }
 
 /// How a member of a sequence split reaches its heads of every row of the sequence around an
@@ -92,6 +97,7 @@ impl DeviceMesh {
         sequence: Split::WHOLE,
         experts: Split::WHOLE,
         projection: Projection::Gather,
+        exchange: false,
     };
 
     /// The split of each routed expert's intermediate width: the tensor axis, or whole when the
@@ -103,10 +109,10 @@ impl DeviceMesh {
         }
     }
 
-    /// Whether the routed experts are split over ranks that each hold a batch of their own, so
-    /// a token's routes are exchanged with the ranks that hold its experts.
+    /// Whether the rank's routed layers exchange each token's routes with the ranks that hold
+    /// its experts: the rank is a member of an expert union ([`DeviceMesh::exchange`]).
     pub fn exchanges_experts(&self) -> bool {
-        self.experts.parts > 1 && self.experts != self.tensor
+        self.exchange
     }
 }
 

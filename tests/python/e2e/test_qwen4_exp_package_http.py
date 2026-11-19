@@ -1,4 +1,4 @@
-"""Qwen3.8 Flash Next served as a package in place of its native family.
+"""Qwen3.8 Flash Next served by a module and by the built-in package.
 
 ``specs/design.md`` §14.2, stage 3.
 
@@ -6,7 +6,7 @@ The NVFP4 export of Qwen3.8 Flash Next (``Qwen4ExpForConditionalGeneration``:
 gated delta networks and indexed attention, routed experts over four
 hyper-connected residual streams, and a PLE layer whose n-gram embedding
 passes through a convolution of taps three tokens apart) serves greedy chat
-requests without speculation on one GPU, first through the native family
+requests without speculation on one GPU, first through the built-in package
 ``models::qwen4_exp`` and then as the model package ``packages/qwen4-exp``
 (a deployment crate that depends on the interface crate and the package, and
 whose ``main`` registers it), with the same options (:func:`options`), so
@@ -16,16 +16,16 @@ keys (one compressed key a group of tokens), and the recurrent state of the
 gated delta layers, the indexer's ring of recent raw keys and the PLE
 layer's convolution window. Each prompt's greedy tokens with the tokens
 ranked beside them, and the response to a prompt whose positions are scored
-(``prompt_logprobs``), are held to the native family's by vLLM's near-tie
+(``prompt_logprobs``), are held to the built-in package's by vLLM's near-tie
 rule and written to the case's directory (``responses.json``,
-``{"native" | "package": {"responses", "scored"}}``).
+``{"built-in" | "package": {"responses", "scored"}}``).
 
 A greedy response that lists the planets names the first of them, and one that
 explains the colour of the sky names its scattering: the recorded responses
 are the model's, not those of a forward that computes something else.
 
 On two GPUs the same comparison runs in each parallel shape of two ranks the
-native family serves the checkpoint in (:data:`SPLITS`): a tensor split, in
+built-in package serves the checkpoint in (:data:`SPLITS`): a tensor split, in
 which each rank holds its share of the vocabulary, of the attention and
 gated delta heads, of the shared expert, of the n-gram table's shards and of
 every expert's intermediate width, and an expert union of two one-rank
@@ -159,12 +159,12 @@ def _text(ranked: Ranked) -> str:
 def _compare(
     deployments: Deployments, repository: Path, served: dict[str, Any]
 ) -> None:
-    """Serves ``served`` through the native family and then through the
+    """Serves ``served`` through the built-in package and then through the
     package, records both responses in the case's directory and holds the
-    package's to the native family's by the near-tie rule.
+    package's to the built-in package's by the near-tie rule.
     """  # noqa: D205
-    with deployments.serve(served, name="native") as server:
-        native, native_scored = responses(server.base_url)
+    with deployments.serve(served, name="built-in") as server:
+        builtin, builtin_scored = responses(server.base_url)
 
     with deployments.serve(
         served,
@@ -178,45 +178,45 @@ def _compare(
     (deployments.directory / "responses.json").write_text(
         json.dumps(
             {
-                "native": {"responses": native, "scored": native_scored},
+                "built-in": {"responses": builtin, "scored": builtin_scored},
                 "package": {"responses": package, "scored": scored},
             },
             default=sorted,
             indent=1,
         )
     )
-    # The native responses are the model's: the planets in order, the sky's
+    # The builtin responses are the model's: the planets in order, the sky's
     # colour by scattering.
-    assert "Mercury" in _text(native[0]), _text(native[0])
-    assert "scatter" in _text(native[1]).lower(), _text(native[1])
+    assert "Mercury" in _text(builtin[0]), _text(builtin[0])
+    assert "scatter" in _text(builtin[1]).lower(), _text(builtin[1])
 
     # Every rank served the package's model, built from the crate, and its
-    # responds and prompt scores are the native family's up to a near tie.
+    # responds and prompt scores are the built-in package's up to a near tie.
     ranks = served.get("tensor_parallel_size", 1) * served.get(
         "data_parallel_size", 1
     )
     assert log.count(SERVED) >= ranks, log.count(SERVED)
     for index, (expected, actual) in enumerate(
-        zip(native, package, strict=True)
+        zip(builtin, package, strict=True)
     ):
         chat.assert_logprobs_close(expected, actual, f"prompt {index}")
     chat.assert_logprobs_close(
-        _prompt_ranked(native_scored), _prompt_ranked(scored), "the prompt"
+        _prompt_ranked(builtin_scored), _prompt_ranked(scored), "the prompt"
     )
     chat.assert_logprobs_close(
-        chat.ranked_tokens(native_scored),
+        chat.ranked_tokens(builtin_scored),
         chat.ranked_tokens(scored),
         "the scored response",
     )
 
 
-def test_the_qwen4_exp_package_responds_as_the_native_family(
+def test_the_qwen4_exp_package_responds_as_the_built_in_package(
     deployments: Deployments, repository: Path
 ):
     _compare(deployments, repository, options())
 
 
-# The parallel shapes of two GPUs the native family serves the checkpoint in,
+# The parallel shapes of two GPUs the built-in package serves the checkpoint in,
 # as deployment options.
 SPLITS = {
     "tensor": {"tensor_parallel_size": 2},
@@ -229,7 +229,7 @@ SPLITS = {
 
 @pytest.mark.gpus(2)
 @pytest.mark.parametrize("split", sorted(SPLITS, reverse=True))
-def test_the_qwen4_exp_package_responds_as_the_native_family_in_a_split(
+def test_the_qwen4_exp_package_responds_as_the_built_in_package_in_a_split(
     deployments: Deployments, repository: Path, split: str
 ):
     _compare(deployments, repository, {**options(), **SPLITS[split]})

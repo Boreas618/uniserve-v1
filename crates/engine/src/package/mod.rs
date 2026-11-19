@@ -1,10 +1,11 @@
-//! A model package served on a rank: the `Model` a deployment's module registers for the
-//! checkpoint's architecture, opened in an instance of the module, as the causal runner's
-//! model (`specs/design.md` §4.2).
+//! A model package served on a rank: the `Model` registered for the checkpoint's architecture,
+//! opened in an instance of the deployment's module or among the base's built-in packages, as
+//! the causal runner's model (`specs/design.md` §3.4, §4.2).
 //!
 //! The base resolves the architecture the checkpoint states (`architectures[0]`) in the
-//! module's registry; a module that registers none leaves the checkpoint to the model families
-//! the engine holds. A registered model is opened twice:
+//! registry of its built-in model packages ([`MODELS`], linked natively) and the deployment's
+//! module, registered after them: the module's model covers a built-in one of the same
+//! architecture ([`Implementation`]). A registered model is opened twice:
 //!
 //! - over extents alone ([`host::ShapeHost`]), whose forward of one token states what the base
 //!   allocates before it computes anything: each attention layer's keys and values, the
@@ -44,7 +45,7 @@ use nn::{
     WeightLoader,
 };
 use processing::ImageProcessor;
-use registry::{Budget, Instance, Module};
+use registry::{Budget, Builtin, Host, Instance, Module, Registry};
 use service::lock;
 use tensor::{DType, Tensor};
 use uniserve::context::Context;
@@ -76,7 +77,7 @@ const GRID: &str = "grid";
 const WHOLE: DeviceMesh = DeviceMesh::WHOLE;
 
 /// A model's instance and the opened model's handle in it, whose calls run one at a time.
-pub(crate) type Loaded = Mutex<(Instance<TensorHost>, u64)>;
+pub(crate) type Loaded = Mutex<(Implementation<TensorHost>, u64)>;
 
 /// States that `prepared`, the model an update prepares, replaces `serving`: each call of a
 /// function the update changed, which a paired forward of `prepared` computes by both sides,
@@ -93,16 +94,93 @@ pub(crate) fn replaces(prepared: &Arc<dyn TextModel>, serving: &Arc<dyn TextMode
     lock(&prepared.instance).0.host_mut().replaced = replaced;
 }
 
-/// The deployment's module `model` was opened in, which the rank's runner is resolved in too
-/// (`crate::runner::policy`); `None` for a model of the engine's own.
+/// The module of the deployment `model` serves in, which the rank's runner is resolved in too
+/// (`crate::runner::policy`); `None` for a deployment of no module.
 pub(crate) fn module_of(model: &Arc<dyn TextModel>) -> Option<Module> {
-    package(&**model).map(|model| model.module.clone())
+    package(&**model).and_then(|model| model.deployment.clone())
 }
 
 /// `model` as the model of a deployment module it is; `None` for a model of the engine's own.
 fn package(model: &dyn TextModel) -> Option<&PackageModel> {
     let model: &dyn std::any::Any = model;
     model.downcast_ref::<PackageModel>()
+}
+
+/// The model packages the base links natively and registers before a deployment's module: the
+/// models of every architecture the base serves of itself (`specs/design.md` §3.4).
+const MODELS: &[Builtin] = &[qwen3::register, qwen36_mtp::register, qwen4_exp::register];
+
+/// Where a model's implementation runs: in an instance of the deployment's module, under its
+/// fuel and isolated from the base by its traps, or natively, a built-in package's, with the
+/// registry's host answering its calls to the base.
+pub(crate) enum Implementation<H: Host> {
+    Module(Instance<H>),
+    Builtin(Registry<H>),
+}
+
+impl<H: Host> Implementation<H> {
+    /// The implementation of `architecture`'s model: the module's when it registers one, the
+    /// built-in packages' otherwise, each over a host `host` makes; `None` when neither
+    /// registers a model for it.
+    ///
+    /// # Errors
+    ///
+    /// A module whose instance fails or whose `main` fails.
+    fn of(
+        module: Option<&Module>,
+        architecture: &str,
+        mut host: impl FnMut() -> H,
+    ) -> nn::Result<Option<Self>> {
+        if let Some(module) = module {
+            let instance = Instance::new(module, host(), Budget::MODEL).map_err(refused)?;
+            if instance.table().resolve(MODEL, architecture).is_some() {
+                return Ok(Some(Self::Module(instance)));
+            }
+        }
+
+        let builtin = Registry::new(MODELS, None, host, Budget::MODEL).map_err(refused)?;
+        Ok(builtin
+            .resolves(MODEL, architecture)
+            .then_some(Self::Builtin(builtin)))
+    }
+
+    /// Method `method` of the model registered at `architecture` on `arguments`.
+    fn call<A: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &mut self,
+        architecture: &str,
+        method: u32,
+        arguments: &A,
+    ) -> registry::Result<R> {
+        match self {
+            Self::Module(instance) => instance.call(MODEL, architecture, method, arguments),
+            Self::Builtin(registry) => registry.call(MODEL, architecture, method, arguments),
+        }
+    }
+
+    /// The host that answers the model's calls to the base.
+    fn host(&self) -> &H {
+        match self {
+            Self::Module(instance) => instance.host(),
+            Self::Builtin(registry) => registry.host(),
+        }
+    }
+
+    /// The host that answers the model's calls to the base.
+    fn host_mut(&mut self) -> &mut H {
+        match self {
+            Self::Module(instance) => instance.host_mut(),
+            Self::Builtin(registry) => registry.host_mut(),
+        }
+    }
+
+    /// The trap that ended the module's instance; never for a built-in package, which runs in
+    /// the base.
+    fn ended(&self) -> Option<&str> {
+        match self {
+            Self::Module(instance) => instance.ended(),
+            Self::Builtin(_) => None,
+        }
+    }
 }
 
 /// The error of a call into the module, as the model library states a refusal.
@@ -197,21 +275,22 @@ pub(crate) fn architecture(checkpoint: &nn::Checkpoint) -> nn::Result<String> {
         })
 }
 
-/// Whether `module` registers a model for `architecture`.
+/// Whether the deployment's `module` or a built-in model package registers a model for
+/// `architecture`.
 ///
 /// # Errors
 ///
 /// A module whose `main` fails.
 pub(crate) fn serves(
-    module: &Module,
+    module: Option<&Module>,
     checkpoint: &nn::Checkpoint,
     architecture: &str,
 ) -> nn::Result<bool> {
     // Registration reads no weight, so the instance's host opens nothing: a pipeline's root,
     // whose components hold the shards, is asked the same way as a transformers checkpoint.
-    let host = TensorHost::new(checkpoint.root().to_path_buf());
-    let instance = Instance::new(module, host, Budget::MODEL).map_err(refused)?;
-    Ok(instance.table().resolve(MODEL, architecture).is_some())
+    let root = checkpoint.root().to_path_buf();
+    let host = || TensorHost::new(root.clone());
+    Ok(Implementation::of(module, architecture, host)?.is_some())
 }
 
 /// The paths `package`'s module registers kernels at (the interface `Kernel`), its `main`
@@ -256,15 +335,17 @@ pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BT
 /// cache than that context, or a context keyed by content of a checkpoint whose family binds no
 /// image processor to it.
 pub(crate) fn load(
-    module: &Module,
+    module: Option<&Module>,
     (architecture, family): (&str, &processing::Family),
     (checkpoint, mesh, order): (&nn::Checkpoint, DeviceMesh, &ExpertOrder),
     loader: &WeightLoader<'_>,
     bracketed: &[String],
 ) -> nn::Result<Arc<dyn TextModel>> {
-    let opened = nn::Checkpoint::open(checkpoint.root())?;
-    let shapes = ShapeHost::new(opened).ordered(order.clone());
-    let mut shapes = Instance::new(module, shapes, Budget::MODEL).map_err(refused)?;
+    // The host over extents reads the checkpoint's headers.
+    let opened = Arc::new(nn::Checkpoint::open(checkpoint.root())?);
+    let shape_host = || ShapeHost::new(Arc::clone(&opened)).ordered(order.clone());
+    let mut shapes = Implementation::of(module, architecture, shape_host)?
+        .ok_or_else(|| refused(format!("no model is registered for {architecture}")))?;
     let contexts = forward_one_token(&mut shapes, architecture, mesh)?;
     let host = shapes.host();
 
@@ -287,6 +368,14 @@ pub(crate) fn load(
     });
     let experts = host.experts.clone();
     let (routed, exchanged) = (host.routed, host.exchanged.clone());
+    let routed_blocks = host.routed_blocks.clone();
+
+    // An expert order names routed blocks of the model alone.
+    if let Some(stray) = order.keys().find(|block| !routed_blocks.contains_key(*block)) {
+        return Err(refused(format!(
+            "{stray} is not a routed expert layer of {architecture}"
+        )));
+    }
 
     // A model that encodes images sizes and lays them out by its family's image processor.
     let encodes = backings
@@ -297,22 +386,30 @@ pub(crate) fn load(
         false => None,
     };
 
-    let served = match bracketed.is_empty() {
-        true => module.clone(),
-        false => module.probed(bracketed).map_err(refused)?,
+    // A model of the module serves in its probed copy when probes attach to its functions; a
+    // built-in package's functions carry no probe points of the deployment's.
+    let served = match (&shapes, module) {
+        (Implementation::Module(_), Some(module)) if !bracketed.is_empty() => {
+            Some(module.probed(bracketed).map_err(refused)?)
+        }
+        (Implementation::Module(_), module) => module.cloned(),
+        (Implementation::Builtin(_), _) => None,
     };
-    let mut instance = Instance::new(
-        &served,
+    let bracketed = match served {
+        Some(_) => bracketed.to_vec(),
+        None => Vec::new(),
+    };
+    let tensor_host = || {
         TensorHost::new(checkpoint.root().to_path_buf())
-            .bracketing(bracketed.to_vec())
-            .placed(mesh, order.clone()),
-        Budget::MODEL,
-    )
-    .map_err(refused)?;
+            .bracketing(bracketed.clone())
+            .placed(mesh, order.clone())
+    };
+    let mut instance = Implementation::of(served.as_ref(), architecture, tensor_host)?
+        .ok_or_else(|| refused(format!("no model is registered for {architecture}")))?;
 
     // SAFETY: the loader outlives the `open` below, after which the lending ends.
     unsafe { instance.host_mut().lend_loader(loader) };
-    let model = instance.call::<_, u64>(MODEL, architecture, OPEN, &(1u32, mesh));
+    let model = instance.call::<_, u64>(architecture, OPEN, &(1u32, mesh));
     // Each routed block's experts are held in the slots its order states, the checkpoint's order
     // when the deployment states none.
     let held = instance.host_mut().hold_experts(&experts);
@@ -351,7 +448,8 @@ pub(crate) fn load(
         instance: Arc::new(Mutex::new((instance, model))),
         retired: Mutex::new(Vec::new()),
         module: served,
-        bracketed: bracketed.to_vec(),
+        deployment: module.cloned(),
+        bracketed,
         root: checkpoint.root().to_path_buf(),
         architecture: architecture.to_owned(),
         mesh,
@@ -362,6 +460,7 @@ pub(crate) fn load(
             ..routed
         }),
         exchanged,
+        routed_blocks,
         hidden: table.get(1).copied().unwrap_or(0) as u32,
         vocabulary: vocabulary as u32,
         dtype,
@@ -377,11 +476,12 @@ pub(crate) fn load(
     }))
 }
 
-/// The rank's place in the mesh a model package is opened at (`Model::open`), from the
-/// placement the native families take: its tensor, pipeline and sequence splits, and its window
-/// of the routed experts, which is the tensor group's own when that group holds whole experts
-/// (`TextPlacement::tensor_experts`) and the expert group's otherwise.
-pub(crate) fn mesh(placement: &TextPlacement) -> DeviceMesh {
+/// The rank's place in the mesh a model package is opened at (`Model::open`), from the rank's
+/// placement: its tensor, pipeline and sequence splits, and its window of the routed experts,
+/// which is the tensor group's own when that group holds whole experts
+/// (`TextPlacement::tensor_experts`) and the expert group's otherwise; `union` states that the
+/// rank is a member of an expert union, whose routed layers exchange their routes.
+pub(crate) fn mesh(placement: &TextPlacement, union: bool) -> DeviceMesh {
     let split = |split: nn::Split| Split {
         parts: split.size(),
         index: split.rank(),
@@ -400,6 +500,7 @@ pub(crate) fn mesh(placement: &TextPlacement) -> DeviceMesh {
             true => tensor,
             false => split(placement.experts),
         },
+        exchange: union,
     }
 }
 
@@ -494,15 +595,15 @@ impl Images {
 /// of one token and its draft of one token: the contexts it declares, as the rank holds them. A model whose forward is every function it computes
 /// writes its own cache in the draft as well, and keeps no drafter's.
 fn forward_one_token(
-    instance: &mut Instance<ShapeHost>,
+    instance: &mut Implementation<ShapeHost>,
     architecture: &str,
     mesh: DeviceMesh,
 ) -> nn::Result<Vec<(String, Context)>> {
     let model: u64 = instance
-        .call(MODEL, architecture, OPEN, &(1u32, mesh))
+        .call(architecture, OPEN, &(1u32, mesh))
         .map_err(refused)?;
     let contexts: Vec<(String, Context)> = instance
-        .call(MODEL, architecture, STATE, &model)
+        .call(architecture, STATE, &model)
         .map_err(refused)?;
 
     for function in ["forward", "draft"] {
@@ -529,7 +630,6 @@ fn forward_one_token(
             })
             .collect();
         let computed: Result<Outputs, _> = instance.call(
-            MODEL,
             architecture,
             FORWARD,
             &(model, function, 0u32, inputs, lent, NO_REQUESTS),
@@ -794,10 +894,14 @@ struct PackageModel {
     instance: Arc<Loaded>,
     /// The instances traps ended, kept for the device tensors their `open` made: the graphs
     /// captured before a trap address them.
-    retired: Mutex<Vec<Instance<TensorHost>>>,
-    /// The deployment's module (its probed copy when probes attach to its functions, which
-    /// `bracketed` names) and the checkpoint's directory, to load the model again from.
-    module: Module,
+    retired: Mutex<Vec<Implementation<TensorHost>>>,
+    /// The deployment's module of a model the module registers (its probed copy when probes
+    /// attach to its functions, which `bracketed` names), `None` for a built-in package's, and
+    /// the checkpoint's directory, to load the model again from.
+    module: Option<Module>,
+    /// The deployment's module, whether or not it registers the model: the module the rank's
+    /// other packages (its runner) resolve in.
+    deployment: Option<Module>,
     bracketed: Vec<String>,
     root: PathBuf,
     architecture: String,
@@ -811,6 +915,8 @@ struct PackageModel {
     /// The routed layers an expert group exchanges, which a step with no tokens of this rank's
     /// own runs ([`CausalLm::join_expert_step`]).
     exchanged: Vec<ExchangedLayer>,
+    /// The routed blocks of the decoder stack by module path, each with its experts.
+    routed_blocks: BTreeMap<String, u32>,
     hidden: u32,
     vocabulary: u32,
     dtype: DType,
@@ -862,7 +968,7 @@ impl PackageModel {
     /// launched no kernel ([`PackageModel::call`]).
     fn guarded<T>(
         &self,
-        mut attempt: impl FnMut(&Self, &mut (Instance<TensorHost>, u64)) -> nn::Result<T>,
+        mut attempt: impl FnMut(&Self, &mut (Implementation<TensorHost>, u64)) -> nn::Result<T>,
     ) -> nn::Result<T> {
         let mut loaded = lock(&self.instance);
         let first = attempt(self, &mut loaded);
@@ -914,7 +1020,6 @@ impl PackageModel {
             let requests = [Request::new(RequestId(0), None)];
 
             let computed: Result<Outputs, _> = instance.call(
-                MODEL,
                 &model.architecture,
                 FORWARD,
                 &(handle, ENCODE, 0u32, [0u32; 5], contexts, &requests[..]),
@@ -935,16 +1040,21 @@ impl PackageModel {
 
     /// Loads the model's package again in a new instance after a trap ended the serving one,
     /// and opens the model there over what the earlier host read.
-    fn reload(&self, loaded: &mut (Instance<TensorHost>, u64)) -> nn::Result<()> {
+    fn reload(&self, loaded: &mut (Implementation<TensorHost>, u64)) -> nn::Result<()> {
+        let module = self
+            .module
+            .as_ref()
+            .ok_or_else(|| refused("a built-in package's model is not loaded again"))?;
         let opened = loaded.0.host_mut().take_opened();
         let mut host = TensorHost::reopened(self.root.clone(), opened)
             .bracketing(self.bracketed.clone())
             .placed(self.mesh, self.order.clone());
         // The reloaded instance replaces what the trapped one replaced.
         host.replaced = Weak::clone(&loaded.0.host().replaced);
-        let mut instance = Instance::new(&self.module, host, Budget::MODEL).map_err(refused)?;
+        let mut instance =
+            Implementation::Module(Instance::new(module, host, Budget::MODEL).map_err(refused)?);
         let model = instance
-            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(1u32, self.mesh))
+            .call::<_, u64>(&self.architecture, OPEN, &(1u32, self.mesh))
             .map_err(refused);
         instance.host_mut().end_lending();
         let (ended, _) = std::mem::replace(loaded, (instance, model?));
@@ -955,7 +1065,7 @@ impl PackageModel {
     /// One call of `function` in the instance `loaded`.
     fn attempt(
         &self,
-        loaded: &mut (Instance<TensorHost>, u64),
+        loaded: &mut (Implementation<TensorHost>, u64),
         function: &str,
         (batch, (ids, logits, sampling), (cache, exchange), state, rows): Over<'_>,
         select: &mut Select<'_>,
@@ -1043,7 +1153,6 @@ impl PackageModel {
         unsafe { host.lend_step(batch, (cache, exchange), (state, overwritten), select) };
         host.lend_rows(kept);
         let computed: Result<Outputs, _> = instance.call(
-            MODEL,
             &self.architecture,
             FORWARD,
             &(model, function, 0u32, inputs, contexts, NO_REQUESTS),
@@ -1205,6 +1314,10 @@ impl TextModel for PackageModel {
 
     fn experts(&self) -> Option<ExpertShape> {
         self.routed
+    }
+
+    fn expert_layers(&self) -> BTreeMap<String, u32> {
+        self.routed_blocks.clone()
     }
 
     fn drafter(&self) -> Option<&dyn nn::Drafter> {

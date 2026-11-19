@@ -1,11 +1,10 @@
 # models
 
-The model families in Rust, one module each, on the tensor library (`tensor`) and the neural-network library (`nn`). A family holds what a vLLM, candle or diffusers model file holds: the configuration read from a checkpoint, a module tree whose `forward`s compose tensor operations and `nn` modules, the checkpoint's names, and the family values execution loads and request processing serves. It owns no device, stream, buffer, scheduler or request state and names no kernel, context, stream or allocation (`AGENTS.md`, Model Library Boundary); the crate depends on `nn`, `tensor` and `processing` only.
+The native model families in Rust, one module each, on the tensor library (`tensor`) and the neural-network library (`nn`). A family holds what a vLLM, candle or diffusers model file holds: the configuration read from a checkpoint, a module tree whose `forward`s compose tensor operations and `nn` modules, the checkpoint's names, and the family values execution loads and request processing serves. It owns no device, stream, buffer, scheduler or request state and names no kernel, context, stream or allocation (`AGENTS.md`, Model Library Boundary); the crate depends on `nn`, `tensor` and `processing` only.
 
 | Module | Family |
 | --- | --- |
-| `qwen3` | The Qwen3 decoder, `Qwen3MoeForCausalLM`, the language model of `Qwen3_5MoeForConditionalGeneration` with its MTP drafter, and Qwen3-VL as an encoder with its vision tower |
-| `qwen4_exp` | Qwen3.8 Flash Next (`Qwen4ExpForConditionalGeneration`), on the vision tower and configuration readers of `qwen3` |
+| `qwen3` | Qwen3-VL as an encoder with its vision tower, and the registrations of the Qwen text families, whose causal language models are the base's built-in model packages (`packages/qwen3`, `packages/qwen36`, `packages/qwen36-mtp`, `packages/qwen4-exp`) |
 | `minimax_h3` | MiniMax-H3 and FastH3, whose text encoder is the Qwen3-VL model of `qwen3` |
 
 Every type is a configuration read from the checkpoint, a module with a `forward`, a family value or a family's error.
@@ -17,19 +16,13 @@ A forward computes on tensors: on CPU tensors it computes its formulas, on a dev
 ## `qwen3`
 
 - [`config`](src/qwen3/config.rs): `Config`, one typed configuration per checkpoint, composed of `TextConfig` (the decoder stack, its layer types and its gated delta network), `MoeConfig` (routed experts and an optional shared expert) and `VisionConfig` (the Qwen3-VL tower and its placeholder tokens), with the quantization declaration and the processor rules the checkpoint's other sidecars state. It reads `Qwen3MoeForCausalLM`, `Qwen3_5MoeForConditionalGeneration` and `Qwen3VLForConditionalGeneration` checkpoints.
-- [`decoder`](src/qwen3/decoder.rs): `DecoderLayer`, the one decoder layer every Qwen3 model composes: softmax attention or a gated delta network, then a gated MLP or routed experts with a shared expert, in vLLM's `(hidden, residual)` form.
-- [`causal_lm`](src/qwen3/causal_lm.rs): `Qwen3ForCausalLm`, Qwen3-MoE and the Qwen3.5-MoE language model, implementing `nn::CausalLm` and `nn::family::TextModel`.
-- [`mtp`](src/qwen3/mtp.rs): `Mtp`, the Qwen3.5 multi-token-prediction drafter (`nn::Drafter`).
+- [`decoder`](src/qwen3/decoder.rs): `DecoderLayer`, the decoder layer the Qwen3-VL encoder composes: softmax attention or a gated delta network, then a gated MLP or routed experts with a shared expert, in vLLM's `(hidden, residual)` form.
 - [`vision`](src/qwen3/vision.rs): `VisionTower` with its `VisionBlock`s and `PatchMerger`s (the final merger and the DeepStack mergers), implementing `nn::Vision`, and how the tower reads pixels (`patch_format`).
 - [`vl`](src/qwen3/vl.rs): `Qwen3VlModel`, Qwen3-VL as an encoder over a prefix of its layers, with DeepStack, implementing `nn::Encoder`; MiniMax-H3 uses it as its text encoder.
 - [`positions`](src/qwen3/positions.rs): the position tables of a forward as CPU tensor expressions: M-RoPE coordinates, placeholder rows, the tower's learned-position taps and weights, rotary coordinates and sequence offsets.
-- [`family`](src/qwen3/family.rs): the family registrations `FAMILY` (`Qwen3MoeForCausalLM`) and `HYBRID_FAMILY` (`Qwen3_5MoeForConditionalGeneration`), one implementation behind both.
+- [`family`](src/qwen3/family.rs): the text families' registrations `FAMILY` (`Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`), `HYBRID_FAMILY` (`Qwen3_5MoeForConditionalGeneration`) and `QWEN4_EXP_FAMILY` (`Qwen4ExpForConditionalGeneration`): each a request side whose model (`nn::family::Model::Text`) is the model package registered for the architecture.
 
 The Qwen-VL processor rules that size media to the tower's patch grid (`smart_resize`, frame sampling) and the block a request's context gives an image are request processing's: `processing::qwen_vl` in `crates/processing`.
-
-## `qwen4_exp`
-
-The configuration (`Config`), the hyper-connections around each block (`HyperConnection`), the hashed n-gram embedding and its PLE layer (`NgramEmbedding`, `PleLayer`), indexed attention (`IndexedAttention`), the decoder layer (`DecoderLayer`), the causal language model (`Qwen4ExpForCausalLm`, an `nn::CausalLm`), the drafter over streams (`Mtp`, an `nn::Drafter`) and the family value `FAMILY`, following vLLM's implementation of the family. The vision tower and the M-RoPE coordinates of a prompt are `qwen3`'s.
 
 ## `minimax_h3`
 

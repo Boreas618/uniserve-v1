@@ -8,49 +8,6 @@
 
 use nn_testing::Release;
 
-/// Qwen3-30B-A3B in BF16 (`Qwen3MoeForCausalLM`).
-pub(crate) const QWEN3_30B_A3B: Release = Release {
-    repository: "Qwen/Qwen3-30B-A3B",
-    revision: "ad44e777bcd18fa416d9da3bd8f70d33ebb85d39",
-};
-
-/// NVIDIA's calibrated NVFP4 export of Qwen3-30B-A3B.
-pub(crate) const QWEN3_30B_A3B_NVFP4: Release = Release {
-    repository: "nvidia/Qwen3-30B-A3B-NVFP4",
-    revision: "2538ded2a4edb247b4d2b4a8ba24e44bd4c017c3",
-};
-
-/// Qwen3.6-35B-A3B in BF16 (`Qwen3_5MoeForConditionalGeneration`), with its drafter and its
-/// vision tower.
-pub(crate) const QWEN3_6_35B_A3B: Release = Release {
-    repository: "Qwen/Qwen3.6-35B-A3B",
-    revision: "345d467b117d1fd5eda9b879a5988de9ae5f47a7",
-};
-
-/// NVIDIA's calibrated mixed-precision export of Qwen3.6-35B-A3B.
-pub(crate) const QWEN3_6_35B_A3B_NVFP4: Release = Release {
-    repository: "nvidia/Qwen3.6-35B-A3B-NVFP4",
-    revision: "1355db6a052410cfd62085d94b58866fd0f2c3c5",
-};
-
-/// NVIDIA's NVFP4 export of Qwen3.8 Flash Next (`Qwen4ExpForConditionalGeneration`).
-pub(crate) const QWEN3_8_FLASH_NEXT_NVFP4: Release = Release {
-    repository: "nvidia/Qwen3.8-Flash-Next-NVFP4",
-    revision: "fc694b54fb0174e0913e6adf86691ef85a4ead47",
-};
-
-/// RadixArk's NVFP4 export of Qwen3.8 Flash Next.
-pub(crate) const QWEN3_8_FLASH_NEXT_NVFP4_RADIXARK: Release = Release {
-    repository: "RadixArk/Qwen3.8-Flash-Next-NVFP4",
-    revision: "7b719225242aacd3dbd3f9407468c2ee9a9d2594",
-};
-
-/// The block-scaled FP8 export of Qwen3.8 Flash Next.
-pub(crate) const QWEN3_8_FLASH_NEXT_FP8: Release = Release {
-    repository: "Qwen/Qwen3.8-Flash-Next-FP8",
-    revision: "236dfdf285828023ca3bcd3f37366c58a3469b13",
-};
-
 /// The MiniMax-H3 base release: the diffusers pipeline of both networks, the text encoder and
 /// the VAEs.
 pub(crate) const MINIMAX_H3: Release = Release {

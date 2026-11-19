@@ -51,23 +51,13 @@ fn root_file(checkpoint: &Path, name: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
 
-    use nn::family::{Model, TextCheckpoint, TextFamily, VideoCheckpoint, VideoFamily};
+    use nn::family::{Model, VideoCheckpoint, VideoFamily};
     use processing::{ChatProfile, Serving};
 
     use super::*;
 
-    /// A model that opens nothing: resolution reads only a family's classes.
+    /// A pipeline that opens nothing: resolution reads only a family's classes.
     struct NoModel;
-
-    impl TextFamily for NoModel {
-        fn open(
-            &self,
-            _: &nn::Checkpoint,
-            _: &proto::config::Quantization,
-        ) -> nn::Result<Box<dyn TextCheckpoint>> {
-            Err(nn::Error::Unsupported("no checkpoint".to_owned()))
-        }
-    }
 
     impl VideoFamily for NoModel {
         fn open(
@@ -100,7 +90,7 @@ mod tests {
                     classes: &["TextForCausalLM"],
                     serving: chat,
                 },
-                model: Model::Text(&NoModel),
+                model: Model::Text,
             },
             Family {
                 request: processing::Family {

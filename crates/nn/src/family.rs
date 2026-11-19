@@ -7,8 +7,9 @@
 //! of the same list, and links no numerical crate. The two kinds of model differ in what they
 //! compute:
 //!
-//! - a [`TextFamily`] loads a causal language model ([`TextModel`]), which execution serves with
-//!   prefill and decode forwards over a paged key/value cache;
+//! - a causal language model ([`Model::Text`]) is the `Model` a package registers for the
+//!   checkpoint's architecture (a built-in package of the base or the deployment's own), which
+//!   execution serves as a [`TextModel`] with prefill and decode forwards over its contexts;
 //! - a [`VideoFamily`] loads a video generation pipeline ([`VideoModel`]): a text encoder, a
 //!   denoiser, decoders and the media format of its conditions, which execution serves as the
 //!   calls of one diffusion request.
@@ -67,8 +68,9 @@ impl Family {
 /// The model a family's checkpoints load to.
 #[derive(Clone, Copy)]
 pub enum Model {
-    /// A causal language model.
-    Text(&'static dyn TextFamily),
+    /// A causal language model, which the model package registered for the checkpoint's
+    /// architecture computes.
+    Text,
     /// A video generation pipeline.
     Video(&'static dyn VideoFamily),
 }
@@ -126,51 +128,6 @@ impl Registry {
     pub fn families(&self) -> &[Family] {
         &self.families
     }
-}
-
-/// A causal language model family.
-pub trait TextFamily: Send + Sync {
-    /// Reads and normalizes `checkpoint`'s configuration, once, from its sidecars, and
-    /// interprets the deployment's precision policy `quantization` against it.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the configuration cannot be read or states a model this family cannot build,
-    /// or when the policy is one the family does not serve for this checkpoint.
-    fn open(
-        &self,
-        checkpoint: &Checkpoint,
-        quantization: &Quantization,
-    ) -> Result<Box<dyn TextCheckpoint>>;
-}
-
-/// A causal language model checkpoint, read but not loaded.
-pub trait TextCheckpoint: Send + Sync {
-    /// The routed expert layers by module path, each with its expert count; empty for a dense
-    /// model. An expert redistribution orders these layers' experts ([`ExpertOrder`]).
-    fn expert_layers(&self) -> BTreeMap<String, u32>;
-
-    /// Whether the checkpoint carries a drafter for speculative decoding that a placement may
-    /// load ([`TextPlacement::drafter`], [`TextModel::drafter`]); a checkpoint that states
-    /// none carries none.
-    fn drafter(&self) -> bool {
-        false
-    }
-
-    /// Loads the model's share of `checkpoint`, the checkpoint [`TextFamily::open`] read, for
-    /// `placement`, its weights reached through `loader` (whose root builder the model's modules
-    /// load from), its routed experts in the slots `experts` states.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the placement does not divide the model or a weight cannot be loaded.
-    fn load(
-        &self,
-        checkpoint: &Checkpoint,
-        loader: &mut WeightLoader<'_>,
-        placement: &TextPlacement,
-        experts: &ExpertOrder,
-    ) -> Result<Arc<dyn TextModel>>;
 }
 
 /// The expert slots of each routed layer, by module path: entry `i` is the checkpoint expert
@@ -260,6 +217,12 @@ pub trait TextModel: CausalLm + Send + Sync + std::any::Any {
 
     /// Its routed experts, when it has any.
     fn experts(&self) -> Option<ExpertShape>;
+
+    /// Its routed expert layers by module path (`layers.<i>.mlp.experts`), each with its expert
+    /// count: what an expert redistribution orders ([`ExpertOrder`]). Empty for a dense model.
+    fn expert_layers(&self) -> BTreeMap<String, u32> {
+        BTreeMap::new()
+    }
 
     /// The drafter its checkpoint carries for speculative decoding (multi-token prediction
     /// layers), when the model loaded one; `None` for a model that drafts nothing.
@@ -888,15 +851,6 @@ mod tests {
 
     use super::*;
 
-    /// A model that opens nothing: the registry reads only a family's claims.
-    struct NoModel;
-
-    impl TextFamily for NoModel {
-        fn open(&self, _: &Checkpoint, _: &Quantization) -> Result<Box<dyn TextCheckpoint>> {
-            Err(crate::Error::Unsupported("no checkpoint".to_owned()))
-        }
-    }
-
     const CHAT: Family = Family {
         request: processing::Family {
             id: "chat",
@@ -914,7 +868,7 @@ mod tests {
                 },
             }),
         },
-        model: Model::Text(&NoModel),
+        model: Model::Text,
     };
 
     /// A checkpoint resolves to the numerical family whose request side claims its class.

@@ -166,6 +166,9 @@ request-probes = { path = "packages/request-probes" }
 step-probes = { path = "packages/step-probes" }
 arrival = { path = "packages/arrival" }
 graph-runner = { path = "packages/graph-runner" }
+qwen3 = { path = "packages/qwen3" }
+qwen36-mtp = { path = "packages/qwen36-mtp" }
+qwen4-exp = { path = "packages/qwen4-exp" }
 compile = { path = "crates/compile" }
 kernels = { path = "crates/kernels" }
 proto = { path = "crates/proto" }

@@ -61,6 +61,11 @@ step-probes.workspace = true
 # The built-in schedule every scheduler's registry starts from.
 arrival.workspace = true
 graph-runner.workspace = true
+# The built-in model packages, which serve a checkpoint whose architecture the deployment's
+# module registers no model for.
+qwen3.workspace = true
+qwen36-mtp.workspace = true
+qwen4-exp.workspace = true
 # The KV program's keys and tiers, which the buffer pool's session names blocks by.
 scheduling.workspace = true
 serde = { workspace = true, features = ["rc"] }
