@@ -1,43 +1,33 @@
-//! Observability of an engine: NVTX ranges, CUPTI's always-on counters, the range markers that
-//! time the model's modules, and profiling sessions (`docs/profiling.md`).
+//! Observability of an engine's devices: NVTX ranges, CUPTI's always-on counters, and the probe
+//! points on the device (`docs/profiling.md`).
 //!
 //! - [`ranges`]: the `uniserve.worker` NVTX ranges of the worker's host phases, switched at run
 //!   time.
 //! - [`counters`]: the process's CUPTI subscription, and the watch of its threads' waits for the
 //!   device and the record of its streams' device time.
-//! - [`markers`]: the range markers at the entry and exit of the model's profiler ranges
-//!   (`nn::profiler::range`), the process's `ops::Profiler`, exported as per-step module
-//!   times, whose device code the built-in package states (`kernels::range_marker`).
-//! - [`pc_sampling`]: CUPTI's PC sampling, enabled for a rank's life when the deployment profiles
-//!   its CUDA graphs' kernels.
-//! - [`session`]: a profiling session's window on one rank, its collectors and its file.
+//! - [`markers`]: the stamps of the device's timer a capture places at either side of the kernels
+//!   and functions the deployment's probes attached to, the process's `ops::Profiler`, whose
+//!   device code the built-in package states (`kernels::range_marker`); their spans go to the
+//!   engine's probes (`crate::probes`).
 //!
 //! ## What a worker and its runners call
 //!
 //! Nothing here knows the worker: each call takes the plain values it needs.
 //!
 //! - A runner that captures a graph gives its context the process's profiler:
-//!   `context.set_profiler(markers::profiler(&stream))`.
-//! - The worker keeps one `Option<Session>` per rank and performs each [`session::Change`] of
-//!   its queue between two batches with [`session::Session::change`].
-//! - At a step's begin it tells the session ([`session::Session::begin`]), and it runs the step's
-//!   launches between the step's begin and end markers ([`markers::Markers::bracket`]); once the
-//!   step completed it tells the session ([`session::Session::end`]). When the session returns
-//!   `true` the worker waits for the rank's streams and calls [`session::Session::apply`].
+//!   `context.set_profiler(markers::profiler(&stream, &replay, generation))`.
+//! - It runs a step's launches between the step's begin and end markers
+//!   ([`markers::Markers::bracket`]).
 //! - With each batch result it sends what [`forward_stats`] returns
-//!   (`BatchOutput::forward_stats`).
+//!   (`BatchOutput::forward_stats`), which reads the device's stamps.
 //! - A graph compares [`graph_renewals`] with the number its executable was instantiated at, and
 //!   the owner of the storage graphs address calls [`storage_remapped`] after it unmaps or maps
 //!   that storage again.
 
-pub(crate) mod artifact;
-pub(crate) mod collectors;
 pub(crate) mod copies;
 pub(crate) mod counters;
 pub(crate) mod markers;
-pub(crate) mod pc_sampling;
 pub(crate) mod ranges;
-pub(crate) mod session;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -48,15 +38,12 @@ use platform::cupti::blocking::Calls;
 /// for.
 static WHOLE_GRAPHS: AtomicBool = AtomicBool::new(false);
 
-/// Whether it does so between timelines: the counters' record of a graph's launch.
-static WHOLE_BY_DEFAULT: AtomicBool = AtomicBool::new(false);
-
 /// How many times every graph executable of the process was declared stale.
 static GRAPH_RENEWALS: AtomicU64 = AtomicU64::new(0);
 
-/// A timeline changes how CUPTI records a graph's launch: an executable is instantiated in its
-/// tracing mode, and running a whole-graph executable in node mode leaks CUPTI's timestamp slots,
-/// so every graph replaces its executable before its next replay.
+/// How CUPTI records a graph's launch changed: an executable is instantiated in its tracing
+/// mode, and running a whole-graph executable in node mode leaks CUPTI's timestamp slots, so
+/// every graph replaces its executable before its next replay.
 pub(crate) fn set_graph_trace(whole: bool) {
     if WHOLE_GRAPHS.swap(whole, Ordering::AcqRel) != whole {
         GRAPH_RENEWALS.fetch_add(1, Ordering::AcqRel);
@@ -65,20 +52,7 @@ pub(crate) fn set_graph_trace(whole: bool) {
 
 /// The counters record a graph's launch whole for as long as the process serves.
 fn trace_whole_graphs() {
-    WHOLE_BY_DEFAULT.store(true, Ordering::Release);
     set_graph_trace(true);
-}
-
-/// States how CUPTI records a graph's launch with no timeline running: whole, as the counters
-/// record it, or by its nodes, as it does beside PC sampling (`pc_sampling::switch`).
-pub(crate) fn set_whole_by_default(whole: bool) {
-    WHOLE_BY_DEFAULT.store(whole, Ordering::Release);
-    set_graph_trace(whole);
-}
-
-/// How CUPTI records a graph's launch with no timeline running.
-pub(crate) fn graphs_whole_by_default() -> bool {
-    WHOLE_BY_DEFAULT.load(Ordering::Acquire)
 }
 
 /// Storage graphs address was unmapped or mapped again.
@@ -118,15 +92,13 @@ const EAGER: &str = "eager";
 ///   calling worker's since `blocking`, its count when its last result left, which is advanced
 ///   to now, and what other threads added ([`counters::add_blocking`]);
 /// - the device time of the process's observed streams (`stream_us`);
-/// - the per-step module times the device's range markers measured, as histograms by
-///   stage and class, and the stamps its reader lost (`fence_seconds`, `fence_records_lost`);
-/// - the progress of `session`, the rank's profiling session (`profile`).
+///
+/// It also reads the device's stamps, whose spans go to the engine's probes.
 ///
 /// Called by the rank's worker, on its own thread, once per batch result. It never waits for
 /// the device.
 pub(crate) fn forward_stats(
     device: DeviceId,
-    session: Option<&mut session::Session>,
     blocking: &mut Calls,
     forwards: (u64, u64),
     step_us: u64,
@@ -190,18 +162,11 @@ pub(crate) fn forward_stats(
 
     if let Some(markers) = markers::Markers::installed() {
         markers.read_device(device);
-        (stats.fence_seconds, stats.fence_records_lost) = markers.take(device);
-    }
-    if let Some(session) = session {
-        stats.profile = session.progress();
     }
 
     let observed = !stats.mode_counts.is_empty()
         || !stats.blocking_calls.is_empty()
-        || !stats.stream_us.is_empty()
-        || !stats.fence_seconds.is_empty()
-        || stats.fence_records_lost > 0
-        || !stats.profile.is_empty();
+        || !stats.stream_us.is_empty();
     observed.then_some(stats)
 }
 
@@ -214,7 +179,7 @@ mod tests {
 
     /// The modes and time of a batch's forwards as one result reports them.
     fn modes(forwards: (u64, u64), step_us: u64) -> Option<proto::report::ForwardStats> {
-        forward_stats(DeviceId(0), None, &mut Calls::default(), forwards, step_us)
+        forward_stats(DeviceId(0), &mut Calls::default(), forwards, step_us)
     }
 
     #[test]

@@ -169,6 +169,7 @@ impl Scheduler {
             }
         };
         self.count_batch(&batch, &output);
+        self.close_run(&batch, &output);
 
         let mut faulted = Vec::new();
         for (row, (&id, call)) in batch.requests.iter().zip(output.calls).enumerate() {

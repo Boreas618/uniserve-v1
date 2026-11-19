@@ -373,8 +373,8 @@ message Takeover {
 // answered with an `Operated` of that id, carrying the reports its kind
 // states.
 message EngineCommand {
-  reserved 5, 6, 9, 13, 14, 16, 17, 21;
-  reserved "update_weights";
+  reserved 5, 6, 9, 13, 14, 16, 17, 21, 25, 26, 27, 28;
+  reserved "update_weights", "start_profile", "stop_profile", "release_profile", "switch_fences";
   oneof kind {
     // Finish every request as aborted, close the workers and exit.
     Shutdown shutdown = 1;
@@ -401,15 +401,6 @@ message EngineCommand {
     // a slot's; answered with `AdapterReports`.
     LoadAdapter load_adapter = 23;
     UnloadAdapter unload_adapter = 24;
-    // A profiling session's changes on every rank: its start
-    // (`ProfileStarts`), its end (`ProfileStops`) and the release of one of
-    // its collectors (`ProfileReleases`).
-    StartProfile start_profile = 25;
-    StopProfile stop_profile = 26;
-    ReleaseProfile release_profile = 27;
-    // Switch the fence probes the graphs captured on or off in place, at
-    // the next step boundary; answered with `FenceSwitches`.
-    SwitchFences switch_fences = 28;
     // Replace the step values every scheduler reads from its next step on
     // (`proto::config::Tuning`); answered with no reports.
     Tune tune = 29;
@@ -506,41 +497,6 @@ message UnloadAdapter {
   uint32 slot = 2;
 }
 
-// Start profiling session `session` on every rank it selects.
-message StartProfile {
-  uint64 id = 1;
-  ProfileSession session = 2;
-}
-
-// End profiling session `session` for `reason` on every rank that records
-// it: each writes what remains and closes its file.
-message StopProfile {
-  uint64 id = 1;
-  uint64 session = 2;
-  string reason = 3;
-}
-
-// Turn `collector` of profiling session `session` off on every rank, for
-// `reason`.
-message ReleaseProfile {
-  uint64 id = 1;
-  uint64 session = 2;
-  ProfileCollector collector = 3;
-  string reason = 4;
-}
-
-// Switch the fence probes on (`enabled`) or off, with the probed module
-// classes `off` (patterns of their names) switched off whatever `enabled`
-// says.
-message SwitchFences {
-  uint64 id = 1;
-  bool enabled = 2;
-  repeated string off = 3;
-  // The kernel probes' own switch (`profiling_config.kernel_probes`): they
-  // record while both it and `enabled` are on.
-  bool kernels = 4;
-}
-
 // Read one page of the spans every process of the engine keeps
 // (`docs/profiling.md`, `service::span::page`): those that ended at or after
 // `since`, nanoseconds since the Unix epoch on the host clock. Answered with
@@ -561,63 +517,11 @@ message Spans {
   optional uint64 next = 3;
 }
 
-// A profiling session as the daemon starts it (`proto::profile::SessionStart`).
-message ProfileSession {
-  uint64 session = 1;
-  uint64 epoch = 2;
-  ProfileRequest request = 3;
-}
-
-// A profiling session's request (`proto::profile::SessionRequest`).
-message ProfileRequest {
-  repeated ProfileCollector collectors = 1;
-  uint64 start_step = 2;
-  optional uint64 steps = 3;
-  optional double seconds = 4;
-  repeated string stages = 5;
-  repeated uint32 workers = 6;
-  repeated string modules = 7;
-  string output_dir = 8;
-  ProfileGraphTrace timeline_graphs = 9;
-  repeated string pm_metrics = 10;
-  uint64 pm_interval_ns = 11;
-  repeated string range_metrics = 12;
-  ProfileMetricRanges metric_ranges = 13;
-  uint64 pass_ranges = 14;
-  uint32 pc_period = 15;
-  optional double max_slowdown = 16;
-  // The PC sampling hardware buffer, in MiB.
-  uint32 pc_hardware_buffer_mib = 17;
-  // How often each worker reads its armed samplers, in milliseconds.
-  uint64 sampler_read_ms = 18;
-  double baseline_s = 19;
-  double guard_window_s = 20;
-}
-
-enum ProfileCollector {
-  // No collector: a command that states none is refused.
-  PROFILE_COLLECTOR_UNSPECIFIED = 0;
-  PROFILE_COLLECTOR_TIMELINE = 1;
-  PROFILE_COLLECTOR_FENCE_TIMELINE = 2;
-  PROFILE_COLLECTOR_PM_SAMPLING = 3;
-  PROFILE_COLLECTOR_RANGE_METRICS = 4;
-  PROFILE_COLLECTOR_PC_SAMPLING = 5;
-}
-
-enum ProfileGraphTrace {
-  PROFILE_GRAPH_TRACE_WHOLE = 0;
-  PROFILE_GRAPH_TRACE_NODES = 1;
-}
-
-enum ProfileMetricRanges {
-  PROFILE_METRIC_RANGES_KERNEL = 0;
-  PROFILE_METRIC_RANGES_MODULE = 1;
-}
-
 // The answer to an engine command that names an `id`: what every rank
 // reported, of the kind the command states, or why the command failed.
 message Operated {
-  reserved 4;
+  reserved 4, 6, 7, 8, 9;
+  reserved "profile_starts", "profile_stops", "profile_releases", "fence_switches";
   uint64 id = 1;
   // Empty when every rank ran the command.
   string error = 2;
@@ -625,10 +529,6 @@ message Operated {
   oneof reports {
     ExpertAllocations expert_allocations = 3;
     AdapterReports adapter_reports = 5;
-    ProfileStarts profile_starts = 6;
-    ProfileStops profile_stops = 7;
-    ProfileReleases profile_releases = 8;
-    FenceSwitches fence_switches = 9;
     WeightReports weight_reports = 10;
     Rooms rooms = 12;
     Spans spans = 11;
@@ -653,13 +553,14 @@ message MeasureRoom {
 // The options a generation's CUDA graphs are captured for, as the process
 // interface's `Prepare` states them (`proto::config::GraphOptions`).
 message GraphOptions {
+  reserved 7;
+  reserved "graph_pc_sampling";
   repeated uint32 decode_batch_sizes = 1;
   bool decode_stated = 2;
   repeated uint32 prefill_token_sizes = 3;
   bool prefill_stated = 4;
   uint32 max_logprobs = 5;
   uint32 num_draft_tokens = 6;
-  bool graph_pc_sampling = 7;
   // The directory of the deployment's root package, whose module's model the
   // engines compute with; none for the engine's own model families.
   optional string package = 8;
@@ -708,77 +609,6 @@ message AdapterReports {
 message AdapterReport {
   uint32 slot = 1;
   optional uint32 tensors = 2;
-}
-
-message ProfileStarts {
-  repeated ProfileStart ranks = 1;
-}
-
-// One rank's answer to a session's start (`proto::profile::RankStart`).
-message ProfileStart {
-  uint32 rank = 1;
-  // Whether the session records the rank.
-  bool selected = 2;
-  // Why the rank refused the session; empty when it did not.
-  string refused = 3;
-  // The rank's file; empty when the session does not record the rank.
-  string path = 4;
-  // Each collector's state on the rank, by the collector's name.
-  map<string, string> collectors = 5;
-  // The device storage, in bytes, the rank's collectors measured they hold on
-  // its GPU while the session runs; 0 on a rank the session does not record.
-  uint64 device_storage = 6;
-}
-
-message ProfileStops {
-  repeated ProfileStop ranks = 1;
-}
-
-// One rank's answer to a session's end (`proto::profile::RankStop`).
-message ProfileStop {
-  uint32 rank = 1;
-  uint64 session = 2;
-  // Whether the session recorded the rank; a rank of no session or another
-  // answers false and nothing else.
-  bool selected = 3;
-  uint64 steps = 4;
-  string reason = 5;
-  // What the rank's file holds, or why it could not be finished; unset
-  // for a rank that recorded no file.
-  oneof file {
-    ProfileFile written = 6;
-    string failed = 7;
-  }
-}
-
-// A finished profile file: where it lies, its bytes and its rows by table.
-message ProfileFile {
-  string path = 1;
-  uint64 bytes = 2;
-  map<string, uint64> rows = 3;
-}
-
-message ProfileReleases {
-  repeated ProfileRelease ranks = 1;
-}
-
-// Whether one rank ran the collector a release turned off.
-message ProfileRelease {
-  uint32 rank = 1;
-  bool released = 2;
-}
-
-// What each process of the engine switched, in process order.
-message FenceSwitches {
-  repeated FencesSwitched processes = 1;
-}
-
-// One process's switch: whether its graphs hold probes at all, the switch
-// it applied, and the probed classes it switched off.
-message FencesSwitched {
-  bool probes = 1;
-  bool enabled = 2;
-  repeated string off = 3;
 }
 
 // Each rank's report of an expert commit (`CommitExperts`), in rank order.
@@ -934,6 +764,18 @@ message SchedulerStats {
   uint64 queued_tokens = 29;
   Pages device_pages = 30;
   Pages host_pages = 31;
+  // The values the engine's probes wrote in the interval, in the order written
+  // (`proto::report::Sample`).
+  repeated Sample samples = 32;
+}
+
+// One value a probe wrote: a counter's increase, a gauge's reading or a
+// histogram's observation (`kind` 0, 1, 2), under its metric's name and labels.
+message Sample {
+  uint32 kind = 1;
+  string name = 2;
+  map<string, string> labels = 3;
+  double value = 4;
 }
 
 // The pages of one tier of a scheduler's KV cache (`proto::report::Pages`).
@@ -972,14 +814,13 @@ message DomainSchedulerStats {
 }
 
 message ForwardStats {
-  reserved 8;
+  reserved 6, 7, 8, 29;
+  reserved "fence_seconds", "fence_records_lost", "profile";
   map<string, uint64> mode_counts = 1;
   map<string, uint64> mode_tokens = 2;
   map<string, uint64> mode_us = 3;
   repeated StreamTime stream_us = 4;
   repeated BlockingCalls blocking_calls = 5;
-  repeated FenceStep fence_seconds = 6;
-  uint64 fence_records_lost = 7;
   uint64 attention_launches = 9;
   uint64 attention_us = 10;
   map<string, uint64> attention_backend_counts = 11;
@@ -1000,21 +841,10 @@ message ForwardStats {
   uint64 spec_verify_rejected_tokens = 26;
   uint64 spec_verify_committed_tokens = 27;
   map<string, uint64> spec_verify_path_counts = 28;
-  // Each profiling session's progress on the rank, by session.
-  map<uint64, ProfileProgress> profile = 29;
   // The operator launches of the rank's serving forwards by operator and kernel.
   repeated KernelLaunches kernel_launches = 30;
   // The tokens each routed layer's experts processed, by layer.
   repeated ExpertTokens expert_tokens = 31;
-}
-
-// One profiling session's progress on a rank: the steps of its window it
-// recorded, the bytes its file grew by, and 1 in the report of its window's
-// end.
-message ProfileProgress {
-  uint64 steps = 1;
-  uint64 bytes = 2;
-  uint64 windows_ended = 3;
 }
 
 // A distribution of observed values (`proto::histogram::Histogram`): their count, sum and
@@ -1056,14 +886,6 @@ message BlockingCalls {
   string thread = 1;
   string call = 2;
   uint64 count = 3;
-}
-
-// The fence probes' step durations of one stage and module class, in seconds
-// (`ForwardStats.fence_seconds`).
-message FenceStep {
-  string stage = 1;
-  string module = 2;
-  Histogram histogram = 3;
 }
 
 // ---------------------------------------------------------------- requests

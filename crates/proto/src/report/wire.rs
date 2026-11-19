@@ -5,8 +5,8 @@
 use crate::request::wire;
 
 use super::{
-    BaseCacheStats, BlockingCall, DomainSchedulerStats, FenceStep, ForwardStats, KernelLaunch,
-    Pages, PrefixCacheStats, ProfileProgress, SchedulerStats, StreamTime,
+    BaseCacheStats, BlockingCall, DomainSchedulerStats, ForwardStats, KernelLaunch, Pages,
+    PrefixCacheStats, Sample, SchedulerStats, StreamTime,
 };
 
 impl From<&SchedulerStats> for wire::SchedulerStats {
@@ -43,6 +43,16 @@ impl From<&SchedulerStats> for wire::SchedulerStats {
             queued_tokens: stats.queued_tokens,
             device_pages: Some(stats.device_pages.into()),
             host_pages: Some(stats.host_pages.into()),
+            samples: stats
+                .samples
+                .iter()
+                .map(|sample| wire::Sample {
+                    kind: sample.kind,
+                    name: sample.name.clone(),
+                    labels: sample.labels.clone().into_iter().collect(),
+                    value: sample.value,
+                })
+                .collect(),
         }
     }
 }
@@ -102,6 +112,16 @@ impl From<wire::SchedulerStats> for SchedulerStats {
             // An absent message states no page, as Protobuf states every absent scalar as zero.
             device_pages: stats.device_pages.unwrap_or_default().into(),
             host_pages: stats.host_pages.unwrap_or_default().into(),
+            samples: stats
+                .samples
+                .into_iter()
+                .map(|sample| Sample {
+                    kind: sample.kind,
+                    name: sample.name,
+                    labels: sample.labels.into_iter().collect(),
+                    value: sample.value,
+                })
+                .collect(),
         }
     }
 }
@@ -207,16 +227,6 @@ impl From<&ForwardStats> for wire::ForwardStats {
                     count,
                 })
                 .collect(),
-            fence_seconds: stats
-                .fence_seconds
-                .iter()
-                .map(|(step, histogram)| wire::FenceStep {
-                    stage: step.stage.clone(),
-                    module: step.module.clone(),
-                    histogram: Some(histogram.into()),
-                })
-                .collect(),
-            fence_records_lost: stats.fence_records_lost,
             kernel_launches: stats
                 .kernel_launches
                 .iter()
@@ -233,11 +243,6 @@ impl From<&ForwardStats> for wire::ForwardStats {
                     layer: layer.clone(),
                     tokens: tokens.clone(),
                 })
-                .collect(),
-            profile: stats
-                .profile
-                .iter()
-                .map(|(session, progress)| (*session, progress.into()))
                 .collect(),
             attention_launches: stats.attention_launches,
             attention_us: stats.attention_us,
@@ -291,17 +296,6 @@ impl From<wire::ForwardStats> for ForwardStats {
                     (key, calls.count)
                 })
                 .collect(),
-            fence_seconds: stats
-                .fence_seconds
-                .into_iter()
-                .map(|step| {
-                    let key = FenceStep {
-                        stage: step.stage,
-                        module: step.module,
-                    };
-                    (key, step.histogram.map(Into::into).unwrap_or_default())
-                })
-                .collect(),
             kernel_launches: stats
                 .kernel_launches
                 .into_iter()
@@ -317,12 +311,6 @@ impl From<wire::ForwardStats> for ForwardStats {
                 .expert_tokens
                 .into_iter()
                 .map(|layer| (layer.layer, layer.tokens))
-                .collect(),
-            fence_records_lost: stats.fence_records_lost,
-            profile: stats
-                .profile
-                .into_iter()
-                .map(|(session, progress)| (session, progress.into()))
                 .collect(),
             attention_launches: stats.attention_launches,
             attention_us: stats.attention_us,
@@ -351,37 +339,14 @@ impl From<wire::ForwardStats> for ForwardStats {
     }
 }
 
-impl From<&ProfileProgress> for wire::ProfileProgress {
-    fn from(progress: &ProfileProgress) -> Self {
-        Self {
-            steps: progress.steps,
-            bytes: progress.bytes,
-            windows_ended: progress.windows_ended,
-        }
-    }
-}
-
-impl From<wire::ProfileProgress> for ProfileProgress {
-    fn from(progress: wire::ProfileProgress) -> Self {
-        Self {
-            steps: progress.steps,
-            bytes: progress.bytes,
-            windows_ended: progress.windows_ended,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A snapshot crosses the request interface and reads back as itself: every counter, the
-    /// domains in order, the worker counters with their fence histograms, and their absence.
+    /// domains in order, the worker counters, the probes' samples, and their absence.
     #[test]
     fn a_snapshot_reads_back_as_itself() {
-        let mut fence = crate::histogram::Histogram::new();
-        fence.observe(40e-6);
-        fence.observe(9e-3);
         let forward = ForwardStats {
             mode_counts: [("graph".to_owned(), 7)].into(),
             stream_us: [(
@@ -398,14 +363,6 @@ mod tests {
                     call: "synchronize".to_owned(),
                 },
                 1,
-            )]
-            .into(),
-            fence_seconds: [(
-                FenceStep {
-                    stage: "decode".to_owned(),
-                    module: "step".to_owned(),
-                },
-                fence,
             )]
             .into(),
             kernel_launches: [(

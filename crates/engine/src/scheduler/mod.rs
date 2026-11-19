@@ -53,6 +53,7 @@ mod group;
 mod handoff;
 mod kv;
 pub mod policy;
+mod probes;
 mod request;
 mod resize;
 mod rows;
@@ -1115,7 +1116,11 @@ impl Scheduler {
             self.judge_calls();
             let ready = self.ready_with_room();
             let view = self.kv.observed();
+            let picked = Self::picks_observed().then(crate::probes::now);
             let batches = self.schedule();
+            if let Some(start) = picked {
+                self.close_pick(start);
+            }
             // A policy that faulted decided nothing: its step is rolled back or fails.
             let answered = !self.stopped && self.policy.recoverable();
             trace_view((self.index, self.step), (ready, answered), &view, &batches);

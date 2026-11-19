@@ -182,6 +182,13 @@ pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BT
 ///
 /// # Errors
 ///
+/// The model serves in an instance of a probed copy of the module when the deployment's probes
+/// attach to some of its functions, `bracketed`, in the order the copy numbers them: each call of
+/// one inside a captured forward then carries the base's probe points
+/// (`crate::probes::module_functions`).
+///
+/// # Errors
+///
 /// A module that registers no model for the architecture, an instance that fails, a split of
 /// the model (a package's model is served whole on one rank), or a forward that states another
 /// cache than that context.
@@ -190,6 +197,7 @@ pub(crate) fn load(
     architecture: &str,
     checkpoint: &nn::Checkpoint,
     loader: &WeightLoader<'_>,
+    bracketed: &[String],
 ) -> nn::Result<Arc<dyn TextModel>> {
     let opened = nn::Checkpoint::open(checkpoint.root())?;
     let mut shapes =
@@ -212,9 +220,13 @@ pub(crate) fn load(
     )?;
     let experts = host.experts.clone();
 
+    let served = match bracketed.is_empty() {
+        true => module.clone(),
+        false => module.probed(bracketed).map_err(refused)?,
+    };
     let mut instance = Instance::new(
-        module,
-        TensorHost::new(checkpoint.root().to_path_buf()),
+        &served,
+        TensorHost::new(checkpoint.root().to_path_buf()).bracketing(bracketed.to_vec()),
         Budget::MODEL,
     )
     .map_err(refused)?;
@@ -256,7 +268,8 @@ pub(crate) fn load(
     Ok(Arc::new(PackageModel {
         instance: Mutex::new((instance, model)),
         retired: Mutex::new(Vec::new()),
-        module: module.clone(),
+        module: served,
+        bracketed: bracketed.to_vec(),
         root: checkpoint.root().to_path_buf(),
         architecture: architecture.to_owned(),
         hidden: table.get(1).copied().unwrap_or(0) as u32,
@@ -534,8 +547,10 @@ struct PackageModel {
     /// The instances traps ended, kept for the device tensors their `open` made: the graphs
     /// captured before a trap address them.
     retired: Mutex<Vec<Instance<TensorHost>>>,
-    /// The deployment's module and the checkpoint's directory, to load the model again from.
+    /// The deployment's module (its probed copy when probes attach to its functions, which
+    /// `bracketed` names) and the checkpoint's directory, to load the model again from.
     module: Module,
+    bracketed: Vec<String>,
     root: PathBuf,
     architecture: String,
     hidden: u32,
@@ -602,7 +617,7 @@ impl PackageModel {
         let opened = loaded.0.host_mut().take_opened();
         let mut instance = Instance::new(
             &self.module,
-            TensorHost::reopened(self.root.clone(), opened),
+            TensorHost::reopened(self.root.clone(), opened).bracketing(self.bracketed.clone()),
             Budget::MODEL,
         )
         .map_err(refused)?;

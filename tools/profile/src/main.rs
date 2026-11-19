@@ -1,5 +1,5 @@
-//! `uniserve-profile`: reads a deployment's timeline, a profiling session's
-//! files and the captures of external profilers (`docs/profiling.md`).
+//! `uniserve-profile`: reads a deployment's timeline and the captures of
+//! external profilers (`docs/profiling.md`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -8,12 +8,12 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use profile::admin::Admin;
-use profile::{calls, nsys, perfetto, session, timeline};
+use profile::{calls, nsys, timeline};
 
 #[derive(Parser)]
 #[command(
     name = "uniserve-profile",
-    about = "Reads a deployment's timeline, profiling sessions' files and external profilers' captures"
+    about = "Reads a deployment's timeline and external profilers' captures"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -47,15 +47,6 @@ enum Command {
         /// clock.
         #[arg(long, conflicts_with_all = ["from", "to"], value_parser = seconds)]
         last: Option<Duration>,
-        #[arg(short, long)]
-        output: PathBuf,
-    },
-    /// What each file of a session holds: its session, worker, collectors and
-    /// rows by table.
-    Summary { files: Vec<PathBuf> },
-    /// One trace of a session's files in the Trace Event Format.
-    Perfetto {
-        files: Vec<PathBuf>,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -124,19 +115,6 @@ fn run(command: Command) -> Result<()> {
             let trace = timeline::convert(&spans)?;
             std::fs::write(&output, serde_json::to_string(&trace)?)?;
             println!("wrote {} spans to {}", spans.len(), output.display());
-        }
-        Command::Summary { files } => {
-            let summaries: Vec<serde_json::Value> = session::open_all(&files)?
-                .iter()
-                .map(session::ProfileFile::summary)
-                .collect::<Result<_>>()?;
-            println!("{}", serde_json::to_string_pretty(&summaries)?);
-        }
-        Command::Perfetto { files, output } => {
-            let trace = perfetto::convert(&files)?;
-            std::fs::write(&output, serde_json::to_string(&trace)?)?;
-            let count = trace["traceEvents"].as_array().map_or(0, Vec::len);
-            println!("wrote {count} events to {}", output.display());
         }
         Command::Trace {
             capture,

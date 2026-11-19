@@ -310,6 +310,16 @@ impl Scheduler {
         report.revision = self.budget.revision;
         report.policy_calls = self.policy.calls;
         report.policy_fuel = self.policy.fuel;
+        // What the engine's probes wrote leaves with the first scheduler's report after it.
+        report.samples = crate::probes::take()
+            .into_iter()
+            .map(|sample| proto::report::Sample {
+                kind: sample.kind as u32,
+                name: sample.name,
+                labels: sample.labels.into_iter().collect(),
+                value: sample.value,
+            })
+            .collect();
 
         // The worker counters are absent when none changed in the interval.
         if report

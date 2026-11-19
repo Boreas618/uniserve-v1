@@ -222,8 +222,8 @@ struct State {
     /// forward that issues it.
     prepared: Option<Prepared>,
     /// The step the next replay or eager forward is, when the worker stated one
-    /// ([`Graphs::mark_step`]): its number and its stage.
-    step: Option<(u64, &'static str)>,
+    /// ([`Graphs::mark_step`]): its batch's number.
+    step: Option<u64>,
     /// What paired forwards are compared with, once the device's scratch pool gave its region.
     shadow: Option<Shadow>,
     /// The pairs the paired forwards of the generation being prepared could not compare, each
@@ -660,13 +660,13 @@ impl Graphs {
         self.settle()
     }
 
-    /// States the step the next replay or eager forward of these graphs is: its number and its
-    /// stage (the call kind of its batch). The forward is then issued between the step's two
-    /// range markers, the end marker right behind its last launch, so the time between them is
-    /// the device's and holds nothing of the host's read of the outputs. Without range markers
-    /// in the process nothing is launched.
-    pub(crate) fn mark_step(&self, step: u64, stage: &'static str) {
-        self.state.borrow_mut().step = Some((step, stage));
+    /// States the step the next replay or eager forward of these graphs is: its batch's
+    /// number. The forward is then issued between the step's two range markers, the end marker
+    /// right behind its last launch, which name the step the stamps between them belong to.
+    /// Without range markers in the process, or while no generation places probe points, nothing
+    /// is launched.
+    pub(crate) fn mark_step(&self, step: u64) {
+        self.state.borrow_mut().step = Some(step);
     }
 
     /// States the kernel generation the batch whose step is prepared next was stamped with
@@ -1285,9 +1285,7 @@ impl Graphs {
 
         let slot = self.fill_slot(|columns| runner.idle_inputs(bucket, columns))?;
         self.lend_values(&self.preparing, slot)?;
-        let (profiled, prepared, _) = self.meta_forward(&self.preparing, runner, bucket)?;
-        // The module tree the forward enters, which places the generation's kernel probes.
-        let ranges = self.preparing.take_ranges();
+        let (_, prepared, _) = self.meta_forward(&self.preparing, runner, bucket)?;
 
         let Some(cuda) = &self.device else {
             let (table, copies, _) = self.meta_forward(&self.preparing, runner, bucket)?;
@@ -1322,8 +1320,6 @@ impl Graphs {
                         &cuda.stream,
                         &cuda.replays_on,
                         kernels.number(),
-                        &ranges,
-                        &profiled,
                     ));
                 runner.forward(bucket)
             })
@@ -2046,13 +2042,9 @@ fn split_region(region: DeviceRange, inputs: u64) -> Result<(u64, DeviceRange)> 
 
 /// Runs `run`, a step's launches on `stream`, between the step's range markers when the worker
 /// stated a step and the process holds range markers (`Markers::bracket`), and alone otherwise.
-fn bracket<T>(
-    stream: &Stream,
-    step: Option<(u64, &'static str)>,
-    run: impl FnOnce() -> T,
-) -> Result<T> {
+fn bracket<T>(stream: &Stream, step: Option<u64>, run: impl FnOnce() -> T) -> Result<T> {
     match (step, crate::profiling::markers::Markers::installed()) {
-        (Some((step, stage)), Some(markers)) => markers.bracket(stream, step, stage, run),
+        (Some(step), Some(markers)) => markers.bracket(stream, step, run),
         _ => Ok(run()),
     }
 }

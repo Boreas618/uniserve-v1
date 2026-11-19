@@ -1053,23 +1053,6 @@ fn a_shadow_batch_compares_only_what_its_generation_changes() {
     output_of(&worker.rollback(2).unwrap());
 }
 
-#[test]
-fn a_worker_with_no_device_records_no_profiling_session() {
-    let log = Log::default();
-    let (worker, _) = worker(&["a"], &log);
-    assert_eq!(worker.device(), None);
-    assert!(worker.fault().is_none());
-
-    let refused = worker
-        .profile(crate::profiling::session::Change::Stop {
-            session: 1,
-            reason: "the test ends it".to_owned(),
-            rank: 0,
-        })
-        .unwrap_err();
-    assert!(refused.to_string().contains("no device"), "{refused}");
-}
-
 /// The buffer pool's end of a queue pair of `registers` registers, and the engine's mapping of
 /// it that a group's sequences write the `completed` word into.
 fn queue_pair(registers: usize) -> (QueuePair, QueuePair) {

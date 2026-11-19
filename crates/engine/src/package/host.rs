@@ -115,6 +115,10 @@ pub(crate) struct TensorHost {
     /// The present half of the context of rows lent to the call in progress, and the tensor a
     /// copy kept in it ([`TensorHost::lend_rows`]).
     rows: Option<(u32, Option<u32>)>,
+    /// The functions a probed copy of the module brackets, by the number its calls report
+    /// (`registry::Module::probed`), and the ranges entered and not yet exited, innermost last.
+    bracketed: Vec<String>,
+    entered: Vec<(u32, ops::profiler::Entered)>,
 }
 
 /// The keys each attention layer writes into a context, by the context's name and the layer's
@@ -197,7 +201,16 @@ impl TensorHost {
             modules: Vec::new(),
             lent: Vec::new(),
             rows: None,
+            bracketed: Vec::new(),
+            entered: Vec::new(),
         }
+    }
+
+    /// This host for an instance of a probed copy of the module that brackets `functions`, in
+    /// the order the copy numbers them.
+    pub(crate) fn bracketing(mut self, functions: Vec<String>) -> Self {
+        self.bracketed = functions;
+        self
     }
 
     /// The host of a model opened again from the checkpoint at `root`, in a new instance of its
@@ -1043,7 +1056,39 @@ impl TensorHost {
     }
 }
 
+impl TensorHost {
+    /// A bracketed function of the package entered (`exit` false) or returned, inside a forward:
+    /// the context's profiler places its probe point while the forward is captured, which every
+    /// replay of the graph then runs (`crate::profiling::markers`). A point the profiler cannot
+    /// launch is logged; the forward goes on, as a probe never changes what it computes.
+    fn bracket(&mut self, function: u32, exit: bool) {
+        if !exit {
+            let Some(name) = self.bracketed.get(function as usize) else {
+                return;
+            };
+            match ops::profiler::enter(name) {
+                Ok(Some(entered)) => self.entered.push((function, entered)),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(function = %name, %error, "a probe point failed"),
+            }
+            return;
+        }
+        let Some(position) = self.entered.iter().rposition(|(entered, _)| *entered == function)
+        else {
+            return;
+        };
+        let (_, entered) = self.entered.remove(position);
+        if let Err(error) = entered.exit() {
+            tracing::warn!(%error, "a probe point failed");
+        }
+    }
+}
+
 impl Host for TensorHost {
+    fn probe(&mut self, function: u32, exit: bool) {
+        self.bracket(function, exit);
+    }
+
     fn checkpoint_file(&mut self, _checkpoint: u32, name: &str) -> Result<Vec<u8>, String> {
         checkpoint_file(&self.root, name)
     }

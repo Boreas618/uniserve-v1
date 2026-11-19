@@ -103,7 +103,6 @@ use crate::memory::reload::{MetaWeights, Reload, paired};
 use crate::memory::room::{self, DeviceRoom};
 use crate::memory::state::StateMemory;
 use crate::memory::weights::WeightStore;
-use crate::profiling::session::{Change, ProfileAnswer};
 use crate::worker::completion::Outcome;
 use nn::WeightKey;
 use platform::{DeviceId, Nvml, Stream};
@@ -330,8 +329,6 @@ impl Room {
 struct Reservation {
     /// The process as measured when the rank started to serve.
     process: u64,
-    /// What the collectors of the profiling session that runs hold.
-    profiling: u64,
 }
 
 /// An expert redistribution between its pairing and its commit.
@@ -406,34 +403,6 @@ struct Gauge {
 
 fn rejected(what: &str, error: impl std::fmt::Display) -> Error {
     Error::Invalid(format!("{what}: {error}"))
-}
-
-/// Removes the profile at `path` a refused session start created, with the write-ahead log and
-/// shared-memory index SQLite keeps beside it (`path` with `-wal` and `-shm` appended) where they
-/// remain.
-///
-/// # Errors
-///
-/// When a file that exists cannot be removed.
-fn remove_artifact(path: &std::path::Path) -> Result<()> {
-    let sidecars = ["-wal", "-shm"].map(|suffix| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        PathBuf::from(name)
-    });
-    for file in std::iter::once(path.to_path_buf()).chain(sidecars) {
-        match std::fs::remove_file(&file) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(Error::transport_source(
-                    format!("removing {}", file.display()),
-                    error,
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The digest a set of weights is known by, from `names`, each weight's name (its key's text) in
@@ -1033,7 +1002,6 @@ impl WeightBinding {
                 } else {
                     0
                 },
-                profiling: 0,
             })
             .collect();
         for (rank, reservation) in self.ranks.iter().zip(&reservations) {
@@ -1064,7 +1032,7 @@ impl WeightBinding {
     /// States `reservation` as `rank`'s process in its GPU's quota.
     fn reserve(&self, rank: &Rank, reservation: &Reservation) -> Result<()> {
         let total = rank.device.memory_info()?.total;
-        let bytes = reservation.process.saturating_add(reservation.profiling);
+        let bytes = reservation.process;
 
         rank.client.reserve(
             rank.device,
@@ -1073,168 +1041,6 @@ impl WeightBinding {
             vec![(Item::Process, bytes)],
         )?;
         Ok(())
-    }
-
-    /// Reserves `bytes` of device storage a session's collectors hold on `index`'s device with
-    /// the rank's process. Returns the quota's refusal; a process that reserves nothing yet, a
-    /// standby, has nothing to reserve it beside.
-    fn reserve_profiling(&self, index: usize, bytes: u64) -> Result<Option<String>> {
-        let mut reserved = lock(&self.reserved);
-        let (Some(reservation), Some(rank)) = (reserved.get_mut(index), self.ranks.get(index))
-        else {
-            return Ok(None);
-        };
-        if reservation.profiling == bytes {
-            return Ok(None);
-        }
-
-        let held = std::mem::replace(&mut reservation.profiling, bytes);
-        match self.reserve(&lock(rank), reservation) {
-            Ok(()) => Ok(None),
-            Err(error) => {
-                reservation.profiling = held;
-                match error {
-                    // `StorageClient::reserve` states the server's refusal of a reservation past
-                    // the quota so.
-                    Error::Unsupported(refusal) => Ok(Some(refusal)),
-                    error => Err(error),
-                }
-            }
-        }
-    }
-
-    /// Starts the profiling session `payload` states on every rank (`docs/profiling.md`): each
-    /// starts at its next batch boundary, its collectors measuring the device storage they hold
-    /// (the range profiler's pass), and then reserves that storage in its GPU's quota. A rank
-    /// whose quota cannot fit it ends the session there and responds that it refused, stating
-    /// the storage, and the daemon ends what the others started.
-    ///
-    /// # Errors
-    ///
-    /// When the payload is no session, or a rank cannot create its file.
-    pub(crate) fn start_profile(
-        &self,
-        start: &proto::profile::SessionStart,
-    ) -> Result<Vec<proto::profile::RankStart>> {
-        let mut responses = Vec::with_capacity(self.ranks.len());
-        for (index, rank) in self.ranks.iter().enumerate() {
-            let (number, worker) = {
-                let rank = lock(rank);
-                (rank.rank, rank.worker()?)
-            };
-
-            let response = worker
-                .profile(Change::Start {
-                    start: Box::new(start.clone()),
-                    rank: number,
-                })
-                .and_then(ProfileAnswer::started)?;
-            // The storage the rank's collectors measured they hold; none on a rank the session
-            // does not select.
-            let held = response.device_storage;
-            if let Some(refusal) = self.reserve_profiling(index, held)? {
-                // The session holds the storage only while it runs: it ends here.
-                worker
-                    .profile(Change::Stop {
-                        session: start.session,
-                        reason: "refused".to_owned(),
-                        rank: number,
-                    })
-                    .and_then(ProfileAnswer::stopped)?;
-                // A refused start recorded nothing and its response names no file, so the file
-                // the rank created goes with it: the daemon starts the session once more under
-                // the same name after the cache made room, and that start creates it afresh.
-                if let Some(path) = &response.path {
-                    remove_artifact(path)?;
-                }
-                responses.push(proto::profile::RankStart {
-                    refused: Some(format!(
-                        "range_metrics holds {held} bytes of device storage for its range \
-                         profiler pass, which the quota of the rank's GPU cannot fit: {refusal}"
-                    )),
-                    selected: true,
-                    device_storage: held,
-                    ..proto::profile::RankStart::unselected(number)
-                });
-                continue;
-            }
-            responses.push(response);
-        }
-        Ok(responses)
-    }
-
-    /// The session's storage is no longer held on `index`'s device. A failure leaves the larger
-    /// reservation in the quota, which only overstates the rank's storage, so it is logged rather
-    /// than failing the session's end.
-    fn release_profiling(&self, index: usize) {
-        let failure = match self.reserve_profiling(index, 0) {
-            Ok(None) => return,
-            Ok(Some(refusal)) => refusal,
-            Err(error) => error.to_string(),
-        };
-        tracing::warn!("releasing the ended profiling session's device storage failed: {failure}");
-    }
-
-    /// Ends the profiling session `payload` names on every rank: each writes what remains and
-    /// closes its file, and the quota gives back what the session held.
-    ///
-    /// # Errors
-    ///
-    /// When the payload names no session, or a rank's worker is gone.
-    pub(crate) fn stop_profile(
-        &self,
-        session: u64,
-        reason: &str,
-    ) -> Result<Vec<proto::profile::RankStop>> {
-        let mut responses = Vec::with_capacity(self.ranks.len());
-        for (index, rank) in self.ranks.iter().enumerate() {
-            let (number, worker) = {
-                let rank = lock(rank);
-                (rank.rank, rank.worker()?)
-            };
-
-            let response = worker
-                .profile(Change::Stop {
-                    session,
-                    reason: reason.to_owned(),
-                    rank: number,
-                })
-                .and_then(ProfileAnswer::stopped)?;
-            self.release_profiling(index);
-            responses.push(response);
-        }
-        Ok(responses)
-    }
-
-    /// Turns one collector of a session off on every rank, for the quality-of-service guard.
-    ///
-    /// # Errors
-    ///
-    /// When the payload names no session or collector, or a rank's worker is gone.
-    pub(crate) fn release_profile(
-        &self,
-        session: u64,
-        collector: proto::profile::Collector,
-        reason: &str,
-    ) -> Result<Vec<proto::profile::RankRelease>> {
-        let mut responses = Vec::with_capacity(self.ranks.len());
-        for rank in &self.ranks {
-            let (number, worker) = {
-                let rank = lock(rank);
-                (rank.rank, rank.worker()?)
-            };
-
-            let response = worker
-                .profile(Change::Release {
-                    session,
-                    collector,
-                    reason: reason.to_owned(),
-                    rank: number,
-                })
-                .and_then(ProfileAnswer::released)?;
-            responses.push(response);
-        }
-        Ok(responses)
     }
 
     /// Why this epoch must end, once a change of its mappings failed part of the way.

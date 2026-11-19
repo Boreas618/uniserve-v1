@@ -54,11 +54,11 @@ build-server.workspace = true
 proto.workspace = true
 # The peer link's messages between the engine processes of an epoch, in MessagePack.
 rmp-serde.workspace = true
-# A profiling session's file.
-rusqlite.workspace = true
 rustix = { workspace = true, features = ["fs", "pipe", "system"] }
 # The deployment's module, in whose instances a model package's model opens and computes.
 registry.workspace = true
+# The built-in step probes the engine's probe runtime attaches (`probes`).
+step-probes.workspace = true
 # The scheduling policy's interface: its parameters, limits and messages, and the phase a batch
 # computes.
 scheduling.workspace = true

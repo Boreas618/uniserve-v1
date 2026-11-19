@@ -819,93 +819,6 @@ impl EngineClient {
         }
     }
 
-    /// Starts the profiling session `start` on every rank it selects, and returns each rank's
-    /// answer.
-    ///
-    /// # Errors
-    ///
-    /// Fails with the reason a rank could not start it, or when the engine ends first.
-    pub async fn start_profile(
-        &self,
-        start: &proto::profile::SessionStart,
-    ) -> Result<Vec<proto::profile::RankStart>, String> {
-        let session = wire::ProfileSession::from(start);
-        match self
-            .ask(|id| {
-                wire::engine_command::Kind::StartProfile(wire::StartProfile {
-                    id,
-                    session: Some(session),
-                })
-            })
-            .await?
-        {
-            Some(wire::operated::Reports::ProfileStarts(starts)) => {
-                Ok(starts.ranks.iter().map(Into::into).collect())
-            }
-            other => Err(unexpected("start_profile", other)),
-        }
-    }
-
-    /// Ends profiling session `session` for `reason` on every rank that records it, and returns
-    /// each rank's answer: what its file holds.
-    ///
-    /// # Errors
-    ///
-    /// Fails with the reason a rank could not end it, or when the engine ends first.
-    pub async fn stop_profile(
-        &self,
-        session: u64,
-        reason: &str,
-    ) -> Result<Vec<proto::profile::RankStop>, String> {
-        let reason = reason.to_owned();
-        match self
-            .ask(|id| {
-                wire::engine_command::Kind::StopProfile(wire::StopProfile {
-                    id,
-                    session,
-                    reason,
-                })
-            })
-            .await?
-        {
-            Some(wire::operated::Reports::ProfileStops(stops)) => {
-                Ok(stops.ranks.iter().map(Into::into).collect())
-            }
-            other => Err(unexpected("stop_profile", other)),
-        }
-    }
-
-    /// Turns `collector` of profiling session `session` off for `reason` on every rank, and
-    /// returns whether each ran it.
-    ///
-    /// # Errors
-    ///
-    /// Fails with the reason a rank could not release it, or when the engine ends first.
-    pub async fn release_profile(
-        &self,
-        session: u64,
-        collector: proto::profile::Collector,
-        reason: &str,
-    ) -> Result<Vec<proto::profile::RankRelease>, String> {
-        let reason = reason.to_owned();
-        match self
-            .ask(|id| {
-                wire::engine_command::Kind::ReleaseProfile(wire::ReleaseProfile {
-                    id,
-                    session,
-                    collector: wire::ProfileCollector::from(collector) as i32,
-                    reason,
-                })
-            })
-            .await?
-        {
-            Some(wire::operated::Reports::ProfileReleases(releases)) => {
-                Ok(releases.ranks.iter().map(Into::into).collect())
-            }
-            other => Err(unexpected("release_profile", other)),
-        }
-    }
-
     /// Replaces the step values every scheduler of the engine reads from its next step on
     /// (`proto::config::Tuning`).
     ///
@@ -949,35 +862,6 @@ impl EngineClient {
         {
             Some(wire::operated::Reports::Rooms(rooms)) => Ok(rooms.devices),
             other => Err(unexpected("measure_room", other)),
-        }
-    }
-
-    /// Switches the fence probes on (`enabled`) or off, with the probed classes `off` switched
-    /// off whatever `enabled` says, in place at the next step boundary; returns each process's
-    /// switch.
-    ///
-    /// # Errors
-    ///
-    /// Fails with the reason a process could not switch, or when the engine ends first.
-    pub async fn switch_fences(
-        &self,
-        enabled: bool,
-        off: Vec<String>,
-        kernels: bool,
-    ) -> Result<Vec<wire::FencesSwitched>, String> {
-        match self
-            .ask(|id| {
-                wire::engine_command::Kind::SwitchFences(wire::SwitchFences {
-                    id,
-                    enabled,
-                    off,
-                    kernels,
-                })
-            })
-            .await?
-        {
-            Some(wire::operated::Reports::FenceSwitches(switches)) => Ok(switches.processes),
-            other => Err(unexpected("switch_fences", other)),
         }
     }
 

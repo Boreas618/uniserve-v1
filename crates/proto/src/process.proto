@@ -607,19 +607,12 @@ message Command {
 }
 
 // The modules of the next generation: the scheduling policy, and the graphs'
-// options and probes it is captured with.
+// options it is captured with, the deployment's package among them, whose
+// probes place the graphs' probe points.
 message Prepare {
-  reserved 1;
-  reserved "kernels";
+  reserved 1, 3, 4;
+  reserved "kernels", "kernel_instance", "fence_modules";
   PackageRevision policy = 2;
-  // Which instance of each kind of layer carries the generation's kernel
-  // probes (`profiling_config.kernel_instance`); none when absent. A bucket
-  // whose serving graph holds its probes elsewhere is captured again.
-  optional uint32 kernel_instance = 3;
-  // The module classes whose instances carry the generation's fence probes
-  // (`profiling_config.fence_modules`); the family's step stack when absent.
-  // A bucket whose serving graph probes other classes is captured again.
-  optional FenceModules fence_modules = 4;
   // The options the generation's graphs are captured for; the serving
   // generation's when absent. A generation of other options captures every
   // bucket of the shapes they give the runners.
@@ -629,9 +622,10 @@ message Prepare {
 // The options a generation's CUDA graphs are captured for: the bucket catalog
 // (`cuda_graph_config`), the candidates a scored row reports
 // (`max_logprobs`), the drafts a verification holds at most
-// (`speculative_config.num_draft_tokens`), and whether CUPTI samples the
-// graphs' program counters (`profiling_config.graph_pc_sampling`).
+// (`speculative_config.num_draft_tokens`) and the deployment's package.
 message GraphOptions {
+  reserved 7;
+  reserved "graph_pc_sampling";
   // The decode batch sizes, when `decode_stated`; the worker's catalog
   // otherwise.
   repeated uint32 decode_batch_sizes = 1;
@@ -642,17 +636,11 @@ message GraphOptions {
   bool prefill_stated = 4;
   uint32 max_logprobs = 5;
   uint32 num_draft_tokens = 6;
-  bool graph_pc_sampling = 7;
   // The directory of the deployment's root package, whose module's model the
   // engines compute with; none for the engine's own model families.
   optional string package = 8;
   // The digest of what that module is built from (`proto::config::Package`).
   string package_digest = 9;
-}
-
-message FenceModules {
-  // Name patterns of module classes, `*` matching any run; empty for none.
-  repeated string patterns = 1;
 }
 
 message Switch {

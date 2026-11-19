@@ -1,15 +1,17 @@
-//! Profiler ranges: the module a forward is inside.
+//! Profiler ranges: the module or function a forward is inside.
 //!
-//! A module states its forward with [`range`], giving its class, which names the kind of module
-//! across the deployment, and its path in the model, which names this instance. A range does two
-//! things with that, and neither changes what the forward computes:
+//! A module of the model library states its forward with [`range`], giving its class, which
+//! names the kind of module across the deployment, and its path in the model, which names this
+//! instance; a function of a deployment's module that a probe attached to reports its entry and
+//! exit as two calls ([`enter`], [`Entered::exit`]), giving its name. A range does two things
+//! with that, and neither changes what the forward computes:
 //!
 //! - while a launch table is being recorded, the innermost range's path is the module path of
 //!   every launch inside it;
-//! - when execution set a [`Profiler`] on a context that launches, the range's body runs between
-//!   two range markers on the stream, which a captured graph keeps and every replay runs, and
-//!   the profiler may place a probe before and after each kernel launched inside it
-//!   ([`Profiler::launch`]).
+//! - when execution set a [`Profiler`] on a context that launches, the profiler places a probe
+//!   point at the range's entry and exit when a probe attached to it, which a captured graph
+//!   keeps and every replay runs, and around each kernel launched inside it that a probe attached
+//!   to ([`Profiler::launch`]).
 
 use std::error::Error as StdError;
 
@@ -121,14 +123,7 @@ pub fn range<T, E: From<Error>>(
 
     // The path is kept only for the launch table, and comes off whether or not the body failed.
     if recording {
-        let mut state = context.state();
-        let depth = state.paths.len();
-        state.ranges.push(crate::context::Range {
-            class: class.to_owned(),
-            path: path.to_owned(),
-            depth,
-        });
-        state.paths.push(path.to_owned());
+        context.state().paths.push(path.to_owned());
     }
     let output = body();
     if recording {
@@ -140,6 +135,60 @@ pub fn range<T, E: From<Error>>(
         profiler.exit(instance, stream).map_err(failed)?;
     }
     Ok(output)
+}
+
+/// A range entered with [`enter`], whose exit is a call of its own.
+pub struct Entered {
+    profiler: std::sync::Arc<dyn Profiler>,
+    stream: Stream,
+    instance: u32,
+}
+
+/// Enters the range of the function `function` on the installed context: what a call that
+/// reports its entry and its exit apart (a probed function of a deployment's module) does at
+/// its entry. `None` when no context that launches has a profiler, or the profiler places no
+/// point at the function.
+///
+/// # Errors
+///
+/// [`Error::Range`] when the profiler could not launch its point.
+pub fn enter(function: &str) -> crate::Result<Option<Entered>> {
+    let Some(context) = context::installed() else {
+        return Ok(None);
+    };
+    let profiler = context.state().profiler.clone();
+    let (Some(profiler), Some(stream)) = (profiler, context.stream().cloned()) else {
+        return Ok(None);
+    };
+    let entered = profiler
+        .enter(function, "", &stream)
+        .map_err(|source| Error::Range {
+            class: function.to_owned(),
+            path: String::new(),
+            source,
+        })?;
+    Ok(entered.map(|instance| Entered {
+        profiler,
+        stream,
+        instance,
+    }))
+}
+
+impl Entered {
+    /// Exits the range: the profiler's point at its exit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Range`] when the profiler could not launch its point.
+    pub fn exit(self) -> crate::Result<()> {
+        self.profiler
+            .exit(self.instance, &self.stream)
+            .map_err(|source| Error::Range {
+                class: String::new(),
+                path: String::new(),
+                source,
+            })
+    }
 }
 
 /// The path of the innermost range the thread's forward is inside, or the empty path outside
@@ -183,42 +232,6 @@ mod tests {
             paths(&context),
             ["", "layers.0", "layers.0.mlp", "layers.0", ""]
         );
-    }
-
-    /// A recording states every range the forward entered, in entry order, with the ranges that
-    /// enclosed it, and starts over with the next recording.
-    #[test]
-    fn a_recording_states_the_ranges_entered_and_their_nesting() {
-        let context = scale_context();
-        context.record_launches();
-        let _guard = context.enter();
-
-        range("Stack", "model", || {
-            range("Layer", "model.layers.0", || {
-                range("Mlp", "model.layers.0.mlp", launch_scale)
-            })?;
-            range("Layer", "model.layers.1", launch_scale)
-        })
-        .unwrap();
-
-        let ranges: Vec<(String, String, usize)> = context
-            .take_ranges()
-            .into_iter()
-            .map(|range| (range.class, range.path, range.depth))
-            .collect();
-        let named = |class: &str, path: &str, depth| (class.to_owned(), path.to_owned(), depth);
-        assert_eq!(
-            ranges,
-            [
-                named("Stack", "model", 0),
-                named("Layer", "model.layers.0", 1),
-                named("Mlp", "model.layers.0.mlp", 2),
-                named("Layer", "model.layers.1", 1),
-            ]
-        );
-
-        context.record_launches();
-        assert!(context.take_ranges().is_empty());
     }
 
     #[test]

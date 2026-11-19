@@ -1068,20 +1068,18 @@ impl Default for PeakMemory {
 /// The options a kernel generation captures the engines' CUDA graphs for: the bucket catalog
 /// (`cuda_graph_config`), the candidates every sampling graph computes for a scored row
 /// (`max_logprobs`), the drafts a verification holds at most
-/// (`speculative_config.num_draft_tokens`), and whether CUPTI samples the program counters of
-/// the graphs, which it attributes only in graphs captured while it samples
-/// (`profiling_config.graph_pc_sampling`). A generation whose options differ from the serving
-/// one's captures every graph again, for the shapes they give the engines' runners
+/// (`speculative_config.num_draft_tokens`), and the deployment's package, whose model and
+/// probes the graphs launch. A generation whose options differ from the serving one's captures
+/// every graph again, for the shapes they give the engines' runners
 /// ([`EngineConfig::graph_options`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraphOptions {
     pub cuda_graph: CudaGraphConfig,
     pub max_logprobs: u32,
     pub num_draft_tokens: u32,
-    pub graph_pc_sampling: bool,
     /// The deployment's root package the model computes with ([`EngineConfig::package`]):
-    /// another source builds another module, which computes another forward, so every graph is
-    /// captured again.
+    /// another source builds another module, which computes another forward and whose probes
+    /// may attach to other kernels, so every graph is captured again.
     #[serde(default)]
     pub package: Option<Package>,
 }
@@ -1124,7 +1122,6 @@ impl From<&GraphOptions> for crate::process::GraphOptions {
             prefill_stated,
             max_logprobs: options.max_logprobs,
             num_draft_tokens: options.num_draft_tokens,
-            graph_pc_sampling: options.graph_pc_sampling,
             package: options
                 .package
                 .as_ref()
@@ -1158,7 +1155,6 @@ impl TryFrom<crate::process::GraphOptions> for GraphOptions {
             },
             max_logprobs: wire.max_logprobs,
             num_draft_tokens: wire.num_draft_tokens,
-            graph_pc_sampling: wire.graph_pc_sampling,
             package: wire.package.map(|directory| Package {
                 directory,
                 digest: wire.package_digest,
@@ -1177,7 +1173,6 @@ impl From<&GraphOptions> for crate::request::wire::GraphOptions {
             prefill_stated: process.prefill_stated,
             max_logprobs: process.max_logprobs,
             num_draft_tokens: process.num_draft_tokens,
-            graph_pc_sampling: process.graph_pc_sampling,
             package: process.package,
             package_digest: process.package_digest,
         }
@@ -1196,7 +1191,6 @@ impl TryFrom<crate::request::wire::GraphOptions> for GraphOptions {
             prefill_stated: wire.prefill_stated,
             max_logprobs: wire.max_logprobs,
             num_draft_tokens: wire.num_draft_tokens,
-            graph_pc_sampling: wire.graph_pc_sampling,
             package: wire.package,
             package_digest: wire.package_digest,
         })
@@ -1650,72 +1644,18 @@ mod media {
     }
 }
 
-/// The workers' always-on profiling (`profiling_config`): the fence
-/// probes at the entry and exit of the model's modules, which export
-/// per-step durations by module class, the kernel probes of each kind of
-/// layer, and how far back the request timelines reach (`docs/profiling.md`).
+/// What the engine's host ranges and the request timelines show (`profiling_config`,
+/// `docs/profiling.md`). What a deployment measures of its own calls, kernels and functions is
+/// its probes' (`specs/design.md` §9), which its package registers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProfilingConfig {
-    /// Whether the probes record: the device switch every probe reads,
-    /// changed in place, at the engine's next step boundary.
-    #[reload(step)]
-    pub fence_probes: bool,
-    /// Name patterns (`*` matches any run) of the module classes whose
-    /// instances carry probes in the CUDA graphs the engines capture. Empty for no probe; the
-    /// model family's step stack (the decoder or denoiser stack, one instance per step) when
-    /// unset. Probes are captured into the graphs, so a change is a kernel generation: every
-    /// bucket is captured again with the probes moved, by the range markers an engine installs
-    /// when it starts with probes; a change from no probe takes a new epoch, which installs them
-    /// ([`fence_effect`]).
-    #[reload(by = fence_effect)]
-    pub fence_modules: Option<Vec<String>>,
-    /// Name patterns (`*` matches any run) of the probed module classes whose
-    /// probes are off while `fence_probes` is on: the classes whose
-    /// probes cost more than the always-on budget. Changed in place, at the
-    /// engine's next step boundary, as `fence_probes` is.
-    #[reload(step)]
-    pub fence_probes_off: Vec<String>,
-    /// Whether every worker enables CUPTI's PC sampling before it captures
-    /// its CUDA graphs and keeps it enabled, stopped between sessions, so
-    /// that sessions attribute the samples of graph kernels. CUPTI then
-    /// refuses PM sampling, the range profiler and whole-graph activity
-    /// records, so sessions of those are refused. CUPTI attributes only the
-    /// graphs captured while it samples, so a change is a kernel generation:
-    /// the serving engines switch CUPTI's mode, capture every graph again
-    /// under it in the background and switch to them whole, and switch the
-    /// mode back when the generation is given back.
-    #[reload(generation)]
-    pub graph_pc_sampling: bool,
-    /// Whether the engine's NVTX ranges (the `uniserve.worker` domain and
-    /// the scheduler's and control thread's ranges) are emitted from the
-    /// epoch's start, for a profiler that records them, such as Nsight
-    /// Systems; a session's `timeline` collector turns them on while it
-    /// records either way. They are host ranges no graph captures: every main process switches
-    /// them with its engine's next step values ([`Tuning`]).
+    /// Whether the engine's NVTX ranges (the `uniserve.worker` domain and the scheduler's and
+    /// control thread's ranges) are emitted, for a profiler that records them, such as Nsight
+    /// Systems. They are host ranges no graph captures: every main process switches them with
+    /// its engine's next step values ([`Tuning`]).
     #[reload(step)]
     pub nvtx_ranges: bool,
-    /// A profiling session the serving epoch's workers run (`docs/profiling.md`): its
-    /// collectors, its window and its output directory. While it is stated, the session starts
-    /// at the engine's next step boundary and records until its window ends, its guard ends it,
-    /// or its epoch stops executing; a change ends the running session, every worker writing its
-    /// file, and starts the new one, and removing it ends the running one. Each state the
-    /// session enters is a `log` event of source `profile`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[reload(step)]
-    pub session: Option<crate::profile::SessionRequest>,
-    /// Which instance of each kind of layer carries a kernel probe before and after each of its
-    /// kernels, by its position among the layers of its kind in launch order (the last when the
-    /// kind has fewer), beside a pair around every kernel outside the layers; no kernel probe is
-    /// placed when unset (`docs/profiling.md`). Probes are captured into the CUDA graphs, so a
-    /// change is a kernel generation: every bucket is captured again with the probes moved.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[reload(generation)]
-    pub kernel_instance: Option<u32>,
-    /// Whether the kernel probes the graphs carry record: their device switch, changed in place
-    /// at the engine's next step boundary, as `fence_probes` is.
-    #[reload(step)]
-    pub kernel_probes: bool,
     /// How far back a read of the `span` events reaches: the spans that ended longer ago are not
     /// read, whatever the processes' rings still hold. Read by the leader at each query.
     #[serde(with = "values::duration")]
@@ -1726,32 +1666,10 @@ pub struct ProfilingConfig {
 /// How far back a read of the `span` events reaches by default: five minutes.
 pub const DEFAULT_SPAN_WINDOW: Duration = Duration::from_secs(300);
 
-/// How a change of `profiling_config.fence_modules` from `previous` to `next` takes effect: a
-/// kernel generation, whose captures place the probes on the classes `next` names, in an engine
-/// that started with probes and so installed the range markers; from no probe (an empty list),
-/// and at a start, a new epoch, which installs them.
-pub fn fence_effect(
-    previous: Option<&Option<Vec<String>>>,
-    _next: &Option<Vec<String>>,
-) -> crate::reload::Effect {
-    match previous {
-        Some(Some(patterns)) if patterns.is_empty() => crate::reload::Effect::Epoch,
-        Some(_) => crate::reload::Effect::Generation,
-        None => crate::reload::Effect::Epoch,
-    }
-}
-
 impl Default for ProfilingConfig {
     fn default() -> Self {
         Self {
-            fence_probes: true,
-            fence_modules: None,
-            fence_probes_off: Vec::new(),
-            graph_pc_sampling: false,
             nvtx_ranges: false,
-            session: None,
-            kernel_instance: None,
-            kernel_probes: true,
             span_window: DEFAULT_SPAN_WINDOW,
         }
     }
@@ -2282,14 +2200,7 @@ impl EngineConfig {
             refill_token_cost: _,
         } = speculative;
         let ProfilingConfig {
-            fence_probes: _,
-            fence_modules: _,
-            fence_probes_off: _,
-            graph_pc_sampling: _,
             nvtx_ranges: _,
-            session: _,
-            kernel_instance: _,
-            kernel_probes: _,
             span_window: _,
         } = profiling;
         BuildPart {
@@ -2315,21 +2226,15 @@ impl EngineConfig {
         }
     }
 
-    /// Takes from `target` the values a kernel generation moves the serving engines to (the
-    /// probes' places, `profiling_config.kernel_instance` and `fence_modules`,
-    /// `moe_config.microbatches`, and the graph options: the bucket catalog, `max_logprobs`,
-    /// `speculative_config.num_draft_tokens` and `profiling_config.graph_pc_sampling`): what a
-    /// relaunch and a standby start from once the generation committed.
+    /// Takes from `target` the values a kernel generation moves the serving engines to
+    /// (`moe_config.microbatches`, and the graph options: the bucket catalog, `max_logprobs` and
+    /// `speculative_config.num_draft_tokens`): what a relaunch and a standby start from once the
+    /// generation committed.
     pub fn take_generation(&mut self, target: &EngineConfig) {
-        self.profiling.kernel_instance = target.profiling.kernel_instance;
-        self.profiling
-            .fence_modules
-            .clone_from(&target.profiling.fence_modules);
         self.moe.microbatches = target.moe.microbatches;
         self.cuda_graph.clone_from(&target.cuda_graph);
         self.max_logprobs = target.max_logprobs;
         self.speculative.num_draft_tokens = target.speculative.num_draft_tokens;
-        self.profiling.graph_pc_sampling = target.profiling.graph_pc_sampling;
     }
 
     /// The options this configuration's kernel generations capture the CUDA graphs for
@@ -2339,7 +2244,6 @@ impl EngineConfig {
             cuda_graph: self.cuda_graph.clone(),
             max_logprobs: self.max_logprobs,
             num_draft_tokens: self.speculative.num_draft_tokens,
-            graph_pc_sampling: self.profiling.graph_pc_sampling,
             package: self.package.clone(),
         }
     }

@@ -24,7 +24,6 @@ use crate::qwen4_exp::config::Config;
 pub const FAMILY: Family = Family {
     request: processing::qwen::QWEN4_EXP,
     model: Model::Text(&CAUSAL_LM),
-    step_stack: crate::qwen4_exp::causal_lm::TRANSFORMER,
 };
 
 /// The family value the registration loads through.

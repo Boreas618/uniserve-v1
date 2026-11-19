@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::histogram::Histogram;
 
 /// One state of one observed stream's device time: the key of
 /// [`ForwardStats::stream_us`].
@@ -35,17 +34,6 @@ pub struct BlockingCall {
     pub thread: String,
     /// The driver call.
     pub call: String,
-}
-
-/// One module class of the steps of one stage: the key of
-/// [`ForwardStats::fence_seconds`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct FenceStep {
-    /// The steps' stage: their call kind, such as `decode`.
-    pub stage: String,
-    /// The module class (the name its modules give their profiler range), or
-    /// `step` for the step's span between its markers.
-    pub module: String,
 }
 
 /// Worker-local forward/kernel counters folded into scheduler stats.
@@ -83,14 +71,6 @@ pub struct ForwardStats {
     /// device, by thread and call ([`BlockingCall`]). A serving call of the
     /// worker that made one failed.
     pub blocking_calls: BTreeMap<BlockingCall, u64>,
-    /// Per-step durations from the fence probes in seconds, by stage and module class
-    /// ([`FenceStep`]): a step's summed durations of the module class's
-    /// probed instances, or the step's span between its markers for the
-    /// class `step`, of the steps of that stage.
-    pub fence_seconds: BTreeMap<FenceStep, Histogram>,
-    /// Fence probe records the rank's reader lost: overwritten before it
-    /// read them.
-    pub fence_records_lost: u64,
     /// The operator launches of the rank's serving forwards, by operator and kernel:
     /// each entry of a replayed graph's launch table, and of the profile run's table of a
     /// forward run eagerly. A rank states them about once a second rather than with every
@@ -103,8 +83,6 @@ pub struct ForwardStats {
     /// them. The ranks of a tensor-parallel group route the same tokens, and only its first rank
     /// counts them, so the ranks' counts of one batch add up to the batch's.
     pub expert_tokens: BTreeMap<String, Vec<u64>>,
-    /// Each profiling session's progress on the rank, by session.
-    pub profile: BTreeMap<u64, ProfileProgress>,
     /// Attention kernel launch count.
     pub attention_launches: u64,
     /// Cumulative attention kernel time in microseconds.
@@ -147,27 +125,6 @@ pub struct ForwardStats {
     pub spec_verify_path_counts: BTreeMap<String, u64>,
 }
 
-/// One profiling session's progress on a rank since its previous report, or summed over
-/// reports and ranks.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProfileProgress {
-    /// The steps of its window the rank recorded.
-    pub steps: u64,
-    /// The bytes its file grew by.
-    pub bytes: u64,
-    /// The ranks whose window ended: 1 in the report of the rank's window's end.
-    pub windows_ended: u64,
-}
-
-impl ProfileProgress {
-    /// Adds `other`'s progress, saturating at the wire representation's limit.
-    pub fn add(&mut self, other: &Self) {
-        self.steps = self.steps.saturating_add(other.steps);
-        self.bytes = self.bytes.saturating_add(other.bytes);
-        self.windows_ended = self.windows_ended.saturating_add(other.windows_ended);
-    }
-}
-
 impl ForwardStats {
     /// Add another invocation's counters, retaining every keyed breakdown.
     /// Counters saturate at the wire representation's unsigned 64-bit limit.
@@ -194,15 +151,6 @@ impl ForwardStats {
             ),
         ] {
             add_counts(target, values);
-        }
-        for (session, progress) in &other.profile {
-            self.profile.entry(*session).or_default().add(progress);
-        }
-        for (name, histogram) in &other.fence_seconds {
-            self.fence_seconds
-                .entry(name.clone())
-                .or_default()
-                .merge(histogram);
         }
 
         for (target, value) in [
@@ -236,7 +184,6 @@ impl ForwardStats {
                 &mut self.text_decode_position_relay_misses,
                 other.text_decode_position_relay_misses,
             ),
-            (&mut self.fence_records_lost, other.fence_records_lost),
             (&mut self.spec_verify_rows, other.spec_verify_rows),
             (
                 &mut self.spec_verify_draft_tokens,
@@ -284,11 +231,8 @@ impl ForwardStats {
             && self.mode_us.is_empty()
             && self.stream_us.is_empty()
             && self.blocking_calls.is_empty()
-            && self.fence_seconds.is_empty()
             && self.kernel_launches.is_empty()
             && self.expert_tokens.is_empty()
-            && self.fence_records_lost == 0
-            && self.profile.is_empty()
             && self.attention_launches == 0
             && self.attention_us == 0
             && self.attention_backend_counts.is_empty()
@@ -324,37 +268,6 @@ fn add_counts<K: Ord + Clone>(target: &mut BTreeMap<K, u64>, values: &BTreeMap<K
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Merging two spans of worker counters adds their fence histograms step class by step
-    /// class, and a span with only fence durations is not empty.
-    #[test]
-    fn merged_spans_add_their_fence_durations() {
-        let step = FenceStep {
-            stage: "decode".to_owned(),
-            module: "step".to_owned(),
-        };
-        let span = |seconds: &[f64]| {
-            let mut histogram = Histogram::new();
-            for &value in seconds {
-                histogram.observe(value);
-            }
-            ForwardStats {
-                fence_seconds: [(step.clone(), histogram)].into(),
-                ..ForwardStats::default()
-            }
-        };
-
-        let mut stats = ForwardStats::default();
-        assert!(stats.is_empty());
-        stats.merge(&span(&[0.002]));
-        stats.merge(&span(&[0.004, 0.006]));
-        assert!(!stats.is_empty());
-
-        let merged = &stats.fence_seconds[&step];
-        assert_eq!(merged.count(), 3);
-        assert!((merged.sum() - 0.012).abs() < 1e-12);
-        assert_eq!(merged.max(), Some(0.006));
-    }
 
     /// Merging two ranks' expert counts adds them expert by expert in each layer, keeps a layer
     /// only one of them counted, and a span with only expert counts is not empty.

@@ -713,7 +713,7 @@ pub(crate) fn start(
 
     // The always-on counters, once the ranks are warm: every stream a runner computes on is
     // `device`, and every one the copies of a rank's blocks move on is `copy`. A graph's launch
-    // is one record unless the deployment keeps PC sampling on, which refuses that record.
+    // is one record.
     let streams: Vec<(&'static str, platform::Stream)> = ranks
         .iter()
         .flat_map(|rank| rank.streams.iter().cloned())
@@ -721,7 +721,7 @@ pub(crate) fn start(
     let counters = if streams.is_empty() {
         None
     } else {
-        Counters::start(&streams, !launch.engine_config.profiling.graph_pc_sampling)
+        Counters::start(&streams, true)
     };
 
     let peers = binding.served_by_peers()?;
@@ -933,7 +933,7 @@ fn start_peer(
     let counters = if streams.is_empty() {
         None
     } else {
-        Counters::start(&streams, !launch.engine_config.profiling.graph_pc_sampling)
+        Counters::start(&streams, true)
     };
 
     let capacities = capacities(&ranks, &open, (&[], Vec::new()))?;
@@ -1172,22 +1172,20 @@ fn weight_binding(
     Ok(Arc::new(WeightBinding::new(served, target, remotes)))
 }
 
-/// Installs what the deployment's always-on profiling captures into every graph of the devices
-/// `model_runner` serves, after setting the NVTX ranges' switch as `profiling_config.nvtx_ranges`
-/// states: the range markers of the classes `profiling_config.fence_modules` names,
-/// or of the family's step stack when it names none ([`ModelRunner::step_stack`]), and the
-/// kernel probes of the layers of the step stack `profiling_config.kernel_instance` places, with
-/// their modules compiled through `compiler`, the compile cache of the devices; and PC sampling
-/// when `graph_pc_sampling` keeps it on, which CUPTI attributes to a graph only when enabled before
-/// its capture; otherwise the counters' record of each graph launch as a whole, in which the
-/// executables are then instantiated ([`crate::profiling::counters::record_whole_graphs`]).
+/// Installs the probe points of the devices `model_runner` serves, after setting the NVTX
+/// ranges' switch as `profiling_config.nvtx_ranges` states and starting the engine's probe
+/// runtime over the deployment's package: the range markers on every device, with their modules
+/// compiled through `compiler`, the compile cache of the devices, placing in the first
+/// generation's graphs the device functions the package's probes attach to
+/// (`crate::probes::device`); and the counters' record of each graph launch as a whole, in which
+/// the executables are then instantiated ([`crate::profiling::counters::record_whole_graphs`]).
 ///
 /// Called before the ranks' workers start and capture the warm-up's graphs.
 ///
 /// # Errors
 ///
-/// A deployment that places markers on a start of no device, a marker module that does not
-/// compile or load, or a device that cannot enable sampling.
+/// A marker module that does not compile or load, or a device that cannot hold the markers'
+/// buffers.
 fn instrument(
     launch: &EngineArgs,
     model_runner: &ModelRunner,
@@ -1195,12 +1193,13 @@ fn instrument(
 ) -> Result<()> {
     let profiling = &launch.engine_config.profiling;
     crate::profiling::ranges::set_enabled(profiling.nvtx_ranges);
-    let devices = model_runner.devices();
-    let classes = crate::profiling::markers::classes(profiling, model_runner.step_stack());
-    // The kernel probes are stamps of the range markers too.
-    if !classes.is_empty() || profiling.kernel_instance.is_some() {
-        let compiler =
-            compiler.context("the range markers are placed on a start that holds no device")?;
+    let package = launch.engine_config.package.as_ref();
+    crate::probes::start(package);
+
+    // A start of no device places no stamp, so its graphs carry none.
+    if let Some(compiler) = compiler
+        && !model_runner.devices().is_empty()
+    {
         let sources = [
             (
                 kernels::range_marker::SOURCE,
@@ -1211,7 +1210,8 @@ fn instrument(
                 kernels::range_marker::clock(),
             ),
         ];
-        let kernels = devices
+        let kernels = model_runner
+            .devices()
             .iter()
             .map(|&device| {
                 let images = compiler.images(device, &sources)?;
@@ -1222,29 +1222,12 @@ fn instrument(
                 Ok((device, kernels))
             })
             .collect::<Result<Vec<_>>>()?;
-        crate::profiling::markers::Markers::install(
-            kernels,
-            classes,
-            (
-                profiling.fence_probes,
-                &profiling.fence_probes_off,
-                profiling.kernel_probes,
-            ),
-            model_runner.step_stack().to_owned(),
-            profiling.kernel_instance,
-        )
-        .context("installing the range markers")?;
+        let markers = crate::profiling::markers::Markers::install(kernels, crate::probes::close)
+            .context("installing the range markers")?;
+        markers.place(0, crate::probes::device(package));
     }
 
-    if profiling.graph_pc_sampling {
-        for device in devices {
-            let context = platform::PrimaryContext::retain(*device)?;
-            crate::profiling::pc_sampling::enable(&context)
-                .context("enabling PC sampling for this rank's graphs")?;
-        }
-    } else {
-        crate::profiling::counters::record_whole_graphs();
-    }
+    crate::profiling::counters::record_whole_graphs();
     Ok(())
 }
 
