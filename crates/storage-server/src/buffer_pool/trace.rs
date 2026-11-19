@@ -302,7 +302,10 @@ impl Trace {
         };
         let image = rmp_serde::to_vec(pool).map_err(io::Error::other)?;
         trace.record(&Input::Image(image))?;
-        trace.stamp(pool.now)?;
+        // A pool told no time yet (a new one) states no clock to pair with the real time.
+        if pool.now > 0 {
+            trace.stamp(pool.now)?;
+        }
         Ok(trace)
     }
 
