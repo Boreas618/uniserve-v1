@@ -149,6 +149,9 @@ pub(crate) struct Schedule {
     /// Whether the serving registry was made by [`Schedule::recover`] and has not completed a
     /// `pick` since: a fault of it then ends the scheduler.
     recovering: bool,
+    /// Whether a fault made the schedule a switch kept serve again ([`Schedule::recover`]): the
+    /// generation's rollback that follows finds it serving already.
+    restored: bool,
     /// The calls that reached the schedule.
     pub calls: u64,
 }
@@ -169,6 +172,7 @@ impl Schedule {
             records,
             fuel,
             recovering: false,
+            restored: false,
             calls: 0,
         })
     }
@@ -184,15 +188,20 @@ impl Schedule {
         self.binding.prepare(next);
         self.binding.switch();
         self.recovering = false;
+        self.restored = false;
         Ok(())
     }
 
-    /// The schedule the last switch replaced serves again.
+    /// The schedule the last switch replaced serves again; it already does when a fault of the
+    /// switched one restored it.
     ///
     /// # Errors
     ///
     /// No switch is kept to roll back to.
     pub(crate) fn rollback(&mut self) -> Result<(), super::Error> {
+        if std::mem::take(&mut self.restored) {
+            return Ok(());
+        }
         match self.binding.rollback() {
             Some(_) => {
                 self.recovering = false;
@@ -207,6 +216,7 @@ impl Schedule {
     /// The trial of the last switch ends in its favour: the schedule it replaced is dropped.
     pub(crate) fn commit(&mut self) {
         self.binding.commit();
+        self.restored = false;
     }
 
     /// Whether a fault of the serving schedule can be recovered from: unless it was made by a
@@ -222,10 +232,13 @@ impl Schedule {
     ///
     /// The fresh registry's fault; the faulted one then stays, and the scheduler fails.
     pub(crate) fn recover(&mut self) -> Result<(), Fault> {
-        if self.binding.rollback().is_none() {
-            let module = self.binding.serving().module.clone();
-            let fresh = served(module, &self.records, self.fuel)?;
-            *self.binding.serving_mut() = fresh;
+        match self.binding.rollback() {
+            Some(_) => self.restored = true,
+            None => {
+                let module = self.binding.serving().module.clone();
+                let fresh = served(module, &self.records, self.fuel)?;
+                *self.binding.serving_mut() = fresh;
+            }
         }
         self.recovering = true;
         Ok(())

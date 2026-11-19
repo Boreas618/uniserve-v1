@@ -485,17 +485,22 @@ impl Leader {
         })
     }
 
-    /// The route the deployment's schedule gives `request` over `candidates`, its module loaded
-    /// first, off the runtime's threads, when the serving package's is not.
+    /// The route the deployment's schedule gives `request` over `candidates`: the schedule of the
+    /// module the serving engines run, loaded first, off the runtime's threads, when another is.
     async fn scheduled(
         &self,
         candidates: &[Candidate],
         request: &proto::request::GenerationRequest,
     ) -> Option<(usize, usize)> {
-        let config = service::lock(&candidates[0].replica.config).clone();
+        let replica = &candidates[0].replica;
+        let config = service::lock(&replica.config).clone();
+        let package = service::lock(&replica.served).as_ref().map_or_else(
+            || config.package.clone(),
+            |args| args.engine_config.package.clone(),
+        );
         let routes = &self.replicas.routes;
-        if !routes.loaded(config.package.as_ref()) {
-            let (loading, package) = (Arc::clone(routes), config.package.clone());
+        if !routes.loaded(package.as_ref()) {
+            let loading = Arc::clone(routes);
             let loaded = tokio::task::spawn_blocking(move || loading.load(package.as_ref())).await;
             if let Ok(Err(error)) = loaded {
                 warn!("the deployment's schedule does not load on the request path: {error}");
