@@ -66,14 +66,6 @@ use ::storage::protocol::{
 use crate::child::Process;
 use crate::{Attachment, ClientId, Handling, Server, StorageId, invalid};
 
-/// An exposure's allocations, each region's allocation and offset in it, and each allocation's
-/// fabric handle with its bytes, as [`Server::expose`] resolved them.
-pub(super) type Exposed = (
-    Vec<Allocation>,
-    Vec<(usize, u64)>,
-    Vec<Option<(FabricHandle, u64)>>,
-);
-
 /// A task the Transfer Server runs, as the server keeps it.
 pub(super) struct Task {
     /// Who learns of the task's progress and end.
@@ -231,13 +223,12 @@ impl Exposure {
     }
 }
 
-/// A region resolved to one of the server's allocations: the allocation,
-/// the storage it lies in, the offset of the region's first byte and the
-/// allocation's size.
-struct Resolved {
+/// One of the server's allocations as the Transfer Server maps it
+/// ([`Event::Allocation`], the Transfer Server's own `Mapping` of it): the
+/// allocation, the end of the link it lies at and its size.
+struct Mapping {
     allocation: Allocation,
     end: LinkEnd,
-    base: u64,
     bytes: u64,
     /// The descriptor the Transfer Server needs, unless it is an
     /// allocation of another host.
@@ -422,22 +413,22 @@ impl Server {
                     "a host exposes its own retained tensors and host regions' parts",
                 ));
             }
-            let resolved = self.resolve(deployment, region, false)?;
+            let (mapping, base) = self.resolve(deployment, region, false)?;
             let index = match allocations
                 .iter()
-                .position(|known| *known == resolved.allocation)
+                .position(|known| *known == mapping.allocation)
             {
                 Some(index) => index,
                 None => {
-                    allocations.push(resolved.allocation.clone());
+                    allocations.push(mapping.allocation.clone());
                     allocations.len() - 1
                 }
             };
-            placed.push((index, resolved.base));
-            need(&mut needed, resolved);
+            placed.push((index, base));
+            need(&mut needed, mapping);
         }
-        for (allocation, resolved) in needed {
-            self.give(transfer_server, allocation, &resolved);
+        for (allocation, mapping) in needed {
+            self.give(transfer_server, allocation, &mapping);
         }
         // A storage's creator may have recorded its fabric handle, which a
         // reader of the same fabric prefers to a READ.
@@ -463,12 +454,17 @@ impl Server {
 
     /// Have the Transfer Server register an exposure's allocations with its agent of
     /// `transport`, and hold the connection of `client`, the peer, until it reports them and
-    /// `request` gets its response: requests get their responses in order.
+    /// `request` gets its response: requests get their responses in order. `allocations`,
+    /// `regions` and `fabric` are the exposure as [`Server::expose`] resolved it: its
+    /// allocations, each region's allocation and offset in it, and each allocation's fabric
+    /// handle with its bytes.
     pub(super) fn begin_exposure(
         &mut self,
         client: ClientId,
         request: u64,
-        (allocations, regions, fabric): Exposed,
+        allocations: Vec<Allocation>,
+        regions: Vec<(usize, u64)>,
+        fabric: Vec<Option<(FabricHandle, u64)>>,
         transport: scheduling::kv::Transport,
     ) {
         let Some(transfer_server) = self.transfers.client else {
@@ -619,7 +615,7 @@ impl Server {
         // Every span is checked before anything is given or forwarded, so
         // a refused task copies nothing.
         let mut moves = Vec::with_capacity(spans.len());
-        let mut needed: BTreeMap<Allocation, Resolved> = BTreeMap::new();
+        let mut needed: BTreeMap<Allocation, Mapping> = BTreeMap::new();
         let mut bytes = 0_u64;
         for span in spans {
             if span.bytes == 0 || span.rows == 0 {
@@ -655,12 +651,13 @@ impl Server {
                 if matches!(span.source, Region::Remote { .. }) {
                     return Err(crossing);
                 }
-                let source = self.resolve(deployment, &span.source, false)?;
+                let (source, base) = self.resolve(deployment, &span.source, false)?;
                 if matches!(source.allocation, Allocation::Fabric { .. }) {
                     return Err(crossing);
                 }
                 let source_offset = within(
                     &source,
+                    base,
                     span.source_offset,
                     extent(span.source_pitch)?,
                     "source",
@@ -683,9 +680,10 @@ impl Server {
                 need(&mut needed, source);
                 continue;
             }
-            let destination = self.resolve(deployment, &span.destination, true)?;
+            let (destination, base) = self.resolve(deployment, &span.destination, true)?;
             let destination_offset = within(
                 &destination,
+                base,
                 span.destination_offset,
                 extent(span.destination_pitch)?,
                 "destination",
@@ -706,7 +704,7 @@ impl Server {
                     (source, span.source_offset)
                 }
                 region => {
-                    let source = self.resolve(deployment, region, false)?;
+                    let (source, base) = self.resolve(deployment, region, false)?;
                     if matches!(source.allocation, Allocation::Fabric { .. })
                         && matches!(destination.allocation, Allocation::Fabric { .. })
                     {
@@ -714,6 +712,7 @@ impl Server {
                     }
                     let offset = within(
                         &source,
+                        base,
                         span.source_offset,
                         extent(span.source_pitch)?,
                         "source",
@@ -741,8 +740,8 @@ impl Server {
             need(&mut needed, destination);
         }
 
-        for (allocation, resolved) in needed {
-            self.give(transfer_server, allocation, &resolved);
+        for (allocation, mapping) in needed {
+            self.give(transfer_server, allocation, &mapping);
         }
         let task = Task {
             owner,
@@ -775,18 +774,17 @@ impl Server {
         else {
             return Err(invalid("a moved storage was released"));
         };
-        let resolved = |storage: StorageId, record: &::storage::protocol::StorageRecord| Resolved {
+        let mapping = |storage: StorageId, record: &::storage::protocol::StorageRecord| Mapping {
             allocation: Allocation::Storage { storage },
             end: LinkEnd::from(record.location),
-            base: 0,
             bytes: record.bytes,
             attachment: Some(Attachment::Storage(storage)),
             writable: false,
         };
-        let from = resolved(source, &from.record);
-        let to = Resolved {
+        let from = mapping(source, &from.record);
+        let to = Mapping {
             writable: true,
-            ..resolved(target, &to.record)
+            ..mapping(target, &to.record)
         };
         // One row of the whole storage; its pitches are unused.
         let moves = vec![Move {
@@ -844,33 +842,34 @@ impl Server {
 
     /// Give the Transfer Server `allocation` with its descriptor, unless it
     /// has it already.
-    fn give(&mut self, transfer_server: ClientId, allocation: Allocation, resolved: &Resolved) {
+    fn give(&mut self, transfer_server: ClientId, allocation: Allocation, mapping: &Mapping) {
         if !self.transfers.given.insert(allocation.clone()) {
             return;
         }
-        let Some(attachment) = resolved.attachment else {
+        let Some(attachment) = mapping.attachment else {
             return;
         };
         self.events.push((
             transfer_server,
             Event::Allocation {
                 allocation,
-                end: resolved.end.clone(),
-                bytes: resolved.bytes,
-                writable: resolved.writable,
+                end: mapping.end.clone(),
+                bytes: mapping.bytes,
+                writable: mapping.writable,
             },
             vec![attachment],
         ));
     }
 
-    /// The allocation `region` names, for the caller's `deployment`; a
-    /// `destination` is written, so it is no read-only tensor.
+    /// The allocation `region` names, for the caller's `deployment`, with the
+    /// offset of the region's first byte in it; a `destination` is written,
+    /// so it is no read-only tensor.
     fn resolve(
         &self,
         deployment: &str,
         region: &Region,
         destination: bool,
-    ) -> Result<Resolved, (ErrorKind, String)> {
+    ) -> Result<(Mapping, u64), (ErrorKind, String)> {
         match region {
             Region::Tensor { key, at } => {
                 // The copy at `at`, or the key's only copy.
@@ -909,16 +908,16 @@ impl Server {
                     .get(&tensor.storage)
                     .ok_or_else(|| invalid(&format!("{} has no storage", tensor.name)))?;
                 let end = LinkEnd::from(storage.record.location);
-                Ok(Resolved {
+                let mapping = Mapping {
                     allocation: Allocation::Storage {
                         storage: tensor.storage,
                     },
                     end,
-                    base: tensor.offset,
                     bytes: storage.record.bytes,
                     attachment: Some(Attachment::Storage(tensor.storage)),
                     writable: self.writable(tensor.storage),
-                })
+                };
+                Ok((mapping, tensor.offset))
             }
             Region::Part { region, rank } => {
                 let (storage, bytes) = self.part_storage(deployment, region, *rank).ok_or_else(
@@ -928,32 +927,34 @@ impl Server {
                         ))
                     },
                 )?;
-                Ok(Resolved {
+                let mapping = Mapping {
                     allocation: Allocation::Storage { storage },
                     end: LinkEnd::Host,
-                    base: 0,
                     bytes,
                     attachment: Some(Attachment::Storage(storage)),
                     writable: true,
-                })
+                };
+                Ok((mapping, 0))
             }
             Region::Fabric {
                 handle,
                 gpu,
                 bytes,
                 offset,
-            } => Ok(Resolved {
-                allocation: Allocation::Fabric {
-                    handle: *handle,
-                    gpu: *gpu,
+            } => {
+                let mapping = Mapping {
+                    allocation: Allocation::Fabric {
+                        handle: *handle,
+                        gpu: *gpu,
+                        bytes: *bytes,
+                    },
+                    end: LinkEnd::Device { gpu: *gpu },
                     bytes: *bytes,
-                },
-                end: LinkEnd::Device { gpu: *gpu },
-                base: *offset,
-                bytes: *bytes,
-                attachment: None,
-                writable: destination,
-            }),
+                    attachment: None,
+                    writable: destination,
+                };
+                Ok((mapping, *offset))
+            }
             Region::Remote { .. } => Err(invalid(if destination {
                 "another host's destination is WRITTEN from storage of this host"
             } else {
@@ -1290,33 +1291,35 @@ impl Server {
     }
 }
 
-/// The offset in `resolved`'s allocation of a span's `offset`, once the
-/// span's `bytes` from there lie within the allocation.
+/// The offset in `mapping`'s allocation of a span's `offset` in a region
+/// whose first byte lies at `base` there, once the span's `bytes` from there
+/// lie within the allocation.
 fn within(
-    resolved: &Resolved,
+    mapping: &Mapping,
+    base: u64,
     offset: u64,
     bytes: u64,
     side: &str,
 ) -> Result<u64, (ErrorKind, String)> {
-    let start = resolved.base.checked_add(offset);
+    let start = base.checked_add(offset);
     match start.and_then(|start| start.checked_add(bytes).map(|end| (start, end))) {
-        Some((start, end)) if end <= resolved.bytes => Ok(start),
+        Some((start, end)) if end <= mapping.bytes => Ok(start),
         _ => Err(invalid(&format!(
             "a span's {side} of {bytes} bytes at offset {offset} reaches past its region's {} \
-             bytes from offset {}",
-            resolved.bytes, resolved.base
+             bytes from offset {base}",
+            mapping.bytes
         ))),
     }
 }
 
-/// Note that the Transfer Server needs `resolved`'s descriptor, mapped for
+/// Note that the Transfer Server needs `mapping`'s descriptor, mapped for
 /// writing when any span writes it.
-fn need(needed: &mut BTreeMap<Allocation, Resolved>, resolved: Resolved) {
-    if resolved.attachment.is_some() {
+fn need(needed: &mut BTreeMap<Allocation, Mapping>, mapping: Mapping) {
+    if mapping.attachment.is_some() {
         needed
-            .entry(resolved.allocation.clone())
-            .and_modify(|known| known.writable |= resolved.writable)
-            .or_insert(resolved);
+            .entry(mapping.allocation.clone())
+            .and_modify(|known| known.writable |= mapping.writable)
+            .or_insert(mapping);
     }
 }
 

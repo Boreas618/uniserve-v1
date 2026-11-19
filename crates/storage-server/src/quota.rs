@@ -55,7 +55,7 @@ use ::storage::protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::ClientId;
+use crate::{ClientId, TensorEntry};
 
 /// What reserves an item: a worker of a scope and epoch, or the Transfer
 /// Server.
@@ -67,11 +67,6 @@ pub(crate) enum Reserver {
 
 /// Bytes per GPU and item; an item reserved at 0 is absent.
 pub(crate) type ItemBytes = BTreeMap<([u8; 16], Item), u64>;
-
-/// One retained device storage as a quota counts it: its record, whether
-/// its tensors are read-only, and the scopes of the epochs that retain any
-/// of them.
-pub(crate) type Retained<'a> = (&'a StorageRecord, Access, BTreeSet<&'a Retainer>);
 
 /// The quotas' own state: every GPU's total storage, the limits the epochs
 /// state and the processes' reservations. The storages the rest is derived
@@ -255,7 +250,7 @@ impl Quotas {
     /// Server uses has a quota of no deployment.
     pub(crate) fn quotas<'a>(
         &self,
-        retained: impl IntoIterator<Item = Retained<'a>>,
+        retained: impl IntoIterator<Item = (&'a StorageRecord, Vec<&'a TensorEntry>)>,
         contexts: &[([u8; 16], u64)],
         gpus: &dyn Fn(&[u8; 16]) -> bool,
         deployment: &dyn Fn(Option<&str>) -> bool,
@@ -266,7 +261,15 @@ impl Quotas {
             BTreeMap::new();
 
         // Each retained storage once per deployment that retains it.
-        for (record, access, retainers) in retained {
+        for (record, tensors) in retained {
+            // A storage's tensors share their access: read-only weights, or exclusive state.
+            let Some(access) = tensors.first().map(|tensor| tensor.access) else {
+                continue;
+            };
+            let retainers: BTreeSet<&Retainer> = tensors
+                .iter()
+                .flat_map(|tensor| &tensor.retainers)
+                .collect();
             let ::storage::protocol::Location::Device { gpu } = record.location else {
                 continue;
             };

@@ -50,9 +50,9 @@ pub struct ImportWork {
     pub lender_memory: Option<String>,
 }
 
-/// What an import keeps beside its copies until its task starts.
+/// An import a task of the pool runs: what it keeps beside its copies until the task starts.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Importing {
+pub(super) struct Import {
     /// The importing owner.
     pub(super) owner: OwnerId,
     pub(super) lender: Lender,
@@ -349,7 +349,7 @@ impl BufferPool {
         self.hold_copies(task, copies);
         self.imports.insert(
             task,
-            Importing {
+            Import {
                 owner,
                 lender,
                 push,

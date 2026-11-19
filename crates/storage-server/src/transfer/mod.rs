@@ -91,7 +91,7 @@ use rustix::event::{PollFd, PollFlags, poll};
 pub use calibration::Calibration;
 use contexts::{Contexts, GpuContext, Hold, Reservation, Reservations};
 use devices::Gpus;
-use network::{Direction, Exposed, Inbound, Lease, Network, Sources};
+use network::{Direction, Inbound, Lease, Network, Sources};
 use storage::{Fabric, Mapping};
 use threads::{CopyThreads, End, Piece, Policy, Runner, ThreadKey};
 
@@ -725,7 +725,7 @@ impl TransferServer {
         transport: scheduling::kv::Transport,
     ) {
         let mut holds = TaskHolds::new();
-        let exposed: Result<Vec<Exposed>, String> = allocations
+        let exposed = allocations
             .iter()
             .map(|allocation| {
                 let mapped = self.given(allocation)?;
@@ -735,7 +735,7 @@ impl TransferServer {
                 };
                 Ok((mapped, hold))
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>();
         let network = Arc::clone(&self.network);
         self.helpers.spawn(move || {
             let registered = exposed

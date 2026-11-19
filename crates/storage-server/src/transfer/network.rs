@@ -176,17 +176,10 @@ pub(super) struct Sources {
     pub(super) leases: Vec<Lease>,
 }
 
-/// An allocation exposed to another host, with the hold on its GPU for
-/// device storage.
-pub(super) type Exposed = (Arc<Mapping>, Option<Hold>);
-
-/// Why a task's sources on other hosts cannot be read, and the message that
-/// tells it.
-pub(super) type Failed = (TaskFailure, String);
-
 /// A failure of this host's part of a READ: a registration, a GPU context, the
-/// agent, a span that does not fit.
-fn copy(message: String) -> Failed {
+/// agent, a span that does not fit. A failure of a task's sources on other
+/// hosts is why they cannot be read, with the message that tells it.
+fn copy(message: String) -> (TaskFailure, String) {
     (TaskFailure::Copy, message)
 }
 
@@ -272,7 +265,11 @@ impl Network {
     /// written fails before its first READ, ending the exposures it got.
     /// Blocks on the other hosts' responses and on the destinations' GPU
     /// contexts.
-    pub(super) fn pieces(&self, task: u64, moves: Vec<Inbound>) -> Result<Sources, Failed> {
+    pub(super) fn pieces(
+        &self,
+        task: u64,
+        moves: Vec<Inbound>,
+    ) -> Result<Sources, (TaskFailure, String)> {
         let mut leases = Vec::new();
         let pieces = self.expose_moves(task, moves, &mut leases);
         match pieces {
@@ -290,9 +287,9 @@ impl Network {
         task: u64,
         moves: Vec<Inbound>,
         leases: &mut Vec<Lease>,
-    ) -> Result<Vec<(ThreadKey, Piece)>, Failed> {
-        type Wanted = (String, String, Transport);
-        let mut wanted: HashMap<Wanted, Vec<Region>> = HashMap::new();
+    ) -> Result<Vec<(ThreadKey, Piece)>, (TaskFailure, String)> {
+        // The regions each host's deployment exposes over each transport.
+        let mut wanted: HashMap<(String, String, Transport), Vec<Region>> = HashMap::new();
         for copy in &moves {
             let regions = wanted
                 .entry((
@@ -510,7 +507,7 @@ impl Network {
         deployment: &str,
         regions: Vec<Region>,
         transport: Transport,
-    ) -> Result<(Peer, u64, Vec<Registration>), Failed> {
+    ) -> Result<(Peer, u64, Vec<Registration>), (TaskFailure, String)> {
         let host = self.host(endpoint);
         let mut host = ::service::lock(&host);
         tracing::debug!(
@@ -661,13 +658,14 @@ fn over_fabric(
     ))
 }
 
-/// Register `allocations` with `network`'s agent of `transport` for other hosts' READs and
-/// WRITEs, each with the hold on its GPU for device storage: each one's range, in order, and the
+/// Register `allocations`, each exposed to other hosts with the hold on its GPU for device
+/// storage, with `network`'s agent of `transport` for other hosts' READs and WRITEs: each one's
+/// range, in order, and the
 /// agent's metadata taken after the registrations, which carries them (a Transfer Engine's
 /// segment name, whose description the other side fetches when it opens it).
 pub(super) fn register(
     network: &Network,
-    allocations: &[Exposed],
+    allocations: &[(Arc<Mapping>, Option<Hold>)],
     transport: Transport,
 ) -> Result<(Vec<u8>, Vec<Registration>), String> {
     if transport == Transport::Mooncake {

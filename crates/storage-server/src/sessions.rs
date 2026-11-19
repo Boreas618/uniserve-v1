@@ -85,7 +85,7 @@ use crate::{
     Attachment, Client, ClientId, Handling, Holder, Server, StorageEntry, StorageId, invalid,
     resource,
 };
-use polling::{Copied, HeldCopy, HostPart};
+use polling::{HeldCopy, HostPart};
 
 #[cfg(doc)]
 use storage::protocol::Request;
@@ -100,11 +100,6 @@ type PoolTask = (QueueId, RequestId);
 /// Where a rank states the units of a device region lie: its deployment, the
 /// region, the device memory and the part (the rank's index in its group).
 type Place = (String, String, String, u32);
-
-/// Where a rank's units lie: the endpoint of the Storage Server of its host
-/// when it is another host, at which its runs' tensors are retained, the
-/// runs, and for a KV region how the rank lays its part of a unit out.
-type Placed = (Option<String>, Vec<UnitRun>, Option<UnitLayout>);
 
 /// A session: its deployment and its epoch.
 type Session = (String, u64);
@@ -151,8 +146,15 @@ pub(crate) struct Sessions {
     /// over, and its connector, which starts afresh, maps them anew.
     next_pool: u64,
     /// Where the units of the device regions lie, by deployment, region,
-    /// device memory and part, as each rank stated it.
-    places: BTreeMap<Place, Placed>,
+    /// device memory and part, as each rank stated it: the endpoint of the
+    /// Storage Server of its host when it is another host, at which its runs'
+    /// tensors are retained, the runs, and for a KV region how the rank lays
+    /// its part of a unit out.
+    #[expect(
+        clippy::type_complexity,
+        reason = "a rank's statement of where its units lie: its host, its runs and its layout"
+    )]
+    places: BTreeMap<Place, (Option<String>, Vec<UnitRun>, Option<UnitLayout>)>,
     /// The parts of each engine's ranks of other hosts, each with the
     /// endpoint of its host's Storage Server, as the head of the engine's
     /// session stated where those ranks' units lie
@@ -253,7 +255,11 @@ pub(crate) struct SessionsHandoff {
     gone: Vec<(Engine, (PoolSession, Vec<usize>))>,
     hosts: Vec<((String, String), HostRegion)>,
     parts: Vec<((String, String, u32), Part)>,
-    places: Vec<(Place, Placed)>,
+    #[expect(
+        clippy::type_complexity,
+        reason = "a rank's statement of where its units lie: its host, its runs and its layout"
+    )]
+    places: Vec<(Place, (Option<String>, Vec<UnitRun>, Option<UnitLayout>))>,
     remote: Vec<(Engine, BTreeSet<(u32, String)>)>,
     next: u64,
     rolled: Vec<(String, u64)>,
@@ -1324,20 +1330,20 @@ impl Server {
         &mut self,
         session: Session,
         task: PoolTask,
-        copies: Vec<Copied>,
+        copies: Vec<polling::Copy>,
     ) {
         let number = self.sessions.next;
         self.sessions.next += 1;
         let keys: Vec<(Key, bool)> = copies
             .iter()
-            .filter_map(|(key, ..)| key.map(|key| (key, true)))
+            .filter_map(|copy| copy.key.map(|key| (key, true)))
             .collect();
         let deployment = session.0.clone();
         let running = Running::new(session.clone(), task, keys);
         self.sessions.running.insert(number, running);
-        let started = if copies.iter().all(|(key, ..)| key.is_none()) {
+        let started = if copies.iter().all(|copy| copy.key.is_none()) {
             self.transfer_blocks(&session, number, &copies)
-        } else if copies.iter().all(|(_, reads, ..)| reads.is_empty()) {
+        } else if copies.iter().all(|copy| copy.reads.is_empty()) {
             // Copies that read nothing are a prefetch's from the remote store.
             self.move_pages(&session, number, &copies, false)
         } else {
@@ -1356,7 +1362,16 @@ impl Server {
 
     /// The ranks of a deployment's memory that placed a region's units,
     /// by rank index, with where their units lie.
-    fn ranks(&self, deployment: &str, region: &str, memory: &str) -> BTreeMap<u32, &Placed> {
+    #[expect(
+        clippy::type_complexity,
+        reason = "a rank's statement of where its units lie: its host, its runs and its layout"
+    )]
+    fn ranks(
+        &self,
+        deployment: &str,
+        region: &str,
+        memory: &str,
+    ) -> BTreeMap<u32, &(Option<String>, Vec<UnitRun>, Option<UnitLayout>)> {
         self.sessions
             .places
             .iter()
@@ -1380,14 +1395,21 @@ impl Server {
         &mut self,
         session: &Session,
         number: u64,
-        copies: &[Copied],
+        copies: &[polling::Copy],
     ) -> Result<bool, String> {
         let deployment = session.0.as_str();
         // By the host of the destinations, `None` for this one: the spans,
         // each with whether its source is storage of this host that
         // another host reads.
         let mut tasks: BTreeMap<Option<String>, Vec<(Span, Here)>> = BTreeMap::new();
-        for (_, reads, writes, (from, _), (to, _)) in copies {
+        for polling::Copy {
+            reads,
+            writes,
+            from: (from, _),
+            to: (to, _),
+            ..
+        } in copies
+        {
             let Some(to) = to.first() else {
                 // The slot row: memory of the ranks' own processes.
                 continue;
@@ -1542,7 +1564,7 @@ impl Server {
         &mut self,
         session: &Session,
         number: u64,
-        copies: &[Copied],
+        copies: &[polling::Copy],
         upload: bool,
     ) -> Result<bool, String> {
         if self.kv_storage.client.is_none() {
@@ -1559,7 +1581,14 @@ impl Server {
         // of; per other host, the same per region and part.
         let mut pages: BTreeMap<u64, Pages> = BTreeMap::new();
         let mut elsewhere: BTreeMap<String, BTreeMap<(String, u32), Pages>> = BTreeMap::new();
-        for (index, (key, _, writes, (_, holding), (_, filled))) in copies.iter().enumerate() {
+        for (index, copy) in copies.iter().enumerate() {
+            let polling::Copy {
+                key,
+                writes,
+                from: (_, holding),
+                to: (_, filled),
+                ..
+            } = copy;
             let (Some(key), Some((region, first, count))) = (key, writes.first()) else {
                 continue;
             };

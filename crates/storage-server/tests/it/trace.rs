@@ -26,8 +26,8 @@ fn a_recorded_run_replays_with_every_completion_equal_and_an_altered_one_is_caug
 
     // Every request the scenario submitted on its two schedulers' queue pairs is an input of the
     // trace: seven asked or submitted and one written to the queue pair by hand.
-    let replayed = replay(&inputs, None).unwrap();
-    assert_eq!(replayed.requests, 8, "{replayed:?}");
+    let (replayed, requests) = replay(&inputs, None).unwrap();
+    assert_eq!(requests, 8, "{replayed} inputs replayed");
 
     // The first scheduler's first answer, its owner's slot row, altered.
     let record = |slot| {

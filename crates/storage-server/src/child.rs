@@ -318,14 +318,6 @@ pub(crate) fn child_entry(channel: RawFd) -> Vec<OsString> {
     ]
 }
 
-/// A child process started, as its supervisor hands it to the server: the server's end of its
-/// channel, with the launch already queued on it, and the process.
-pub(super) struct Started {
-    pub(super) connection: Connection,
-    pub(super) pid: i32,
-    pub(super) pidfd: Arc<OwnedFd>,
-}
-
 /// One child process the server keeps running.
 pub(super) struct Process {
     /// What the child is told when it starts; `None` once the server stopped it.
@@ -413,8 +405,8 @@ impl Process {
     }
 
     /// The running process's pidfd, readable once it ended.
-    pub(super) fn pidfd(&self) -> Option<&OwnedFd> {
-        self.running.as_ref().map(|(_, pidfd)| pidfd.as_ref())
+    pub(super) fn pidfd(&self) -> Option<&Arc<OwnedFd>> {
+        self.running.as_ref().map(|(_, pidfd)| pidfd)
     }
 
     /// Ends the running process without waiting for it, as the server does to a Transfer Server
@@ -439,8 +431,9 @@ impl Process {
     }
 
     /// Starts a process of `program` when a start is due, with a new channel; returns the
-    /// server's end of the channel, the launch queued on it, and the process.
-    pub(super) fn start_due(&mut self, program: &Program) -> Option<Started> {
+    /// server's end of the channel, with the launch queued on it. The process is then the
+    /// running one ([`Self::pid`], [`Self::pidfd`]).
+    pub(super) fn start_due(&mut self, program: &Program) -> Option<Connection> {
         let launch = self.launch.as_ref()?;
         if self.running.is_some() || !self.restart.fired() {
             return None;
@@ -463,13 +456,9 @@ impl Process {
                     .as_raw_nonzero()
                     .get();
                 tracing::info!(pid, "started the {child}");
-                self.running = Some((process, Arc::clone(&pidfd)));
+                self.running = Some((process, pidfd));
                 self.connected = false;
-                Some(Started {
-                    connection,
-                    pid,
-                    pidfd,
-                })
+                Some(connection)
             }
             Err(error) => {
                 tracing::warn!(%error, "the {child} could not be started");

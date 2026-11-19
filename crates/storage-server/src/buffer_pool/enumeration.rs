@@ -1167,17 +1167,6 @@ fn forged() -> Result<String, String> {
     ))
 }
 
-/// What the enumeration of one configuration reached.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reached {
-    /// The configuration, by the name of its `MC_Pool` configuration (`core` is `MC_PoolCore`).
-    pub shape: &'static str,
-    /// The distinct states reached.
-    pub states: usize,
-    /// The distinct transitions between two states.
-    pub transitions: usize,
-}
-
 /// The names of the configurations, in the order [`enumerate`] takes them.
 pub fn shapes() -> impl Iterator<Item = &'static str> {
     SHAPES.iter().map(|shape| shape.name)
@@ -1191,11 +1180,22 @@ pub fn shapes() -> impl Iterator<Item = &'static str> {
 /// and with the input of each transition and the layout for the comparison with the model's
 /// steps (`<shape>.steps`, and a transition the model does not allow as `forged.steps`).
 ///
+/// Returns, per configuration enumerated in that order, the name of its `MC_Pool` configuration
+/// (`core` is `MC_PoolCore`) with the distinct states it reached and the distinct transitions
+/// between two of them.
+///
 /// # Errors
 ///
 /// The first inconsistency, with the step and the state it arose from; a configuration that
 /// does not reach its bound; a name of no configuration; or a file that cannot be written.
-pub fn enumerate(names: &[String], states: Option<&Path>) -> Result<Vec<Reached>, String> {
+#[expect(
+    clippy::type_complexity,
+    reason = "each configuration's name with the two counts its enumeration reached"
+)]
+pub fn enumerate(
+    names: &[String],
+    states: Option<&Path>,
+) -> Result<Vec<(&'static str, (usize, usize))>, String> {
     if let Some(unknown) = names
         .iter()
         .find(|name| !shapes().any(|shape| shape == *name))
@@ -1207,7 +1207,7 @@ pub fn enumerate(names: &[String], states: Option<&Path>) -> Result<Vec<Reached>
         .filter(|shape| names.is_empty() || names.iter().any(|name| name == shape.name));
     let mut reached = Vec::new();
     for shape in chosen {
-        reached.push(enumerate_shape(*shape, states)?);
+        reached.push((shape.name, enumerate_shape(*shape, states)?));
     }
     if let Some(directory) = states {
         let path = directory.join("forged.steps");
@@ -1216,8 +1216,9 @@ pub fn enumerate(names: &[String], states: Option<&Path>) -> Result<Vec<Reached>
     Ok(reached)
 }
 
-/// Every request sequence of one configuration ([`enumerate`]).
-fn enumerate_shape(shape: Shape, directory: Option<&Path>) -> Result<Reached, String> {
+/// Every request sequence of one configuration ([`enumerate`]): the distinct states reached and
+/// the distinct transitions between two of them.
+fn enumerate_shape(shape: Shape, directory: Option<&Path>) -> Result<(usize, usize), String> {
     let start = Driver::new(shape)?;
     let layout = layout(&start.pool, &SessionNames::default());
     let mut index = BTreeMap::from([(start.identity(), 0usize)]);
@@ -1286,11 +1287,7 @@ fn enumerate_shape(shape: Shape, directory: Option<&Path>) -> Result<Reached, St
                 .map_err(|error| format!("{}: {error}", path.display()))?;
         }
     }
-    Ok(Reached {
-        shape: shape.name,
-        states: index.len(),
-        transitions: transitions.len(),
-    })
+    Ok((index.len(), transitions.len()))
 }
 
 #[cfg(test)]
@@ -1303,6 +1300,7 @@ mod tests {
     fn every_request_sequence_of_the_core_configuration_keeps_the_invariants() {
         let reached = enumerate(&["core".to_owned()], None).unwrap();
         assert_eq!(reached.len(), 1);
-        assert!(reached[0].transitions > 0, "{reached:?}");
+        let (_, (_, transitions)) = reached[0];
+        assert!(transitions > 0, "{reached:?}");
     }
 }
