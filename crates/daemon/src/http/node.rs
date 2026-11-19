@@ -312,16 +312,27 @@ pub(crate) async fn run(
         node.deployment.clone(),
         node.shutdown.clone(),
     ));
+    // The node's deployment, whose end is the node's.
+    let (routed, routes) = tokio::sync::oneshot::channel();
+    let mut own = Some(match first {
+        First::Package { package, join } => {
+            let _ = routed.send(());
+            tokio::spawn(Arc::clone(&node).start(*package, join))
+        }
+        First::Serving(brought) => tokio::spawn(Arc::clone(&node).serve(*brought, Some(routed))),
+    });
+    // A deployment the previous image handed over serves the first request the listener
+    // accepts: the listener's backlog holds the connections that arrive across the exec until
+    // its routes are the node's, so none of them is answered that no deployment serves. A
+    // deployment the node starts itself has no routes until it is up, and the node answers its
+    // requests `503` meanwhile. An error here is a deployment task that ended before it served,
+    // whose end the node reads below.
+    let _ = routes.await;
     let mut server = tokio::spawn(super::conn::serve(
         listener,
         node.connections(),
         node.accepting.clone(),
     ));
-    // The node's deployment, whose end is the node's.
-    let mut own = Some(match first {
-        First::Package { package, join } => tokio::spawn(Arc::clone(&node).start(*package, join)),
-        First::Serving(brought) => tokio::spawn(Arc::clone(&node).serve(*brought)),
-    });
 
     // The node ends at its stop, or with its deployment.
     let own_ended = async {
@@ -537,7 +548,7 @@ impl Node {
             ))
             .await?
             {
-                Some(brought) => self.serve(brought).await,
+                Some(brought) => self.serve(brought, None).await,
                 None => Ok(()),
             };
         }
@@ -561,7 +572,7 @@ impl Node {
                     .converged(number, began.elapsed().as_secs_f64(), KEPT)?;
                 self.recorder.serve(number, brought.leader.replicas().len());
                 self.observe_revision(number);
-                self.serve(brought).await
+                self.serve(brought, None).await
             }
             Ok(None) => {
                 self.revisions.ended(
@@ -597,7 +608,7 @@ impl Node {
                 ))
                 .await?
                 {
-                    Some(brought) => self.serve(brought).await,
+                    Some(brought) => self.serve(brought, None).await,
                     None => Ok(()),
                 }
             }
@@ -762,12 +773,17 @@ impl Node {
     /// Serves the brought-up deployment until it ends: its routes take the node's requests and
     /// its readiness is the node's; an exec hands it to the process's next image. At its end it
     /// drains and comes down; the node then serves no deployment. A deployment handed over in
-    /// the middle of a change ends that change first ([`Brought::change`]).
+    /// the middle of a change ends that change first ([`Brought::change`]). `routed` is told
+    /// once the deployment's routes are the node's, before any of its work awaits.
     ///
     /// # Errors
     ///
     /// Fails when the deployment fails to come down.
-    async fn serve(self: Arc<Self>, brought: Brought) -> Result<()> {
+    async fn serve(
+        self: Arc<Self>,
+        brought: Brought,
+        routed: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<()> {
         let Brought {
             config,
             stated,
@@ -817,6 +833,9 @@ impl Node {
             stated,
             controllers: Arc::clone(&controllers),
         })));
+        if let Some(routed) = routed {
+            let _ = routed.send(());
+        }
         {
             let mut ready = service::lock(&self.ready);
             ready.add_storage(&self.deployment);
