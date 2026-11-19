@@ -29,6 +29,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "agreement"
+version = "2.0.0"
+dependencies = [
+ "registry",
+ "uniserve",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1385,6 +1393,7 @@ name = "daemon"
 version = "2.0.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "arrow",
  "async-trait",
  "asynk-strim-attr",
@@ -1421,6 +1430,7 @@ dependencies = [
  "prost",
  "proto",
  "registry",
+ "request-probes",
  "reqwest",
  "rmp-serde",
  "rustix",
@@ -3707,6 +3717,14 @@ dependencies = [
  "platform",
  "proto",
  "tensor",
+]
+
+[[package]]
+name = "latency"
+version = "2.0.0"
+dependencies = [
+ "registry",
+ "uniserve",
 ]
 
 [[package]]

@@ -28,6 +28,8 @@
 //! - `origins`: where the modules each replica runs come from (`uniserve_replica_module`);
 //! - `controllers`: the controllers the deployment's module registers, which the leader calls
 //!   every period and whose returned options it submits as updates;
+//! - `probes`: the probes of the functions the daemon calls, the built-in request probes and
+//!   the deployment module's, whose metrics become the deployment's time series;
 //! - `exec`: the daemon executes its next image in place, keeping its process id and
 //!   every connection, record and block;
 //! - `sidecar`: the deployment's registration in Dynamo, whose frontends and planner reach
@@ -48,6 +50,7 @@ pub mod observation;
 pub mod observe;
 pub(crate) mod origins;
 pub mod package;
+pub(crate) mod probes;
 pub(crate) mod sidecar;
 pub mod standby;
 pub(crate) mod status;

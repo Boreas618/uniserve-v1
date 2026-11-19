@@ -1677,6 +1677,70 @@ impl Graphs {
         Ok(Some(functions.take()))
     }
 
+    /// The tokens the step of `bucket` chooses over the prepared inputs when `forward`, a paired
+    /// forward, computes it whole with each side of the generation being prepared: the serving
+    /// generation's kernels, the reference, and the prepared one's, the candidate
+    /// (`specs/design.md` §5.4, §9); `chosen` reads a forward's chosen tokens from its outputs.
+    /// Returns `(candidate, reference)`, or `None` when the step has no paired inputs or the
+    /// runner chooses no token.
+    ///
+    /// # Errors
+    ///
+    /// When no generation is being prepared, a forward fails, or the device cannot be read.
+    pub(crate) fn agreement(
+        &self,
+        forward: &dyn Forward,
+        bucket: &Bucket,
+        chosen: &dyn Fn(&[Tensor]) -> Option<Tensor>,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        let slot = match self.take_step(bucket)? {
+            Prepared::Inputs(_, slot, _) => slot,
+            Prepared::Unpaired(..) => return Ok(None),
+        };
+        let cuda = self.cuda()?;
+        let (serving, next) = {
+            let state = self.state.borrow();
+            let Update::Preparing { next, .. } = &state.update else {
+                return Err(Error::State("no generation is being prepared"));
+            };
+            (Arc::clone(&state.serving), Arc::clone(next))
+        };
+
+        // The reference first, then the candidate, each over the same inputs issued again: a
+        // paired forward writes scratch memory only, so the second reads what the first read.
+        let mut sides = Vec::with_capacity(2);
+        for kernels in [Arc::clone(&serving), next] {
+            self.with_buffer(|buffer| {
+                buffer.issue(slot, &cuda.stream, self.inputs_at.get(), self.inputs, &[])
+            })?;
+            self.lend_values(&cuda.launching, slot)?;
+            let load = cuda.launching.expert_load();
+            cuda.launching.set_expert_load(None);
+            cuda.launching.set_kernels(kernels);
+            cuda.launching.reset();
+            let outputs = {
+                let _guard = cuda.launching.enter();
+                forward.forward(bucket)
+            };
+            cuda.launching.set_kernels(Arc::clone(&serving));
+            cuda.launching.set_expert_load(load);
+            let outputs = outputs?;
+            cuda.stream.synchronize()?;
+            sides.push(
+                chosen(&outputs)
+                    .map(|tokens| host_tokens(&tokens))
+                    .transpose()?,
+            );
+        }
+        self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
+        cuda.done.record(&cuda.stream)?;
+
+        match (sides.pop().flatten(), sides.pop().flatten()) {
+            (Some(candidate), Some(reference)) => Ok(Some((candidate, reference))),
+            _ => Ok(None),
+        }
+    }
+
     /// The pairs the paired forwards of the generation being prepared could not compare, each
     /// with the reason: what the update has no evidence for.
     pub fn uncompared(&self) -> Vec<String> {
@@ -2038,6 +2102,24 @@ fn split_region(region: DeviceRange, inputs: u64) -> Result<(u64, DeviceRange)> 
         rest as usize,
     );
     Ok((base, allocator))
+}
+
+/// `tokens`, a step's chosen tokens on the device, on the host as `u32`s.
+///
+/// # Errors
+///
+/// A tensor of no integer element type, or a device that cannot be read.
+fn host_tokens(tokens: &Tensor) -> Result<Vec<u32>> {
+    let read = match tokens.dtype() {
+        tensor::DType::U32 => tokens.to_vec1::<u32>(),
+        tensor::DType::I64 => tokens
+            .to_vec1::<i64>()
+            .map(|tokens| tokens.into_iter().map(|token| token as u32).collect()),
+        _ => tokens
+            .to_dtype(tensor::DType::U32)
+            .and_then(|tokens| tokens.to_vec1::<u32>()),
+    };
+    read.map_err(|error| Error::Invalid(format!("reading the chosen tokens: {error}")))
 }
 
 /// Runs `run`, a step's launches on `stream`, between the step's range markers when the worker

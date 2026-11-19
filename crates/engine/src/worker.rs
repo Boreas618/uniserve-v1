@@ -384,6 +384,10 @@ impl Job {
     }
 }
 
+/// The function whose two sides an update's paired forward computes whole when a probe attaches
+/// to it.
+const MODEL_FORWARD: &str = "Model::forward";
+
 /// What the job is, as a stall report and a failure name the work in flight.
 impl std::fmt::Display for Job {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1615,12 +1619,8 @@ impl Thread {
                 .timing
                 .device_us
                 .saturating_add(output.timing.host_us);
-            output.forward_stats = profiling::forward_stats(
-                device,
-                &mut self.blocking,
-                ran,
-                step_us,
-            );
+            output.forward_stats =
+                profiling::forward_stats(device, &mut self.blocking, ran, step_us);
             // The operator launches and the expert tokens go with a result about once a second:
             // expanding the steps' forwards through their launch tables costs a map entry per
             // launch of a table, and the experts' counters are read from the device behind the
@@ -1845,6 +1845,24 @@ impl Thread {
         // The inputs are prepared again for the paired forward, which issues them; a paired
         // forward writes scratch memory only, which the runner's shadow inputs state.
         let bucket = runner.prepare_shadow_inputs(batch, &self.tables)?;
+
+        // A probe of `Model::forward` judges the update by the tokens each side chooses over
+        // the batch's inputs, the step computed whole by each.
+        if crate::probes::attached(MODEL_FORWARD) {
+            let graphs = runner.graphs();
+            if let Some(forward) = runner.compared(graphs.beside()?)? {
+                let chosen = |outputs: &[tensor::Tensor]| runner.chosen(outputs);
+                let start = crate::probes::now();
+                let paired = graphs.agreement(&*forward, &bucket, &chosen)?;
+                if let Some((candidate, reference)) = paired {
+                    crate::probes::close_pair(batch, start, candidate, reference);
+                }
+            }
+            // The comparison of the changed functions takes inputs of its own.
+            if !self.compared.0.is_empty() {
+                runner.prepare_shadow_inputs(batch, &self.tables)?;
+            }
+        }
 
         // A generation that changes no function has nothing to compare.
         if self.compared.0.is_empty() {

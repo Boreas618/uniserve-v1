@@ -8,7 +8,7 @@
 //!
 //! Every period it reads the median of the running requests over the last `window`
 //! (`uniserve_scheduler_running_requests`) and the output token rate over the last period
-//! (`uniserve_generation_tokens_total`). The layout that serves is the one whose sizes the options
+//! (`generation_tokens_total`, which the base's request probes write). The layout that serves is the one whose sizes the options
 //! state; once it has served for a whole `window`, the rate is averaged into its record for the
 //! range the running requests fall in. When another layout's record in that range averages at
 //! least `samples` values and exceeds the serving layout's by more than `margin`, the controller
@@ -30,7 +30,7 @@ use uniserve::time::{Duration, secs};
 pub const RUNNING: &str = "uniserve_scheduler_running_requests";
 
 /// The counter of the deployment's generated tokens.
-pub const TOKENS: &str = "uniserve_generation_tokens_total";
+pub const TOKENS: &str = "generation_tokens_total";
 
 /// The layouts the controller chooses among and how it compares them: the package's
 /// parameters.
@@ -112,7 +112,11 @@ impl Controller for Layout {
         self.calls += 1;
 
         let sizes = (options.tensor_parallel_size, options.data_parallel_size);
-        let current = self.bounds.layouts.iter().position(|layout| *layout == sizes);
+        let current = self
+            .bounds
+            .layouts
+            .iter()
+            .position(|layout| *layout == sizes);
         if self.serving.map(|(layout, _)| layout) != current {
             self.serving = current.map(|layout| (layout, self.calls));
         }

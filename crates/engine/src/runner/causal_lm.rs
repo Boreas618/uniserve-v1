@@ -2540,6 +2540,11 @@ impl Runner for CausalLmRunner {
         Ok(Box::new(self.instance(shape)))
     }
 
+    fn chosen(&self, outputs: &[Tensor]) -> Option<Tensor> {
+        // A step's first output is the token each of its rows chose (`Entry::Chosen`).
+        outputs.first().cloned()
+    }
+
     fn compared(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
         let Some((_, prepared)) = &self.prepared else {
             return Ok(None);

@@ -10,7 +10,9 @@
 //!   serves the deployment's application; every node's daemon supervises the node's processes.
 //!   Ending the command stops serving.
 //! - **A daemon serves it:** the command is the update ([`update`]). It submits the address and
-//!   its own executable, prints the update's phases and its revision as the daemon reports them,
+//!   its own executable, prints the update's phases, what the probes measure each second from
+//!   the switch on, each probe metric before and after the switch, and its revision as the
+//!   daemon reports them,
 //!   and ends with the change: normally once it converged, which commits it, with a failure
 //!   status when it was refused or rolled back. While it runs the change is on trial;
 //!   interrupting it rolls the change back. A change that takes the daemon's exec goes on on the
@@ -115,6 +117,13 @@ fn exchange(mut stream: UnixStream, submit: &Submit) -> Result<Option<Record>> {
             .with_context(|| format!("reading the daemon's report {line}"))?;
         match report {
             Report::Phase { phase } => println!("uniserve: {phase}"),
+            Report::Metrics { line } => println!("uniserve: probes: {line}"),
+            Report::Comparison { lines } => {
+                println!("uniserve: before and after the switch:");
+                for line in lines {
+                    println!("uniserve:   {line}");
+                }
+            }
             Report::Ended {
                 refused: Some(refused),
                 ..

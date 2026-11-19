@@ -46,6 +46,11 @@ struct Shared {
     revision: AtomicU64,
     /// What the statistics log line states.
     log: StatsLog,
+    /// The daemon's probes, which every request's responses are probe points of.
+    probes: std::sync::OnceLock<Arc<crate::probes::Probes>>,
+    /// The names of the metrics probes wrote, the engine's and the daemon's: what the command's
+    /// output and an update's comparison read.
+    probed: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for Recorder {
@@ -119,13 +124,28 @@ impl Outcome {
 impl Recorder {
     /// The recorder of a deployment that writes `store` and starts at revision `revision`.
     pub(crate) fn new(store: Store, revision: u64) -> Self {
-        Self {
+        let recorder = Self {
             inner: Arc::new(Shared {
                 store,
                 revision: AtomicU64::new(revision),
                 log: StatsLog::default(),
+                probes: std::sync::OnceLock::new(),
+                probed: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             }),
-        }
+        };
+        let probes = crate::probes::Probes::start(recorder.clone(), recorder.store().stats());
+        let _ = recorder.inner.probes.set(Arc::new(probes));
+        recorder
+    }
+
+    /// The daemon's probes.
+    pub(crate) fn probes(&self) -> Option<&Arc<crate::probes::Probes>> {
+        self.inner.probes.get()
+    }
+
+    /// The names of the metrics probes wrote so far, in name order.
+    pub(crate) fn probed(&self) -> Vec<String> {
+        service::lock(&self.inner.probed).iter().cloned().collect()
     }
 
     /// The store the recorder writes.
@@ -183,6 +203,14 @@ impl Recorder {
     /// distribution, each under its metric's name and labels beside `labels`, where it was
     /// measured, and the configuration revision `revision`.
     pub(crate) fn samples(&self, labels: &Labels, revision: u64, samples: &[Sample]) {
+        if !samples.is_empty() {
+            let mut probed = service::lock(&self.inner.probed);
+            for sample in samples {
+                if !probed.contains(&sample.name) {
+                    probed.insert(sample.name.clone());
+                }
+            }
+        }
         for sample in samples {
             let mut at = labels.clone();
             at.extend(sample.labels.clone());
@@ -673,6 +701,19 @@ pub(crate) struct Request {
     /// The request's trace id, which its event's `request` field states; zero for one traced
     /// nowhere.
     trace: u64,
+    /// What a probe of the request's responses reads of it (`Handler::respond`, `crate::probes`):
+    /// its prompt's tokens, its admission, the tokens it generated and its last write.
+    responses: Responses,
+}
+
+/// What the daemon holds of a request for its responses' spans: instants are nanoseconds since
+/// the UNIX epoch.
+#[derive(Clone, Copy, Debug, Default)]
+struct Responses {
+    prompt: u32,
+    admitted_at: u64,
+    generated: u32,
+    emitted_at: u64,
 }
 
 impl Request {
@@ -697,7 +738,56 @@ impl Request {
             session: None,
             recorded: false,
             trace: 0,
+            responses: Responses::default(),
         }
+    }
+
+    /// Nanoseconds since the UNIX epoch at which the request arrived.
+    fn arrived_at(&self) -> u64 {
+        nanos_of(self.arrived)
+    }
+
+    /// Closes the span of the base's write of the request's output `tokens` that began at
+    /// `start` (nanoseconds since the UNIX epoch), with `pending` tokens left to write, when a
+    /// probe attached to `Handler::respond`; the record states the write before it.
+    fn respond(&mut self, start: u64, tokens: &[u32], pending: u32) {
+        let Some(probes) = self
+            .recorder
+            .probes()
+            .filter(|probes| probes.attached(crate::probes::RESPOND))
+        else {
+            return;
+        };
+        let arrived = self.arrived_at();
+        let generated = self.responses.generated + tokens.len() as u32;
+        let record = registry::Record {
+            id: self.trace,
+            priority: 0,
+            arrived_at: arrived,
+            admitted_at: if self.responses.admitted_at == 0 {
+                arrived
+            } else {
+                self.responses.admitted_at
+            },
+            emitted_at: if self.responses.emitted_at == 0 {
+                arrived
+            } else {
+                self.responses.emitted_at
+            },
+            prompt: self.responses.prompt,
+            generated,
+            pending,
+        };
+        let mut closed = registry::Closed::new(
+            uniserve::probe::Function::new(crate::probes::RESPOND, false),
+            start,
+            nanos_of(SystemTime::now()),
+            0,
+        );
+        closed.request = Some(self.trace);
+        closed.tokens = tokens.to_vec();
+        closed.records = vec![record];
+        probes.close(closed);
     }
 
     /// The recorder of a request of trace id `trace`, which its event's `request` field states:
@@ -746,12 +836,6 @@ impl Request {
             revision,
             1.0,
         );
-        recorder.observe(
-            "uniserve_e2e_request_latency_seconds",
-            &labels,
-            revision,
-            latency,
-        );
 
         let mut fields = Fields::new();
         let arrived = self
@@ -769,7 +853,6 @@ impl Request {
             fields.insert("session".to_owned(), session.clone().into());
         }
         if let Some(usage) = usage {
-            usage_metrics(recorder, &labels, revision, usage);
             recorder.inner.log.usage(
                 u64::from(usage.prompt_tokens),
                 u64::from(usage.output_tokens),
@@ -804,8 +887,24 @@ impl crate::api::events::Stats for Request {
     }
 
     fn observe(&mut self, output: &RequestOutput) {
+        let at = nanos_of(SystemTime::now());
         match output {
+            RequestOutput::Accepted(prompt) => {
+                self.responses.prompt = u32::try_from(prompt.token_ids.len()).unwrap_or(u32::MAX);
+            }
+            RequestOutput::Scheduled { scheduled_at, .. } => {
+                self.responses.admitted_at = (scheduled_at * 1e9) as u64;
+            }
+            RequestOutput::TokenDelta { token_ids, .. } => {
+                // A write of tokens, with one pending at least until the request ends.
+                self.respond(at, token_ids, 1);
+                self.responses.generated += token_ids.len() as u32;
+                self.responses.emitted_at = at;
+            }
             RequestOutput::Finished { reason, usage, .. } => {
+                self.responses.prompt = usage.prompt_tokens;
+                self.responses.generated = usage.output_tokens;
+                self.respond(at, &[], 0);
                 self.record(Outcome::of(reason), Some(usage));
             }
             RequestOutput::Failed { .. } => self.record(Outcome::Error, None),
@@ -860,50 +959,6 @@ impl Stream for Recorded {
     }
 }
 
-/// Records a finished request's usage into the request metrics: its tokens, its time to first
-/// token (for a request that generated tokens and produced visible output) and its queue time
-/// (when the engine measured it).
-fn usage_metrics(recorder: &Recorder, labels: &Labels, revision: u64, usage: &RequestUsage) {
-    let prompt = f64::from(usage.prompt_tokens);
-    let generated = f64::from(usage.output_tokens);
-
-    recorder.add("uniserve_prompt_tokens_total", labels, revision, prompt);
-    recorder.add(
-        "uniserve_generation_tokens_total",
-        labels,
-        revision,
-        generated,
-    );
-    recorder.observe("uniserve_request_prompt_tokens", labels, revision, prompt);
-    recorder.observe(
-        "uniserve_request_generation_tokens",
-        labels,
-        revision,
-        generated,
-    );
-    if let Some(queue_us) = usage.timings.queue_us {
-        recorder.observe(
-            "uniserve_request_queue_time_seconds",
-            labels,
-            revision,
-            queue_us as f64 * 1e-6,
-        );
-    }
-    if usage.output_tokens > 0
-        && let Some(first_us) = usage.timings.first_visible_output_us
-    {
-        recorder.observe(
-            "uniserve_ttft_seconds",
-            labels,
-            revision,
-            first_us as f64 * 1e-6,
-        );
-        if let Some(tpot) = tpot(usage, first_us) {
-            recorder.observe("uniserve_tpot_seconds", labels, revision, tpot);
-        }
-    }
-}
-
 /// A finished request's time per output token after its first, in seconds: the rest of the
 /// request over the tokens it generated after its first; `None` for a request of one token.
 fn tpot(usage: &RequestUsage, first_us: u64) -> Option<f64> {
@@ -930,6 +985,12 @@ fn request_fields(fields: &mut Fields, usage: &RequestUsage) {
     if let Some(tpot) = tpot(usage, first_us) {
         fields.insert("tpot".to_owned(), tpot.into());
     }
+}
+
+/// Nanoseconds since the UNIX epoch at `time`: the base's clock, which spans state.
+fn nanos_of(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos() as u64)
 }
 
 #[cfg(test)]
@@ -1104,8 +1165,8 @@ mod tests {
     }
 
     /// A finished request is one `request` event with its lengths and latencies, and one count
-    /// under its outcome; a request whose recorder is dropped before it ended counts as an abort
-    /// with no token metrics.
+    /// under its outcome; a request whose recorder is dropped before it ended counts as an abort.
+    /// Its token and latency metrics are the request probes' (`crate::probes`).
     #[tokio::test]
     async fn a_request_is_recorded_once_when_it_ends() {
         let recorder = recorder();
@@ -1168,22 +1229,6 @@ mod tests {
             (&outcomes[1]["outcome"], &outcomes[1]["n"]),
             (&"length".into(), &1.0.into())
         );
-        let tokens = rows(
-            store,
-            "SELECT sum(value) AS n FROM stats WHERE name = 'uniserve_generation_tokens_total'",
-        )
-        .await;
-        assert_eq!(tokens[0]["n"], 5.0);
-        let latencies = rows(
-            store,
-            "SELECT name, histogram FROM stats \
-             WHERE name IN ('uniserve_ttft_seconds', 'uniserve_tpot_seconds') ORDER BY name",
-        )
-        .await;
-        assert_eq!(latencies.len(), 2);
-        assert_eq!(latencies[0]["name"], "uniserve_tpot_seconds");
-        assert_eq!(latencies[0]["histogram"]["max"], 0.01);
-        assert_eq!(latencies[1]["histogram"]["max"], 0.02);
     }
 
     /// The revision a deployment serves is each replica's `uniserve_replica_revision`, and what

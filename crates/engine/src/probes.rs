@@ -110,6 +110,25 @@ pub(crate) fn close(closed: Closed) {
     }
 }
 
+/// Closes the span of `Model::forward` over `batch`, a shadow batch of the generation being
+/// prepared, which the step began computing at `start`: the tokens the candidate chose, with a
+/// reference span of the same call computed by the code that serves (`specs/design.md` §9).
+pub(crate) fn close_pair(
+    batch: &crate::batch::Batch,
+    start: u64,
+    candidate: Vec<u32>,
+    reference: Vec<u32>,
+) {
+    let end = now();
+    let function = || Function::new("Model::forward", false);
+    let mut served = Closed::new(function(), start, end, batch.id.0);
+    served.tokens = reference;
+    let mut closed = Closed::new(function(), start, end, batch.id.0);
+    closed.tokens = candidate;
+    closed.reference = Some(Box::new(served));
+    close(closed);
+}
+
 /// The metrics the probes wrote since the last take.
 pub(crate) fn take() -> Vec<Sample> {
     PROBING

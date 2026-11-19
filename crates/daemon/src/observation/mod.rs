@@ -13,9 +13,11 @@
 //!   `revision`. A field is a string; a field written as another JSON value
 //!   is its JSON text.
 //!
-//! Metric names follow the Prometheus conventions: the `uniserve_` prefix,
-//! seconds and bytes, counters ending in `_total`; colons are reserved for
-//! recording rules.
+//! Metric names follow the Prometheus conventions: letters, digits and
+//! underscores, not starting with a digit; seconds and bytes, counters ending in
+//! `_total`; colons are reserved for recording rules. The base's own metrics
+//! carry the `uniserve_` prefix; a probe's are named by its package, the
+//! built-in request and step probes' by vLLM's names (`specs/design.md` §9).
 //!
 //! Writers are the deployment's [`record::Recorder`] (engine reports, finished
 //! requests, the HTTP layer, engine processes and the revision served), the
@@ -35,6 +37,7 @@
 mod events;
 pub(crate) mod export;
 pub(crate) mod log;
+pub(crate) mod prometheus;
 pub(crate) mod record;
 pub(crate) mod spans;
 mod stats;
@@ -138,7 +141,7 @@ impl Default for Retention {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("metric name {0:?} is not `uniserve_` followed by letters, digits and underscores")]
+    #[error("metric name {0:?} is not letters, digits and underscores, starting with no digit")]
     Name(String),
     #[error("metric {name} is a {existing}, not a {requested}")]
     Instrument {
@@ -233,12 +236,13 @@ impl Store {
         instrument: Instrument,
         value: stats::Value,
     ) -> Result<(), Error> {
-        let valid = name.strip_prefix("uniserve_").is_some_and(|rest| {
-            !rest.is_empty()
-                && rest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        });
+        let valid = name
+            .bytes()
+            .next()
+            .is_some_and(|first| !first.is_ascii_digit())
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
         if !valid {
             return Err(Error::Name(name.to_owned()));
         }

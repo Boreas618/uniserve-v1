@@ -213,6 +213,47 @@ impl Window {
         }
     }
 
+    /// The kind of the metric the window reads; `None` for a name the store holds no row of.
+    pub fn instrument(&self) -> Option<Instrument> {
+        self.instrument
+    }
+
+    /// The window's buckets that start before `at` (nanoseconds since the UNIX epoch) and those
+    /// that start at or after it: the same series read before and after an instant, as an
+    /// update's comparison reads them on either side of its switch. Each part's span is the
+    /// time it covers of the window.
+    pub fn split(&self, at: i64) -> (Window, Window) {
+        let after = self
+            .buckets
+            .range(at..)
+            .map(|(start, value)| (*start, value.clone()));
+        let after: BTreeMap<i64, Value> = after.collect();
+        let before: BTreeMap<i64, Value> = self
+            .buckets
+            .range(..at)
+            .map(|(start, value)| (*start, value.clone()))
+            .collect();
+        let covered = |buckets: &BTreeMap<i64, Value>| match (
+            buckets.first_key_value(),
+            buckets.last_key_value(),
+        ) {
+            (Some((first, _)), Some((last, _))) => {
+                Duration::from_nanos(u64::try_from(last - first).unwrap_or(0))
+                    + Duration::from_secs(1)
+            }
+            _ => Duration::from_secs(1),
+        };
+        let part = |buckets: BTreeMap<i64, Value>| Window {
+            instrument: self.instrument,
+            span: covered(&buckets),
+            latest: buckets
+                .last_key_value()
+                .map_or(0.0, |(_, value)| value.number()),
+            buckets,
+        };
+        (part(before), part(after))
+    }
+
     fn numbers(&self) -> impl Iterator<Item = f64> + '_ {
         self.buckets.values().map(Value::number)
     }

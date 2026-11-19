@@ -49,12 +49,12 @@ use super::{Ready, middleware, router, video_body_limit};
 use crate::api::openai::ApiError;
 use crate::api::openai::video_jobs::VideoJobs;
 use crate::config::{Config, ServerConfig, Stated};
+use crate::controllers::{Controllers, Current, Output};
 use crate::leader::Leader;
 use crate::observation::record::Recorder;
 use crate::observation::{Format, Kind};
 use crate::package::Package;
 use crate::package::revision::{KEPT, Outcome, Record, Revisions};
-use crate::controllers::{Controllers, Current, Output};
 use crate::status::{self, NodeState};
 use crate::supervision::{Daemon, Starting};
 use crate::updates::change::Applied;
@@ -453,6 +453,40 @@ impl Node {
         self.routes().map(|routes| routes.leader.updates.watch())
     }
 
+    /// The root package of the revision that serves, whose module the daemon's probes load.
+    pub(crate) fn serving_package(&self) -> Option<proto::config::Package> {
+        self.routes()
+            .and_then(|routes| routes.controllers.current().package.config.package.clone())
+    }
+
+    /// Loads the daemon's probes from `package`'s module.
+    pub(crate) fn load_probes(&self, package: Option<&proto::config::Package>) {
+        if let Some(probes) = self.recorder.probes() {
+            probes.load(package);
+        }
+    }
+
+    /// The command's line of what the deployment's probes measured over the last `span`
+    /// (`crate::probes::line`).
+    pub(crate) fn probe_line(&self, span: std::time::Duration) -> Option<String> {
+        crate::probes::line(
+            &self.recorder.store().stats(),
+            &self.recorder.probed(),
+            span,
+        )
+    }
+
+    /// The probes' metrics before and after a switch at `switched` (nanoseconds since the UNIX
+    /// epoch), over the `span` before now (`crate::probes::comparison`).
+    pub(crate) fn probe_comparison(&self, switched: i64, span: std::time::Duration) -> Vec<String> {
+        crate::probes::comparison(
+            &self.recorder.store().stats(),
+            &self.recorder.probed(),
+            switched,
+            span,
+        )
+    }
+
     fn routes(&self) -> Option<Arc<Routes>> {
         match &*service::lock(&self.serving) {
             Serving::Deployment(routes) => Some(Arc::clone(routes)),
@@ -789,6 +823,26 @@ impl Node {
         }
         info!(deployment = name, "the node serves the deployment");
         status::node(&self.recorder, NodeState::Serving, &name, None);
+        // The command's output: one line a second of what the probes measured, and at the end
+        // the whole run's.
+        let served = std::time::Instant::now();
+        let printer = {
+            let node = Arc::clone(&self);
+            let token = token.clone();
+            tokio::spawn(async move {
+                let mut second = tokio::time::interval(std::time::Duration::from_secs(1));
+                loop {
+                    tokio::select! {
+                        () = token.cancelled() => break,
+                        _ = second.tick() => {
+                            if let Some(line) = node.probe_line(std::time::Duration::from_secs(1)) {
+                                info!("probes: {line}");
+                            }
+                        }
+                    }
+                }
+            })
+        };
         let connections = super::conn::Server {
             app: client.clone(),
             limits: super::conn::Limits::of(&config.server_config),
@@ -809,6 +863,10 @@ impl Node {
         }
 
         token.cancelled().await;
+        printer.abort();
+        if let Some(line) = self.probe_line(served.elapsed()) {
+            info!("probes over the run: {line}");
+        }
         // New requests find no deployment; the requests in flight end within the budget.
         self.set(Serving::Stopping);
         status::node(&self.recorder, NodeState::Stopping, &name, None);
@@ -1095,6 +1153,11 @@ impl Node {
                     && let Err(error) = leader.reprocess(&package.config, &package.stated).await
                 {
                     warn!("the deployment's processors are not reloaded: {error:#}");
+                }
+                // The probes of the converged package attach from now on: a probe the change
+                // attached stays attached.
+                if let Some(probes) = self.recorder.probes() {
+                    probes.load(package.config.package.as_ref());
                 }
                 routes
                     .controllers
@@ -1460,6 +1523,10 @@ impl Node {
     /// change that arrives meanwhile replaces them after they started.
     async fn start_controllers(self: Arc<Self>, controllers: Arc<Controllers>, current: Current) {
         let _turn = self.applying.lock().await;
+        // The probes of the package that serves attach from its start on.
+        if let Some(probes) = self.recorder.probes() {
+            probes.load(current.package.config.package.as_ref());
+        }
         controllers.replace(current).await;
     }
 

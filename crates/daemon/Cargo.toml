@@ -16,6 +16,9 @@ publish = false
 # checkpoint's architecture (`api::processing`); the module's controllers run
 # here too (`controllers`).
 [dependencies]
+# What the daemon's probes attached to, which the request path reads as the probe thread
+# replaces it (`probes`).
+arc-swap.workspace = true
 anyhow.workspace = true
 # The record batches of the observation tables and their JSON and Arrow IPC encodings.
 arrow.workspace = true
@@ -69,6 +72,8 @@ service.workspace = true
 # The base's side of the one mechanism: the deployment's module, whose controllers and processors
 # the leader calls.
 registry.workspace = true
+# The built-in request probes the daemon's probe runtime attaches (`probes`).
+request-probes.workspace = true
 reqwest = { workspace = true, features = ["http2", "rustls-tls"] }
 # The header of a checkpoint's safetensors file, read without its tensors.
 safetensors.workspace = true

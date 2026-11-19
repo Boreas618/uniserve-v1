@@ -1,0 +1,17 @@
+[package]
+name = "agreement"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "An update's judge: how often the code on trial chooses another token than the code that serves, on the same inputs."
+
+[dependencies]
+uniserve.workspace = true
+
+[dev-dependencies]
+# The base's side of the probes, which the unit tests close spans through.
+registry.workspace = true
+
+[lints]
+workspace = true
