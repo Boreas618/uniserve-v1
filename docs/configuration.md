@@ -117,6 +117,20 @@ The scheduler holds every value a schedule returns to the interface before it us
 | `speculation` | Verification length | A decoding request's work is one plus the drafts whose survival, `request.output("survival")` or its measured acceptance, is at least the stated bound |
 | `reclaim` | Preemption and reclamation | In a shortage every shared block first, unheld before held and least recently read first, then the short group's requests, the lowest priority and latest first |
 
+### Runner
+
+How a step executes is the deployment's **runner**: the implementation of `uniserve::runner::Runner` registered at the key `runner` with `uniserve::register::runner`. Capture and replay are the base's mechanism; the runner is the policy over them. Before serving, `warm_up` is handed the shapes the base prepared, the buckets of [`cuda_graph_config`](#cuda_graph_config) as `uniserve::schedule::Bucket`s (`function` the step's kind, `prefill`, `decode` or `verify`; `tokens`; `requests`, its rows), and captures each shape it will replay with `uniserve::compute::capture`; every step, `run` is handed the step's call (its function and tokens) and its requests, and replays one of its graphs (`uniserve::compute::replay`) or executes the step now (`uniserve::compute::execute`), at the smallest prepared shape that holds it. A capture of a shape the base did not prepare, a replay of a graph that does not hold the step, and a `run` that does neither fail the step as the package's fault. A deployment that registers none is served by the built-in package `packages/graph-runner`, which captures every prepared shape and replays the smallest that holds a step:
+
+```rust
+// The deployment's main: execute every step, capturing nothing.
+fn main() {
+    qwen3::register();
+    uniserve::register::runner(uniserve::runner::EagerRunner);
+}
+```
+
+`uniserve::runner::GraphRunner::new(buckets)` captures those of `buckets` the base prepared and executes a step none of them holds. A change of the runner is a change of the deployment's module: a kernel generation, whose new side warms the new runner up beside the serving one and switches at a step boundary. The runner decides for a causal model's steps; a drafter's step and an expert join follow the step they run beside, and the media runners capture every bucket they state.
+
 ### Controllers
 
 A controller is a package that proposes the deployment's next options: an implementation of `uniserve::controller::Controller` (`period`, `tune`) that a package registers under its name with `uniserve::register::controller`, from the `main` of the deployment's root package. The leader's daemon builds the deployment's module, as the engines do, loads it into an instance of its own, and calls every registered controller: every `period` it calls `tune` with the options that serve (`uniserve::options::Options`: `model`, `max_model_len`, `max_num_batched_tokens`, `max_running_requests`, `chunked_prefill_size`, `tensor_parallel_size`, `data_parallel_size`, an unset count reading `0` and an unset chunk the step's whole token budget), and the controller reads the deployment's time series through `uniserve::stats::stats(name)` (the observation store's `stats` table by metric name: `.window(span).p99()`, `.p50()`, `.rate()`; a window of no observation is not a number). What `tune` returns, unless it is `None` or the same options, is the next package: the daemon submits it as an update whose revision names the controller as its `submitter`, on trial as any update and with the effects its options declare ([Effects](#effects)). The options it changed take its values and every other option keeps the value of the revision that serves when the update is applied, so submitters that change different options do not undo one another; options a start would refuse write no revision. A controller's calls do not overlap: its next call waits for its update to end and reads what it did. A controller's fields are its soft state: a change of the deployment's module starts its controllers anew, and a controller whose instance traps is loaded again at its next period.

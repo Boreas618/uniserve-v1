@@ -40,6 +40,7 @@ members = [
     "crates/uniserve/testing",
     "packages/agreement",
     "packages/arrival",
+    "packages/graph-runner",
     "packages/cache-aware",
     "packages/chunk",
     "packages/chunked-prefill",
@@ -164,6 +165,7 @@ registry = { path = "crates/registry" }
 request-probes = { path = "packages/request-probes" }
 step-probes = { path = "packages/step-probes" }
 arrival = { path = "packages/arrival" }
+graph-runner = { path = "packages/graph-runner" }
 compile = { path = "crates/compile" }
 kernels = { path = "crates/kernels" }
 proto = { path = "crates/proto" }

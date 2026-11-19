@@ -1,0 +1,13 @@
+[package]
+name = "graph-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The built-in runner: every shape the base prepared captured once as a CUDA graph and replayed from then on."
+
+[dependencies]
+uniserve.workspace = true
+
+[lints]
+workspace = true

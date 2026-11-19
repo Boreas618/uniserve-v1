@@ -101,6 +101,8 @@ pub(crate) mod denoiser;
 pub(crate) mod encoder;
 pub mod graphs;
 pub(crate) mod media;
+// The deployment's runner: which prepared shapes are captured and how each step executes.
+pub(crate) mod policy;
 pub(crate) mod sampler;
 pub(crate) mod thread_pool;
 pub(crate) mod vision;

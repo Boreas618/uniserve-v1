@@ -211,6 +211,7 @@ use crate::memory::tables::{BlockCopy, BlockTables, Change};
 use crate::runner::DeviceCopy;
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
+use crate::runner::policy::{self, Decision, Policy};
 use crate::runner::sampler::{self, Sampler, SamplerConfig};
 use crate::runner::{Forward, GraphOptions, Measure, Runner};
 use crate::worker::completion::Waker;
@@ -326,8 +327,15 @@ pub struct CausalLmRunner {
     /// fill of the input block, so no capture and no replay computes over the scratch set.
     paired: Cell<bool>,
     /// The buckets the runner states: the config's, or their capacity classes and the join
-    /// bucket for a member of an expert union.
+    /// bucket for a member of an expert union. These are the shapes the base prepares; the
+    /// runner package captures those it replays ([`Policy`]).
     buckets: Buckets,
+    /// The deployment's runner over the buckets: which are captured, and whether a step
+    /// replays one or executes now.
+    policy: Arc<Mutex<Policy>>,
+    /// Whether the runner decided to execute the step [`CausalLmRunner::choose`] chose last
+    /// rather than replay its graph.
+    eager: Cell<bool>,
     /// This rank's member of the expert union, for a model whose experts are split across
     /// ranks.
     union: Option<Member>,
@@ -377,6 +385,7 @@ struct Form {
     slots: Slots,
     sampler: Sampler,
     buckets: Buckets,
+    policy: Arc<Mutex<Policy>>,
     /// The live and the checkpoint buffers of the recurrent state the shape computes over.
     state: Option<(StateBuffers, StateBuffers)>,
     speculation: Option<Speculation>,
@@ -680,8 +689,11 @@ impl CausalLmRunner {
         };
 
         let readback = stream.as_ref().map(|stream| Readback::new(stream.device()));
+        let policy = Policy::new(crate::package::module_of(&model).as_ref(), buckets.iter())?;
         let runner = Self {
             buckets,
+            policy: Arc::new(Mutex::new(policy)),
+            eager: Cell::new(false),
             speculation,
             draft_cache: None,
             model,
@@ -1183,6 +1195,7 @@ impl CausalLmRunner {
             )));
         }
 
+        let policy = Policy::new(crate::package::module_of(model).as_ref(), buckets.iter())?;
         Ok(Form {
             model: Arc::clone(model),
             config,
@@ -1191,6 +1204,7 @@ impl CausalLmRunner {
             slots,
             sampler,
             buckets,
+            policy: Arc::new(Mutex::new(policy)),
             state,
             speculation,
             features,
@@ -1293,6 +1307,7 @@ impl CausalLmRunner {
             slots: self.slots.shared(),
             sampler: self.sampler.clone(),
             buckets: self.buckets.clone(),
+            policy: Arc::clone(&self.policy),
             state: self.state.clone(),
             speculation,
             features: self.features.clone(),
@@ -1314,6 +1329,7 @@ impl CausalLmRunner {
             slots,
             sampler,
             buckets,
+            policy,
             state,
             speculation,
             features,
@@ -1335,6 +1351,8 @@ impl CausalLmRunner {
             scratch: self.scratch.clone(),
             paired: Cell::new(false),
             buckets,
+            policy,
+            eager: Cell::new(false),
             union: None,
             regions: self.regions.clone(),
             speculation,
@@ -1361,6 +1379,7 @@ impl CausalLmRunner {
         std::mem::swap(&mut self.slots, &mut shape.slots);
         std::mem::swap(&mut self.sampler, &mut shape.sampler);
         std::mem::swap(&mut self.buckets, &mut shape.buckets);
+        std::mem::swap(&mut self.policy, &mut shape.policy);
         std::mem::swap(&mut self.state, &mut shape.state);
         std::mem::swap(&mut self.speculation, &mut shape.speculation);
         std::mem::swap(&mut self.features, &mut shape.features);
@@ -1474,6 +1493,55 @@ impl CausalLmRunner {
         } else {
             shape
         };
+
+        // The deployment's runner decides how the step executes: by a graph it captured, or
+        // now at the smallest prepared shape that holds it. A member of an expert union replays
+        // the capacity class its members agree, which is the base's.
+        self.eager.set(false);
+        if self.union.is_none()
+            && let Some(function) = policy::function(shape.variant)
+        {
+            let tokens = columns.tokens() as u32;
+            let decision =
+                lock(&self.policy).run(function, tokens, &batch.requests, batch.id.0 as u32)?;
+
+            return match decision {
+                Decision::Replay(graph) => {
+                    let replays = |bucket: &Bucket| {
+                        bucket.holds(&shape)
+                            && policy::shape(bucket).is_some_and(|held| held == graph)
+                    };
+                    match self.graphs.select(replays) {
+                        Some(bucket) => Ok(bucket),
+                        // The graph's shape holds the batch and the worker has not captured
+                        // it yet: the base's state, not the runner's choice.
+                        None if self.buckets.iter().any(replays) => Err(Error::State(
+                            "the bucket of the graph the runner replays is not captured",
+                        )),
+                        None => Err(Error::Invalid(format!(
+                            "the deployment's runner replays its graph of `{}` at {} tokens and \
+                             {} requests for batch {}, which that graph does not hold",
+                            graph.function, graph.tokens, graph.requests, batch.id.0
+                        ))),
+                    }
+                }
+                Decision::Execute => {
+                    self.eager.set(true);
+                    self.buckets
+                        .iter()
+                        .filter(|bucket| bucket.holds(&shape))
+                        .min()
+                        .copied()
+                        .ok_or_else(|| {
+                            let (rows, tokens) = self.buckets.bounds();
+                            Error::Invalid(format!(
+                                "no prepared bucket holds {shape}: the runner's buckets top at \
+                                 {rows} rows and {tokens} tokens"
+                            ))
+                        })
+                }
+            };
+        }
 
         self.graphs
             .select(|bucket| bucket.holds(&shape))
@@ -1801,7 +1869,10 @@ impl CausalLmRunner {
 
         let launched = Instant::now();
         span::begin(Stage::Launch, id);
-        let outputs = self.graphs.replay(&bucket)?;
+        let outputs = match self.eager.get() {
+            true => self.graphs.eager(&*self, &bucket)?,
+            false => self.graphs.replay(&bucket)?,
+        };
         self.launched += 1;
 
         // The drafter's columns lie in the block the batch's graph was issued with, and its
@@ -1997,7 +2068,21 @@ impl CausalLmRunner {
 
 impl Forward for CausalLmRunner {
     fn buckets(&self) -> Vec<Bucket> {
-        self.buckets.capture_order().copied().collect()
+        let policy = lock(&self.policy);
+        self.buckets
+            .capture_order()
+            .filter(|bucket| policy.captures(bucket))
+            .copied()
+            .collect()
+    }
+
+    fn eager_buckets(&self) -> Vec<Bucket> {
+        let policy = lock(&self.policy);
+        self.buckets
+            .capture_order()
+            .filter(|bucket| !policy.captures(bucket))
+            .copied()
+            .collect()
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
@@ -2435,6 +2520,7 @@ impl Runner for CausalLmRunner {
             slots: self.slots.shared(),
             sampler: self.sampler.clone(),
             buckets: self.buckets.clone(),
+            policy: Arc::clone(&self.policy),
             state: self.state.clone(),
             speculation,
             features: self.features.clone(),
@@ -2556,6 +2642,7 @@ impl Runner for CausalLmRunner {
             slots: prepared.slots.shared(),
             sampler: prepared.sampler.clone(),
             buckets: prepared.buckets.clone(),
+            policy: Arc::clone(&prepared.policy),
             state: prepared.state.clone(),
             speculation,
             features: prepared.features.clone(),

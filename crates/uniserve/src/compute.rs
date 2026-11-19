@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::Result;
 use crate::base;
 use crate::model::{Batch, Call};
+use crate::schedule::Bucket;
 use crate::tensor::{DType, Tensor};
 
 /// One file of a kernel's source, as its package compiles it in (`include_str!`).
@@ -270,9 +271,11 @@ pub fn execute(call: &Call, batch: &mut Batch) -> Result<()> {
     base::execute(call, batch.id)
 }
 
-/// Runs the function `call` names once and records it as a graph.
-pub fn capture(call: &Call) -> Result<Graph> {
-    base::capture(call)
+/// Runs the function at the shape of `bucket` once on every rank of the runner's group and
+/// records it as a graph. The base captures only shapes it prepared (its profile runs compiled
+/// their kernels and sized their memory) and refuses any other.
+pub fn capture(bucket: &Bucket) -> Result<Graph> {
+    base::capture(bucket)
 }
 
 /// Replays a captured graph on `batch`.

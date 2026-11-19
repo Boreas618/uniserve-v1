@@ -86,8 +86,8 @@ impl SpeculativeRunner {
 }
 
 impl Runner for SpeculativeRunner {
-    fn warm_up(&mut self) -> Result<Vec<Bucket>> {
-        self.graphs.warm_up()
+    fn warm_up(&mut self, prepared: &[Bucket]) -> Result<Vec<Bucket>> {
+        self.graphs.warm_up(prepared)
     }
 
     fn run(&mut self, call: &Call, batch: &mut Batch<'_>) -> Result<()> {
