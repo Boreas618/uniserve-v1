@@ -5612,6 +5612,7 @@ dependencies = [
  "postcard",
  "rustc-demangle",
  "serde",
+ "serde_json",
  "tempfile",
  "uniserve",
  "wasm-encoder 0.261.0",

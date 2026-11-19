@@ -23,6 +23,7 @@
 //! checkpoints, request records) is its embedder's [`Host`].
 
 mod binding;
+mod build;
 mod handles;
 mod instance;
 mod probes;
