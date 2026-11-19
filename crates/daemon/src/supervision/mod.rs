@@ -203,7 +203,13 @@ pub struct Daemon {
     handoff: Arc<AtomicBool>,
     /// The service's waker, fired with a stop.
     wake: Wake,
-    thread: Option<JoinHandle<Served>>,
+    /// The service thread, which ends stopped (`None`), or stopped for an exec with what it
+    /// served and its descriptors.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the service thread's result is its handoff beside the descriptors it names"
+    )]
+    thread: Option<JoinHandle<anyhow::Result<Option<(ServiceHandoff, Vec<OwnedFd>)>>>>,
 }
 
 /// The ends of the leader's service: the service's own ([`service::Updater`]) and the
@@ -387,10 +393,6 @@ impl Starting {
     }
 }
 
-/// How the service thread ended: stopped (`None`), or stopped for an exec
-/// with what it served and its descriptors.
-type Served = anyhow::Result<Option<(ServiceHandoff, Vec<OwnedFd>)>>;
-
 impl Daemon {
     /// Binds the leader's join listener for the endpoint `dist_init_addr` states: its port on
     /// every interface (port 0 picks one). Returns the listener and the endpoint members join at,
@@ -437,12 +439,16 @@ impl Daemon {
 
     /// A running daemon of the service thread `thread`, which `wake` wakes; `ends` are the
     /// updater's ends of a leader's service, `None` on a member.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the service thread's result is its handoff beside the descriptors it names"
+    )]
     fn running(
         address: Option<String>,
         requested: Arc<AtomicBool>,
         handoff: Arc<AtomicBool>,
         wake: Wake,
-        thread: JoinHandle<Served>,
+        thread: JoinHandle<anyhow::Result<Option<(ServiceHandoff, Vec<OwnedFd>)>>>,
         ends: Option<(
             processes::ProcessLink,
             std::sync::mpsc::Receiver<()>,

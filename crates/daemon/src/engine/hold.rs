@@ -55,14 +55,14 @@ pub struct RequestHold {
     paused: watch::Sender<bool>,
     /// The state the requests migrating out of an epoch continue with
     /// (`Self::keep`).
-    kept: std::sync::Mutex<Option<Kept>>,
+    kept: std::sync::Mutex<Option<StateSeeds>>,
 }
 
-/// The state the requests migrating out of epoch `epoch` continue with,
+/// The seeds of the state the requests migrating out of epoch `epoch` continue with,
 /// although the epoch that serves next computes other numerics: an epoch
 /// change's `in_flight = keep`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Kept {
+pub struct StateSeeds {
     pub epoch: u64,
     /// The prefix seeds of the pages a token request continues with
     /// (`CachePolicy::state_seeds`), when the epochs' pages differ.
@@ -73,7 +73,7 @@ pub struct Kept {
     pub latent_seed: Option<u64>,
 }
 
-impl Kept {
+impl StateSeeds {
     /// What the requests leaving `previous`'s engine keep when `next`'s
     /// engine serves them on: the state they reached, keyed by what
     /// `previous` computes wherever `next` computes otherwise. `None` when the
@@ -121,7 +121,7 @@ impl RequestHold {
 
     /// The state a request migrating out of epoch `epoch` continues with,
     /// if it keeps it.
-    pub fn kept(&self, epoch: u64) -> Option<Kept> {
+    pub fn kept(&self, epoch: u64) -> Option<StateSeeds> {
         ::service::lock(&self.kept)
             .clone()
             .filter(|kept| kept.epoch == epoch)
@@ -131,7 +131,7 @@ impl RequestHold {
     /// with the state `kept` states: an epoch change whose requests in
     /// flight keep the state they reached (`in_flight = keep`) states it as
     /// the hold moves to the next epoch's engine.
-    pub fn keep(&self, kept: Kept) {
+    pub fn keep(&self, kept: StateSeeds) {
         *::service::lock(&self.kept) = Some(kept);
     }
 
@@ -232,14 +232,14 @@ impl RequestHold {
     pub(crate) async fn ready(
         &self,
         previous_epoch: Option<u64>,
-    ) -> Result<(Arc<EngineClient>, Option<Kept>), SubmitError> {
+    ) -> Result<(Arc<EngineClient>, Option<StateSeeds>), SubmitError> {
         self.destination(previous_epoch).await
     }
 
     async fn destination(
         &self,
         previous_epoch: Option<u64>,
-    ) -> Result<(Arc<EngineClient>, Option<Kept>), SubmitError> {
+    ) -> Result<(Arc<EngineClient>, Option<StateSeeds>), SubmitError> {
         let mut serving = self.serving.subscribe();
         let mut paused = self.paused.subscribe();
         loop {
@@ -400,19 +400,19 @@ mod tests {
             scripted_client_with(epoch, info, |_| Vec::new()).0
         };
         let first = engine(1, 1, 5);
-        assert_eq!(Kept::between(&first, &engine(2, 1, 5)), None);
-        let kept = Kept::between(&first, &engine(2, 2, 5)).expect("the pages differ");
+        assert_eq!(StateSeeds::between(&first, &engine(2, 1, 5)), None);
+        let kept = StateSeeds::between(&first, &engine(2, 2, 5)).expect("the pages differ");
         assert_eq!(
             kept,
-            Kept {
+            StateSeeds {
                 epoch: 1,
                 prefix_seeds: Some(vec![[1; 32]]),
                 latent_seed: None,
             }
         );
         assert_eq!(
-            Kept::between(&first, &engine(2, 1, 6)),
-            Some(Kept {
+            StateSeeds::between(&first, &engine(2, 1, 6)),
+            Some(StateSeeds {
                 epoch: 1,
                 prefix_seeds: None,
                 latent_seed: Some(5),

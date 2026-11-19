@@ -1157,7 +1157,7 @@ fn groups_effect(
     previous: Option<&Option<Vec<proto::config::WorkerGroupConfig>>>,
     next: &Option<Vec<proto::config::WorkerGroupConfig>>,
 ) -> proto::reload::Effect {
-    let placement = |groups: &Option<Vec<proto::config::WorkerGroupConfig>>| {
+    let layout = |groups: &Option<Vec<proto::config::WorkerGroupConfig>>| {
         groups.clone().map(|mut groups| {
             for group in &mut groups {
                 group.queue_depth = 0;
@@ -1181,7 +1181,7 @@ fn groups_effect(
                     _ => false,
                 },
             );
-    if lowered && placement(previous) == placement(next) {
+    if lowered && layout(previous) == layout(next) {
         proto::reload::Effect::Step
     } else {
         proto::reload::Effect::Epoch

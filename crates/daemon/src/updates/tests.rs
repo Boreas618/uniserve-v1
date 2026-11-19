@@ -14,7 +14,7 @@ use proto::report::SchedulerStats;
 use testkit::process::Refusals;
 
 use crate::config::{Config, UpdateConfig};
-use crate::epoch::{Epoch, EpochRecord, Epochs, Recorded};
+use crate::epoch::{Epoch, EpochId, EpochRecord, Epochs};
 use crate::observe::Observer;
 use crate::supervision::processes::Processes;
 use crate::test_support::{Engines, Seen};
@@ -54,7 +54,7 @@ struct Deployment {
     serving: Epoch,
     target: Epoch,
     /// The serving epoch's record.
-    recorded: Recorded,
+    recorded: EpochId,
 }
 
 impl Deployment {

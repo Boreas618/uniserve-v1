@@ -629,7 +629,7 @@ pub(crate) struct Engines {
     exits: std::sync::mpsc::Sender<proto::process::Exit>,
     greetings: std::sync::mpsc::Sender<crate::supervision::Greeting>,
     /// The engines the leader's service started for the daemon's engine control.
-    controlled: std::sync::mpsc::Sender<crate::supervision::processes::Started>,
+    controlled: std::sync::mpsc::Sender<crate::supervision::processes::Start>,
     /// What the fake nodes refuse, from the next request on ([`Self::refuse`]).
     refusals: Arc<std::sync::Mutex<testkit::process::Refusals>>,
     /// What each engine the leader spawns is armed with before its start ends
@@ -727,15 +727,13 @@ impl Engines {
     /// service starts one for the daemon's engine control: the service tells of its start, and
     /// the engine greets with `build` and reports that it serves.
     pub(crate) fn start_controlled(&mut self, host: &str, generation: u64, build: &str) {
-        let _ = self
-            .controlled
-            .send(crate::supervision::processes::Started {
-                host: host.to_owned(),
-                group: "engine".to_owned(),
-                rank: 0,
-                generation,
-                pid: testkit::process::pid(generation),
-            });
+        let _ = self.controlled.send(crate::supervision::processes::Start {
+            host: host.to_owned(),
+            group: "engine".to_owned(),
+            rank: 0,
+            generation,
+            pid: testkit::process::pid(generation),
+        });
         let engine = testkit::process::Engine::serving(generation);
         let _ = self.greetings.send(crate::supervision::Greeting {
             engine: generation,
@@ -837,15 +835,13 @@ impl Engines {
     /// The leader's service tells of the start of the engine of launch generation `generation`
     /// on `host`, which the daemon's engine control started, as a relaunch's owner starts one.
     pub(crate) fn started(&self, host: &str, generation: u64) {
-        let _ = self
-            .controlled
-            .send(crate::supervision::processes::Started {
-                host: host.to_owned(),
-                group: "engine".to_owned(),
-                rank: 0,
-                generation,
-                pid: testkit::process::pid(generation),
-            });
+        let _ = self.controlled.send(crate::supervision::processes::Start {
+            host: host.to_owned(),
+            group: "engine".to_owned(),
+            rank: 0,
+            generation,
+            pid: testkit::process::pid(generation),
+        });
     }
 
     /// The node `host` reports that the engine of launch generation

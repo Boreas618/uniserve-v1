@@ -226,9 +226,9 @@ impl Core {
     fn plans(&self, decided: bool) -> Vec<Plan> {
         let numbers: Vec<u32> = self
             .leader
-            .numbered()
+            .schedulers()
             .iter()
-            .map(|numbered| numbered.number)
+            .map(|(replica, scheduler)| crate::leader::replica_id(replica.ordinal, *scheduler))
             .collect();
         if numbers.is_empty() {
             return Vec::new();
@@ -296,16 +296,19 @@ impl Core {
         let component = plan.kind.component();
         let host = self.host();
         let address = service::lock(&self.address).clone();
-        let numbered = self.leader.numbered();
+        let schedulers = self.leader.schedulers();
         let served: Vec<_> = plan
             .ranks
             .iter()
-            .filter_map(|number| numbered.iter().find(|numbered| numbered.number == *number))
+            .filter_map(|number| {
+                schedulers.iter().find(|(replica, scheduler)| {
+                    crate::leader::replica_id(replica.ordinal, *scheduler) == *number
+                })
+            })
             .collect();
-        let first = served.first().context("a worker of no serving replica")?;
+        let (first, _) = served.first().context("a worker of no serving replica")?;
         let engine = first
-            .engine
-            .clone()
+            .engine_config()
             .context("a replica serves no engine configuration")?;
         let engine = &engine;
         let block_size = engine.kv_cache.block_tokens();
@@ -325,8 +328,8 @@ impl Core {
             wire::channel(namespace, component, loads.topic, loads.id, &loads.endpoint),
         )];
         let mut relays = Vec::new();
-        for (numbered, rank) in served.iter().zip(0u32..) {
-            let Some(source) = source_of(numbered, rank) else {
+        for ((replica, scheduler), rank) in served.iter().zip(0u32..) {
+            let Some(source) = source_of(replica, *scheduler, rank) else {
                 continue;
             };
             let kv = events::Publisher::bind(wire::KV_EVENTS, &host).await?;
@@ -342,10 +345,10 @@ impl Core {
         }
 
         // The card, then the instance, which makes the worker reachable last.
-        let info = first.info.clone();
-        let total_blocks = info
+        let client = first.hold.client();
+        let total_blocks = client
             .as_ref()
-            .and_then(|info| info.segments.iter().map(|group| group.units).max())
+            .and_then(|client| client.info().segments.iter().map(|group| group.units).max())
             .map(|units| u64::from(units.saturating_sub(1)) * served.len() as u64);
         let bootstrap_port = address
             .rsplit_once(':')
@@ -448,18 +451,20 @@ impl Core {
 
     /// Publishes each worker's KV pages in use, rank by rank.
     async fn publish_loads(&self) {
-        let numbered = self.leader.numbered();
-        let totals: HashMap<u32, u64> = numbered
+        let schedulers = self.leader.schedulers();
+        let totals: HashMap<u32, u64> = schedulers
             .iter()
-            .filter_map(|numbered| {
-                let units = numbered
-                    .info
-                    .as_ref()?
+            .filter_map(|(replica, scheduler)| {
+                let units = replica
+                    .hold
+                    .client()?
+                    .info()
                     .segments
                     .iter()
                     .map(|group| group.units)
                     .max()?;
-                Some((numbered.number, u64::from(units.saturating_sub(1))))
+                let number = crate::leader::replica_id(replica.ordinal, *scheduler);
+                Some((number, u64::from(units.saturating_sub(1))))
             })
             .collect();
         let rows = self
@@ -526,9 +531,9 @@ impl Core {
 
         let numbers: Vec<u32> = self
             .leader
-            .numbered()
+            .schedulers()
             .iter()
-            .map(|numbered| numbered.number)
+            .map(|(replica, scheduler)| crate::leader::replica_id(replica.ordinal, *scheduler))
             .collect();
         let current = self.current_roles(&numbers);
         let prefill = values.get(wire::PREFILL_WORKERS).copied().unwrap_or(-1);
@@ -744,14 +749,19 @@ impl Core {
     }
 }
 
-/// Where the scheduler `numbered` publishes its KV events (`kv_events_config`), as rank `rank`
-/// of its worker relays them: its engine's endpoint offset by the scheduler's number, reached at
-/// the engine's host when it binds every interface; `None` when it publishes none.
-fn source_of(numbered: &crate::leader::Numbered, rank: u32) -> Option<events::Source> {
-    let engine = numbered.engine.as_ref()?;
+/// Where scheduler `scheduler` of `replica` publishes its KV events (`kv_events_config`), as
+/// rank `rank` of its worker relays them: its engine's endpoint offset by the scheduler's number
+/// across the deployment, reached at the engine's host when it binds every interface; `None`
+/// when it publishes none.
+fn source_of(
+    replica: &crate::leader::Replica,
+    scheduler: u32,
+    rank: u32,
+) -> Option<events::Source> {
+    let engine = replica.engine_config()?;
     let events = &engine.kv_events;
-    let endpoint =
-        proto::config::KvEventsConfig::offset(events.endpoint.as_deref()?, numbered.number)?;
+    let number = crate::leader::replica_id(replica.ordinal, scheduler);
+    let endpoint = proto::config::KvEventsConfig::offset(events.endpoint.as_deref()?, number)?;
     let endpoint = endpoint.replacen("0.0.0.0", &engine.parallel.engine_host, 1);
     Some(events::Source {
         endpoint,

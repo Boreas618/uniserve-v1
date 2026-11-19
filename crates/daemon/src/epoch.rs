@@ -41,13 +41,13 @@ pub struct EpochRecord {
     pub generation: Option<u64>,
 }
 
-/// An epoch the daemon keeps a record of. Records are never removed, so an operation on a
-/// `Recorded` epoch's record always finds it: only [`Epochs`] makes one, when it records the
-/// epoch or reads its record.
+/// The identity of an epoch the daemon keeps a record of. Records are never removed, so an
+/// operation on an `EpochId`'s record always finds it: only [`Epochs`] makes one, when it records
+/// the epoch or reads its record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Recorded(u64);
+pub struct EpochId(u64);
 
-impl Recorded {
+impl EpochId {
     /// The epoch's number.
     pub fn number(self) -> u64 {
         self.0
@@ -92,25 +92,25 @@ impl Epochs {
 
     /// Records `record` as epoch `epoch`'s, replacing what was recorded of
     /// that epoch before.
-    pub fn record(&self, epoch: u64, record: EpochRecord) -> Recorded {
+    pub fn record(&self, epoch: u64, record: EpochRecord) -> EpochId {
         service::lock(&self.records).insert(epoch, record);
-        Recorded(epoch)
+        EpochId(epoch)
     }
 
     /// Epoch `epoch` as recorded, if the daemon keeps its record.
-    pub fn recorded(&self, epoch: u64) -> Option<Recorded> {
+    pub fn recorded(&self, epoch: u64) -> Option<EpochId> {
         service::lock(&self.records)
             .contains_key(&epoch)
-            .then_some(Recorded(epoch))
+            .then_some(EpochId(epoch))
     }
 
     /// Runs `change` on the record of `epoch`, which is kept since it is recorded.
     #[expect(
         clippy::expect_used,
-        reason = "a `Recorded` epoch's record exists: only `Epochs` makes one, and no record is \
+        reason = "an `EpochId`'s record exists: only `Epochs` makes one, and no record is \
                   ever removed"
     )]
-    fn change_record(&self, epoch: Recorded, change: impl FnOnce(&mut EpochRecord)) {
+    fn change_record(&self, epoch: EpochId, change: impl FnOnce(&mut EpochRecord)) {
         let mut records = service::lock(&self.records);
         let record = records
             .get_mut(&epoch.0)
@@ -120,7 +120,7 @@ impl Epochs {
 
     /// Records that epoch `epoch` switched to its next generation, built from `config`, on trial,
     /// keeping the configuration it executed before as the previous generation's.
-    pub fn switched(&self, epoch: Recorded, config: proto::config::EngineConfig) {
+    pub fn switched(&self, epoch: EpochId, config: proto::config::EngineConfig) {
         self.change_record(epoch, |record| {
             record.previous = Some(std::mem::replace(&mut record.config, config));
             if record.status == EpochState::Serving {
@@ -131,7 +131,7 @@ impl Epochs {
 
     /// Records that epoch `epoch`'s new generation is what serves and the
     /// previous generation is no longer kept.
-    pub fn committed(&self, epoch: Recorded) {
+    pub fn committed(&self, epoch: EpochId) {
         self.change_record(epoch, |record| {
             record.previous = None;
             record.status = EpochState::Serving;
@@ -141,7 +141,7 @@ impl Epochs {
     /// Ends a generation's trial by putting the previous generation back:
     /// what the epoch executed before the update is what it executes again.
     /// An epoch that kept none executes what it executed.
-    pub fn rolled_back(&self, epoch: Recorded) {
+    pub fn rolled_back(&self, epoch: EpochId) {
         self.change_record(epoch, |record| {
             if let Some(previous) = record.previous.take() {
                 record.config = previous;
@@ -154,7 +154,7 @@ impl Epochs {
     /// its build configuration and the generation its engines numbered for it. The epoch is recorded
     /// under the number its launch gave it, as an update's target and an
     /// adopted epoch are.
-    pub fn install(&self, epoch: u64, deployment: &Epoch, generations: &[u64]) -> Recorded {
+    pub fn install(&self, epoch: u64, deployment: &Epoch, generations: &[u64]) -> EpochId {
         self.record(
             epoch,
             EpochRecord {
@@ -178,12 +178,12 @@ impl Epochs {
 
     /// The epoch that serves requests: the highest numbered one that is
     /// serving or on trial.
-    pub fn serving(&self) -> Option<(Recorded, EpochRecord)> {
+    pub fn serving(&self) -> Option<(EpochId, EpochRecord)> {
         service::lock(&self.records)
             .iter()
             .rev()
             .find(|(_, record)| matches!(record.status, EpochState::Serving | EpochState::Trial))
-            .map(|(epoch, record)| (Recorded(*epoch), record.clone()))
+            .map(|(epoch, record)| (EpochId(*epoch), record.clone()))
     }
 
     /// Records `adopted`, a process the daemon's next image took over: the

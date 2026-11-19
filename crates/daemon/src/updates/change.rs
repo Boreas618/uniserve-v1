@@ -5,9 +5,9 @@ use proto::admin::UpdateReport;
 
 use crate::config::Config;
 
-/// What an apply did.
+/// How a change converges, as an apply carried it out.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Applied {
+pub(crate) enum Convergence {
     /// The target is the current configuration.
     Unchanged,
     /// The replicas took the options that changed in place: at their engines' next step, or

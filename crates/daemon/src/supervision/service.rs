@@ -47,7 +47,7 @@ use proto::process::{
 use service::{Connection, Handed, Listener, Waker};
 
 use crate::supervision::claims::{self, ClaimHolder};
-use crate::supervision::processes::Started;
+use crate::supervision::processes::Start;
 use crate::supervision::supervisor::{Asker, Owner, ProcessesHandoff, Supervisor};
 
 /// What the service thread reads its stop from, and the waker every other thread fires once it
@@ -583,7 +583,7 @@ pub(crate) struct Updater {
     pub(crate) exits: Sender<Exit>,
     /// Every engine a node started for another asker than the updater (the daemon's engine
     /// control), which the updater records beside its own launches.
-    pub(crate) started: Sender<Started>,
+    pub(crate) started: Sender<Start>,
     /// A token per thing the updater has to read: a greeting, a report or an exit wakes the
     /// thread that advances the switch.
     pub(crate) wake: Sender<()>,
@@ -1091,7 +1091,7 @@ impl LeaderService {
         let Some(reply::Kind::Spawned(Spawned { pid })) = &reply.kind else {
             return;
         };
-        let _ = self.updater.started.send(Started {
+        let _ = self.updater.started.send(Start {
             host: spawn.host.clone(),
             group: spawn.group.clone(),
             rank: spawn.rank,

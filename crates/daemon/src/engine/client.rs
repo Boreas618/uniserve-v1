@@ -137,7 +137,7 @@ pub enum SubmitError {
 
 /// What an engine reports of itself at its report period
 /// (`EngineInfo::report_period`), which the client hands its [`StatsSink`].
-pub enum EngineReport {
+pub enum Stats {
     /// One scheduler's statistics of the last interval, in the epoch the
     /// engine serves.
     Scheduler {
@@ -154,7 +154,7 @@ pub enum EngineReport {
 }
 
 /// Receives what the engine reports of itself.
-pub type StatsSink = Box<dyn Fn(EngineReport) + Send + Sync>;
+pub type StatsSink = Box<dyn Fn(Stats) + Send + Sync>;
 
 /// Why the consumer of a request's events closes them before the end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1185,10 +1185,10 @@ fn read_frames(mut reader: Connection, shared: &Shared, stats: &StatsSink) {
                 // `device_ns`, `schedule_calls`, and each rank's `queue` depth - have no
                 // family: the engine's scheduler and request families are recorded from
                 // `SchedulerStats` and `RequestStats`, which arrive beside this message.
-                stats(EngineReport::Memory(metrics.memory));
+                stats(Stats::Memory(metrics.memory));
             }
             Some(from_engine::Kind::Stats(report)) => match report.snapshot {
-                Some(snapshot) => stats(EngineReport::Scheduler {
+                Some(snapshot) => stats(Stats::Scheduler {
                     epoch: shared.epoch,
                     scheduler: report.scheduler,
                     stats: Box::new(SchedulerStats::from(snapshot)),
