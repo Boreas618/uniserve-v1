@@ -1,0 +1,14 @@
+[package]
+name = "deployment-qwen3-echo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A deployment of the dense Qwen3 package with an API endpoint of its own: `/v1/echo`, a handler that answers a prompt sent as plain text with the model's greedy completion."
+
+[dependencies]
+qwen3 = { path = "../../../packages/qwen3" }
+uniserve.workspace = true
+
+[lints]
+workspace = true

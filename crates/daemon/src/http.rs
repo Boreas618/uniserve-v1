@@ -268,8 +268,9 @@ async fn member(
 /// recorded. `GET /v1/models` and the routes of
 /// each served task (`Leader::supported_tasks`) take the key and are counted.
 /// The generation routes (chat completions, image generation and synchronous
-/// video) share the in-flight limit. A path no
-/// route serves gets the API's error document, a 404 whose code is `route_not_found`.
+/// video) share the in-flight limit. A path no route serves is served by the deployment's
+/// handler that covers it (`api::handlers`), behind the same key, and otherwise gets the API's
+/// error document, a 404 whose code is `route_not_found`.
 ///
 /// Layers apply from the outside in: request ID (which also sets the
 /// `X-Request-Id` response header when enabled), tracing, body limit, API
@@ -338,6 +339,17 @@ pub(crate) fn router(
             middleware::track_http_metrics(recorder.clone(), request, next)
         }));
 
+    // A path no built-in endpoint serves is the deployment's handlers' (`api::handlers`), behind
+    // the same API key, and not found when no handler covers it.
+    let mut handled = Router::new()
+        .fallback(crate::api::handlers::serve)
+        .with_state(Arc::clone(&app));
+    if let Some(key) = &server.api_key {
+        let key: Arc<str> = Arc::from(key.as_str());
+        handled = handled.layer(from_fn(move |request: Request, next: Next| {
+            middleware::require_api_key(Arc::clone(&key), request, next)
+        }));
+    }
     let mut authenticated = Router::new()
         .route("/version", get(version))
         .route(
@@ -358,7 +370,7 @@ pub(crate) fn router(
         .route("/health", get(health))
         .with_state(engine)
         .merge(authenticated)
-        .fallback(not_found)
+        .fallback_service(handled)
         // Sets the limit that axum's body extractors (`Json`, `Multipart`,
         // `Bytes`) apply; the video submission routes set their own.
         .layer(DefaultBodyLimit::max(server.max_request_body))
@@ -395,16 +407,6 @@ async fn metrics(State(recorder): State<crate::observation::record::Recorder>) -
 /// fixed at compile time.
 async fn version() -> Json<serde_json::Value> {
     Json(json!({ "version": env!("CARGO_PKG_VERSION") }))
-}
-
-/// Responds to a request no route serves with the API's own error document: a 404 whose code is
-/// `route_not_found`, naming the method and path.
-async fn not_found(method: axum::http::Method, uri: axum::http::Uri) -> Response {
-    ApiError::not_found(
-        "route_not_found",
-        format!("no route serves {method} {}", uri.path()),
-    )
-    .into_response()
 }
 
 #[cfg(test)]

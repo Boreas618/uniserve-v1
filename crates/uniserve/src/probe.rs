@@ -105,10 +105,7 @@ impl Span {
         let mut id = [0; 8];
         id[..bytes.len().min(8)].copy_from_slice(&bytes[..bytes.len().min(8)]);
 
-        Request {
-            id: RequestId(u64::from_le_bytes(id)),
-            group: None,
-        }
+        Request::new(RequestId(u64::from_le_bytes(id)), None)
     }
 
     /// The queue the function was called with: `Schedule::pick`'s and `Schedule::preempt`'s.

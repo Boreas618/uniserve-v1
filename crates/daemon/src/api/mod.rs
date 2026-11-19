@@ -27,6 +27,7 @@
 pub mod body;
 pub mod error;
 pub mod events;
+pub mod handlers;
 pub mod input;
 pub mod model;
 pub mod openai;
