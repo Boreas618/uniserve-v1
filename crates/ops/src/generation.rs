@@ -149,34 +149,6 @@ impl Generation {
         self.number
     }
 
-    /// The loaded modules one launch-table entry of `operator` launches: for a call of a
-    /// registered kernel, the modules it reached, which the entry names after the path it
-    /// resolved to and its kernel's identity ([`crate::call`]); for a descriptor key, its kernel.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::MissingModule`] for a module the generation did not load, or
-    /// [`Error::MissingKernel`] for a key it holds no kernel of.
-    pub fn images(&self, operator: &'static str, entry: &str) -> Result<Vec<Arc<Image>>> {
-        // A call's entry names the path it resolved to, its kernel's identity and its modules'
-        // keys, separated by spaces; a descriptor key holds none.
-        if !entry.contains(' ') {
-            return Ok(vec![Arc::clone(self.kernel(operator, entry)?)]);
-        }
-        entry
-            .split(' ')
-            .skip(2)
-            .map(|word| {
-                let missing = || Error::MissingModule {
-                    name: operator.to_owned(),
-                    key: word.to_owned(),
-                };
-                let key = Key::parse(word).map_err(|_| missing())?;
-                self.module(&key).ok_or_else(missing)
-            })
-            .collect()
-    }
-
     /// The kernel of `operator` for `key`.
     pub fn kernel(&self, operator: &'static str, key: &str) -> Result<&Arc<Image>> {
         self.kernels
@@ -209,6 +181,25 @@ impl Generation {
                 .all(|word| Key::parse(word).is_ok_and(|key| self.modules.contains_key(&key)));
         }
         self.kernels.contains_key(&(operator, key.to_owned()))
+    }
+
+    /// The loaded images a launch of `operator` with the launch entry `key` runs: for an
+    /// operator the generation's registry covers, the modules the entry names that the
+    /// generation loaded; for any other, the kernel it holds for the key.
+    pub fn images(&self, operator: &'static str, key: &str) -> Vec<Arc<Image>> {
+        if self.registry.covers(operator) {
+            return key
+                .split(' ')
+                .skip(2)
+                .filter_map(|word| Key::parse(word).ok())
+                .filter_map(|key| self.modules.get(&key).cloned())
+                .collect();
+        }
+        self.kernels
+            .get(&(operator, key.to_owned()))
+            .cloned()
+            .into_iter()
+            .collect()
     }
 
     /// How many kernels the generation holds.
