@@ -76,7 +76,13 @@ pub(crate) fn calibration(paths: Paths) -> Calibration {
     let output = directory.path().join("transfer.json");
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_storage-server-helper"));
     command
-        .args(["--log-level", "warn", "storage-server", "calibrate", "--output"])
+        .args([
+            "--log-level",
+            "warn",
+            "storage-server",
+            "calibrate",
+            "--output",
+        ])
         .arg(&output);
     if !paths.gpus {
         command.arg("--host-only");
@@ -99,11 +105,19 @@ pub(crate) fn calibration(paths: Paths) -> Calibration {
 
 /// A server whose Transfer Server is connected and reported its links.
 pub(crate) fn serving(gpus: Gpus) -> Running {
+    serving_configured(gpus, |_| {})
+}
+
+/// [`serving`], set up by `configure` before it serves (its pools' traces, say).
+pub(crate) fn serving_configured(
+    gpus: Gpus,
+    configure: impl FnOnce(&mut storage_server::Server) + Send + 'static,
+) -> Running {
     let paths = Paths {
         gpus: matches!(gpus, Gpus::Visible),
         ..Paths::HOST
     };
-    let server = Running::with_children(Some(transfer_child(calibration(paths))));
+    let server = Running::configured_with(configure, Some(transfer_child(calibration(paths))));
     transfer_pid(&server.socket, None);
     server
 }

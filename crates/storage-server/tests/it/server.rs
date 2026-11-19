@@ -76,6 +76,14 @@ impl Running {
         Self::serving(0, configure, None)
     }
 
+    /// A server that `configure` sets up before it serves, running `children`.
+    pub(crate) fn configured_with(
+        configure: impl FnOnce(&mut Server) + Send + 'static,
+        children: Option<Children>,
+    ) -> Self {
+        Self::serving(0, configure, children)
+    }
+
     /// A server that leaves `host_reserve_gib` GiB of the host's available
     /// storage to other processes.
     pub(crate) fn reserving(host_reserve_gib: u64) -> Self {

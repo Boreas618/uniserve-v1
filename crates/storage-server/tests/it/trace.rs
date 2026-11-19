@@ -8,7 +8,8 @@ use storage_server::buffer_pool::replay::replay;
 use storage_server::buffer_pool::trace::files;
 
 use crate::server::Running;
-use crate::sessions::{grow_into_segments, serve_a_session};
+use crate::sessions::{grow_into_segments, import_through_the_transfer_server, serve_a_session};
+use crate::transfer::{Gpus, serving_configured};
 
 /// The integration test of the buffer pool's sessions, recorded, replays with every completion
 /// equal, and the replay catches a completion altered in the run's records.
@@ -93,5 +94,35 @@ fn a_run_with_refused_withdrawals_replays_with_every_answer_equal() {
         difference.contains("withdraw ok=1")
             && difference.contains("the run's pool admitted it, the replay's refused it"),
         "{difference}"
+    );
+}
+
+/// A handoff's lend ends only once the pool took its import's end (`specs/kv-data-plane.md` §3,
+/// the prefill hold): the trace states the import's task ended before the lend's end, as the
+/// data plane's model steps them, the push's end before the prefill's release.
+#[test]
+fn a_handoff_s_lend_ends_after_the_pool_took_its_import_s_end() {
+    let directory = tempfile::tempdir().unwrap();
+    let trace = directory.path().to_owned();
+    {
+        let recorded = trace.clone();
+        let server = serving_configured(Gpus::Hidden, move |server| {
+            server.watch_pools(Some(recorded));
+        });
+        import_through_the_transfer_server(&server);
+    }
+    let (inputs, _) = files(&trace, "model");
+    let mut states = Vec::new();
+    replay(&inputs, Some(&mut states)).unwrap();
+    let states = String::from_utf8(states).unwrap();
+    let steps: Vec<&str> = states
+        .lines()
+        .filter(|line| line.starts_with("step "))
+        .collect();
+    let ended = steps.iter().position(|line| line.contains(" ended ok=1"));
+    let given = steps.iter().position(|line| line.contains(" give-back "));
+    assert!(
+        matches!((ended, given), (Some(ended), Some(given)) if ended < given),
+        "{steps:#?}"
     );
 }

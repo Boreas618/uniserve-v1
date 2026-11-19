@@ -762,7 +762,13 @@ pub(crate) fn assert_imported(decode: &[&OwnedFd], units: &[u32]) {
 
 #[test]
 fn an_import_reshards_a_lent_owner_s_pages_into_its_owner_s_ranks_through_the_transfer_server() {
-    let server = serving(Gpus::Hidden);
+    import_through_the_transfer_server(&serving(Gpus::Hidden));
+}
+
+/// The scenario of the test above on `server`, whose Transfer Server runs the import: two
+/// replicas of one engine, the prefill's owner lending two pages and the decode's importing
+/// them. The trace's test replays it (`super::trace`).
+pub(crate) fn import_through_the_transfer_server(server: &Running) {
     let claim = head(&server.socket)
         .claim(
             Claimant::Head,
