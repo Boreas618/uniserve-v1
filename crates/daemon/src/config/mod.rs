@@ -146,6 +146,7 @@ impl Config {
             device_config: Every,
             moe_config: Of(Kind::Chat),
             cuda_graph_config: Every,
+            compile_config: Every,
             worker_config: Every,
             profiling_config: Every,
             kv_events_config: Of(Kind::Chat),
@@ -397,6 +398,11 @@ pub struct Config {
     pub moe_config: MoeConfig,
     #[reload(generation)]
     pub cuda_graph_config: CudaGraphConfig,
+    /// The compile cache every engine process compiles and finds its kernels' modules through
+    /// (`compile_config`): its read-only roots, its writable root and the bounds of its compile
+    /// jobs. An engine reads it once, at its start.
+    #[reload(epoch)]
+    pub compile_config: proto::config::CompileConfig,
     #[reload(fields)]
     pub worker_config: WorkerConfig,
     #[reload(fields)]
@@ -498,6 +504,7 @@ impl Default for Config {
             device_config: DeviceConfig::default(),
             moe_config: MoeConfig::default(),
             cuda_graph_config: CudaGraphConfig::default(),
+            compile_config: proto::config::CompileConfig::default(),
             worker_config: WorkerConfig::default(),
             profiling_config: ProfilingConfig::default(),
             kv_events_config: proto::config::KvEventsConfig::default(),
@@ -793,6 +800,7 @@ impl Config {
             kv_cache: self.kv_cache_config.clone(),
             moe: self.moe_config.clone(),
             cuda_graph: self.cuda_graph_config.clone(),
+            compile: self.compile_config.clone(),
             worker: self.worker_config.clone(),
             speculative: self.speculative_config.clone(),
             video: self.video_config.clone(),

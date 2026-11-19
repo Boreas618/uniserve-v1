@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
-use compile::{Build, Cache, Jobs, Key, Limits, Target};
+use compile::{Build, Cache, Jobs, Key, Target};
 use ops::Image;
 use platform::DeviceId;
 use proto::config::EngineArgs;
@@ -65,8 +65,10 @@ pub(crate) fn generation(number: u64) -> ops::Generation {
 /// devices; `None` for a start onto the meta device, which compiles nothing.
 ///
 /// The devices' architecture and model key every module, so a start's devices are of one model.
-/// The cache's writable root is the deployment's in the user's cache directory
-/// (`deployments/<name>/modules`), and its pinned third-party sources lie beside it.
+/// The cache's roots and its jobs' bounds are the deployment's `compile_config`: its read-only
+/// roots are searched first, in order, then its writable root, the deployment's in the user's
+/// cache directory (`deployments/<name>/modules`) unless the options state one. The pinned
+/// third-party sources lie in the deployment's cache directory (`pins`).
 ///
 /// # Errors
 ///
@@ -95,15 +97,22 @@ pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compil
         ),
     };
 
+    let options = &launch.engine_config.compile;
     let directory = service::deployment(&service::cache_directory()?, &launch.deployment)?;
-    let cache = Cache::new(Vec::new(), directory.join("modules"))?;
+    let writable = options
+        .writable_root
+        .clone()
+        .unwrap_or_else(|| directory.join("modules"));
+    let cache = Cache::new(options.read_only_roots.clone(), writable)?;
+    // The host's job slots, which every process of the user that compiles on this host shares.
     let slots = service::RuntimeDirectory::of_user()?
         .path()
         .join("compile-jobs");
     let jobs = Jobs::new(
         cache,
         tree().as_deref(),
-        Limits::new(slots),
+        options,
+        slots,
         directory.join("pins"),
         target,
         name,

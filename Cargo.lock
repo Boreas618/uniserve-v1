@@ -962,6 +962,7 @@ dependencies = [
 name = "compile"
 version = "2.0.0"
 dependencies = [
+ "proto",
  "serde",
  "serde_json",
  "sha2",
@@ -3685,6 +3686,7 @@ dependencies = [
  "nn",
  "ops",
  "platform",
+ "proto",
  "tensor",
 ]
 

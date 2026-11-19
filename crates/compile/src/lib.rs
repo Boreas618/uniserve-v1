@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 pub use cache::{COMMITTED, Cache, Record, TOOLCHAIN};
 pub use environment::{Cuda, Cudnn, Entry, Environment, Kernels, PROJECT, Toolchain};
-pub use jobs::{Jobs, Limits, PeakMemory, Request};
+pub use jobs::{Jobs, Request};
 pub use key::{Build, Key};
 pub use source::{Constant, File, Kind, Source, Value};
 pub use target::{Facts, Target};

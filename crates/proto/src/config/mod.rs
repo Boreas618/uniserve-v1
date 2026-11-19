@@ -997,6 +997,74 @@ impl CudaGraphConfig {
     }
 }
 
+/// The compile cache an engine process compiles and finds its kernels' modules through
+/// (`compile_config`, `crates/compile`): its roots and the bounds of its compile jobs.
+///
+/// Every engine process reads it once, at its start, so a change is a new epoch. The job bounds
+/// are the host's: every process of the host that compiles shares one set of job slots, and each
+/// job starts only when the host's available memory holds its toolchain's peak beside the
+/// reserve.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompileConfig {
+    /// Roots searched in this order before the writable root and never written: roots other
+    /// hosts share, or one a release ships prebuilt (`uniserve compile`).
+    pub read_only_roots: Vec<PathBuf>,
+    /// The root compile jobs publish into; the deployment's own directory of the user's cache
+    /// directory (`deployments/<name>/modules`) when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writable_root: Option<PathBuf>,
+    /// The compile jobs the host runs at once, and the compiler processes each job may run.
+    pub max_jobs: NonZeroUsize,
+    /// The host memory, in bytes, compile jobs leave free.
+    #[serde(with = "values::bytes")]
+    pub host_reserve: u64,
+    /// The host memory one compile job of each toolchain reserves before it starts.
+    pub peak_memory: PeakMemory,
+}
+
+impl Default for CompileConfig {
+    /// No read-only root, the deployment's writable root, four jobs at once and 8 GiB of the
+    /// host's memory left free.
+    fn default() -> Self {
+        Self {
+            read_only_roots: Vec::new(),
+            writable_root: None,
+            max_jobs: positive(4),
+            host_reserve: 8 << 30,
+            peak_memory: PeakMemory::default(),
+        }
+    }
+}
+
+/// The peak host memory of one compile job of each toolchain, in bytes
+/// (`compile_config.peak_memory`): what a job reserves before it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PeakMemory {
+    /// A Triton job: the kernel's IR, its LLVM module and ptxas at once.
+    #[serde(with = "values::bytes")]
+    pub triton: u64,
+    /// A CuTe DSL job: the kernel traced in its interpreter, ptxas and the host link.
+    #[serde(with = "values::bytes")]
+    pub cute_dsl: u64,
+    /// A CUDA job: nvcc, cicc and ptxas over one translation unit.
+    #[serde(with = "values::bytes")]
+    pub cuda: u64,
+}
+
+impl Default for PeakMemory {
+    /// 8 GiB for Triton, 10 GiB for the CuTe DSL, 4 GiB for CUDA.
+    fn default() -> Self {
+        const GIB: u64 = 1 << 30;
+        Self {
+            triton: 8 * GIB,
+            cute_dsl: 10 * GIB,
+            cuda: 4 * GIB,
+        }
+    }
+}
+
 /// The options a kernel generation captures the engines' CUDA graphs for: the bucket catalog
 /// (`cuda_graph_config`), the candidates every sampling graph computes for a scored row
 /// (`max_logprobs`), the drafts a verification holds at most
@@ -2109,6 +2177,10 @@ pub struct EngineConfig {
     pub kv_cache: KvCacheConfig,
     pub moe: MoeConfig,
     pub cuda_graph: CudaGraphConfig,
+    /// The compile cache each engine process compiles and finds its modules through, read at
+    /// the process's start.
+    #[serde(default)]
+    pub compile: CompileConfig,
     pub worker: WorkerConfig,
     pub speculative: SpeculativeConfig,
     pub video: VideoConfig,
@@ -2186,6 +2258,7 @@ impl EngineConfig {
             kv_cache,
             moe,
             cuda_graph: _,
+            compile,
             worker,
             speculative,
             video,
@@ -2250,6 +2323,7 @@ impl EngineConfig {
             mem_fraction_static: *mem_fraction_static,
             load,
             kv_cache,
+            compile,
             expert_parallel: *expert_parallel,
             beside_rows: *beside_rows,
             mesh,
@@ -2315,6 +2389,8 @@ pub struct BuildPart<'a> {
     pub mem_fraction_static: f64,
     pub load: &'a LoadConfig,
     pub kv_cache: &'a KvCacheConfig,
+    /// The compile cache's roots and job bounds, which an engine process reads at its start.
+    pub compile: &'a CompileConfig,
     pub expert_parallel: bool,
     /// The expert union's middle capture class, which the captured graphs are shaped for.
     pub beside_rows: NonZeroU32,

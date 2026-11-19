@@ -18,7 +18,7 @@ use std::ffi::{c_char, c_void};
 use std::path::Path;
 use std::sync::{Arc, Barrier, Mutex};
 
-use compile::{Build, Cache, Jobs, Key, Limits, Target};
+use compile::{Build, Cache, Jobs, Key, Target};
 use nn::{DType, Device, Tensor};
 use ops::abi::MESSAGE;
 use ops::moe::ExpertExchange;
@@ -27,6 +27,7 @@ use ops::moe::exchange::{
 };
 use ops::{Context, Generation, Image, Operand, Registry};
 use platform::{DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Stream};
+use proto::config::{CompileConfig, positive};
 
 /// The ranks, one per device, and the exchange's extents: the hidden width, the routes per
 /// token, the experts and the transport's rows per rank.
@@ -107,10 +108,11 @@ fn jobs() -> Option<(Jobs, Arc<Build>, Arc<Registry>)> {
     let jobs = Jobs::new(
         cache,
         Some(&tree),
-        Limits {
-            max_jobs: 8,
-            ..Limits::new(scratch.join("slots"))
+        &CompileConfig {
+            max_jobs: positive(8),
+            ..CompileConfig::default()
         },
+        scratch.join("slots"),
         scratch.join("pins"),
         target,
         id.name().unwrap(),

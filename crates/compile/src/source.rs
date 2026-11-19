@@ -94,7 +94,7 @@ impl Source {
 }
 
 /// A toolchain of the compile environment: what compiles one kind of [`Source`], and what a
-/// compile job of it reserves of the host's memory ([`crate::PeakMemory`]).
+/// compile job of it reserves of the host's memory (`compile_config.peak_memory`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
     Triton,
