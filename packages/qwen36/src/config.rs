@@ -1,5 +1,7 @@
 //! The fields of `config.json` the model reads.
 
+use std::ops::Range;
+
 use serde::Deserialize;
 use uniserve::mesh::DeviceMesh;
 
@@ -84,9 +86,9 @@ impl TextConfig {
         (self.head_dim as f32 * self.rope_parameters.partial_rotary_factor) as usize
     }
 
-    /// The decoder layers of `kind`.
-    pub fn layers_of(&self, kind: LayerType) -> usize {
-        self.layer_types
+    /// The decoder layers of `kind` among `layers`.
+    pub fn layers_of(&self, layers: Range<usize>, kind: LayerType) -> usize {
+        self.layer_types[layers]
             .iter()
             .filter(|layer| **layer == kind)
             .count()
@@ -100,18 +102,28 @@ impl TextConfig {
             / parts
     }
 
-    /// The bytes one token's keys and values take over every attention layer on the rank
-    /// `mesh` places, in elements of `element` bytes.
-    pub fn attention_bytes(&self, mesh: &DeviceMesh, element: usize) -> usize {
+    /// The bytes one token's keys and values take over the attention layers among `layers` on
+    /// the rank `mesh` places, in elements of `element` bytes.
+    pub fn attention_bytes(
+        &self,
+        layers: Range<usize>,
+        mesh: &DeviceMesh,
+        element: usize,
+    ) -> usize {
         let kv_heads = self.num_key_value_heads / mesh.tensor.parts as usize;
 
-        self.layers_of(LayerType::FullAttention) * 2 * kv_heads * self.head_dim * element
+        self.layers_of(layers, LayerType::FullAttention) * 2 * kv_heads * self.head_dim * element
     }
 
-    /// The bytes one request's state takes over every gated delta layer on the rank `mesh`
+    /// The bytes one request's state takes over the gated delta layers among `layers` on the rank `mesh`
     /// places: each layer's window of the convolution's last inputs, in elements of `element`
     /// bytes, and its FP32 matrices, one `key_dim × value_dim` a value head.
-    pub fn gated_delta_bytes(&self, mesh: &DeviceMesh, element: usize) -> usize {
+    pub fn gated_delta_bytes(
+        &self,
+        layers: Range<usize>,
+        mesh: &DeviceMesh,
+        element: usize,
+    ) -> usize {
         let parts = mesh.tensor.parts as usize;
         let window = (self.linear_conv_kernel_dim - 1) * self.conv_channels(parts) * element;
         let matrices = self.linear_num_value_heads / parts
@@ -119,6 +131,6 @@ impl TextConfig {
             * self.linear_value_head_dim
             * 4;
 
-        self.layers_of(LayerType::LinearAttention) * (window + matrices)
+        self.layers_of(layers, LayerType::LinearAttention) * (window + matrices)
     }
 }

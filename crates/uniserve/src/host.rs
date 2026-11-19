@@ -232,6 +232,13 @@ pub trait Host: Send + 'static {
         Err(self.absent("all_to_all"))
     }
 
+    /// Rank `root`'s `tensor` on every rank: the handle of `tensor` on `root`, of a new tensor
+    /// holding `root`'s elements on every other rank.
+    fn broadcast(&mut self, tensor: u32, root: u32) -> Result<u32, String> {
+        let _ = (tensor, root);
+        Err(self.absent("broadcast"))
+    }
+
     /// The field `field` of the record of request `request` (`crate::base::RequestField`).
     fn request_field(&mut self, request: u64, field: u32) -> u64 {
         let _ = (request, field);

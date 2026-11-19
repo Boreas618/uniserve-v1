@@ -13,9 +13,9 @@
 //!
 //! Each parallel shape a native family serves is compared rank by rank: a tensor split of the
 //! heads, the vocabulary and every expert's width (two and four ranks), the tensor group's
-//! ranks each holding whole experts of their window, and an expert group whose ranks each hold
-//! a batch of their own and exchange their routes, with the step a rank joins with no tokens of
-//! its own. The native family loads at the rank's placement and the package opens at the mesh
+//! ranks each holding whole experts of their window, an expert group whose ranks each hold a
+//! batch of their own and exchange their routes, with the step a rank joins with no tokens of
+//! its own, and a pipeline of two and four stages, each holding its share of the layers. The native family loads at the rank's placement and the package opens at the mesh
 //! the base derives from it (`super::mesh`); each rank's step is recorded under its place in
 //! the group, so every shape the launches read is the rank's.
 //!
@@ -369,12 +369,15 @@ fn assert_splits_agree(
                     package.map(drop)
                 ),
             };
-            let (tensor, experts) = (placement.tensor, placement.experts);
-            let axes = match (tensor.size(), experts.size()) {
-                (1, 1) => Vec::new(),
-                (1, _) => vec![experts],
-                _ => vec![tensor],
-            };
+            // A forward runs over one group: its tensor split, its pipeline or its expert
+            // union.
+            let (tensor, pipeline, experts) =
+                (placement.tensor, placement.pipeline, placement.experts);
+            let axes: Vec<Split> = [tensor, pipeline, experts]
+                .into_iter()
+                .filter(|axis| axis.size() > 1)
+                .take(1)
+                .collect();
             let exchanged = (experts.size() > 1).then_some(experts.size());
 
             assert_rank_agrees(
@@ -403,6 +406,14 @@ fn tensor_experts_rank(ranks: u32, rank: u32) -> TextPlacement {
     TextPlacement {
         tensor_experts: true,
         ..tensor_rank(ranks, rank)
+    }
+}
+
+/// A stage `rank` of a pipeline of `ranks` stages: its share of the decoder layers, in order.
+fn pipeline_rank(ranks: u32, rank: u32) -> TextPlacement {
+    TextPlacement {
+        pipeline: Split::new(ranks, rank).expect("a stage of the pipeline"),
+        ..TextPlacement::WHOLE
     }
 }
 
@@ -435,6 +446,8 @@ const SPLITS: &[Shape] = &[
     ),
     ("expert group of 2", expert_rank, 2),
     ("expert group of 4", expert_rank, 4),
+    ("pipeline of 2", pipeline_rank, 2),
+    ("pipeline of 4", pipeline_rank, 4),
 ];
 
 /// Every rank of every split of Qwen3-30B-A3B launches through the Qwen3 package what the native

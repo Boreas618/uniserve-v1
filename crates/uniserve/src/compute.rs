@@ -54,7 +54,10 @@ pub enum Value {
     Text(&'static str),
     /// A Triton argument's launch type (`*bf16`, `i32`), aligned when it is a multiple of
     /// sixteen.
-    Type { name: &'static str, aligned: bool },
+    Type {
+        name: &'static str,
+        aligned: bool,
+    },
 }
 
 impl From<DType> for Value {
@@ -186,6 +189,14 @@ pub mod collective {
     /// Exchanges each rank's `send`, split by destination, into `receive`.
     pub fn all_to_all(send: &Tensor, receive: &mut Tensor) -> Result<()> {
         base::all_to_all(send, receive)
+    }
+
+    /// Rank `root`'s `tensor` on every rank: `tensor` itself on `root`, and on every other rank
+    /// a new tensor of its shape and element type holding `root`'s elements. Every rank passes
+    /// a tensor of the same shape and element type, which only `root` reads: how a pipeline
+    /// stage hands its rows to the stages after it.
+    pub fn broadcast(tensor: &Tensor, root: usize) -> Result<Tensor> {
+        base::broadcast(tensor, root)
     }
 }
 

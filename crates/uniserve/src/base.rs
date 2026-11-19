@@ -78,6 +78,7 @@ mod imports {
         pub(super) fn all_reduce(tensor: u32) -> i32;
         pub(super) fn all_gather(send: u32, receive: u32) -> i32;
         pub(super) fn all_to_all(send: u32, receive: u32) -> i32;
+        pub(super) fn broadcast(tensor: u32, root: u32) -> i64;
 
         pub(super) fn execute(call: *const u8, len: usize, batch: u32) -> i32;
         pub(super) fn capture(call: *const u8, len: usize) -> i64;
@@ -656,6 +657,26 @@ pub fn all_to_all(send: &Tensor, receive: &mut Tensor) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         native::with("all_to_all", |host| host.all_to_all(send.id, receive.id))?.map_err(Error::new)
+    }
+}
+
+/// Rank `root`'s `tensor` on every rank of the forward's group, a tensor of its own on every
+/// other rank.
+pub fn broadcast(tensor: &Tensor, root: usize) -> Result<Tensor> {
+    let root = u32::try_from(root).map_err(|_| Error::new(format!("no rank {root}")))?;
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: an import of plain values.
+        let id = handle(unsafe { imports::broadcast(tensor.id, root) })?;
+        Ok(Tensor::from_handle(id))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let id = native::with("broadcast", |host| host.broadcast(tensor.id, root))?
+            .map_err(Error::new)?;
+        Ok(Tensor::from_handle(id))
     }
 }
 
