@@ -4,22 +4,19 @@
 //! (`service::Connection`) carrying Protobuf messages, one frame each:
 //! the client sends one [`wire::Request`], the server responds with
 //! [`wire::ServerMessage`] frames until the one that responds to the request.
-//! AOT builds report themselves as [`Progress`] frames while `prepare` runs;
-//! `resolve` reports JIT builds the same way. A `resolve` response's module
-//! files travel as descriptors with `SCM_RIGHTS`, attached to the frame that
-//! names them, in the order it lists them.
+//! A `resolve` that builds its module reports the build as [`Progress`]
+//! frames. A `resolve` response's module files travel as descriptors with
+//! `SCM_RIGHTS`, attached to the frame that names them, in the order it lists
+//! them.
 //!
 //! The schema lives in `proto/build_server.proto` and is one release's: the
 //! Build Server and its clients of one release speak it.
 //!
 //! [`Client`] is the half the daemon and the main process use: the daemon
 //! calls [`Client::prepare`] before a deployment starts and before an update,
-//! and the main process calls [`Client::resolve`] when it
-//! starts and when a package revision changes, and [`Client::cover`] to learn
-//! which installed package builds each descriptor key of an operator the
-//! deployment does not name.
+//! and the main process calls [`Client::resolve`] when it starts and when a
+//! package revision changes.
 
-use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -31,11 +28,10 @@ use service::Connection;
 
 use crate::builder::BuildState;
 pub use crate::inputs::Origin;
-use crate::manifest::ModuleForm;
 use crate::store::ModulePath;
 use crate::target::Target;
 use crate::{Error, Result};
-use proto::module::{ModuleSlot, PackageRevision, Pin};
+use proto::module::PackageRevision;
 
 /// The messages of the protocol, as the build script compiled them.
 pub mod wire {
@@ -65,16 +61,7 @@ pub struct Package {
     pub revision: u32,
 }
 
-/// The descriptors one slot's package revision must cover: `prepare` hands the package revision
-/// that fills `slot` exactly these keys, and no slot another's.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Descriptors {
-    pub slot: ModuleSlot,
-    /// Descriptor keys, in the canonical form the operator's `Display` gives.
-    pub keys: Vec<String>,
-}
-
-/// How a `prepare` names the package revision that fills an operator.
+/// How a `prepare` names the package revision that fills an interface.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Selector {
     /// The backend's latest installed revision.
@@ -86,21 +73,12 @@ pub enum Selector {
     Fixed(PackageRevision),
 }
 
-/// One operator of an epoch and the package revision that fills it.
+/// One interface of an epoch and the package revision that fills it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackageRequest {
-    pub slot: ModuleSlot,
+    /// The interface, [`proto::module::PROGRAM`] for every program.
+    pub op: String,
     pub selector: Selector,
-}
-
-/// What the daemon asks `prepare` for: the package revisions of a set of operators,
-/// and the descriptors their modules must cover.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PrepareRequest {
-    /// The targets to build for (design section 5.3).
-    pub targets: Vec<Target>,
-    pub packages: Vec<PackageRequest>,
-    pub descriptors: Vec<Descriptors>,
 }
 
 /// One module's build, as it progresses.
@@ -120,24 +98,17 @@ pub struct ModuleFile {
     pub size: u64,
     pub file: std::fs::File,
     /// The file in the server's store. A module is never replaced, so the
-    /// path names these bytes for as long as the store holds them: a process
-    /// of the server's host that loads a native library loads it from here.
+    /// path names these bytes for as long as the store holds them.
     pub path: std::path::PathBuf,
 }
 
-/// A module the Build Server resolved: its form, its files, and what the
-/// main process needs to launch it (design sections 4.2 and 5.3).
+/// A module the Build Server resolved: its files, the interface versions it
+/// implements and where its package came from (design section 5.3).
 #[derive(Debug)]
 pub struct Module {
-    pub form: ModuleForm,
+    /// The module's files: a program's wasm32 binary,
+    /// [`MODULE_WASM`](crate::source::MODULE_WASM).
     pub files: Vec<ModuleFile>,
-    /// A cubin module's launch metadata, as the metadata JSON's file name
-    /// among [`Self::files`].
-    pub metadata: Option<String>,
-    /// A native module's C entry symbols by role, which its package declares
-    /// (design section 4.2): [`LAUNCH_ENTRY`](crate::manifest::LAUNCH_ENTRY)
-    /// and any lifecycle entries around it.
-    pub entries: std::collections::BTreeMap<String, String>,
     /// The versions of the interface the module's package implements, as the
     /// store recorded them when the module was built. Its loader compares them
     /// with the versions it speaks and refuses a module that shares none.
@@ -163,52 +134,8 @@ pub struct PackageEntry {
 pub struct ModuleEntry {
     pub target: Target,
     pub descriptor: String,
-    pub form: ModuleForm,
     /// The interface versions the module was built for.
     pub interface: service::Versions,
-}
-
-/// What `cover` asks: which installed package the Build Server selects for
-/// each of an operator's descriptor keys when its modules are built for
-/// `targets`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoverRequest {
-    pub op: String,
-    pub targets: Vec<Target>,
-    /// Descriptor keys, in the canonical form the operator's `Display` gives.
-    pub keys: Vec<String>,
-    /// The deployment's pins of the operator's descriptor keys (its `[kernels]`
-    /// table), by key in its canonical text: each key a pin names goes to the
-    /// pinned backend, which must cover it. Empty leaves every key to the
-    /// manifests' priorities.
-    pub pins: BTreeMap<String, Pin>,
-    /// The revisions a module set fixed for the operator's packages, each a
-    /// backend and its revision. When any is stated, the candidates are
-    /// exactly these: a package or a revision installed since is none. Empty
-    /// takes each backend's latest installed revision, which is what the
-    /// daemon asks when it fixes a module set.
-    pub fixed: Vec<(String, u32)>,
-    /// The version of the operator's interface the requester launches: the
-    /// version the build of the daemon and its engines launches
-    /// (`proto::module::operator::version`). Only a revision that implements
-    /// it is a candidate, and a revision `pins` or `fixed` names of another
-    /// version is refused. `None` considers every revision, for an interface
-    /// whose packages state no version in their manifests (a program).
-    pub interface_version: Option<u32>,
-}
-
-/// The response to `cover`: each requested key once, either under the package
-/// selected for it or in `uncovered`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Coverage {
-    /// Each selected package with the keys it was selected for: the packages
-    /// in the server's selection order, and each one's keys in the order the
-    /// request named them.
-    pub covered: Vec<(Package, Vec<String>)>,
-    /// The keys no installed package of the operator covers for the targets.
-    pub uncovered: Vec<String>,
-    /// Every candidate the selection chose among, in its selection order.
-    pub candidates: Vec<Package>,
 }
 
 impl From<&PackageRevision> for wire::PackageRevision {
@@ -240,39 +167,6 @@ fn arguments(text: &str) -> Result<toml::Table> {
     }
     toml::from_str(text)
         .map_err(|error| Error::Protocol(format!("a package's arguments are not TOML: {error}")))
-}
-
-/// The slot an operator, a wire key and a wire part name: an empty part is a
-/// slot of a pinned key or of the operator's every descriptor.
-pub(crate) fn slot_of(op: String, key: Option<String>, part: String) -> ModuleSlot {
-    ModuleSlot {
-        op,
-        key,
-        part: (!part.is_empty()).then_some(part),
-    }
-}
-
-impl From<ModuleForm> for wire::ModuleForm {
-    fn from(form: ModuleForm) -> Self {
-        match form {
-            ModuleForm::Cubin => wire::ModuleForm::Cubin,
-            ModuleForm::Native => wire::ModuleForm::Native,
-            ModuleForm::Wasm => wire::ModuleForm::Wasm,
-        }
-    }
-}
-
-impl TryFrom<wire::ModuleForm> for ModuleForm {
-    type Error = Error;
-
-    fn try_from(form: wire::ModuleForm) -> Result<Self> {
-        match form {
-            wire::ModuleForm::Cubin => Ok(ModuleForm::Cubin),
-            wire::ModuleForm::Native => Ok(ModuleForm::Native),
-            wire::ModuleForm::Wasm => Ok(ModuleForm::Wasm),
-            wire::ModuleForm::Unspecified => Err(Error::Protocol("a module has no form".into())),
-        }
-    }
 }
 
 impl From<&BuildState> for wire::BuildState {
@@ -316,10 +210,10 @@ impl From<wire::Progress> for Progress {
     }
 }
 
-/// The request a `prepare` sends, as the wire message.
-fn prepare_message(request: &PrepareRequest) -> Result<wire::Prepare> {
-    let mut packages = Vec::with_capacity(request.packages.len());
-    for entry in &request.packages {
+/// The request a `prepare` of `requests` sends, as the wire message.
+fn prepare_message(requests: &[PackageRequest]) -> Result<wire::Prepare> {
+    let mut packages = Vec::with_capacity(requests.len());
+    for entry in requests {
         let selector = match &entry.selector {
             Selector::Latest { backend, arguments } => {
                 wire::package_request::Selector::Backend(wire::Backend {
@@ -334,31 +228,11 @@ fn prepare_message(request: &PrepareRequest) -> Result<wire::Prepare> {
             }
         };
         packages.push(wire::PackageRequest {
-            op: entry.slot.op.clone(),
-            key: entry.slot.key.clone(),
+            op: entry.op.clone(),
             selector: Some(selector),
-            part: entry.slot.part.clone().unwrap_or_default(),
         });
     }
-    let descriptors = request
-        .descriptors
-        .iter()
-        .map(|descriptors| wire::Descriptors {
-            op: descriptors.slot.op.clone(),
-            keys: descriptors.keys.clone(),
-            key: descriptors.slot.key.clone(),
-            part: descriptors.slot.part.clone().unwrap_or_default(),
-        })
-        .collect();
-    Ok(wire::Prepare {
-        targets: request
-            .targets
-            .iter()
-            .map(|target| target.to_string())
-            .collect(),
-        packages,
-        descriptors,
-    })
+    Ok(wire::Prepare { packages })
 }
 
 /// Reads one response frame on `connection`, with the descriptors that rode on it: a `resolve`
@@ -567,39 +441,30 @@ impl Client {
         }
     }
 
-    /// Selects an epoch's package revisions and has every module of their descriptors
-    /// built, reporting each build through `progress` (design section 6.3).
-    /// Returns each requested slot with the package revision selected for it.
-    ///
-    /// This waits until every missing module is committed; a module that
-    /// cannot be built fails the call with the build's log.
+    /// Selects the package revisions `requests` name (design section 6.3)
+    /// and returns each requested interface with the package revision selected
+    /// for it, its manifest's parameter defaults filled in under the
+    /// arguments the request gives. Nothing is built.
     pub fn prepare(
         &mut self,
-        request: &PrepareRequest,
-        progress: &mut dyn FnMut(Progress),
-    ) -> Result<Vec<(ModuleSlot, PackageRevision)>> {
-        let connection = self.send(&wire::Request {
-            request: Some(wire::request::Request::Prepare(prepare_message(request)?)),
+        requests: &[PackageRequest],
+    ) -> Result<Vec<(String, PackageRevision)>> {
+        self.send(&wire::Request {
+            request: Some(wire::request::Request::Prepare(prepare_message(requests)?)),
         })?;
-        loop {
-            match response_on(connection)?.0 {
-                wire::server_message::Message::Progress(step) => progress(step.into()),
-                wire::server_message::Message::Prepared(prepared) => {
-                    let mut chosen = Vec::with_capacity(prepared.packages.len());
-                    for revision in prepared.packages {
-                        let slot = slot_of(revision.op, revision.key, revision.part);
-                        let revision = revision.package.ok_or_else(|| {
-                            Error::Protocol("a chosen package carries no package".into())
-                        })?;
-                        chosen.push((slot, revision.try_into()?));
-                    }
-                    return Ok(chosen);
+        match self.response()? {
+            wire::server_message::Message::Prepared(prepared) => {
+                let mut chosen = Vec::with_capacity(prepared.packages.len());
+                for selected in prepared.packages {
+                    let revision = selected.package.ok_or_else(|| {
+                        Error::Protocol("a chosen package carries no package".into())
+                    })?;
+                    chosen.push((selected.op, revision.try_into()?));
                 }
-                wire::server_message::Message::Refused(refused) => {
-                    return Err(refused_error(refused));
-                }
-                other => return Err(unexpected(Some(other))),
+                Ok(chosen)
             }
+            wire::server_message::Message::Refused(refused) => Err(refused_error(refused)),
+            other => Err(unexpected(Some(other))),
         }
     }
 
@@ -626,9 +491,6 @@ impl Client {
             match response {
                 wire::server_message::Message::Progress(step) => progress(step.into()),
                 wire::server_message::Message::Resolved(resolved) => {
-                    let form = wire::ModuleForm::try_from(resolved.form)
-                        .map_err(|_| Error::Protocol("unknown module form".into()))?
-                        .try_into()?;
                     if descriptors.len() != resolved.files.len() {
                         return Err(Error::Protocol(format!(
                             "a module names {} files and came with {}",
@@ -650,10 +512,7 @@ impl Client {
                         })
                         .collect::<Result<Vec<_>>>()?;
                     return Ok(Module {
-                        form,
                         files,
-                        metadata: (!resolved.metadata.is_empty()).then_some(resolved.metadata),
-                        entries: resolved.entries.into_iter().collect(),
                         interface: recorded_interface(
                             resolved.interface_oldest,
                             resolved.interface_version,
@@ -683,18 +542,9 @@ impl Client {
                 for package in listing.packages {
                     let mut modules = Vec::with_capacity(package.modules.len());
                     for module in package.modules {
-                        let form = wire::ModuleForm::try_from(module.form)
-                            .map_err(|_| {
-                                Error::Protocol(format!(
-                                    "a listed module has an unknown form {}",
-                                    module.form
-                                ))
-                            })?
-                            .try_into()?;
                         modules.push(ModuleEntry {
                             target: Target::new(module.target),
                             descriptor: module.descriptor,
-                            form,
                             interface: recorded_interface(
                                 module.interface_oldest,
                                 module.interface_version,
@@ -715,69 +565,6 @@ impl Client {
                     });
                 }
                 Ok(packages)
-            }
-            wire::server_message::Message::Refused(refused) => Err(refused_error(refused)),
-            other => Err(unexpected(Some(other))),
-        }
-    }
-
-    /// Returns which installed package covers each of an operator's
-    /// descriptor keys for `request.targets`; nothing is built.
-    pub fn cover(&mut self, request: &CoverRequest) -> Result<Coverage> {
-        self.send(&wire::Request {
-            request: Some(wire::request::Request::Cover(wire::Cover {
-                op: request.op.clone(),
-                targets: request.targets.iter().map(Target::to_string).collect(),
-                keys: request.keys.clone(),
-                pins: request
-                    .pins
-                    .iter()
-                    .map(|(key, pin)| wire::KeyPin {
-                        key: key.clone(),
-                        backend: pin.backend.clone(),
-                        revision: pin.revision.unwrap_or(0),
-                    })
-                    .collect(),
-                fixed: request
-                    .fixed
-                    .iter()
-                    .map(|(backend, revision)| wire::FixedRevision {
-                        backend: backend.clone(),
-                        revision: *revision,
-                    })
-                    .collect(),
-                interface_version: request.interface_version.unwrap_or(0),
-            })),
-        })?;
-        match self.response()? {
-            wire::server_message::Message::Coverage(coverage) => {
-                let mut covered = Vec::with_capacity(coverage.covered.len());
-                for entry in coverage.covered {
-                    let package = entry.package.ok_or_else(|| {
-                        Error::Protocol("a covering entry names no package".into())
-                    })?;
-                    covered.push((
-                        Package {
-                            op: package.op,
-                            backend: package.backend,
-                            revision: package.revision,
-                        },
-                        entry.keys,
-                    ));
-                }
-                Ok(Coverage {
-                    covered,
-                    uncovered: coverage.uncovered,
-                    candidates: coverage
-                        .candidates
-                        .into_iter()
-                        .map(|package| Package {
-                            op: package.op,
-                            backend: package.backend,
-                            revision: package.revision,
-                        })
-                        .collect(),
-                })
             }
             wire::server_message::Message::Refused(refused) => Err(refused_error(refused)),
             other => Err(unexpected(Some(other))),

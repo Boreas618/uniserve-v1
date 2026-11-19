@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 
 use build_server::Error;
 use build_server::store::{COMMITTED, ModulePath, Root, Store};
+use build_server::target::Target;
 
-use crate::support::{arch, write};
+use crate::support::write;
 
 /// The inputs digest the paths of these tests name.
 const INPUTS: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -25,15 +26,15 @@ fn store(root: &Path) -> Store {
     .unwrap()
 }
 
-/// The path of a module of `rms_norm`, backend `triton`, at `revision`.
+/// The path of a module of the `arrival` program at `revision`.
 fn path_at(revision: u32) -> ModulePath {
     ModulePath::new(
-        "rms_norm",
-        "triton",
+        "program",
+        "arrival",
         revision,
         INPUTS,
-        arch().as_str(),
-        "dtype_bf16_hidden_2048",
+        Target::wasm().as_str(),
+        "default",
     )
     .unwrap()
 }
@@ -65,14 +66,14 @@ fn a_published_module_is_found_with_its_files_and_the_mark_is_not_one_of_them() 
     let store = store(&temporary.path().join("store"));
     let workspace = workspace(
         &temporary.path().join("workspace"),
-        &[("module.cubin", b"cubin bytes"), ("metadata.json", b"{}")],
+        &[("module.wasm", b"wasm bytes"), ("metadata.json", b"{}")],
     );
 
     store
         .publish(
             &path(),
             &workspace,
-            &["module.cubin".to_owned(), "metadata.json".to_owned()],
+            &["module.wasm".to_owned(), "metadata.json".to_owned()],
             service::Versions::one(1),
         )
         .unwrap();
@@ -82,8 +83,8 @@ fn a_published_module_is_found_with_its_files_and_the_mark_is_not_one_of_them() 
     assert!(directory.join(COMMITTED).is_file());
     let files = store.files(&path()).unwrap().expect("the module's files");
     let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["metadata.json", "module.cubin"]);
-    assert_eq!(fs::read(&files[1].1).unwrap(), b"cubin bytes");
+    assert_eq!(names, ["metadata.json", "module.wasm"]);
+    assert_eq!(fs::read(&files[1].1).unwrap(), b"wasm bytes");
 }
 
 /// Only a mark that records an interface version makes a directory a module:
@@ -95,11 +96,11 @@ fn a_directory_without_a_recorded_mark_is_not_a_module() {
     let store = store(&temporary.path().join("store"));
 
     let unmarked = store.directory(&path_at(3));
-    write(&unmarked, &[("module.cubin", b"half written")]);
+    write(&unmarked, &[("module.wasm", b"half written")]);
     let unrecorded = store.directory(&path_at(4));
     write(
         &unrecorded,
-        &[("module.cubin", b"unrecorded"), (COMMITTED, b"")],
+        &[("module.wasm", b"unrecorded"), (COMMITTED, b"")],
     );
 
     for path in [path_at(3), path_at(4)] {
@@ -119,14 +120,14 @@ fn a_module_records_the_interface_versions_it_was_built_for() {
     let store = store(&temporary.path().join("store"));
     let workspace = workspace(
         &temporary.path().join("workspace"),
-        &[("module.cubin", b"recorded")],
+        &[("module.wasm", b"recorded")],
     );
 
     store
         .publish(
             &path(),
             &workspace,
-            &["module.cubin".to_owned()],
+            &["module.wasm".to_owned()],
             service::Versions::new(2, 3),
         )
         .unwrap();
@@ -138,7 +139,7 @@ fn a_module_records_the_interface_versions_it_was_built_for() {
     write(
         &directory,
         &[
-            ("module.cubin", b"one version"),
+            ("module.wasm", b"one version"),
             (COMMITTED, b"interface_version = 4\n"),
         ],
     );
@@ -154,13 +155,13 @@ fn a_module_of_a_shared_read_only_root_is_found_and_never_written() {
     // Another host built this module into the root it shares.
     let elsewhere = workspace(
         &temporary.path().join("elsewhere"),
-        &[("module.cubin", b"shared cubin")],
+        &[("module.wasm", b"shared module")],
     );
     self::store(&shared)
         .publish(
             &path(),
             &elsewhere,
-            &["module.cubin".to_owned()],
+            &["module.wasm".to_owned()],
             service::Versions::one(1),
         )
         .unwrap();
@@ -178,28 +179,28 @@ fn a_module_of_a_shared_read_only_root_is_found_and_never_written() {
     .unwrap();
     assert!(store.contains(&path()));
     let files = store.files(&path()).unwrap().expect("the shared module");
-    assert_eq!(fs::read(&files[0].1).unwrap(), b"shared cubin");
+    assert_eq!(fs::read(&files[0].1).unwrap(), b"shared module");
 
     // Publishing goes to the writable root, and leaves the shared one alone.
     let here = workspace(
         &temporary.path().join("here"),
-        &[("module.cubin", b"built cubin")],
+        &[("module.wasm", b"built module")],
     );
     store
         .publish(
             &path(),
             &here,
-            &["module.cubin".to_owned()],
+            &["module.wasm".to_owned()],
             service::Versions::one(1),
         )
         .unwrap();
     assert_eq!(
-        fs::read(shared.join(path().relative()).join("module.cubin")).unwrap(),
-        b"shared cubin"
+        fs::read(shared.join(path().relative()).join("module.wasm")).unwrap(),
+        b"shared module"
     );
     assert_eq!(
-        fs::read(built.join(path().relative()).join("module.cubin")).unwrap(),
-        b"built cubin"
+        fs::read(built.join(path().relative()).join("module.wasm")).unwrap(),
+        b"built module"
     );
 }
 
@@ -211,25 +212,25 @@ fn a_committed_module_is_never_replaced() {
     let store = store(&temporary.path().join("store"));
     let first = workspace(
         &temporary.path().join("first"),
-        &[("module.cubin", b"first")],
+        &[("module.wasm", b"first")],
     );
     store
         .publish(
             &path(),
             &first,
-            &["module.cubin".to_owned()],
+            &["module.wasm".to_owned()],
             service::Versions::one(1),
         )
         .unwrap();
 
     let second = workspace(
         &temporary.path().join("second"),
-        &[("module.cubin", b"second")],
+        &[("module.wasm", b"second")],
     );
     match store.publish(
         &path(),
         &second,
-        &["module.cubin".to_owned()],
+        &["module.wasm".to_owned()],
         service::Versions::one(2),
     ) {
         Err(Error::Io(error)) => assert_eq!(error.kind(), io::ErrorKind::AlreadyExists),
@@ -256,24 +257,24 @@ fn a_publish_sweeps_a_crashed_writers_staging_and_leaves_a_live_ones() {
         &parent,
         &[
             (".staged-crashed.lock", b""),
-            (".staged-crashed/module.cubin", b"partial"),
+            (".staged-crashed/module.wasm", b"partial"),
         ],
     );
     // A writer still staging holds its lock.
     let live = fs::File::create(parent.join(".staged-live.lock")).unwrap();
     // SAFETY: flock on a descriptor this test owns for the call.
     assert_eq!(unsafe { libc::flock(live.as_raw_fd(), libc::LOCK_EX) }, 0);
-    write(&parent, &[(".staged-live/module.cubin", b"in progress")]);
+    write(&parent, &[(".staged-live/module.wasm", b"in progress")]);
 
     let workspace = workspace(
         &temporary.path().join("workspace"),
-        &[("module.cubin", b"whole")],
+        &[("module.wasm", b"whole")],
     );
     store
         .publish(
             &path(),
             &workspace,
-            &["module.cubin".to_owned()],
+            &["module.wasm".to_owned()],
             service::Versions::one(1),
         )
         .unwrap();
@@ -298,14 +299,14 @@ fn list_names_every_committed_module_of_every_root_once() {
     let shared = temporary.path().join("shared");
     let workspace = workspace(
         &temporary.path().join("workspace"),
-        &[("module.cubin", b"bytes")],
+        &[("module.wasm", b"bytes")],
     );
     let publish = |root: &Path, path: &ModulePath| {
         self::store(root)
             .publish(
                 path,
                 &workspace,
-                &["module.cubin".to_owned()],
+                &["module.wasm".to_owned()],
                 service::Versions::one(1),
             )
             .unwrap();
@@ -334,21 +335,28 @@ fn list_names_every_committed_module_of_every_root_once() {
 #[test]
 fn a_module_path_is_made_of_names_that_cannot_leave_their_root() {
     for name in ["", ".", "..", "a/b", "../sibling"] {
-        let path = ModulePath::new("rms_norm", name, 1, INPUTS, arch().as_str(), "dtype_bf16");
+        let path = ModulePath::new(
+            "program",
+            name,
+            1,
+            INPUTS,
+            Target::wasm().as_str(),
+            "default",
+        );
         assert!(path.is_err(), "{name:?} is not one name");
     }
     let path = ModulePath::new(
-        "rms_norm",
-        "triton",
+        "program",
+        "arrival",
         1,
         INPUTS,
-        arch().as_str(),
-        "dtype_bf16",
+        Target::wasm().as_str(),
+        "default",
     )
     .unwrap();
     assert_eq!(
         path.to_string(),
-        format!("rms_norm/triton/1/{INPUTS}/{}/dtype_bf16", arch())
+        format!("program/arrival/1/{INPUTS}/{}/default", Target::wasm())
     );
 }
 
@@ -356,15 +364,15 @@ fn a_module_path_is_made_of_names_that_cannot_leave_their_root() {
 fn a_build_may_not_publish_a_file_outside_the_module_directory() {
     let temporary = tempfile::tempdir().unwrap();
     let store = store(&temporary.path().join("store"));
-    let cubin = workspace(
-        &temporary.path().join("cubin"),
-        &[("module.cubin", b"bytes")],
+    let built = workspace(
+        &temporary.path().join("built"),
+        &[("module.wasm", b"bytes")],
     );
 
-    for name in ["/etc/passwd", "../escape", "tuning/../../escape"] {
+    for name in ["/etc/passwd", "../escape", "data/../../escape"] {
         let refused = store.publish(
             &path(),
-            &cubin,
+            &built,
             &[name.to_owned()],
             service::Versions::one(1),
         );
@@ -372,20 +380,20 @@ fn a_build_may_not_publish_a_file_outside_the_module_directory() {
         assert!(!store.contains(&path()));
     }
     // A file in a subdirectory of the module is a name, not an escape.
-    let tuning = workspace(
-        &temporary.path().join("tuning"),
-        &[("tuning/tactics.json", b"{}")],
+    let nested = workspace(
+        &temporary.path().join("nested"),
+        &[("data/table.json", b"{}")],
     );
     store
         .publish(
             &path(),
-            &tuning,
-            &["tuning/tactics.json".to_owned()],
+            &nested,
+            &["data/table.json".to_owned()],
             service::Versions::one(1),
         )
         .unwrap();
     let files = store.files(&path()).unwrap().unwrap();
-    assert_eq!(files[0].0, "tuning/tactics.json");
+    assert_eq!(files[0].0, "data/table.json");
 }
 
 /// A store has exactly one writable root, the first: an empty set, a second
@@ -419,11 +427,11 @@ fn a_descriptor_key_too_long_to_name_a_directory_is_refused() {
     let at_limit = "d".repeat(longest);
     let module = |key: &str| {
         ModulePath::new(
-            "attention_gather_rows",
-            "triton",
+            "program",
+            "arrival",
             0,
             INPUTS,
-            arch().as_str(),
+            Target::wasm().as_str(),
             key,
         )
         .map_err(|error| error.to_string())

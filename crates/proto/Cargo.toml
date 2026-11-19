@@ -21,12 +21,11 @@ proto-derive.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_bytes.workspace = true
 serde_json.workspace = true
-serde_with.workspace = true
 # The iteration of the host blocks a deployment may name (`config::HostBlock`).
 strum.workspace = true
 # The workspace's one connection, whose codec the interfaces' envelopes implement.
 service.workspace = true
-# The one phase vocabulary of operator calls and package slots (`module::Phase`).
+# The one phase vocabulary of operator calls (`module::Phase`).
 scheduling.workspace = true
 sha2.workspace = true
 # The settings of the servers a deployment states: the Mooncake connector of its Storage

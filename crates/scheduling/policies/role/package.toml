@@ -9,15 +9,6 @@
 op = "program"
 backend = "role"
 
-# The program is built with the workspace's pinned Rust toolchain.
-[toolchain]
-kind = "cargo"
-
-[module]
-form = "wasm"
-
 # The package is this crate: the Build Server snapshots its whole workspace when it is installed
 # and builds the crate for wasm32 from that snapshot; the leader daemon compiles the module when
 # it loads it.
-[source]
-kind = "wasm"

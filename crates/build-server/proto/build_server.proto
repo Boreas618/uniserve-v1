@@ -17,12 +17,13 @@ package uniserve.build_server;
 // One request of a client. The server responds to each request on its connection
 // in the order it received it.
 message Request {
+  reserved 5;
+  reserved "cover";
   oneof request {
     Install install = 1;
     Prepare prepare = 2;
     Resolve resolve = 3;
     List list = 4;
-    Cover cover = 5;
     InstallProgram install_program = 6;
   }
 }
@@ -58,14 +59,9 @@ message Package {
   string op = 1;
   string backend = 2;
   // The revision this package was installed as: one more than the revisions
-  // of the same operator and backend installed before it.
+  // of the same interface and backend installed before it.
   uint32 revision = 3;
 }
-
-// A slot is an operator and either the one descriptor key a deployment's
-// `[kernels]` table pins its package for (`key`) or the part of the
-// operator's keys the selection gives the package (`part`); neither, the
-// package fills every key of the operator (design section 5.2).
 
 // A package revision named by its backend and arguments: the server selects the
 // backend's latest installed revision (design section 5.1).
@@ -82,60 +78,39 @@ message PackageRevision {
   string arguments = 3;
 }
 
-// One operator of an epoch and the package revision that fills it.
+// One interface of an epoch and the package revision that fills it.
 message PackageRequest {
-  reserved 2;
-  reserved "phase";
+  reserved 2, 5, 6;
+  reserved "phase", "part", "key";
+  // The interface, `program` for every program.
   string op = 1;
-  // The descriptor key a pin names the slot for; absent for a slot of a part
-  // or of the whole operator.
-  optional string key = 6;
   oneof selector {
     Backend backend = 3;
     PackageRevision package = 4;
   }
-  // The backend whose part of the operator's descriptors the slot holds, when
-  // several packages divide them; empty when the slot holds them all.
-  string part = 5;
 }
 
-// The descriptors one slot's package revision must cover (design section 4.2): the
-// slot is the operator, its pinned key and its part, exactly as the package
-// revision request that fills it names them.
-message Descriptors {
-  reserved 3;
-  reserved "phase";
-  string op = 1;
-  // Descriptor keys, in the canonical form the operator's `Display` gives.
-  repeated string keys = 2;
-  optional string key = 5;
-  string part = 4;
-}
-
-// Ask the server to select the package revisions of a set of operators and to build
-// every module of their descriptors that is not in the store yet (design
-// section 6.3). The server reports each build as a `Progress` frame and ends
-// with a `PrepareResponse` once every module is committed, or with a `Refusal`.
+// Ask the server to select the package revisions of a set of interfaces
+// (design section 6.3), each with its manifest's parameter defaults under the
+// arguments the request gives. The server responds with a `PrepareResponse`,
+// or with a `Refusal`; nothing is built.
 message Prepare {
-  // The targets to build for: architectures such as `sm_100a`, or GPU models
-  // for a package that compiles the GPU's SM count into its binary.
-  repeated string targets = 1;
+  reserved 1, 3;
+  reserved "targets", "descriptors";
   repeated PackageRequest packages = 2;
-  repeated Descriptors descriptors = 3;
 }
 
-// A slot and the package revision the server selected for it.
+// An interface and the package revision the server selected for it.
 message SlotPackage {
-  reserved 2;
-  reserved "phase";
+  reserved 2, 4, 5;
+  reserved "phase", "part", "key";
   string op = 1;
-  optional string key = 5;
   PackageRevision package = 3;
-  string part = 4;
 }
 
 // Ask for one module (design sections 5.3 and 6.3): the module of the
-// operator's package revision for a target and a descriptor key.
+// interface's package revision for a target and a key, `wasm32-unknown-unknown`
+// and `default` for a program's one module.
 message Resolve {
   string op = 1;
   PackageRevision package = 2;
@@ -145,68 +120,6 @@ message Resolve {
 
 // List the installed packages, their revisions and their modules.
 message List {}
-
-// Ask which installed package is selected for each of an operator's
-// descriptor keys (design section 6.3). The candidates are the packages a
-// module set fixed, when the request states them, and otherwise each backend's
-// latest installed revision, or the revision a pin states; of those, the ones
-// that build for every target. A key a pin names goes to the pinned backend,
-// which must cover it; every other key goes to the first candidate whose
-// manifest covers it, by the manifest's `priority`, highest first, then the
-// backend whose name sorts first. The server responds with `Coverage`;
-// nothing is built.
-message Cover {
-  reserved 4;
-  reserved "preferred";
-  string op = 1;
-  // The targets the keys' modules are built for, such as `sm_100a`.
-  repeated string targets = 2;
-  // Descriptor keys, in the canonical form the operator's `Display` gives.
-  repeated string keys = 3;
-  // The deployment's pins of the operator's keys (its `[kernels]` table);
-  // none leaves every key to the manifests' priorities.
-  repeated KeyPin pins = 6;
-  // The revisions a module set fixed for the operator's packages. When any is
-  // stated, the candidates are exactly these packages at these revisions: a
-  // package or a revision installed since is none.
-  repeated FixedRevision fixed = 5;
-  // The version of the operator's interface the requester launches: only a
-  // revision whose manifest states it is a candidate, and a pinned or fixed
-  // revision of another version is refused. Zero considers every revision.
-  uint32 interface_version = 7;
-}
-
-// One package of an operator at the revision a module set fixed.
-message FixedRevision {
-  string backend = 1;
-  uint32 revision = 2;
-}
-
-// The package a deployment pins for one descriptor key of an operator.
-message KeyPin {
-  // The descriptor key, in its canonical text, matched exactly.
-  string key = 1;
-  string backend = 2;
-  // The revision to use; zero names the backend's latest installed revision.
-  uint32 revision = 3;
-}
-
-// The form of a compiled module (design section 5.3).
-enum ModuleForm {
-  reserved 4;
-  reserved "MODULE_FORM_EXECUTABLE";
-  MODULE_FORM_UNSPECIFIED = 0;
-  // A cubin with a metadata JSON: loaded with `cuLibraryLoadData` and
-  // launched with `cuLaunchKernelEx`.
-  MODULE_FORM_CUBIN = 1;
-  // A native library with a C ABI: loaded with `dlopen` and called through
-  // the entry its package declares.
-  MODULE_FORM_NATIVE = 2;
-  // A wasm32 module, which its host's wasmtime compiles when it loads it: a
-  // program of any kind, which the module's own section states (design
-  // section 5.3). A flat blob, with neither launch metadata nor a C entry.
-  MODULE_FORM_WASM = 3;
-}
 
 // The state of one module's build.
 enum BuildState {
@@ -237,7 +150,7 @@ message ModuleFile {
   string name = 1;
   uint64 size = 2;
   // The file's path in the server's store, for a process of the server's host
-  // that loads a native library from it.
+  // that reads it there.
   string path = 3;
 }
 
@@ -249,18 +162,12 @@ message PrepareResponse {
   repeated SlotPackage packages = 1;
 }
 
+// A program's module: its wasm32 binary, which its host's wasmtime compiles
+// when it loads it, and the versions of the interface it implements.
 message ResolveResponse {
-  reserved 3, 7;
-  reserved "entry", "executable";
-  ModuleForm form = 1;
+  reserved 1, 3, 4, 5, 7;
+  reserved "form", "entry", "metadata", "entries", "executable";
   repeated ModuleFile files = 2;
-  // A native module's C entry symbols by role (design section 4.2): `launch`
-  // launches the kernel, and the other roles are lifecycle entries with the
-  // same calling convention around it.
-  map<string, string> entries = 5;
-  // The name of the metadata JSON among the files, for a cubin module: the
-  // launch metadata the main process reads (design section 5.3).
-  string metadata = 4;
   // The newest version of the interface the module's package implements, as
   // the store recorded it when the module was built. The loader refuses a
   // module whose versions share none with its own.
@@ -276,9 +183,10 @@ message ResolveResponse {
 }
 
 message ModuleEntry {
+  reserved 3;
+  reserved "form";
   string target = 1;
   string descriptor = 2;
-  ModuleForm form = 3;
   // The newest interface version the module was built for.
   uint32 interface_version = 4;
   // The oldest; unset, `interface_version` alone.
@@ -301,24 +209,6 @@ message ListResponse {
   repeated PackageEntry packages = 1;
 }
 
-// One package a `Cover` selected, and the keys it was selected for.
-message PackageKeys {
-  Package package = 1;
-  repeated string keys = 2;
-}
-
-// The response to `Cover`: every requested key appears exactly once, either in
-// the package chosen for it or in `uncovered`. Packages are listed in the
-// server's selection order.
-message Coverage {
-  repeated PackageKeys covered = 1;
-  // The keys no installed package of the operator covers for the targets.
-  repeated string uncovered = 2;
-  // Every candidate the selection chose among, in its selection order: what
-  // a module set fixes when a configuration is applied.
-  repeated Package candidates = 3;
-}
-
 // The server refuses the request. `upstream` is set when the request
 // needed the upstream Build Server this one is not.
 message Refusal {
@@ -328,6 +218,8 @@ message Refusal {
 
 // One message of the server on a connection.
 message ServerMessage {
+  reserved 7;
+  reserved "coverage";
   oneof message {
     Progress progress = 1;
     InstallResponse installed = 2;
@@ -335,6 +227,5 @@ message ServerMessage {
     ResolveResponse resolved = 4;
     ListResponse listing = 5;
     Refusal refused = 6;
-    Coverage coverage = 7;
   }
 }

@@ -121,7 +121,6 @@ impl Config {
             dtype: Every,
             quantization: Every,
             mm_processor_kwargs: Every,
-            kernels: Every,
             package: Every,
             build_config: Every,
             max_running_requests: Every,
@@ -299,17 +298,6 @@ pub struct Config {
     /// one it does not take.
     #[reload(daemon)]
     pub mm_processor_kwargs: serde_json::Map<String, Value>,
-    /// The kernel each descriptor key is pinned to (`[kernels]`): for each operator, by its name
-    /// as a table, its descriptor keys in the canonical text the kernel observations label them
-    /// by (`op`, `descriptor`), each pinned to `backend@revision` or `backend@latest`, which the
-    /// apply fixes to the latest installed revision. A key the table does not list is selected
-    /// by the Build Server among the installed packages that cover it, by manifest priority. A
-    /// change that selects other kernels is a kernel generation: the serving engines capture the
-    /// graphs of the buckets whose kernels change in the background and switch bucket by bucket;
-    /// one whose pins select the packages the serving epoch selects asks no engine anything.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    #[reload(generation)]
-    pub kernels: proto::module::Kernels,
     /// The deployment's root package as the engines build it, set by the base when it reads
     /// the package ([`crate::package::Package`]) and never stated: its directory and the digest
     /// of its source. A package that does not depend on the interface crate has none. Another
@@ -320,7 +308,7 @@ pub struct Config {
     #[reload(generation)]
     pub package: Option<proto::config::Package>,
     /// The deployment's Build Server on each node (`build_config`): the settings the node's
-    /// daemon starts it with, which prepares the epochs' modules (§5.1, §6.3) in the
+    /// daemon starts it with, which prepares the epochs' programs (§5.1, §6.3) in the
     /// deployment's own directories. The daemon reads it alone: a change of it is an exec,
     /// whose next image replaces the Build Server, which serves with other settings, once it
     /// went on with the deployment; an image that refuses the exec leaves the server as it was.
@@ -485,7 +473,6 @@ impl Default for Config {
             dtype: ModelDtype::BFloat16,
             quantization: proto::config::Quantization::default(),
             mm_processor_kwargs: serde_json::Map::new(),
-            kernels: std::collections::BTreeMap::new(),
             package: None,
             build_config: build_server::command::Settings::default(),
             max_running_requests: positive(128),
@@ -883,10 +870,7 @@ impl Config {
     /// (0, 1], a rank layout-shorthand option is stated with `worker_groups`, the
     /// server host or Unix socket path is blank, or
     /// `video_config.max_seconds` lies outside the durations the video API
-    /// admits, a program's name is not one plain name or its period is zero, or the `[kernels]`
-    /// table pins an empty key or one backend of an operator at two revisions. Whether the
-    /// table's operators are ones this build launches, at which versions of their interfaces, the
-    /// apply checks (`engine::control::with_store_modules`).
+    /// admits, or a program's name is not one plain name or its period is zero.
     pub fn validate(&self, stated: &Stated) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.states_model(),
@@ -915,27 +899,6 @@ impl Config {
             "`admin_config.join` is the port the other nodes reach the leader at: a deployment of \
              several nodes states a fixed one"
         );
-        // One backend serves an operator at one revision (`BuildServer::cover`), so the keys of
-        // an operator pin each backend at one revision.
-        for (op, pins) in &self.kernels {
-            let mut revisions: std::collections::BTreeMap<&str, (&str, Option<u32>)> =
-                std::collections::BTreeMap::new();
-            for (key, pin) in pins {
-                anyhow::ensure!(
-                    !key.is_empty(),
-                    "`kernels.{op}` pins an empty descriptor key"
-                );
-                let (first, revision) = *revisions
-                    .entry(pin.backend.as_str())
-                    .or_insert((key.as_str(), pin.revision));
-                anyhow::ensure!(
-                    revision == pin.revision,
-                    "`kernels.{op}` pins {pin} for {key:?} and another revision of {} for \
-                     {first:?}: one backend serves an operator at one revision",
-                    pin.backend
-                );
-            }
-        }
         // An adapter is named as a request's model, which the served model's name already is.
         for (name, path) in &self.adapters {
             anyhow::ensure!(

@@ -11,46 +11,31 @@
 //!   another server names where the upstream is.
 //! - `list`: prints the installed packages, their revisions and their
 //!   modules.
-//! - `resolve <op> <backend> <revision>`: prints where the store holds one
-//!   module's files, building the module first when it is missing.
-//! - `fields <package> <key>`: prints the fields a package's declared
-//!   dimensions read a descriptor key into, for a tool that needs them outside
-//!   a build.
-//! - `launch <package> --target <target> [<key>...]`: prints, one JSON line
-//!   per descriptor key, the compilation a Triton package's launch table
-//!   states for the key, for a check that launches the package's kernel from
-//!   its source outside a build ([`state_launches`]).
-//! - `build --keys <file> --packages <dir> --package <dir>`: fills a store
-//!   directory with the modules of descriptor key lists and of single-module
-//!   packages (a program), with a Build Server of its own for the
+//! - `resolve <op> <backend> <revision>`: prints where the store holds a
+//!   package revision's module files, building the module first when it is
+//!   missing.
+//! - `build --package <dir> --store <dir>`: fills a store directory with the
+//!   modules of package directories, with a Build Server of its own for the
 //!   length of the build ([`crate::build`]). The store's `packages` and
 //!   `modules` are then a `serve`'s package root and store root, or the
 //!   read-only store a release ships.
 //!
-//! The server launches no kernel and allocates no device memory (design
-//! section 6.1). The targets it builds for are the `--target`s it is given,
-//! or else the architectures of this host's devices, read from the driver's
-//! device attributes without a context. Its toolchains are its own
-//! (`crate::toolchain`): no option names a compiler. The source tree it is
-//! given (`--source`, [`crate::tree`]) holds its Python environment and the
-//! serving packages the upstream server installs when it starts.
+//! The server allocates no device memory (design section 6.1). Its toolchain
+//! is cargo's (`crate::toolchain`): no option names a compiler. The source
+//! tree it is given (`--source`, [`crate::tree`]) holds the serving packages
+//! the upstream server installs when it starts and the program SDK.
 
-use std::collections::BTreeMap;
-use std::io::{BufRead as _, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 
 use crate::builder::Limits;
-use crate::launch::Launch;
-use crate::manifest::{ModuleForm, SOURCE_DIRECTORY, ToolchainKind};
 use crate::protocol::Client;
 use crate::server::{BuildServer, ServerConfig};
 use crate::store::Root;
 use crate::target::Target;
-use crate::toolchain::{ENVIRONMENT_PROGRAM, Environment, PeakMemory};
-use crate::{Error, Manifest, Result};
+use crate::{Error, Result};
 
 /// The `build-server` command's arguments.
 #[derive(Debug, clap::Parser)]
@@ -99,90 +84,33 @@ pub enum Command {
         backend: String,
         /// The package's revision.
         revision: u32,
-        /// The target the module is built for; this host's platform when
-        /// unset.
-        #[arg(long, value_name = "NAME")]
-        target: Option<String>,
-        /// The module's key; the key of a single-module package when unset.
-        #[arg(long, value_name = "KEY")]
-        key: Option<String>,
         /// Print the module as one JSON object ([`ResolvedModule`]) instead of
         /// one file path per line.
         #[arg(long)]
         json: bool,
     },
-    /// Read a descriptor key against a package's declared dimensions and
-    /// print its fields as a JSON object, typed as a compilation is handed them.
-    Fields {
-        /// The package directory.
-        package: PathBuf,
-        /// The descriptor key.
-        key: String,
-    },
-    /// Read descriptor keys against a Triton package's declared dimensions
-    /// and print, one JSON line per key, the compilation its launch table
-    /// states for the key and a target: the kernel, its signature in parameter
-    /// order, the compile-time values, the aligned arguments' attributes and
-    /// the options, or why the package states none.
-    Launch {
-        /// The source tree whose Build Server environment evaluates the
-        /// launch table ([`crate::tree`]).
-        #[arg(long, value_name = "DIR")]
-        source: PathBuf,
-        /// The package directory.
-        package: PathBuf,
-        /// The target the compilations are stated for, such as `sm_100a`.
-        #[arg(long, value_name = "NAME")]
-        target: String,
-        /// The descriptor keys; read from standard input, one per line, when
-        /// none is given, each answered before the next is read.
-        keys: Vec<String>,
-    },
-    /// Build the modules of descriptor key lists and of single-module
-    /// packages into a store directory.
+    /// Build the modules of package directories into a store directory.
     Build(Box<BuildArgs>),
 }
 
 /// The arguments of `build`.
 #[derive(Debug, Clone, clap::Args)]
 pub struct BuildArgs {
-    /// A key list, `operator<TAB>descriptor key` per line, such as a
-    /// deployment's kernel inventory (the `op` and `descriptor` labels of its
-    /// `uniserve_kernel_launches_total` stats, read with `/admin/query`);
+    /// The directory of a package: it is installed and its module built;
     /// repeatable.
-    #[arg(long = "keys", value_name = "FILE")]
-    pub keys: Vec<PathBuf>,
-    /// The directory of a package that fills a whole interface with one
-    /// module, a program: it is installed and its
-    /// module built for its own target; repeatable.
-    #[arg(long = "package", value_name = "DIR")]
+    #[arg(long = "package", value_name = "DIR", required = true)]
     pub package: Vec<PathBuf>,
-    /// The package tree the key lists' operators are installed from: one
-    /// directory per operator, one package directory per backend; required
-    /// with `--keys`.
-    #[arg(long, value_name = "DIR")]
-    pub packages: Option<PathBuf>,
-    /// The target the kernel keys' modules are built for, such as `sm_100a`;
-    /// required with `--keys`.
-    #[arg(long, value_name = "NAME")]
-    pub target: Option<String>,
     /// The store directory: installed packages under `packages`, modules
     /// under `modules`. An existing store is extended.
     #[arg(long, value_name = "DIR")]
     pub store: PathBuf,
-    /// The source tree whose Build Server environment compiles Triton, CuTe
-    /// DSL and CUDA packages ([`crate::tree`]); without it only packages that
-    /// need no such toolchain build.
-    #[arg(long, value_name = "DIR")]
-    pub source: Option<PathBuf>,
     /// How many builds may run at once, and how many compiler processes each
     /// may run (4 when unset).
     #[arg(long, value_name = "COUNT")]
     pub max_jobs: Option<usize>,
-    /// The peak host memory one build of a toolchain reserves, as
-    /// `KIND=BYTES`; repeatable.
-    #[arg(long = "peak-memory", value_name = "KIND=BYTES", value_parser = peak_memory)]
-    pub peak_memory: Vec<(ToolchainKind, u64)>,
+    /// The peak host memory one build reserves, in bytes.
+    #[arg(long, value_name = "BYTES")]
+    pub peak_memory: Option<u64>,
 }
 
 /// The Build Server an operator's command reaches: the one on the socket it names, or the Build
@@ -241,8 +169,7 @@ pub struct ServeArgs {
     pub settings: Settings,
 }
 
-/// How a Build Server serves: its roots, its upstream, its source tree, its targets and its
-/// limits.
+/// How a Build Server serves: its roots, its upstream, its source tree and its limits.
 ///
 /// The same settings are `serve`'s flags and a deployment's `build_config` table. The
 /// deployment's daemon starts the deployment's Build Server on its node with these settings
@@ -266,10 +193,9 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream: Option<PathBuf>,
     /// The UniServe source tree this server builds from ([`crate::tree`]):
-    /// uv creates its Build Server environment, which compiles Triton, CuTe
-    /// DSL and CUDA packages, and the upstream server installs its serving
-    /// packages when it starts. Unset, the server has no such toolchain and
-    /// installs nothing by itself.
+    /// the upstream server installs its serving packages when it starts, and
+    /// a policy package's program crates are built in its workspace. Unset,
+    /// the server installs nothing by itself and refuses a program crate.
     #[arg(long, value_name = "DIR")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<PathBuf>,
@@ -279,11 +205,6 @@ pub struct Settings {
     #[arg(long = "read-only-store", value_name = "DIR")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub read_only_stores: Vec<PathBuf>,
-    /// A target this host builds for, such as `sm_100a`; the architectures
-    /// of this host's devices when none is given.
-    #[arg(long = "target", value_name = "NAME")]
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub targets: Vec<String>,
     /// How many builds may run at once, and how many compiler processes each
     /// may run (4 when unset).
     #[arg(long, value_name = "COUNT")]
@@ -294,52 +215,12 @@ pub struct Settings {
     #[arg(long, value_name = "BYTES")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_reserve: Option<u64>,
-    /// The peak host memory one build of a toolchain reserves, in bytes, by
-    /// toolchain kind (`--peak-memory KIND=BYTES`, repeatable); a kind not
-    /// stated reserves its default ([`PeakMemory::default_for`]).
-    #[arg(long = "peak-memory", value_name = "KIND=BYTES", value_parser = peak_memory)]
-    #[serde(skip_serializing_if = "Vec::is_empty", with = "peaks")]
-    pub peak_memory: Vec<(ToolchainKind, u64)>,
-}
-
-/// `peak_memory` as a deployment states it: a table of toolchain kind to bytes.
-mod peaks {
-    use std::collections::BTreeMap;
-
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    use crate::manifest::ToolchainKind;
-
-    pub(super) fn serialize<S: Serializer>(
-        peaks: &[(ToolchainKind, u64)],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let table: BTreeMap<&str, u64> = peaks
-            .iter()
-            .map(|(kind, bytes)| (kind.as_str(), *bytes))
-            .collect();
-        table.serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<(ToolchainKind, u64)>, D::Error> {
-        let table = BTreeMap::<ToolchainKind, u64>::deserialize(deserializer)?;
-        Ok(table.into_iter().collect())
-    }
-}
-
-/// Reads a `--peak-memory` value, `KIND=BYTES`.
-fn peak_memory(text: &str) -> std::result::Result<(ToolchainKind, u64), String> {
-    let (kind, bytes) = text
-        .split_once('=')
-        .ok_or_else(|| format!("{text:?} is not KIND=BYTES"))?;
-    let kind: ToolchainKind = serde_json::from_value(serde_json::Value::String(kind.to_owned()))
-        .map_err(|error| format!("{kind:?} is no toolchain kind: {error}"))?;
-    let bytes = bytes
-        .parse::<u64>()
-        .map_err(|error| format!("{bytes:?} is no number of bytes: {error}"))?;
-    Ok((kind, bytes))
+    /// The peak host memory one build reserves, in bytes; the larger of
+    /// `max_jobs` × 2 GiB and 16 GiB unless stated
+    /// ([`Limits::peak_memory_for`]).
+    #[arg(long, value_name = "BYTES")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_memory: Option<u64>,
 }
 
 impl Settings {
@@ -368,28 +249,24 @@ impl Settings {
         for store in &self.read_only_stores {
             push("read-only-store", path(store));
         }
-        for target in &self.targets {
-            push("target", target.clone());
-        }
         if let Some(jobs) = self.max_jobs {
             push("max-jobs", jobs.to_string());
         }
         if let Some(reserve) = self.host_reserve {
             push("host-reserve", reserve.to_string());
         }
-        for (kind, bytes) in &self.peak_memory {
-            push("peak-memory", format!("{kind}={bytes}"));
+        if let Some(bytes) = self.peak_memory {
+            push("peak-memory", bytes.to_string());
         }
         arguments
     }
 
-    /// The server configuration these settings describe for a server of `deployment` building
-    /// for `targets`.
+    /// The server configuration these settings describe for a server of `deployment`.
     ///
     /// Every path is made absolute, and an unset root is the deployment's own:
     /// `build-server/packages` and `build-server/modules` in the deployment's directory of the
     /// user's data directory (`deployments/<name>`, [`service::deployment`]). The server's cache
-    /// (the pinned sources, cargo's target directory and the builds' workspaces) is
+    /// (cargo's target directory, the vendored sources and the builds' workspaces) is
     /// `build-server` in the deployment's directory of the user's cache directory
     /// ([`service::cache_directory`]): no deployment builds in or reads another's. A server of no
     /// deployment (`build`, which names its store) keeps its cache in the user's cache directory.
@@ -398,7 +275,7 @@ impl Settings {
     ///
     /// Fails when the user's data or cache directory cannot be resolved, or `deployment` names
     /// no deployment's directory.
-    pub fn config(&self, deployment: Option<&str>, targets: Vec<Target>) -> Result<ServerConfig> {
+    pub fn config(&self, deployment: Option<&str>) -> Result<ServerConfig> {
         let of = |directory: PathBuf| -> std::io::Result<PathBuf> {
             let directory = match deployment {
                 Some(deployment) => service::deployment(&directory, deployment)?,
@@ -431,13 +308,13 @@ impl Settings {
         let mut limits = Limits::default();
         if let Some(jobs) = self.max_jobs {
             limits.max_jobs = jobs;
-            limits.peaks = PeakMemory::default_for(jobs);
+            limits.peak_memory = Limits::peak_memory_for(jobs);
         }
         if let Some(reserve) = self.host_reserve {
             limits.host_reserve = reserve;
         }
-        for (kind, bytes) in &self.peak_memory {
-            limits.peaks.set(*kind, *bytes);
+        if let Some(bytes) = self.peak_memory {
+            limits.peak_memory = bytes;
         }
 
         Ok(ServerConfig {
@@ -451,40 +328,11 @@ impl Settings {
                 .map(absolute)
                 .collect(),
             limits,
-            targets,
             cache: of(service::cache_directory()?)?,
             source: self.source.clone().map(absolute),
         })
     }
-
-    /// The targets this server builds for: each `--target`, or else the
-    /// architecture of each of this host's devices, which `host` reads, once.
-    ///
-    /// # Errors
-    ///
-    /// Fails when no target is given and `host` cannot report the host's
-    /// devices.
-    pub fn targets(&self, host: HostTargets<'_>) -> Result<Vec<Target>> {
-        if !self.targets.is_empty() {
-            return Ok(self.targets.iter().cloned().map(Target::new).collect());
-        }
-        let mut targets: Vec<Target> = Vec::new();
-        for target in host().map_err(Error::Protocol)? {
-            if !targets.contains(&target) {
-                targets.push(target);
-            }
-        }
-        Ok(targets)
-    }
 }
-
-/// Reads the architecture target of each of this host's devices
-/// ([`Target::arch`]): what `serve` builds for when no `--target` names one.
-///
-/// The executable that runs the command links the device driver and supplies
-/// this; the Build Server links none.
-/// It fails with the reason the driver could not report a device.
-pub type HostTargets<'a> = &'a dyn Fn() -> std::result::Result<Vec<Target>, String>;
 
 /// Runs the command. `serve --daemon` forks, so the caller has started no
 /// thread.
@@ -493,9 +341,9 @@ pub type HostTargets<'a> = &'a dyn Fn() -> std::result::Result<Vec<Target>, Stri
 ///
 /// Fails when the server cannot start, the package cannot be installed, or the
 /// running server cannot be reached.
-pub fn run(args: Args, host: HostTargets<'_>, levels: &service::logging::Levels) -> Result<()> {
+pub fn run(args: Args, levels: &service::logging::Levels) -> Result<()> {
     match args.command {
-        Command::Serve(serve) => run_serve(*serve, host, levels),
+        Command::Serve(serve) => run_serve(*serve, levels),
         Command::Install {
             server,
             package,
@@ -538,7 +386,6 @@ pub fn run(args: Args, host: HostTargets<'_>, levels: &service::logging::Levels)
                             .map(|module| ListedModule {
                                 target: module.target.to_string(),
                                 descriptor: &module.descriptor,
-                                form: module.form,
                                 interface_version: module.interface.newest(),
                                 interface_oldest: module.interface.oldest(),
                             })
@@ -561,10 +408,7 @@ pub fn run(args: Args, host: HostTargets<'_>, levels: &service::logging::Levels)
                     package.op, package.backend, package.revision
                 );
                 for module in entry.modules {
-                    println!(
-                        "    {} {} {:?}",
-                        module.target, module.descriptor, module.form
-                    );
+                    println!("    {} {}", module.target, module.descriptor);
                 }
             }
             Ok(())
@@ -574,8 +418,6 @@ pub fn run(args: Args, host: HostTargets<'_>, levels: &service::logging::Levels)
             op,
             backend,
             revision,
-            target,
-            key,
             json,
         } => {
             let mut client = Client::connect(&server.socket()?)?;
@@ -586,8 +428,8 @@ pub fn run(args: Args, host: HostTargets<'_>, levels: &service::logging::Levels)
                     revision,
                     arguments: toml::Table::new(),
                 },
-                &target.map_or_else(Target::host, Target::new),
-                key.as_deref().unwrap_or(crate::manifest::SINGLE_KEY),
+                &Target::wasm(),
+                crate::manifest::SINGLE_KEY,
                 &mut |progress| {
                     eprintln!("{} {:?}", progress.path, progress.state);
                 },
@@ -596,7 +438,6 @@ pub fn run(args: Args, host: HostTargets<'_>, levels: &service::logging::Levels)
                 write_line(
                     &mut std::io::stdout().lock(),
                     &ResolvedModule {
-                        form: module.form,
                         files: module
                             .files
                             .iter()
@@ -613,224 +454,8 @@ pub fn run(args: Args, host: HostTargets<'_>, levels: &service::logging::Levels)
             }
             Ok(())
         }
-        Command::Fields { package, key } => {
-            let manifest = load_manifest(&package)?;
-            println!(
-                "{}",
-                serde_json::Value::Object(typed_fields(&manifest, &key)?)
-            );
-            Ok(())
-        }
-        Command::Launch {
-            source,
-            package,
-            target,
-            keys,
-        } => {
-            let environment =
-                Environment::sync(&absolute(source)).map_err(|message| Error::Toolchain {
-                    kind: ToolchainKind::Triton,
-                    message,
-                })?;
-            let (package, target) = (absolute(package), Target::new(target));
-            let mut out = std::io::stdout().lock();
-            if keys.is_empty() {
-                let lines = std::io::stdin().lock().lines();
-                state_launches(&environment, &package, &target, lines, &mut out)
-            } else {
-                state_launches(
-                    &environment,
-                    &package,
-                    &target,
-                    keys.into_iter().map(Ok),
-                    &mut out,
-                )
-            }
-        }
-        Command::Build(build) => run_build(*build, host),
+        Command::Build(build) => run_build(*build),
     }
-}
-
-/// A package directory's manifest, or the reason it has none.
-fn load_manifest(package: &Path) -> Result<Manifest> {
-    Manifest::load(package).map_err(|source| Error::Manifest {
-        package: package.to_owned(),
-        source: Box::new(source),
-    })
-}
-
-/// The fields `manifest`'s declared dimensions read `key` into, each typed as
-/// its dimension declares it, or the refusal of a key the package does not
-/// declare.
-fn typed_fields(
-    manifest: &Manifest,
-    key: &str,
-) -> Result<serde_json::Map<String, serde_json::Value>> {
-    manifest
-        .typed_fields(key)
-        .ok_or_else(|| Error::UnsupportedDescriptor {
-            op: manifest.op.clone(),
-            backend: manifest.backend.clone(),
-            revision: 0,
-            descriptor: key.to_owned(),
-        })
-}
-
-/// The first line `uniserve-build-server launch` reads: what every descriptor
-/// of the package shares.
-///
-/// The program states each compilation with the driver a build compiles
-/// through (`uniserve_build_server.triton.stated`), so the launch a check takes
-/// is the one the package's module is built with.
-#[derive(Serialize)]
-struct LaunchPackage<'a> {
-    parameters: &'a BTreeMap<String, toml::Value>,
-    /// The package's source directory, which holds the kernel module.
-    source: PathBuf,
-    /// The kernel module, `<op>`, as a build imports it.
-    module: &'a str,
-    launch: &'a Launch,
-    /// The target's name: the program reads its hardware facts from the
-    /// description this crate reads them from (`targets.toml`).
-    target: &'a str,
-}
-
-/// Each later line `uniserve-build-server launch` reads: one descriptor, read
-/// by the Build Server's reader of the key grammar.
-#[derive(Serialize)]
-struct LaunchDescriptor<'a> {
-    descriptor: &'a str,
-    /// The key's fields, typed as the manifest's dimensions declare them.
-    fields: serde_json::Map<String, serde_json::Value>,
-}
-
-/// The line answering a key the package does not declare, in the shape of the
-/// program's refusals.
-#[derive(Serialize)]
-struct Undeclared<'a> {
-    key: &'a str,
-    refused: String,
-}
-
-/// Prints, one JSON line per key of `keys`, the compilation a Triton package's
-/// launch table states for the key on `target`: `{"key": ..., "launch": {...}}`
-/// with the kernel's name, its signature in parameter order, the compile-time
-/// values, the aligned arguments' attributes and `triton.compile`'s options, or
-/// `{"key": ..., "refused": "..."}` for a key the package does not declare or
-/// that the table or its derivation refuses.
-///
-/// Each key is read by the Build Server's own reader of the key grammar, as a
-/// build reads it, and its table is evaluated by the Triton driver of the Build
-/// Server's Python environment `environment` (`uniserve-build-server launch`),
-/// which imports the package's kernel module from its source directory once. A
-/// key is answered and `out` flushed before the next key is read, so a caller
-/// may write keys one at a time to a running command and read each answer back.
-///
-/// # Errors
-///
-/// [`Error::Launch`] for a package without a launch table, a target that is no
-/// GPU target, or a program that fails; [`Error::Toolchain`] when the program
-/// cannot be run; [`Error::Io`] when a key cannot be read or an answer written.
-pub fn state_launches(
-    environment: &Environment,
-    package: &Path,
-    target: &Target,
-    keys: impl IntoIterator<Item = std::io::Result<String>>,
-    out: &mut impl Write,
-) -> Result<()> {
-    let manifest = load_manifest(package)?;
-    let unstated = |message: String| Error::Launch {
-        op: manifest.op.clone(),
-        backend: manifest.backend.clone(),
-        target: target.to_string(),
-        message,
-    };
-    let launch = manifest
-        .launch
-        .as_ref()
-        .ok_or_else(|| unstated("the package states no launch table ([launch])".to_owned()))?;
-    if target.facts().is_none() {
-        return Err(unstated(format!(
-            "{target} is no GPU target of the description"
-        )));
-    }
-
-    // The program's standard error stays the command's: a defect of the driver
-    // reaches the caller as its own traceback.
-    let mut program = environment
-        .command()
-        .arg("launch")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|error| Error::Toolchain {
-            kind: ToolchainKind::Triton,
-            message: format!(
-                "{ENVIRONMENT_PROGRAM}, the program of the Build Server's Python environment, \
-                 cannot be run: {error}"
-            ),
-        })?;
-    // Both streams were asked for as pipes, so the child holds both.
-    let (Some(mut descriptors), Some(answers)) = (program.stdin.take(), program.stdout.take())
-    else {
-        return Err(unstated(format!(
-            "{ENVIRONMENT_PROGRAM} launch started without its pipes"
-        )));
-    };
-    let mut answers = BufReader::new(answers);
-    write_line(
-        &mut descriptors,
-        &LaunchPackage {
-            parameters: &manifest.parameters,
-            source: package.join(SOURCE_DIRECTORY),
-            module: &manifest.op,
-            launch,
-            target: target.as_str(),
-        },
-    )?;
-
-    for key in keys {
-        let key = key?;
-        let answer = match manifest.typed_fields(&key) {
-            None => serde_json::to_string(&Undeclared {
-                key: &key,
-                refused: format!(
-                    "{} {} declares no descriptor {key}",
-                    manifest.op, manifest.backend
-                ),
-            })
-            .map_err(std::io::Error::from)?,
-            Some(fields) => {
-                write_line(
-                    &mut descriptors,
-                    &LaunchDescriptor {
-                        descriptor: &key,
-                        fields,
-                    },
-                )?;
-                let mut line = String::new();
-                if answers.read_line(&mut line)? == 0 {
-                    let status = program.wait()?;
-                    return Err(unstated(format!(
-                        "{ENVIRONMENT_PROGRAM} launch ended with {status} before it answered {key}"
-                    )));
-                }
-                line.trim_end().to_owned()
-            }
-        };
-        writeln!(out, "{answer}")?;
-        out.flush()?;
-    }
-
-    // The program ends when its input does.
-    drop(descriptors);
-    let status = program.wait()?;
-    if !status.success() {
-        return Err(unstated(format!(
-            "{ENVIRONMENT_PROGRAM} launch failed with {status}"
-        )));
-    }
-    Ok(())
 }
 
 /// What `install --json` prints: the package the server installed and the revision it numbered.
@@ -853,24 +478,20 @@ pub struct ListedPackage<'a> {
     pub modules: Vec<ListedModule<'a>>,
 }
 
-/// One module of a [`ListedPackage`]: the target it was built for, its descriptor key, its form
-/// and the interface versions it was built for, from its oldest to its newest (equal for a
-/// package of one version).
+/// One module of a [`ListedPackage`]: the target it was built for, its key and the interface
+/// versions it was built for, from its oldest to its newest (equal for a package of one version).
 #[derive(Serialize)]
 pub struct ListedModule<'a> {
     pub target: String,
     pub descriptor: &'a str,
-    pub form: ModuleForm,
     pub interface_version: u32,
     pub interface_oldest: u32,
 }
 
-/// What `resolve --json` prints: the module's form, the path of each of its files in the store,
-/// and the commit of the tree its package revision was installed from with whether that tree was
-/// clean.
+/// What `resolve --json` prints: the path of each of the module's files in the store, and the
+/// commit of the tree its package revision was installed from with whether that tree was clean.
 #[derive(Serialize)]
 pub struct ResolvedModule<'a> {
-    pub form: ModuleForm,
     pub files: Vec<&'a Path>,
     pub commit: Option<&'a str>,
     pub clean: bool,
@@ -883,80 +504,33 @@ fn write_line(writer: &mut impl Write, value: &impl Serialize) -> std::io::Resul
     writer.flush()
 }
 
-/// Builds the key lists' modules and the named packages' into the store and
-/// prints one line per key: `ok`, the operator, the key and the backends that
-/// built it, or `FAILED`, the operator and the key. Every line is
-/// tab-separated.
-fn run_build(args: BuildArgs, host: HostTargets<'_>) -> Result<()> {
-    let invalid = |message: &str| {
-        Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            message.to_owned(),
-        ))
-    };
-    let keys = crate::build::read_keys(&args.keys)?;
-    if keys.is_empty() && args.package.is_empty() {
-        return Err(invalid(
-            "nothing to build: name a key list with --keys or a package with --package",
-        ));
-    }
-    if !keys.is_empty() && args.target.is_none() {
-        return Err(invalid(
-            "kernel keys are built for a device's architecture: name it with --target",
-        ));
-    }
-    let packages = match args.packages {
-        Some(packages) => absolute(packages),
-        None if keys.is_empty() => PathBuf::new(),
-        None => {
-            return Err(invalid(
-                "kernel keys are built from a package tree: name it with --packages",
-            ));
-        }
-    };
-
+/// Builds the named packages' modules into the store and prints one line per package: `ok`,
+/// its interface, its backend and the number of files its module holds, or `FAILED`, its
+/// interface and its backend. Every line is tab-separated.
+fn run_build(args: BuildArgs) -> Result<()> {
     // The store's two directories are the roots a `serve` is given.
     let store = absolute(args.store);
     std::fs::create_dir_all(&store)?;
     let settings = Settings {
         package_root: Some(store.join(crate::build::PACKAGES)),
         store_roots: vec![store.join(crate::build::MODULES)],
-        targets: args.target.iter().cloned().collect(),
-        source: args.source,
         max_jobs: args.max_jobs,
         peak_memory: args.peak_memory,
         ..Settings::default()
     };
-    // A build of single-module packages alone names no device architecture and
-    // reads none from the host.
-    let targets = match args.target {
-        Some(_) => settings.targets(host)?,
-        None => Vec::new(),
-    };
-    let config = settings.config(None, targets)?;
+    let config = settings.config(None)?;
 
-    let single: Vec<PathBuf> = args.package.into_iter().map(absolute).collect();
-    let total = keys.len() + single.len();
+    let packages: Vec<PathBuf> = args.package.into_iter().map(absolute).collect();
+    let total = packages.len();
     let mut unbuilt = Vec::new();
-    let failures = crate::build::build(
-        &config,
-        &packages,
-        &keys,
-        args.target.map(Target::new).as_ref(),
-        &single,
-        &mut |op, key, backends| {
-            if backends.is_empty() {
-                println!("FAILED\t{op}\t{key}");
-                unbuilt.push(format!("{op} {key}"));
-            } else {
-                let named: Vec<String> = backends
-                    .iter()
-                    .map(|(backend, files)| format!("{backend} ({files} files)"))
-                    .collect();
-                println!("ok\t{op}\t{key}\t{}", named.join(", "));
+    let failures =
+        crate::build::build(&config, &packages, &mut |op, backend, files| match files {
+            Some(files) => println!("ok\t{op}\t{backend}\t{files} files"),
+            None => {
+                println!("FAILED\t{op}\t{backend}");
+                unbuilt.push(format!("{op} {backend}"));
             }
-        },
-    )?;
+        })?;
 
     println!(
         "\n{} of {total} modules built into the store at {}",
@@ -971,18 +545,14 @@ fn run_build(args: BuildArgs, host: HostTargets<'_>) -> Result<()> {
         eprintln!("  {failure}");
     }
     Err(Error::Unbuilt {
-        keys: unbuilt,
+        packages: unbuilt,
         total,
         failures: failures.len(),
     })
 }
 
 /// Serves until the process is stopped.
-fn run_serve(
-    serve: ServeArgs,
-    host: HostTargets<'_>,
-    levels: &service::logging::Levels,
-) -> Result<()> {
+fn run_serve(serve: ServeArgs, levels: &service::logging::Levels) -> Result<()> {
     let socket = match &serve.socket {
         Some(socket) => absolute(socket.clone()),
         None => crate::socket(&service::RuntimeDirectory::of_user()?, &serve.deployment)?,
@@ -1015,9 +585,7 @@ fn run_serve(
         }
     };
 
-    let config = serve
-        .settings
-        .config(Some(&serve.deployment), serve.settings.targets(host)?)?;
+    let config = serve.settings.config(Some(&serve.deployment))?;
     let server = std::sync::Arc::new(BuildServer::open(&config)?);
     // The upstream installs its source tree's serving packages before it
     // serves, so the first deployment that asks selects from them.

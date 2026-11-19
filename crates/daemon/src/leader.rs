@@ -396,7 +396,7 @@ pub enum Task {
 
 /// What a replica does beside an update in flight, by the update's form.
 pub(crate) enum Following {
-    /// The serving engine moves to other kernel or policy modules in place:
+    /// The serving engine moves to another root package's module or policy in place:
     /// a commit makes `config` and `modules` what a relaunch and a standby
     /// start from.
     Generation {
@@ -481,22 +481,20 @@ pub(crate) fn request_counts() -> (u64, u64) {
 }
 
 /// Fixes the module set `named` states: every interface's revision as
-/// `local`, this daemon's own host's Build Server, selects it through `cover`
-/// ([`crate::engine::control::with_store_modules`]), then every module built
+/// `local`, this daemon's own host's Build Server, holds it
+/// ([`crate::engine::control::with_store_modules`]), then the set prepared
 /// at the Build Server of every host in `hosts`, the hosts the epoch's
 /// processes run on, before any of them is spawned
 /// ([`crate::engine::control::prepare_epoch`]): `local` at its socket, and
-/// every other host through its daemon, which `nodes` reaches. A main process
-/// a node starts from the set then reads its engine from that node's store,
-/// and a spawn builds nothing.
+/// every other host through its daemon, which `nodes` reaches.
 ///
 /// This is the one place a deployment's packages are selected: when a
 /// configuration is applied, at startup and at every later apply. The set it
 /// returns is part of the epoch's record and of every launch file made from
 /// it.
 ///
-/// The wait ends with the Build Servers' answers: each reports every module's build as it goes
-/// (`engine::control::prepare_epoch`), and a host whose daemon is lost fails the preparation.
+/// The wait ends with the Build Servers' answers (`engine::control::prepare_epoch`), and a host
+/// whose daemon is lost fails the preparation.
 ///
 /// # Errors
 ///
@@ -1121,16 +1119,14 @@ impl Leader {
         )?);
 
         // The epoch's whole module set is fixed before any engine starts: the
-        // engine, policy and kernel revisions the Build Server's `cover`
-        // selects, each module built at every host the epoch runs on. Every
-        // launch file states it, so an engine resolves what its profile runs
-        // name and serves, and a relaunch and a standby run exactly what their
-        // epoch runs. A revision that starts again runs the revisions its
-        // apply fixed (`lock`), never what `latest` names by now.
+        // policy and processing revisions the Build Server holds, prepared at
+        // every host the epoch runs on. Every launch file states it, so a
+        // relaunch and a standby run exactly what their epoch runs. A revision
+        // that starts again runs the revisions its apply fixed (`lock`), never
+        // what `latest` names by now.
         let local = crate::engine::control::BuildServer {
             host: control.host().to_owned(),
             socket: build_server,
-            targets: Vec::new(),
         };
         let hosts = epoch_hosts(&config.engine_config()?)?;
         let named = lock.unwrap_or_else(|| crate::epoch::modules_of(config));
@@ -1139,7 +1135,6 @@ impl Leader {
             .map_err(anyhow::Error::from)
             .context("fixing the deployment's module set")?;
         info!(
-            kernels = modules.kernels.len(),
             policy = %modules.policy.backend,
             "the epoch's module set is fixed"
         );

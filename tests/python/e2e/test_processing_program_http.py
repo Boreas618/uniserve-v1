@@ -143,10 +143,7 @@ def _processing(server: Server, package: Path) -> int:
     """  # noqa: D205
     installed = server.build_server.install(package)
     server.build_server.resolve(
-        installed.op,
-        installed.backend,
-        installed.revision,
-        target="wasm32-unknown-unknown",
+        installed.op, installed.backend, installed.revision
     )
     return installed.revision
 

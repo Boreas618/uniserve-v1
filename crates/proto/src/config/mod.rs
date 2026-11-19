@@ -2424,10 +2424,9 @@ pub struct EngineArgs {
     pub engine: u64,
     /// The Build Server's socket.
     pub build_server: String,
-    /// The epoch's module set, as the daemon fixed it through the Build Server's `cover` when the
-    /// epoch's configuration was applied: the engine resolves the kernel and policy packages it
-    /// names, at the revisions it names, for every key its profile runs state, before it serves or
-    /// parks.
+    /// The epoch's module set, as the daemon fixed it at the Build Server when the epoch's
+    /// configuration was applied: the engine resolves the policy package it names, at the
+    /// revision it names, before it serves or parks.
     pub modules: crate::module::ModuleSet,
     /// The devices this rank serves, as CUDA ordinals.
     pub devices: Vec<u32>,

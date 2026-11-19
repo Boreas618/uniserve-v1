@@ -922,38 +922,25 @@ impl EngineClient {
         }
     }
 
-    /// What a generation update to the kernel packages `kernels` would take on every rank's
-    /// device beside the serving graphs, each rank's device's extra bytes, room and the KV units
-    /// its cache would give up; measured without installing anything, empty when it replaces no
-    /// kernel and, unless `recapture` (a generation that places the probes elsewhere) or
-    /// `graphs` (the generation's graph options where they differ from the serving ones, whose
-    /// shapes the engine measures), captures no bucket again.
+    /// What a generation update would take on every rank's device beside the serving graphs,
+    /// each rank's device's extra bytes, room and the KV units its cache would give up; measured
+    /// without installing anything, empty when it captures no bucket again: `recapture` is a
+    /// generation that places the probes elsewhere, and `graphs` the generation's graph options
+    /// where they differ from the serving ones, whose shapes the engine measures.
     ///
     /// # Errors
     ///
     /// Fails with the reason the engine could not measure it, or when the engine ends first.
     pub async fn measure_room(
         &self,
-        kernels: &proto::module::Packages,
         recapture: bool,
         graphs: Option<&proto::config::GraphOptions>,
     ) -> Result<Vec<wire::DeviceRoom>, String> {
         let graphs = graphs.map(wire::GraphOptions::from);
-        let kernels: Vec<wire::RoomKernel> = kernels
-            .iter()
-            .map(|(slot, package)| wire::RoomKernel {
-                op: slot.op.clone(),
-                key: slot.key.clone(),
-                part: slot.part.clone(),
-                backend: package.backend.clone(),
-                revision: package.revision,
-            })
-            .collect();
         match self
             .ask(move |id| {
                 wire::engine_command::Kind::MeasureRoom(wire::MeasureRoom {
                     id,
-                    kernels,
                     recapture,
                     graphs,
                 })

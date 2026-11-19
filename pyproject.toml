@@ -9,9 +9,9 @@ build-backend = "setuptools.build_meta"
 # The repository's Python environment. This project is what `uv sync` builds
 # and installs: the `uniserve` executable, onto the environment's `bin/`, with
 # the development and test tools beside it. Its Python packages are
-# the workspace's members (`[tool.uv.workspace]`). The Build Server keeps its
-# own locked environment (`crates/build-server/python`), the one place a
-# compiler runs Python.
+# the workspace's members (`[tool.uv.workspace]`). The compile cache keeps its
+# own locked environment (`crates/compile/python`), the one place a compiler
+# runs Python.
 #
 # `requires-python` is the one statement of the Python release: uv selects the
 # interpreter by it, and ruff reads its target from it.
@@ -57,11 +57,11 @@ gpu = [
 uniserve-testing = { workspace = true }
 
 # The Python packages the repository holds, locked with the root project. The
-# Build Server's environment is a project of its own with its own lock, which
+# compile cache's environment is a project of its own with its own lock, which
 # holds the compilers apart from the development tools.
 [tool.uv.workspace]
 members = ["tests/support"]
-exclude = ["crates/build-server/python"]
+exclude = ["crates/compile/python"]
 
 [tool.uv]
 # NCCL 2.30.4 is the oldest release `crates/platform` accepts on a host: an

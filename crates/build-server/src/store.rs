@@ -1,18 +1,18 @@
 //! The module store (design section 5.3).
 //!
 //! A module is stored under a path made of names and one digest: the
-//! operator, the backend, the revision, the digest of its build inputs, the
-//! target and the descriptor key,
+//! interface, the backend, the revision, the digest of its build inputs, the
+//! target and the module's key,
 //!
 //! ```text
-//! <op>/<backend>/<revision>/<inputs>/<target>/<descriptor key>/
+//! <op>/<backend>/<revision>/<inputs>/<target>/<key>/
 //! ```
 //!
 //! The inputs digest ([`crate::inputs::Inputs::digest`]) names everything that
 //! determines the module's bytes beside the target and the key: the package's
-//! files, the toolchain's version and the shared compile driver with its pins.
-//! A revision number alone does not: two package roots number their own
-//! installations, and a driver, a pin or a toolchain changes without one. The
+//! files and the toolchain's release. A revision number alone does not: two
+//! package roots number their own installations, and a toolchain changes
+//! without one. The
 //! same path is therefore always the same module, wherever it was built, and a
 //! module built from other inputs is never found, so it is built again.
 //!
@@ -66,16 +66,11 @@ const STAGING_LOCK: &str = ".lock";
 
 /// The longest a module path's last segment may be, in bytes.
 ///
-/// A descriptor key is the last segment of a module's path (design section 5.3: every module sits
-/// under `<operator>/<backend>/<revision>/<inputs>/<target>/<descriptor key>`), so a key must be
-/// one file name, and this is the filesystem's own cap rather than a policy: a longer name has no
-/// directory to live in, whatever the store would like. Publishing stages under a name of its own,
-/// short and independent of the key, so the key's length is the only thing measured here.
-///
-/// A key that reaches this bound is a design smell even when it fits: it usually names values that
-/// are launch arguments rather than properties of the problem — a stride the caller varies, a
-/// capacity it chooses — and the fix belongs in the descriptor, not in the store, which is why this
-/// bound refuses only what cannot be stored.
+/// A module's key is the last segment of its path (design section 5.3: every module sits under
+/// `<op>/<backend>/<revision>/<inputs>/<target>/<key>`), so a key must be one file name, and this
+/// is the filesystem's own cap rather than a policy: a longer name has no directory to live in,
+/// whatever the store would like. Publishing stages under a name of its own, short and independent
+/// of the key, so the key's length is the only thing measured here.
 pub const DESCRIPTOR_NAME_LIMIT: usize = 255;
 
 /// The path of one module in the store: pure names, no content.
@@ -110,7 +105,7 @@ impl ModulePath {
             descriptor: descriptor.into(),
         };
         for (name, value) in [
-            ("operator", &path.op),
+            ("interface", &path.op),
             ("backend", &path.backend),
             ("inputs digest", &path.inputs),
             ("target", &path.target),
@@ -127,7 +122,7 @@ impl ModulePath {
             return Err(Error::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "the descriptor key is {} bytes and a module path segment holds at most \
+                    "the module key is {} bytes and a module path segment holds at most \
                      {DESCRIPTOR_NAME_LIMIT}: {}",
                     path.descriptor.len(),
                     path.descriptor
@@ -138,7 +133,7 @@ impl ModulePath {
     }
 
     /// The path relative to a store root:
-    /// `<op>/<backend>/<revision>/<inputs>/<target>/<descriptor key>`.
+    /// `<op>/<backend>/<revision>/<inputs>/<target>/<key>`.
     pub fn relative(&self) -> PathBuf {
         PathBuf::from(&self.op)
             .join(&self.backend)
@@ -226,8 +221,8 @@ impl Store {
 
     /// The files of a committed module, from the first root that has one:
     /// each file's name and where it is, in name order. A file's name is its
-    /// path inside the module's directory, such as `module.cubin` or
-    /// `tuning/tactics.json`, so tuning data in a subdirectory keeps its place.
+    /// path inside the module's directory, such as `module.wasm`, so a file in
+    /// a subdirectory keeps its place.
     pub fn files(&self, path: &ModulePath) -> Result<Option<Files>> {
         let Some(directory) = self.find(path) else {
             return Ok(None);

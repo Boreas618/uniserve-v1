@@ -1,136 +1,99 @@
-//! The compile queue (design section 6.2): one build per module path, the two
-//! urgencies, the queue order, and the limits of jobs and host memory.
+//! The compile queue (design section 6.2): one build per module path, the
+//! queue's arrival order, and the limits of jobs and host memory.
 
-use build_server::builder::{BuildState, Builder, Limits, Urgency};
+use build_server::builder::{BuildState, Builder, Limits};
 use build_server::store::ModulePath;
-use build_server::toolchain::PeakMemory;
+use build_server::target::Target;
 
-use crate::support::arch;
-
-/// The queue's limits. The peaks are not the queue's to read: its caller
-/// states each build's peak when it asks which builds may start.
-fn limits(max_jobs: usize, host_reserve: u64) -> Limits {
+/// The queue's limits, each build reserving `peak_memory` bytes.
+fn limits(max_jobs: usize, host_reserve: u64, peak_memory: u64) -> Limits {
     Limits {
         max_jobs,
         host_reserve,
-        peaks: PeakMemory::default_for(max_jobs),
+        peak_memory,
     }
 }
 
-fn path(key: &str) -> ModulePath {
+/// The module path of revision `revision` of a program, one path per
+/// revision.
+fn path(revision: u32) -> ModulePath {
     ModulePath::new(
-        "rms_norm",
-        "triton",
-        1,
+        "program",
+        "arrival",
+        revision,
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        arch().as_str(),
-        key,
+        Target::wasm().as_str(),
+        "default",
     )
     .unwrap()
 }
 
 #[test]
 fn one_path_is_one_build_however_many_ask_for_it() {
-    let mut builder = Builder::new(limits(4, 0));
-    builder.submit(&path("dtype_bf16"), Urgency::Waiting, 1);
-    builder.submit(&path("dtype_bf16"), Urgency::Waiting, 2);
+    let mut builder = Builder::new(limits(4, 0, 1));
+    builder.submit(&path(1), 1);
+    builder.submit(&path(1), 2);
     assert_eq!(builder.pending(), 1);
 
-    let started = builder.start(u64::MAX, |_| 1);
-    assert_eq!(started, vec![path("dtype_bf16")]);
-    let ended = builder.finish(&path("dtype_bf16"), Ok(())).unwrap();
+    let started = builder.start(u64::MAX);
+    assert_eq!(started, vec![path(1)]);
+    let ended = builder.finish(&path(1), Ok(())).unwrap();
     assert_eq!(ended.state, BuildState::Committed);
     assert_eq!(ended.waiters, vec![1, 2]);
     assert_eq!(builder.pending(), 0);
 }
 
 #[test]
-fn a_waiting_build_moves_ahead_of_the_background_builds_queued_first() {
-    let mut builder = Builder::new(limits(1, 0));
-    builder.submit(&path("first"), Urgency::Background, 1);
-    builder.submit(&path("second"), Urgency::Background, 2);
-    // A resolve needs `second` now: it becomes Waiting and goes ahead.
-    builder.submit(&path("second"), Urgency::Waiting, 3);
+fn builds_start_in_arrival_order() {
+    let mut builder = Builder::new(limits(2, 0, 1));
+    builder.submit(&path(1), 1);
+    builder.submit(&path(2), 2);
 
-    let started = builder.start(u64::MAX, |_| 1);
-    assert_eq!(started, vec![path("second")]);
-    assert_eq!(
-        builder.state(&path("first")),
-        Some(BuildState::Queued),
-        "the background build keeps its place"
-    );
-}
-
-#[test]
-fn builds_of_one_urgency_start_in_arrival_order() {
-    let mut builder = Builder::new(limits(2, 0));
-    builder.submit(&path("first"), Urgency::Waiting, 1);
-    builder.submit(&path("second"), Urgency::Waiting, 2);
-
-    assert_eq!(
-        builder.start(u64::MAX, |_| 1),
-        vec![path("first"), path("second")]
-    );
+    assert_eq!(builder.start(u64::MAX), vec![path(1), path(2)]);
 }
 
 #[test]
 fn a_build_starts_only_when_the_host_memory_it_needs_stays_free() {
-    let mut builder = Builder::new(limits(4, 100));
-    builder.submit(&path("large"), Urgency::Waiting, 1);
+    let mut builder = Builder::new(limits(4, 100, 60));
+    builder.submit(&path(1), 1);
+    builder.submit(&path(2), 2);
 
-    let peak = |_: &build_server::builder::Build| 60_u64;
-    // 150 available - 100 reserved = 50, less than the build's 60.
-    assert!(builder.start(150, peak).is_empty());
-    assert_eq!(builder.state(&path("large")), Some(BuildState::Queued));
+    // 150 available - 100 reserved = 50, less than a build's 60.
+    assert!(builder.start(150).is_empty());
+    assert_eq!(builder.state(&path(1)), Some(BuildState::Queued));
 
-    // 170 - 100 = 70, enough.
-    assert_eq!(builder.start(170, peak), vec![path("large")]);
-}
-
-#[test]
-fn a_build_that_does_not_fit_leaves_its_place_to_one_that_does() {
-    let mut builder = Builder::new(limits(4, 0));
-    builder.submit(&path("large"), Urgency::Waiting, 1);
-    builder.submit(&path("small"), Urgency::Waiting, 2);
-
-    let started = builder.start(50, |build| {
-        if build.path.descriptor == "large" {
-            100
-        } else {
-            10
-        }
-    });
-    assert_eq!(started, vec![path("small")]);
-    assert_eq!(builder.state(&path("large")), Some(BuildState::Queued));
+    // 170 - 100 = 70, enough for one build and not for two.
+    assert_eq!(builder.start(170), vec![path(1)]);
+    assert_eq!(builder.state(&path(2)), Some(BuildState::Queued));
 }
 
 #[test]
 fn no_more_builds_start_than_the_job_limit_allows() {
-    let mut builder = Builder::new(limits(1, 0));
-    builder.submit(&path("first"), Urgency::Waiting, 1);
-    builder.submit(&path("second"), Urgency::Waiting, 2);
+    let mut builder = Builder::new(limits(1, 0, 1));
+    builder.submit(&path(1), 1);
+    builder.submit(&path(2), 2);
 
-    assert_eq!(builder.start(u64::MAX, |_| 1), vec![path("first")]);
+    assert_eq!(builder.start(u64::MAX), vec![path(1)]);
     // One build runs; the queue does not start another until it ends.
-    assert!(builder.start(u64::MAX, |_| 1).is_empty());
-    builder.finish(&path("first"), Ok(())).unwrap();
-    assert_eq!(builder.start(u64::MAX, |_| 1), vec![path("second")]);
+    assert!(builder.start(u64::MAX).is_empty());
+    builder.finish(&path(1), Ok(())).unwrap();
+    assert_eq!(builder.start(u64::MAX), vec![path(2)]);
 }
 
 #[test]
 fn a_failed_build_keeps_its_log_for_the_waiters() {
-    let mut builder = Builder::new(limits(1, 0));
-    builder.submit(&path("broken"), Urgency::Waiting, 7);
-    builder.start(u64::MAX, |_| 1);
+    let mut builder = Builder::new(limits(1, 0, 1));
+    builder.submit(&path(1), 7);
+    builder.start(u64::MAX);
     let ended = builder
-        .finish(&path("broken"), Err("nvcc: not found".to_owned()))
+        .finish(&path(1), Err("cargo: not found".to_owned()))
         .unwrap();
     assert_eq!(
         ended.state,
-        BuildState::Failed("nvcc: not found".to_owned())
+        BuildState::Failed("cargo: not found".to_owned())
     );
     assert_eq!(
-        builder.state(&path("broken")),
-        Some(BuildState::Failed("nvcc: not found".to_owned()))
+        builder.state(&path(1)),
+        Some(BuildState::Failed("cargo: not found".to_owned()))
     );
 }

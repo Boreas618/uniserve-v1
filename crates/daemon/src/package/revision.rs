@@ -681,7 +681,6 @@ mod tests {
                 revision: 1,
                 arguments: toml::Table::new(),
             },
-            kernels: BTreeMap::new(),
             programs: Default::default(),
             processing: Some(proto::module::PackageRevision {
                 backend: "processing".to_owned(),

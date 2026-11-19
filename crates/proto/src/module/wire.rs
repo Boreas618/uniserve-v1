@@ -1,6 +1,6 @@
 //! The process interface's wire form of the module vocabulary (`process.proto`'s `ModuleSet`,
-//! `KernelPackage`, `PackageRevision` and `Value`), and the one conversion between it and the
-//! Rust values the daemon, the engine and the Build Server work with.
+//! `PackageRevision` and `Value`), and the one conversion between it and the Rust values the
+//! daemon, the engine and the Build Server work with.
 //!
 //! A package's parameters keep the types their configuration fields have: each TOML value becomes
 //! the `Value` of its kind, a datetime as its RFC 3339 text in a kind of its own, so a parameter
@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use crate::process as wire;
 
-use super::{ModuleSet, ModuleSlot, PackageRevision};
+use super::{ModuleSet, PackageRevision};
 
 /// Why a wire form is no module vocabulary value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -18,9 +18,6 @@ pub enum WireError {
     /// The module set leaves out the package of an interface it always fills.
     #[error("the module set names no {0} package")]
     Missing(&'static str),
-    /// A kernel slot names no package.
-    #[error("the kernel slot of {0} names no package")]
-    KernelWithoutPackage(String),
     /// A parameter value of no kind.
     #[error("the parameter {0} states no value")]
     EmptyValue(String),
@@ -60,42 +57,10 @@ impl TryFrom<wire::PackageRevision> for PackageRevision {
     }
 }
 
-/// One slot's package as the wire states it: the `Prepare` command's and a module set's kernel.
-pub fn kernel_to_wire(slot: &ModuleSlot, package: &PackageRevision) -> wire::KernelPackage {
-    wire::KernelPackage {
-        op: slot.op.clone(),
-        key: slot.key.clone(),
-        package: Some(package.into()),
-        part: slot.part.clone(),
-    }
-}
-
-/// The slot and the package a wire kernel names.
-///
-/// # Errors
-///
-/// A kernel without a package, or an unreadable parameter.
-pub fn kernel_of(kernel: wire::KernelPackage) -> Result<(ModuleSlot, PackageRevision), WireError> {
-    let package = kernel
-        .package
-        .ok_or_else(|| WireError::KernelWithoutPackage(kernel.op.clone()))?;
-    let slot = ModuleSlot {
-        op: kernel.op,
-        key: kernel.key,
-        part: kernel.part,
-    };
-    Ok((slot, package.try_into()?))
-}
-
 impl From<&ModuleSet> for wire::ModuleSet {
     fn from(modules: &ModuleSet) -> Self {
         Self {
             policy: Some((&modules.policy).into()),
-            kernels: modules
-                .kernels
-                .iter()
-                .map(|(slot, package)| kernel_to_wire(slot, package))
-                .collect(),
         }
     }
 }
@@ -105,14 +70,8 @@ impl TryFrom<wire::ModuleSet> for ModuleSet {
 
     fn try_from(modules: wire::ModuleSet) -> Result<Self, WireError> {
         let policy = modules.policy.ok_or(WireError::Missing("policy"))?;
-        let kernels = modules
-            .kernels
-            .into_iter()
-            .map(kernel_of)
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
         Ok(Self {
             policy: policy.try_into()?,
-            kernels,
             programs: BTreeMap::new(),
             processing: None,
         })
@@ -178,7 +137,7 @@ mod tests {
     use super::*;
 
     /// A module set crosses the wire and reads back as itself, every parameter with the type its
-    /// configuration gave it, a pinned key's slot and a part slot included.
+    /// configuration gave it.
     #[test]
     fn a_module_set_reads_back_as_itself() {
         let parameters: toml::Table = toml::from_str(
@@ -200,21 +159,6 @@ mod tests {
         };
         let modules = ModuleSet {
             policy: package("fcfs", 1),
-            kernels: BTreeMap::from([
-                (ModuleSlot::all("gemm"), package("cublas", 2)),
-                (
-                    ModuleSlot::key("paged_attention", "phase_decode_head_128"),
-                    package("trtllm", 4),
-                ),
-                (
-                    ModuleSlot {
-                        op: "rms_norm".to_owned(),
-                        key: None,
-                        part: Some("triton".to_owned()),
-                    },
-                    package("triton", 1),
-                ),
-            ]),
             programs: Default::default(),
             processing: None,
         };
@@ -225,25 +169,14 @@ mod tests {
         assert_eq!(ModuleSet::try_from(decoded).unwrap(), modules);
     }
 
-    /// A set that leaves out a package it always fills, or a kernel slot that names no package, is
-    /// refused rather than read with a default.
+    /// A set that leaves out a package it always fills is refused rather than read with a
+    /// default.
     #[test]
     fn an_incomplete_module_set_is_refused() {
         let empty = wire::ModuleSet::default();
         assert_eq!(
             ModuleSet::try_from(empty),
             Err(WireError::Missing("policy"))
-        );
-
-        let kernel = wire::KernelPackage {
-            op: "gemm".to_owned(),
-            key: None,
-            package: None,
-            part: None,
-        };
-        assert_eq!(
-            kernel_of(kernel),
-            Err(WireError::KernelWithoutPackage("gemm".to_owned()))
         );
     }
 }

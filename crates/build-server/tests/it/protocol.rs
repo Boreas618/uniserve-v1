@@ -1,6 +1,5 @@
 //! The protocol and its client (design section 6.3): framed Protobuf
-//! messages, the descriptors that ride on a frame, and the client's four
-//! calls.
+//! messages, the descriptors that ride on a frame, and the client's calls.
 
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
@@ -10,21 +9,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use build_server::Error;
-use build_server::manifest::ModuleForm;
-use build_server::protocol::{
-    Client, CoverRequest, Descriptors, PackageRequest, PrepareRequest, Selector, wire,
-};
-use build_server::store::ModulePath;
+use build_server::manifest::SINGLE_KEY;
+use build_server::protocol::{Client, PackageRequest, Selector, wire};
 use build_server::target::Target;
-use proto::module::{ModuleSlot, PackageRevision};
+use proto::module::{PROGRAM, PackageRevision};
 use service::Connection;
 
-use crate::support::arch;
-
-/// A package revision of the Triton `rms_norm` package.
+/// A package revision of the `arrival` program.
 fn revision() -> PackageRevision {
     PackageRevision {
-        backend: "triton".into(),
+        backend: "arrival".into(),
         revision: 2,
         arguments: toml::Table::new(),
     }
@@ -73,9 +67,9 @@ fn server_on(serve: impl FnOnce(&mut Connection) + Send + 'static) -> Client {
     Client::new(Connection::new(client).unwrap())
 }
 
-/// A stand-in for a deployment's Build Server, listening at a socket: it answers every `cover`
-/// with one candidate of the operator at its own `revision`, which tells apart the servers a test
-/// starts one after another at one socket. Each connection it accepts is answered on a thread of
+/// A stand-in for a deployment's Build Server, listening at a socket: it answers every `list`
+/// with one package at its own `revision`, which tells apart the servers a test starts one after
+/// another at one socket. Each connection it accepts is answered on a thread of
 /// its own until the client closes it.
 struct StandIn {
     socket: PathBuf,
@@ -86,7 +80,7 @@ struct StandIn {
 }
 
 impl StandIn {
-    /// Listens at `socket`, answering `cover` at `revision`.
+    /// Listens at `socket`, answering `list` at `revision`.
     fn start(socket: &Path, revision: u32) -> Self {
         let listener = UnixListener::bind(socket).unwrap();
         let stopping = Arc::new(AtomicBool::new(false));
@@ -101,7 +95,7 @@ impl StandIn {
                         return;
                     }
                     accepted.lock().unwrap().push(stream.try_clone().unwrap());
-                    std::thread::spawn(move || answer_cover(stream, revision));
+                    std::thread::spawn(move || answer_list(stream, revision));
                 }
             })
         };
@@ -126,26 +120,25 @@ impl StandIn {
     }
 }
 
-/// Answers each `cover` the client sends on `stream` with one `triton` candidate of its operator
-/// at `revision`, until the connection closes.
-fn answer_cover(stream: UnixStream, revision: u32) {
+/// Answers each `list` the client sends on `stream` with one `arrival` program at `revision`,
+/// until the connection closes.
+fn answer_list(stream: UnixStream, revision: u32) {
     let mut connection = Connection::new(stream).unwrap();
     while let Ok((request, _)) = connection.receive::<wire::Request>() {
-        let Some(wire::request::Request::Cover(cover)) = request.request else {
-            panic!("the stand-in answers cover alone");
+        let Some(wire::request::Request::List(_)) = request.request else {
+            panic!("the stand-in answers list alone");
         };
-        let coverage = wire::Coverage {
-            covered: Vec::new(),
-            uncovered: Vec::new(),
-            candidates: vec![wire::Package {
-                op: cover.op,
-                backend: "triton".into(),
+        let listing = wire::ListResponse {
+            packages: vec![wire::PackageEntry {
+                op: PROGRAM.into(),
+                backend: "arrival".into(),
                 revision,
+                ..wire::PackageEntry::default()
             }],
         };
         let answered = connection.post(
             &wire::ServerMessage {
-                message: Some(wire::server_message::Message::Coverage(coverage)),
+                message: Some(wire::server_message::Message::Listing(listing)),
             },
             &[],
         );
@@ -155,21 +148,9 @@ fn answer_cover(stream: UnixStream, revision: u32) {
     }
 }
 
-/// A `cover` of `rms_norm`, as a generation's selection asks it of the deployment's Build Server.
-fn rms_norm_cover() -> CoverRequest {
-    CoverRequest {
-        op: "rms_norm".into(),
-        targets: vec![arch()],
-        keys: vec!["dtype_bf16".into()],
-        pins: Default::default(),
-        fixed: Vec::new(),
-        interface_version: None,
-    }
-}
-
-/// The revision of the candidate `client`'s `cover` of `rms_norm` names.
-fn covered_revision(client: &mut Client) -> u32 {
-    client.cover(&rms_norm_cover()).unwrap().candidates[0].revision
+/// The revision of the package `client`'s listing names.
+fn listed_revision(client: &mut Client) -> u32 {
+    client.list().unwrap()[0].package.revision
 }
 
 /// A client opened at a socket follows the Build Server that listens there, as a main process's
@@ -183,23 +164,23 @@ fn a_client_reaches_the_build_server_started_again_at_its_socket() {
     let socket = directory.path().join("build-server.sock");
     let first = StandIn::start(&socket, 1);
     let mut client = Client::connect(&socket).unwrap();
-    assert_eq!(covered_revision(&mut client), 1);
+    assert_eq!(listed_revision(&mut client), 1);
 
     first.stop();
     let replacement = StandIn::start(&socket, 2);
     assert_eq!(
-        covered_revision(&mut client),
+        listed_revision(&mut client),
         2,
         "the request after the replacement reaches the new server"
     );
 
     replacement.stop();
     assert!(
-        matches!(client.cover(&rms_norm_cover()), Err(Error::Io(_))),
+        matches!(client.list(), Err(Error::Io(_))),
         "nothing listens at the socket"
     );
     let restarted = StandIn::start(&socket, 3);
-    assert_eq!(covered_revision(&mut client), 3);
+    assert_eq!(listed_revision(&mut client), 3);
     restarted.stop();
 }
 
@@ -210,13 +191,13 @@ fn a_request_crosses_the_connection_with_the_descriptor_of_its_frame() {
     let mut receiver = Connection::new(right).unwrap();
 
     let mut file = tempfile::tempfile().unwrap();
-    file.write_all(b"a cubin").unwrap();
+    file.write_all(b"a module").unwrap();
     let descriptor = OwnedFd::from(file);
     sender
         .post(
             &wire::Request {
                 request: Some(wire::request::Request::Install(wire::Install {
-                    package: "/packages/rms_norm/triton".into(),
+                    package: "/packages/arrival".into(),
                 })),
             },
             std::slice::from_ref(&descriptor),
@@ -226,7 +207,7 @@ fn a_request_crosses_the_connection_with_the_descriptor_of_its_frame() {
     let (request, descriptors) = receiver.receive::<wire::Request>().unwrap();
     match request.request {
         Some(wire::request::Request::Install(install)) => {
-            assert_eq!(install.package, "/packages/rms_norm/triton");
+            assert_eq!(install.package, "/packages/arrival");
         }
         other => panic!("unexpected request {other:?}"),
     }
@@ -235,7 +216,7 @@ fn a_request_crosses_the_connection_with_the_descriptor_of_its_frame() {
     file.seek(SeekFrom::Start(0)).unwrap();
     let mut contents = Vec::new();
     file.read_to_end(&mut contents).unwrap();
-    assert_eq!(contents, b"a cubin");
+    assert_eq!(contents, b"a module");
 }
 
 #[test]
@@ -248,8 +229,8 @@ fn install_returns_the_revision_the_upstream_gave_the_package() {
                     message: Some(wire::server_message::Message::Installed(
                         wire::InstallResponse {
                             package: Some(wire::Package {
-                                op: "rms_norm".into(),
-                                backend: "triton".into(),
+                                op: PROGRAM.into(),
+                                backend: "arrival".into(),
                                 revision: 4,
                             }),
                         },
@@ -261,7 +242,7 @@ fn install_returns_the_revision_the_upstream_gave_the_package() {
     });
 
     let installed = client
-        .install(std::path::Path::new("/packages/rms_norm/triton"))
+        .install(std::path::Path::new("/packages/arrival"))
         .unwrap();
     assert_eq!(installed.revision, 4);
 }
@@ -283,7 +264,7 @@ fn an_install_another_server_refuses_names_the_upstream() {
             .unwrap();
     });
 
-    let refused = client.install(std::path::Path::new("/packages/rms_norm/triton"));
+    let refused = client.install(std::path::Path::new("/packages/arrival"));
     match refused {
         Err(Error::Refused { upstream, .. }) => assert_eq!(
             upstream.as_deref(),
@@ -294,41 +275,29 @@ fn an_install_another_server_refuses_names_the_upstream() {
 }
 
 #[test]
-fn prepare_reports_each_build_and_returns_the_selected_packages() {
+fn prepare_returns_the_selected_packages() {
     let mut client = server_on(|connection| {
-        let _ = connection.receive::<wire::Request>().unwrap();
-        let progress = |state: wire::BuildState, detail: &str| wire::ServerMessage {
-            message: Some(wire::server_message::Message::Progress(wire::Progress {
-                op: "rms_norm".into(),
-                backend: "triton".into(),
-                revision: 2,
-                target: arch().to_string(),
-                descriptor: "dtype_bf16".into(),
-                state: state as i32,
-                detail: detail.into(),
-                inputs: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
-            })),
+        let (request, _) = connection.receive::<wire::Request>().unwrap();
+        let Some(wire::request::Request::Prepare(prepare)) = request.request else {
+            panic!("a prepare");
         };
-        connection
-            .post(&progress(wire::BuildState::Queued, ""), &[])
-            .unwrap();
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(b"cubin").unwrap();
         connection
             .post(
                 &wire::ServerMessage {
                     message: Some(wire::server_message::Message::Prepared(
                         wire::PrepareResponse {
-                            packages: vec![wire::SlotPackage {
-                                op: "rms_norm".into(),
-                                key: None,
-                                package: Some(wire::PackageRevision {
-                                    backend: "triton".into(),
-                                    revision: 2,
-                                    arguments: "".into(),
-                                }),
-                                part: String::new(),
-                            }],
+                            packages: prepare
+                                .packages
+                                .into_iter()
+                                .map(|requested| wire::SlotPackage {
+                                    op: requested.op,
+                                    package: Some(wire::PackageRevision {
+                                        backend: "arrival".into(),
+                                        revision: 2,
+                                        arguments: "order = \"arrival\"".into(),
+                                    }),
+                                })
+                                .collect(),
                         },
                     )),
                 },
@@ -337,41 +306,22 @@ fn prepare_reports_each_build_and_returns_the_selected_packages() {
             .unwrap();
     });
 
-    let request = PrepareRequest {
-        targets: vec![arch()],
-        packages: vec![PackageRequest {
-            slot: ModuleSlot::all("rms_norm"),
-            selector: Selector::Latest {
-                backend: "triton".into(),
-                arguments: toml::Table::new(),
-            },
-        }],
-        descriptors: vec![Descriptors {
-            slot: proto::module::ModuleSlot::all("rms_norm"),
-            keys: vec!["dtype_bf16".into()],
-        }],
+    let request = PackageRequest {
+        op: PROGRAM.into(),
+        selector: Selector::Latest {
+            backend: "arrival".into(),
+            arguments: toml::Table::new(),
+        },
     };
-    let mut seen = Vec::new();
-    let prepared = client
-        .prepare(&request, &mut |progress| seen.push(progress))
-        .unwrap();
+    let prepared = client.prepare(&[request]).unwrap();
 
-    assert_eq!(seen.len(), 1);
-    assert_eq!(
-        seen[0].path,
-        ModulePath::new(
-            "rms_norm",
-            "triton",
-            2,
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            arch().as_str(),
-            "dtype_bf16"
-        )
-        .unwrap()
-    );
     assert_eq!(prepared.len(), 1);
-    assert_eq!(prepared[0].0, ModuleSlot::all("rms_norm"));
+    assert_eq!(prepared[0].0, PROGRAM);
     assert_eq!(prepared[0].1.revision, 2);
+    assert_eq!(
+        prepared[0].1.arguments.get("order"),
+        Some(&toml::Value::String("arrival".into()))
+    );
 }
 
 #[test]
@@ -379,20 +329,17 @@ fn a_module_comes_back_with_its_files_over_their_descriptors() {
     let mut client = server_on(|connection| {
         let _ = connection.receive::<wire::Request>().unwrap();
         let mut file = tempfile::tempfile().unwrap();
-        file.write_all(b"the cubin bytes").unwrap();
+        file.write_all(b"the wasm bytes").unwrap();
         connection
             .post(
                 &wire::ServerMessage {
                     message: Some(wire::server_message::Message::Resolved(
                         wire::ResolveResponse {
-                            form: wire::ModuleForm::Cubin as i32,
                             files: vec![wire::ModuleFile {
-                                name: "module.cubin".into(),
-                                size: "the cubin bytes".len() as u64,
-                                path: "/store/module.cubin".into(),
+                                name: "module.wasm".into(),
+                                size: "the wasm bytes".len() as u64,
+                                path: "/store/module.wasm".into(),
                             }],
-                            entries: std::collections::HashMap::new(),
-                            metadata: "metadata.json".into(),
                             interface_version: 1,
                             interface_oldest: 0,
                             commit: Some("4c36250e65".into()),
@@ -406,22 +353,26 @@ fn a_module_comes_back_with_its_files_over_their_descriptors() {
     });
 
     let module = client
-        .resolve("rms_norm", &revision(), &arch(), "dtype_bf16", &mut |_| {})
+        .resolve(
+            PROGRAM,
+            &revision(),
+            &Target::wasm(),
+            SINGLE_KEY,
+            &mut |_| {},
+        )
         .unwrap();
 
-    assert_eq!(module.form, ModuleForm::Cubin);
     assert_eq!(module.files.len(), 1);
-    assert_eq!(module.files[0].name, "module.cubin");
-    assert_eq!(module.files[0].size, "the cubin bytes".len() as u64);
-    assert_eq!(module.metadata.as_deref(), Some("metadata.json"));
-    assert!(module.entries.is_empty());
+    assert_eq!(module.files[0].name, "module.wasm");
+    assert_eq!(module.files[0].size, "the wasm bytes".len() as u64);
+    assert_eq!(module.interface, service::Versions::one(1));
     assert_eq!(module.origin.commit.as_deref(), Some("4c36250e65"));
     assert!(module.origin.clean);
     let mut bytes = Vec::new();
     let mut file = &module.files[0].file;
     file.seek(SeekFrom::Start(0)).unwrap();
     file.read_to_end(&mut bytes).unwrap();
-    assert_eq!(bytes, b"the cubin bytes");
+    assert_eq!(bytes, b"the wasm bytes");
 }
 
 #[test]
@@ -433,15 +384,14 @@ fn a_listing_names_the_packages_revisions_and_modules() {
                 &wire::ServerMessage {
                     message: Some(wire::server_message::Message::Listing(wire::ListResponse {
                         packages: vec![wire::PackageEntry {
-                            op: "rms_norm".into(),
-                            backend: "triton".into(),
+                            op: PROGRAM.into(),
+                            backend: "arrival".into(),
                             revision: 2,
                             commit: Some("4c36250e65".into()),
                             clean: false,
                             modules: vec![wire::ModuleEntry {
-                                target: arch().to_string(),
-                                descriptor: "dtype_bf16".into(),
-                                form: wire::ModuleForm::Cubin as i32,
+                                target: Target::wasm().to_string(),
+                                descriptor: SINGLE_KEY.into(),
                                 interface_version: 1,
                                 interface_oldest: 0,
                             }],
@@ -461,195 +411,8 @@ fn a_listing_names_the_packages_revisions_and_modules() {
     assert_eq!(origin.commit.as_deref(), Some("4c36250e65"));
     assert!(!origin.clean);
     assert_eq!(modules.len(), 1);
-    assert_eq!(modules[0].descriptor, "dtype_bf16");
-    assert_eq!(modules[0].form, ModuleForm::Cubin);
-}
-
-#[test]
-fn the_pinned_keys_of_revision_slots_travel_whole() {
-    let mut client = server_on(|connection| {
-        let (request, _) = connection.receive::<wire::Request>().unwrap();
-        let Some(wire::request::Request::Prepare(prepare)) = request.request else {
-            panic!("a prepare");
-        };
-        // The server echoes what it selected, pinned key and all.
-        connection
-            .post(
-                &wire::ServerMessage {
-                    message: Some(wire::server_message::Message::Prepared(
-                        wire::PrepareResponse {
-                            packages: prepare
-                                .packages
-                                .iter()
-                                .map(|revision| wire::SlotPackage {
-                                    op: revision.op.clone(),
-                                    key: revision.key.clone(),
-                                    package: Some(wire::PackageRevision {
-                                        backend: "triton".into(),
-                                        revision: 1,
-                                        arguments: String::new(),
-                                    }),
-                                    part: revision.part.clone(),
-                                })
-                                .collect(),
-                        },
-                    )),
-                },
-                &[],
-            )
-            .unwrap();
-    });
-
-    let keys = [
-        "phase_prefill",
-        "phase_decode",
-        "phase_text_encode",
-        "phase_denoise",
-    ];
-    let request = PrepareRequest {
-        targets: Vec::new(),
-        packages: keys
-            .iter()
-            .map(|key| PackageRequest {
-                slot: ModuleSlot::key("attention", *key),
-                selector: Selector::Latest {
-                    backend: "triton".into(),
-                    arguments: toml::Table::new(),
-                },
-            })
-            .collect(),
-        descriptors: vec![Descriptors {
-            slot: ModuleSlot::key("attention", "phase_prefill"),
-            keys: vec!["phase_prefill".into()],
-        }],
-    };
-    let prepared = client.prepare(&request, &mut |_| {}).unwrap();
-    assert_eq!(
-        prepared
-            .iter()
-            .map(|(slot, _)| slot.key.as_deref())
-            .collect::<Vec<_>>(),
-        keys.map(Some)
-    );
-}
-
-#[test]
-fn a_native_module_comes_back_with_its_entries_by_role() {
-    let mut client = server_on(|connection| {
-        let _ = connection.receive::<wire::Request>().unwrap();
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(b"the shared object").unwrap();
-        connection
-            .post(
-                &wire::ServerMessage {
-                    message: Some(wire::server_message::Message::Resolved(
-                        wire::ResolveResponse {
-                            form: wire::ModuleForm::Native as i32,
-                            files: vec![wire::ModuleFile {
-                                name: "module.so".into(),
-                                size: "the shared object".len() as u64,
-                                path: "/store/module.so".into(),
-                            }],
-                            entries: [
-                                ("launch".to_owned(), "uniserve_launch".to_owned()),
-                                ("restore".to_owned(), "uniserve_restore".to_owned()),
-                            ]
-                            .into_iter()
-                            .collect(),
-                            metadata: String::new(),
-                            interface_version: 1,
-                            interface_oldest: 0,
-                            commit: None,
-                            clean: false,
-                        },
-                    )),
-                },
-                &[OwnedFd::from(file)],
-            )
-            .unwrap();
-    });
-
-    let module = client
-        .resolve(
-            "expert_exchange",
-            &revision(),
-            &arch(),
-            "dtype_bf16",
-            &mut |_| {},
-        )
-        .unwrap();
-    assert_eq!(module.form, ModuleForm::Native);
-    assert_eq!(
-        module.entries.get("launch").map(String::as_str),
-        Some("uniserve_launch")
-    );
-    assert_eq!(module.entries.len(), 2);
-    assert!(module.metadata.is_none());
-}
-
-#[test]
-fn a_listing_names_a_policy_module_as_a_wasm_module() {
-    let mut client = server_on(|connection| {
-        let _ = connection.receive::<wire::Request>().unwrap();
-        connection
-            .post(
-                &wire::ServerMessage {
-                    message: Some(wire::server_message::Message::Listing(wire::ListResponse {
-                        packages: vec![wire::PackageEntry {
-                            op: "program".into(),
-                            backend: "fcfs".into(),
-                            revision: 1,
-                            commit: None,
-                            clean: false,
-                            modules: vec![wire::ModuleEntry {
-                                target: Target::wasm().to_string(),
-                                descriptor: "default".into(),
-                                form: wire::ModuleForm::Wasm as i32,
-                                interface_version: 1,
-                                interface_oldest: 0,
-                            }],
-                        }],
-                    })),
-                },
-                &[],
-            )
-            .unwrap();
-    });
-
-    let listing = client.list().unwrap();
-    assert_eq!(listing[0].modules[0].form, ModuleForm::Wasm);
-}
-
-#[test]
-fn a_listed_module_of_an_unknown_form_is_refused_rather_than_guessed() {
-    let mut client = server_on(|connection| {
-        let _ = connection.receive::<wire::Request>().unwrap();
-        connection
-            .post(
-                &wire::ServerMessage {
-                    message: Some(wire::server_message::Message::Listing(wire::ListResponse {
-                        packages: vec![wire::PackageEntry {
-                            op: "rms_norm".into(),
-                            backend: "triton".into(),
-                            revision: 1,
-                            commit: None,
-                            clean: false,
-                            modules: vec![wire::ModuleEntry {
-                                target: arch().to_string(),
-                                descriptor: "dtype_bf16".into(),
-                                form: 99,
-                                interface_version: 1,
-                                interface_oldest: 0,
-                            }],
-                        }],
-                    })),
-                },
-                &[],
-            )
-            .unwrap();
-    });
-
-    assert!(matches!(client.list(), Err(Error::Protocol(_))));
+    assert_eq!(modules[0].target, Target::wasm());
+    assert_eq!(modules[0].descriptor, SINGLE_KEY);
 }
 
 #[test]

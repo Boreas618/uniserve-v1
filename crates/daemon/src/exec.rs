@@ -449,7 +449,6 @@ pub(crate) async fn exec(
             .epochs()
             .serving()
             .map(|(_, record)| proto::module::ModuleSet {
-                kernels: record.kernels,
                 policy: record.policy,
                 programs: Default::default(),
                 processing: record.processing,
@@ -1066,7 +1065,6 @@ fn adopted_epoch(
     let modules = modules.unwrap_or_else(|| deployment.modules.clone());
     let record = crate::epoch::EpochRecord {
         config: deployment.engine.clone(),
-        kernels: modules.kernels,
         policy: modules.policy,
         processing: modules.processing,
         previous: None,

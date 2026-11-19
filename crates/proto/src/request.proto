@@ -413,10 +413,10 @@ message EngineCommand {
     // Replace the step values every scheduler reads from its next step on
     // (`proto::config::Tuning`); answered with no reports.
     Tune tune = 29;
-    // Measure what a generation update to the kernel packages `kernels`
-    // takes on every rank's device beside the serving graphs, and the KV
-    // units each rank's cache gives up when the device's room does not hold
-    // it; nothing is installed. Answered with `Rooms`.
+    // Measure what a generation update takes on every rank's device beside
+    // the serving graphs, and the KV units each rank's cache gives up when
+    // the device's room does not hold it; nothing is installed. Answered
+    // with `Rooms`.
     MeasureRoom measure_room = 31;
     // Read the spans every process of the engine keeps in its rings;
     // answered with `Spans`.
@@ -636,14 +636,13 @@ message Operated {
 }
 
 
-// The kernel packages of a generation update whose room is measured: each
-// package by its slot (the operator, the descriptor key a pin names, the
-// part of a candidate) and its fixed revision.
+// A generation update whose room is measured.
 message MeasureRoom {
+  reserved 2;
+  reserved "kernels";
   uint64 id = 1;
-  repeated RoomKernel kernels = 2;
   // The generation places the probes elsewhere, so every bucket is captured
-  // again whatever kernels it replaces.
+  // again.
   bool recapture = 3;
   // The options the generation's graphs are captured for; the serving
   // generation's when absent. Other options capture every bucket of the
@@ -666,14 +665,6 @@ message GraphOptions {
   optional string package = 8;
   // The digest of what that module is built from (`proto::config::Package`).
   string package_digest = 9;
-}
-
-message RoomKernel {
-  string op = 1;
-  optional string key = 2;
-  optional string part = 3;
-  string backend = 4;
-  uint32 revision = 5;
 }
 
 // What a generation update takes on each rank's device, the scheduler

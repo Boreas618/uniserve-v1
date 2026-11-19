@@ -80,7 +80,6 @@ pub(crate) fn fix(
                 crate::engine::control::fix_revision(
                     &mut client,
                     proto::module::PROGRAM,
-                    None,
                     &mut latest,
                 )
                 .with_context(|| format!("fixing `programs.{name}` ({source})"))?;

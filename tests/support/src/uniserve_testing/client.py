@@ -67,9 +67,8 @@ def layout(groups: list[Mapping[str, Any]]) -> dict[str, Any]:
 def dedicated_experts() -> dict[str, Any]:
     """The options of an expert epoch of two worker groups on a case's two
     GPUs: attention on the first and the routed experts on the second,
-    exchanging tokens through the package that fills the ``expert_exchange``
-    operator's keys, the Build Server's selection by manifest priority
-    (``docs/configuration.md``, the ``[kernels]`` table).
+    exchanging tokens through the kernel registered for the
+    ``expert_exchange`` operator's keys (``docs/expert_parallelism.md``).
     """  # noqa: D205
     groups = [
         {

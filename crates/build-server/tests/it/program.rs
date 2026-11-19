@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use build_server::Error;
-use build_server::manifest::{ModuleForm, SINGLE_KEY};
+use build_server::manifest::SINGLE_KEY;
 use build_server::server::BuildServer;
 use build_server::source::MODULE_WASM;
 use build_server::target::Target;
@@ -60,12 +60,6 @@ fn a_program_crate_is_installed_and_built_in_the_sdk() {
     let again = server.install_program("first", &routing_crate(0)).unwrap();
     assert_eq!(again, installed, "the same files are the same revision");
 
-    server
-        .prepare(
-            &support::latest(PROGRAM, "programs.first", &[SINGLE_KEY], Vec::new()),
-            &mut |_| {},
-        )
-        .expect("the server builds the program crate");
     let module = server
         .resolve(
             PROGRAM,
@@ -74,8 +68,7 @@ fn a_program_crate_is_installed_and_built_in_the_sdk() {
             SINGLE_KEY,
             &mut |_| {},
         )
-        .unwrap();
-    assert_eq!(module.form, ModuleForm::Wasm);
+        .expect("the server builds the program crate");
     let bytes = support::file_of(&module, MODULE_WASM);
     assert_eq!(
         program::kind(&bytes).unwrap(),

@@ -4811,17 +4811,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "policy-backend"
-version = "2.0.0"
-dependencies = [
- "program",
- "program-testing",
- "scheduling",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "policy-chunk"
 version = "2.0.0"
 dependencies = [
@@ -5205,7 +5194,6 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
- "serde_with",
  "service",
  "sha2",
  "storage",

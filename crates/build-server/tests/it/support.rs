@@ -1,7 +1,6 @@
-//! What the tests share: the GPU targets fixtures are written for, a server
-//! configuration over fresh roots, vendor cubin packages, which build on any
-//! host because nothing compiles them, and a server serving on a socket of its
-//! own.
+//! What the tests share: a server configuration over fresh roots, a program
+//! package's workspace, a module published into a store as a build commits
+//! one, and a server serving on a socket of its own.
 
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::net::UnixStream;
@@ -10,44 +9,24 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use build_server::builder::Limits;
-use build_server::protocol::{
-    Client, Descriptors, Module, PackageRequest, PrepareRequest, Selector,
-};
+use build_server::inputs::Inputs;
+use build_server::manifest::SINGLE_KEY;
+use build_server::protocol::{Client, Module, PackageRequest, Selector};
 use build_server::server::{BuildServer, ServerConfig};
-use build_server::store::Root;
+use build_server::source::MODULE_WASM;
+use build_server::store::{ModulePath, Root, Store};
 use build_server::target::Target;
-use proto::module::{ModuleSlot, PackageRevision};
-
-/// The target a device of compute capability 10.0 is built for: the target
-/// the fixtures' kernel packages build for, and the one the test servers'
-/// host builds for.
-pub(crate) fn arch() -> Target {
-    Target::arch((10, 0)).unwrap()
-}
-
-/// The target of compute capability 9.0: one the test servers' host does not
-/// build for.
-pub(crate) fn other_arch() -> Target {
-    Target::arch((9, 0)).unwrap()
-}
-
-/// `manifest` with every `{arch}` replaced by [`arch`]'s name, so a fixture
-/// names the target its test host builds for without spelling a GPU
-/// architecture.
-pub(crate) fn for_arch(manifest: &str) -> String {
-    manifest.replace("{arch}", arch().as_str())
-}
+use proto::module::{PROGRAM, PackageRevision};
 
 /// The right to open Build Servers in this test process, held until the
 /// guard is dropped.
 ///
 /// An upstream server owns its package root through an `flock`, which belongs
-/// to the open file description, and opening a server spawns the program
-/// that describes the toolchains. A child process holds a duplicate of every
-/// descriptor of the process that spawned it until it runs its program, so a
-/// lock one test has just released can still be held, by a child another
-/// test's thread is spawning, at the moment the first test opens the same
-/// root again, and that open is refused. A test that opens a server holds
+/// to the open file description, and an installation spawns cargo. A child
+/// process holds a duplicate of every descriptor of the process that spawned
+/// it until it runs its program, so a lock one test has just released can
+/// still be held, by a child another test's thread is spawning, at the moment
+/// the first test opens the same root again, and that open is refused. A test that opens a server holds
 /// this for its whole run, so those tests run one at a time.
 pub(crate) fn exclusive() -> MutexGuard<'static, ()> {
     static SERVERS: Mutex<()> = Mutex::new(());
@@ -55,15 +34,14 @@ pub(crate) fn exclusive() -> MutexGuard<'static, ()> {
     SERVERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The repository this crate is part of: the source tree whose Build Server
-/// environment the test servers compile with.
+/// The repository this crate is part of: the source tree whose workspace holds
+/// the program SDK the test servers build program crates against.
 pub(crate) fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 /// The configuration of an upstream Build Server over fresh directories in
-/// `directory`, on a host that builds for [`arch`], with the repository's
-/// Build Server environment ([`repository`]).
+/// `directory`, with the repository as its source tree ([`repository`]).
 ///
 /// The package root and the writable store root are named as a store build
 /// names them (`build_server::build::PACKAGES` and `MODULES`), so the
@@ -78,7 +56,6 @@ pub(crate) fn config(directory: &Path) -> ServerConfig {
         upstream: None,
         read_only_stores: Vec::new(),
         limits: Limits::default(),
-        targets: vec![arch()],
         cache: directory.join("cache"),
         source: Some(repository()),
     }
@@ -95,70 +72,95 @@ pub(crate) fn write(root: &Path, files: &[(&str, &[u8])]) {
     }
 }
 
-/// The bytes of a vendor cubin as a package carries one: the ELF magic and
-/// the descriptor key, so the modules of two keys differ. The Build Server
-/// stores a cubin as it is, and nothing here loads one.
-pub(crate) fn cubin(key: &str) -> Vec<u8> {
-    [b"\x7fELF".as_slice(), key.as_bytes()].concat()
+/// The program package these tests install: its interface, its backend and
+/// the parameters its manifest states.
+pub(crate) const BACKEND: &str = "fixture";
+
+/// The source of the program package's crate: a function and the section a
+/// program module states its kind and interface version in
+/// (`scheduling::program::SECTION`), a scheduling program of version 1.
+pub(crate) const SOURCE: &[u8] = b"#[used]\n\
+    #[unsafe(link_section = \"uniserve.program\")]\n\
+    static PROGRAM_SECTION: [u8; 5] = [4, 1, 0, 0, 0];\n\n\
+    #[unsafe(no_mangle)]\npub extern \"C\" fn decide() -> i32 {\n    1\n}\n";
+
+/// Writes a Cargo workspace whose one member is a program package, with the
+/// repository's pinned toolchain, and returns the member's directory: what a
+/// package is installed from. Its lockfile is the one cargo writes for a
+/// workspace without dependencies.
+pub(crate) fn program_workspace(root: &Path) -> PathBuf {
+    write(
+        root,
+        &[
+            (
+                "Cargo.toml",
+                b"[workspace]\nmembers = [\"policy\"]\nresolver = \"3\"\n",
+            ),
+            (
+                "Cargo.lock",
+                b"# This file is automatically @generated by Cargo.\n\
+                  # It is not intended for manual editing.\n\
+                  version = 4\n\n\
+                  [[package]]\n\
+                  name = \"fixture-policy\"\n\
+                  version = \"0.1.0\"\n",
+            ),
+            (
+                "policy/Cargo.toml",
+                b"[package]\nname = \"fixture-policy\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+                  publish = false\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+            ),
+            ("policy/src/lib.rs", SOURCE),
+            (
+                "rust-toolchain.toml",
+                &std::fs::read(repository().join("rust-toolchain.toml")).unwrap(),
+            ),
+            (
+                "policy/package.toml",
+                // The crate's files are the ones cargo packages, so the
+                // manifest lists none.
+                b"op = \"program\"\nbackend = \"fixture\"\n\n\
+                  [parameters]\ntile = 1024\nepsilon = 1e-6\n",
+            ),
+        ],
+    );
+    root.join("policy")
 }
 
-/// The manifest of a vendor cubin package of `op` and `backend`: one cubin and
-/// one launch metadata file per descriptor, which nothing compiles, so any
-/// host builds it (design section 5.3). `dimensions` is the inline table of
-/// its one descriptor shape, such as `{ dtype = ["bf16"] }`.
-pub(crate) fn vendor_manifest(
-    op: &str,
-    backend: &str,
-    priority: u32,
-    dimensions: &str,
-    architecture: &Target,
-) -> String {
-    // `{descriptor}` is the manifest's own placeholder for a module's key,
-    // which every build replaces; the other names are this fixture's.
-    r#"
-op = "{op}"
-backend = "{backend}"
-interface_version = 1
-priority = {priority}
-
-[module]
-metadata = "metadata_{descriptor}.json"
-
-[source]
-kind = "cubin"
-cubin = "artifact/module_{descriptor}.cubin"
-metadata = "artifact/metadata_{descriptor}.json"
-
-[kernel]
-requires = ["{architecture}"]
-descriptors = [{ dimensions = {dimensions} }]
-"#
-    .replace("{op}", op)
-    .replace("{backend}", backend)
-    .replace("{priority}", &priority.to_string())
-    .replace("{architecture}", architecture.as_str())
-    .replace("{dimensions}", dimensions)
+/// The directory of the installed revision `revision` of the [`BACKEND`]
+/// program under `package_root`.
+pub(crate) fn revision_directory(package_root: &Path, revision: u32) -> PathBuf {
+    package_root.join(format!("{PROGRAM}/{BACKEND}/{revision}"))
 }
 
-/// The launch metadata a vendor package carries beside each cubin: the kernel
-/// symbol the main process launches.
-pub(crate) const METADATA: &[u8] = br#"{"name": "uniserve_vendor_kernel"}"#;
-
-/// Writes the vendor cubin package `manifest` into `directory`, carrying the
-/// cubin and the launch metadata of each of `keys`, and returns the directory.
-pub(crate) fn vendor_package(directory: &Path, manifest: &str, keys: &[&str]) -> PathBuf {
-    write(directory, &[("package.toml", manifest.as_bytes())]);
-    for key in keys {
-        let cubin = cubin(key);
-        write(
-            directory,
-            &[
-                (&format!("artifact/module_{key}.cubin"), &cubin),
-                (&format!("artifact/metadata_{key}.json"), METADATA),
-            ],
-        );
-    }
-    directory.to_path_buf()
+/// Publishes `bytes` as the module of the installed revision `revision` of the
+/// [`BACKEND`] program into the writable store root of `config`, as a build of
+/// that revision commits it, and returns the module's path.
+pub(crate) fn publish(config: &ServerConfig, revision: u32, bytes: &[u8]) -> ModulePath {
+    let inputs = Inputs::read(&revision_directory(&config.package_root, revision))
+        .unwrap()
+        .digest();
+    let path = ModulePath::new(
+        PROGRAM,
+        BACKEND,
+        revision,
+        inputs,
+        Target::wasm().as_str(),
+        SINGLE_KEY,
+    )
+    .unwrap();
+    let built = tempfile::tempdir().unwrap();
+    write(built.path(), &[(MODULE_WASM, bytes)]);
+    Store::open(config.store_roots.clone())
+        .unwrap()
+        .publish(
+            &path,
+            built.path(),
+            &[MODULE_WASM.to_owned()],
+            service::Versions::one(1),
+        )
+        .unwrap();
+    path
 }
 
 /// The bytes of a resolved module's file `name`, read through the descriptor
@@ -177,27 +179,15 @@ pub(crate) fn file_of(module: &Module, name: &str) -> Vec<u8> {
     bytes
 }
 
-/// A `prepare` of `keys` from the latest revision of `op`'s `backend`, for
-/// `targets`.
-pub(crate) fn latest(
-    op: &str,
-    backend: &str,
-    keys: &[&str],
-    targets: Vec<Target>,
-) -> PrepareRequest {
-    PrepareRequest {
-        targets,
-        packages: vec![PackageRequest {
-            slot: ModuleSlot::all(op),
-            selector: Selector::Latest {
-                backend: backend.to_owned(),
-                arguments: toml::Table::new(),
-            },
-        }],
-        descriptors: vec![Descriptors {
-            slot: ModuleSlot::all(op),
-            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
-        }],
+/// A `prepare` request for the latest revision of `op`'s `backend`, with no
+/// arguments.
+pub(crate) fn latest(op: &str, backend: &str) -> PackageRequest {
+    PackageRequest {
+        op: op.to_owned(),
+        selector: Selector::Latest {
+            backend: backend.to_owned(),
+            arguments: toml::Table::new(),
+        },
     }
 }
 

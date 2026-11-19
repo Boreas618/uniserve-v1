@@ -13,11 +13,10 @@
 //! - an epoch (engines of another build than the daemon's image, the processing program, the
 //!   build configuration, the checkpoint) or a replaced Storage Server: an update in its epoch form, target engines
 //!   started beside the serving ones;
-//! - kernel or program modules: an update in its generation form, inside the serving engines,
-//!   once the target's module set is fixed at the Build Servers, so a kernel or program revision
-//!   installed since the serving epoch's apply is a change too; kernels are compared by the
-//!   package they select for every key, so a `[kernels]` table that pins what the serving
-//!   epoch's kernels select is no change of modules;
+//! - the root package's module, the policy, the graphs' options or the kernel probes'
+//!   placement: an update in its generation form, inside the serving engines, once the target's
+//!   module set is fixed at the Build Servers, so a policy revision installed since the serving
+//!   epoch's apply is a change too;
 //! - step options: in place, at the engines' next step.
 //!
 //! `Leader::apply` decides in that order and starts the update, which commits by itself once
@@ -64,18 +63,13 @@ const DAEMON_STEPS: [&str; 7] = [
     "profiling_config.span_window",
 ];
 
-/// The `[kernels]` table, whose change is the module set it fixes: an apply compares that set's
-/// selection with the serving epoch's ([`Leader::kernels_alike`]), so the table's change is no
-/// generation of its own.
-const KERNEL_PINS: &str = "kernels";
-
-/// Whether `changes` change an option a kernel generation takes other than the `[kernels]`
-/// table: the graphs' options, the probed modules and the like, each a generation whatever
-/// modules the change fixes.
+/// Whether `changes` change an option a generation takes: the root package's module, the
+/// graphs' options, the probed modules and the like, each a generation whatever modules the
+/// change fixes.
 fn takes_generation(changes: &[proto::reload::Change]) -> bool {
     changes
         .iter()
-        .any(|change| change.effect == Effect::Generation && change.path != KERNEL_PINS)
+        .any(|change| change.effect == Effect::Generation)
 }
 
 /// Whether `target`'s graphs are captured otherwise than `serving`'s: it places the kernel probes
@@ -333,8 +327,8 @@ impl Leader {
         }
         let current = service::lock(&replicas[0].config).clone();
         // The one selection of an apply: every interface's revision is fixed at the Build
-        // Servers before anything is compared, so a kernel or program revision installed since
-        // the serving epoch was applied is a change. A processing revision either configuration
+        // Servers before anything is compared, so a program revision installed since the serving
+        // epoch was applied is a change. A processing revision either configuration
         // leaves unset is the serving epoch's (`Epochs::kept`): one installed since runs only
         // once a configuration names it, and stating the serving one changes nothing. The
         // daemon's own options change first, by an exec whose next image applies the change
@@ -353,10 +347,8 @@ impl Leader {
             return self.apply_in_place(target, stated, revision).await;
         };
         // A generation is decided by what the serving engines would execute: the fixed set's
-        // policy and the kernels it selects for every key, against the serving epoch's, the
-        // graphs' capture, and the other options a generation takes. A `[kernels]` table that
-        // pins the packages the serving kernels select changes none of these and asks the
-        // engines for nothing.
+        // policy against the serving epoch's, the graphs' capture, and the other options a
+        // generation takes.
         // Engines of another build than this daemon's image are an epoch: the daemon starts
         // the target's engines from its own image, beside the serving ones, which run the build
         // of the image that started them (the slow path).
@@ -368,13 +360,10 @@ impl Leader {
         } else if takes_generation(&epochs.changes(Some(&current), &target))
             || record.policy != next.modules.policy
             || graphs_move(&record.config, &next.engine)
-            || !self
-                .kernels_alike(&record.kernels, &next.modules.kernels)
-                .await?
         {
             Effect::Generation
         } else {
-            return Box::pin(self.record_pins(target, &current, stated, revision)).await;
+            return Box::pin(self.apply_in_place(target, stated, revision)).await;
         };
         if !force && let Some(mark) = self.updates.unavailable(&next) {
             return Err(UpdateError::Refused(format!(
@@ -397,42 +386,22 @@ impl Leader {
         }
     }
 
-    /// What a generation update to `target`'s kernels would take on every serving engine's
-    /// devices beside the graphs they serve: the kernel packages `target` names fixed at this
-    /// node's Build Server as an apply fixes them (`with_store_modules` of the target as the
-    /// deployment runs it, `Epochs::kept`, nothing built), and each replica's engine measuring
-    /// the graphs the packages that differ from the serving epoch's would capture again
-    /// (`MeasureRoom`). Empty when the kernels select for every key what the serving epoch's
-    /// select ([`Self::kernels_alike`]), or no engine serves.
+    /// What a generation update to `target` would take on every serving engine's devices beside
+    /// the graphs they serve: each replica's engine measuring the graphs `target` would capture
+    /// again (`MeasureRoom`), every bucket for probes placed elsewhere and every bucket of the
+    /// shapes other graph options give the runners. Empty when `target` captures no graph
+    /// again, or no engine serves.
     ///
     /// # Errors
     ///
-    /// The Build Server's refusal of `target`'s pins, or an engine's failure to measure.
+    /// An engine's failure to measure.
     pub(crate) async fn rooms(
         &self,
         target: &Config,
     ) -> Result<Vec<proto::request::wire::DeviceRoom>, UpdateError> {
-        let Some((_, record)) = self.updates.epochs().serving() else {
+        if self.updates.epochs().serving().is_none() || self.replicas()[0].control.get().is_none() {
             return Ok(Vec::new());
-        };
-        let Some(control) = self.replicas()[0].control.get().cloned() else {
-            return Ok(Vec::new());
-        };
-        let local = crate::engine::control::BuildServer {
-            host: control.host().to_owned(),
-            socket: control.build_server().to_owned(),
-            targets: Vec::new(),
-        };
-        let named = crate::epoch::modules_of(&self.updates.epochs().kept(target));
-        let serving = record.kernels.clone();
-        let (fixed, alike) = tokio::task::spawn_blocking(move || {
-            let fixed = crate::engine::control::with_store_modules(&local, &named)?;
-            let alike = crate::engine::control::kernels_alike(&local, &serving, &fixed.kernels)?;
-            anyhow::Ok((fixed, alike))
-        })
-        .await
-        .map_err(|error| UpdateError::Failed(anyhow::anyhow!("fixing the kernels: {error}")))?
-        .map_err(|error| UpdateError::Refused(format!("fixing the kernels: {error:#}")))?;
+        }
         // A generation that places the probes elsewhere captures every bucket again, and one of
         // other graph options every bucket of the shapes they give the runners.
         let probes = |engine: &EngineConfig| {
@@ -450,7 +419,7 @@ impl Leader {
             }
             _ => (false, None),
         };
-        if alike && !recapture && graphs.is_none() {
+        if !recapture && graphs.is_none() {
             return Ok(Vec::new());
         }
         let mut rooms = Vec::new();
@@ -459,7 +428,7 @@ impl Leader {
                 continue;
             };
             let measured = client
-                .measure_room(&fixed.kernels, recapture, graphs.as_ref())
+                .measure_room(recapture, graphs.as_ref())
                 .await
                 .map_err(|error| {
                     UpdateError::Failed(anyhow::anyhow!("measuring the generation's room: {error}"))
@@ -470,8 +439,8 @@ impl Leader {
     }
 
     /// Whether `target`, the current configuration again, selects other module revisions than
-    /// the serving epoch runs: a kernel `latest`, or an installed kernel or program package, the
-    /// Build Servers resolve to a revision installed since the serving epoch's apply. Such a
+    /// the serving epoch runs: an installed program package the Build Servers resolve to a
+    /// revision installed since the serving epoch's apply. Such a
     /// target is a change though no option changed (`specs/configuration.md` §8), and so is a
     /// serving epoch whose engines run another build than this daemon's image ([`proto::BUILD`]),
     /// as after the daemon moved to a new image: the target's engines run this one. A processing
@@ -492,10 +461,7 @@ impl Leader {
         };
         Ok(record.config.executable != proto::BUILD
             || record.policy != modules.policy
-            || record.processing != modules.processing
-            || !self
-                .kernels_alike(&record.kernels, &modules.kernels)
-                .await?)
+            || record.processing != modules.processing)
     }
 
     /// The per-replica path of a change that starts no update: the daemon's own options (a
@@ -532,9 +498,8 @@ impl Leader {
     }
 
     /// Fixes the module set `target` runs: every interface's revision, as
-    /// the deployment's Build Server on this node selects it with `cover`, with every module built
-    /// on every host `target`'s processes run on before anything starts from
-    /// it. An engine or processing revision `target` leaves unset is the serving epoch's
+    /// the deployment's Build Server on this node holds it, prepared on every host `target`'s
+    /// processes run on before anything starts from it. An engine or processing revision `target` leaves unset is the serving epoch's
     /// ([`crate::epoch::Epochs::kept`]), which the Build Server checks is installed.
     async fn fix_modules(
         &self,
@@ -558,75 +523,12 @@ impl Leader {
         let local = crate::engine::control::BuildServer {
             host: control.host().to_owned(),
             socket: control.build_server().to_owned(),
-            targets: Vec::new(),
         };
         crate::leader::fix_modules(local, Some(control), hosts, named).await
     }
 
-    /// Whether `kernels`, a fixed module set's, select for every descriptor key the package
-    /// `serving`, the serving epoch's, select ([`crate::engine::control::kernels_alike`]), as
-    /// the deployment's Build Server on this node answers for the keys either set pins.
-    ///
-    /// # Errors
-    ///
-    /// `UpdateError::NoEngine` for a daemon that starts no engine, and `UpdateError::Refused`
-    /// when the Build Server cannot answer for a set's candidates and pins.
-    async fn kernels_alike(
-        &self,
-        serving: &BTreeMap<crate::epoch::KernelKey, proto::module::PackageRevision>,
-        kernels: &BTreeMap<crate::epoch::KernelKey, proto::module::PackageRevision>,
-    ) -> Result<bool, UpdateError> {
-        if serving == kernels {
-            return Ok(true);
-        }
-        let replicas = self.replicas();
-        let control = replicas[0].control.get().ok_or(UpdateError::NoEngine)?;
-        let local = crate::engine::control::BuildServer {
-            host: control.host().to_owned(),
-            socket: control.build_server().to_owned(),
-            targets: Vec::new(),
-        };
-        let (serving, kernels) = (serving.clone(), kernels.clone());
-        tokio::task::spawn_blocking(move || {
-            crate::engine::control::kernels_alike(&local, &serving, &kernels)
-        })
-        .await
-        .map_err(|error| UpdateError::Failed(anyhow::anyhow!("comparing the kernels: {error}")))?
-        .map_err(|error| {
-            UpdateError::Refused(format!(
-                "comparing the kernels with the serving epoch's: {error:#}"
-            ))
-        })
-    }
-
-    /// The per-replica path of a change whose module set selects what the serving epoch runs
-    /// and that takes no generation otherwise: the replicas take its other options in place
-    /// ([`Self::apply_in_place`]) and then serve `target` as it states its `[kernels]` table,
-    /// which an engine selects alike, so no engine is asked anything for the table. What a
-    /// relaunch, a standby and a successor start from stays the serving epoch's module set.
-    async fn record_pins(
-        &self,
-        target: Config,
-        current: &Config,
-        stated: Stated,
-        revision: u64,
-    ) -> Result<Applied, UpdateError> {
-        if target.kernels == current.kernels {
-            return self.apply_in_place(target, stated, revision).await;
-        }
-        let mut other = target.clone();
-        other.kernels.clone_from(&current.kernels);
-        let applied = Box::pin(self.apply_in_place(other, stated, revision)).await?;
-        if matches!(applied, Applied::Unchanged | Applied::InPlace) {
-            for replica in self.replicas() {
-                *service::lock(&replica.config) = target.clone();
-            }
-        }
-        Ok(applied)
-    }
-
     /// Starts an update in its generation form: the serving engines prepare
-    /// `next`'s kernel and policy modules and switch to them.
+    /// `next`'s policy, root package's module and graphs, and switch to them.
     async fn generation_update(
         &self,
         number: u64,
@@ -900,7 +802,6 @@ impl Leader {
             .expect("a recorded epoch's record is never removed");
         let mut record = serving_record;
         record.config = next.engine.clone();
-        record.kernels = next.modules.kernels.clone();
         record.policy = next.modules.policy.clone();
         record.processing = next.modules.processing.clone();
         record.previous = None;
@@ -1495,17 +1396,14 @@ mod tests {
         }));
     }
 
-    /// One installed package revision: its operator, backend and revision.
+    /// One installed package revision: its interface, backend and revision.
     type Installed = (String, String, u32);
 
-    /// The deployment's Build Server on the leader's node, which an apply selects the target's
-    /// module revisions at (`cover`) and has build them (`prepare`), played by the test: it holds
-    /// the package revisions a test installs, answers `cover` as the Build Server selects (each
-    /// backend at the revision the request fixes, else at the one its pins state, else at its
-    /// latest, refusing one it does not hold; a pinned key covered by its pin and every other key
-    /// by the first candidate, every package covering every key), `list` with what it holds, and
-    /// `prepare` with the revisions it was asked for, as a store that holds every module does. It
-    /// counts the `prepare`s it answered: an apply fixes its module set by one.
+    /// The deployment's Build Server on the leader's node, which an apply fixes the target's
+    /// module revisions at (`list`) and prepares them at (`prepare`), played by the test: it holds
+    /// the package revisions a test installs, answers `list` with what it holds and `prepare`
+    /// with the revisions it was asked for. It counts the `prepare`s it answered: an apply fixes
+    /// its module set by one.
     struct BuildServer {
         socket: std::path::PathBuf,
         installed: Arc<std::sync::Mutex<Vec<Installed>>>,
@@ -1560,7 +1458,17 @@ mod tests {
         };
         while let Ok(request) = connection.recv_next::<wire::Request>() {
             let message = match request.request {
-                Some(Request::Cover(cover)) => cover_of(&service::lock(installed), &cover),
+                Some(Request::List(_)) => Message::Listing(wire::ListResponse {
+                    packages: service::lock(installed)
+                        .iter()
+                        .map(|(op, backend, revision)| wire::PackageEntry {
+                            op: op.clone(),
+                            backend: backend.clone(),
+                            revision: *revision,
+                            ..wire::PackageEntry::default()
+                        })
+                        .collect(),
+                }),
                 Some(Request::Prepare(prepare)) => {
                     *service::lock(prepared) += 1;
                     let mut packages = Vec::new();
@@ -1572,15 +1480,13 @@ mod tests {
                         };
                         packages.push(wire::SlotPackage {
                             op: requested.op,
-                            key: requested.key,
                             package: Some(package),
-                            part: requested.part,
                         });
                     }
                     Message::Prepared(wire::PrepareResponse { packages })
                 }
                 _ => Message::Refused(wire::Refusal {
-                    reason: "the test's Build Server answers cover and prepare".to_owned(),
+                    reason: "the test's Build Server answers list and prepare".to_owned(),
                     upstream: String::new(),
                 }),
             };
@@ -1591,94 +1497,6 @@ mod tests {
                 return;
             }
         }
-    }
-
-    /// The candidates of `cover`'s operator among `installed`, and the package of each key it
-    /// asks: each backend the request fixes at its fixed revision, and with nothing fixed each
-    /// installed backend at the revision a pin states of it, or at its latest; a stated revision
-    /// that is not installed is refused. A pinned key is covered by its pin, and every other key
-    /// by the first candidate.
-    fn cover_of(
-        installed: &[Installed],
-        cover: &build_server::protocol::wire::Cover,
-    ) -> build_server::protocol::wire::server_message::Message {
-        use build_server::protocol::wire::{self, server_message::Message};
-
-        let mut backends: Vec<&str> = installed
-            .iter()
-            .filter(|(op, _, _)| *op == cover.op)
-            .map(|(_, backend, _)| backend.as_str())
-            .collect();
-        backends.sort_unstable();
-        backends.dedup();
-        let mut candidates = Vec::new();
-        for backend in backends {
-            let revisions: Vec<u32> = installed
-                .iter()
-                .filter(|(op, held, _)| *op == cover.op && held == backend)
-                .map(|(_, _, revision)| *revision)
-                .collect();
-            let fixed = cover.fixed.iter().find(|fixed| fixed.backend == backend);
-            if fixed.is_none() && !cover.fixed.is_empty() {
-                continue;
-            }
-            let stated = fixed.map(|fixed| fixed.revision).or_else(|| {
-                cover
-                    .pins
-                    .iter()
-                    .find(|pin| pin.backend == backend && pin.revision != 0)
-                    .map(|pin| pin.revision)
-            });
-            let revision = match stated {
-                Some(stated) if revisions.contains(&stated) => stated,
-                Some(stated) => {
-                    return Message::Refused(wire::Refusal {
-                        reason: format!(
-                            "no {} package {backend} revision {stated} is installed",
-                            cover.op
-                        ),
-                        upstream: String::new(),
-                    });
-                }
-                None => revisions.into_iter().max().unwrap_or_default(),
-            };
-            candidates.push(wire::Package {
-                op: cover.op.clone(),
-                backend: backend.to_owned(),
-                revision,
-            });
-        }
-        let mut covered: Vec<wire::PackageKeys> = Vec::new();
-        for key in &cover.keys {
-            let pinned = cover.pins.iter().find(|pin| pin.key == *key);
-            let package = pinned
-                .and_then(|pin| candidates.iter().find(|held| held.backend == pin.backend))
-                .or_else(|| candidates.first());
-            let Some(package) = package else {
-                continue;
-            };
-            match covered
-                .iter_mut()
-                .find(|entry| entry.package.as_ref() == Some(package))
-            {
-                Some(entry) => entry.keys.push(key.clone()),
-                None => covered.push(wire::PackageKeys {
-                    package: Some(package.clone()),
-                    keys: vec![key.clone()],
-                }),
-            }
-        }
-        let uncovered = cover
-            .keys
-            .iter()
-            .filter(|key| !covered.iter().any(|entry| entry.keys.contains(key)))
-            .cloned()
-            .collect();
-        Message::Coverage(wire::Coverage {
-            covered,
-            uncovered,
-            candidates,
-        })
     }
 
     /// A leader that serves epoch 1 of the test engine's configuration, whose module set its
@@ -1717,7 +1535,6 @@ mod tests {
         let local = crate::engine::control::BuildServer {
             host: config.leader_host(),
             socket: build_server.socket.clone(),
-            targets: Vec::new(),
         };
         let named = crate::epoch::modules_of(&config);
         let started = tokio::task::spawn_blocking(move || {
@@ -1734,7 +1551,6 @@ mod tests {
             1,
             crate::epoch::EpochRecord {
                 config: config.engine_config().unwrap(),
-                kernels: started.kernels,
                 policy: started.policy,
                 processing: started.processing,
                 previous: None,
@@ -1848,67 +1664,5 @@ mod tests {
             !matches!(applied, Ok(Applied::Unchanged | Applied::InPlace)),
             "engines of another build are an epoch: {applied:?}"
         );
-    }
-
-    /// The descriptor key of `rms_norm` the tests pin.
-    const PINNED_KEY: &str = "dtype_bf16_columns_2048_tile_2048_pdl_false";
-
-    /// A leader that serves epoch 1 as [`serving_with_later_revisions_installed`] does, whose
-    /// start also selected `rms_norm`'s one installed package, `triton` at revision 1, and whose
-    /// Build Server holds `triton` at revision 2 of it since.
-    async fn serving_with_a_later_kernel_installed(
-        directory: &std::path::Path,
-    ) -> (Leader, BuildServer) {
-        let build_server = BuildServer::serve(directory);
-        build_server.install("rms_norm", "triton", 1);
-        let leader = serving_at(directory, &build_server).await;
-        build_server.install("rms_norm", "triton", 2);
-        (leader, build_server)
-    }
-
-    /// `leader`'s current configuration, pinning `rms_norm`'s [`PINNED_KEY`] to `pin`.
-    fn pinning(leader: &Leader, pin: &str) -> Config {
-        changed(leader, |config| {
-            config.kernels.insert(
-                "rms_norm".to_owned(),
-                [(PINNED_KEY.to_owned(), pin.parse().unwrap())].into(),
-            );
-        })
-    }
-
-    /// A `[kernels]` table that comes to pin the package the serving kernels select for its key
-    /// asks no generation of the engines, though a later revision of the package was installed
-    /// since: the change converges with the table recorded and no update started, and the
-    /// package again selects nothing new.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn pins_of_the_serving_kernels_are_no_generation() {
-        let directory = tempfile::tempdir().unwrap();
-        let (leader, _build_server) = serving_with_a_later_kernel_installed(directory.path()).await;
-        let pinned = pinning(&leader, "triton@1");
-
-        let applied = apply(&leader, pinned.clone()).await.unwrap();
-        assert_eq!(applied, Applied::Unchanged);
-        assert!(leader.updates.in_flight().is_none(), "no update started");
-        assert_eq!(*service::lock(&leader.replicas()[0].config), pinned);
-        let reselects = leader.reselects(&pinned, BTreeMap::new()).await.unwrap();
-        assert!(!reselects, "the package again selects the serving kernels");
-    }
-
-    /// A pin of another revision than the serving kernels select moves the serving engines: the
-    /// apply takes it in no in-place form and leaves the table unrecorded until an update
-    /// converges it. (The test's engine serves no launch a daemon started, so no update of it
-    /// begins here.)
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_pin_of_another_revision_moves_the_engines() {
-        let directory = tempfile::tempdir().unwrap();
-        let (leader, _build_server) = serving_with_a_later_kernel_installed(directory.path()).await;
-        let serving = changed(&leader, |_| {});
-
-        let applied = apply(&leader, pinning(&leader, "triton@2")).await;
-        assert!(
-            !matches!(applied, Ok(Applied::Unchanged | Applied::InPlace)),
-            "a pin of another revision is an update of the engines: {applied:?}"
-        );
-        assert_eq!(*service::lock(&leader.replicas()[0].config), serving);
     }
 }

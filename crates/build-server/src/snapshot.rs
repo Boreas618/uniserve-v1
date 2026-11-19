@@ -1,9 +1,8 @@
 //! The snapshot an installation takes of a package: the files a revision
 //! holds, and the digest that names them among a module's inputs.
 //!
-//! A package is its directory's files. A package cargo builds (a scheduling
-//! policy, the processing program, any program) is a crate of a workspace, and
-//! its revision is the **whole workspace**: `package.toml` at the revision's
+//! A package (a scheduling policy, the processing program, any program) is a
+//! crate of a workspace, and its revision is the **whole workspace**: `package.toml` at the revision's
 //! root and, under [`WORKSPACE`], every file cargo packages of every workspace
 //! member (`cargo package --list`, which honours each crate's `include` and
 //! `exclude` and the repository's ignore rules) with the workspace's manifest,
@@ -25,14 +24,13 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::inputs::{BYTECODE_CACHE, ORIGIN, RECORD};
 use crate::manifest::Manifest;
 use crate::source::Cache;
 use crate::toolchain::CARGO;
 use crate::{Error, Result};
 
-/// The directory of an installed cargo package's revision that holds the
-/// snapshot of its workspace.
+/// The directory of an installed package's revision that holds the snapshot of
+/// its workspace.
 pub const WORKSPACE: &str = "workspace";
 
 /// The files of a workspace root a snapshot holds, beside its members', when the workspace has
@@ -56,38 +54,28 @@ const VENDOR_CONFIG: &str = "config.toml";
 /// a module's directory) and where it is now.
 pub type Files = Vec<(String, PathBuf)>;
 
-/// What an installation of the package in `directory`, whose manifest is
-/// `manifest`, holds: each file as its name inside the installed revision and
-/// where it is now, in name order.
+/// What an installation of the package in `directory` holds: its manifest at
+/// the revision's root and the snapshot of its workspace ([`workspace_files`]),
+/// each file as its name inside the installed revision and where it is now.
 ///
 /// # Errors
 ///
-/// Fails when the directory cannot be read, or a cargo package's workspace
-/// cannot be listed by cargo.
-pub fn package_files(directory: &Path, manifest: &Manifest) -> Result<Files> {
-    let mut files = Vec::new();
-    if !manifest.source.kind.builds_with_cargo() {
-        tree_files(directory, Path::new(""), &mut files)?;
-        return Ok(files);
-    }
-
-    files.push((Manifest::FILE.to_owned(), directory.join(Manifest::FILE)));
+/// Fails when cargo cannot list the package's workspace.
+pub fn package_files(directory: &Path) -> Result<Files> {
+    let mut files = vec![(Manifest::FILE.to_owned(), directory.join(Manifest::FILE))];
     files.extend(workspace_files(directory)?);
     Ok(files)
 }
 
 /// The directory an installation of the package in `directory` takes its
-/// files from: the root of a cargo package's workspace, and the package's own
-/// directory otherwise. Its git state is the revision's [`crate::inputs::Origin`].
+/// files from: the root of its workspace. Its git state is the revision's
+/// [`crate::inputs::Origin`].
 ///
 /// # Errors
 ///
-/// Fails when cargo cannot report a cargo package's workspace.
-pub fn source_root(directory: &Path, manifest: &Manifest) -> Result<PathBuf> {
-    if manifest.source.kind.builds_with_cargo() {
-        return Ok(metadata(directory)?.workspace_root);
-    }
-    Ok(directory.to_path_buf())
+/// Fails when cargo cannot report the package's workspace.
+pub fn source_root(directory: &Path) -> Result<PathBuf> {
+    Ok(metadata(directory)?.workspace_root)
 }
 
 /// The snapshot of the workspace the crate in `directory` belongs to, each file
@@ -158,33 +146,6 @@ pub fn write_files(files: &[(String, PathBuf)], staged: &Path) -> Result<()> {
         }
         fs::copy(source, &destination)?;
         fs::File::open(&destination)?.sync_all()?;
-    }
-    Ok(())
-}
-
-/// Adds every file below `directory`, named by `prefix` and its path below the
-/// directory, depth first in name order. Python bytecode and a revision's own
-/// record are no inputs and are left out. A symbolic link counts as what it
-/// names, as an installation copies it.
-fn tree_files(directory: &Path, prefix: &Path, files: &mut Files) -> Result<()> {
-    let mut entries: Vec<_> = fs::read_dir(directory)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<io::Result<_>>()?;
-    entries.sort();
-
-    for name in entries {
-        if name == BYTECODE_CACHE
-            || (prefix.as_os_str().is_empty() && (name == RECORD || name == ORIGIN))
-        {
-            continue;
-        }
-        let path = directory.join(&name);
-        let relative = prefix.join(&name);
-        if fs::metadata(&path)?.is_dir() {
-            tree_files(&path, &relative, files)?;
-        } else {
-            files.push((relative.to_string_lossy().into_owned(), path));
-        }
     }
     Ok(())
 }
@@ -273,7 +234,7 @@ fn package_list(workspace_root: &Path, name: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The member of the installed cargo package's revision at `revision` that is
+/// The member of the installed package's revision at `revision` that is
 /// the package: the workspace crate whose `package.toml` is the revision's own,
 /// the file the installation copied from that crate.
 ///
@@ -429,9 +390,12 @@ mod tests {
         }
     }
 
-    fn digest(root: &Path) -> String {
-        let mut files = Vec::new();
-        tree_files(root, Path::new(""), &mut files).unwrap();
+    /// The digest of the files `names` under `root`, each named by its path.
+    fn digest(root: &Path, names: &[&str]) -> String {
+        let files: Files = names
+            .iter()
+            .map(|name| ((*name).to_owned(), root.join(name)))
+            .collect();
         files_digest(&files).unwrap()
     }
 
@@ -468,33 +432,24 @@ mod tests {
         );
     }
 
-    /// A changed byte, a renamed file and an added file each change a package's digest; bytecode
-    /// and the revision's records do not.
+    /// A changed byte and a renamed file each change a snapshot's digest, and the same files
+    /// under the same names always have the same one.
     #[test]
-    fn a_package_digest_follows_the_files_a_build_reads() {
+    fn a_snapshot_digest_follows_the_files_and_their_names() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         tree(
             root,
-            &[(Manifest::FILE, "op = 1\n"), ("src/kernel.py", "x = 1\n")],
+            &[(Manifest::FILE, "op = 1\n"), ("src/lib.rs", "x = 1\n")],
         );
-        let base = digest(root);
+        let base = digest(root, &[Manifest::FILE, "src/lib.rs"]);
+        assert_eq!(digest(root, &[Manifest::FILE, "src/lib.rs"]), base);
 
-        tree(
-            root,
-            &[
-                ("src/__pycache__/kernel.pyc", "bytecode"),
-                (RECORD, "record"),
-                (ORIGIN, "origin"),
-            ],
-        );
-        assert_eq!(digest(root), base);
-
-        tree(root, &[("src/kernel.py", "x = 2\n")]);
-        let edited = digest(root);
+        tree(root, &[("src/lib.rs", "x = 2\n")]);
+        let edited = digest(root, &[Manifest::FILE, "src/lib.rs"]);
         assert_ne!(edited, base);
 
-        fs::rename(root.join("src/kernel.py"), root.join("src/other.py")).unwrap();
-        assert_ne!(digest(root), edited);
+        fs::rename(root.join("src/lib.rs"), root.join("src/other.rs")).unwrap();
+        assert_ne!(digest(root, &[Manifest::FILE, "src/other.rs"]), edited);
     }
 }

@@ -112,8 +112,6 @@ fn answer(mut connection: Connection) {
             .into_iter()
             .map(|requested| wire::SlotPackage {
                 op: requested.op,
-                key: requested.key,
-                part: requested.part,
                 package: match requested.selector {
                     Some(wire::package_request::Selector::Package(revision)) => Some(revision),
                     _ => None,
