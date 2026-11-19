@@ -2704,8 +2704,7 @@ mod tests {
             .expect("the connection's task")
             .expect("an adopted connection ends quietly");
 
-        next
-            .write_all(b"data: b\n\n")
+        next.write_all(b"data: b\n\n")
             .expect("the adopted socket is still writable");
         drop(next);
 

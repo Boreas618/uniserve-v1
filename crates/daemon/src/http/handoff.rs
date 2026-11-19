@@ -513,7 +513,10 @@ mod tests {
         });
         tokio::task::yield_now().await;
         assert!(!handoff.admissions().open(), "the pause closed admissions");
-        assert!(!pausing.is_finished(), "the request in flight holds the pause");
+        assert!(
+            !pausing.is_finished(),
+            "the request in flight holds the pause"
+        );
 
         // The request is answered and the connection reaches its boundary with a request's
         // first bytes read ahead.

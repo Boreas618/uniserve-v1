@@ -13,7 +13,9 @@ use ::storage::protocol::{ErrorKind, Item, Priority, TaskStatus};
 use ::storage::{Access, Claimant, Client, Error, Role};
 use storage_server::Children;
 
-use crate::server::{GPU, Running, device, epoch_worker, head, helper, host, key, memfd, scope, tensor};
+use crate::server::{
+    GPU, Running, device, epoch_worker, head, helper, host, key, memfd, scope, tensor,
+};
 use crate::transfer::{Paths, calibration, end_of, span, tensor_region, transfer_pid};
 
 /// An exec under load: four workers of a claimed epoch hold read-only and exclusive tensors in

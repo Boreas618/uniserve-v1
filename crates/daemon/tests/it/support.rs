@@ -493,4 +493,3 @@ pub(crate) fn module_set() -> proto::module::ModuleSet {
         processing: None,
     }
 }
-

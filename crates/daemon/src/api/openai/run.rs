@@ -896,10 +896,7 @@ mod tests {
         assert!(failed.is_none());
         drop(resumed);
         assert_eq!(recorded_outcomes(&previous).await, Vec::<Value>::new());
-        assert_eq!(
-            recorded_outcomes(&next).await,
-            vec![Value::from("stop")]
-        );
+        assert_eq!(recorded_outcomes(&next).await, vec![Value::from("stop")]);
 
         let mut left = stream(&previous, engine_events([text_token(b'a')]));
         first_frames(&mut left).await;

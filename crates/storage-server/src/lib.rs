@@ -72,8 +72,8 @@ use ::storage::protocol::{
 };
 pub use child::{Children, Program};
 pub use error::Error;
-use kv_storage::{KvStorage, Task};
 pub use exec::{Frozen, Pending, Resumed};
+use kv_storage::{KvStorage, Task};
 pub use serve::{Control, Rendering, Storage, list};
 use service::Connection;
 use shoot::ShootDowns;

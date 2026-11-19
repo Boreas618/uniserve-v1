@@ -246,8 +246,9 @@ impl Listener {
             Some(path) if handoff.renamed => {
                 let listener = std::os::unix::net::UnixListener::from(socket);
                 listener.set_nonblocking(true)?;
-                let metadata = std::fs::symlink_metadata(&path)
-                    .map_err(|error| anyhow::anyhow!("reading the socket {}: {error}", path.display()))?;
+                let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+                    anyhow::anyhow!("reading the socket {}: {error}", path.display())
+                })?;
                 Ok(Self::Unix {
                     listener: UnixListener::from_std(listener)?,
                     owner: Some(Owner::Renamed {
@@ -418,7 +419,10 @@ mod tests {
         .unwrap();
         std::os::unix::net::UnixStream::connect(&path).unwrap();
         drop(next);
-        assert!(!path.exists(), "the next image's drop removes the file it serves at");
+        assert!(
+            !path.exists(),
+            "the next image's drop removes the file it serves at"
+        );
     }
 
     /// A handed-over Unix listener keeps its ownership in the next image: the

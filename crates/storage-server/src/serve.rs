@@ -21,10 +21,10 @@ use anyhow::Context;
 use service::host::{Bound, SocketLock};
 use service::{Endpoint, Endpoints, State};
 
+use crate::Server;
 use crate::child::{Children, Program};
 use crate::exec::Frozen;
 use crate::transfer::storage_name;
-use crate::Server;
 
 /// What the owner of a server's thread asks of its loop, and the descriptor that wakes it to
 /// read the ask: to stop, or to pass the server on across an exec.
@@ -208,7 +208,10 @@ impl Storage {
     /// Fails when the server's thread failed, or ended before it passed itself on.
     pub fn freeze(mut self, settings: Option<::storage::Settings>) -> anyhow::Result<Frozen> {
         self.control.ask_exec(settings);
-        let thread = self.thread.take().context("the storage server's thread ended")?;
+        let thread = self
+            .thread
+            .take()
+            .context("the storage server's thread ended")?;
         thread
             .join()
             .map_err(|_| anyhow::anyhow!("the storage server's thread panicked"))?

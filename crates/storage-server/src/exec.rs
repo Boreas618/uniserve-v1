@@ -282,7 +282,9 @@ impl Server {
             pending.agreed = true;
         }
         self.traced(|_| serde_json::json!({ "kind": "restart_agreed" }));
-        tracing::info!("the storage server passes itself on to the next image once nothing is in flight");
+        tracing::info!(
+            "the storage server passes itself on to the next image once nothing is in flight"
+        );
     }
 
     /// The protocol versions the clients' connections agreed on, except the server's children's,
@@ -343,9 +345,7 @@ impl Server {
     /// Fails when a descriptor cannot be duplicated or the state cannot be encoded; the
     /// server's state is gone either way.
     pub fn freeze(mut self, pending: Pending, lock: OwnedFd) -> io::Result<Frozen> {
-        self.traced(|_| {
-            serde_json::json!({ "kind": "handover", "successor": std::process::id() })
-        });
+        self.traced(|_| serde_json::json!({ "kind": "handover", "successor": std::process::id() }));
         // The next image starts a connector and a Transfer Server of its own; the channels of
         // these end with them.
         self.kv_storage.process.stop();
@@ -1121,11 +1121,17 @@ mod tests {
         assert_eq!(speaks(&[protocol], &[sessions], FORMATS.newest()), Ok(()));
 
         let reason = speaks(&[protocol, protocol + 1], &[sessions], FORMATS.newest()).unwrap_err();
-        assert!(reason.contains(&format!("protocol {}", protocol + 1)), "{reason}");
+        assert!(
+            reason.contains(&format!("protocol {}", protocol + 1)),
+            "{reason}"
+        );
         let older = runtime::VERSIONS.oldest() - 1;
         let reason = speaks(&[protocol], &[older], FORMATS.newest()).unwrap_err();
         assert!(reason.contains(&format!("version {older}")), "{reason}");
         let reason = speaks(&[protocol], &[sessions], FORMATS.newest() + 1).unwrap_err();
-        assert!(reason.contains(&format!("format {}", FORMATS.newest() + 1)), "{reason}");
+        assert!(
+            reason.contains(&format!("format {}", FORMATS.newest() + 1)),
+            "{reason}"
+        );
     }
 }
