@@ -6,7 +6,7 @@
 //! made into the package ([`native::enter`]), and a registration reaches the registrar the base
 //! installed while it runs the package's `register` ([`native::registering`]).
 
-use crate::mesh::DeviceMesh;
+use crate::mesh::Split;
 
 /// One argument of an operator call to a kernel of the base, decoded from its
 /// [`crate::abi::ArgEntry`].
@@ -41,15 +41,25 @@ pub trait Host: Send + 'static {
         Err(self.absent("checkpoint_file"))
     }
 
-    /// The tensor `name` of the checkpoint as it stores it, this rank's part under `mesh`.
+    /// The tensor `name` of the checkpoint as it stores it, or this rank's part of it: along
+    /// axis `axis`, the share `split` names (`crate::mesh::Split::range`), every other axis
+    /// whole.
     fn checkpoint_tensor(
         &mut self,
         checkpoint: u32,
         name: &str,
-        mesh: &DeviceMesh,
+        axis: u32,
+        split: Split,
     ) -> Result<u32, String> {
-        let _ = (checkpoint, name, mesh);
+        let _ = (checkpoint, name, axis, split);
         Err(self.absent("checkpoint_tensor"))
+    }
+
+    /// The experts the slots of the routed block `block` hold, in slot order; empty for the
+    /// checkpoint's order.
+    fn expert_order(&mut self, block: &str) -> Vec<u32> {
+        let _ = block;
+        Vec::new()
     }
 
     /// The parts of the checkpoint's tensors that `parts` names, concatenated along their

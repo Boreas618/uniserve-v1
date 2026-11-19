@@ -814,7 +814,8 @@ impl ModelRunner {
         let opened = nn::Checkpoint::open(self.checkpoint())?;
 
         // A model the deployment's module registers for the checkpoint's architecture covers the
-        // engine's own family of it.
+        // engine's own family of it, opened at the rank's place in the mesh.
+        let placement = self.mapping.text_placement(drafts)?;
         if let Some(package) = &self.engine_config().package {
             let module = crate::package::module(package)?;
             let architecture = crate::package::architecture(&opened)?;
@@ -823,7 +824,7 @@ impl ModelRunner {
                 return Ok(crate::package::load(
                     &module,
                     (&architecture, &self.family.request),
-                    &opened,
+                    (&opened, crate::package::mesh(&placement), experts),
                     &loader,
                     &crate::probes::module_functions(Some(package)),
                 )?);
@@ -832,7 +833,6 @@ impl ModelRunner {
 
         let checkpoint = family.open(&opened, &self.engine_config().model.quantization)?;
         let mut loader = nn::WeightLoader::new(&opened, weights, None);
-        let placement = self.mapping.text_placement(drafts)?;
         Ok(checkpoint.load(&opened, &mut loader, &placement, experts)?)
     }
 

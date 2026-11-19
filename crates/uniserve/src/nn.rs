@@ -8,7 +8,7 @@ use crate::Result;
 use crate::checkpoint::Weights;
 use crate::compute::collective;
 use crate::context::Context;
-use crate::mesh::Parallel;
+use crate::mesh::{Parallel, Split};
 use crate::ops::{
     AddRmsNorm, AddRmsNormArgs, Embedding as EmbeddingOp, EmbeddingArgs, Gemm, GemmArgs,
     IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, Linear as LinearOp, LinearArgs,
@@ -25,15 +25,41 @@ mod moe;
 pub use diffusion::*;
 pub use moe::*;
 
-/// A token embedding table.
+/// A token embedding table, whole or split by vocabulary rows over the tensor axis
+/// (Megatron's `VocabParallelEmbedding`): each rank holds its [`Split::range`] of the rows,
+/// embeds the ids its rows hold and zeros for the others, and the group sums the ranks' rows.
 pub struct Embedding {
     table: Tensor,
+    /// The vocabulary id of the table's first row on this rank.
+    first: usize,
+    /// Whether the rows are split over the tensor axis, so the ranks' embeddings are summed.
+    split: bool,
 }
 
 impl Embedding {
+    /// The whole table at `weights`.
     pub fn new(weights: Weights<'_>) -> Result<Self> {
         Ok(Self {
             table: weights.at("weight").tensor(Parallel::None)?,
+            first: 0,
+            split: false,
+        })
+    }
+
+    /// The table at `weights` of `vocabulary` rows, this rank's share of them under `split`.
+    pub fn vocab_parallel(weights: Weights<'_>, vocabulary: usize, split: Split) -> Result<Self> {
+        let rows = split.range(vocabulary);
+        let table = match split.parts {
+            1 => weights.at("weight").tensor(Parallel::None)?,
+            _ => weights
+                .at("weight")
+                .select(&[(0, std::slice::from_ref(&rows))])?,
+        };
+
+        Ok(Self {
+            table,
+            first: rows.start,
+            split: split.parts > 1,
         })
     }
 
@@ -42,16 +68,21 @@ impl Embedding {
         self.table.dtype()
     }
 
-    /// The rows of `ids`, `[tokens, hidden]` in the table's element type.
+    /// The rows of `ids`, `[tokens, hidden]` in the table's element type, summed over the
+    /// group when the table is split.
     pub fn forward(&self, ids: &Tensor) -> Result<Tensor> {
         let mut out = Tensor::temporary(&[ids.len(), self.table.width()], self.table.dtype());
 
         call::<EmbeddingOp>(EmbeddingArgs {
             ids,
             table: &self.table,
+            first: self.first,
             out: &mut out,
         })?;
 
+        if self.split {
+            collective::all_reduce(&mut out)?;
+        }
         Ok(out)
     }
 }
@@ -348,6 +379,30 @@ pub struct Heads {
     pub max_kv_len: usize,
 }
 
+impl Heads {
+    /// This rank's share of the heads under the tensor split `split`: each rank attends its
+    /// block of the query heads and of the key/value heads.
+    ///
+    /// # Errors
+    ///
+    /// A split that does not divide both head counts.
+    pub fn split(self, split: Split) -> Result<Self> {
+        let parts = split.parts.max(1) as usize;
+        if !self.heads.is_multiple_of(parts) || !self.kv_heads.is_multiple_of(parts) {
+            return Err(crate::Error::new(format!(
+                "a tensor split of {parts} does not divide {} query and {} key/value heads",
+                self.heads, self.kv_heads
+            )));
+        }
+
+        Ok(Self {
+            heads: self.heads / parts,
+            kv_heads: self.kv_heads / parts,
+            ..self
+        })
+    }
+}
+
 /// Causal self-attention whose keys and values are a request's appended context: separate
 /// query, key and value projections, each head's query and key normalized by RMS and rotated
 /// in one operator (Qwen3's attention).
@@ -482,17 +537,49 @@ impl Mlp {
     }
 }
 
-/// The language model head: the logits of hidden rows over the vocabulary, FP32.
+/// The language model head: the logits of hidden rows over the vocabulary, FP32. Split over the
+/// tensor axis, each rank projects onto its [`Split::range`] of the vocabulary rows, the group
+/// gathers the ranks' shards side by side, and the unpad reads them back in vocabulary order
+/// (vLLM's `ParallelLMHead` and its logits gather).
 pub struct Head {
     projection: Linear,
     vocabulary: usize,
+    /// The ranks the vocabulary rows are split over, one for a whole head.
+    ranks: usize,
 }
 
 impl Head {
+    /// The whole head at `weights`, of `vocabulary` rows.
     pub fn new(weights: Weights<'_>, vocabulary: usize) -> Result<Self> {
+        Self::vocab_parallel(weights, vocabulary, Split::WHOLE)
+    }
+
+    /// The head at `weights` of `vocabulary` rows, this rank's share of them under `split`. A
+    /// split head's shards are equal, as the gather lays them: a split whose last shard is
+    /// shorter is refused.
+    pub fn vocab_parallel(weights: Weights<'_>, vocabulary: usize, split: Split) -> Result<Self> {
+        let rows = split.range(vocabulary);
+        let ranks = split.parts as usize;
+        if ranks > 1 && rows.len() != vocabulary.div_ceil(ranks) {
+            return Err(crate::Error::new(format!(
+                "a head of {vocabulary} rows over {ranks} ranks leaves rank {} a shorter shard",
+                split.index
+            )));
+        }
+        let projection = match ranks {
+            1 => Linear::new(weights, Parallel::None)?,
+            _ => Linear::from_weight(
+                weights
+                    .at("weight")
+                    .select(&[(0, std::slice::from_ref(&rows))])?,
+                Parallel::None,
+            ),
+        };
+
         Ok(Self {
-            projection: Linear::new(weights, Parallel::None)?,
+            projection,
             vocabulary,
+            ranks,
         })
     }
 
@@ -508,11 +595,23 @@ impl Head {
 
         let projected = self.projection.forward(&gathered)?;
         drop(gathered);
+
+        // The group's shards of every row, side by side: rank `r`'s columns at `r · shard`.
+        let shards = match self.ranks {
+            1 => projected,
+            ranks => {
+                let width = self.projection.features();
+                let mut shards = Tensor::temporary(&[rows.len(), width * ranks], projected.dtype());
+                collective::all_gather(&projected, &mut shards)?;
+                shards
+            }
+        };
         let mut logits = Tensor::temporary(&[rows.len(), self.vocabulary], DType::F32);
 
         call::<VocabUnpad>(VocabUnpadArgs {
-            projected: &projected,
+            projected: &shards,
             vocabulary: self.vocabulary,
+            ranks: self.ranks,
             out: &mut logits,
         })?;
 

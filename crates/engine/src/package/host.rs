@@ -13,15 +13,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
-use nn::family::{StateField, StateRows};
+use nn::family::{ExpertOrder, ExpertShape, StateField, StateRows};
 use nn::functional::{self as f, Activation, StateAxes, WeightOrder};
 use nn::modules::{Precision, RotaryConfig, Spectrum};
 use nn::weights::{PartBlock, WeightLayout, WeightSource};
-use nn::{KvCache, RecurrentState, TokenBatch, WeightLoader};
+use nn::{ExpertExchange, KvCache, RecurrentState, TokenBatch, WeightLoader};
 use registry::{Argument, Handles, Host};
 use tensor::{DType, Device, Shape, Tensor};
 use uniserve::abi;
-use uniserve::mesh::DeviceMesh;
+use uniserve::mesh::{DeviceMesh, Split};
 
 /// The element type of a boundary code.
 pub(crate) fn dtype(code: u32) -> Result<DType, String> {
@@ -119,6 +119,37 @@ pub(crate) struct TensorHost {
     /// (`registry::Module::probed`), and the ranges entered and not yet exited, innermost last.
     bracketed: Vec<String>,
     entered: Vec<(u32, ops::profiler::Entered)>,
+    /// The rank's place in the mesh its model was opened at: its window of a routed block's
+    /// experts is the expert axis's share of them.
+    mesh: DeviceMesh,
+    /// The experts each routed block's slots hold, in slot order, by the block's name: the
+    /// deployment's order (`moe_config.expert_order`); a block it does not name keeps the
+    /// checkpoint's order.
+    order: ExpertOrder,
+    /// The expert group's exchange, lent for one forward alone to a model whose routed experts
+    /// are split over ranks that each hold a batch of their own ([`TensorHost::lend_step`]).
+    exchange: Option<*const ExpertExchange>,
+}
+
+/// One routed layer whose experts an expert group exchanges, as the model's forward computes it:
+/// its two stacks, each the name `open` read it under ([`opened_key`]) and the extents the
+/// forward views it at, the router's experts and the gated product's activation. What a rank
+/// with no tokens of its own computes of the layer in a step of the group
+/// ([`TensorHost::join`]).
+pub(crate) type ExchangedLayer = ((String, Vec<usize>), (String, Vec<usize>), usize, u64);
+
+/// The name `open` keeps a checkpoint tensor's read under: the tensor's name for a whole read,
+/// with the axis and the share for a part of it.
+pub(crate) fn opened_key(name: &str, axis: u32, split: Split) -> String {
+    match split.parts {
+        1 => name.to_owned(),
+        parts => format!("{name} axis {axis} part {} of {parts}", split.index),
+    }
+}
+
+/// The name `open` keeps a read of parts of the checkpoint's tensors under.
+pub(crate) fn selected_key(parts: &[uniserve::base::Part]) -> String {
+    format!("{parts:?}")
 }
 
 /// The keys each attention layer writes into a context, by the context's name and the layer's
@@ -156,9 +187,16 @@ fn activation(code: u64) -> Result<Activation, String> {
     }
 }
 
-/// The name of the constant that maps each of `experts` experts to the slot it is held in.
+/// The name of the constant that maps each of `experts` experts to the slot it is held in, in
+/// the checkpoint's order.
 fn expert_slots(experts: usize) -> String {
     format!("expert_slots/{experts}")
+}
+
+/// The name of the constant that maps each expert of the routed block `block` to the slot the
+/// deployment's order holds it in.
+fn ordered_slots(block: &str) -> String {
+    format!("expert_slots/{block}")
 }
 
 /// What a package reads of a request's record: the fields the base resolved from what its
@@ -203,7 +241,17 @@ impl TensorHost {
             rows: None,
             bracketed: Vec::new(),
             entered: Vec::new(),
+            mesh: DeviceMesh::WHOLE,
+            order: ExpertOrder::new(),
+            exchange: None,
         }
+    }
+
+    /// This host for a model opened at `mesh`, its routed blocks' experts held in `order`.
+    pub(crate) fn placed(mut self, mesh: DeviceMesh, order: ExpertOrder) -> Self {
+        self.mesh = mesh;
+        self.order = order;
+        self
     }
 
     /// This host for an instance of a probed copy of the module that brackets `functions`, in
@@ -302,26 +350,41 @@ impl TensorHost {
         self.opening
     }
 
-    /// Makes the constant that holds each expert of a routed block of `experts` experts in its
-    /// own slot, for every count in `counts`, while `open` is lent the loader: the map a router's
-    /// top-k writes its routes through. A package's experts are held in the checkpoint's order.
+    /// Makes the constants that map each expert of a routed block to the slot it is held in,
+    /// while `open` is lent the loader: the map a router's top-k writes its routes through. A
+    /// block of `experts` experts, for every count in `counts`, holds them in the checkpoint's
+    /// order, and a block the deployment's order names in that order's slots (its inverse).
     pub(crate) fn hold_experts(&mut self, counts: &BTreeSet<usize>) -> Result<(), String> {
-        for &experts in counts {
-            let slots: Vec<u32> = (0..experts as u32).collect();
-            self.opened(expert_slots(experts), |loader| {
+        let identity = counts
+            .iter()
+            .map(|&experts| (expert_slots(experts), (0..experts as u32).collect()));
+        let ordered = self.order.iter().map(|(block, order)| {
+            let mut slots = vec![0u32; order.len()];
+            for (slot, expert) in order.iter().enumerate() {
+                if let Some(held) = slots.get_mut(*expert as usize) {
+                    *held = slot as u32;
+                }
+            }
+            (ordered_slots(block), slots)
+        });
+        let maps: Vec<(String, Vec<u32>)> = identity.chain(ordered).collect();
+
+        for (name, slots) in maps {
+            self.opened(name.clone(), |loader| {
                 let order = Tensor::new(slots.as_slice(), &Device::Cpu)
                     .map_err(|error| format!("the expert slots: {error}"))?;
                 loader
                     .root()
-                    .constant_from(&expert_slots(experts), &order)
+                    .constant_from(&name, &order)
                     .map_err(|error| format!("the expert slots: {error}"))
             })?;
         }
         Ok(())
     }
 
-    /// Lends `batch`, `cache`, the recurrent state `state` of the overwritten contexts that lie
-    /// in it as `overwritten` states, and `select` to the forward the caller makes next, until
+    /// Lends `batch`, `cache`, the expert group's `exchange` of a model whose experts it
+    /// exchanges, the recurrent state `state` of the overwritten contexts that lie in it as
+    /// `overwritten` states, and `select` to the forward the caller makes next, until
     /// [`TensorHost::end_lending`].
     ///
     /// # Safety
@@ -331,13 +394,14 @@ impl TensorHost {
     pub(crate) unsafe fn lend_step(
         &mut self,
         batch: &TokenBatch,
-        cache: &[KvCache],
+        (cache, exchange): (&[KvCache], Option<&ExpertExchange>),
         (state, overwritten): (Option<&RecurrentState>, Vec<Overwritten>),
         select: &mut Select<'_>,
     ) {
         self.launched = 0;
         self.batch = Some(std::ptr::from_ref(batch));
         self.cache = Some(std::ptr::from_ref(cache));
+        self.exchange = exchange.map(std::ptr::from_ref);
         self.state = state.map(std::ptr::from_ref);
         self.overwritten = overwritten;
         // SAFETY: the lifetime is erased for the duration the caller guarantees.
@@ -361,6 +425,7 @@ impl TensorHost {
         self.made = 0;
         self.batch = None;
         self.cache = None;
+        self.exchange = None;
         self.select = None;
         self.requests.clear();
         self.state = None;
@@ -398,6 +463,127 @@ impl TensorHost {
             (Some(batch), Some(cache)) => Ok(unsafe { (&*batch, &*cache) }),
             _ => Err("no batch is lent outside a forward".to_owned()),
         }
+    }
+
+    /// The expert group's exchange lent to the forward in progress.
+    fn exchange(&self) -> Result<&ExpertExchange, String> {
+        // SAFETY: set by `lend_step` for the duration of the forward in progress.
+        self.exchange
+            .map(|exchange| unsafe { &*exchange })
+            .ok_or_else(|| {
+                "a forward that exchanges its routes is lent no expert exchange".to_owned()
+            })
+    }
+
+    /// The rank's experts of a routed layer over an expert group's `exchange`, as the native
+    /// block computes it (`nn::modules::MoE`): each route of `x`'s tokens (`ids`, `weights`) is
+    /// dispatched to the rank that holds its expert, this rank's window of the experts (`up_gate`,
+    /// `down`, of `experts` in all) runs over the rows it received, and the combine takes back
+    /// each of its tokens' sums: `[tokens, hidden]`. `live_tokens` is the batch's count of live
+    /// rows; a rank with no tokens of its own sends none.
+    fn exchange_routes(
+        &self,
+        (x, ids, weights): (&Tensor, &Tensor, &Tensor),
+        (up_gate, down): (&Tensor, &Tensor),
+        experts: usize,
+        activation: Activation,
+        live_tokens: Option<&Tensor>,
+        exchange: &ExpertExchange,
+    ) -> nn::Result<Tensor> {
+        let (held, intermediate) = (up_gate.dims()[0], up_gate.dims()[1] / 2);
+        let local = self.mesh.experts.range(experts);
+        if local.len() != held {
+            return Err(nn::Error::shape(
+                "expert_exchange",
+                format!(
+                    "a window of {held} experts on rank {} of {} expert ranks over {experts}",
+                    self.mesh.experts.index, self.mesh.experts.parts
+                ),
+            ));
+        }
+        let local = local.start as u32..local.end as u32;
+        let (experts, intermediate) = (experts as u32, intermediate as u32);
+
+        // 1. Dispatch: each route goes to the rank that holds its expert.
+        f::expert_dispatch(
+            x,
+            ids,
+            weights,
+            live_tokens,
+            exchange,
+            experts,
+            intermediate,
+        )?;
+
+        // A rank that holds no experts receives nothing: only its tokens' sums come back.
+        if !exchange.source_only {
+            // 2. The rows this rank received, to the rows the step holds per rank, grouped by
+            //    its own experts. The ranks agree on the device how many of them are live.
+            let received = exchange.ranks as usize * exchange.step_rows as usize;
+            let states = exchange.states.narrow(0, 0, received)?;
+            let received_ids = exchange.ids.narrow(0, 0, received)?;
+            let received_weights = exchange.weights.narrow(0, 0, received)?;
+            let maps = f::moe_sort(
+                &received_ids,
+                &received_weights,
+                experts,
+                local,
+                Some(&exchange.live),
+            )?;
+
+            // 3. Both products over this rank's stacks, and each received row's sum left where
+            //    the combine returns it from.
+            let gated = f::gather_gemm(&states, up_gate, &received_ids, &maps, activation)?;
+            let products = f::route_gemm(&gated, down, &received_ids, &maps)?;
+            f::moe_unpermute(
+                &products,
+                &maps,
+                &received_weights,
+                Some(&exchange.combined.narrow(0, 0, received)?),
+            )?;
+        }
+
+        // 4. Combine: the ranks' sums for this rank's tokens.
+        f::expert_combine(x.dims()[0], live_tokens, exchange, experts, intermediate)
+    }
+
+    /// Runs every exchanged layer of `layers` for one step of the expert group with no tokens
+    /// of this rank's own, in their order: the rank's experts serve the routes its peers send
+    /// it. The layers' stacks are the ones the model's `open` read.
+    ///
+    /// # Errors
+    ///
+    /// A stack `open` did not read, or an operator's refusal.
+    pub(crate) fn join(
+        &self,
+        layers: &[ExchangedLayer],
+        exchange: &ExpertExchange,
+    ) -> nn::Result<()> {
+        let stack = |(name, dims): &(String, Vec<usize>)| -> nn::Result<Tensor> {
+            let read = self.opened.get(name).ok_or_else(|| {
+                nn::Error::Unsupported(format!("the model's open read no stack `{name}`"))
+            })?;
+            Ok(read.reshape(Shape::from(dims.clone()))?)
+        };
+
+        // No rows of the exchange's own tensors: the element types and widths a launch reads.
+        let none = |rows: &Tensor| rows.narrow(0, 0, 0);
+        for (up_gate, down, experts, code) in layers {
+            let activation = activation(*code).map_err(nn::Error::Unsupported)?;
+            self.exchange_routes(
+                (
+                    &none(&exchange.states)?,
+                    &none(&exchange.ids)?,
+                    &none(&exchange.weights)?,
+                ),
+                (&stack(up_gate)?, &stack(down)?),
+                *experts,
+                activation,
+                None,
+                exchange,
+            )?;
+        }
+        Ok(())
     }
 
     /// Lends the present half `present` of a context of rows to the call in progress, until
@@ -540,11 +726,13 @@ impl TensorHost {
                 [
                     Argument::Read(ids),
                     Argument::Read(table),
+                    Argument::Integer(first),
                     Argument::Write(out),
                 ],
             ) => {
                 let embedded =
-                    f::embedding(self.tensor(*ids)?, self.tensor(*table)?, 0).map_err(fail)?;
+                    f::embedding(self.tensor(*ids)?, self.tensor(*table)?, *first as u32)
+                        .map_err(fail)?;
                 self.bind(*out, embedded)?;
                 Ok(Vec::new())
             }
@@ -747,11 +935,13 @@ impl TensorHost {
                 [
                     Argument::Read(projected),
                     Argument::Integer(vocabulary),
+                    Argument::Integer(ranks),
                     Argument::Write(out),
                 ],
             ) => {
-                let logits = f::vocab_unpad(self.tensor(*projected)?, *vocabulary as u32, 1)
-                    .map_err(fail)?;
+                let logits =
+                    f::vocab_unpad(self.tensor(*projected)?, *vocabulary as u32, *ranks as u32)
+                        .map_err(fail)?;
                 self.bind(*out, logits)?;
                 Ok(Vec::new())
             }
@@ -854,7 +1044,8 @@ impl TensorHost {
                 let experts = scores.dims().get(1).copied().unwrap_or(0);
                 let slots = self
                     .opened
-                    .get(&expert_slots(experts))
+                    .get(&ordered_slots(block))
+                    .or_else(|| self.opened.get(&expert_slots(experts)))
                     .ok_or_else(|| format!("{key}: no expert slots of {experts} experts"))?;
                 let (batch, _) = self.step()?;
 
@@ -876,6 +1067,38 @@ impl TensorHost {
                 .map_err(fail)?;
                 self.bind(*ids, routes)?;
                 self.bind(*weights, route_weights)?;
+                Ok(Vec::new())
+            }
+
+            (
+                "expert_exchange",
+                [
+                    Argument::Read(hidden),
+                    Argument::Read(ids),
+                    Argument::Read(weights),
+                    Argument::Read(up_gate),
+                    Argument::Read(down),
+                    Argument::Integer(experts),
+                    Argument::Integer(code),
+                    Argument::Write(out),
+                ],
+            ) => {
+                let (batch, _) = self.step()?;
+                let routed = self
+                    .exchange_routes(
+                        (
+                            self.tensor(*hidden)?,
+                            self.tensor(*ids)?,
+                            self.tensor(*weights)?,
+                        ),
+                        (self.tensor(*up_gate)?, self.tensor(*down)?),
+                        *experts as usize,
+                        activation(*code)?,
+                        batch.live_tokens.as_ref(),
+                        self.exchange()?,
+                    )
+                    .map_err(fail)?;
+                self.bind(*out, routed)?;
                 Ok(Vec::new())
             }
 
@@ -1073,7 +1296,10 @@ impl TensorHost {
             }
             return;
         }
-        let Some(position) = self.entered.iter().rposition(|(entered, _)| *entered == function)
+        let Some(position) = self
+            .entered
+            .iter()
+            .rposition(|(entered, _)| *entered == function)
         else {
             return;
         };
@@ -1097,10 +1323,15 @@ impl Host for TensorHost {
         &mut self,
         _checkpoint: u32,
         name: &str,
-        mesh: &DeviceMesh,
+        axis: u32,
+        split: Split,
     ) -> Result<u32, String> {
-        whole(mesh)?;
-        let tensor = self.opened(name.to_owned(), |loader| read_tensor(loader, name, None))?;
+        let tensor = match split.parts {
+            1 => self.opened(name.to_owned(), |loader| read_tensor(loader, name, None))?,
+            _ => self.opened(opened_key(name, axis, split), |loader| {
+                read_shard(loader, name, (axis, split))
+            })?,
+        };
 
         let handle = self.tensors.adopt(Slot::Bound(tensor));
         self.read.insert(handle, name.to_owned());
@@ -1148,12 +1379,35 @@ impl Host for TensorHost {
         }
     }
 
+    /// A sum over the forward's group, in place: the collective of the rank's context, whose
+    /// group execution set (`nn::collective`).
+    fn all_reduce(&mut self, tensor: u32) -> Result<(), String> {
+        let x = self.storage(tensor)?;
+        nn::collective::all_reduce(&x).map_err(|error| format!("all_reduce: {error}"))
+    }
+
+    /// Every rank's `send` into `receive` in rank order, over the forward's group.
+    fn all_gather(&mut self, send: u32, receive: u32) -> Result<(), String> {
+        let (send, receive) = (self.tensor(send)?.clone(), self.storage(receive)?);
+        nn::collective::all_gather(&send, &receive).map_err(|error| format!("all_gather: {error}"))
+    }
+
+    /// Equal blocks of `send` exchanged with every rank of the forward's group into `receive`.
+    fn all_to_all(&mut self, send: u32, receive: u32) -> Result<(), String> {
+        let (send, receive) = (self.tensor(send)?.clone(), self.storage(receive)?);
+        nn::collective::all_to_all(&send, &receive).map_err(|error| format!("all_to_all: {error}"))
+    }
+
+    fn expert_order(&mut self, block: &str) -> Vec<u32> {
+        self.order.get(block).cloned().unwrap_or_default()
+    }
+
     fn checkpoint_select(
         &mut self,
         _checkpoint: u32,
         parts: &[uniserve::base::Part],
     ) -> Result<u32, String> {
-        let tensor = self.opened(format!("{parts:?}"), |loader| {
+        let tensor = self.opened(selected_key(parts), |loader| {
             let checkpoint = loader.checkpoint();
             let (shape, blocks) = concatenated(parts, |name| {
                 checkpoint
@@ -1432,14 +1686,52 @@ fn pin<'l, 'a>(root: nn::VarBuilder<'l, 'a>, pinned: Option<DType>) -> nn::VarBu
     }
 }
 
-/// Refuses a part of a tensor other than the whole: a package's tensor-parallel weights are
-/// read by the families that split them.
-fn whole(mesh: &DeviceMesh) -> Result<(), String> {
-    let split = [mesh.tensor, mesh.pipeline, mesh.sequence, mesh.experts];
-    match split.iter().all(|axis| axis.parts == 1) {
-        true => Ok(()),
-        false => Err("a package's model reads its tensors whole on one rank".to_owned()),
-    }
+/// The read of the part `split` of axis `axis` of the tensor `name` of extents `dims`: that
+/// axis's [`Split::range`], every other axis whole.
+///
+/// # Errors
+///
+/// An axis the tensor does not have.
+fn shard(
+    name: &str,
+    dims: &[usize],
+    (axis, split): (u32, Split),
+) -> Result<uniserve::base::Part, String> {
+    let extent = dims
+        .get(axis as usize)
+        .ok_or_else(|| format!("a part of axis {axis} of `{name}`, of extents {dims:?}"))?;
+    let range = split.range(*extent);
+
+    Ok((
+        name.to_owned(),
+        vec![(axis, vec![(range.start as u64, range.len() as u64)])],
+    ))
+}
+
+/// The part `split` of axis `axis` of the checkpoint's tensor `name`, as `loader` reads it.
+fn read_shard(loader: &WeightLoader<'_>, name: &str, part: (u32, Split)) -> Result<Tensor, String> {
+    let dims = loader
+        .checkpoint()
+        .tensor(name)
+        .map(|stored| stored.shape.dims().to_vec())
+        .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
+    let parts = [shard(name, &dims, part)?];
+    let (shape, blocks) = concatenated(&parts, |_| Some(dims.clone()))?;
+    let shape = Shape::from(shape);
+
+    loader
+        .root()
+        .load(
+            name,
+            &WeightSource::Blocks {
+                parts: blocks,
+                shape: shape.clone(),
+            },
+            WeightLayout::ROW_MAJOR,
+            &shape,
+            false,
+        )
+        .map_err(|error| format!("loading `{name}`: {error}"))
 }
 
 /// The extents of the entries `selection` names of a tensor of extents `dims`, and the blocks
@@ -1599,6 +1891,17 @@ pub(crate) struct ShapeHost {
     pub(crate) states: BTreeMap<String, BTreeMap<usize, Vec<StateField>>>,
     /// The experts of each routed block the forward's top-k selected over.
     pub(crate) experts: BTreeSet<usize>,
+    /// What the forward's routed blocks state of their experts: the router's experts, each
+    /// token's routes and an expert's intermediate width on the rank; `None` for a model that
+    /// routes none.
+    pub(crate) routed: Option<ExpertShape>,
+    /// The routed layers whose experts an expert group exchanges, in the forward's order.
+    pub(crate) exchanged: Vec<ExchangedLayer>,
+    /// The name `open` keeps each checkpoint read under ([`opened_key`], [`selected_key`]), by
+    /// the handles that read and its views name.
+    sources: HashMap<u32, String>,
+    /// The experts each routed block's slots hold, as [`TensorHost`] answers them.
+    order: ExpertOrder,
     /// The contexts lent to the forward in progress: the handle of the half a package writes
     /// each through, and its name.
     contexts: Vec<(u32, String)>,
@@ -1618,8 +1921,51 @@ impl ShapeHost {
             vocabulary: None,
             states: BTreeMap::new(),
             experts: BTreeSet::new(),
+            routed: None,
+            exchanged: Vec::new(),
+            sources: HashMap::new(),
+            order: ExpertOrder::new(),
             contexts: Vec::new(),
         }
+    }
+
+    /// This host for a model whose routed blocks' experts are held in `order`.
+    pub(crate) fn ordered(mut self, order: ExpertOrder) -> Self {
+        self.order = order;
+        self
+    }
+
+    /// Adopts `shaped`, a read `open` keeps under `key`, or a view of one.
+    fn adopt_read(&mut self, shaped: (Vec<usize>, DType), key: Option<String>) -> u32 {
+        let handle = self.tensors.adopt(shaped);
+        if let Some(key) = key {
+            self.sources.insert(handle, key);
+        }
+        handle
+    }
+
+    /// The name `open` keeps the read `handle` views under, and its extents.
+    fn source(&self, handle: u32) -> Result<(String, Vec<usize>), String> {
+        let key = self
+            .sources
+            .get(&handle)
+            .cloned()
+            .ok_or_else(|| format!("tensor {handle} is no read of the model's open"))?;
+        Ok((key, self.shaped(handle)?.0.clone()))
+    }
+
+    /// Records what a routed block's call states of its experts: `experts` and `top` from its
+    /// top-k, `intermediate` from its stacks.
+    fn route(&mut self, experts: Option<u32>, top: Option<u32>, intermediate: Option<u32>) {
+        let routed = self.routed.get_or_insert(ExpertShape {
+            experts: 0,
+            intermediate: 0,
+            top: 0,
+            encoded: false,
+        });
+        routed.experts = experts.unwrap_or(routed.experts);
+        routed.top = top.unwrap_or(routed.top);
+        routed.intermediate = intermediate.unwrap_or(routed.intermediate);
     }
 
     /// Lends the halves of a context named `name` for the call in progress: `(past, present)`,
@@ -1692,16 +2038,43 @@ impl Host for ShapeHost {
         &mut self,
         _checkpoint: u32,
         name: &str,
-        mesh: &DeviceMesh,
+        axis: u32,
+        split: Split,
     ) -> Result<u32, String> {
-        whole(mesh)?;
         let stored = self
             .checkpoint
             .tensor(name)
             .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`"))?;
-        let shaped = (stored.shape.dims().to_vec(), stored.dtype);
+        let mut dims = stored.shape.dims().to_vec();
+        let dtype = stored.dtype;
+        if split.parts > 1 {
+            let (_, selection) = shard(name, &dims, (axis, split))?;
+            for (axis, runs) in selection {
+                dims[axis as usize] = runs.iter().map(|(_, len)| *len as usize).sum();
+            }
+        }
 
-        Ok(self.tensors.adopt(shaped))
+        let key = opened_key(name, axis, split);
+        Ok(self.adopt_read((dims, dtype), Some(key)))
+    }
+
+    fn expert_order(&mut self, block: &str) -> Vec<u32> {
+        self.order.get(block).cloned().unwrap_or_default()
+    }
+
+    /// A collective over extents alone: its tensors keep their extents.
+    fn all_reduce(&mut self, tensor: u32) -> Result<(), String> {
+        self.shaped(tensor).map(drop)
+    }
+
+    fn all_gather(&mut self, send: u32, receive: u32) -> Result<(), String> {
+        self.shaped(send)?;
+        self.shaped(receive).map(drop)
+    }
+
+    fn all_to_all(&mut self, send: u32, receive: u32) -> Result<(), String> {
+        self.shaped(send)?;
+        self.shaped(receive).map(drop)
     }
 
     /// A copy into a context's present half keeps the rows copied there: the hidden rows a
@@ -1730,7 +2103,7 @@ impl Host for ShapeHost {
             .map(|stored| stored.dtype)
             .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
 
-        Ok(self.tensors.adopt((shape, dtype)))
+        Ok(self.adopt_read((shape, dtype), Some(selected_key(parts))))
     }
 
     fn tensor_shape(&mut self, tensor: u32) -> Result<Vec<u64>, String> {
@@ -1758,7 +2131,8 @@ impl Host for ShapeHost {
         if old.iter().product::<usize>() != shape.iter().product::<usize>() {
             return Err(format!("{old:?} viewed as {shape:?}"));
         }
-        Ok(self.tensors.adopt((shape, element)))
+        let key = self.sources.get(&tensor).cloned();
+        Ok(self.adopt_read((shape, element), key))
     }
 
     fn tensor_narrow(
@@ -1798,13 +2172,14 @@ impl Host for ShapeHost {
         let operator = key.split('/').next().unwrap_or(key);
         match (operator, arguments) {
             ("load", [Argument::Read(stored), Argument::Output]) => {
+                let key = self.sources.get(stored).cloned();
                 let stored = self.shaped(*stored)?.clone();
-                Ok(vec![self.tensors.adopt(stored)])
+                Ok(vec![self.adopt_read(stored, key)])
             }
             ("inv_freq", [_, Argument::Integer(dim), Argument::Output]) => Ok(vec![
                 self.tensors.adopt((vec![*dim as usize / 2], DType::F32)),
             ]),
-            ("embedding", [_, Argument::Read(table), _]) => {
+            ("embedding", [_, Argument::Read(table), _, _]) => {
                 self.embedding = Some(self.shaped(*table)?.clone());
                 Ok(Vec::new())
             }
@@ -1831,7 +2206,7 @@ impl Host for ShapeHost {
                     .insert(*layer as usize, shaped);
                 Ok(Vec::new())
             }
-            ("vocab_unpad", [_, Argument::Integer(vocabulary), _]) => {
+            ("vocab_unpad", [_, Argument::Integer(vocabulary), _, _]) => {
                 self.vocabulary = Some(*vocabulary as usize);
                 Ok(Vec::new())
             }
@@ -1843,9 +2218,44 @@ impl Host for ShapeHost {
                 Ok(vec![self.tensors.adopt(shaped)])
             }
 
-            ("topk_softmax", [Argument::Read(scores), ..]) => {
+            ("topk_softmax", [Argument::Read(scores), Argument::Integer(top), ..]) => {
                 let experts = self.shaped(*scores)?.0.get(1).copied().unwrap_or(0);
                 self.experts.insert(experts);
+                self.route(Some(experts as u32), Some(*top as u32), None);
+                Ok(Vec::new())
+            }
+
+            // An expert's intermediate width on the rank: half the rows of its stacked first
+            // projection.
+            ("gather_gemm", [_, Argument::Read(up_gate), .., Argument::Output]) => {
+                let width = self.shaped(*up_gate)?.0.get(1).copied().unwrap_or(0) / 2;
+                self.route(None, None, Some(width as u32));
+                Ok(vec![0])
+            }
+
+            // A layer an expert group exchanges: what a step with no tokens of the rank's own
+            // computes of it.
+            (
+                "expert_exchange",
+                [
+                    _,
+                    _,
+                    _,
+                    Argument::Read(up_gate),
+                    Argument::Read(down),
+                    Argument::Integer(experts),
+                    Argument::Integer(code),
+                    _,
+                ],
+            ) => {
+                let (up_gate, down) = (self.source(*up_gate)?, self.source(*down)?);
+                let width = up_gate.1.get(1).copied().unwrap_or(0) / 2;
+                self.route(None, None, Some(width as u32));
+                // A draft's layers run in no step of an expert group: a group does not speculate.
+                if !self.drafting {
+                    self.exchanged
+                        .push((up_gate, down, *experts as usize, *code));
+                }
                 Ok(Vec::new())
             }
 

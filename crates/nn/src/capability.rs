@@ -1413,15 +1413,17 @@ pub trait CausalLm {
     /// the batch's sampling parameters, and the logits of the hidden rows `logits` names: the
     /// rows of [`TokenBatch::logits_rows`], or every token of a prefill that scores its prompt.
     /// `state` is the recurrent state of a model that keeps one
-    /// ([`crate::family::TextModel::state_layers`]). `None` for a model of the three methods.
+    /// ([`crate::family::TextModel::state_layers`]), and `exchange` the expert group's exchange
+    /// lent to a model whose routed experts are split across ranks, as [`Self::forward`] takes
+    /// them. `None` for a model of the three methods.
     fn step(
         &self,
         batch: &TokenBatch,
         (ids, logits, sampling): (&Tensor, &Tensor, &Tensor),
-        (cache, state): (&[KvCache], Option<&RecurrentState>),
+        (cache, state, exchange): (&[KvCache], Option<&RecurrentState>, Option<&ExpertExchange>),
         sample: &mut dyn FnMut(&Tensor) -> Result<Tensor>,
     ) -> Option<Result<(Tensor, Tensor)>> {
-        let _ = (batch, ids, logits, sampling, cache, state, sample);
+        let _ = (batch, ids, logits, sampling, cache, state, exchange, sample);
         None
     }
 

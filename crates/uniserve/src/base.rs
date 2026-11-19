@@ -7,7 +7,7 @@
 
 use crate::checkpoint::Checkpoint;
 use crate::compute::{Arg, Constant, Graph, Grid, Module, Source};
-use crate::mesh::DeviceMesh;
+use crate::mesh::Split;
 use crate::model::Call;
 use crate::options::Options;
 use crate::probe::{Function, Span};
@@ -38,11 +38,12 @@ mod imports {
             checkpoint: u32,
             name: *const u8,
             len: usize,
-            mesh: *const u8,
-            mesh_len: usize,
+            shard: *const u8,
+            shard_len: usize,
         ) -> i64;
         pub(super) fn checkpoint_select(checkpoint: u32, parts: *const u8, parts_len: usize)
         -> i64;
+        pub(super) fn expert_order(block: *const u8, len: usize) -> u64;
 
         pub(super) fn tensor_shape(tensor: u32) -> u64;
         pub(super) fn tensor_dtype(tensor: u32) -> u32;
@@ -280,12 +281,17 @@ pub fn checkpoint_select(checkpoint: &Checkpoint, parts: &[Part]) -> Result<Tens
 /// along each axis the selection lists, its runs `(start, length)` in their order.
 pub type Part = (String, Vec<(u32, Vec<(u64, u64)>)>);
 
-/// The tensor `name` of the checkpoint as the checkpoint stores it, this rank's part of it
-/// under `mesh`.
-pub fn checkpoint_tensor(checkpoint: &Checkpoint, name: &str, mesh: &DeviceMesh) -> Result<Tensor> {
+/// The tensor `name` of the checkpoint as the checkpoint stores it, or this rank's part of it:
+/// along axis `axis`, the share `split` names ([`crate::mesh::Split::range`]), every other axis
+/// whole. A whole split reads the whole tensor.
+pub fn checkpoint_tensor(
+    checkpoint: &Checkpoint,
+    name: &str,
+    (axis, split): (u32, Split),
+) -> Result<Tensor> {
     #[cfg(target_arch = "wasm32")]
     {
-        let mesh = crate::abi::encode(mesh)?;
+        let shard = crate::abi::encode(&(axis, split))?;
 
         // SAFETY: both buffers outlive the call.
         let id = handle(unsafe {
@@ -293,8 +299,8 @@ pub fn checkpoint_tensor(checkpoint: &Checkpoint, name: &str, mesh: &DeviceMesh)
                 checkpoint.id,
                 name.as_ptr(),
                 name.len(),
-                mesh.as_ptr(),
-                mesh.len(),
+                shard.as_ptr(),
+                shard.len(),
             )
         })?;
         Ok(Tensor::from_handle(id))
@@ -303,10 +309,36 @@ pub fn checkpoint_tensor(checkpoint: &Checkpoint, name: &str, mesh: &DeviceMesh)
     #[cfg(not(target_arch = "wasm32"))]
     {
         let id = native::with("checkpoint_tensor", |host| {
-            host.checkpoint_tensor(checkpoint.id, name, mesh)
+            host.checkpoint_tensor(checkpoint.id, name, axis, split)
         })?
         .map_err(Error::new)?;
         Ok(Tensor::from_handle(id))
+    }
+}
+
+/// The experts the slots of the routed block `block` hold, in slot order, as the deployment
+/// orders them (`moe_config.expert_order`); empty for a block the deployment keeps in the
+/// checkpoint's order.
+pub fn expert_order(block: &str) -> Result<Vec<u32>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: `block` outlives the call; the base hands over a buffer of `u32`s.
+        let bytes =
+            crate::abi::guest::take(unsafe { imports::expert_order(block.as_ptr(), block.len()) });
+
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|value| u32::from_le_bytes(*value))
+            .collect())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(native::expect("expert_order", |host| {
+            Ok(host.expert_order(block))
+        }))
     }
 }
 

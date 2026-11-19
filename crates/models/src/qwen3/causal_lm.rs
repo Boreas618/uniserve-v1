@@ -48,8 +48,8 @@ use nn::family::{
     TokenHistory,
 };
 use nn::modules::{
-    Embedding, EmbeddingConfig, LmHead, LmHeadConfig, RmsNorm, Rotary, RotaryConfig, Spectrum,
-    ulysses,
+    Embedding, EmbeddingConfig, GatedDeltaNetConfig, LmHead, LmHeadConfig, RmsNorm, Rotary,
+    RotaryConfig, Spectrum, ulysses,
 };
 use nn::{
     CausalLm, DType, Drafter, ExpertExchange, KvCache, RecurrentState, Split, Tensor, TokenBatch,
@@ -423,15 +423,20 @@ impl TextModel for Qwen3ForCausalLm {
         }
     }
 
-    /// The gated delta networks' fields, every linear layer the rank holds keeping the same;
-    /// none for a stack whose every layer attends.
+    /// The gated delta networks' fields, every linear layer the rank holds keeping the same, each
+    /// of the rank's share of the heads as its layers read it; none for a stack whose every layer
+    /// attends.
     fn state_layers(&self) -> Vec<StateShape> {
         self.config
             .text
             .gated_delta_net
             .map(|network| StateShape {
                 layers: self.held_layers(true),
-                fields: network.state_fields(self.dtype()),
+                fields: GatedDeltaNetConfig {
+                    split: self.tensor,
+                    ..network
+                }
+                .state_fields(self.dtype()),
             })
             .into_iter()
             .collect()
