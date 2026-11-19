@@ -23,7 +23,7 @@
 //!
 //! `medium` is `GPU`, `CPU_PINNED`, `DISK` or `EXTERNAL`. A publisher sends each batch as three
 //! frames: its topic, the batch's sequence number (eight bytes, big-endian, from 0) and the
-//! encoded batch; a replay socket answers a subscriber's starting sequence number with the
+//! encoded batch; a replay socket responds to a subscriber's starting sequence number with the
 //! batches it still buffers from there, the same three frames after the subscriber's identity
 //! and an empty frame, and ends with an empty topic, sequence number -1 and an empty payload.
 //!
@@ -298,7 +298,7 @@ fn len(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// The sequence number a replay socket ends its answer with.
+/// The sequence number a replay socket ends its response with.
 pub const END: i64 = -1;
 
 /// The three frames a publisher sends batch `sequence` as: its topic, the sequence number as

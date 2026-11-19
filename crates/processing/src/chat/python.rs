@@ -22,7 +22,7 @@ use thiserror_ext::AsReport;
 /// Installs the Python compatibility of `env`: Python string and dict methods through
 /// `pycompat`, and the `json.dumps`-compatible `tojson` filter.
 ///
-/// [`TemplateValue`]'s maps decline every method call, so `pycompat` answers dict methods such
+/// [`TemplateValue`]'s maps decline every method call, so `pycompat` responds dict methods such
 /// as `items` for them too.
 pub(super) fn install(env: &mut Environment<'_>) {
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);

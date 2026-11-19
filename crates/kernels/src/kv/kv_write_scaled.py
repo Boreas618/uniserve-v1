@@ -52,7 +52,7 @@ def _encode(x):
 def _page_hits(slots_ptr, start, end, page, page_of, SCAN: tl.constexpr):
     """The tokens of `[start, start + SCAN)` below `end` in page `page_of`.
 
-    Answers their mask and their indices; a skipped slot (`-1`) is in no page.
+    Returns their mask and their indices; a skipped slot (`-1`) is in no page.
     """
     index = start + tl.arange(0, SCAN)
     slot = tl.load(slots_ptr + index, mask=index < end, other=-1).to(tl.int64)

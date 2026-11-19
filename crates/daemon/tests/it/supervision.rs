@@ -98,8 +98,8 @@ fn an_exit_goes_to_the_connection_that_asked_for_the_launch() {
     asker.spawn(launch("node", "first", 0, 0, model::FAILS));
     assert_eq!(asker.exit().group, "first");
 
-    // The exit was sent before this answer, so a report for `other` is
-    // already filed behind it when the answer arrives.
+    // The exit was sent before this response, so a report for `other` is
+    // already filed behind it when the response arrives.
     other.request(request::Kind::Nodes(Default::default()));
     assert_eq!(other.reported_exits(), 0);
 }
@@ -126,7 +126,7 @@ fn the_first_rank_serves_its_store_on_the_reserved_socket() {
     );
 
     // The stand-in rank accepts one peer on the store it inherits at the number the reservation
-    // reported, which its launch's world states as an engine's does, and answers it with the
+    // reported, which its launch's world states as an engine's does, and responds to it with the
     // engine number its launch states.
     let mut args = engine_args(model::SERVES_STORE);
     args.engine = 4;
@@ -195,7 +195,7 @@ fn a_stop_ends_every_generation_of_one_group_only() {
     let standby = engine.start(sleeper("node", "stopped", 0, 1));
     let kept = engine.start(sleeper("node", "kept", 0, 0));
 
-    // The stop is answered once the group's processes were killed and reaped.
+    // The stop is responded to once the group's processes were killed and reaped.
     engine.stop("stopped");
     assert!(!serving.runs() && !standby.runs());
     assert!(kept.runs(), "a stop ended another group");

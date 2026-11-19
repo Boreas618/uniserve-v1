@@ -5,7 +5,7 @@
 //! lending and importing within one session: a request that transfers ends as migratable with
 //! its lend once its first token is sampled, and its continuation, submitted under its id with
 //! the tokens it generated and the lend as the daemon submits it, asks the KV program how the
-//! lent pages arrive ([`Harness::route`] answers for it) and runs from what arrived.
+//! lent pages arrive ([`Harness::route`] responds for it) and runs from what arrived.
 
 use engine::batch::cache::CacheGroupKind;
 use proto::request::{Event, GenerationRequest, Lend, MigrationCause, RequestId};
@@ -52,7 +52,7 @@ fn continuation(request: GenerationRequest, generated: Vec<u32>, lend: Lend) -> 
     }
 }
 
-/// Submits the continuation of `request` and answers its handoff with `path`; returns the
+/// Submits the continuation of `request` and responds to its handoff with `path`; returns the
 /// batches of the request before it.
 fn decode(
     harness: &mut Harness,
@@ -71,10 +71,10 @@ fn decode(
     before
 }
 
-/// The imports the buffer pool answered, with their answers.
+/// The imports the buffer pool responded, with their responses.
 fn imports(harness: &Harness) -> Vec<(Request, Completion)> {
-    let answers = harness.answers().into_iter();
-    answers
+    let responses = harness.responses().into_iter();
+    responses
         .filter(|(request, _)| matches!(request, Request::Import { .. }))
         .collect()
 }
@@ -121,7 +121,7 @@ fn a_read_or_a_push_imports_every_lent_page_and_runs_from_the_lend() {
             ),
         ] = &imports(&harness)[..]
         else {
-            panic!("{path:?} answered {:?}", imports(&harness));
+            panic!("{path:?} responded {:?}", imports(&harness));
         };
         assert_eq!(tables, &[(0, 0, PROMPT.div_ceil(BLOCK))]);
         assert_eq!(*pushed, push);
@@ -146,7 +146,7 @@ fn a_pull_reads_the_full_pages_and_computes_the_tail() {
     let [(Request::Import { tables, .. }, Completion::Imported { runs, .. })] =
         &imports(&harness)[..]
     else {
-        panic!("the pull answered {:?}", imports(&harness));
+        panic!("the pull responded {:?}", imports(&harness));
     };
     assert!(tables.is_empty() && runs.is_empty());
     let hit = (PROMPT / BLOCK * BLOCK) as i32;
@@ -238,7 +238,7 @@ fn a_recurrent_state_is_imported_with_the_pages_and_the_prompt_is_not_computed_a
         let [(Request::Import { tables, .. }, Completion::Imported { .. })] =
             &imports(&harness)[..]
         else {
-            panic!("{path:?} answered {:?}", imports(&harness));
+            panic!("{path:?} responded {:?}", imports(&harness));
         };
         let boundary = PROMPT / BLOCK * BLOCK;
         assert_eq!(

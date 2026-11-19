@@ -335,7 +335,7 @@ The model reads its checkpoint itself: the network's `transformer/config.json`, 
 | `decode_audio` | The track's waveform from the BigVGAN vocoder |
 | `splice` | A decoded clip's runs on the timeline, its first frames faded against its predecessor |
 
-A deployment of the package serves text-to-video (`t2va`) and keyframe (`fl2va`) requests with the pipeline placed whole on each of its ranks, and its answers are the engine's own family's, byte for byte, for the 8-step and the 4-step FastH3 checkpoints; a deployment that splits the network (Ulysses, an all-gather degree, a tensor or layer split) or its text encoder over ranks is refused when the rank loads, and so are a request's reference conditions (`ref2va`, a condition's soundtrack) and a packed NVFP4 checkpoint's weights.
+A deployment of the package serves text-to-video (`t2va`) and keyframe (`fl2va`) requests with the pipeline placed whole on each of its ranks, and its responses are the engine's own family's, byte for byte, for the 8-step and the 4-step FastH3 checkpoints; a deployment that splits the network (Ulysses, an all-gather degree, a tensor or layer split) or its text encoder over ranks is refused when the rank loads, and so are a request's reference conditions (`ref2va`, a condition's soundtrack) and a packed NVFP4 checkpoint's weights.
 
 ## Precision
 

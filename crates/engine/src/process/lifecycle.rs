@@ -5,7 +5,7 @@
 //! generation update is. Both are moved only by messages: a command of the daemon's process
 //! interface, the end of the work a command started, or a failure the engine observed. Each
 //! function below states what one message does in each state: it moves the enums and returns
-//! what the control thread does next, or the report that answers the command at once (an
+//! what the control thread does next, or the report that responds to the command at once (an
 //! acknowledgement that needs no work, or a refusal). Nothing here touches a device, a scheduler
 //! or a socket.
 //!
@@ -16,7 +16,7 @@
 //! | `Parked` | `Promote` | `Serving`, once its regions took the epoch's sizes and admission opened; a kept grow applies | `Serving` |
 //! | `Serving` | `Promote` | `Serving` | `Serving` again |
 //! | `Serving` | `Drain` | `Draining` | — |
-//! | `Draining` | `Drain` | `Draining`, the drain in flight answers | — |
+//! | `Draining` | `Drain` | `Draining`, the drain in flight responds | — |
 //! | `Draining` | every scheduler drained | `Parked` | `Drained` |
 //! | `Draining` | `Promote` | `Draining`, then `Serving` once parked | `Drained`, `Serving` |
 //! | `Parked` | `Drain` | `Parked` | `Drained` at once |
@@ -152,7 +152,7 @@ pub(crate) fn started(parked: bool) -> Lifecycle {
 }
 
 /// `Drain { epoch }`: `Ok(true)` when the control thread begins a drain (the engine served and
-/// drains now), `Ok(false)` when the drain in flight answers it, and the report that answers it at
+/// drains now), `Ok(false)` when the drain in flight responds to it, and the report that responds to it at
 /// once otherwise: a parked engine holds no request and is drained already.
 pub(crate) fn drain(lifecycle: &mut Lifecycle, epoch: u64) -> Result<bool, Report> {
     match *lifecycle {
@@ -210,7 +210,7 @@ pub(crate) fn grow(lifecycle: Lifecycle, kept: &mut bool) -> bool {
 }
 
 /// `Promote`: `Ok(true)` when the control thread opens admission now (the engine is parked),
-/// `Ok(false)` when it does so once a drain in flight parked it, and the report that answers it at
+/// `Ok(false)` when it does so once a drain in flight parked it, and the report that responds to it at
 /// once otherwise: `serving`, the acknowledgement of an engine that serves already, or a refusal.
 pub(crate) fn promote(lifecycle: &mut Lifecycle, serving: Report) -> Result<bool, Report> {
     match *lifecycle {
@@ -320,7 +320,7 @@ pub(crate) fn switch_failed(update: &mut Update, generation: u64) -> bool {
     true
 }
 
-/// `Commit`: the generation on trial, which is committed; otherwise the report that answers at
+/// `Commit`: the generation on trial, which is committed; otherwise the report that responds at
 /// once: `Committed` again when nothing is on trial and nothing is in flight, and a `RolledBack`
 /// stating that nothing is on trial while a generation is prepared or being prepared, which waits
 /// on for its switch.
@@ -339,7 +339,7 @@ pub(crate) fn commit(update: &mut Update, executing: u64) -> Result<u64, Report>
 }
 
 /// `Rollback` of an engine in `lifecycle`: the generation left, and whether it executed (a switch
-/// back at a batch boundary) or was only prepared (a discard); otherwise the report that answers
+/// back at a batch boundary) or was only prepared (a discard); otherwise the report that responds
 /// at once: the `RolledBack` for `reason` when no update is in flight and what the command asks
 /// for holds already, or the `Fault` that refuses the switch back of a trial while the engine
 /// drains, which leaves the trial as it is.
@@ -541,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_drain_is_answered_by_the_drain_in_flight() {
+    fn a_second_drain_is_responded_to_by_the_drain_in_flight() {
         let mut lifecycle = Lifecycle::Serving;
         assert_eq!(drain(&mut lifecycle, 4), Ok(true));
         assert_eq!(drain(&mut lifecycle, 4), Ok(false));
@@ -554,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn a_parked_engine_answers_a_drain_at_once() {
+    fn a_parked_engine_responds_to_a_drain_at_once() {
         let mut lifecycle = Lifecycle::Parked;
         let report = drain(&mut lifecycle, 9).expect_err("nothing to drain");
         assert_eq!(
@@ -773,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_with_nothing_on_trial_is_answered_at_once() {
+    fn a_commit_with_nothing_on_trial_is_responded_to_at_once() {
         let mut update = Update::Steady;
         let report = commit(&mut update, 1).expect_err("committed nothing");
         assert!(matches!(kind(&report), report::Kind::Committed(_)));

@@ -67,9 +67,9 @@ fn commit(
 
 /// The slot rows the buffer pool gave the session's owners, in the order it gave them.
 fn attached(harness: &Harness) -> Vec<u32> {
-    let answers = harness.answers().into_iter();
-    answers
-        .filter_map(|answer| match answer {
+    let responses = harness.responses().into_iter();
+    responses
+        .filter_map(|response| match response {
             (Request::Attach { .. }, Completion::Attached { slot }) => Some(slot),
             _ => None,
         })

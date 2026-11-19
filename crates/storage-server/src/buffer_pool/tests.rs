@@ -179,11 +179,11 @@ impl Fixture {
     /// completion it has now, if any; other completions stay queued.
     fn ask(&mut self, request: Request) -> Option<Completion> {
         let id = self.submit(QUEUE, request);
-        self.answer(id)
+        self.response(id)
     }
 
     /// The completion of a request, if it was produced.
-    fn answer(&mut self, id: RequestId) -> Option<Completion> {
+    fn response(&mut self, id: RequestId) -> Option<Completion> {
         let mut found = None;
         for (queue, request, completion) in self.pool.completions() {
             if request == id {
@@ -201,7 +201,7 @@ impl Fixture {
             group,
         }) {
             Some(Completion::Attached { slot }) => slot,
-            other => panic!("attach answered {other:?}"),
+            other => panic!("attach responded {other:?}"),
         }
     }
 
@@ -216,7 +216,7 @@ impl Fixture {
         };
         match self.ask(request) {
             Some(Completion::Allocated { runs, .. }) => runs.into_iter().map(|run| run.1).collect(),
-            other => panic!("allocate answered {other:?}"),
+            other => panic!("allocate responded {other:?}"),
         }
     }
 
@@ -283,7 +283,7 @@ impl Fixture {
         unit
     }
 
-    /// Runs a copy the pool answered with and finishes it.
+    /// Runs a copy the pool responded with and finishes it.
     fn finish(&mut self, copy: RequestId, ok: bool) -> Option<Completion> {
         self.ask(Request::Finish {
             copy,
@@ -299,7 +299,7 @@ impl Fixture {
     fn listing(&mut self) -> Vec<(Key, u8, u16, u8, Groups, Groups)> {
         match self.ask(Request::List) {
             Some(Completion::Listing { keys }) => keys,
-            other => panic!("list answered {other:?}"),
+            other => panic!("list responded {other:?}"),
         }
     }
 }
@@ -418,7 +418,7 @@ fn a_request_that_names_what_does_not_fit_is_refused_and_changes_nothing() {
 
     // A request number is taken once.
     fixture.pool.take(QUEUE, RequestId(1), Request::List);
-    assert_eq!(fixture.answer(RequestId(1)), refused(Cause::Request));
+    assert_eq!(fixture.response(RequestId(1)), refused(Cause::Request));
     assert_eq!(fixture.free(UNITS), 2);
 }
 
@@ -488,7 +488,7 @@ fn a_commit_takes_effect_at_its_stamp_and_shares_the_block() {
             after: vec![(PREFILL, 5)],
         },
     );
-    assert_eq!(fixture.answer(id), None);
+    assert_eq!(fixture.response(id), None);
     assert_eq!(
         fixture.pin(2, 0, &[7]),
         Some(Completion::Pinned {
@@ -505,7 +505,7 @@ fn a_commit_takes_effect_at_its_stamp_and_shares_the_block() {
 
     fixture.pool.advance(SERVING, PREFILL, 5);
     fixture.checked();
-    assert_eq!(fixture.answer(id), Some(Completion::Committed));
+    assert_eq!(fixture.response(id), Some(Completion::Committed));
     assert_eq!(
         fixture.pin(2, 0, &[7]),
         Some(Completion::Pinned {
@@ -572,7 +572,7 @@ fn a_commit_outlives_the_release_of_its_block() {
     );
     fixture.pool.advance(SERVING, PREFILL, 2);
     fixture.checked();
-    assert_eq!(fixture.answer(id), Some(Completion::Committed));
+    assert_eq!(fixture.response(id), Some(Completion::Committed));
     assert_eq!(fixture.pool.capacity(QUEUE, UNITS), (3, 0, 1));
 
     fixture.attach(2, PREFILL);
@@ -694,7 +694,7 @@ fn a_clone_is_a_new_private_block_filled_by_the_worker() {
         evicted,
         encodings,
         ..
-    }) = fixture.answer(id)
+    }) = fixture.response(id)
     else {
         panic!("no copy")
     };
@@ -776,11 +776,11 @@ fn a_failed_copy_retires_its_destination_and_frees_its_position() {
             after: vec![(PREFILL, 1)],
         },
     );
-    assert_eq!(fixture.answer(finish), None);
+    assert_eq!(fixture.response(finish), None);
     assert_eq!(fixture.free(UNITS), 2);
     fixture.pool.advance(SERVING, PREFILL, 1);
     fixture.checked();
-    assert_eq!(fixture.answer(finish), Some(Completion::Done));
+    assert_eq!(fixture.response(finish), Some(Completion::Done));
     assert_eq!(fixture.free(UNITS), 3);
     assert_eq!(fixture.allocate(2, 0, 1).len(), 1);
 }
@@ -799,7 +799,7 @@ fn a_store_and_a_load_move_a_key_between_the_device_and_the_host() {
             tier: Tier::Host,
         },
     );
-    let Some(Completion::Copy { keys, from, to, .. }) = fixture.answer(store) else {
+    let Some(Completion::Copy { keys, from, to, .. }) = fixture.response(store) else {
         panic!("no copy")
     };
     assert_eq!(
@@ -837,7 +837,7 @@ fn a_store_and_a_load_move_a_key_between_the_device_and_the_host() {
             keys: vec![key(7), key(9)],
         },
     );
-    let Some(Completion::Copy { keys, from, to, .. }) = fixture.answer(load) else {
+    let Some(Completion::Copy { keys, from, to, .. }) = fixture.response(load) else {
         panic!("no copy")
     };
     assert_eq!((keys, from), (vec![key(7)], vec![(HOST, 0, 1)]));
@@ -854,7 +854,7 @@ fn a_store_and_a_load_move_a_key_between_the_device_and_the_host() {
         Some(Completion::Evicted { keys: Vec::new() })
     );
 
-    // Nothing to load: the request itself is answered.
+    // Nothing to load: the request itself is responded to.
     let none = Request::Load {
         owner: OwnerId(2),
         class: KV,
@@ -896,12 +896,12 @@ fn a_store_reads_no_block_of_another_layout_s_region() {
     };
     let across = fixture.submit((2, 0), store(GroupId(0)));
     assert_eq!(
-        fixture.answer(across),
+        fixture.response(across),
         Some(Completion::Stored { keys: Vec::new() })
     );
 
     let same = fixture.submit(QUEUE, store(PREFILL));
-    let Some(Completion::Copy { from, .. }) = fixture.answer(same) else {
+    let Some(Completion::Copy { from, .. }) = fixture.response(same) else {
         panic!("no copy")
     };
     assert_eq!(from, vec![(UNITS, unit, 1)]);
@@ -965,7 +965,7 @@ fn a_listing_states_no_group_holding_a_block_of_another_layout_s_region() {
         .map(|request| fixture.submit(queue, request))
         .collect();
     let committed = numbers.last().copied().unwrap();
-    assert_eq!(fixture.answer(committed), Some(Completion::Committed));
+    assert_eq!(fixture.response(committed), Some(Completion::Committed));
 
     // Each session lists its own block as held by its group and the other's as no device copy:
     // with no host copy, not at all.
@@ -977,7 +977,7 @@ fn a_listing_states_no_group_holding_a_block_of_another_layout_s_region() {
     };
     assert_eq!(held(fixture.listing()), [(key(7), 1, PREFILL.bit())]);
     let listed = fixture.submit(queue, Request::List);
-    let Some(Completion::Listing { keys }) = fixture.answer(listed) else {
+    let Some(Completion::Listing { keys }) = fixture.response(listed) else {
         panic!("no listing")
     };
     assert_eq!(held(keys), [(key(8), 1, 1)]);
@@ -1052,7 +1052,7 @@ fn a_trajectory_is_saved_from_the_slot_and_restored_into_it() {
             units: 3,
         },
     );
-    let Some(Completion::Copy { from, to, .. }) = fixture.answer(save) else {
+    let Some(Completion::Copy { from, to, .. }) = fixture.response(save) else {
         panic!("no copy")
     };
     assert_eq!(
@@ -1081,7 +1081,7 @@ fn a_trajectory_is_saved_from_the_slot_and_restored_into_it() {
             key: key(5),
         },
     );
-    let Some(Completion::Copy { from, to: into, .. }) = fixture.answer(restore) else {
+    let Some(Completion::Copy { from, to: into, .. }) = fixture.response(restore) else {
         panic!("no copy")
     };
     assert_eq!((from, into), (to, vec![(2, slot, 1)]));
@@ -1163,7 +1163,7 @@ fn an_encoder_output_is_stored_whole_onto_one_rank_s_part() {
             tier: Tier::Host,
         },
     );
-    let Some(Completion::Copy { from, to, .. }) = fixture.answer(store) else {
+    let Some(Completion::Copy { from, to, .. }) = fixture.response(store) else {
         panic!("no copy")
     };
     assert_eq!((from, to), (vec![(5, 0, 3)], vec![(ENCODERS, 0, 6)]));
@@ -1238,7 +1238,7 @@ fn a_trajectory_saved_under_one_layout_is_restored_under_another_through_the_man
     // The layout that saved it copies its bytes as they are; the other names both encodings.
     let same = fixture.submit(QUEUE, restore(4));
     assert!(matches!(
-        fixture.answer(same),
+        fixture.response(same),
         Some(Completion::Copy {
             encodings: None,
             ..
@@ -1247,7 +1247,7 @@ fn a_trajectory_saved_under_one_layout_is_restored_under_another_through_the_man
     let across = fixture.submit(other, restore(4));
     let Some(Completion::Copy {
         from, encodings, ..
-    }) = fixture.answer(across)
+    }) = fixture.response(across)
     else {
         panic!("no copy")
     };
@@ -1263,12 +1263,12 @@ fn a_trajectory_saved_under_one_layout_is_restored_under_another_through_the_man
             after: Vec::new(),
         },
     );
-    assert_eq!(fixture.answer(id), Some(Completion::Restored));
+    assert_eq!(fixture.response(id), Some(Completion::Restored));
 
     // R1: other tensors are refused, and the scheduler takes the refusal as a miss.
     let refused = fixture.submit(unlike, restore(4));
     assert_eq!(
-        fixture.answer(refused),
+        fixture.response(refused),
         Some(Completion::Refused {
             cause: Cause::Class
         })
@@ -1326,7 +1326,7 @@ fn a_load_names_the_encoding_of_the_host_copies_it_reads() {
                 tier: Tier::Host,
             },
         );
-        fixture.answer(store);
+        fixture.response(store);
         let id = fixture.submit(
             queue,
             Request::Finish {
@@ -1335,7 +1335,7 @@ fn a_load_names_the_encoding_of_the_host_copies_it_reads() {
                 after: Vec::new(),
             },
         );
-        fixture.answer(id);
+        fixture.response(id);
     }
     assert_eq!(
         fixture.ask(Request::Evict {
@@ -1413,7 +1413,7 @@ fn a_lend_takes_effect_at_its_stamps_and_its_return_releases_the_owner() {
             after: vec![(PREFILL, 2)],
         },
     );
-    assert_eq!(fixture.answer(lend), None);
+    assert_eq!(fixture.response(lend), None);
     // A lent owner takes no other request.
     assert_eq!(
         fixture.release(1, 0, 1, Vec::new()),
@@ -1423,7 +1423,7 @@ fn a_lend_takes_effect_at_its_stamps_and_its_return_releases_the_owner() {
     );
     fixture.pool.advance(SERVING, PREFILL, 2);
     fixture.checked();
-    assert_eq!(fixture.answer(lend), Some(Completion::Done));
+    assert_eq!(fixture.response(lend), Some(Completion::Done));
     assert_eq!(fixture.free(UNITS), before - 2, "the lent blocks stay");
 
     // The importer's return releases the owner as a detach does.
@@ -1506,7 +1506,7 @@ fn an_import_fills_blocks_of_its_own_from_the_lent_ones_which_it_holds_until_its
     fixture.checked();
     let runs = written.iter().map(|unit| (UNITS, *unit, 1)).collect();
     assert_eq!(
-        fixture.answer(id),
+        fixture.response(id),
         Some(Completion::Imported {
             runs,
             evicted: Vec::new()
@@ -1608,7 +1608,7 @@ fn an_import_without_a_standing_lend_or_of_taken_positions_changes_nothing() {
     assert_eq!(fixture.free(UNITS), before - 3);
     fixture.pool.ended((QUEUE, id), false);
     fixture.checked();
-    assert_eq!(fixture.answer(id), Some(Completion::Failed));
+    assert_eq!(fixture.response(id), Some(Completion::Failed));
     assert_eq!(fixture.free(UNITS), before - 2);
 }
 
@@ -1658,7 +1658,7 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
     /// Submits `request` on `queue` and returns its completion.
     fn asked(fixture: &mut Fixture, queue: (u32, u16), request: Request) -> Option<Completion> {
         let id = fixture.submit(queue, request);
-        fixture.answer(id)
+        fixture.response(id)
     }
 
     /// The import, by the continuation of a request whose prefill ran on the replica of session
@@ -1794,11 +1794,11 @@ fn a_prefetch_brings_the_leading_keys_into_the_host_tier_by_its_deadline() {
     fixture.checked();
     assert_eq!(fixture.listing(), [(key(1), KV, 64, 0b010, 0, 0b11)]);
 
-    // At the deadline the request is answered with what was found; R9: the
+    // At the deadline the request is responded to with what was found; R9: the
     // block of the second key stays held until the task has ended.
     fixture.pool.tick(50);
     assert_eq!(
-        fixture.answer(id),
+        fixture.response(id),
         Some(Completion::Prefetched {
             found: 1,
             evicted: Vec::new()
@@ -1829,7 +1829,7 @@ fn a_prefetch_brings_the_leading_keys_into_the_host_tier_by_its_deadline() {
 
 /// M1 of the data plane's model (`tools/verification/data-plane`): a get by key from the remote
 /// store returns the object's content or fails, and a key whose get failed (its object evicted by
-/// the master, or the connector lost) is not cached: the prefetch is answered without it and its
+/// the master, or the connector lost) is not cached: the prefetch is responded to without it and its
 /// host unit is free again, so the decode computes the page.
 #[test]
 fn a_prefetch_whose_remote_get_failed_caches_nothing_and_frees_its_unit() {
@@ -1850,7 +1850,7 @@ fn a_prefetch_whose_remote_get_failed_caches_nothing_and_frees_its_unit() {
     fixture.checked();
 
     assert_eq!(
-        fixture.answer(id),
+        fixture.response(id),
         Some(Completion::Prefetched {
             found: 1,
             evicted: Vec::new()
@@ -1861,9 +1861,9 @@ fn a_prefetch_whose_remote_get_failed_caches_nothing_and_frees_its_unit() {
 }
 
 #[test]
-fn tasks_past_their_deadlines_at_one_tick_are_answered_in_the_order_of_their_deadlines() {
+fn tasks_past_their_deadlines_at_one_tick_are_responded_to_in_the_order_of_their_deadlines() {
     // Eight prefetches of one key each, the later submitted with the earlier
-    // deadline, all past their deadlines at one tick: the pool answers and
+    // deadline, all past their deadlines at one tick: the pool responds and
     // stops them in the order of their deadlines, whatever order its tables
     // keep them in, so a replay of its inputs produces the same completions.
     let mut fixture = Fixture::with_host_units(8);
@@ -1885,7 +1885,7 @@ fn tasks_past_their_deadlines_at_one_tick_are_answered_in_the_order_of_their_dea
 
     fixture.pool.tick(100);
     fixture.checked();
-    let answered: Vec<RequestId> = fixture
+    let responded: Vec<RequestId> = fixture
         .pool
         .completions()
         .into_iter()
@@ -1901,7 +1901,7 @@ fn tasks_past_their_deadlines_at_one_tick_are_answered_in_the_order_of_their_dea
         })
         .collect();
     let by_deadline: Vec<RequestId> = ids.iter().rev().copied().collect();
-    assert_eq!(answered, by_deadline);
+    assert_eq!(responded, by_deadline);
     let stopped: Vec<RequestId> = fixture
         .pool
         .stopped()
@@ -1951,7 +1951,7 @@ fn a_prefetch_into_a_full_host_tier_evicts_in_the_order_and_names_what_it_evicte
     fixture.pool.done((QUEUE, id), 64);
     fixture.checked();
     assert_eq!(
-        fixture.answer(id),
+        fixture.response(id),
         Some(Completion::Prefetched {
             found: 1,
             evicted: vec![key(2)]
@@ -1968,7 +1968,7 @@ fn a_prefetch_into_a_full_host_tier_evicts_in_the_order_and_names_what_it_evicte
 }
 
 #[test]
-fn a_store_to_the_remote_store_is_answered_when_the_connector_has_put_the_keys() {
+fn a_store_to_the_remote_store_is_responded_to_when_the_connector_has_put_the_keys() {
     let mut fixture = Fixture::new();
     fixture.cached(1, 7);
     let store = fixture.submit(
@@ -1989,7 +1989,7 @@ fn a_store_to_the_remote_store_is_answered_when_the_connector_has_put_the_keys()
             tier: Tier::Remote,
         },
     );
-    assert_eq!(fixture.answer(put), None);
+    assert_eq!(fixture.response(put), None);
     assert_eq!(
         fixture.pool.work((QUEUE, put)),
         [(
@@ -2003,12 +2003,12 @@ fn a_store_to_the_remote_store_is_answered_when_the_connector_has_put_the_keys()
     fixture.pool.done((QUEUE, put), 0);
     fixture.checked();
     assert_eq!(
-        fixture.answer(put),
+        fixture.response(put),
         Some(Completion::Stored { keys: vec![key(7)] })
     );
     assert_eq!(fixture.listing(), [(key(7), KV, 64, 0b111, 0b01, 0b11)]);
 
-    // Nothing left to put: answered at once.
+    // Nothing left to put: responded at once.
     let again = Request::Store {
         group: PREFILL,
         keys: vec![key(7)],
@@ -2060,7 +2060,7 @@ fn a_copy_made_on_trial_is_visible_to_its_epoch_alone_until_the_update_is_commit
         after: Vec::new(),
     };
     let id = fixture.submit(trial, commit);
-    assert_eq!(fixture.answer(id), Some(Completion::Committed));
+    assert_eq!(fixture.response(id), Some(Completion::Committed));
 
     // R8: the serving epoch neither lists nor pins it.
     fixture.attach(1, PREFILL);
@@ -2124,7 +2124,7 @@ fn a_state_names_each_owner_under_its_session_and_each_epoch_with_its_trial() {
         after: Vec::new(),
     };
     let id = fixture.submit(trial, commit);
-    assert_eq!(fixture.answer(id), Some(Completion::Committed));
+    assert_eq!(fixture.response(id), Some(Completion::Committed));
 
     // Owner 1 of each open session, and of a session not open.
     let owners = [
@@ -2212,7 +2212,7 @@ fn a_state_marks_the_units_an_owner_holds_in_another_class() {
                 units: 0,
             },
         );
-        let Some(Completion::Allocated { runs, .. }) = fixture.answer(id) else {
+        let Some(Completion::Allocated { runs, .. }) = fixture.response(id) else {
             panic!("the allocation of the class {class} was refused");
         };
         taken.push(format!("{}:{}", runs[0].0, runs[0].1));
@@ -2586,7 +2586,7 @@ fn a_crossing_waits_for_its_stamps_and_its_task_and_makes_the_block_valid_where_
         QUEUE,
         replicate(1, KV, 0, UNITS, DECODE, vec![(PREFILL, 1)]),
     );
-    assert_eq!(fixture.answer(crossing), None);
+    assert_eq!(fixture.response(crossing), None);
     assert_eq!(fixture.pool.started(), Vec::new());
     let lend = Request::Lend {
         owner: OwnerId(1),
@@ -2625,9 +2625,9 @@ fn a_crossing_waits_for_its_stamps_and_its_task_and_makes_the_block_valid_where_
         runs: run.clone(),
         evicted: Vec::new(),
     });
-    assert_eq!(fixture.answer(crossing), replicated);
+    assert_eq!(fixture.response(crossing), replicated);
 
-    // R5: a crossing into memory that holds the block is answered at once.
+    // R5: a crossing into memory that holds the block is responded to at once.
     for group in [DECODE, PREFILL] {
         let again = replicate(1, KV, 0, UNITS, group, vec![(PREFILL, 2)]);
         assert_eq!(fixture.ask(again), replicated);
@@ -2708,10 +2708,10 @@ fn a_crossing_that_names_what_does_not_fit_is_refused_and_changes_nothing() {
     };
     let pinned = fixture.submit(trial, pin);
     assert!(
-        matches!(fixture.answer(pinned), Some(Completion::Pinned { blocks, .. }) if blocks.len() == 1)
+        matches!(fixture.response(pinned), Some(Completion::Pinned { blocks, .. }) if blocks.len() == 1)
     );
     let crossing = fixture.submit(trial, replicate(1, KV, 0, UNITS, GroupId(1), Vec::new()));
-    assert_eq!(fixture.answer(crossing), refused(Cause::Key));
+    assert_eq!(fixture.response(crossing), refused(Cause::Key));
     assert_eq!(fixture.pool.started(), Vec::new());
 }
 
@@ -2728,10 +2728,10 @@ fn a_detached_owner_s_crossing_holds_its_block_until_its_task_ends() {
     assert_eq!(fixture.free(UNITS), 3);
     fixture.pool.ended((QUEUE, crossing), true);
     fixture.checked();
-    assert_eq!(fixture.answer(crossing), Some(Completion::Failed));
+    assert_eq!(fixture.response(crossing), Some(Completion::Failed));
     assert_eq!(fixture.free(UNITS), 4);
 
-    // A crossing that waits for its stamps holds the block too, and is answered when due.
+    // A crossing that waits for its stamps holds the block too, and is responded to when due.
     fixture.attach(2, PREFILL);
     fixture.allocate(2, 0, 1);
     let waiting = fixture.submit(
@@ -2742,7 +2742,7 @@ fn a_detached_owner_s_crossing_holds_its_block_until_its_task_ends() {
     assert_eq!(fixture.free(UNITS), 3);
     fixture.pool.advance(SERVING, PREFILL, 1);
     fixture.checked();
-    assert_eq!(fixture.answer(waiting), Some(Completion::Failed));
+    assert_eq!(fixture.response(waiting), Some(Completion::Failed));
     assert_eq!(
         (fixture.free(UNITS), fixture.pool.started()),
         (4, Vec::new())
@@ -2855,7 +2855,7 @@ fn a_crossing_takes_a_run_in_the_receiving_region_of_a_memory_where_the_block_ha
 
     // A run of the source run's bytes is taken in process b; the task fills it from process a.
     let crossing = fixture.submit(QUEUE, crossing);
-    assert_eq!((fixture.answer(crossing), fixture.free(4)), (None, 1));
+    assert_eq!((fixture.response(crossing), fixture.free(4)), (None, 1));
     // R11: the run just taken holds nothing yet, and no crossing reads it.
     let unwritten = replicate(1, 1, 0, 4, GroupId(0), Vec::new());
     let refused = Some(Completion::Refused {
@@ -2879,7 +2879,7 @@ fn a_crossing_takes_a_run_in_the_receiving_region_of_a_memory_where_the_block_ha
     let runs = vec![(4, 0, 3)];
     let evicted = Vec::new();
     assert_eq!(
-        fixture.answer(crossing),
+        fixture.response(crossing),
         Some(Completion::Replicated { runs, evicted })
     );
 
@@ -2937,7 +2937,7 @@ fn a_pin_states_a_block_held_in_two_memories_with_both_of_its_runs() {
     fixture.pool.ended((QUEUE, crossing), true);
     fixture.checked();
     assert_eq!(
-        fixture.answer(crossing),
+        fixture.response(crossing),
         Some(Completion::Replicated {
             runs: vec![(4, 0, 3)],
             evicted: Vec::new(),
@@ -3000,12 +3000,12 @@ fn a_crossing_names_the_keys_taking_its_receiving_run_evicted() {
     assert_eq!(fixture.ask(victims), Some(Completion::Done));
     assert_eq!(fixture.free(4), 0);
 
-    // The receiving run evicts the cached block, and the crossing's answer names its key, once
+    // The receiving run evicts the cached block, and the crossing's response names its key, once
     // its task ended.
     fixture.attach(2, GroupId(0));
     fixture.ask(product(2, 3));
     let crossing = fixture.submit(QUEUE, replicate(2, 1, 0, 3, GroupId(1), Vec::new()));
-    assert_eq!(fixture.answer(crossing), None);
+    assert_eq!(fixture.response(crossing), None);
     assert!(fixture.listing().is_empty());
     fixture.pool.ended((QUEUE, crossing), true);
     fixture.checked();
@@ -3013,7 +3013,7 @@ fn a_crossing_names_the_keys_taking_its_receiving_run_evicted() {
         runs: vec![(4, 0, 3)],
         evicted: vec![key(9)],
     };
-    assert_eq!(fixture.answer(crossing), Some(replicated));
+    assert_eq!(fixture.response(crossing), Some(replicated));
 }
 
 #[test]
@@ -3054,9 +3054,9 @@ fn a_product_backed_in_two_processes_is_valid_where_the_crossing_names_its_writt
         runs: vec![(3, 0, 2)],
         evicted: Vec::new(),
     });
-    assert_eq!(fixture.answer(crossing), replicated);
+    assert_eq!(fixture.response(crossing), replicated);
 
-    // Both processes hold it now: another crossing is answered at once.
+    // Both processes hold it now: another crossing is responded to at once.
     let again = replicate(1, 1, 0, 3, GroupId(1), Vec::new());
     assert_eq!(fixture.ask(again), replicated);
 }
@@ -3089,7 +3089,7 @@ fn a_store_fills_the_host_parts_a_host_copy_lacks() {
         parts: vec![parts],
     };
     let stored = fixture.submit(QUEUE, store(PREFILL));
-    assert_eq!(fixture.answer(stored), Some(copy(PREFILL, 0b1)));
+    assert_eq!(fixture.response(stored), Some(copy(PREFILL, 0b1)));
     fixture.finish(stored, true);
     // The host copy holds the prefill group's part alone: the decode group cannot load it.
     assert_eq!(fixture.listing(), [(key(7), KV, 64, 0b011, 0b11, 0b01)]);
@@ -3097,7 +3097,7 @@ fn a_store_fills_the_host_parts_a_host_copy_lacks() {
     // The decode group's store fills the part the copy lacks, in the same host block, and its
     // rank whose part holds the copy writes nothing; one copy fills a host block at a time.
     let filled = fixture.submit(QUEUE, store(DECODE));
-    assert_eq!(fixture.answer(filled), Some(copy(DECODE, 0b10)));
+    assert_eq!(fixture.response(filled), Some(copy(DECODE, 0b10)));
     assert_eq!(fixture.free(HOST), 1);
     let nothing = Some(Completion::Stored { keys: Vec::new() });
     assert_eq!(fixture.ask(store(DECODE)), nothing);
@@ -3190,7 +3190,7 @@ fn a_pool_made_again_from_its_image_carries_a_waiting_crossing() {
     assert_eq!(fixture.free(UNITS), 3);
     fixture.pool.advance(SERVING, PREFILL, 1);
     fixture.checked();
-    assert_eq!(fixture.answer(crossing), Some(Completion::Failed));
+    assert_eq!(fixture.response(crossing), Some(Completion::Failed));
     assert_eq!(fixture.free(UNITS), 4);
 }
 
@@ -3225,7 +3225,7 @@ fn a_pool_made_again_from_its_image_carries_an_import_and_a_borrow() {
     fixture.pool.ended((QUEUE, id), true);
     fixture.checked();
     assert!(matches!(
-        fixture.answer(id),
+        fixture.response(id),
         Some(Completion::Imported { .. })
     ));
     assert_eq!(fixture.free(UNITS), before - 2);

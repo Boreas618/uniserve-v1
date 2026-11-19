@@ -322,7 +322,7 @@ pub enum ChatMessage {
     Tool {
         /// Tool result content.
         content: MessageContent,
-        /// Identifier of the assistant tool call being answered.
+        /// Identifier of the assistant tool call being responded to.
         tool_call_id: String,
     },
     /// Developer instruction message with optional tool declarations.

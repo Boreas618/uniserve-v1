@@ -54,7 +54,7 @@ impl Etcd {
         }
     }
 
-    /// Posts `body` to `path` and reads the answer's first JSON message.
+    /// Posts `body` to `path` and reads the response's first JSON message.
     async fn call(&self, path: &str, body: Value) -> Result<Value> {
         let response = self
             .http
@@ -64,7 +64,7 @@ impl Etcd {
             .await
             .with_context(|| format!("posting {path} to etcd at {}", self.base))?;
         let status = response.status();
-        // A stream's answer (a keep-alive's) is one message per line; the first is the answer.
+        // A stream's response (a keep-alive's) is one message per line; the first is the response.
         let mut response = response;
         let mut text = Vec::new();
         while let Some(chunk) = response.chunk().await? {
@@ -75,7 +75,7 @@ impl Etcd {
         }
         let line = text.split(|&byte| byte == b'\n').next().unwrap_or_default();
         let value: Value = serde_json::from_slice(line)
-            .with_context(|| format!("etcd answered {path} with no JSON ({status})"))?;
+            .with_context(|| format!("etcd responded {path} with no JSON ({status})"))?;
         if !status.is_success() || value.get("error").is_some() {
             bail!("etcd refused {path} ({status}): {value}");
         }
@@ -84,10 +84,10 @@ impl Etcd {
 
     /// A new lease of `ttl` seconds: its id.
     pub(super) async fn grant(&self, ttl: u64) -> Result<i64> {
-        let answer = self
+        let response = self
             .call("/v3/lease/grant", json!({"TTL": ttl.to_string()}))
             .await?;
-        answer
+        response
             .get("ID")
             .and_then(integer)
             .context("etcd granted a lease of no id")
@@ -95,10 +95,10 @@ impl Etcd {
 
     /// Renews lease `lease`: the seconds it lives on, 0 once it expired.
     pub(super) async fn keep_alive(&self, lease: i64) -> Result<i64> {
-        let answer = self
+        let response = self
             .call("/v3/lease/keepalive", json!({"ID": lease.to_string()}))
             .await?;
-        Ok(answer.get("TTL").and_then(integer).unwrap_or(0))
+        Ok(response.get("TTL").and_then(integer).unwrap_or(0))
     }
 
     /// Revokes lease `lease`, deleting every key attached to it.
@@ -112,7 +112,7 @@ impl Etcd {
     /// that puts only at version 0): whether it created it.
     pub(super) async fn create(&self, key: &str, value: &Value, lease: i64) -> Result<bool> {
         let key = encode(key.as_bytes());
-        let answer = self
+        let response = self
             .call(
                 "/v3/kv/txn",
                 json!({
@@ -126,7 +126,7 @@ impl Etcd {
                 }),
             )
             .await?;
-        Ok(answer
+        Ok(response
             .get("succeeded")
             .and_then(Value::as_bool)
             .unwrap_or(false))
@@ -150,13 +150,13 @@ impl Etcd {
 
     /// Every key that starts with `prefix`, with its value.
     pub(super) async fn range(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let answer = self
+        let response = self
             .call(
                 "/v3/kv/range",
                 json!({"key": encode(prefix.as_bytes()), "range_end": encode(&range_end(prefix))}),
             )
             .await?;
-        let Some(kvs) = answer.get("kvs").and_then(Value::as_array) else {
+        let Some(kvs) = response.get("kvs").and_then(Value::as_array) else {
             return Ok(Vec::new());
         };
         kvs.iter()

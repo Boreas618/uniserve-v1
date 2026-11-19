@@ -12,7 +12,7 @@
 //!   when they deepen it enough; and its statistics per tier.
 //! - The write policy: committed full-attention blocks stored to the host, sliding windows only
 //!   before aligned boundaries, each block once, and the host copies stored on to the remote
-//!   store; a block whose store stored nothing offered again only once its answer could differ.
+//!   store; a block whose store stored nothing offered again only once its response could differ.
 //! - What the scheduler knows of the cache (SD §4.5): the eviction order of each region, least
 //!   recently used first, whose head it installs; what `Pinned`, `Refused` and the keys a
 //!   completion evicted correct.
@@ -102,7 +102,7 @@ fn hits(harness: &mut Harness) -> (u64, u64) {
     })
 }
 
-/// Steps until every `Store` to `tier` the buffer pool took has been answered `Stored`.
+/// Steps until every `Store` to `tier` the buffer pool took has been responded to with `Stored`.
 fn stored(harness: &mut Harness, tier: Tier) {
     harness.run_until(100, |harness| {
         let stores = harness
@@ -110,12 +110,15 @@ fn stored(harness: &mut Harness, tier: Tier) {
             .into_iter()
             .filter(|request| matches!(request, Request::Store { tier: of, .. } if *of == tier))
             .count();
-        let answered = harness.answers().into_iter().filter(|answer| match answer {
-            (Request::Store { tier: of, .. }, Completion::Stored { .. }) => *of == tier,
-            (Request::Finish { ok: true, .. }, Completion::Stored { .. }) => tier == Tier::Host,
-            _ => false,
-        });
-        stores > 0 && answered.count() == stores
+        let responded = harness
+            .responses()
+            .into_iter()
+            .filter(|response| match response {
+                (Request::Store { tier: of, .. }, Completion::Stored { .. }) => *of == tier,
+                (Request::Finish { ok: true, .. }, Completion::Stored { .. }) => tier == Tier::Host,
+                _ => false,
+            });
+        stores > 0 && responded.count() == stores
     });
 }
 
@@ -369,10 +372,15 @@ fn window_with_a_hole() -> (Harness, Vec<Key>, Vec<Key>) {
 
     let teacher = harness.submit(sharing(2, 1, 9, 2));
     harness.run_until(10, |harness| {
-        harness.answers().into_iter().any(|answer| match answer {
-            (Request::Pin { class: 1, .. }, Completion::Pinned { blocks, .. }) => blocks.len() == 1,
-            _ => false,
-        })
+        harness
+            .responses()
+            .into_iter()
+            .any(|response| match response {
+                (Request::Pin { class: 1, .. }, Completion::Pinned { blocks, .. }) => {
+                    blocks.len() == 1
+                }
+                _ => false,
+            })
     });
     harness.apply(Message::Cancel(teacher, FinishReason::Cancelled));
     harness.settle(50);
@@ -406,7 +414,7 @@ fn the_hit_is_the_deepest_boundary_every_class_accepts_past_rejected_ones() {
     assert_eq!(harness.first_written(reader, 0), Some(16));
 }
 
-/// `Pinned` corrects what `cache` expects: once an answer showed the window's block 1 gone, a
+/// `Pinned` corrects what `cache` expects: once a response showed the window's block 1 gone, a
 /// reader of the first nine tokens expects the hit at 4, reads exactly the blocks that hold it,
 /// and is admitted in one round (SD §3.5 `Pinned`, §4.5 "What fills it").
 #[test]
@@ -503,12 +511,15 @@ fn a_refused_clone_corrects_what_cache_expects() {
         harness.apply(Message::Acknowledge(id, published));
         harness.finished_with(id, FinishReason::MaxTokens)
     });
-    let refused = harness.answers().into_iter().any(|answer| match answer {
-        (Request::Clone { key, .. }, Completion::Refused { cause }) => {
-            key == tail && cause == Cause::Key
-        }
-        _ => false,
-    });
+    let refused = harness
+        .responses()
+        .into_iter()
+        .any(|response| match response {
+            (Request::Clone { key, .. }, Completion::Refused { cause }) => {
+                key == tail && cause == Cause::Key
+            }
+            _ => false,
+        });
     assert!(refused);
     assert_eq!(harness.first_written(id, lived), Some(4));
 
@@ -547,9 +558,9 @@ fn the_keys_a_completion_evicted_leave_cache() {
     harness.submit(taking);
     harness.settle(100);
     let evicted: Vec<Key> = harness
-        .answers()
+        .responses()
         .into_iter()
-        .flat_map(|answer| match answer {
+        .flat_map(|response| match response {
             (Request::Allocate { .. }, Completion::Allocated { evicted, .. }) => evicted,
             _ => Vec::new(),
         })
@@ -731,7 +742,7 @@ fn full_attention_blocks_are_stored_and_windows_only_before_aligned_boundaries_e
         harness.apply(Message::Acknowledge(id, published.min(4)));
         published >= 6
     });
-    // The stores the write policy asks for follow the commits' answers.
+    // The stores the write policy asks for follow the commits' responses.
     harness.run(10);
     let cached = commits(&harness, harness.owner(id, A).unwrap());
 
@@ -801,9 +812,9 @@ fn host_copies_are_stored_on_to_the_remote_store() {
         assert!(finished.is_some() && remote > finished, "{key:?}");
     }
     let remote_stored: Vec<Key> = harness
-        .answers()
+        .responses()
         .into_iter()
-        .flat_map(|answer| match answer {
+        .flat_map(|response| match response {
             (
                 Request::Store {
                     tier: Tier::Remote, ..
@@ -818,8 +829,8 @@ fn host_copies_are_stored_on_to_the_remote_store() {
     }
 }
 
-/// The keys the buffer pool holds copies of on the host: those each `Copy` answering a `Store`
-/// to the host covered, once the `Finish` of that copy was answered `Stored`.
+/// The keys the buffer pool holds copies of on the host: those each `Copy` responding to a `Store`
+/// to the host covered, once the `Finish` of that copy was responded to with `Stored`.
 fn on_the_host(harness: &Harness) -> HashSet<Key> {
     let completions = harness.pool.completions();
     let covered: HashMap<u64, &Vec<Key>> = completions
@@ -859,7 +870,7 @@ fn offered_once(harness: &Harness, keys: &[Key]) {
 /// host region has room: while the region holds no unit, neither the scheduler nor the policy's
 /// `offload`, which names a block once no request holds it, stores any of them again, and once
 /// the region grows the scheduler offers them again and they are stored (SD §4.4 "The write
-/// policy": a store that stored nothing backs off until something that could change its answer
+/// policy": a store that stored nothing backs off until something that could change its response
 /// happens).
 #[test]
 fn a_block_the_host_had_no_room_for_is_offered_again_once_the_host_has_room() {
@@ -909,7 +920,7 @@ fn a_block_whose_copy_to_the_host_failed_is_offered_again_once_the_host_stores_a
 
 /// Runs token request `id` of a prompt of `tokens` tokens that may generate `max`, with stop
 /// strings, so that it holds its blocks idle once two of its outputs wait for the daemon's
-/// decoder: once the buffer pool answered every `Commit` of it, its outputs are passed and it
+/// decoder: once the buffer pool responded to every `Commit` of it, its outputs are passed and it
 /// runs to its end, giving up blocks `cache` holds. Returns its id and its committed keys.
 fn cached_while_running(
     harness: &mut Harness,
@@ -923,10 +934,13 @@ fn cached_while_running(
     harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
     let owner = harness.owner(id, A).unwrap();
     harness.run_until(20, |harness| {
-        let committed = harness.answers().into_iter().filter(|answer| match answer {
-            (Request::Commit { owner: of, .. }, Completion::Committed) => *of == owner,
-            _ => false,
-        });
+        let committed = harness
+            .responses()
+            .into_iter()
+            .filter(|response| match response {
+                (Request::Commit { owner: of, .. }, Completion::Committed) => *of == owner,
+                _ => false,
+            });
         let count = committed.count();
         count > 0 && count == harness.committed(owner).len()
     });
@@ -995,13 +1009,13 @@ fn the_eviction_order_is_least_recently_used_first_and_its_head_is_installed_as_
     assert_eq!(harness.tokens(growing).len(), 30);
 }
 
-/// A request that ends before the buffer pool answered the commits of its blocks (a prompt that
+/// A request that ends before the buffer pool responded to the commits of its blocks (a prompt that
 /// ends at the token its prefill samples) gives them up as any other: they enter the eviction
 /// order deepest block first, so that its prompt's prefix stays cached longest (SD §4.4 "The
 /// eviction order"; `vllm/v1/core/block_pool.py` `free_blocks`, which a request's blocks enter
 /// tail first).
 #[test]
-fn a_request_that_ends_before_its_commits_are_answered_enters_the_order_deepest_first() {
+fn a_request_that_ends_before_its_commits_are_responded_to_enters_the_order_deepest_first() {
     let mut harness = Deployment::tokens().build();
     let first = harness.submit(token(1, 13, 1));
     harness.settle(100);
@@ -1015,7 +1029,7 @@ fn a_request_that_ends_before_its_commits_are_answered_enters_the_order_deepest_
 /// each reading its prefix from the host: an admission's `Load` allocates the device blocks of
 /// its host part, which `fits` counts beside the blocks it computes, and the eviction order the
 /// scheduler installs ahead of the step's requests covers what they take, the blocks a `Load`
-/// copies to included, so that no admission the scheduler counted as fitting is answered `Full`
+/// copies to included, so that no admission the scheduler counted as fitting is responded to with `Full`
 /// (SD §3.5 `fits`, §4.4 "Pins, loads, clones and prefetches", §4.5 "Installing the order").
 ///
 /// Four prompts of 31 full blocks each leave their blocks on the host and none on the device,
@@ -1073,8 +1087,8 @@ fn host_hits_beyond_what_the_device_has_free_are_admitted_in_turn_and_all_end() 
     }
     // Each read its 31 blocks from the host.
     assert_eq!(hits(&mut harness), (4 * 124, 4 * 124));
-    let refused = harness.answers().into_iter().any(|(request, answer)| {
-        matches!(request, Request::Load { .. }) && matches!(answer, Completion::Full { .. })
+    let refused = harness.responses().into_iter().any(|(request, response)| {
+        matches!(request, Request::Load { .. }) && matches!(response, Completion::Full { .. })
     });
     assert!(!refused, "no admission counted as fitting found no room");
 }
@@ -1154,12 +1168,12 @@ fn a_request_resumed_from_another_epoch_reads_every_block_that_epoch_committed()
         after: after.clone(),
     });
     asks.push(Request::Detach { owner, after });
-    let answers = harness.elsewhere(&asks);
-    let committed = answers
+    let responses = harness.elsewhere(&asks);
+    let committed = responses
         .iter()
-        .filter(|answer| **answer == Completion::Committed)
+        .filter(|response| **response == Completion::Committed)
         .count();
-    assert_eq!(committed, 5, "{answers:?}");
+    assert_eq!(committed, 5, "{responses:?}");
 
     // The daemon resubmits it at once, with what it generated.
     let mut resumed = token(1, 7, 20);
@@ -1183,7 +1197,7 @@ fn a_request_resumed_from_another_epoch_reads_every_block_that_epoch_committed()
 
 /// A prompt's recurrent-state checkpoint cached without the attention blocks before it: request
 /// 1 commits both, then another epoch evicts its attention blocks, which this scheduler learns
-/// only from its own answers. Request 2 of the same prompt expects its 32 whole-block tokens as
+/// only from its own responses. Request 2 of the same prompt expects its 32 whole-block tokens as
 /// its hit, pins the checkpoint and finds no attention block, so its hit is 0 and its first chunk
 /// computes the prompt from its start, keeping the state at boundary 32, where its table holds
 /// the pinned checkpoint read-only. The chunk keeps into a private block allocated at that
@@ -1244,7 +1258,7 @@ fn a_prefill_waiting_for_its_blocks_leaves_the_step_to_the_requests_that_are_rea
     let decoding = harness.submit(token(1, 4, 50));
     harness.run_until(50, |harness| !harness.tokens(decoding).is_empty());
 
-    // Its first chunk computed, the prefilling request's later blocks are answered no more.
+    // Its first chunk computed, the prefilling request's later blocks are responded to no more.
     let prefilling = harness.submit(token(2, 64, 4));
     harness.run_until(50, |harness| {
         !harness
@@ -1277,12 +1291,12 @@ fn a_prefill_waiting_for_its_blocks_leaves_the_step_to_the_requests_that_are_rea
     });
 }
 
-/// A `Full` answered while the scheduler's `available` showed room leaves the region's view
+/// A `Full` responded while the scheduler's `available` showed room leaves the region's view
 /// stale, and the request asks again only once the buffer pool's own word shows the units (SD
 /// §4.5 "A stale view"; `tools/verification/scheduler`, S3). Here another epoch of the same layout
 /// pins blocks the scheduler listed as unpinned, so the units of its eviction order beyond the
 /// head it installed are units no allocation of its queue pair can take: before, every step
-/// admitted the request again from that order and was answered `Full` again for as long as the
+/// admitted the request again from that order and was responded to with `Full` again for as long as the
 /// other epoch held them.
 #[test]
 fn a_full_against_a_stale_view_is_asked_again_only_once_the_buffer_pools_word_shows_room() {
@@ -1353,8 +1367,8 @@ fn a_full_against_a_stale_view_is_asked_again_only_once_the_buffer_pools_word_sh
     // watermark.
     let id = harness.submit(token(1, 40, 8));
     let fulls = |harness: &Harness| {
-        let answers = harness.answers().into_iter();
-        answers
+        let responses = harness.responses().into_iter();
+        responses
             .filter(|(request, completion)| {
                 matches!(request, Request::Allocate { .. })
                     && matches!(completion, Completion::Full { .. })

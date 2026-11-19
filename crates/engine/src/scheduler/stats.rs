@@ -4,7 +4,7 @@
 //!
 //! The report message is the accumulator. Counters add into it where the scheduler acts: a batch
 //! submitted, a batch's output applied, a verification's drafts, an admission's queue wait and
-//! hit, a call left out of a step because its blocks had not arrived, a transfer's answer.
+//! hit, a call left out of a step because its blocks had not arrived, a transfer's response.
 //! Publishing takes the report
 //! and starts the next interval from an empty one that keeps the lifetime values (the batches
 //! submitted, the longest queue wait, each domain's credits in flight and their peak); the gauges
@@ -165,7 +165,7 @@ impl Scheduler {
         }
     }
 
-    /// Counts the verification of row `row` of `batch`, which `call` answered: its drafts are the
+    /// Counts the verification of row `row` of `batch`, which `call` responded: its drafts are the
     /// call's input tokens after the first, the accepted ones the leading committed tokens equal
     /// to them, the rejected ones the rest, and the committed ones every token `call` committed.
     /// A call with no drafts is a decode and counts nothing here.
@@ -265,7 +265,7 @@ impl Scheduler {
         add(&mut self.stats.given_up_draft_blocks, u64::from(blocks));
     }
 
-    /// Counts the answer to a handoff's `Import` of pages (`super::handoff`): `Imported` is one
+    /// Counts the response to a handoff's `Import` of pages (`super::handoff`): `Imported` is one
     /// more import and the blocks it filled, a run each; `Failed` is one more failed import.
     pub(super) fn count_import(&mut self, completion: &Completion) {
         match completion {

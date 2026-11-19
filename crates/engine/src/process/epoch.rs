@@ -49,7 +49,7 @@ use crate::scheduler::Message;
 /// requests otherwise) it runs every request it holds to its end, admitting the queued ones in
 /// their turn. With `shrink` it gives its device regions back as they end.
 /// Returns each scheduler's reply, in the schedulers' order, which arrives once it holds no
-/// request (and with `shrink`, once its regions answered their last `Resize`); a drained
+/// request (and with `shrink`, once its regions responded to their last `Resize`); a drained
 /// scheduler then forms no batch until it is resumed ([`promote`]).
 ///
 /// The replies are the caller's to wait for: a request ends only once the daemon acknowledged
@@ -465,7 +465,7 @@ pub(crate) fn promote(
     Ok(())
 }
 
-/// The session the head opened: its layout, and the buffer pool's answer with each region's
+/// The session the head opened: its layout, and the buffer pool's response with each region's
 /// segment table as the Storage Server holds it.
 ///
 /// # Errors

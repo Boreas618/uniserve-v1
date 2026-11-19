@@ -1,7 +1,7 @@
 //! The copies a worker runs: `Clone`, `Load`, `Store` to the host, `Save`
 //! and `Restore`, and the `Finish` that ends each.
 //!
-//! The handler allocates the destination and answers `Copy` with the runs to
+//! The handler allocates the destination and responds with `Copy` with the runs to
 //! read and to write. The copy holds what it reads and what it writes until
 //! its `Finish` takes effect, which is when the `completed` of the copy's
 //! group has reached the stamp of the `Finish`: the worker has then ended
@@ -646,7 +646,7 @@ impl BufferPool {
         completion
     }
 
-    /// A load's copy ended well: what the owner's table gets, and the answer
+    /// A load's copy ended well: what the owner's table gets, and the response
     /// of its `Finish`, which is `Duplicate` when a key of the request kept
     /// another block.
     fn loaded(
@@ -657,7 +657,7 @@ impl BufferPool {
         memory: Memories,
         duplicate: bool,
     ) -> (Held, Completion) {
-        let answer = if duplicate {
+        let response = if duplicate {
             Completion::Duplicate
         } else {
             Completion::Loaded
@@ -665,7 +665,7 @@ impl BufferPool {
         if copy.fill {
             // The group's memory of the shared block holds its content.
             copy.write.valid.set(copy.write.valid.get().and(memory));
-            return (Held::Shared(Rc::clone(&copy.write)), answer);
+            return (Held::Shared(Rc::clone(&copy.write)), response);
         }
 
         copy.write.valid.set(Validity::In(memory));
@@ -686,7 +686,7 @@ impl BufferPool {
         // The block is shared on the device and pinned for the owner.
         entry.device.push((Rc::clone(&copy.write), maker));
         copy.write.cached.set(Some(key));
-        (Held::Shared(Rc::clone(&copy.write)), answer)
+        (Held::Shared(Rc::clone(&copy.write)), response)
     }
 
     /// A store's or a save's copy ended well: the host block is the key's
@@ -696,7 +696,7 @@ impl BufferPool {
     /// store that filled the key's host copy adds the parts it wrote.
     fn stored(&mut self, client: ClientId, copy: &Copy, key: Key) -> Completion {
         // A save reads its owner's slot.
-        let answer = if copy
+        let response = if copy
             .reads
             .first()
             .is_some_and(|block| block.class.is_none())
@@ -709,7 +709,7 @@ impl BufferPool {
             copy.write
                 .valid
                 .set(copy.write.valid.get().and(copy.memory));
-            return answer;
+            return response;
         }
         // A copy ends while its session is open, which states the class of the host block it
         // wrote.
@@ -734,6 +734,6 @@ impl BufferPool {
             copy.write.cached.set(Some(key));
             copy.write.valid.set(Validity::In(copy.memory));
         }
-        answer
+        response
     }
 }

@@ -151,7 +151,7 @@ struct Daemon {
 
 /// Starts the built `uniserve engine` with `launch`, written into `directory` and passed as the
 /// inherited descriptor of that file (`proto::LAUNCH_OPTION`), and plays its daemon up to the
-/// claim, which it makes at `storage` for the engine and answers with: the engine says hello and
+/// claim, which it makes at `storage` for the engine and responds with: the engine says hello and
 /// `Starting` on its request interface, says hello on its process interface and claims. The process also inherits the
 /// descriptors `inherited` open, as the daemon's supervisor places the sockets it reserved for a
 /// scheduler node.
@@ -217,7 +217,7 @@ fn started(
     };
     assert_eq!(starting.state, wire::EngineState::Starting as i32);
 
-    // The process interface: hello, welcome, the claim answered with the Storage Server.
+    // The process interface: hello, welcome, the claim responded with the Storage Server.
     let mut processes = accept(&processes_socket, &mut engine, LONG);
     let hello: proto::process::Hello = processes.recv(LONG).unwrap().unwrap();
     // Every later link offers the one version the request link agreed on.
@@ -325,7 +325,7 @@ fn holds_session(storage: &StorageServer, epoch: u64, generation: u64) -> bool {
     }
 }
 
-/// Sends the engine command `kind` on `requests` and returns its `Operated` answer's error, empty
+/// Sends the engine command `kind` on `requests` and returns its `Operated` response's error, empty
 /// when every rank ran it.
 fn operated(requests: &mut Connection, id: u64, kind: wire::engine_command::Kind) -> String {
     requests
@@ -817,7 +817,7 @@ fn an_epoch_of_two_processes_of_one_host_standing_for_two_hosts_serves_and_shuts
     let peer = two_host_launch(&there, "b", reserved.world(None));
 
     // The scheduler node accepts its peer before its rank loads; the peer registers once its
-    // daemon answered its claim.
+    // daemon responded to its claim.
     let mut a = started(
         &here,
         &head,

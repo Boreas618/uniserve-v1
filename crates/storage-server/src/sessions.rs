@@ -2,7 +2,7 @@
 //! (`specs/buffer-pool.md` §11, §12.4, §14.1).
 //!
 //! The pools and their queue pairs live on a thread of their own
-//! ([`polling`]); the main loop answers what travels on the socket and runs
+//! ([`polling`]); the main loop responds to what travels on the socket and runs
 //! the pools' tasks on its children.
 //!
 //! - **Sessions.** An engine's main process, a head of its epoch, opens the
@@ -37,7 +37,7 @@
 //!   into the Transfer Server's spans and the connector's pages.
 //! - **Segments.** The head grants a device region's memory space each
 //!   segment the engine's ranks created ([`Request::Grant`]), and withdraws
-//!   one before they release it ([`Request::Withdraw`]); `Open`'s answer
+//!   one before they release it ([`Request::Withdraw`]); `Open`'s response
 //!   states each region's segment table.
 //! - **Tasks.** A transfer between worker groups goes to the Transfer
 //!   Server as one task of spans, field by field and rank by rank, from each

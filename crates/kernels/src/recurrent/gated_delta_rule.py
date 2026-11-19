@@ -101,7 +101,7 @@ def _product(left, right):
 def _decay_and_step(a, b, a_log, dt_bias):
     """``(g, β)`` of FP32 projections ``a`` and ``b`` for one head's FP32 ``A_log``, ``dt_bias``."""
     x = a + dt_bias
-    # `log(1 + exp(x))` without overflow; above the threshold torch answers `x` itself.
+    # `log(1 + exp(x))` without overflow; above the threshold torch returns `x` itself.
     softplus = tl.maximum(x, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(x)))
     softplus = tl.where(x > _SOFTPLUS_THRESHOLD, x, softplus)
     g = -tl.exp(a_log) * softplus
@@ -145,7 +145,7 @@ def _recurrent(
     KEY_DIM: tl.constexpr,  # noqa: N803
     VALUE_DIM: tl.constexpr,  # noqa: N803
 ):
-    """Traverse ``count`` tokens one at a time from ``state``; answer the state after the last.
+    """Traverse ``count`` tokens one at a time from ``state``; return the state after the last.
 
     ``within`` is the offset of each element of the program's ``[key_dim, BLOCK]`` tile in one
     head's stored matrix, the trail's as the slot's.
@@ -206,7 +206,7 @@ def _chunked(
     CHUNK: tl.constexpr,  # noqa: N803
     LEVELS: tl.constexpr,  # noqa: N803
 ):
-    """Traverse the row's chunks from ``state``; answer the state after the last token."""
+    """Traverse the row's chunks from ``state``; return the state after the last token."""
     keys = tl.arange(0, KEY_DIM)
     lanes = tl.arange(0, CHUNK)
     lower = lanes[:, None] >= lanes[None, :]

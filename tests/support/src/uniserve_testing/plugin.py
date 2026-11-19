@@ -165,7 +165,7 @@ def run_devices(pytestconfig: pytest.Config) -> tuple[int, ...]:
     return _run_devices(pytestconfig)
 
 
-# pytest-xdist calls this hook for `-n auto` and takes the first answer, so
+# pytest-xdist calls this hook for `-n auto` and takes the first response, so
 # this one runs before xdist's own (the host's CPU count); it is optional so
 # that a session of an environment without pytest-xdist still loads the
 # plugin.

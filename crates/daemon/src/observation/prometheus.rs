@@ -1,5 +1,5 @@
 //! The `stats` table in Prometheus' text exposition format (version 0.0.4), which `/metrics`
-//! answers (`specs/design.md` §9): every metric the store keeps, the base's and the probes'.
+//! responds (`specs/design.md` §9): every metric the store keeps, the base's and the probes'.
 //!
 //! The store keeps each series in buckets of a second; a scrape reads every bucket the store
 //! still holds and states each series as one sample, its revisions combined:

@@ -41,7 +41,7 @@
 //! scheduler serves (`worker::Worker::shadow`). The scheduler does not know of it: the engine's
 //! control thread opens a pass of the prepared generation on a [`Shadow`], and while the pass is
 //! open `submit` also hands the route each batch whose group and shape the pass has not shadowed
-//! yet as a shadow batch of that generation, right after the batch itself. The pass answers once
+//! yet as a shadow batch of that generation, right after the batch itself. The pass responds once
 //! every shadow batch it started has ended.
 
 pub mod peers;
@@ -65,12 +65,12 @@ use crate::worker::completion::{Status, Submission};
 ///
 /// - `submit`: the batch's output arrives exactly once as [`Message::Output`].
 /// - `map`: a completion that gives entries (`Attached`, `Allocated`, `Pinned`, `Transferred`,
-///   `Copy`, and the answers to a copy's `Finish`: `Loaded`, `Cloned`, `Duplicate`), with the
-///   request it answers and that request's number, is written into `group`'s device block tables
+///   `Copy`, and the responses to a copy's `Finish`: `Loaded`, `Cloned`, `Duplicate`), with the
+///   request it responds and that request's number, is written into `group`'s device block tables
 ///   at the positions the request names, under `slot` (the slot row of the request's owner on
 ///   that group; for a group that reads a class it does not write, the slot of the request's own
 ///   owner there), or its copies are queued, before the group's next batch launches. The entries
-///   of a `Load` or a `Clone` appear with the answer to its `Finish`, read-only for a `Load` and
+///   of a `Load` or a `Clone` appear with the response to its `Finish`, read-only for a `Load` and
 ///   writable for a `Clone`. The executor writes no entry from any other source. A queued copy
 ///   runs with the group's next batch, and its `Finish { copy, ok, after }`, with the group's
 ///   stamp, returns in [`Message::Submit`].
@@ -400,7 +400,7 @@ impl Shadow {
     /// `generation`. Once every shadow batch the pass started has ended, and at least one has,
     /// the pass closes and `reply` receives `Ok(())`, or [`Error::Executor`] with its first
     /// failure: a pair of kernels beyond its tolerance, or a shadow batch the ranks refused
-    /// or failed. A pass still open is ended first, unanswered.
+    /// or failed. A pass still open is ended first, without a response.
     pub fn open(&mut self, generation: u64, reply: Sender<Result<(), Error>>) {
         self.passes += 1;
         self.pass = Some((generation, reply));
@@ -409,7 +409,7 @@ impl Shadow {
         self.failure = None;
     }
 
-    /// Ends the open pass, if any, unanswered: its reply's receiver finds the channel
+    /// Ends the open pass, if any, without a response: its reply's receiver finds the channel
     /// disconnected. No further batch is shadowed; the shadow batches in flight still run, and
     /// how they end is dropped.
     pub fn end(&mut self) {
@@ -432,7 +432,7 @@ impl Shadow {
         Some((self.passes, shadow))
     }
 
-    /// A shadow batch of pass `pass` ended with `result`. The pass closes and answers once none
+    /// A shadow batch of pass `pass` ended with `result`. The pass closes and responds once none
     /// of its shadow batches is in flight. A shadow batch of a pass that was ended or replaced
     /// changes nothing.
     fn ended(&mut self, pass: u64, result: Result<(), String>) {

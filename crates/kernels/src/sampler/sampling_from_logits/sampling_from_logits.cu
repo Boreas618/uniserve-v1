@@ -363,7 +363,7 @@ __device__ __forceinline__ void finish(int32_t* tokens, int32_t* valid, int row,
 }
 
 /// Lists every token whose key is at least `floor` in shared memory as its
-/// sort word, `~key << 32 | id`, and answers how many. The caller has counted
+/// sort word, `~key << 32 | id`, and returns how many. The caller has counted
 /// them: at most `kCapacity`. Each warp appends a chunk's candidates at once,
 /// so the list's order is the warps' and the selection sorts it.
 __device__ int list_candidates(Shared& shared, const float* row, int vocabulary, u32 floor) {

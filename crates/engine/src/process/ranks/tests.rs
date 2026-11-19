@@ -3,14 +3,14 @@
 //! (`specs/buffer-pool.md` §14.1).
 //!
 //! The text rank: its load to its division, the session the engine opens over the layout its
-//! units state, the segments the rank creates once the answer shows the region new and the head
+//! units state, the segments the rank creates once the response shows the region new and the head
 //! grants, the worker spawned over the rank's runner, which maps the session's completions into
 //! its block tables, and successor epochs of the same layout, whose ranks map those segments at
 //! the region's numbering whatever their own division counted.
 //! Its model is the Qwen3-MoE fixture of the `qwen3` crate, loaded from its shard headers alone.
 //!
 //! The media rank: its load and its runners' profile run, the session's media regions and
-//! classes, its opening over the answer's numbers, the worker spawned over its media runners,
+//! classes, its opening over the response's numbers, the worker spawned over its media runners,
 //! whose tables map a product the session allocates, and what its group states. Its model is a
 //! released FastH3 checkpoint, loaded from its shard headers alone; the checkpoint is not part of
 //! the repository, so the test is ignored by default and fails when the checkpoint is missing.
@@ -87,11 +87,11 @@ fn ask(pair: &mut QueuePair, number: u64, request: &Request) -> Completion {
         // The counts are taken before the look, so a record written after it rings.
         let seen = pair.signals();
         if pair.next_completion(&mut record).unwrap() {
-            let (answered, completion) = Completion::decode(&record).unwrap();
+            let (responded, completion) = Completion::decode(&record).unwrap();
             assert_eq!(
-                answered,
+                responded,
                 RequestId(number),
-                "{completion:?} answers another request"
+                "{completion:?} responds to another request"
             );
             return completion;
         }
@@ -260,7 +260,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     assert_eq!(capacity.call_window, 2);
     assert_eq!(capacity.eos_token_ids, vec![2]);
 
-    // A successor epoch of the same layout names the same region, whose answer states the
+    // A successor epoch of the same layout names the same region, whose response states the
     // segments the first epoch's rank created: its rank lays its planes out over them and
     // creates none.
     let mut successor = launch.clone();
@@ -312,8 +312,8 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     let mut other_client = StorageClient::connect_head(&server.socket, DEPLOYMENT, 3, 3).unwrap();
     let _other_pairs = other_client.open(other_open).unwrap();
     let (held, other_opened) = {
-        let (held, answered) = other_client.session().unwrap();
-        (held.clone(), answered.clone())
+        let (held, responded) = other_client.session().unwrap();
+        (held.clone(), responded.clone())
     };
     assert_eq!(other_opened.limits[kv], units);
     assert_eq!(held.regions[kv].limit, units);
@@ -610,7 +610,7 @@ fn a_meta_media_rank_opens_its_media_memory_and_spawns_its_runners() {
         .sum();
     assert!(u64::from(products.units) >= request_units * u64::from(SLOTS));
 
-    // The session opens, the rank opens its memory over the answer's numbers and creates no
+    // The session opens, the rank opens its memory over the response's numbers and creates no
     // segment, and its worker is spawned over its media runners.
     let mut client =
         StorageClient::connect_head(&server.socket, DEPLOYMENT, launch.epoch, launch.engine)
@@ -1698,7 +1698,7 @@ fn the_e1_deployment_starts_within_its_gpu_s_quota_at_a_fraction_of_0_70() {
 }
 
 /// The head of `launch`'s epoch on `server`, its session open over the layout of `ranks`, and
-/// that layout with the session's answer.
+/// that layout with the session's response.
 fn opened_session(
     server: &StorageServer,
     launch: &EngineArgs,

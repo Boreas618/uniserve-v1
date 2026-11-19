@@ -118,7 +118,7 @@ pub fn chat_files(class: &str, template: &str) -> BTreeMap<String, String> {
 }
 
 /// The tests' family `family` bound to a checkpoint whose template is
-/// [`FIRST_MESSAGE`] and whose tokenizer is [`configured_tokenizer`], answering no reasoning
+/// [`FIRST_MESSAGE`] and whose tokenizer is [`configured_tokenizer`], responding no reasoning
 /// apart from content, as the serving tests' deployments do.
 pub fn binding(family: &str) -> Arc<Binding> {
     let bind = Bind {
@@ -148,7 +148,7 @@ pub fn session_of(family: &str, tools: Option<Vec<scheduling::processing::Tool>>
             tools,
             prompt: Vec::new(),
         })
-        .expect("the instance answers")
+        .expect("the instance responds")
         .expect("the parser opens");
     session
 }

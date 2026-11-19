@@ -409,7 +409,7 @@ impl RetainedWeights for CpuWeights {
 ///
 /// A load over this store runs the same decisions over the shard headers as a load over a
 /// device's store and reads no weight's payload, because every key is held already
-/// ([`RetainedWeights::retained`] answers a meta tensor of the extents asked for), so the loader
+/// ([`RetainedWeights::retained`] returns a meta tensor of the extents asked for), so the loader
 /// never produces a weight's bytes. A key asked twice gives the same tensor, as a device store
 /// returns a key it holds, so two modules that share a weight on the device share it here too;
 /// a table the model writes after the load is a tensor of its own each time. Each tensor lies

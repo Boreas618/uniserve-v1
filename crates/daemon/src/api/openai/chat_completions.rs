@@ -4,7 +4,7 @@
 //! The handler parses the body (the schema's `validator` rules in
 //! `ValidatedJson`), checks the model it names, submits the request
 //! (`Leader::generate`: the deployment's `Processor`, the hold, an engine)
-//! and answers with the body `run::GenerationRun` drives one engine event at
+//! and responds with the body `run::GenerationRun` drives one engine event at
 //! a time through the request's `OutputProcessor`. Its sink writes each
 //! `RequestOutput`: [`ChatCollector`] folds them into one
 //! `ChatCompletionResponse`; [`ChatStreamEmitter`] maps them to
@@ -69,7 +69,7 @@ pub(crate) fn router(app: Arc<AppState>) -> Router {
 ///
 /// Returns an SSE stream when `stream` is set and one JSON completion
 /// otherwise. A request the deployment refuses, and a failure of a response
-/// answered as one document, become `ApiError` responses; errors after an SSE
+/// responded as one document, become `ApiError` responses; errors after an SSE
 /// stream has started are reported inside the stream.
 async fn chat_completions(
     State(app): State<Arc<AppState>>,
@@ -104,8 +104,8 @@ async fn chat_completions(
         Err(error) => return error.into_response(),
     };
 
-    // A streamed response writes its head at once and answers as server-sent
-    // events; a response answered as one document holds its head until the
+    // A streamed response writes its head at once and responds as server-sent
+    // events; a response returned as one document holds its head until the
     // document exists, so its status is its result.
     let (session, content_type, opening): (Box<dyn Session>, _, _) = if stream {
         let sink = ChatStreamEmitter::new(output.response());
@@ -1141,7 +1141,7 @@ mod tests {
     /// Serving events of a Qwen3 thinking response, in the order the
     /// assembler emits them: the update of token 10 produces reasoning, and
     /// the update of token 11 closes the reasoning block and starts the
-    /// answer before its `TokenDelta` arrives.
+    /// response before its `TokenDelta` arrives.
     fn thinking_response() -> Vec<Result<RequestOutput, crate::api::output::OutputError>> {
         vec![
             Ok(RequestOutput::Accepted {

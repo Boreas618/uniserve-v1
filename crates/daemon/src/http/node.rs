@@ -5,7 +5,7 @@
 //! The node binds its listeners when it starts ([`super::serve`]): the client API's address and
 //! the admin API's Unix socket in its instance directory. It serves them for its whole life,
 //! dispatching every client request to the deployment that serves, `503` while none serves. The
-//! node itself answers the admin API's two endpoints: the deployment's policy
+//! node itself responds to the admin API's two endpoints: the deployment's policy
 //! (`/admin/policy`), the one way it changes, and its observation store (`/admin/query`), the
 //! one way its state is read.
 //!
@@ -185,7 +185,7 @@ pub(crate) struct Node {
     trace: std::sync::OnceLock<Option<Arc<crate::updates::trace::Trace>>>,
 }
 
-/// Why a change of the deployment did not converge, with the status its request is answered
+/// Why a change of the deployment did not converge, with the status its request is responded to
 /// with.
 struct ChangeError {
     status: StatusCode,
@@ -320,8 +320,8 @@ pub(crate) async fn run(
     });
     // A deployment the previous image passed on serves the first request the listener
     // accepts: the listener's backlog holds the connections that arrive across the exec until
-    // its routes are the node's, so none of them is answered that no deployment serves. A
-    // deployment the node starts itself has no routes until it is up, and the node answers its
+    // its routes are the node's, so none of them is responded to that no deployment serves. A
+    // deployment the node starts itself has no routes until it is up, and the node responds to its
     // requests `503` meanwhile. An error here is a deployment task that ended before it served,
     // whose end the node reads below.
     let _ = routes.await;
@@ -1539,7 +1539,7 @@ struct QueryParameters {
 /// as JSON by default, as an Arrow IPC stream for `Accept: application/vnd.apache.arrow.stream`,
 /// or, for `Accept: text/event-stream`, as a stream of the statement's rows over every `events`
 /// row appended from now on, resumed after `Last-Event-ID`. A statement that does not plan is
-/// answered `400`.
+/// responded to with `400`.
 async fn query(State(node): State<Arc<Node>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let accept = parts
@@ -1734,7 +1734,7 @@ mod tests {
 
     /// A node serves its admin API and the command's socket: a package a start would refuse,
     /// or one of another name, is refused there and writes no revision; the observation store
-    /// answers SQL.
+    /// responds SQL.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_node_refuses_what_a_start_refuses() {
         let leader = Arc::new(crate::test_support::served_engine(
@@ -1807,7 +1807,7 @@ mod tests {
         };
 
         // The node's deployment serving is a `log` event of the node's, which the observation
-        // store answers once the deployment serves.
+        // store responds once the deployment serves.
         loop {
             let (head, body) = exchange(
                 connect().await,
@@ -1856,14 +1856,14 @@ mod tests {
             let mut line = serde_json::to_vec(&submit).unwrap();
             line.push(b'\n');
             writer.write_all(&line).await.unwrap();
-            let mut answer = String::new();
+            let mut response = String::new();
             tokio::io::AsyncBufReadExt::read_line(
                 &mut tokio::io::BufReader::new(reader),
-                &mut answer,
+                &mut response,
             )
             .await
             .unwrap();
-            let report: super::super::command::Report = serde_json::from_str(&answer).unwrap();
+            let report: super::super::command::Report = serde_json::from_str(&response).unwrap();
             let super::super::command::Report::Ended {
                 record: None,
                 refused: Some(refused),
@@ -1880,7 +1880,7 @@ mod tests {
         }
         assert_eq!(revisions.current().unwrap(), Some(1));
 
-        // The observation store answers SQL over its two tables, in a GET's query or a POST's
+        // The observation store responds SQL over its two tables, in a GET's query or a POST's
         // form; a statement that does not plan is refused.
         let form = b"q=SELECT+name+FROM+stats";
         let (head, _) = exchange(

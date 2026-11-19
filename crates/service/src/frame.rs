@@ -144,7 +144,7 @@ fn header(inbox: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Sends the start of `bytes` on `socket` in one `sendmsg`, with `descriptors` attached when there
-/// are any, and answers how many bytes the socket accepted. An interrupted call is retried.
+/// are any, and returns how many bytes the socket accepted. An interrupted call is retried.
 ///
 /// # Errors
 ///
@@ -185,7 +185,7 @@ pub fn send_with_descriptors(
 }
 
 /// Receives into `buffer` from `socket` in one `recvmsg`, queueing every descriptor that arrived
-/// with the bytes into `descriptors`, and answers how many bytes arrived; zero means the peer
+/// with the bytes into `descriptors`, and returns how many bytes arrived; zero means the peer
 /// closed. An interrupted call is retried.
 ///
 /// # Errors
@@ -249,7 +249,7 @@ mod tests {
         text
     }
 
-    /// Receives until `inbox` holds one whole frame and answers it.
+    /// Receives until `inbox` holds one whole frame and responds to it.
     fn receive_frame(
         socket: &UnixStream,
         inbox: &mut Vec<u8>,

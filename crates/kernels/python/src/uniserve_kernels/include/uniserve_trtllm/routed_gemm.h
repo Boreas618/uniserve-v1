@@ -125,7 +125,7 @@ int refuse_geometry(Call* call) {
 
 // The launch itself: every check the entry makes, then the library's product.
 //
-// It answers 0 or a refusal with `call->error` filled, and it may throw: the library's runner
+// It returns 0 or a refusal with `call->error` filled, and it may throw: the library's runner
 // construction and its own `TLLM_CHECK`s raise `TllmException`, which `entry` turns into a message.
 template <typename Product, typename Call>
 int launch(Call* call, void* stream) {
@@ -198,7 +198,7 @@ int launch(Call* call, void* stream) {
 // nothing may unwind: the process ends and the only message a log holds is the runtime's own
 // (`internal error: entered unreachable code`), which names neither the operator nor the reason
 // the library refused. A thrown `TllmException` states one, so it goes into the call's error buffer
-// and the entry answers a refusal like every other one it makes.
+// and the entry returns a refusal like every other one it makes.
 template <typename Product, typename Call>
 int entry(Call* call, void* stream) {
   if (call == nullptr) {

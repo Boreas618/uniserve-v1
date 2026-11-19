@@ -434,7 +434,7 @@ impl Communicator {
     /// every member passes the same list, and disjoint subgroups get distinct
     /// colours. A rank that is not in `ranks` still calls this, because the
     /// split is collective over the parent; it passes `NCCL_SPLIT_NOCOLOR` and
-    /// answers `None`, since NCCL hands it no communicator.
+    /// returns `None`, since NCCL hands it no communicator.
     ///
     /// The child is destroyed before its parent: a parent cannot retire while
     /// a child still communicates. `ranks` must be non-empty and must contain

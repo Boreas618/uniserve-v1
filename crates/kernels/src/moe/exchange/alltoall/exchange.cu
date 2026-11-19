@@ -152,7 +152,7 @@ Peers peers_of(const Transport& transport) {
   return peers;
 }
 
-/// Writes `message` into an entry's error buffer and answers its status.
+/// Writes `message` into an entry's error buffer and returns its status.
 int32_t refuse(char* error, const char* message) {
   std::snprintf(error, UNISERVE_MESSAGE, "%s", message);
   return 1;
@@ -212,7 +212,7 @@ int32_t map_storage(Transport& transport, const UniserveGroup* group, char* erro
   CUmemAllocationProp prop = allocation_prop(static_cast<int>(transport.device),
                                              CU_MEM_HANDLE_TYPE_FABRIC);
 
-  // Fabric first; a driver or a container without it answers at the allocation.
+  // Fabric first; a driver or a container without it returns at the allocation.
   CUmemAllocationHandleType kind = CU_MEM_HANDLE_TYPE_FABRIC;
   CUmemGenericAllocationHandle own{};
   status = cuMemCreate(&own, transport.window, &prop, 0);

@@ -6,12 +6,12 @@
 //!   model, speculation, chat images or video, and the sizes of the session; [`Deployment::build`]
 //!   opens the session at the buffer pool, builds the scheduler with the built-in schedule this tree
 //!   builds (which the scheduler instantiates on its own snapshot, which states the phases its
-//!   groups serve), and answers its startup `List`.
+//!   groups serve), and responds to its startup `List`.
 //! - [`Harness::step`] is one pass: the buffer pool's turn (it takes the requests the last pass
 //!   wrote, and writes the completions that are due), every message of the scheduler's inbox
 //!   applied (the outputs of the batches the workers ran, the requests they stamped), then the
-//!   scheduler's step. The fake answers a batch as it is submitted, from its own rule and the
-//!   tokens a case scripts ([`Harness::sample`]); the answer reaches the scheduler at the next
+//!   scheduler's step. The fake responds to a batch as it is submitted, from its own rule and the
+//!   tokens a case scripts ([`Harness::sample`]); the response reaches the scheduler at the next
 //!   pass, as real workers' would, and the copies queued on a group run with its next batch.
 //!   Every pass ends with the fake's record of A1 to A4 empty.
 //! - The pace of the buffer pool: [`InProcessPool::delay`] and [`InProcessPool::withhold`] on
@@ -386,7 +386,7 @@ impl Deployment {
     }
 
     /// Opens the session at a new in-process buffer pool, builds the scheduler over the fake
-    /// executors of its groups with the built-in schedule, and answers the scheduler's startup `List`
+    /// executors of its groups with the built-in schedule, and responds to the scheduler's startup `List`
     /// (an empty buffer pool lists nothing).
     ///
     /// # Panics
@@ -467,7 +467,7 @@ impl Deployment {
             other: None,
         };
         // The scheduler writes its `List` at its first step, and reads its `Listing` at its
-        // second: every case starts with the startup answered.
+        // second: every case starts with the startup responded.
         harness.step();
         harness.step();
         harness
@@ -1026,7 +1026,7 @@ impl Harness {
     }
 
     /// One step on a device that runs each batch through the step after the one that formed it:
-    /// the batches on the device before this step are answered once it ends, so their outputs
+    /// the batches on the device before this step are responded to once it ends, so their outputs
     /// reach the scheduler at the next step, while the batches this step formed stay on the
     /// device until then. The case holds the fake's batches first ([`FakeExecutor::hold`]).
     /// Returns whether the step formed a batch.
@@ -1065,7 +1065,7 @@ impl Harness {
     }
 
     /// What a failed case reports: per request submitted, its tokens and its last event; the
-    /// requests the buffer pool owes answers to and withholds; the scheduler's failure.
+    /// requests the buffer pool owes responses to and withholds; the scheduler's failure.
     pub(crate) fn summary(&self) -> String {
         let mut lines = Vec::new();
         for id in &self.submitted {
@@ -1082,7 +1082,7 @@ impl Harness {
                 .pool
                 .completions()
                 .iter()
-                .any(|(_, answered, _)| answered == id)
+                .any(|(_, responded, _)| responded == id)
         });
         let owed: Vec<String> = owed.map(|(_, _, request)| format!("{request:?}")).collect();
         lines.push(format!("owed by the buffer pool: {owed:#?}"));
@@ -1183,7 +1183,7 @@ impl Harness {
     /// Submits `requests` on the queue pair of another engine epoch of the same layout (epoch 2,
     /// whose session is opened at the first use), takes one turn of the buffer pool, and returns
     /// the completions that turn wrote for them, in order: what another epoch does to the blocks
-    /// the two share, which this scheduler learns only from the answers to its own requests (SD
+    /// the two share, which this scheduler learns only from the responses to its own requests (SD
     /// §4.5). The turn serves this scheduler's queue pair too, as a turn between two of its steps.
     /// The other epoch's workers stamp nothing: a request it submits names `after` itself.
     ///
@@ -1330,7 +1330,7 @@ impl Harness {
         asked.collect()
     }
 
-    /// Answers request `id`'s handoff with the path the KV program chose, as the engine does
+    /// Responds request `id`'s handoff with the path the KV program chose, as the engine does
     /// (`Message::Path`).
     pub(crate) fn route(&mut self, id: RequestId, path: scheduling::kv::Path) {
         self.apply(Message::Path(id, path));
@@ -1461,16 +1461,16 @@ impl Harness {
         taken.map(|(_, _, request)| request.clone()).collect()
     }
 
-    /// The completions the buffer pool wrote, each with the request it answers, in order.
-    pub(crate) fn answers(&self) -> Vec<(runtime::Request, Completion)> {
+    /// The completions the buffer pool wrote, each with the request it responds, in order.
+    pub(crate) fn responses(&self) -> Vec<(runtime::Request, Completion)> {
         let requests: HashMap<u64, &runtime::Request> = self
             .pool
             .requests()
             .iter()
             .map(|(_, id, request)| (id.0, request))
             .collect();
-        let answered = self.pool.completions().iter();
-        answered
+        let responded = self.pool.completions().iter();
+        responded
             .filter_map(|(_, id, completion)| {
                 let request = requests.get(&id.0)?;
                 Some(((*request).clone(), completion.clone()))

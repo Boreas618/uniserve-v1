@@ -19,7 +19,7 @@
 //!
 //! The registry knows no interface by name: an interface is a trait of the `uniserve` crate or
 //! of any package, and the base calls one of its methods by the interface's name, the key and
-//! the method's index ([`Instance::invoke`]). What the base itself answers (tensors, kernels,
+//! the method's index ([`Instance::invoke`]). What the base itself responds (tensors, kernels,
 //! checkpoints, request records) is its embedder's [`Host`].
 
 mod binding;
@@ -40,8 +40,8 @@ pub use probes::{
     Closed, Kind, Observer, Probes, Record, Runtime, Sample, Series, Unread, interface_functions,
     kernel_function,
 };
-pub use rewrite::PROBE;
 pub use registry::{Builtin, Registry};
+pub use rewrite::PROBE;
 pub use table::{Entry, Native, Table};
 pub use uniserve::host::{Argument, Host};
 

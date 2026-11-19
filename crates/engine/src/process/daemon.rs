@@ -13,7 +13,7 @@
 //! run before the readers start: [`connect`] on the request interface, [`claim`] on the process
 //! interface, and [`attach`] for a further front.
 //!
-//! No wait on a daemon has a bound of its own: a daemon answers or closes the connection, and the
+//! No wait on a daemon has a bound of its own: a daemon responds or closes the connection, and the
 //! daemon that started this process bounds its own waits on it and ends it, as the owner of its
 //! lifetime, when one passes.
 
@@ -115,7 +115,7 @@ pub(crate) fn claim(
             .context("the daemon refused this engine's process interface"));
     }
     proto::agreed(offer, welcome.version).map_err(anyhow::Error::msg)?;
-    // The nodes are what the claim and every later request are answered by: a welcome with none
+    // The nodes are what the claim and every later request are responded to by: a welcome with none
     // admits the process to a deployment the daemon does not know it in.
     if welcome.nodes.is_empty() {
         bail!("the daemon admitted this engine but listed no node of the deployment");
@@ -150,14 +150,14 @@ pub(crate) fn claim(
     let claimed = loop {
         // Starting the node's Storage Server for the claim is the daemon's, with its own bound.
         let message: proto::process::Downstream =
-            next(process).context("the daemon did not answer the claim")?;
+            next(process).context("the daemon did not respond to the claim")?;
         match message.kind {
             Some(downstream::Kind::Reply(reply)) if reply.id == CLAIM => {
                 if !reply.error.is_empty() {
                     bail!("the daemon refused this engine's claim: {}", reply.error);
                 }
                 let Some(proto::process::reply::Kind::Claimed(claimed)) = reply.kind else {
-                    bail!("the daemon answered the claim with another reply");
+                    bail!("the daemon responded to the claim with another reply");
                 };
                 break claimed;
             }
@@ -477,7 +477,7 @@ pub(crate) fn queue(
     connection.send(&frame)
 }
 
-/// Sends one report on the process interface, which the daemon answers with nothing.
+/// Sends one report on the process interface, which the daemon responds with nothing.
 ///
 /// # Errors
 ///

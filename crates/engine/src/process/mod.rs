@@ -35,9 +35,9 @@
 //! and everything above that seam is the same code.
 
 pub(crate) mod binding;
-pub(crate) mod family;
 mod daemon;
 mod epoch;
+pub(crate) mod family;
 mod generation;
 mod lifecycle;
 mod operations;
@@ -100,7 +100,7 @@ pub(crate) enum Input {
     /// The worker of rank `.0` of the started epoch found a sticky error on its device's context.
     Faulted(usize),
     /// The start asks for room in its GPUs' quotas (`crate::memory::room`): each GPU's identity
-    /// and the bytes its quota must hold, and where the answer goes.
+    /// and the bytes its quota must hold, and where the response goes.
     RoomWanted(
         Vec<crate::memory::room::DeviceRoom>,
         Sender<std::result::Result<(), String>>,
@@ -379,8 +379,8 @@ pub(crate) struct MainProcess {
     tuned: Option<Arc<Tuning>>,
     /// What the engine last announced it serves, which an attaching daemon is told.
     announced: Option<wire::EngineInfo>,
-    /// The start's asks for room the daemon has not answered, by the id their `RoomWanted`
-    /// states, each with where its answer goes; and the id the next ask takes.
+    /// The start's asks for room the daemon has not responded to, by the id their `RoomWanted`
+    /// states, each with where its response goes; and the id the next ask takes.
     rooms: BTreeMap<u64, Sender<std::result::Result<(), String>>>,
     next_room: u64,
     /// Why the control thread ends: a shutdown or the daemon gone (`Ok`), or a failure.
@@ -462,37 +462,37 @@ impl MainProcess {
 
     /// What the start's peer links call once one closes: it tells the control thread.
     /// The start's asks for room in its GPUs' quotas, relayed through this control thread to the
-    /// daemon ([`Self::want_room`]) and answered by its `Room`.
+    /// daemon ([`Self::want_room`]) and responded to by its `Room`.
     fn room(&self) -> Arc<dyn crate::memory::room::RoomAsk> {
         Arc::new(room::Relay::new(self.inbox.0.clone()))
     }
 
-    /// Relays the start's ask for `devices`'s room to the daemon as `RoomWanted`, its answer to
-    /// go to `answer` once the daemon's `Room` names it.
+    /// Relays the start's ask for `devices`'s room to the daemon as `RoomWanted`, its response to
+    /// go to `response` once the daemon's `Room` names it.
     fn want_room(
         &mut self,
         devices: Vec<crate::memory::room::DeviceRoom>,
-        answer: Sender<std::result::Result<(), String>>,
+        response: Sender<std::result::Result<(), String>>,
     ) {
         let id = self.next_room;
         self.next_room += 1;
         tracing::info!(id, devices = ?devices, "the start asks the daemon for room in its GPUs' quotas");
-        self.rooms.insert(id, answer);
+        self.rooms.insert(id, response);
         self.report(lifecycle::room_wanted(id, &devices));
     }
 
-    /// `Room`: the daemon's answer to the start's ask `id`, made or refused.
+    /// `Room`: the daemon's response to the start's ask `id`, made or refused.
     fn room_made(&mut self, room: proto::process::Room) {
-        let Some(answer) = self.rooms.remove(&room.id) else {
+        let Some(response) = self.rooms.remove(&room.id) else {
             tracing::warn!(id = room.id, "a room no ask of this process waits for");
             return;
         };
-        let answered = if room.refused.is_empty() {
+        let responded = if room.refused.is_empty() {
             Ok(())
         } else {
             Err(room.refused)
         };
-        let _ = answer.send(answered);
+        let _ = response.send(responded);
     }
 
     fn link_closed(&self) -> crate::worker::completion::Waker {
@@ -613,7 +613,7 @@ impl MainProcess {
                 self.end_when_unserved();
             }
             Input::Faulted(rank) => self.faulted(rank),
-            Input::RoomWanted(devices, answer) => self.want_room(devices, answer),
+            Input::RoomWanted(devices, response) => self.want_room(devices, response),
             Input::LinkClosed(reason) => {
                 let liveness = self
                     .engine
@@ -1459,7 +1459,7 @@ impl MainProcess {
     /// Scheduler `scheduler`'s request `request` imports a lend: the deployment's KV program at
     /// this host's Storage Server chooses how its full pages arrive (`handoff`), on a thread of
     /// its own, and the scheduler is told the path. An engine with no session head, or a server
-    /// that cannot answer, reads them over NIXL, as the server's own rule would push them.
+    /// that cannot respond, reads them over NIXL, as the server's own rule would push them.
     fn handoff(&mut self, scheduler: usize, request: RequestId, handoff: scheduling::kv::Handoff) {
         let Some(engine) = self.engine.as_ref() else {
             return;
@@ -1776,7 +1776,7 @@ impl MainProcess {
     }
 
     /// Runs `operation`, an operation the daemon commands on every rank, beside the batches, and
-    /// answers command `id` of front `front` with every rank's reports; an operation the command
+    /// responds command `id` of front `front` with every rank's reports; an operation the command
     /// could not state is refused, and so is one while the engine starts.
     fn on_ranks(
         &mut self,
@@ -1804,7 +1804,7 @@ impl MainProcess {
     /// `ReadSpans`: one page of every process's spans, this one's and its peers', that ended at
     /// or after `since` (`service::span::page`), with the epoch that qualifies their batch ids.
     /// Each process names its own spans and leaves out those that ended before `since`; the page
-    /// holds the earliest ends of all of them within `proto::SPAN_PAGE_BYTES`, so no answer
+    /// holds the earliest ends of all of them within `proto::SPAN_PAGE_BYTES`, so no response
     /// exceeds what a message of the request interface takes, and states where the next starts.
     fn read_spans(&mut self, front: usize, id: u64, since: u64) {
         let Some(binding) = self
@@ -1820,7 +1820,7 @@ impl MainProcess {
                 .and_then(|reports| {
                     let RankReports::Spans(processes) = reports else {
                         anyhow::bail!(
-                            "the processes answered a read of their spans with {reports:?}"
+                            "the processes responded to a read of their spans with {reports:?}"
                         );
                     };
                     let spans = processes.into_iter().flatten().collect();
@@ -1873,7 +1873,7 @@ impl MainProcess {
     }
 
     /// `ResizeCache`: a sleep, a wake, a growth or room made in the devices' quotas, each on the
-    /// operations thread, answered with `Hooked`.
+    /// operations thread, responded with `Hooked`.
     fn resize_cache(&mut self, front: usize, resize: &wire::ResizeCache) {
         let id = resize.id;
         let change = wire::CacheChange::try_from(resize.change);
@@ -1965,7 +1965,7 @@ impl MainProcess {
         Ok((engine.inboxes(), head, Arc::clone(&engine.binding)))
     }
 
-    /// Answers the engine command `id` of front `front` with `Hooked`: each rank's result, or why
+    /// Responds to the engine command `id` of front `front` with `Hooked`: each rank's result, or why
     /// the command failed.
     fn operated(
         &mut self,
@@ -1985,7 +1985,7 @@ impl MainProcess {
                 reports: None,
             },
         };
-        // An answer too long for a message is refused at the sender and the connection carries
+        // A response too long for a message is refused at the sender and the connection carries
         // the next frame, so the daemon is told why instead of waiting for it.
         let Some(Some(connection)) = self.fronts.get_mut(front) else {
             return;
@@ -2001,7 +2001,7 @@ impl MainProcess {
         };
         let operated = wire::Operated {
             id,
-            error: format!("the answer cannot be sent: {refused}"),
+            error: format!("the response cannot be sent: {refused}"),
             reports: None,
         };
         self.send(front, from_engine::Kind::Operated(operated), None);
@@ -2013,7 +2013,7 @@ fn starting() -> anyhow::Error {
     anyhow::anyhow!("the engine is starting and holds nothing to operate on yet")
 }
 
-/// Each rank's report of an expert commit, as an `Operated` answer states them.
+/// Each rank's report of an expert commit, as an `Operated` response states them.
 fn weight_reports(reports: Vec<WeightsUpdated>) -> wire::operated::Reports {
     wire::operated::Reports::WeightReports(wire::WeightReports {
         ranks: reports
@@ -2028,7 +2028,7 @@ fn weight_reports(reports: Vec<WeightsUpdated>) -> wire::operated::Reports {
 }
 
 /// Every rank's reports of an operation the daemon commands on every rank, as an `Operated`
-/// answer states them: none for an operation that reports nothing.
+/// response states them: none for an operation that reports nothing.
 fn rank_reports(reports: RankReports) -> Option<wire::operated::Reports> {
     use wire::operated::Reports;
 
@@ -2059,7 +2059,7 @@ fn rank_reports(reports: RankReports) -> Option<wire::operated::Reports> {
                 })
                 .collect(),
         }),
-        // A read of the spans answers with its own message ([`Main::read_spans`]).
+        // A read of the spans responds with its own message ([`Main::read_spans`]).
         RankReports::Spans(_) => return None,
     })
 }

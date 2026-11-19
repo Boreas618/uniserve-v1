@@ -31,12 +31,12 @@
 //! cache class a `Pin` of the leading blocks on the device, a `Load` of the blocks after them on
 //! the host alone, a `Clone` of a partial last block, and the `Allocate`s of the first chunk and
 //! the low watermark, which wait for a later round when the round asks a `Prefetch` or a
-//! `Clone`. Each answer is applied by [`Kv::filled`]: the read-only prefix of a class grows only
+//! `Clone`. Each response is applied by [`Kv::filled`]: the read-only prefix of a class grows only
 //! where it continues, so `shared` is always the end of what the request holds read-only from
-//! `first`, and an encoder output that was not found is allocated at once. When every answer
+//! `first`, and an encoder output that was not found is allocated at once. When every response
 //! arrived and the entries do not hold the first call ([`settled`]), one more round
 //! ([`Kv::missing_requests`]) either asks again after a prefetch, or makes the hit final: it
-//! gives up the read-only entries beyond the deepest boundary the answers support and allocates
+//! gives up the read-only entries beyond the deepest boundary the responses support and allocates
 //! what no entry holds. The expected hit is `num_cached_tokens` until the hit is final.
 //!
 //! The rules that read the request and its groups alone are free functions; those that read
@@ -974,9 +974,9 @@ impl Kv {
     /// asked for there (SD §3.8, "the units its live requests still hold"), each block once: a
     /// read-only entry is the block of its key in the request's group, which the other requests
     /// of the group that read the key (a prefix they share) hold too; every other entry is the
-    /// request's own: a private block, a block answered `Duplicate` (`Request::unpinned`), and
-    /// an entry of an `Allocate` not answered yet, whose units the buffer pool gives it once it
-    /// is answered. The buffer pool's shrink takes none of these units. A video request holds
+    /// request's own: a private block, a block responded to with `Duplicate` (`Request::unpinned`), and
+    /// an entry of an `Allocate` not responded to yet, whose units the buffer pool gives it once it
+    /// is responded to. The buffer pool's shrink takes none of these units. A video request holds
     /// blocks of sized classes alone, in regions no running request takes units of
     /// ([`Kv::units_to_end`]).
     pub(crate) fn units_asked<'a>(
@@ -1260,9 +1260,9 @@ impl Kv {
     /// waits for `cache` to learn the blocks its previous life committed (SD §4.4 "The hit",
     /// §4.5): a continuation that reads the cache, of which `cache` expects less than that life
     /// computed (the position its record states, or every token but its last when the record
-    /// states none), waits until a `List` asked after it arrived has been answered; and with it,
+    /// states none), waits until a `List` asked after it arrived has been responded to; and with it,
     /// whether the caller is to ask that `List` now: none asked since it arrived is on its way,
-    /// and none asked before is, whose answer comes first, since one is outstanding at a time.
+    /// and none asked before is, whose response comes first, since one is outstanding at a time.
     pub(crate) fn awaits_listing(
         &self,
         request: &Request,
@@ -1279,10 +1279,10 @@ impl Kv {
         let token = request.generation().is_some();
         let continues = request.resumes() || recorded > 0;
         let short = token && continues && reads(request, groups, budget) && expected < computed;
-        if !short || self.lists_answered > request.listing {
+        if !short || self.lists_responded > request.listing {
             return (false, false);
         }
-        let ask = self.lists_asked == request.listing && self.lists_answered == self.lists_asked;
+        let ask = self.lists_asked == request.listing && self.lists_responded == self.lists_asked;
         (true, ask)
     }
 
@@ -1293,7 +1293,7 @@ impl Kv {
     /// extended to the longest end short of the next multiple at which every such class holds a
     /// partial last block on the device under its tail key, which a recurrent state never does,
     /// and with which the admission holds no more than that alone either. Per class, the table
-    /// the hit fills when the answers bear `cache` out: read-only from `first` to `shared`, the
+    /// the hit fills when the responses bear `cache` out: read-only from `first` to `shared`, the
     /// hit's blocks on the device and then on the host alone (never for a request that continues
     /// another epoch's state), and to `end` the clone of its partial last block; for the draft
     /// cache, its leading blocks on the device within the hit.
@@ -1681,7 +1681,7 @@ impl Kv {
                 // The draft cache over the first chunk, where the deployment drafts: the prefill
                 // writes its entries, which count only in draft blocks the request holds (SD
                 // §4.4). Draft blocks are outside admission: a `Full` to them leaves the draft
-                // cache short (`admission_answered`). A draft cache that reads blocks of the hit
+                // cache short (`admission_responded`). A draft cache that reads blocks of the hit
                 // grows past them only once they are held (`allocate_ahead`), so that a pin that
                 // falls short leaves no gap in its table, which the admission does not settle
                 // on (`settled`).
@@ -1706,13 +1706,13 @@ impl Kv {
         }
     }
 
-    /// Applies what one answer of `request`'s memory requests states of its tables (SD §3.5
-    /// `answered`, §4.2), and returns the requests the answer calls for, which the caller asks
+    /// Applies what one response of `request`'s memory requests states of its tables (SD §3.5
+    /// `responded`, §4.2), and returns the requests the response calls for, which the caller asks
     /// like the admission's. `Allocated` and `Cloned` hold private entries; `Pinned`, and the
-    /// `Loaded` or `Duplicate` that answers a `Load`'s copy, hold read-only ones, which extend
+    /// `Loaded` or `Duplicate` that responds to a `Load`'s copy, hold read-only ones, which extend
     /// `shared` only where they continue it: entries beyond a position the hit lost are given up
-    /// at once; a `Commit` answered `Duplicate` states nothing of them, its block staying private
-    /// and held as it was (BP §11). An encoder output the answer did not hold is allocated at
+    /// at once; a `Commit` responded to with `Duplicate` states nothing of them, its block staying private
+    /// and held as it was (BP §11). An encoder output the response did not hold is allocated at
     /// once, so that its encode computes it; one it holds has its position. A `Loaded` that
     /// copied nothing holds no entry:
     /// its `Load` comes narrowed to no key ([`super::covered`]), and the positions it named are
@@ -1785,12 +1785,12 @@ impl Kv {
                 raise_end(request, class, positions.end);
                 return follow;
             }
-            // A copy holds nothing yet: the answer to its `Finish` is its result.
+            // A copy holds nothing yet: the response to its `Finish` is its result.
             (_, Completion::Copy { .. }) => return follow,
-            // The answer states one block per leading key it pinned.
+            // The response states one block per leading key it pinned.
             (_, Completion::Pinned { blocks, .. }) => blocks.len(),
             // A load's copy that found its keys cached meanwhile holds them all the same,
-            // read-only; a `Commit` answered `Duplicate` leaves its block private, held as it was,
+            // read-only; a `Commit` responded to with `Duplicate` leaves its block private, held as it was,
             // and states nothing more of the tables.
             (runtime::Request::Load { .. }, Completion::Duplicate) => keys.len(),
             (_, Completion::Loaded) => self
@@ -1803,7 +1803,7 @@ impl Kv {
         };
         let held = count(held);
 
-        // An encoder output is one block at its position. One the answer did not hold is
+        // An encoder output is one block at its position. One the response did not hold is
         // allocated, of its declared result's size for a video request's conditioning and of its
         // rows of features for a chat image's. A video request's conditioning a `Pin` found is
         // read from the cached block's one run when it crosses to another process.
@@ -1885,10 +1885,10 @@ impl Kv {
     /// The requests that read again the positions from `at` on of class `class` of `request`'s
     /// admission, whose `keys` a pin did not find valid in the owner's group (SD §4.4 "Pins,
     /// loads, clones and prefetches", BP §12.1): a `Load` of the leading `host` of them, which
-    /// the pin's answer found on the host; when it found none there, a `Prefetch` from the
+    /// the pin's response found on the host; when it found none there, a `Prefetch` from the
     /// remote store of the leading ones `cache` holds there, when they are at least the policy's
-    /// `prefetch_min_tokens`, whose answer loads what it found ([`Kv::filled`]). The positions
-    /// they do not fill are allocated by the admission's last round, from the hit the answers
+    /// `prefetch_min_tokens`, whose response loads what it found ([`Kv::filled`]). The positions
+    /// they do not fill are allocated by the admission's last round, from the hit the responses
     /// support. Nothing for a recurrent state or the draft cache, or for a request that is not an
     /// admission.
     fn reread(
@@ -1940,7 +1940,7 @@ impl Kv {
         }]
     }
 
-    /// One more round of `request`'s admission, once every answer arrived and its entries do not
+    /// One more round of `request`'s admission, once every response arrived and its entries do not
     /// hold its first call ([`settled`]); the requests to ask, in order (SD §3.5
     /// `allocate_admission`, §4.4). After a round that allocated nothing because it prefetched,
     /// the round asks again for the hit `cache` now expects, beyond what the request holds, and
@@ -1992,7 +1992,7 @@ impl Kv {
                     );
                     *table = run(outlook.first, outlook.first, outlook.first);
                 } else {
-                    // Every answer arrived: nothing beyond what it holds is held or asked.
+                    // Every response arrived: nothing beyond what it holds is held or asked.
                     table.end = table.shared;
                     table.asked = table.shared;
                 }
@@ -2055,7 +2055,7 @@ impl Kv {
     }
 }
 
-/// Grows a table's `end` to `end`, as an answer that holds private entries does.
+/// Grows a table's `end` to `end`, as a response that holds private entries does.
 fn raise_end(request: &mut Request, class: u8, end: u32) {
     if let Some(blocks) = request.blocks.get_mut(usize::from(class)) {
         blocks.end = blocks.end.max(end);
@@ -2063,7 +2063,7 @@ fn raise_end(request: &mut Request, class: u8, end: u32) {
 }
 
 /// Whether the entries of `request`'s admission hold what its first call needs (SD §3.5), once
-/// every answer arrived: per cache class but the draft cache, the read-only blocks its hit reads
+/// every response arrived: per cache class but the draft cache, the read-only blocks its hit reads
 /// with the partial last block it cloned, the private blocks of its first chunk and the low
 /// watermark, and the checkpoint the chunk keeps. A video request's blocks are all or none.
 /// False while a later round is due ([`Kv::missing_requests`]).
@@ -2555,7 +2555,7 @@ impl Kv {
         asks
     }
 
-    /// What the write policy stores once request `asked` was answered `completion` (SD §4.4 "The
+    /// What the write policy stores once request `asked` was responded to with `completion` (SD §4.4 "The
     /// write policy", `S/kv_cache/offload.rs:57-80`, `:880-904`): a `Committed` block of a
     /// full-attention class, or of a sliding window that lies in the window before an aligned
     /// boundary, is stored to the host by a group whose memory holds its device copy (the first
@@ -2703,9 +2703,9 @@ pub(crate) fn draft_order<'a>(
 
 #[cfg(test)]
 mod tests {
-    //! A request's tables as a scheduler's admissions, calls and answers change them, over a
+    //! A request's tables as a scheduler's admissions, calls and responds change them, over a
     //! session of one worker group whose cache classes are the model's cache groups, each a
-    //! one-unit block in one device region with a host region beside it, answered by hand on a
+    //! one-unit block in one device region with a host region beside it, responded to by hand on a
     //! real queue pair.
 
     use std::collections::BTreeMap;
@@ -2876,10 +2876,10 @@ mod tests {
             stamped,
         };
 
-        // The scheduler's first request is its startup `List` (SD §4.5): answered with an empty
+        // The scheduler's first request is its startup `List` (SD §4.5): responded with an empty
         // `Listing`, every case starts with an empty cache and nothing outstanding.
         let listing = Completion::Listing { keys: Vec::new() };
-        session.answer(&[], &[listing]);
+        session.respond(&[], &[listing]);
         session
     }
 
@@ -2938,12 +2938,12 @@ mod tests {
                 .iter()
                 .map(|&(key, class, tiers)| (key, class, 4, tiers, 1, 0))
                 .collect();
-            self.answer(&[runtime::Request::List], &[Completion::Listing { keys }]);
+            self.respond(&[runtime::Request::List], &[Completion::Listing { keys }]);
         }
 
-        /// Writes `requests`, answers each with its completion in order, and applies every
-        /// completion read as an admission does; returns the requests the answers call for.
-        fn answer(
+        /// Writes `requests`, responds to each with its completion in order, and applies every
+        /// completion read as an admission does; returns the requests the responses call for.
+        fn respond(
             &mut self,
             requests: &[runtime::Request],
             completions: &[Completion],
@@ -2960,7 +2960,7 @@ mod tests {
             assert_eq!(
                 numbers.len(),
                 completions.len(),
-                "one answer per request written"
+                "one response per request written"
             );
             for (number, completion) in numbers.into_iter().zip(completions) {
                 record.clear();
@@ -3113,7 +3113,7 @@ mod tests {
             asks[..2],
             [pin(1, 0, 0, &keys[0][..1]), pin(1, 1, 0, &keys[1][..1])]
         );
-        session.answer(&asks, &[pinned(1), pinned(1), allocated(3)]);
+        session.respond(&asks, &[pinned(1), pinned(1), allocated(3)]);
         assert!(settled(
             session.row(id),
             &session.scheduler.groups,
@@ -3186,7 +3186,7 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_last_block_is_cloned_and_its_allocations_wait_for_the_answers() {
+    fn a_partial_last_block_is_cloned_and_its_allocations_wait_for_the_responses() {
         let mut session = serving(&[full(4)], KvCacheConfig::default());
         let id = session.request(1, (1..=11).collect());
         let keys = session.row(id).keys[0].clone();
@@ -3213,7 +3213,7 @@ mod tests {
         assert_eq!(session.row(id).num_cached_tokens, 10);
 
         // The pins and the clone arrive; the request holds no block for its first chunk yet.
-        session.answer(&asks[..1], &[pinned(2)]);
+        session.respond(&asks[..1], &[pinned(2)]);
         session.scheduler.filled(id, &clone, &Completion::Cloned);
         assert!(!settled(
             session.row(id),
@@ -3226,7 +3226,7 @@ mod tests {
             session.scheduler.missing_requests(id),
             [allocate(1, 0, 3, 1)]
         );
-        session.answer(&[allocate(1, 0, 3, 1)], &[allocated(1)]);
+        session.respond(&[allocate(1, 0, 3, 1)], &[allocated(1)]);
         assert!(settled(
             session.row(id),
             &session.scheduler.groups,
@@ -3236,7 +3236,7 @@ mod tests {
     }
 
     #[test]
-    fn answers_that_fall_short_make_the_hit_final_at_what_they_hold() {
+    fn responses_that_fall_short_make_the_hit_final_at_what_they_hold() {
         let mut session = serving(&[full(4)], KvCacheConfig::default());
         let id = session.request(1, (1..=17).collect());
         let keys = session.row(id).keys[0].clone();
@@ -3247,7 +3247,7 @@ mod tests {
         assert_eq!(asks, [pin(1, 0, 0, &keys[..4]), allocate(1, 0, 4, 2)]);
 
         // Two of the four blocks were evicted since `cache` saw them.
-        session.answer(&asks, &[pinned(2), allocated(2)]);
+        session.respond(&asks, &[pinned(2), allocated(2)]);
         assert!(!settled(
             session.row(id),
             &session.scheduler.groups,
@@ -3260,7 +3260,7 @@ mod tests {
             [allocate(1, 0, 2, 2)]
         );
         assert_eq!(session.row(id).num_cached_tokens, 8);
-        session.answer(&[allocate(1, 0, 2, 2)], &[allocated(2)]);
+        session.respond(&[allocate(1, 0, 2, 2)], &[allocated(2)]);
         assert!(settled(
             session.row(id),
             &session.scheduler.groups,
@@ -3310,14 +3310,14 @@ mod tests {
         // loaded at the positions the pin lost.
         let mut session = serving(&[full(64)], KvCacheConfig::default());
         let (_, keys, asks) = admission(&mut session);
-        let follow = session.answer(&asks, &[held(2, 3), allocated(2)]);
+        let follow = session.respond(&asks, &[held(2, 3), allocated(2)]);
         assert_eq!(follow, [load(2, &keys[2..5])]);
 
         // None of them is on the host: the remote store, which holds all eight, is asked for
         // them, and what it found is loaded at the positions the pin lost.
         let mut session = serving(&[full(64)], KvCacheConfig::default());
         let (id, keys, asks) = admission(&mut session);
-        let follow = session.answer(&asks, &[held(2, 0), allocated(2)]);
+        let follow = session.respond(&asks, &[held(2, 0), allocated(2)]);
         let [
             runtime::Request::Prefetch {
                 class: 0,
@@ -3334,7 +3334,7 @@ mod tests {
             found: 6,
             evicted: vec![keys[12]],
         };
-        session.answer(&follow, std::slice::from_ref(&found));
+        session.respond(&follow, std::slice::from_ref(&found));
         assert_eq!(
             session.scheduler.kv.expected_hit(&keys[2..13], A),
             [&[HOST | REMOTE; 6][..], &[REMOTE, REMOTE, 0, 0, 0]].concat()
@@ -3349,7 +3349,7 @@ mod tests {
         let (_, _, asks) = admission(&mut session);
         assert!(
             session
-                .answer(&asks, &[held(7, 0), allocated(2)])
+                .respond(&asks, &[held(7, 0), allocated(2)])
                 .is_empty()
         );
     }
@@ -3371,7 +3371,7 @@ mod tests {
         assert_eq!(session.row(id).num_cached_tokens, 16);
         // The full class's pin falls short at 8, where the window's block 1 was never pinned:
         // the hit ends at 0, and every read-only block goes.
-        session.answer(&asks, &[pinned(2), pinned(1), allocated(2), allocated(2)]);
+        session.respond(&asks, &[pinned(2), pinned(1), allocated(2), allocated(2)]);
         let missing = session.scheduler.missing_requests(id);
         assert_eq!(session.row(id).num_cached_tokens, 0);
         assert_eq!(
@@ -3680,7 +3680,7 @@ mod tests {
     /// and learns evicted in SGLang's ZMQ format: a subscriber reads each step's batch as
     /// three frames, the stores of a request's full pages with their tokens, SGLang's block
     /// hashes and the page size, and the removal of the page the cache no longer lists; the
-    /// replay socket answers every batch from a sequence number on, then its end marker.
+    /// replay socket responds to every batch from a sequence number on, then its end marker.
     #[test]
     fn the_pages_it_commits_and_loses_are_published_as_sglang_kv_events() {
         use zeromq::{Socket as _, SocketRecv as _, SocketSend as _};
@@ -3717,7 +3717,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         });
 
-        // A request of ten tokens fills two pages of four, whose commits are answered.
+        // A request of ten tokens fills two pages of four, whose commits are responded to.
         let id = session.request(1, (1..=10).collect());
         let keys = session.row(id).keys[0].clone();
         let request = session.row_mut(id);
@@ -3809,7 +3809,7 @@ mod tests {
             })]
         );
 
-        // The replay answers from batch 0, the publisher's start, which states it holds nothing.
+        // The replay responds from batch 0, the publisher's start, which states it holds nothing.
         let replayed = runtime.block_on(async {
             let mut request = zeromq::ZmqMessage::from(Vec::new());
             request.push_back(0u64.to_be_bytes().to_vec().into());
@@ -3819,7 +3819,7 @@ mod tests {
                 let message =
                     tokio::time::timeout(std::time::Duration::from_secs(10), dealer.recv())
                         .await
-                        .expect("the replay answers")
+                        .expect("the replay responds")
                         .unwrap()
                         .into_vec();
                 let end = message[2][..] == (-1i64).to_be_bytes();
@@ -3944,8 +3944,8 @@ mod tests {
         assert_eq!(session.stamped(), [commit]);
     }
 
-    /// A migratable request's tail is committed as it leaves, and its answer arrives after the
-    /// owner's `Detach`: the commit outlives the `Detach` (BP §9, R6), so the answer is applied
+    /// A migratable request's tail is committed as it leaves, and its response arrives after the
+    /// owner's `Detach`: the commit outlives the `Detach` (BP §9, R6), so the response is applied
     /// and the write policy stores the block to the host from the group that stamped it.
     #[test]
     fn a_tail_committed_as_its_request_leaves_is_stored_after_the_detach() {
@@ -3997,7 +3997,7 @@ mod tests {
         {
             session
                 .scheduler
-                .answered(number, owner, request, completion);
+                .responded(number, owner, request, completion);
         }
 
         let store = runtime::Request::Store {
@@ -4056,7 +4056,7 @@ mod tests {
         // No hit: the first chunk of 8 tokens keeps the checkpoint ending at token 8.
         let asks = session.scheduler.admission_requests(id);
         assert_eq!(asks, [allocate(1, 0, 0, 3), allocate(1, 1, 1, 1)]);
-        session.answer(&asks, &[allocated(3), allocated(1)]);
+        session.respond(&asks, &[allocated(3), allocated(1)]);
         assert!(settled(
             session.row(id),
             &session.scheduler.groups,
@@ -4075,7 +4075,7 @@ mod tests {
             (1, 3, 1, 1)
         );
         count_asked(session.row_mut(id), 1, 3, 1);
-        session.answer(&[allocate(1, 1, 3, 1)], &[allocated(1)]);
+        session.respond(&[allocate(1, 1, 3, 1)], &[allocated(1)]);
         session.row_mut(id).blocks[0].end = 5;
 
         // A chunk ends where the table holds its checkpoint, or short of the next boundary.
@@ -4266,14 +4266,14 @@ mod tests {
             keys: vec![key],
             tier,
         };
-        let policy = |session: &Session, asked: &runtime::Request, answer: &Completion| {
+        let policy = |session: &Session, asked: &runtime::Request, response: &Completion| {
             let scheduler = &session.scheduler;
             let holder = scheduler.requests.get(&id);
-            let answer = (asked, answer);
+            let response = (asked, response);
             let budget = &scheduler.budget;
             scheduler
                 .kv
-                .write_policy(answer, holder, &scheduler.groups, budget)
+                .write_policy(response, holder, &scheduler.groups, budget)
         };
 
         assert_eq!(
@@ -4390,7 +4390,7 @@ mod tests {
         session.list(&[(key, 1, DEVICE)]);
         let asks = encoder(session.scheduler.admission_requests(id));
         assert_eq!(asks, [pin(1, 1, 0, &[key])]);
-        assert_eq!(session.answer(&asks, &[pinned(0)]), [sized(1, 1, 0, 2)]);
+        assert_eq!(session.respond(&asks, &[pinned(0)]), [sized(1, 1, 0, 2)]);
         assert_eq!(session.row(id).encodings[0].1, None);
 
         // The encode computed it: it is committed under its key, its rows as tokens, and held.
@@ -4435,7 +4435,7 @@ mod tests {
         assert_eq!(session.scheduler.admission_reserve()[0], 1 + 2);
     }
 
-    /// The KV decisions built alone answer an admission from the keys its request needs and the
+    /// The KV decisions built alone respond to an admission from the keys its request needs and the
     /// group it runs on: the leading blocks `cache` holds on the device in that group are pinned
     /// as the hit, and the blocks of the first chunk after it and the low watermark are
     /// allocated, for the request's owner there.
@@ -4499,7 +4499,7 @@ mod tests {
                 allocate(OWNER_A.0, KV, 3, 3)
             ]
         );
-        // The table holds nothing until the answers arrive, and asked for six positions.
+        // The table holds nothing until the responses arrive, and asked for six positions.
         assert_eq!(request.num_cached_tokens, 6);
         let asked = Blocks {
             first: 0,

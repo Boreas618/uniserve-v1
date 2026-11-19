@@ -16,7 +16,7 @@
 //!    it), waits for the copy, and hands the row's work to the pool;
 //! 2. once every row's work ended, `execute` copies what each row produced into every run of the
 //!    blocks it writes that the process maps, so each backing rank of the process holds it,
-//!    waits for the copies, and answers each row.
+//!    waits for the copies, and responds to each row.
 //!
 //! A host batch is run by one rank of its group in each process that runs it
 //! (`crate::executor::Route`): a video encode in every process that holds ranks of its group,
@@ -29,8 +29,8 @@
 //! The second turn reads no table: the batch's number stays open until it ends, so the buffer pool
 //! gives none of the blocks up meanwhile, whatever the tables were told.
 //!
-//! A row whose work fails is answered with an error, and the batch's other rows stand. A batch
-//! with no rows ends the copies that started with it and answers nothing.
+//! A row whose work fails is responded to with an error, and the batch's other rows stand. A batch
+//! with no rows ends the copies that started with it and responds nothing.
 //!
 //! ## What each phase reads and writes
 //!
@@ -829,19 +829,19 @@ impl Runner for MediaHost {
         begun.map(|()| true)
     }
 
-    /// Writes what each row's work produced into the blocks `start` found, and answers each row;
-    /// a batch with no rows answers none. It returns once the stream passed the writes and the
+    /// Writes what each row's work produced into the blocks `start` found, and responds to each row;
+    /// a batch with no rows returns none. It returns once the stream passed the writes and the
     /// copies that started with the batch, also when it fails.
     fn execute(&mut self, batch: &Batch, tables: &BlockTables) -> Result<BatchOutput> {
         let _ = tables;
-        let answered = if batch.media.is_empty() {
+        let responded = if batch.media.is_empty() {
             Ok(BatchOutput::default())
         } else {
-            self.answer(batch)
+            self.respond(batch)
         };
 
         let settled = settle(self.stream.as_ref());
-        let output = answered?;
+        let output = responded?;
         settled?;
         Ok(output)
     }
@@ -923,8 +923,8 @@ impl MediaHost {
     }
 
     /// The second turn of `batch`, a batch with rows whose work ended: writes what each row
-    /// produced and answers each row.
-    fn answer(&mut self, batch: &Batch) -> Result<BatchOutput> {
+    /// produced and responds to each row.
+    fn respond(&mut self, batch: &Batch) -> Result<BatchOutput> {
         let at = self
             .running
             .iter()
@@ -1109,7 +1109,7 @@ fn copy_in(stream: &Stream, writes: &[(u64, &[u8])]) -> Result<()> {
     Ok(())
 }
 
-/// The answer to `row`, a row of a batch of `phase` whose work failed with `error`: a read of
+/// The response to `row`, a row of a batch of `phase` whose work failed with `error`: a read of
 /// condition media the request's input could not give, any other the computation's failure.
 fn failed(phase: Phase, row: &MediaRow, error: &str) -> CallOutput {
     tracing::warn!(
@@ -1732,13 +1732,13 @@ mod tests {
 
     /// The completions that attach the request in `SLOT` and give it its video units, encoded
     /// units and audio samples blocks one after another from unit 0 of each of `regions`, the
-    /// product buffers of the ranks of a process, with the requests they answer.
+    /// product buffers of the ranks of a process, with the requests they respond.
     fn admission(regions: &[u8]) -> Vec<(u32, Request, Completion)> {
         let attach = Request::Attach {
             owner: OWNER,
             group: GROUP,
         };
-        let mut answers = vec![(SLOT, attach, Completion::Attached { slot: SLOT })];
+        let mut responses = vec![(SLOT, attach, Completion::Attached { slot: SLOT })];
 
         let mut first = 0;
         let [video, encoded, audio] = blocks();
@@ -1762,10 +1762,10 @@ mod tests {
                     .collect(),
                 evicted: Vec::new(),
             };
-            answers.push((SLOT, allocate, allocated));
+            responses.push((SLOT, allocate, allocated));
             first += units;
         }
-        answers
+        responses
     }
 
     /// Performs `batch` on `host` over `mirrors`, host mirrors of the product buffers by region,
@@ -1931,7 +1931,7 @@ mod tests {
             assert_eq!(produced, [(Vec::new(), None)]);
         }
 
-        // The final call reads nothing and answers with the request's MP4.
+        // The final call reads nothing and responds with the request's MP4.
         let last = batch(4, Phase::Mux, vec![row(Vec::new(), 0)]);
         assert_eq!(
             host.transfers(&last, &tables).unwrap(),
@@ -2091,7 +2091,7 @@ mod tests {
         }
     }
 
-    /// A runner of the device phase `Decode`, which answers each request of a batch.
+    /// A runner of the device phase `Decode`, which responds to each request of a batch.
     struct Device {
         graphs: Graphs,
     }
@@ -2277,7 +2277,7 @@ mod tests {
                 .unwrap(),
         );
 
-        // The batch takes number 1 and ends the copy that started with it, answering no call.
+        // The batch takes number 1 and ends the copy that started with it, responding no call.
         let (output, finished) = returned(route.submit(batch(1, Phase::Mux, Vec::new())).unwrap());
         assert!(output.calls.is_empty());
         assert_eq!(

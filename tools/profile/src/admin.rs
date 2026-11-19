@@ -44,12 +44,12 @@ impl Admin {
     ///
     /// The statement travels as the form body of `POST /admin/query`, so its
     /// length is bounded by the daemon's request body limit, not a URL's.
-    /// The call blocks the calling thread until the whole answer is read.
+    /// The call blocks the calling thread until the whole response is read.
     ///
     /// # Errors
     ///
     /// When the daemon cannot be reached, refuses the statement (its error
-    /// message is in the error), or answers with rows that are not `T`.
+    /// message is in the error), or responds with rows that are not `T`.
     pub fn query<T: DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

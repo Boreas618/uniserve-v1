@@ -203,7 +203,7 @@ impl VirtualPool {
         }
     }
 
-    /// [`Self::allocate`], also answering with the block it gave out, so that a
+    /// [`Self::allocate`], also returning the block it gave out, so that a
     /// buffer can export it.
     pub(crate) fn allocate_block(&mut self, bytes: usize) -> Result<(u64, Arc<Block>)> {
         if self.suspended {

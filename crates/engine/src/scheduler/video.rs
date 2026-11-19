@@ -106,7 +106,7 @@ impl Request {
 
     /// Whether a video request may be given one more call of `phase` now (SD §3.3, with the rules
     /// of `S/execution/media.rs:269-403` and the splice tail of gap G11). It has calls of the
-    /// phase left, every crossing of a product the call reads into its group was answered
+    /// phase left, every crossing of a product the call reads into its group was responded to
     /// `Replicated` (BP §15 "A product read in another process"), and:
     ///
     /// - every call but the media read waits until the read completed: the text encoding reads
@@ -478,7 +478,7 @@ impl Request {
     }
 
     /// Whether every crossing of a product the next call of `phase` reads into the call's group
-    /// was answered `Replicated` (`Request::crossings`): the call then reads the product in each
+    /// was responded to with `Replicated` (`Request::crossings`): the call then reads the product in each
     /// memory its group reads it in. True for a call that reads nothing another process wrote.
     fn crossed(&self, phase: Phase, groups: &[WorkerGroup]) -> bool {
         let group = self.placement[phase.index()];
@@ -708,7 +708,7 @@ impl Kv {
 /// not write it in receives it by a `Replicate`, which a Transfer Server runs between the two
 /// processes' memories. The scheduler asks for it once the writing call's output is applied,
 /// stamped by the executors of the groups that may hold the block's entry, and offers the reading
-/// call only once it was answered `Replicated`.
+/// call only once it was responded to with `Replicated`.
 impl Scheduler {
     /// The crossings the calls of `request`, as it is placed, wait for, none of them asked
     /// (`Request::crossings`): per declared result its writer writes in one memory
@@ -1003,7 +1003,7 @@ impl Scheduler {
         }
     }
 
-    /// Applies the answer to a crossing of request `id` (SD §3.5): `Replicated`, the calls that
+    /// Applies the response to a crossing of request `id` (SD §3.5): `Replicated`, the calls that
     /// read the result in the group go on; `Full`, it is asked again once the receiving region's
     /// `available` shows the units, the request short there meanwhile (SD §3.6); `Failed`, the
     /// request ends as migratable with the cause `Transfer`, its trajectory saved where it
@@ -1012,7 +1012,7 @@ impl Scheduler {
     /// has no reason to succeed (SD §3.6); `Refused` with the cause `key`, its conditioning is a
     /// cached block an epoch on trial may not copy into another memory (BP §9, R8), which it
     /// gives up to encode its own.
-    pub(super) fn crossing_answered(
+    pub(super) fn crossing_responded(
         &mut self,
         id: RequestId,
         request: &runtime::Request,
@@ -2352,7 +2352,7 @@ mod tests {
 
     /// A product a group reads in another process than its writer's crosses once the writing
     /// call's output is applied, by a `Replicate` from the run its writer wrote, stamped by the
-    /// executors of the groups that may hold its entry; the reading call waits for the answer
+    /// executors of the groups that may hold its entry; the reading call waits for the response
     /// (SD §3.3, §4.1). The conditioning, written by the first text encoder rank, crosses into
     /// the model group's memory in the second process, where its latent preparation reads it
     /// too, after its `Commit`, which the buffer pool takes while the block has its one run; of
@@ -2434,7 +2434,7 @@ mod tests {
             runs: vec![(first, 0, 1), (second, 0, 1)],
             evicted: Vec::new(),
         };
-        scheduler.crossing_answered(id, &replicate, &replicated);
+        scheduler.crossing_responded(id, &replicate, &replicated);
         assert!(ready(&scheduler, Phase::LatentPrepare));
 
         // The round's encode writes unit 0 in the first process and unit 1 in the second: the
@@ -2470,7 +2470,7 @@ mod tests {
             runs: vec![(first, 0, 1)],
             evicted: Vec::new(),
         };
-        scheduler.crossing_answered(id, &replicate, &replicated);
+        scheduler.crossing_responded(id, &replicate, &replicated);
         assert!(ready(&scheduler, Phase::Mux));
 
         // The muxer is passed the allocation of the unit decoded where it reads it, and the other
@@ -2493,7 +2493,7 @@ mod tests {
         let replicate = stamped.lock().unwrap().remove(0).1;
 
         let region = NUMBERS[usize::from(PRODUCTS_SECOND)];
-        scheduler.crossing_answered(id, &replicate, &Completion::Full { region });
+        scheduler.crossing_responded(id, &replicate, &Completion::Full { region });
         scheduler.short.remove(&id);
         scheduler.cross();
         let asked: Vec<runtime::Request> = stamped
@@ -2504,7 +2504,7 @@ mod tests {
             .collect();
         assert_eq!(asked, std::slice::from_ref(&replicate));
 
-        scheduler.crossing_answered(id, &replicate, &Completion::Failed);
+        scheduler.crossing_responded(id, &replicate, &Completion::Failed);
         assert!(!scheduler.running.contains(&id));
         let ended = outputs
             .try_iter()

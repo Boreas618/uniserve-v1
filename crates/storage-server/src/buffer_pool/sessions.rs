@@ -289,7 +289,7 @@ impl BufferPool {
     /// on the host, whose memory the server creates; the space's other
     /// regions grow from what that leaves. A region the pool holds keeps
     /// its numbering, whatever limit the layout states for it
-    /// ([`Self::limit_of`] answers it). Returns, per region of the layout,
+    /// ([`Self::limit_of`] responds to it). Returns, per region of the layout,
     /// its number and its units.
     ///
     /// # Errors
@@ -864,7 +864,7 @@ impl BufferPool {
                     .all(|copy| copy.deadline.is_none());
             if run_by_worker {
                 self.finished(task.0, task.1, false);
-            } else if self.answers.remove(&task).is_some() {
+            } else if self.responses.remove(&task).is_some() {
                 self.evictions.remove(&task);
                 self.stopped.push(task);
             }
@@ -895,7 +895,7 @@ impl BufferPool {
                         block,
                         ..
                     } => {
-                        self.answers.remove(&(queue, request));
+                        self.responses.remove(&(queue, request));
                         self.reclaim(block);
                     }
                     Deferred::Lend { .. } | Deferred::Finish { .. } => {}

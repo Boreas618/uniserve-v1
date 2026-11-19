@@ -5,7 +5,7 @@
 //! changes acted on the deployment, and its control, the same load and timeline
 //! without them. Its items:
 //!
-//! 1. no failed request: each answered 200 and ended at `length` after the server
+//! 1. no failed request: each responded 200 and ended at `length` after the server
 //!    counted exactly its requested tokens;
 //! 2. no closed connection: none ended in a transport failure or in a stream
 //!    without its terminal event;

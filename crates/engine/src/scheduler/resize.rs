@@ -7,7 +7,7 @@
 //! bound, the scheduler installs the whole of its eviction order there (`install_victims`), takes
 //! none of the units past the bound for its own allocations (`read_capacity`), and asks the
 //! buffer pool again once something there may have left ([`Scheduler::shrink_to_bounds`]); each such
-//! answer sets the region's capacity, and is no drain's `Output::Shrunk`. The bound and the
+//! response sets the region's capacity, and is no drain's `Output::Shrunk`. The bound and the
 //! units are the KV decisions' (`Kv::bound`, `Kv::declared`, `Kv::excess`); the requests and
 //! their replies are the scheduler's.
 //!
@@ -17,7 +17,7 @@
 //! An engine that must have the units past the bound back before it goes on (a release of the
 //! tail segments that makes room) asks with `Message::Bound` instead of `Message::Resize`: its
 //! reply is owed until a `Resized` states that the region holds no more than the bound
-//! ([`Scheduler::answer_bounds`]), so it waits on that one reply instead of asking again.
+//! ([`Scheduler::respond_to_bounds`]), so it waits on that one reply instead of asking again.
 //!
 //! A drain ends the bounds (`drain.rs`): a drain to another layout gives the device memory back
 //! by its own shrink, and a drain beside an epoch of the same layout leaves the regions the two
@@ -32,7 +32,7 @@ use super::Scheduler;
 impl Scheduler {
     /// `Message::Demote`: the cached blocks of region `region` (by number) a shrink to `units`
     /// may evict, those that lie past its first `units` units, which the buffer pool names
-    /// (`Request::Tail`, answered in [`Scheduler::demote_tail`]); a region the session does not
+    /// (`Request::Tail`, responded in [`Scheduler::demote_tail`]); a region the session does not
     /// name demotes nothing.
     pub(super) fn demote(&mut self, region: u8, units: u32, reply: Sender<u32>) {
         if self.kv.region_index(region).is_none() {
@@ -43,10 +43,10 @@ impl Scheduler {
         self.tails.push((region, reply));
     }
 
-    /// The answer to a demotion's `Tail`: of the blocks `keys` names, those with no host copy are
+    /// The response to a demotion's `Tail`: of the blocks `keys` names, those with no host copy are
     /// offered to the host tier (`Scheduler::offload`, which skips a block its class or the
-    /// step's values give no host tier), and the demotion's reply is answered with the blocks
-    /// offered once every store they started ended ([`Scheduler::answer_demotions`]).
+    /// step's values give no host tier), and the demotion's reply is responded to with the blocks
+    /// offered once every store they started ended ([`Scheduler::respond_to_demotions`]).
     pub(super) fn demote_tail(&mut self, region: u8, keys: &[storage::Key]) {
         let Some(at) = self.tails.iter().position(|(owed, _)| *owed == region) else {
             return;
@@ -65,11 +65,11 @@ impl Scheduler {
             .collect::<std::collections::HashSet<_>>();
         let demoted = u32::try_from(keys.len()).unwrap_or(u32::MAX);
         self.demoting.push((keys, demoted, reply));
-        self.answer_demotions();
+        self.respond_to_demotions();
     }
 
-    /// Answers each `Message::Demote` whose stores all ended.
-    pub(super) fn answer_demotions(&mut self) {
+    /// Responds to each `Message::Demote` whose stores all ended.
+    pub(super) fn respond_to_demotions(&mut self) {
         if self.demoting.is_empty() {
             return;
         }
@@ -84,7 +84,7 @@ impl Scheduler {
         }
     }
 
-    /// `Message::Resize`: `Resize { region, units }` at the buffer pool, whose `Resized` answers
+    /// `Message::Resize`: `Resize { region, units }` at the buffer pool, whose `Resized` responds
     /// `reply` with the units the region reached. From here on the region holds at most `units`,
     /// whatever this shrink reaches.
     pub(super) fn resize(&mut self, region: u8, units: u32, reply: Sender<u32>) {
@@ -93,8 +93,8 @@ impl Scheduler {
     }
 
     /// `Message::Bound`: `Resize { region, units }` at the buffer pool, bounding the region to
-    /// `units` as [`Scheduler::resize`] does; `reply` is answered once the region holds no more
-    /// than `units` ([`Scheduler::answer_bounds`]).
+    /// `units` as [`Scheduler::resize`] does; `reply` is responded to once the region holds no more
+    /// than `units` ([`Scheduler::respond_to_bounds`]).
     pub(super) fn bound(&mut self, region: u8, units: u32, reply: Sender<u32>) {
         self.set_bound(region, units);
         self.resizing.push((region, None));
@@ -113,9 +113,9 @@ impl Scheduler {
         self.submit(runtime::Request::Resize { region, units });
     }
 
-    /// Answers each `Message::Bound` of region `region` (by number) whose region holds no more
+    /// Responds to each `Message::Bound` of region `region` (by number) whose region holds no more
     /// than its bound now, with the units it holds, after a `Resized` set the region's capacity.
-    pub(super) fn answer_bounds(&mut self, region: u8) {
+    pub(super) fn respond_to_bounds(&mut self, region: u8) {
         let Some(index) = self.kv.region_index(region) else {
             return;
         };
@@ -125,17 +125,17 @@ impl Scheduler {
             return;
         }
 
-        let (answered, owed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.bounded)
+        let (responded, owed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.bounded)
             .into_iter()
             .partition(|(owed, _)| *owed == region);
         self.bounded = owed;
         // A requester that stopped waiting needs no reply.
-        for (_, reply) in answered {
+        for (_, reply) in responded {
             let _ = reply.send(units);
         }
     }
 
-    /// Answers every `Message::Bound` still owed with the units its region holds now: a drain
+    /// Responds to every `Message::Bound` still owed with the units its region holds now: a drain
     /// ended the bounds, so no shrink toward them follows.
     pub(super) fn end_bounds(&mut self) {
         self.kv.end_bounds();
@@ -150,7 +150,7 @@ impl Scheduler {
 
     /// Asks each region that holds more units than its bound to shrink to it again, one `Resize`
     /// of a region at a time, once something there may leave: a request of this scheduler that
-    /// gives units back was answered since the region's last `Resize` (`Scheduler::released`).
+    /// gives units back was responded to since the region's last `Resize` (`Scheduler::released`).
     /// The units held past the bound lie in the region's tail, which a block leaves only once
     /// its holders let it go, so none is asked while nothing was let go, and the region reaches
     /// its bound at the passes after the last of them is.

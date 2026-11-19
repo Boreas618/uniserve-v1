@@ -242,7 +242,7 @@ impl Server {
         let settings = settings.unwrap_or_else(|| self.settings.clone());
         self.sessions.thread.send(|pools| pools.freeze());
         // The exec is agreed on as soon as it is asked, as the model's restart is once its
-        // successor answered: the next image states a refusal by executing the image the process
+        // successor responded: the next image states a refusal by executing the image the process
         // ran before.
         self.exec = Some(settings);
         self.traced(|_| {

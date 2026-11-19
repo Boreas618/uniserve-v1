@@ -3,7 +3,7 @@
 //! step boundary unless every step of it is scheduled, which runs it to its end; one with a
 //! trajectory identity and a completed step stores its trajectory with `Save` once its calls in
 //! flight returned, sends its terminal with the stored step at `Saved` and its `Detach` after it,
-//! and leaves with no stored step at any other answer. The daemon resubmits it naming that step:
+//! and leaves with no stored step at any other response. The daemon resubmits it naming that step:
 //! it is admitted ahead of the requests that start, its admission's `Restore` brings the stored
 //! trajectory back under its key, and it denoises only the steps that remain; a trajectory no
 //! epoch stored under its key, or a request naming every step, starts from noise.
@@ -63,21 +63,21 @@ fn numbered(harness: &Harness) -> Vec<(u64, Request)> {
 }
 
 /// The completion the buffer pool wrote for the request it took under `number`.
-fn answer_to(harness: &Harness, number: u64) -> Option<Completion> {
+fn response_to(harness: &Harness, number: u64) -> Option<Completion> {
     let mut written = harness.pool.completions().iter();
     written
-        .find(|(_, answered, _)| answered.0 == number)
+        .find(|(_, responded, _)| responded.0 == number)
         .map(|(_, _, completion)| completion.clone())
 }
 
-/// The number of the `Finish` that ended the copy answering the request taken under `copy`, with
-/// whether it ran and its answer.
+/// The number of the `Finish` that ended the copy responding to the request taken under `copy`, with
+/// whether it ran and its response.
 fn finish_of(harness: &Harness, copy: u64) -> Option<(u64, bool, Completion)> {
     numbered(harness)
         .into_iter()
         .find_map(|(number, request)| match request {
             Request::Finish { copy: of, ok, .. } if of.0 == copy => {
-                Some((number, ok, answer_to(harness, number)?))
+                Some((number, ok, response_to(harness, number)?))
             }
             _ => None,
         })
@@ -148,7 +148,7 @@ fn drained_mid_denoising(
 /// in flight returned, its trajectory at the step it completed is stored with `Save` for its owner
 /// on the denoiser, under `latent_content(seed, trajectory, steps)` and in the units the host
 /// latent region holds it in; the copy runs, and the request's terminal names that step, sent once
-/// the `Save` is answered `Saved` and before its `Detach` (SD §3.7 `release`, `saved`, §3.8,
+/// the `Save` is responded to with `Saved` and before its `Detach` (SD §3.7 `release`, `saved`, §3.8,
 /// §4.3, §4.4 "Classes").
 #[test]
 fn a_drain_mid_denoising_saves_the_trajectory_and_sends_the_terminal_at_saved_before_its_detach() {
@@ -158,9 +158,9 @@ fn a_drain_mid_denoising_saves_the_trajectory_and_sends_the_terminal_at_saved_be
 
     let saved = |harness: &Harness| {
         harness
-            .answers()
+            .responses()
             .into_iter()
-            .any(|answer| matches!(answer, (Request::Finish { .. }, Completion::Saved)))
+            .any(|response| matches!(response, (Request::Finish { .. }, Completion::Saved)))
     };
     for _ in 0..50 {
         if harness.terminal(id).is_some() {
@@ -194,12 +194,12 @@ fn a_drain_mid_denoising_saves_the_trajectory_and_sends_the_terminal_at_saved_be
         }
     );
     assert!(matches!(
-        answer_to(&harness, save),
+        response_to(&harness, save),
         Some(Completion::Copy { .. })
     ));
-    let (finish, ran, answer) = finish_of(&harness, save).expect("the copy ended");
+    let (finish, ran, response) = finish_of(&harness, save).expect("the copy ended");
     assert!(ran);
-    assert_eq!(answer, Completion::Saved);
+    assert_eq!(response, Completion::Saved);
 
     let detached = numbered(&harness).into_iter().any(|(number, request)| {
         matches!(request, Request::Detach { owner: of, .. } if of == owner) && number > finish
@@ -224,9 +224,9 @@ fn a_save_whose_copy_fails_leaves_the_request_with_no_stored_step() {
         .into_iter()
         .find(|(_, request)| matches!(request, Request::Save { .. }))
         .expect("the trajectory is saved");
-    let (_, ran, answer) = finish_of(&harness, save).expect("the copy ended");
+    let (_, ran, response) = finish_of(&harness, save).expect("the copy ended");
     assert!(!ran);
-    assert_eq!(answer, Completion::Done);
+    assert_eq!(response, Completion::Done);
     detached(&mut harness);
 }
 
@@ -266,7 +266,7 @@ fn second_life(harness: &Harness, id: RequestId, from: usize) -> (Vec<u32>, Vec<
 
 /// A resubmitted request naming its stored step restores the trajectory at its admission: its
 /// `Restore` names the key it was saved under, for its owner on the denoiser, and the copy is
-/// answered `Restored`; its preparation opens the trajectory at that step and it denoises only the
+/// responded to with `Restored`; its preparation opens the trajectory at that step and it denoises only the
 /// steps that remain, then completes (SD §3.8 "Resume", §7.3 "Resume").
 #[test]
 fn a_resumed_request_restores_its_stored_step_and_denoises_only_the_rest() {
@@ -292,9 +292,9 @@ fn a_resumed_request_restores_its_stored_step_and_denoises_only_the_rest() {
             key: Key(latent_content(SEED, TRAJECTORY, steps)),
         }
     );
-    let (_, ran, answer) = finish_of(&harness, restore).expect("the copy ended");
+    let (_, ran, response) = finish_of(&harness, restore).expect("the copy ended");
     assert!(ran);
-    assert_eq!(answer, Completion::Restored);
+    assert_eq!(response, Completion::Restored);
 
     let (prepared, denoised) = second_life(&harness, id, from);
     assert_eq!(prepared, [steps], "its preparation opens the stored step");
@@ -318,9 +318,9 @@ fn a_resumed_request_whose_trajectory_is_missing_starts_from_noise() {
     });
     completed(&harness, id);
 
-    let refused = harness.answers().into_iter().any(|answer| {
+    let refused = harness.responses().into_iter().any(|response| {
         matches!(
-            answer,
+            response,
             (Request::Restore { key, .. }, Completion::Refused { cause: Cause::Key })
                 if key == Key(latent_content(OTHER, TRAJECTORY, steps))
         )
@@ -373,7 +373,7 @@ fn a_resumed_request_is_admitted_before_one_that_starts() {
 }
 
 /// A drain whose deadline meets a video request with every denoising step scheduled lets it run
-/// to its end on this engine: it stores nothing and completes, and the drain is answered after it
+/// to its end on this engine: it stores nothing and completes, and the drain is responded to after it
 /// (SD §3.8 `drain_due`, §7.3 "Preemption": a running request is preempted only while its
 /// scheduled steps are fewer than its steps).
 #[test]

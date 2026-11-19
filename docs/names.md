@@ -18,3 +18,4 @@ A documented option, metric, wire or API name that changed is listed here beside
 | `engine::worker::completion::Outcome` | `engine::worker::completion::Status` | the engine's API |
 | `service::Handed` | `service::SocketHandoff` | the service library's API |
 | `platform::Budget::book` | `platform::Budget::reserve` | the platform library's API |
+| `storage::protocol::ANSWER` | `storage::protocol::RESPONSE` | the Storage Server protocol's API (how long another host's server may take to respond) |

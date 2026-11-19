@@ -340,7 +340,7 @@ struct Connection {
     read_bytes: usize,
 }
 
-/// What one request asks of the response that answers it.
+/// What one request asks of the response that responds to it.
 #[derive(Debug, Clone, Copy)]
 struct Exchange {
     /// Whether the client takes another request after this response.
@@ -522,19 +522,19 @@ impl Connection {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    self.answer_bad_request(&error).await?;
+                    self.respond_bad_request(&error).await?;
                     return Ok(None);
                 }
             }
             if self.buffer.len() > self.limits.head_bytes {
-                self.answer_bad_request(&HeadError::TooLarge).await?;
+                self.respond_bad_request(&HeadError::TooLarge).await?;
                 return Ok(None);
             }
             if !self.read_more().await? {
                 if self.buffer.is_empty() {
                     return Ok(None);
                 }
-                self.answer_bad_request(&HeadError::Incomplete).await?;
+                self.respond_bad_request(&HeadError::Incomplete).await?;
                 return Ok(None);
             }
         }
@@ -630,7 +630,7 @@ impl Connection {
     }
 
     /// Writes a protocol error and closes the connection.
-    async fn answer_bad_request(&mut self, error: &HeadError) -> anyhow::Result<()> {
+    async fn respond_bad_request(&mut self, error: &HeadError) -> anyhow::Result<()> {
         let status = error.status();
         let body = error.to_string();
         let response = Response::builder()
@@ -680,7 +680,7 @@ impl Connection {
         let bodiless = exchange.head_only || status_without_body(parts.status);
         let head = head_bytes(&parts, framing, closing);
 
-        // A response answered as one document holds its head until the body's
+        // A response responded as one document holds its head until the body's
         // first output: the status is the result, so a head sent before the
         // result could not state a failure (§7.5.1 step 4 — such a response
         // has not started writing when a handoff pauses it, and the head bytes
@@ -784,7 +784,7 @@ impl Connection {
         Ok(())
     }
 
-    /// Answers a response that failed before its head was written: the status
+    /// Responds to a response that failed before its head was written: the status
     /// is the failure's, and the body is the sink's document for it.
     async fn write_failure(
         &mut self,
@@ -1299,7 +1299,7 @@ struct Head {
     framing: BodyFraming,
 }
 
-/// A malformed request head, and the status its answer carries.
+/// A malformed request head, and the status its response carries.
 #[derive(Debug)]
 enum HeadError {
     /// The request line or a header is not HTTP/1.x syntax.
@@ -1584,7 +1584,7 @@ impl ChunkedDecoder {
 ///
 /// The connection de-frames the socket's bytes (content-length or chunked)
 /// into plain body bytes only when the handler's reader asks: a request whose
-/// handler answers without reading its body never has that body read.
+/// handler responds without reading its body never has that body read.
 struct RequestBody {
     /// What the client still owes.
     framing: BodyFraming,
@@ -2064,7 +2064,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pipelined_requests_are_answered_in_order() {
+    async fn pipelined_requests_are_responded_to_in_order() {
         let mut client = serve_on_pair(app());
         let mut requests = head("GET /hello HTTP/1.1", "");
         requests.push_str(&head("GET /hello HTTP/1.1", ""));
@@ -2077,7 +2077,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_head_request_answers_without_a_body() {
+    async fn a_head_request_responds_without_a_body() {
         let mut client = serve_on_pair(app());
         client
             .send(head("HEAD /hello HTTP/1.1", "").as_bytes())
@@ -2214,7 +2214,7 @@ mod tests {
         response
     }
 
-    /// A session of a response answered as one document: the one step it takes,
+    /// A session of a response returned as one document: the one step it takes,
     /// or a body that is over at once.
     struct DocumentSession {
         step: Option<Step>,
@@ -2254,7 +2254,7 @@ mod tests {
         response
     }
 
-    /// Serves one held-head response on a socket pair and answers the client
+    /// Serves one held-head response on a socket pair and responds to the client
     /// side of it.
     fn serve_document(step: Option<Step>) -> TestClient {
         let step = Arc::new(std::sync::Mutex::new(step));
@@ -2306,11 +2306,11 @@ mod tests {
     }
 
     /// A daemon that executes its next image takes no new request: a connection with a request
-    /// in its socket hands itself over at that boundary, unanswered, with the request's bytes
+    /// in its socket hands itself over at that boundary, without a response, with the request's bytes
     /// for the next image, and an idle connection hands itself over once admissions close. The
-    /// next image answers both on the same sockets.
+    /// next image responds to both on the same sockets.
     #[tokio::test]
-    async fn a_connection_crosses_an_exec_between_requests_and_the_next_image_answers() {
+    async fn a_connection_crosses_an_exec_between_requests_and_the_next_image_responses() {
         let app = Router::new().route("/health", get(|| async { "ok" }));
         let handoff = Handoff::new();
         let (io, client) = pair();
@@ -2793,7 +2793,7 @@ mod tests {
     }
 
     /// A one-document response whose generation fails before it writes anything
-    /// answers the failure's own status and document: the head was held for
+    /// responds to the failure's own status and document: the head was held for
     /// exactly this (§7.5.1 step 4).
     #[tokio::test]
     async fn a_one_body_response_states_its_failure_in_the_head_it_held() {
@@ -2960,10 +2960,10 @@ mod tests {
         }
     }
 
-    /// Routes that serve one request over an engine that never answers, whose
+    /// Routes that serve one request over an engine that never responds, whose
     /// events would arrive on `events`, each waiting where a request waits
-    /// for its engine: `/stream` answers server-sent events, its head written
-    /// at once; `/document` answers one document, its head held for it;
+    /// for its engine: `/stream` responds with server-sent events, its head written
+    /// at once; `/document` responds to one document, its head held for it;
     /// `/handler` waits inside its handler with the request's events, as a
     /// route that generates before it responds does. `submitted` is notified
     /// once the request holds its events.
@@ -3014,7 +3014,7 @@ mod tests {
     }
 
     /// A client that leaves while its request waits for an engine that never
-    /// answers cancels the request before any output exists: while its handler
+    /// responds cancels the request before any output exists: while its handler
     /// runs, while a one-document response holds its head, and while a
     /// streamed response waits for its first event. Nothing is written to the
     /// client in any of them (no keep-alive comment either), so the cancel can

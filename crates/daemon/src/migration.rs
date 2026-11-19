@@ -611,7 +611,7 @@ impl RequestEvents {
         // Whether the next engine's scheduling repeats one the consumer read
         // is not knowable here — an engine lost before it scheduled anything
         // leaves the next engine's first scheduling the only one the consumer
-        // will ever see — so `unrepeated` answers it from what the consumer read.
+        // will ever see — so `unrepeated` responds to it from what the consumer read.
         self.resumed = true;
         self.migrated_at = Some(started);
         Ok(())

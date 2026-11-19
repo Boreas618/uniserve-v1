@@ -18,7 +18,7 @@ pub struct Read {
     /// Handoffs another program served by a pull, carried over in its state.
     #[serde(default)]
     pulled: u64,
-    /// Handoffs this program answered.
+    /// Handoffs this program responded.
     #[serde(default)]
     reads: u64,
 }

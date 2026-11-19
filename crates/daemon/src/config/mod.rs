@@ -358,7 +358,7 @@ pub struct Config {
     #[reload(daemon)]
     pub server_config: ServerConfig,
     /// The daemon's listeners (`admin_config`): the client API's address and
-    /// the admin API's Unix sockets. How the HTTP server answers is
+    /// the admin API's Unix sockets. How the HTTP server responds is
     /// `server_config`'s.
     #[reload(daemon)]
     pub admin_config: AdminConfig,

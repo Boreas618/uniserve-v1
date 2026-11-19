@@ -13,9 +13,9 @@
 //! it, each key a task reports done and each task's end; and what else the
 //! server tells the pool: an update committed or rolled
 //! back, a KV program move's holds, a segment granted or withdrawn. An `Open`,
-//! a grant and a withdrawal are recorded with the pool's answer to them,
+//! a grant and a withdrawal are recorded with the pool's response to them,
 //! admitted or refused with the refusal's text, which a replay holds its own
-//! answer to. A second file beside it keeps every completion the pool
+//! response to. A second file beside it keeps every completion the pool
 //! produced, in the order it produced them.
 //!
 //! A record is a kind byte, the length of its body as a little-endian `u32`,
@@ -55,7 +55,7 @@ pub(super) const COMPLETION: u8 = 16;
 pub(super) const BORROW: u8 = 18;
 pub(super) const GIVE_BACK: u8 = 19;
 pub(super) const RELEASE_BORROWS: u8 = 20;
-// An `Open`, a grant and a withdrawal with the pool's answer.
+// An `Open`, a grant and a withdrawal with the pool's response.
 pub(super) const OPEN: u8 = 21;
 pub(super) const GRANT: u8 = 22;
 pub(super) const WITHDRAW: u8 = 23;
@@ -72,7 +72,7 @@ pub(super) const HOLDINGS: u8 = 25;
 pub(crate) enum Input {
     /// The pool the trace goes on from, as its image.
     Image(Vec<u8>),
-    /// A session's `Open`, with the pool's answer: admitted, or refused and why.
+    /// A session's `Open`, with the pool's response: admitted, or refused and why.
     Open(ClientId, Open, Result<(), String>),
     Close(ClientId),
     /// A request's record as it arrived on its queue pair, readable or not.
@@ -94,7 +94,7 @@ pub(crate) enum Input {
     Hold(u64, Vec<Key>),
     ReleaseHolds(u64),
     /// A segment of a region, by the region's name, granted with its first
-    /// unit and its units, or withdrawn; each with the pool's answer, as
+    /// unit and its units, or withdrawn; each with the pool's response, as
     /// [`BufferPool::grant_segment`] and [`BufferPool::withdraw_segment`] gave it.
     Grant(String, Segment, u32, u32, Result<(), String>),
     Withdraw(String, Segment, Result<(), String>),
@@ -115,9 +115,9 @@ impl Input {
                 body.extend_from_slice(image);
                 IMAGE
             }
-            Self::Open(client, open, answer) => {
+            Self::Open(client, open, response) => {
                 body.extend_from_slice(&client.to_le_bytes());
-                answered(&mut body, answer)?;
+                responded(&mut body, response)?;
                 body.extend(rmp_serde::to_vec(open).map_err(io::Error::other)?);
                 OPEN
             }
@@ -171,17 +171,17 @@ impl Input {
                 body.extend_from_slice(&holder.to_le_bytes());
                 RELEASE_HOLDS
             }
-            Self::Grant(region, segment, first, units, answer) => {
+            Self::Grant(region, segment, first, units, response) => {
                 segmented(&mut body, *segment);
                 body.extend_from_slice(&first.to_le_bytes());
                 body.extend_from_slice(&units.to_le_bytes());
-                answered(&mut body, answer)?;
+                responded(&mut body, response)?;
                 body.extend_from_slice(region.as_bytes());
                 GRANT
             }
-            Self::Withdraw(region, segment, answer) => {
+            Self::Withdraw(region, segment, response) => {
                 segmented(&mut body, *segment);
-                answered(&mut body, answer)?;
+                responded(&mut body, response)?;
                 body.extend_from_slice(region.as_bytes());
                 WITHDRAW
             }
@@ -219,10 +219,10 @@ fn tasked(body: &mut Vec<u8>, task: Task) {
     body.extend_from_slice(&task.1.0.to_le_bytes());
 }
 
-/// The pool's answer to an input: a byte, 0 when it admitted it, else 1
+/// The pool's response to an input: a byte, 0 when it admitted it, else 1
 /// followed by the refusal's length as a little-endian `u32` and its UTF-8 text.
-fn answered(body: &mut Vec<u8>, answer: &Result<(), String>) -> io::Result<()> {
-    match answer {
+fn responded(body: &mut Vec<u8>, response: &Result<(), String>) -> io::Result<()> {
+    match response {
         Ok(()) => body.push(0),
         Err(refusal) => {
             let length = u32::try_from(refusal.len()).map_err(io::Error::other)?;

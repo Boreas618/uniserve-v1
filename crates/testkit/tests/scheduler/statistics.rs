@@ -98,7 +98,7 @@ fn each_report_counts_its_second_and_states_the_gauges_as_they_are() {
     assert_eq!(last.prefix_cache_stats.base.queries, 8);
     assert_eq!((last.num_running_reqs, last.num_waiting_reqs), (0, 0));
 
-    // Every batch was answered before the last report: each is counted in one second.
+    // Every batch was responded to before the last report: each is counted in one second.
     let batches = harness.batches();
     let reports = harness.reports();
     let counted: u64 = reports.iter().map(|report| report.batch_count).sum();

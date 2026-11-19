@@ -41,7 +41,7 @@ pub(crate) fn register(registry: &mut Registry) {
 type Affine<'a> = Option<(&'a Operand, &'a Operand)>;
 
 /// The checks of one call: the operands' shapes and element types, the affine pair's presence
-/// and the destination's row layout. Answers the affine pair, when given, and the destination's
+/// and the destination's row layout. Returns the affine pair, when given, and the destination's
 /// outer strides.
 fn check(args: &Args) -> Result<(Affine<'_>, Vec<u64>)> {
     const NAME: &str = Unpatchify::NAME;

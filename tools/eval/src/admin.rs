@@ -20,13 +20,13 @@ use serde_json::Value;
 /// The route of the observation store's queries.
 const QUERY: &str = "/admin/query";
 
-/// What answered a request: its status and its whole body.
-struct Answer {
+/// What responded to a request: its status and its whole body.
+struct Response {
     status: u16,
     body: Bytes,
 }
 
-impl Answer {
+impl Response {
     /// The body as text, invalid UTF-8 replaced.
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
@@ -69,20 +69,20 @@ async fn exchange(
     path: &str,
     headers: &[(&str, &str)],
     body: Vec<u8>,
-) -> Result<Answer> {
+) -> Result<Response> {
     let response = send(socket, method, path, headers, body).await?;
     let status = response.status().as_u16();
     let body = response.into_body().collect().await?.to_bytes();
-    Ok(Answer { status, body })
+    Ok(Response { status, body })
 }
 
 /// The message of an admin error body (`{"error": {"message": ...}}`), else
 /// the body as it reads.
-fn refusal(answer: &Answer) -> String {
-    serde_json::from_slice::<Value>(&answer.body)
+fn refusal(response: &Response) -> String {
+    serde_json::from_slice::<Value>(&response.body)
         .ok()
         .and_then(|body| body["error"]["message"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| answer.text())
+        .unwrap_or_else(|| response.text())
 }
 
 /// The rows of one SQL statement over the deployment's observation store,
@@ -91,11 +91,11 @@ fn refusal(answer: &Answer) -> String {
 ///
 /// # Errors
 ///
-/// When the socket does not answer, the statement is refused (with the
-/// store's reason) or the answer is no JSON array.
+/// When the socket does not respond, the statement is refused (with the
+/// store's reason) or the response is no JSON array.
 pub async fn query(socket: &Path, sql: &str) -> Result<Vec<Value>> {
     let form = serde_urlencoded::to_string([("q", sql)])?;
-    let answer = exchange(
+    let response = exchange(
         socket,
         "POST",
         QUERY,
@@ -107,14 +107,14 @@ pub async fn query(socket: &Path, sql: &str) -> Result<Vec<Value>> {
     )
     .await?;
     ensure!(
-        answer.status == 200,
-        "the query was answered HTTP {}: {}",
-        answer.status,
-        refusal(&answer)
+        response.status == 200,
+        "the query was responded to HTTP {}: {}",
+        response.status,
+        refusal(&response)
     );
-    match serde_json::from_slice(&answer.body).context("the query's rows")? {
+    match serde_json::from_slice(&response.body).context("the query's rows")? {
         Value::Array(rows) => Ok(rows),
-        other => bail!("the query answered {other}, not an array of rows"),
+        other => bail!("the query responded {other}, not an array of rows"),
     }
 }
 
@@ -144,7 +144,7 @@ impl Subscription {
     ///
     /// # Errors
     ///
-    /// When the socket does not answer or the statement is refused.
+    /// When the socket does not respond or the statement is refused.
     pub async fn open(socket: &Path, sql: &str, after: Option<u64>) -> Result<Self> {
         let path = format!("{QUERY}?{}", serde_urlencoded::to_string([("q", sql)])?);
         let resume = after.map(|after| after.to_string());
@@ -156,10 +156,10 @@ impl Subscription {
         let status = response.status().as_u16();
         if status != 200 {
             let body = response.into_body().collect().await?.to_bytes();
-            let answer = Answer { status, body };
+            let response = Response { status, body };
             bail!(
-                "the subscription was answered HTTP {status}: {}",
-                refusal(&answer)
+                "the subscription was responded to HTTP {status}: {}",
+                refusal(&response)
             );
         }
         Ok(Self {

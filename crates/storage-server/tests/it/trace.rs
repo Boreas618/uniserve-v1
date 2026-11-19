@@ -29,7 +29,7 @@ fn a_recorded_run_replays_with_every_completion_equal_and_an_altered_one_is_caug
     let (replayed, requests) = replay(&inputs, None).unwrap();
     assert_eq!(requests, 8, "{replayed} inputs replayed");
 
-    // The first scheduler's first answer, its owner's slot row, altered.
+    // The first scheduler's first response, its owner's slot row, altered.
     let record = |slot| {
         let mut record = Vec::new();
         Completion::Attached { slot }.encode(RequestId(1), &mut record);
@@ -53,10 +53,10 @@ fn a_recorded_run_replays_with_every_completion_equal_and_an_altered_one_is_caug
 }
 
 /// A recorded run whose heads' grants and withdrawals the pool refused in part
-/// replays with every answer equal, the region condition holding after every
+/// replays with every response equal, the region condition holding after every
 /// input; a refused withdrawal recorded as admitted is caught.
 #[test]
-fn a_run_with_refused_withdrawals_replays_with_every_answer_equal() {
+fn a_run_with_refused_withdrawals_replays_with_every_response_equal() {
     let directory = tempfile::tempdir().unwrap();
     let trace = directory.path().to_owned();
     {
@@ -67,8 +67,8 @@ fn a_run_with_refused_withdrawals_replays_with_every_answer_equal() {
     let (inputs, _) = files(&host_directory(&trace), "model");
     replay(&inputs, None).unwrap();
 
-    // The refused withdrawal's record (kind 23: the segment, the answer, the
-    // region's name), its answer made an admission.
+    // The refused withdrawal's record (kind 23: the segment, the response, the
+    // region's name), its response made an admission.
     let bytes = std::fs::read(&inputs).unwrap();
     let (mut at, mut altered) = (0, None);
     while at < bytes.len() {

@@ -23,7 +23,7 @@
 //!   WASI: it reaches nothing but its host functions. Its calls run one at a time (`&mut self`).
 //! - Every call is given a fuel budget ([`Budget`]), the instructions it may execute, and its
 //!   memory is bounded.
-//! - The host function `uniserve.log` is answered by the embedder ([`Host`]).
+//! - The host function `uniserve.log` is responded to by the embedder ([`Host`]).
 //! - A program that panics, runs past its fuel, traps or breaks the protocol ends its instance
 //!   ([`Error::Ended`] with its [`Reason`]); the embedder records it. The host never panics on
 //!   a program's behaviour.
@@ -111,7 +111,7 @@ pub fn kind(bytes: &[u8]) -> Result<(Kind, u32), Error> {
 }
 
 /// A program module, compiled by [`engine`] and linked with the host functions its embedder
-/// `H` answers; instantiated by [`Instance::new`] and [`Instance::restore`].
+/// `H` responds; instantiated by [`Instance::new`] and [`Instance::restore`].
 ///
 /// Cloning shares the compiled code.
 pub struct Module<H: 'static> {

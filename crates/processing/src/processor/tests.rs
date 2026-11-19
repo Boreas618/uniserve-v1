@@ -87,7 +87,7 @@ fn vision_files(class: &str) -> BTreeMap<String, String> {
     ])
 }
 
-/// The binding of `family` to a checkpoint of `files`, answering reasoning apart.
+/// The binding of `family` to a checkpoint of `files`, returning reasoning apart.
 fn binding(family: &str, files: BTreeMap<String, String>) -> Bind {
     Bind {
         family: family.to_owned(),
@@ -450,7 +450,7 @@ fn a_response_parses_into_reasoning_content_and_calls() {
     );
 }
 
-/// Without callable tools a call's markup is content, and a deployment that does not answer
+/// Without callable tools a call's markup is content, and a deployment that does not respond
 /// reasoning apart streams the delimiters as content.
 #[test]
 fn unparsed_formats_are_content() {

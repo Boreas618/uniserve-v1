@@ -117,7 +117,7 @@ impl NativeLibrary {
 
     /// Every function name an ELF object defines for the dynamic linker, read from its bytes.
     ///
-    /// This answers whether a built native module defines every entry its package declares,
+    /// This returns whether a built native module defines every entry its package declares,
     /// without opening the object. The dynamic symbol table is read with the `object` crate's ELF
     /// reader, which bounds-checks every read against `bytes`. Anything it does not understand -
     /// another format, a table that runs off the end, a name that is not UTF-8 - is `None`, so a
@@ -222,11 +222,11 @@ mod tests {
         assert_eq!(len, text.to_bytes().len());
     }
 
-    /// The dynamic-table reader answers about a real object, and says nothing it cannot check.
+    /// The dynamic-table reader reports on a real object, and says nothing it cannot check.
     ///
     /// Every Linux process has its C library loaded, and the dynamic loader names the object that
     /// defines `malloc` (`dladdr`); that object is asked what it defines. Bytes that are not an
-    /// object are no answer at all.
+    /// object are no result at all.
     #[test]
     fn the_functions_an_object_defines_are_read_from_its_bytes() {
         // SAFETY: an all-zero `Dl_info` is a valid value of the plain C struct.

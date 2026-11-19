@@ -39,15 +39,15 @@ alone, with the same usage.
   host tier or the remote store behind it.
 
 A change is applied on a thread of its own
-(:func:`uniserve_testing.admin.changing`), whose answer arrives once it
+(:func:`uniserve_testing.admin.changing`), whose response arrives once it
 committed or rolled back, while the case reads the target on trial. A case
 that reads the trial serves with a trial of :data:`READ_TRIAL`, one whose
 target a fault rolls back with :data:`FAULT_TRIAL`, and one that reads
 nothing of the trial with :data:`SHORT_TRIAL`. What the tests check is what
-the admin API reports: ``uniserve serve`` run again answers the revision the change
-converged to and the current revision states the configuration that serves;
-the observation store (``/admin/query``) holds the update as it entered each
-phase (``log`` events of source ``update``), the main processes' states
+the admin API reports: ``uniserve serve`` run again reports the revision the
+change converged to and the current revision states the configuration that
+serves; the observation store (``/admin/query``) holds the update as it entered
+each phase (``log`` events of source ``update``), the main processes' states
 (``process`` events), the epoch replica 0 executes
 (``uniserve_replica_epoch``), every GPU's quota and its reservations
 (``uniserve_gpu_quota_bytes``, ``uniserve_gpu_reserved_bytes``) and the
@@ -83,7 +83,7 @@ NAME = "qwen3-epoch-change"
 EARLY_TOKENS = 64
 
 #: The count, greedy and with each token's logprob, whose tokens a stream
-#: and a later answer compare.
+#: and a later response compare.
 COUNT = chat.body(
     NAME,
     "Count from 1 to 5000, separated by commas and spaces. "
@@ -135,7 +135,7 @@ STREAM_GAP_S = 1800.0
 
 #: How long the statistics a scheduler reports once a second take to include
 #: what came before, in seconds (scaled): two report intervals. A hit is
-#: counted when its admission's answers arrive, before the request computes,
+#: counted when its admission's responses arrive, before the request computes,
 #: so the counters are read once the report holding the query arrived and
 #: another followed.
 REPORT_SETTLE_S = 2.0
@@ -184,23 +184,24 @@ def _topology(topology: str) -> Config:
     )
 
 
-def _tokens(answer: dict[str, Any]) -> list[str]:
-    """The tokens of an answer's first choice, from its logprobs."""
+def _tokens(response: dict[str, Any]) -> list[str]:
+    """The tokens of a response's first choice, from its logprobs."""
     return [
-        entry["token"] for entry in answer["choices"][0]["logprobs"]["content"]
+        entry["token"]
+        for entry in response["choices"][0]["logprobs"]["content"]
     ]
 
 
 def _ask(server: Server) -> tuple[list[str], dict[str, Any]]:
     """The count's tokens and usage for the request alone."""
-    answer = chat.complete(
+    response = chat.complete(
         server.base_url, COUNT, server.scaled(chat.COMPLETION_S)
     )
-    return _tokens(answer), answer["usage"]
+    return _tokens(response), response["usage"]
 
 
 def _chat(server: Server, prompt: str, tokens: int = 32) -> str:
-    """The greedy answer to `prompt`, of at most `tokens` tokens."""
+    """The greedy response to `prompt`, of at most `tokens` tokens."""
     request = chat.body(NAME, prompt, tokens, temperature=0, **chat.NO_THINKING)
     return chat.content(chat.complete(server.base_url, request))
 
@@ -285,14 +286,14 @@ def _executing(server: Server, after: int | None = None) -> int:
 @dataclass
 class Trial:
     """An epoch change on trial: the update as its trial began, the epoch on
-    trial, the answer the change's ``PUT`` will give, the daemon's clock
+    trial, the response the change's ``PUT`` will give, the daemon's clock
     before the change, after which its phases are read, and the moment its
     trial began, after which the gauges state the trial.
     """  # noqa: D205
 
     update: dict[str, Any]
     epoch: int
-    answer: Future[admin.Result]
+    response: Future[admin.Result]
     after: int
     began: int
 
@@ -301,10 +302,10 @@ class Trial:
 def _on_trial(server: Server, changes: Config) -> Iterator[Trial]:
     """Apply `changes` over the deployment's package as an epoch change, on
     a thread of its own; the change once its target is on trial, while the
-    block runs. The block's end waits for the change's answer.
+    block runs. The block's end waits for the change's response.
     """  # noqa: D205
     after = admin.now(server)
-    with admin.changing(server, changes) as answer:
+    with admin.changing(server, changes) as response:
         entered = admin.wait_for_log(
             server,
             "update",
@@ -319,21 +320,21 @@ def _on_trial(server: Server, changes: Config) -> Iterator[Trial]:
         # executes it in every second the leader sampled since.
         executing = _executing(server, entered.time)
         assert executing == update["epoch"], (executing, update)
-        yield Trial(update, executing, answer, after, began=entered.time)
+        yield Trial(update, executing, response, after, began=entered.time)
 
 
 def _committed(trial: Trial) -> dict[str, Any]:
     """The revision the change on trial converged to, once its trial ended
     and it committed by itself.
     """  # noqa: D205
-    record = admin.revision(trial.answer.result())
+    record = admin.revision(trial.response.result())
     assert record["effect"] == "epoch", record
     return record
 
 
 def _fault(server: Server, trial: Trial) -> dict[str, Any]:
     """Kill the target's main process on trial, which rolls the trial back;
-    the update once it rolled back, which the change's answer states as its
+    the update once it rolled back, which the change's response states as its
     reason (``409``).
     """  # noqa: D205
     target = admin.serving_engine(server, after=trial.began)["pid"]
@@ -342,8 +343,8 @@ def _fault(server: Server, trial: Trial) -> dict[str, Any]:
         server, "update", after=trial.after, phase="rolled_back"
     ).fields
     assert update["failure"]["kind"] in PROCESS_EXIT, update
-    answer = trial.answer.result()
-    assert answer.code != 0, answer.output
+    response = trial.response.result()
+    assert response.code != 0, response.output
     return update
 
 
@@ -351,7 +352,7 @@ def _change_under_traffic(
     server: Server, streaming: Streaming, changes: Config
 ) -> tuple[int, list[Streaming]]:
     """Keep one request running throughout preparation, retaining every
-    result, and apply `changes` as an epoch change, answered once it
+    result, and apply `changes` as an epoch change, responded once it
     committed; returns the epoch it committed and the streams.
 
     A finite request can finish while a target prepares. Start the next with
@@ -361,7 +362,7 @@ def _change_under_traffic(
     streams = [streaming]
     after = admin.now(server)
     with (
-        admin.changing(server, changes) as answer,
+        admin.changing(server, changes) as response,
         ThreadPoolExecutor(max_workers=1) as executor,
     ):
         on_trial = executor.submit(
@@ -381,7 +382,7 @@ def _change_under_traffic(
         assert update["phase"] == "trial", update
         streams[-1].mark()
         epoch = update["epoch"]
-        record = admin.revision(answer.result())
+        record = admin.revision(response.result())
     assert record["effect"] == "epoch", record
     return epoch, streams
 
@@ -522,7 +523,7 @@ def _settled_counters(server: Server) -> dict[str, float]:
 def _found(
     server: Server, ask: Callable[[], str]
 ) -> tuple[str, dict[str, float]]:
-    """What `ask` answers, and how much each prefix cache counter grew over
+    """What `ask` responds, and how much each prefix cache counter grew over
     it: the tokens its admission found cached, per tier.
 
     The counters before `ask` are read after the reports of the admissions
@@ -530,14 +531,14 @@ def _found(
     its prompt up: a deployment without ``prefix_caching`` counts no query.
     """  # noqa: D205
     before = _settled_counters(server)
-    answer = ask()
+    response = ask()
     _query_reported(
         server,
         before["queries"],
         "the request's prefix cache query was not reported",
     )
     after = _settled_counters(server)
-    return answer, {name: after[name] - before[name] for name in after}
+    return response, {name: after[name] - before[name] for name in after}
 
 
 def _reused_by_the_migrated_request(
@@ -726,12 +727,12 @@ def test_a_change_of_the_engine_alone_invalidates_nothing(
         serving = _executing(server)
         # The prompt's blocks are computed once and then found cached, on the
         # device and, once pushed out of it, in the host tier.
-        answer = _chat(server, CACHED_PROMPT)
-        cached_answer, device_before = _found(
+        response = _chat(server, CACHED_PROMPT)
+        cached_response, device_before = _found(
             server, lambda: _chat(server, CACHED_PROMPT)
         )
-        assert cached_answer == answer and device_before["hits"] > 0, (
-            cached_answer,
+        assert cached_response == response and device_before["hits"] > 0, (
+            cached_response,
             device_before,
         )
         _fill(server, 0)
@@ -747,11 +748,11 @@ def test_a_change_of_the_engine_alone_invalidates_nothing(
             _committed(trial)
 
         # The committed epoch finds as many of the prompt's tokens cached,
-        # on the device and in the host tier, and answers it as before.
-        cached_answer, device_after = _found(
+        # on the device and in the host tier, and responds to it as before.
+        cached_response, device_after = _found(
             server, lambda: _chat(server, CACHED_PROMPT)
         )
-        assert cached_answer == answer
+        assert cached_response == response
         assert device_after["hits"] == device_before["hits"], device_after
         _fill(server, EVICTING_FILLS)
         _, host_after = _found(server, lambda: _chat(server, CACHED_PROMPT))
@@ -777,7 +778,7 @@ def test_a_change_of_layout_moves_device_memory_and_reaches_the_host_tier(
         serving = _executing(server)
         engines_before = _running_engines(server)
         held = _segments_of(server, serving)
-        answer = _chat(server, CACHED_PROMPT)
+        response = _chat(server, CACHED_PROMPT)
         _, cached = _found(server, lambda: _chat(server, CACHED_PROMPT))
         assert cached["hits"] > 0, cached
 
@@ -800,10 +801,10 @@ def test_a_change_of_layout_moves_device_memory_and_reaches_the_host_tier(
             # The migrated request streams on the target, so its admission
             # is counted before the cached prompt's is read.
             streaming.wait_for(streaming.marked + 64)
-            cached_answer, found = _found(
+            cached_response, found = _found(
                 server, lambda: _chat(server, CACHED_PROMPT)
             )
-            assert cached_answer == answer
+            assert cached_response == response
             assert found["hits"] == cached["hits"], (found, cached)
             assert found["host_hits"] == found["hits"], found
             _committed(trial)
@@ -881,9 +882,9 @@ def test_a_change_of_model_files_loads_the_targets_weights(
     the tensors both checkpoints hold alike; the count streaming meanwhile
     migrates at the drain's deadline and computes its state again on the
     target, whose keys reach none of the serving epoch's blocks. The target
-    answers with its weights. The commit leaves its weights alone on the
+    responds with its weights. The commit leaves its weights alone on the
     GPU; a rollback, which the loss of the target's main process causes,
-    answers as before on the previous epoch: parked, started again on the
+    responds as before on the previous epoch: parked, started again on the
     weights it kept on the GPU, or on the weights it kept in host storage,
     which return to the GPU first.
     """  # noqa: D205
@@ -916,12 +917,12 @@ def test_a_change_of_model_files_loads_the_targets_weights(
                     "the previous epoch's weights did not move",
                 )
 
-            # The target answers with its own weights. Both epochs hold the
+            # The target responds with its own weights. Both epochs hold the
             # tensors the checkpoints share; the previous epoch keeps its
             # other weights on the GPU, or in host storage, which leaves no
             # weights of the previous epoch alone in the GPU's quota.
             changed = _chat(server, CACHED_PROMPT)
-            assert changed != original, "the checkpoints answer alike"
+            assert changed != original, "the checkpoints response alike"
             shared = {(previous, epoch)}
             if previous_epoch == "host":
                 assert _weights_of(server) - shared == {(epoch,)}
@@ -952,9 +953,9 @@ def test_a_change_of_model_files_loads_the_targets_weights(
                 "the previous epoch's weights outlived the commit",
             )
             streaming.join()
-            # The committed epoch answers with the target's weights. Its
-            # answer during the trial shared its batch with the count, whose
-            # greedy decoding may part from an answer computed alone.
+            # The committed epoch responds with the target's weights. Its
+            # response during the trial shared its batch with the count, whose
+            # greedy decoding may part from a response computed alone.
             assert _chat(server, CACHED_PROMPT) != original
             return
         assert _executing(server) == previous
@@ -1000,7 +1001,7 @@ def _rollback_reads_back_evicted_blocks(server: Server, prompt: str) -> None:
     pool's listing. A rollback, which the loss of the target's main process
     on trial causes, promotes the previous epoch again, which finds its
     prompt's blocks in the lower tiers, where its write policy stored them,
-    and answers as before.
+    and responds as before.
     """  # noqa: D205
     original = _chat(server, prompt)
     previous = _executing(server)
@@ -1012,8 +1013,8 @@ def _rollback_reads_back_evicted_blocks(server: Server, prompt: str) -> None:
         _fault(server, trial)
 
     assert _executing(server) == previous
-    answer, found = _found(server, lambda: _chat(server, prompt))
-    assert answer == original
+    response, found = _found(server, lambda: _chat(server, prompt))
+    assert response == original
     assert found["host_hits"] > 0, (
         f"the evicted blocks were not read back: {found}"
     )

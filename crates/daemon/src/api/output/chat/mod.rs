@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 /// Semantic kind of one assistant output block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssistantBlockKind {
-    /// Visible final-answer text.
+    /// Visible final-response text.
     Text,
     /// Extracted reasoning content.
     Reasoning,

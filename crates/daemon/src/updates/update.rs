@@ -204,7 +204,7 @@ pub(crate) struct EpochSwitch {
 }
 
 /// A target's ask for room in its GPUs' quotas (`process::RoomWanted`), which the leader has the
-/// serving engines make (`EngineClient::reserve_storage`) and answers with
+/// serving engines make (`EngineClient::reserve_storage`) and responds with
 /// [`Updater::room_made`](super::Updater::room_made).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RoomWanted {
@@ -213,7 +213,7 @@ pub(crate) struct RoomWanted {
     /// The target engine: its node and launch generation.
     pub(crate) host: String,
     pub(crate) launch: u64,
-    /// The ask's number among the target's, which the answer names.
+    /// The ask's number among the target's, which the response names.
     pub(crate) id: u64,
     /// Each GPU's identity and the bytes its quota must hold beside everything it reserves.
     pub(crate) devices: Vec<([u8; 16], u64)>,
@@ -492,14 +492,14 @@ impl Update {
     }
 
     /// The targets' asks for room that arrived since the last call, oldest first: the leader has
-    /// the serving engines make each and answers it with [`Self::room_made`].
+    /// the serving engines make each and responds to it with [`Self::room_made`].
     pub(crate) fn take_room_wanted(&mut self) -> Vec<RoomWanted> {
         std::mem::take(&mut self.room_wanted)
     }
 
     /// The serving engines made the room `wanted` asked for, or `made` states why they could not:
-    /// the target is answered, and a refusal abandons the update, whose target cannot start
-    /// beside the serving epoch. An ask of a target the update no longer prepares is answered
+    /// the target is responded to, and a refusal abandons the update, whose target cannot start
+    /// beside the serving epoch. An ask of a target the update no longer prepares is responded to
     /// with nothing: the target was stopped.
     pub(crate) fn room_made(
         &mut self,
@@ -1081,7 +1081,7 @@ impl Update {
                 );
             }
             // A target's start lacks room in its GPUs' quotas: the leader has the serving engines
-            // make it and the target waits for the answer.
+            // make it and the target waits for the response.
             (Phase::Preparing, _, Some(report::Kind::RoomWanted(wanted))) => {
                 let target = &trial.targets[target];
                 let devices = wanted
@@ -1822,10 +1822,10 @@ pub(crate) fn asks_room(report: &Report) -> bool {
     matches!(report.kind, Some(report::Kind::RoomWanted(_)))
 }
 
-/// Answers the report of the engine of launch generation `launch` on `host` with `Room` refused
+/// Responds to the report of the engine of launch generation `launch` on `host` with `Room` refused
 /// for `reason` when it is an ask for room (`RoomWanted`) that no update makes room for, so the
 /// start that asked fails as it fails for want of room otherwise, rather than waiting for an
-/// answer. Any other report is left alone.
+/// response. Any other report is left alone.
 pub(crate) fn refuse_room(
     processes: &mut Processes,
     (host, launch, report): (&str, u64, &Report),

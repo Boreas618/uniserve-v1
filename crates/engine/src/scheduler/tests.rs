@@ -84,7 +84,7 @@ pub(super) struct Bench {
 }
 
 /// The bench of [`built`] over groups A and B, both as [`capacity`] states them, once the
-/// scheduler's startup `List` was answered with an empty `Listing`: each case starts with an
+/// scheduler's startup `List` was responded to with an empty `Listing`: each case starts with an
 /// empty cache and nothing outstanding.
 pub(super) fn bench(ring_bytes: usize) -> Bench {
     let groups = configs().into_iter().map(|config| (config, capacity()));
@@ -99,7 +99,7 @@ pub(super) fn bench(ring_bytes: usize) -> Bench {
         panic!("the scheduler starts with a `List`: {taken:?}");
     };
     bench.complete(list, &Completion::Listing { keys: Vec::new() });
-    assert_eq!(bench.answers().len(), 1);
+    assert_eq!(bench.responses().len(), 1);
     bench
 }
 
@@ -248,7 +248,7 @@ pub(crate) fn capacity() -> Capacity {
     }
 }
 
-/// Request 1, a token request of three prompt tokens waiting for its admission's answers,
+/// Request 1, a token request of three prompt tokens waiting for its admission's responses,
 /// attached to the groups `attachments` names, each with its owner and slot row.
 pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
     let id = proto::request::RequestId(1);
@@ -331,7 +331,7 @@ impl Bench {
         taken
     }
 
-    /// Answers request `id` with `completion`.
+    /// Responds request `id` with `completion`.
     pub(super) fn complete(&mut self, id: runtime::RequestId, completion: &Completion) {
         let mut record = Vec::new();
         completion.encode(id, &mut record);
@@ -339,7 +339,7 @@ impl Bench {
     }
 
     /// Every completion the scheduler applies, as it reads them.
-    pub(super) fn answers(
+    pub(super) fn responses(
         &mut self,
     ) -> Vec<(
         runtime::RequestId,
@@ -347,11 +347,11 @@ impl Bench {
         runtime::Request,
         Completion,
     )> {
-        let mut answers = Vec::new();
-        while let Some(answer) = self.scheduler.next_completion().unwrap() {
-            answers.push(answer);
+        let mut responses = Vec::new();
+        while let Some(response) = self.scheduler.next_completion().unwrap() {
+            responses.push(response);
         }
-        answers
+        responses
     }
 
     pub(super) fn stamps(&self) -> Vec<(GroupId, runtime::Request)> {
@@ -427,18 +427,18 @@ fn each_request_gets_a_fresh_number_and_each_completion_finds_its_request_in_any
     assert!(later[0].0 > taken[2].0);
 
     // Completions arrive in another order than their requests; each carries only its number.
-    let answered = [
+    let responded = [
         (taken[2].0, Completion::Done),
         (later[0].0, Completion::Evicted { keys: vec![key(4)] }),
         (taken[0].0, Completion::Evicted { keys: vec![key(1)] }),
         (taken[1].0, Completion::Evicted { keys: vec![] }),
     ];
-    for (id, completion) in &answered {
+    for (id, completion) in &responded {
         bench.complete(*id, completion);
     }
 
     let everything: Vec<_> = taken.iter().chain(&later).cloned().collect();
-    let expected: Vec<_> = answered
+    let expected: Vec<_> = responded
         .iter()
         .map(|(id, completion)| {
             let request = everything
@@ -449,7 +449,7 @@ fn each_request_gets_a_fresh_number_and_each_completion_finds_its_request_in_any
             (*id, None, request, completion.clone())
         })
         .collect();
-    assert_eq!(bench.answers(), expected);
+    assert_eq!(bench.responses(), expected);
 }
 
 #[test]
@@ -476,7 +476,7 @@ fn a_full_submission_queue_holds_requests_and_merges_a_further_allocate_of_one_o
     for (id, _) in &taken {
         bench.complete(*id, &Completion::Done);
     }
-    assert_eq!(bench.answers().len(), 2);
+    assert_eq!(bench.responses().len(), 2);
 
     bench.scheduler.post().unwrap();
     let requests: Vec<_> = bench
@@ -488,13 +488,13 @@ fn a_full_submission_queue_holds_requests_and_merges_a_further_allocate_of_one_o
 }
 
 #[test]
-fn nothing_is_written_while_the_completion_queue_lacks_room_for_every_outstanding_answer() {
+fn nothing_is_written_while_the_completion_queue_lacks_room_for_every_outstanding_response() {
     let mut bench = bench(256);
     bench.attach(&[(A, OWNER_A, 3)]);
 
-    // A `Load` of one key takes 72 bytes of the submission queue. Its answer may be a `Copy` of
+    // A `Load` of one key takes 72 bytes of the submission queue. Its response may be a `Copy` of
     // that key with one run to read, one to write and one key evicted for it: a record of 108
-    // bytes, 120 in the completion queue. Two answers fit its 256 bytes; a third does not.
+    // bytes, 120 in the completion queue. Two responses fit its 256 bytes; a third does not.
     let load = |at| runtime::Request::Load {
         owner: OWNER_A,
         class: KV,
@@ -518,9 +518,9 @@ fn nothing_is_written_while_the_completion_queue_lacks_room_for_every_outstandin
     bench.scheduler.post().unwrap();
     assert!(bench.take().is_empty());
 
-    // Once an answer is read, the third is written.
+    // Once a response is read, the third is written.
     bench.complete(taken[0].0, &Completion::Full { region: 4 });
-    assert_eq!(bench.answers().len(), 1);
+    assert_eq!(bench.responses().len(), 1);
     bench.scheduler.post().unwrap();
     let requests: Vec<_> = bench
         .take()
@@ -608,7 +608,7 @@ fn entries_a_release_given_after_their_request_names_are_not_mapped() {
     bench.scheduler.post().unwrap();
     let taken = bench.take();
 
-    // Position 1 of the KV table is given up before the `Allocate` that fills it is answered.
+    // Position 1 of the KV table is given up before the `Allocate` that fills it is responded to.
     bench.scheduler.submit(release(OWNER_A, KV, 1, 1));
     let kv = Completion::Allocated {
         runs: vec![(4, 9, 1), (4, 10, 1)],
@@ -621,11 +621,11 @@ fn entries_a_release_given_after_their_request_names_are_not_mapped() {
     bench.complete(taken[0].0, &kv);
     bench.complete(taken[1].0, &product);
 
-    // The KV answer is dropped; the product's, whose entries the release does not name, is
+    // The KV response is dropped; the product's, whose entries the release does not name, is
     // passed to the owner's group under the owner's slot and applied.
-    let answers = bench.answers();
+    let responses = bench.responses();
     assert_eq!(
-        answers,
+        responses,
         [(
             taken[1].0,
             Some(OWNER_A),
@@ -658,7 +658,7 @@ fn a_completion_for_a_forgotten_owner_is_dropped_and_its_copy_given_up() {
     bench.scheduler.post().unwrap();
     let taken = bench.take();
 
-    // The admission is returned: its owner is detached before its answers arrive.
+    // The admission is returned: its owner is detached before its responses arrive.
     bench.scheduler.submit(runtime::Request::Detach {
         owner: OWNER_A,
         after: Vec::new(),
@@ -677,7 +677,7 @@ fn a_completion_for_a_forgotten_owner_is_dropped_and_its_copy_given_up() {
     };
     bench.complete(taken[1].0, &copy);
 
-    assert!(bench.answers().is_empty());
+    assert!(bench.responses().is_empty());
     assert!(bench.maps().is_empty());
     // The copy no worker will run is given up through the executor.
     assert_eq!(
@@ -694,7 +694,7 @@ fn a_completion_for_a_forgotten_owner_is_dropped_and_its_copy_given_up() {
 }
 
 #[test]
-fn the_answer_to_a_copys_finish_is_mapped_and_applied_as_the_copys_result() {
+fn the_response_to_a_copys_finish_is_mapped_and_applied_as_the_copys_result() {
     let mut bench = bench(1024);
     bench.attach(&[(A, OWNER_A, 3)]);
 
@@ -722,7 +722,7 @@ fn the_answer_to_a_copys_finish_is_mapped_and_applied_as_the_copys_result() {
     };
     bench.complete(id, &copy);
     assert_eq!(
-        bench.answers(),
+        bench.responses(),
         [(id, Some(OWNER_A), load.clone(), copy.clone())]
     );
     assert_eq!(bench.maps(), [(A, 3, id, load.clone(), copy)]);
@@ -741,20 +741,20 @@ fn the_answer_to_a_copys_finish_is_mapped_and_applied_as_the_copys_result() {
     };
     assert_eq!(*written, finish);
 
-    // Its answer gives the loaded entries: passed to the copy's group with the `Finish`, and
+    // Its response gives the loaded entries: passed to the copy's group with the `Finish`, and
     // applied as the result of the `Load`.
     bench.complete(finished, &Completion::Loaded);
     assert_eq!(
-        bench.answers(),
+        bench.responses(),
         [(id, Some(OWNER_A), load, Completion::Loaded)]
     );
     assert_eq!(bench.maps(), [(A, 3, finished, finish, Completion::Loaded)]);
 }
 
 /// A `Finish` is written past held requests that wait for room in the completion queue, which
-/// keep their order (SD §3.1): a `List` owes the whole ring and waits for every answer
+/// keep their order (SD §3.1): a `List` owes the whole ring and waits for every response
 /// outstanding, among them the copy whose `Finish` is held, which owes until that `Finish` is
-/// answered. Once it is, the `List` is written, and the request behind it once the `Listing` is
+/// responded. Once it is, the `List` is written, and the request behind it once the `Listing` is
 /// read.
 #[test]
 fn a_finish_is_written_past_requests_that_wait_for_room() {
@@ -782,7 +782,7 @@ fn a_finish_is_written_past_requests_that_wait_for_room() {
         parts: Vec::new(),
     };
     bench.complete(id, &copy);
-    assert_eq!(bench.answers().len(), 1);
+    assert_eq!(bench.responses().len(), 1);
 
     // A `List` and an `Allocate` are held when the executor returns the copy's `Finish`.
     let finish = runtime::Request::Finish {
@@ -801,7 +801,7 @@ fn a_finish_is_written_past_requests_that_wait_for_room() {
     assert_eq!(*written, finish);
 
     bench.complete(finished, &Completion::Loaded);
-    assert_eq!(bench.answers().len(), 1);
+    assert_eq!(bench.responses().len(), 1);
     bench.scheduler.post().unwrap();
     let taken = bench.take();
     let [(listed, runtime::Request::List)] = taken[..] else {
@@ -809,7 +809,7 @@ fn a_finish_is_written_past_requests_that_wait_for_room() {
     };
 
     bench.complete(listed, &Completion::Listing { keys: Vec::new() });
-    assert_eq!(bench.answers().len(), 1);
+    assert_eq!(bench.responses().len(), 1);
     bench.scheduler.post().unwrap();
     let written: Vec<runtime::Request> = bench
         .take()
@@ -820,7 +820,7 @@ fn a_finish_is_written_past_requests_that_wait_for_room() {
 }
 
 #[test]
-fn available_is_the_buffer_pools_word_less_the_units_of_allocates_not_yet_answered() {
+fn available_is_the_buffer_pools_word_less_the_units_of_allocates_not_yet_responded() {
     let mut bench = bench(1024);
     bench.attach(&[(A, OWNER_A, 3)]);
 
@@ -1110,7 +1110,7 @@ fn a_flush_evicts_every_cached_block_the_scheduler_knows_of() {
 }
 
 /// Runs the bench's scheduler on a thread of its own over `inbox`, its outputs sent to `output`;
-/// the receiver returned answers once `run` has returned.
+/// the receiver returned responds once `run` has returned.
 fn running(inbox: Receiver<Message>, output: Sender<Output>) -> Receiver<()> {
     let (ended, end) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
@@ -1146,7 +1146,7 @@ fn the_loop_ends_at_shutdown_and_once_its_inbox_has_no_sender() {
 
 /// A store to the host in flight when `Shutdown` arrives gets its grace time (BP §20): the
 /// scheduler hands its copy to the workers, writes the copy's `Finish`, and stops once that is
-/// answered with what was stored. A scheduler with nothing in flight stops at once.
+/// responded with what was stored. A scheduler with nothing in flight stops at once.
 #[test]
 fn a_store_in_flight_at_shutdown_ends_before_the_scheduler_stops() {
     let mut idle = bench(1024);
@@ -1168,7 +1168,7 @@ fn a_store_in_flight_at_shutdown_ends_before_the_scheduler_stops() {
     bench.scheduler.apply(Message::Shutdown);
     assert!(!bench.scheduler.stopped, "a store is in flight");
 
-    // The buffer pool answers the store with its copy, which the workers are passed to run.
+    // The buffer pool responds to the store with its copy, which the workers are passed to run.
     let copy = Completion::Copy {
         group: A,
         keys: vec![key(1)],
@@ -1191,7 +1191,7 @@ fn a_store_in_flight_at_shutdown_ends_before_the_scheduler_stops() {
     );
     assert!(!bench.scheduler.stopped, "the copy runs");
 
-    // The workers ran it: its `Finish` is written, and its answer ends the store.
+    // The workers ran it: its `Finish` is written, and its response ends the store.
     let finish = runtime::Request::Finish {
         copy: id,
         ok: true,
@@ -1204,7 +1204,10 @@ fn a_store_in_flight_at_shutdown_ends_before_the_scheduler_stops() {
         panic!("the `Finish` was written: {taken:?}");
     };
     assert_eq!(*written, finish);
-    assert!(!bench.scheduler.stopped, "the `Finish` is unanswered");
+    assert!(
+        !bench.scheduler.stopped,
+        "the `Finish` is without a response"
+    );
 
     bench.complete(finished, &Completion::Stored { keys: vec![key(1)] });
     bench.scheduler.step();

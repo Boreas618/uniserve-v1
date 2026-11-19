@@ -1,4 +1,4 @@
-//! A kernel package's `module` and `launch`, answered on a rank: the source a kernel of the
+//! A kernel package's `module` and `launch`, responded on a rank: the source a kernel of the
 //! deployment's module compiles, found in the generation through the compile cache, and its
 //! launch on the rank's stream (`specs/design.md` §4.6, §7).
 //!
@@ -139,7 +139,7 @@ pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
     ops::compute::module(&source, &constants).map_err(|error| error.to_string())
 }
 
-/// Launches `module` over `grid` with `arguments`, each tensor the one `tensor` answers for its
+/// Launches `module` over `grid` with `arguments`, each tensor the one `tensor` responds for its
 /// handle: a tensor read is the package's, a tensor written is the package's or one the base
 /// makes for a handle the package declared.
 ///

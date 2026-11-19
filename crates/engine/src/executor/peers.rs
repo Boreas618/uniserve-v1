@@ -11,7 +11,7 @@
 //!
 //! **The start.** Once its session with its host's buffer pool is open, the scheduler node
 //! relays it to every peer ([`Remote::session`]), which reads it on the registered connection
-//! before any thread owns it ([`session`]); the peer's ranks open over it, and the peer answers
+//! before any thread owns it ([`session`]); the peer's ranks open over it, and the peer responds
 //! with what the scheduler node grants, places and schedules them by
 //! ([`MainProcessResponse::Placed`]).
 //!
@@ -32,7 +32,7 @@
 //!
 //! **The data plane.** A `Data` frame runs one operation of the data plane on the peer's ranks
 //! ([`DataOperation`]); the peer runs them one at a time in the order they arrived, on a thread
-//! of its own, and answers each with its value in the link's encoding
+//! of its own, and responds to each with its value in the link's encoding
 //! ([`MainProcessResponse::Operated`]).
 //!
 //! Each end's connection is owned by one link thread, which sends what other threads queued
@@ -86,7 +86,7 @@ use service::lock;
 /// process made. Measured on GB200 hosts the whole close takes 4 to 7 seconds (four MiniMax-H3
 /// ranks of an eight-rank block, Qwen3-30B-A3B at tensor degree two), the contexts' reset
 /// most of it. A minute bounds it with an order of magnitude to spare; a peer that has not closed
-/// by then waits on a device or a host that does not answer, and the daemons end it.
+/// by then waits on a device or a host that does not respond, and the daemons end it.
 pub const PEER_CLOSE: Duration = Duration::from_secs(60);
 
 /// Whether the processes at the far ends of an engine process's peer links still serve, and the
@@ -315,9 +315,9 @@ pub fn register(address: &str, rank: u32, engine: u64, timeout: Duration) -> Res
 }
 
 /// Reads the session the scheduler node relays to this peer ([`Remote::session`]) on `channel`,
-/// its registered connection, before any thread owns it: the number of the frame, which the answer
+/// its registered connection, before any thread owns it: the number of the frame, which the response
 /// ([`MainProcessResponse::Placed`]) states, the layout the session was opened with, and the buffer
-/// pool's answer. The scheduler node relays it once its own ranks loaded; it waits for as long as
+/// pool's response. The scheduler node relays it once its own ranks loaded; it waits for as long as
 /// the scheduler node keeps the connection.
 ///
 /// # Errors
@@ -345,11 +345,11 @@ pub(crate) fn session(channel: &mut Connection) -> Result<(u64, Open, Opened)> {
 /// there as; none for a generation's switch, commit or rollback, which addresses no group.
 type Pending = Mutex<HashMap<u64, (Arc<SubmissionState>, Option<(Arc<Sequences>, usize)>)>>;
 
-/// What a peer answers a request that is no job of a group (the relayed session, a data plane's
+/// What a peer responds to a request that is no job of a group (the relayed session, a data plane's
 /// operation): its response, or why there is none.
-pub(crate) type Answer = Receiver<std::result::Result<MainProcessResponse, String>>;
+pub(crate) type PendingResponse = Receiver<std::result::Result<MainProcessResponse, String>>;
 
-/// The requests that are no job of a group a peer has not answered yet, by the number of their
+/// The requests that are no job of a group a peer has not responded to yet, by the number of their
 /// frame.
 type Asked = Mutex<HashMap<u64, Sender<std::result::Result<MainProcessResponse, String>>>>;
 
@@ -428,42 +428,42 @@ impl Remote {
         self.rank
     }
 
-    /// Relays the session `open` opened and `opened` answered to the peer, whose ranks open
-    /// over it ([`MainProcessRequest::Session`]). Its answer arrives once the peer's ranks are
+    /// Relays the session `open` opened and `opened` responded to the peer, whose ranks open
+    /// over it ([`MainProcessRequest::Session`]). Its response arrives once the peer's ranks are
     /// open, bound, spawned and warm: [`MainProcessResponse::Placed`], or the peer's failure.
     ///
     /// # Errors
     ///
     /// Once the link is lost.
-    pub(crate) fn session(&self, open: &Open, opened: &Opened) -> Result<Answer> {
+    pub(crate) fn session(&self, open: &Open, opened: &Opened) -> Result<PendingResponse> {
         self.ask(MainProcessRequest::session(open, opened))
     }
 
     /// Runs `operation` of the data plane on the peer's ranks
-    /// ([`MainProcessRequest::Data`]). Its answer is [`MainProcessResponse::Operated`] with the
+    /// ([`MainProcessRequest::Data`]). Its response is [`MainProcessResponse::Operated`] with the
     /// operation's value, or the peer's failure; see [`operated`].
     ///
     /// # Errors
     ///
     /// Once the link is lost.
-    pub(crate) fn operate(&self, operation: DataOperation) -> Result<Answer> {
+    pub(crate) fn operate(&self, operation: DataOperation) -> Result<PendingResponse> {
         self.ask(MainProcessRequest::data(operation))
     }
 
-    /// Sends `request`, which is no job of a group, and returns where its answer arrives.
-    fn ask(&self, request: MainProcessRequest) -> Result<Answer> {
+    /// Sends `request`, which is no job of a group, and returns where its response arrives.
+    fn ask(&self, request: MainProcessRequest) -> Result<PendingResponse> {
         self.live()?;
 
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (answer, answered) = crossbeam_channel::bounded(1);
-        lock(&self.asked).insert(id, answer);
+        let (response, responded) = crossbeam_channel::bounded(1);
+        lock(&self.asked).insert(id, response);
 
         if self.outbox.send(ToPeer { id, request }).is_err() {
             lock(&self.asked).remove(&id);
             return Err(Error::State("the peer link's thread has ended"));
         }
         self.wake.wake();
-        Ok(answered)
+        Ok(responded)
     }
 
     /// Refuses once the link is lost.
@@ -542,21 +542,21 @@ impl Drop for Remote {
     }
 }
 
-/// The value a peer's data plane operation returned, in the link's encoding, once its answer
+/// The value a peer's data plane operation returned, in the link's encoding, once its response
 /// arrived.
 ///
 /// # Errors
 ///
-/// The peer's failure of the operation, an answer of another kind, or a link lost before the
-/// answer.
-pub(crate) fn operated(rank: u32, answer: &Answer) -> Result<Vec<u8>> {
-    let answered = answer
+/// The peer's failure of the operation, a response of another kind, or a link lost before the
+/// response.
+pub(crate) fn operated(rank: u32, response: &PendingResponse) -> Result<Vec<u8>> {
+    let responded = response
         .recv()
-        .map_err(|_| Error::State("the peer link ended before it answered"))?;
-    match answered {
+        .map_err(|_| Error::State("the peer link ended before it responded"))?;
+    match responded {
         Ok(MainProcessResponse::Operated { reply }) => Ok(reply),
         Ok(other) => Err(Error::transport(format!(
-            "rank {rank}'s engine process answered an operation with {:?}",
+            "rank {rank}'s engine process responded to an operation with {:?}",
             other.kind()
         ))),
         Err(reason) => Err(Error::transport(format!(
@@ -640,7 +640,7 @@ fn remote_link(
 }
 
 /// Whether the peer at the other end of `channel` closed it before `deadline`. What it still
-/// sends is read and dropped: every submission and request it could answer has failed already.
+/// sends is read and dropped: every submission and request it could respond to has failed already.
 fn peer_closed(channel: &mut Connection, deadline: Instant) -> bool {
     loop {
         loop {
@@ -661,13 +661,13 @@ fn peer_closed(channel: &mut Connection, deadline: Instant) -> bool {
     }
 }
 
-/// Settles the submission or the request the frame `id` answers with `response`.
+/// Settles the submission or the request the frame `id` responds with `response`.
 fn settle(rank: u32, pending: &Pending, asked: &Asked, FromPeer { id, response }: FromPeer) {
-    // An answer to a request that is no job of a group, or its refusal, settles that request.
+    // A response to a request that is no job of a group, or its refusal, settles that request.
     if let Some(question) = lock(asked).remove(&id) {
         let _ = question.send(match response {
             MainProcessResponse::Error { error, .. } => Err(error.message),
-            answer => Ok(answer),
+            response => Ok(response),
         });
         return;
     }
@@ -1025,7 +1025,7 @@ fn upstream_link(
                     generation,
                     buckets,
                 } => {
-                    // Its answer waits on the capture threads, never in the jobs' order.
+                    // Its response waits on the capture threads, never in the jobs' order.
                     match route.ready(generation, buckets) {
                         Ok(submission) => {
                             if readying.send((id, None, submission)).is_err() {
@@ -1101,7 +1101,7 @@ fn upstream_link(
     None
 }
 
-/// Maps the completion of a `Map` frame, with the request it answers, into this process's
+/// Maps the completion of a `Map` frame, with the request it responds, into this process's
 /// ranks of `group` under `slot`.
 fn mapped(
     route: &Route,
@@ -1112,11 +1112,11 @@ fn mapped(
 ) -> Result<Submission> {
     let read = |error| Error::transport_source("reading the records of a map", error);
     let (id, request) = Request::decode(request).map_err(read)?;
-    let (answered, completion) = Completion::decode(completion).map_err(read)?;
-    if answered != id {
+    let (responded, completion) = Completion::decode(completion).map_err(read)?;
+    if responded != id {
         return Err(Error::transport(format!(
             "a map carries request {} with the completion of request {}",
-            id.0, answered.0
+            id.0, responded.0
         )));
     }
 
@@ -1180,8 +1180,8 @@ mod tests {
         (frame.id, frame.request)
     }
 
-    /// Sends `response` as the answer to the request of frame `id`.
-    fn answer(channel: &mut Connection, id: u64, response: MainProcessResponse) {
+    /// Sends `response` as the response to the request of frame `id`.
+    fn respond(channel: &mut Connection, id: u64, response: MainProcessResponse) {
         channel
             .deliver(&FromPeer { id, response })
             .expect("the response is sent");
@@ -1307,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    fn a_relayed_session_is_answered_with_what_the_peer_s_ranks_hold() {
+    fn a_relayed_session_is_responded_to_with_what_the_peer_s_ranks_hold() {
         let open = Open {
             oldest: VERSIONS.oldest(),
             newest: Some(VERSIONS.newest()),
@@ -1402,7 +1402,7 @@ mod tests {
                 places,
                 capacities,
             };
-            answer(&mut channel, id, placed);
+            respond(&mut channel, id, placed);
 
             assert!(matches!(
                 next_request(&mut channel).1,
@@ -1410,11 +1410,11 @@ mod tests {
             ));
         });
 
-        let answered = remote
+        let responded = remote
             .session(&open, &opened)
             .expect("the session is relayed")
             .recv_timeout(LONG)
-            .expect("the peer answers")
+            .expect("the peer responds")
             .expect("the peer placed its ranks");
         let MainProcessResponse::Placed {
             endpoint,
@@ -1422,9 +1422,9 @@ mod tests {
             places: places_read,
             capacities: capacities_read,
             ..
-        } = answered
+        } = responded
         else {
-            panic!("the peer answered the session with {answered:?}");
+            panic!("the peer responded to the session with {responded:?}");
         };
         assert_eq!(endpoint, "10.0.0.2:7000");
         assert_eq!(created_read, created);
@@ -1454,7 +1454,7 @@ mod tests {
 
             // The peer's ranks failed the batch after its copy started, and ended it.
             let failed = MainProcessResponse::failed("a device fault".into(), &[returned], 1);
-            answer(&mut channel, id, failed);
+            respond(&mut channel, id, failed);
 
             assert!(matches!(
                 next_request(&mut channel).1,
@@ -1518,7 +1518,7 @@ mod tests {
                         ..BatchOutput::default()
                     };
                     let ended = MainProcessResponse::result(output, &[], sequence);
-                    answer(&mut channel, id, ended);
+                    respond(&mut channel, id, ended);
                 }
                 assert!(matches!(
                     next_request(&mut channel).1,
@@ -1580,7 +1580,7 @@ mod tests {
                     }
                     other => panic!("the scheduler node sent {other:?}"),
                 };
-                answer(&mut channel, id, response);
+                respond(&mut channel, id, response);
             }
             assert_eq!(seen, ["batch 1", "switch 2", "batch 2"]);
 
@@ -1641,7 +1641,7 @@ mod tests {
             DataOperation::Prepared { generation: 1 },
             DataOperation::Prepared { generation: 2 },
         ];
-        let answers: Vec<Answer> = sent
+        let responses: Vec<PendingResponse> = sent
             .iter()
             .map(|operation| {
                 remote
@@ -1651,9 +1651,9 @@ mod tests {
             .collect();
 
         // Each reply comes back under its own request, a refusal as the operation's error.
-        let replies: Vec<std::result::Result<Vec<u8>, String>> = answers
+        let replies: Vec<std::result::Result<Vec<u8>, String>> = responses
             .iter()
-            .map(|answer| operated(1, answer).map_err(|error| error.to_string()))
+            .map(|response| operated(1, response).map_err(|error| error.to_string()))
             .collect();
         assert_eq!(replies[0], Ok(3_u64.to_le_bytes().to_vec()));
         assert!(

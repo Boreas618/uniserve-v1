@@ -43,7 +43,7 @@ pub enum Submit {
     Package { address: String, image: PathBuf },
 }
 
-/// What the daemon answers: lines until [`Report::Ended`].
+/// What the daemon responds: lines until [`Report::Ended`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "report", rename_all = "snake_case")]
 pub enum Report {
@@ -155,7 +155,7 @@ pub(crate) fn serve(
             };
             match stream {
                 Ok(stream) => {
-                    tokio::spawn(answer(stream, Arc::clone(&node)));
+                    tokio::spawn(respond(stream, Arc::clone(&node)));
                 }
                 Err(error) => {
                     warn!(%error, "accepting on the command's socket failed");
@@ -200,8 +200,8 @@ async fn write<W: tokio::io::AsyncWrite + Unpin>(
     writer.flush().await.context("writing a report")
 }
 
-/// Answers one connection.
-async fn answer(stream: UnixStream, node: Arc<super::node::Node>) {
+/// Responds one connection.
+async fn respond(stream: UnixStream, node: Arc<super::node::Node>) {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let mut line = String::new();

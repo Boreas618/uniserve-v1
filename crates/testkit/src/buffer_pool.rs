@@ -37,7 +37,7 @@ use storage_server::buffer_pool::{self, BufferPool, ClientId, QueueId};
 
 use crate::executor::FakeExecutor;
 
-/// Which completions to withhold, by the request each answers.
+/// Which completions to withhold, by the request each responses.
 type Withhold = Box<dyn Fn(&Request, &Completion) -> bool>;
 
 /// Which requests to refuse, and the cause each is refused for.
@@ -117,7 +117,7 @@ impl InProcessPool {
     }
 
     /// Opens the session of an engine epoch's `layout`, with the fake executor of each of its
-    /// schedulers, in the order of `layout.schedulers`. Returns the answer to `Open` and the
+    /// schedulers, in the order of `layout.schedulers`. Returns the response to `Open` and the
     /// engine's end of each scheduler's queue pair.
     ///
     /// # Errors
@@ -149,7 +149,7 @@ impl InProcessPool {
             }
         };
         self.queues.extend(served);
-        // Each region's segment table and numbering, as the Storage Server answers them.
+        // Each region's segment table and numbering, as the Storage Server responds to them.
         let segments = regions
             .iter()
             .map(|(number, _)| self.pool.segments_of(*number))
@@ -408,8 +408,8 @@ impl InProcessPool {
             else {
                 continue;
             };
-            // The fake learns the answer before the scheduler can read it.
-            served.executor.answered(delayed.id, &delayed.completion);
+            // The fake learns the response before the scheduler can read it.
+            served.executor.responded(delayed.id, &delayed.completion);
             let mut record = Vec::new();
             delayed.completion.encode(delayed.id, &mut record);
             served.pending.push_back(record);
@@ -462,7 +462,7 @@ impl InProcessPool {
             .count()
     }
 
-    /// Refuses, from now on, every request for which `cause` names a cause: the pool answers it
+    /// Refuses, from now on, every request for which `cause` names a cause: the pool responds to it
     /// `Refused` with that cause and changes nothing, as it does a request that does not fit
     /// (`specs/buffer-pool.md` §9, R1). A `cause` that names none refuses nothing more.
     pub fn refuse(&mut self, cause: impl Fn(&Request) -> Option<Cause> + 'static) {
@@ -711,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_answered_at_the_next_turn_and_the_words_state_the_pool() {
+    fn a_request_is_responded_to_at_the_next_turn_and_the_words_state_the_pool() {
         let mut bench = bench(4096);
         assert_eq!(bench.words(UNITS), [0, 0, 0], "no turn wrote them yet");
         assert_eq!(
@@ -839,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn an_import_runs_within_the_turn_ends_its_lend_and_a_failed_task_answers_failed() {
+    fn an_import_runs_within_the_turn_ends_its_lend_and_a_failed_task_responds_failed() {
         let mut bench = bench(4096);
         bench.ask(A, 0, attach(1, A));
         bench.ask(A, 1, allocate(1, 2));
@@ -873,7 +873,7 @@ mod tests {
         };
         let imported = bench.ask(B, 1, import(2));
         let Completion::Imported { runs, .. } = imported else {
-            panic!("the import answered {imported:?}");
+            panic!("the import responded {imported:?}");
         };
         assert_eq!(runs.len(), 2);
         assert!(bench.fake.entries(B).values().all(|entry| entry.writable));

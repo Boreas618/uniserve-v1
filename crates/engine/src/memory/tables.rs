@@ -33,8 +33,8 @@
 //!   runs at the positions the request named, an import's with no reset: its task wrote them.
 //!   `(Replicate, Replicated)` puts, read-only, the runs the crossing made valid at the position
 //!   it named, those the process maps; a rank whose process held the block already keeps its
-//!   entry. A `Copy` that answers a `Load`, `Clone`, `Store`, `Save` or `Restore` queues the
-//!   copies the rank must run. The answer of a `Finish` to a `Load` or a `Clone` (`Loaded`,
+//!   entry. A `Copy` that responds to a `Load`, `Clone`, `Store`, `Save` or `Restore` queues the
+//!   copies the rank must run. The response of a `Finish` to a `Load` or a `Clone` (`Loaded`,
 //!   `Duplicate`, `Cloned`) puts the destination runs at the positions the `Load` or the `Clone`
 //!   named. Any other pair gives the table nothing.
 //! - [`BlockTables::apply`]: a `Release`, `Detach`, `Commit`, `Lend`, `Replicate` or
@@ -49,7 +49,7 @@
 //!
 //! | Method | Obligation |
 //! | --- | --- |
-//! | [`BlockTables::map`] | 1: an entry exists only as a run a completion gave, at the position its request named. 4: an entry is writable only when it came from `Allocated`, from a `Clone` answered `Cloned` or from `Imported`; the destination of a load or a clone is no entry until the `Finish` of its copy is answered, so only the copy writes it |
+//! | [`BlockTables::map`] | 1: an entry exists only as a run a completion gave, at the position its request named. 4: an entry is writable only when it came from `Allocated`, from a `Clone` responded to with `Cloned` or from `Imported`; the destination of a load or a clone is no entry until the `Finish` of its copy is responded to, so only the copy writes it |
 //! | [`BlockTables::apply`] | 2, the part before the stamp: the entries of a `Release`, a `Detach` or a `Lend` leave, the entry of a `Commit` or a `Replicate` becomes read-only, a given-up copy that no batch has started is dropped and its destinations are no longer awaited. The stamp itself, the sequence of the last batch launched, is the worker's |
 //! | [`BlockTables::run`], [`BlockTables::runs`], [`BlockTables::units`], [`BlockTables::entries`] | 1: the only source of a kernel's addresses and of a media copy's |
 //! | [`BlockTables::writable`] | 4: whether a batch may write a position |
@@ -60,7 +60,7 @@
 //!
 //! ## Runs and regions
 //!
-//! A run is `(region, first unit, count)`, the region by the number the buffer pool's answer to
+//! A run is `(region, first unit, count)`, the region by the number the buffer pool's response to
 //! `Open` gave it. A block of a KV class, an encoder output or a trajectory has one run; a media
 //! product has one run per backing rank, each in that rank's product buffer. The table is told
 //! the regions its rank maps (its own memory: the KV units, the slot rows, its parts of the host
@@ -156,7 +156,7 @@ pub struct BlockTables {
     queued: VecDeque<(BlockCopy, u64)>,
     /// By the request that started the copies of a `Load` or a `Clone`: its owner, whether the
     /// `Finish` that reports the copies run was applied, and the entries (class, position,
-    /// run, writable) the owner gets when that `Finish` is answered, one per destination in
+    /// run, writable) the owner gets when that `Finish` is responded to, one per destination in
     /// the rank's memory. A loaded entry is read-only, also when its block stays private
     /// because the key kept another block; a cloned one is writable. One `Finish` ends a copy,
     /// so a give-up applied after the copy's own is discarded and the entries stay awaited.
@@ -210,7 +210,7 @@ fn check_stated(slot: u32, stated: u32) -> Result<()> {
 
 impl BlockTables {
     /// The empty table of a rank of `group` that maps the memory of `regions`, by the numbers
-    /// the answer to `Open` gave them: the group's slot rows, the device and host regions of
+    /// the response to `Open` gave them: the group's slot rows, the device and host regions of
     /// the group's classes that the rank addresses, and its own product buffer.
     ///
     /// `unit_bytes` states, by the same numbers, the bytes of a unit of every region a copy of
@@ -233,7 +233,7 @@ impl BlockTables {
     }
 
     /// The table of a rank whose process holds other ranks too, `peers` their product buffers by
-    /// the numbers the answer to `Open` gave them: the rank's device reaches them by peer access
+    /// the numbers the response to `Open` gave them: the rank's device reaches them by peer access
     /// (`crate::memory::buffers::BufferMemory::connect`), so the table keeps the runs a block has
     /// there beside the one in the rank's own memory. Called before the table is fed.
     pub(crate) fn with_peers(mut self, peers: &[u8]) -> Self {
@@ -246,10 +246,10 @@ impl BlockTables {
     }
 
     /// The table of a rank whose group states the host parts it copies with: `parts` states, per
-    /// host region by the number the answer to `Open` gave it, the place of the rank's own host
+    /// host region by the number the response to `Open` gave it, the place of the rank's own host
     /// part among the group's host parts of the class the region holds copies of
     /// (`storage::runtime::Group::parts`), `None` where they do not include it. A copy to the
-    /// host is the rank's to run only where its answer names the rank's part among those it
+    /// host is the rank's to run only where its response names the rank's part among those it
     /// writes. Called before the table is fed.
     pub(crate) fn with_parts(mut self, parts: &[(u8, Option<u32>)]) -> Self {
         self.parts = parts.iter().copied().collect();
@@ -366,8 +366,8 @@ impl BlockTables {
     /// owner here when this group reads a class it does not write.
     ///
     /// A pair that gives the table nothing (`Done`, `Refused`, `Full`, `Committed`, `Evicted`
-    /// and the like, a `Load` or a `Store` answered at once, the answer of a `Finish` whose
-    /// copies fill no position here) changes nothing. The answer of a `Finish` for a copy that
+    /// and the like, a `Load` or a `Store` responded at once, the response of a `Finish` whose
+    /// copies fill no position here) changes nothing. The response of a `Finish` for a copy that
     /// was given up or whose owner left since is such a pair. A `Copy` of a `Load` or a `Clone`
     /// whose owner left the group before it arrived queues the copies, which must run and end,
     /// and fills nothing: the owner is not held again. The caller hands a pair only
@@ -378,7 +378,7 @@ impl BlockTables {
     /// # Errors
     ///
     /// Nothing changes when the pair is refused: a completion that carries a slot, runs or
-    /// copies and does not answer a request of its kind; a group that is not the table's; slot
+    /// copies and does not respond to a request of its kind; a group that is not the table's; slot
     /// 0, which addresses nothing, or a slot other than the one the completion states or the
     /// owner's entries are kept under; an owner attached twice; a slot another owner attached
     /// to the group holds; a position that holds an entry already, other than the entry a
@@ -620,7 +620,7 @@ impl BlockTables {
                 | Completion::Cloned
                 | Completion::Replicated { .. },
             ) => Err(Error::Invalid(format!(
-                "{completion:?} does not answer {request:?}"
+                "{completion:?} does not respond {request:?}"
             ))),
 
             _ => Ok(()),
@@ -636,7 +636,7 @@ impl BlockTables {
     ///   copies that no batch has started stay queued until their `Finish`: the buffer pool
     ///   holds what a copy reads and writes until then;
     /// - `Commit`, `Replicate`: the entry it names becomes read-only, and stays so whatever the
-    ///   answer: a crossing reads the block once no batch in flight writes it, and none launched
+    ///   response: a crossing reads the block once no batch in flight writes it, and none launched
     ///   after the stamp does;
     /// - `Finish` that reports a copy run: the copy is offered to no further batch, which it
     ///   already is once started;
@@ -961,7 +961,7 @@ impl BlockTables {
                     target.0, source.0
                 )));
             }
-            // A copy to the host writes only the host parts its answer names: a rank whose part
+            // A copy to the host writes only the host parts its response names: a rank whose part
             // holds the key's host copy already leaves it as it is.
             let named = parts
                 .get(index)
@@ -972,7 +972,7 @@ impl BlockTables {
 
             // A destination the process maps becomes an entry: in the rank's own memory the
             // rank fills it, in another rank's product buffer that rank does. Only a clone's
-            // block is its owner's to write; a loaded one is read-only whatever answers the
+            // block is its owner's to write; a loaded one is read-only whatever responds to the
             // `Finish`.
             if let Some((_, _, class, at, cloned)) = destination
                 && self.reaches(target.0)
@@ -993,7 +993,7 @@ impl BlockTables {
         Ok(())
     }
 
-    /// The answer of the `Finish` of `copy` reports the copies of a `Load` or of a `Clone`
+    /// The response of the `Finish` of `copy` reports the copies of a `Load` or of a `Clone`
     /// done: their destinations become entries at the positions the request named, under
     /// `slot`, which is where the request's owner keeps its entries.
     fn fill(&mut self, slot: u32, copy: RequestId) -> Result<()> {
@@ -1095,7 +1095,7 @@ mod tests {
         tables.map(slot, RequestId(0), &request, &completion)
     }
 
-    /// Hands the table a `Load` of one key per pair of runs with the `Copy` that answers it.
+    /// Hands the table a `Load` of one key per pair of runs with the `Copy` that responds to it.
     fn load(
         tables: &mut BlockTables,
         id: u64,
@@ -1172,7 +1172,7 @@ mod tests {
         assert_eq!(tables.run(2, 0, 5), None);
 
         // Slot 0, a slot other than the one the owner's entries are kept under, a position
-        // that holds an entry and a completion that does not answer its request give nothing.
+        // that holds an entry and a completion that does not respond to its request give nothing.
         assert!(allocate(&mut tables, 2, 0, 0, &[(DEVICE, 11, 1)]).is_err());
         let elsewhere = Request::Allocate {
             owner: OwnerId(1),
@@ -1187,7 +1187,7 @@ mod tests {
         };
         assert!(tables.map(4, RequestId(2), &elsewhere, &one).is_err());
         assert!(allocate(&mut tables, 1, 0, 4, &[(DEVICE, 11, 1), (DEVICE, 12, 1)]).is_err());
-        let unanswered = Request::Attach {
+        let without_response = Request::Attach {
             owner: OwnerId(4),
             group: GROUP,
         };
@@ -1197,7 +1197,7 @@ mod tests {
         };
         assert!(
             tables
-                .map(3, RequestId(2), &unanswered, &allocated)
+                .map(3, RequestId(2), &without_response, &allocated)
                 .is_err()
         );
 
@@ -1373,7 +1373,7 @@ mod tests {
 
     /// A product its writer wrote in one process and its group reads in two, as the denoising
     /// group of a deployment over two hosts reads the conditioning its first text rank wrote: the
-    /// crossing freezes the entry it reads, and its answer gives each rank the runs its own
+    /// crossing freezes the entry it reads, and its response gives each rank the runs its own
     /// process maps, the reading process an entry it never had and the writing process none new.
     #[test]
     fn a_crossing_freezes_its_entry_and_maps_only_the_runs_of_each_process() {
@@ -1431,7 +1431,7 @@ mod tests {
             }]
         );
 
-        // An answer for another group, of no run, to another request, or giving a position
+        // A response for another group, of no run, to another request, or giving a position
         // runs other than those its entry holds, changes nothing.
         let elsewhere = Request::Replicate {
             owner: OwnerId(1),
@@ -1449,7 +1449,7 @@ mod tests {
             runs: vec![(RECEIVING, 12, 3)],
             evicted: vec![],
         };
-        let unanswered = Request::Release {
+        let without_response = Request::Release {
             owner: OwnerId(1),
             class: 5,
             at: 0,
@@ -1459,7 +1459,7 @@ mod tests {
         for (request, completion) in [
             (&elsewhere, &replicated),
             (&replicate, &none),
-            (&unanswered, &replicated),
+            (&without_response, &replicated),
             (&replicate, &other),
         ] {
             assert!(reading.map(2, RequestId(3), request, completion).is_err());
@@ -1467,16 +1467,16 @@ mod tests {
         assert_eq!(reading.runs(2, 5, 0), [(RECEIVING, 9, 3)]);
 
         // The owner's release takes the crossed entry away with the others.
-        reading.apply(&unanswered).unwrap();
+        reading.apply(&without_response).unwrap();
         assert_eq!(reading.runs(2, 5, 0), []);
     }
 
     /// A group whose ranks lie on two hosts copies a class with a host part on each, this rank's
-    /// the second the group states: a store writes on the parts its answer names, so a rank whose
+    /// the second the group states: a store writes on the parts its response names, so a rank whose
     /// part holds the host copy already leaves it as it is, and a group that states no host parts
     /// writes every rank's.
     #[test]
-    fn a_copy_to_the_host_runs_only_on_the_host_parts_its_answer_names() {
+    fn a_copy_to_the_host_runs_only_on_the_host_parts_its_response_names() {
         let mut stating = tables().with_parts(&[(HOST, Some(1))]);
         let store = Request::Store {
             group: GROUP,
@@ -1547,17 +1547,17 @@ mod tests {
             [(0, (DEVICE, 20, 1)), (1, (DEVICE, 21, 1))]
         );
 
-        // A load fills its positions when the `Finish` of its copies is answered, whether
+        // A load fills its positions when the `Finish` of its copies is responded to, whether
         // the blocks became the keys' or stayed the owner's alone.
         load(&mut tables, 2, 1, 2, &[(HOST, 0, 1)], &[(DEVICE, 22, 1)]).unwrap();
         load(&mut tables, 3, 1, 3, &[(HOST, 1, 1)], &[(DEVICE, 23, 1)]).unwrap();
         assert_eq!(entries(&tables, 1, 0).len(), 2);
 
-        for (copy, answer) in [(2, Completion::Loaded), (3, Completion::Duplicate)] {
+        for (copy, response) in [(2, Completion::Loaded), (3, Completion::Duplicate)] {
             assert_eq!(tables.start_copy().map(|copy| copy.request.0), Some(copy));
             tables.apply(&finish(copy, true)).unwrap();
             tables
-                .map(1, RequestId(10), &finish(copy, true), &answer)
+                .map(1, RequestId(10), &finish(copy, true), &response)
                 .unwrap();
         }
         assert_eq!(tables.run(1, 0, 2), Some((DEVICE, 22, 1)));
@@ -1569,7 +1569,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clone_is_an_entry_only_once_its_copy_is_answered() {
+    fn a_clone_is_an_entry_only_once_its_copy_is_responded() {
         let mut tables = tables();
         attach(&mut tables, 1, 1);
 
@@ -1822,7 +1822,7 @@ mod tests {
         assert_eq!(tables.slot(OwnerId(1)), None);
 
         // The slot's next owner gets nothing from the copy, which runs with the next batch,
-        // whatever answers its `Finish`.
+        // whatever responds to its `Finish`.
         attach(&mut tables, 2, 1);
         assert_eq!(
             tables.start_copy(),
@@ -1872,7 +1872,7 @@ mod tests {
         assert_eq!(tables.units(1, 5, 1), Some(3..6));
 
         // An import's blocks are the owner's to write, and their units, which its task wrote,
-        // are not reset; an answer of more or fewer runs than blocks is refused.
+        // are not reset; a response of more or fewer runs than blocks is refused.
         attach(&mut tables, 2, 4);
         let import = Request::Import {
             owner: OwnerId(2),
@@ -1907,7 +1907,7 @@ mod tests {
 
         // A load into another rank's memory, and a store from it to a host pool this rank
         // maps, are not this rank's to run, and give it no entry; their requests are still
-        // started and answered here.
+        // started and responded here.
         let encoded = Request::Load {
             owner: OwnerId(1),
             class: 6,
@@ -2072,7 +2072,7 @@ mod tests {
         );
 
         // A load into the other rank's buffer is that rank's copy, which this rank starts with
-        // its batch and does not run; its destination is an entry here once it is answered. The
+        // its batch and does not run; its destination is an entry here once it is responded to. The
         // copy carries the encodings its completion names.
         let load = Request::Load {
             owner: OwnerId(1),

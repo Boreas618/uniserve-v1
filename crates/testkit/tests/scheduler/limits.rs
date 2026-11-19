@@ -222,7 +222,7 @@ fn a_policy_that_states_no_token_budget_is_budgeted_by_the_scheduler() {
         .batch(8, 16384)
         .chunk(8192)
         .unstated_budget()
-        // Room for the three prompts' blocks of 4 tokens, and for their admissions' answers.
+        // Room for the three prompts' blocks of 4 tokens, and for their admissions' responses.
         .kv_units(4096)
         .ring_bytes(1 << 20)
         .build();
@@ -287,9 +287,9 @@ fn a_request_waits_for_a_free_slot_and_runs_where_one_was_given_back() {
 }
 
 /// A call is scheduled only within the blocks its request holds: a request whose `Allocate`s
-/// are not answered writes every position of the blocks it holds and none beyond, is left out of
+/// are not responded to writes every position of the blocks it holds and none beyond, is left out of
 /// the steps, which count each call left out, and continues once its blocks arrive. A request
-/// whose `Allocate`s are answered in time is never left out: its low watermark asks for the
+/// whose `Allocate`s are responded to in time is never left out: its low watermark asks for the
 /// blocks of its next call a step ahead (SD §3.4 `schedule_call`; §4.4 "The low watermark"; §7.6
 /// "No count of calls left out of a step for want of blocks"; §10, E1).
 #[test]

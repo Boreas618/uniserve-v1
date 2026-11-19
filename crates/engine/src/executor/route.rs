@@ -12,7 +12,7 @@
 //!   holds its other ranks, and their submissions are joined into one that completes when every
 //!   rank's did ([`Submission::joined`]): a stamp is the largest over the ranks, a copy's
 //!   `Finish` failed when it failed on any rank, and a call failed when any rank that ran it
-//!   answered it as failed. A rank, or a peer's process, none of whose runners serves a batch's
+//!   responded to it as failed. A rank, or a peer's process, none of whose runners serves a batch's
 //!   phase passes its number.
 //! - **Numbers.** A batch and a shadow batch read and write the group's device block tables, so
 //!   the group numbers them, from 1, in the order it hands them to its ranks. The number is the
@@ -239,7 +239,7 @@ impl Route {
         group.hand(sequence, batch, pass, shadow)
     }
 
-    /// Maps `completion`, the buffer pool's answer to `request` numbered `id`, into the device
+    /// Maps `completion`, the buffer pool's response to `request` numbered `id`, into the device
     /// block tables of every rank of `group`, under `slot`: the slot row of the request's owner on
     /// the group, or for a group that reads a class it does not write, the slot of the request's
     /// own owner there. Every job passed to the group after it sees its entries. The submission

@@ -8,7 +8,7 @@
 //! checked where it is used: `charge` is the one place a decision meets the limits and the step's
 //! budgets, and an id in the wrong state is skipped. Nothing here waits for the buffer pool: a
 //! request whose blocks have not arrived is left out of the step, an admission is a round of
-//! requests whose answers arrive in later passes, and a shortage is relieved by the policy's
+//! requests whose responses arrive in later passes, and a shortage is relieved by the policy's
 //! victims while the short request waits for the region's `available` word.
 //!
 //! Regions are named here, as in every per-region field of [`Scheduler`], by their index into the
@@ -105,7 +105,7 @@ impl Scheduler {
             span::end(Stage::Enqueue, trace);
         }
 
-        // Refusals answer at once and keep nothing.
+        // Refusals response at once and keep nothing.
         if let Err(message) = self.validate(&input) {
             let kind = RejectionKind::Invalid;
             return self.send(id, Event::Rejected { kind, message });
@@ -207,7 +207,7 @@ impl Scheduler {
     /// failed (a starved request alone, or a batch the step could not seal).
     pub(crate) fn schedule(&mut self) -> Vec<Batch> {
         // The crossings whose products their writers' calls wrote are asked whatever the step
-        // forms: no batch waits for them, and the calls that read them wait for their answers.
+        // forms: no batch waits for them, and the calls that read them wait for their responses.
         self.cross();
 
         // No group has room in its queue: nothing can be formed, and the policy is not asked.
@@ -663,7 +663,7 @@ impl Scheduler {
     /// for the owner that holds the class, at the class's first position not asked for, with the
     /// blocks that restore the cover. `asked` rises by them, and so does what the region's
     /// `available` has given away this step. An `Allocate` of that owner and class still held is
-    /// raised instead (`submit`); a class with one outstanding asks again once it is answered.
+    /// raised instead (`submit`); a class with one outstanding asks again once it is responded to.
     ///
     /// A class whose regions' `available` does not cover all those blocks asks for the blocks
     /// the next call writes alone, and the low watermark waits for units. One whose regions do
@@ -678,7 +678,7 @@ impl Scheduler {
     /// Every running request is visited, those the step left out for want of blocks included:
     /// one comparison per request and class.
     fn allocate_ahead(&mut self) {
-        // The owners and classes with an `Allocate` outstanding, which the buffer pool answers
+        // The owners and classes with an `Allocate` outstanding, which the buffer pool responds
         // before they ask again.
         let outstanding: HashSet<(OwnerId, u8)> = self
             .outstanding
@@ -782,7 +782,7 @@ impl Scheduler {
 
     /// Whether units given up may still come back to `region` (an index): the buffer pool
     /// retires some there, a finished request still holds its blocks, or a `Release`, a `Detach`
-    /// or an `Evict` has not been answered.
+    /// or an `Evict` has not been responded to.
     fn returning(&self, region: usize) -> bool {
         let gives_up = |request: &runtime::Request| {
             matches!(
@@ -808,7 +808,7 @@ impl Scheduler {
                 .any(|(_, request, _)| gives_up(request))
     }
 
-    /// The keys a `Store` to the host held or outstanding names: until its answer, `cache` does
+    /// The keys a `Store` to the host held or outstanding names: until its response, `cache` does
     /// not show them on the host.
     pub(super) fn host_stores(&self) -> HashSet<Key> {
         self.held
@@ -836,7 +836,7 @@ impl Scheduler {
     ///
     /// A block whose last `Store` to the host stored nothing is offered again, after `pages` and
     /// least recently used first,
-    /// once something that could change that answer has happened, while no request holds it and
+    /// once something that could change that response has happened, while no request holds it and
     /// it has a device copy and no host copy (SD §4.4 "The write policy"). A step whose values
     /// switch the host tier off offloads nothing (`kv_cache_config.host_tier`).
     pub(super) fn offload(&mut self, pages: &[u64]) {
@@ -939,7 +939,7 @@ impl Scheduler {
     ///
     /// A waiting request is `queued` while no round of its admission was submitted (the step
     /// asked no policy, the queue stopped ahead of it, or the policy did not name it),
-    /// `answering` while its round's answers are outstanding, and `next_round` when every answer
+    /// `responding` while its round's responses are outstanding, and `next_round` when every response
     /// arrived and it waits for one more round. Called before the step's batches are counted in
     /// flight; reads only.
     pub(super) fn trace_step(&self, now: Instant, admitted: usize, batches: &[Batch]) {
@@ -952,12 +952,12 @@ impl Scheduler {
             return;
         }
 
-        let (mut queued, mut answering, mut next_round) = (0usize, 0usize, 0usize);
+        let (mut queued, mut responding, mut next_round) = (0usize, 0usize, 0usize);
         let mut oldest = Duration::ZERO;
         for request in self.waiting.iter().filter_map(|id| self.requests.get(id)) {
             match request.status {
                 RequestStatus::Waiting => queued += 1,
-                RequestStatus::WaitingForRemoteKvs if request.pending > 0 => answering += 1,
+                RequestStatus::WaitingForRemoteKvs if request.pending > 0 => responding += 1,
                 RequestStatus::WaitingForRemoteKvs => next_round += 1,
                 _ => {}
             }
@@ -1001,7 +1001,7 @@ impl Scheduler {
             in_flight,
             admitted,
             queued,
-            answering,
+            responding,
             next_round,
             oldest_ms = oldest.as_secs_f64() * 1e3,
             running = self.running.len(),
@@ -1019,7 +1019,7 @@ impl Scheduler {
 impl Scheduler {
     /// Starts or continues the admission of waiting request `id` (SD §3.5). False when it does
     /// not fit: the queue stops here. True when it started a round, when its admission waits for
-    /// answers (later requests pass it), when it was rejected, and for an id that names no
+    /// responds (later requests pass it), when it was rejected, and for an id that names no
     /// request of the waiting queue, which is skipped.
     ///
     /// A request is admitted only while the running requests and the admissions under way are
@@ -1038,15 +1038,15 @@ impl Scheduler {
             return true;
         };
         // Only a request of the waiting queue is admitted: a transfer also waits in
-        // `WaitingForRemoteKvs`, but its request runs, and it ends only by its answer.
+        // `WaitingForRemoteKvs`, but its request runs, and it ends only by its response.
         if !request.queued {
             return true;
         }
         match request.status {
             RequestStatus::Waiting => {}
-            // Answers of its admission are outstanding: later requests pass it.
+            // Responses of its admission are outstanding: later requests pass it.
             RequestStatus::WaitingForRemoteKvs if request.pending > 0 => return true,
-            // Every answer arrived and positions are still missing: one more round asks for
+            // Every response arrived and positions are still missing: one more round asks for
             // them, or stops the queue.
             RequestStatus::WaitingForRemoteKvs => return self.allocate_admission(id),
             _ => return true,
@@ -1068,7 +1068,7 @@ impl Scheduler {
             return true;
         }
 
-        // The keys of its blocks, and the hit `cache` expects of them; the answers decide again,
+        // The keys of its blocks, and the hit `cache` expects of them; the responses decide again,
         // and the buffer pool's `Full` is final.
         self.key(id);
         let Some(request) = self.requests.get(&id) else {
@@ -1093,7 +1093,7 @@ impl Scheduler {
             return false;
         }
 
-        // The admission's span lasts until its last answer settles it ([`Scheduler::admitted`]).
+        // The admission's span lasts until its last response settles it ([`Scheduler::admitted`]).
         let trace = request.input.trace();
         if trace != 0 {
             span::begin(Stage::Admit, trace);
@@ -1118,9 +1118,9 @@ impl Scheduler {
             }
             self.ask(id, runtime::Request::Attach { owner, group });
         }
-        // The round sizes the request's tables and sets the hit it expects, which its answers
+        // The round sizes the request's tables and sets the hit it expects, which its responses
         // lower to what they show. A request that imports a lend asks how its pages arrive
-        // first, and its round follows the answer (`super::handoff`).
+        // first, and its round follows the response (`super::handoff`).
         if imports {
             let known = self
                 .requests
@@ -1161,9 +1161,9 @@ impl Scheduler {
         true
     }
 
-    /// Every answer of the last round of request `id`'s admission arrived and it lacks positions
+    /// Every response of the last round of request `id`'s admission arrived and it lacks positions
     /// its first call and the low watermark need: one more round asks for them, against the hit
-    /// the answers reported (SD §3.5, §4.4). False when the need does not fit, which stops the
+    /// the responses reported (SD §3.5, §4.4). False when the need does not fit, which stops the
     /// queue. A request that lacks nothing is admitted.
     fn allocate_admission(&mut self, id: RequestId) -> bool {
         let Some(request) = self.requests.get(&id) else {
@@ -1183,9 +1183,9 @@ impl Scheduler {
         true
     }
 
-    /// Submits `request`, one of request `id`'s admission: its answer is one more the admission
+    /// Submits `request`, one of request `id`'s admission: its response is one more the admission
     /// waits for, unless it raised the count of a held `Allocate` of the same owner and class
-    /// (SD §3.1), whose one answer the admission already waits for. The round that made it
+    /// (SD §3.1), whose one response the admission already waits for. The round that made it
     /// counted what it asks in the request's tables. The units it takes leave the regions'
     /// `available`, as `allocate_ahead`'s do, so that the step's later admissions are compared
     /// with what is left (SD §3.5).
@@ -1379,7 +1379,7 @@ impl Scheduler {
 impl Scheduler {
     /// Running request `id` is short in `region`, an index into the session's regions as a
     /// group's layout names them (not the number completions name it by): `available` did not
-    /// cover what it asks for ahead, or the buffer pool answered its `Allocate` with `Full`, after
+    /// cover what it asks for ahead, or the buffer pool responded to its `Allocate` with `Full`, after
     /// which its `asked` is back at `end` (SD §3.6).
     ///
     /// A request that can never fit ends with `CacheCapacity`, once its calls in flight have
@@ -1447,7 +1447,7 @@ impl Scheduler {
         // A request running alone gains nothing from giving up its own units: they are all it
         // would free, and it needs them again when it is resubmitted. Named for its own
         // shortage, it waits for the region's units instead, which come back from what was
-        // given up and not yet answered, from evictions, or from another epoch's requests that
+        // given up and not yet responded to, from evictions, or from another epoch's requests that
         // share the region; one that can never fit has ended above.
         let alone = self.running.iter().all(|running| *running == id);
         // The base takes the victims in the schedule's order until what they free covers the
@@ -2156,7 +2156,7 @@ mod tests {
         assert!(bench.scheduler.schedule().is_empty());
     }
 
-    /// Request 1's `Load` of one block on group A, answered `Copy`, which the scheduler passed to
+    /// Request 1's `Load` of one block on group A, responded to with `Copy`, which the scheduler passed to
     /// group A's workers; groups A and B serve prefills and decodes under the packaged policy.
     /// Returns the number of the `Load`.
     fn copying() -> (Bench, runtime::RequestId) {
@@ -2189,7 +2189,7 @@ mod tests {
             parts: Vec::new(),
         };
         bench.complete(load, &copied);
-        assert_eq!(bench.answers().len(), 1);
+        assert_eq!(bench.responses().len(), 1);
         (bench, load)
     }
 
@@ -2220,7 +2220,7 @@ mod tests {
     /// held or outstanding, before `cache` shows it on the host, it is not stored again (SD §4.4
     /// "The write policy").
     #[test]
-    fn a_block_offloaded_is_stored_once_until_its_store_is_answered() {
+    fn a_block_offloaded_is_stored_once_until_its_store_is_responded() {
         let mut bench = bench(4096);
         // Group A's blocks of class `KV` have a host copy region; one is on the device in A.
         bench.scheduler.kv.classes_mut()[usize::from(KV)].host = Some((2, 1));
@@ -2292,7 +2292,7 @@ mod tests {
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].1, store);
         bench.complete(taken[0].0, &Completion::Full { region: 6 });
-        assert_eq!(bench.answers().len(), 1);
+        assert_eq!(bench.responses().len(), 1);
 
         let offered = |bench: &mut Bench| -> Vec<runtime::Request> {
             bench.scheduler.offload(&[]);

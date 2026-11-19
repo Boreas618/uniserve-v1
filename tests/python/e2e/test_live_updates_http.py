@@ -10,7 +10,7 @@ directory it serves under (the ``runtime`` fixture).
   Storage Server has stopped, releasing what it held of it, and a
   deployment whose host regions the host's available storage cannot hold
   does not come up, with the sizes that decided it.
-- A serving deployment answers its admin API, on the daemon's admin socket:
+- A serving deployment responds to its admin API, on the daemon's admin socket:
   new requests wait while the package states ``paused`` and are served once
   it no longer does; a change of ``flush`` evicts the device copies of the
   cached blocks; scheduling limits change at the next step while a request
@@ -31,7 +31,7 @@ each replica and GPU quota, and the ``log`` events of each update phase.
 The options of how an update proceeds (``update_config``) are the daemon's
 own, so a case states them in the package it starts with.
 - A sleeping deployment gives back its KV cache, holds new requests and
-  recomputes the ones it ran once it wakes, and answers as before.
+  recomputes the ones it ran once it wakes, and responds as before.
 - The host tier keeps a prompt's blocks across flushes, devices, cache
   pressure and weight updates.
 """
@@ -110,7 +110,7 @@ COUNT_TOKENS = 8192
 SEA = "Describe the sea in one sentence. "
 
 #: The count a recovery case streams across its kill, and asks for when it
-#: compares answers: long enough that the kill and a switch land inside the
+#: compares responds: long enough that the kill and a switch land inside the
 #: response, short enough to be compared whole.
 RECOVERY_PROMPT = (
     "Count from 1 to 300, separated by commas and spaces. "
@@ -118,7 +118,7 @@ RECOVERY_PROMPT = (
 )
 
 #: The completion tokens a recovery case compares: the same prompt every
-#: time, so the same numbers are the same answer to the same question.
+#: time, so the same numbers are the same response to the same question.
 RECOVERY_TOKENS = 256
 
 #: How long a request a case sends to an idle deployment takes to be held or
@@ -130,11 +130,11 @@ ADMITTED_S = 60
 
 #: How long a hot restart's successor takes to serve the admin socket and
 #: record that it serves (a ``node`` log of state ``serving``) once the
-#: change that restarted the daemon answered, in seconds.
+#: change that restarted the daemon responded, in seconds.
 TAKEOVER_S = 120
 
 #: How long a Storage Server's successor takes to serve the socket after the
-#: restart command answered, in seconds: the handover waits until no copy of
+#: restart command responded, in seconds: the handover waits until no copy of
 #: the deployment is in flight, which a step ends.
 HANDOVER_S = 120
 
@@ -144,7 +144,7 @@ HANDOVER_S = 120
 STANDBY_S = 900
 
 #: How long the copies of a request's blocks to the host tier take to
-#: complete after the request answered, in seconds. Nothing announces their
+#: complete after the request responded, in seconds. Nothing announces their
 #: completion and a flush does not wait for them, so a case waits this long
 #: before it flushes the device copies.
 STORE_S = 2
@@ -190,7 +190,7 @@ def _request(name: str, prompt: str, tokens: int) -> dict[str, Any]:
 
 
 def _ask(base_url: str, name: str, prompt: str, tokens: int = 16) -> str:
-    """The greedy answer to `prompt`."""
+    """The greedy response to `prompt`."""
     return chat.content(chat.complete(base_url, _request(name, prompt, tokens)))
 
 
@@ -305,7 +305,7 @@ def _successor(
     hot restart a change applied after the moment `after` started, once it
     serves; appended to `successors` as soon as it serves the admin socket.
 
-    The change answers ``202`` as soon as the restart began. The successor
+    The change responds ``202`` as soon as the restart began. The successor
     binds the admin socket over its predecessor's, which names it
     (:func:`uniserve_testing.admin.daemon_pid`), and records that it serves
     the deployment as it begins to serve (a ``node`` log of state
@@ -340,7 +340,7 @@ def _successor(
 
 def _restart(server: Server, successors: list[int]) -> tuple[int, dict]:
     """Restart the daemon in place: a change of one of its own options
-    (``logging_config.log_requests``, turned over), answered ``202``; the
+    (``logging_config.log_requests``, turned over), responded ``202``; the
     successor once it serves (:func:`_successor`) and the change's record.
     """  # noqa: D205
     previous = admin.daemon_pid(server)
@@ -506,10 +506,12 @@ def test_a_deployment_releases_its_storage_and_one_too_large_does_not_come_up(
     assert refusal, log[-4000:]
 
 
-def test_a_serving_deployment_answers_its_admin_api(deployments: Deployments):
+def test_a_serving_deployment_responds_to_its_admin_api(
+    deployments: Deployments,
+):
     name = "qwen3-live-admin"
     # The deployment keeps no host tier: what a request finds cached is on the
-    # device, so the tokens its answer states as cached say what a flush
+    # device, so the tokens its response states as cached say what a flush
     # evicted.
     options = merged(OPTIONS, {"kv_cache_config": {"host_tier": False}})
     with _serve(deployments, name, options=options) as server:
@@ -523,9 +525,9 @@ def test_a_serving_deployment_answers_its_admin_api(deployments: Deployments):
         # New requests wait while the package states generation paused.
         paused = admin.revision(admin.change(server, {"paused": True}))
         assert paused["effect"] == "step", paused
-        answered: list[str] = []
+        responded: list[str] = []
         waiting = threading.Thread(
-            target=lambda: answered.append(
+            target=lambda: responded.append(
                 _ask(server.base_url, name, "Say hello.")
             )
         )
@@ -535,10 +537,10 @@ def test_a_serving_deployment_answers_its_admin_api(deployments: Deployments):
             ADMITTED_S,
             "the daemon reported no held request while generation paused",
         )
-        assert not answered, "a request was served while generation paused"
+        assert not responded, "a request was served while generation paused"
         admin.revision(admin.change(server, {"paused": False}))
         waiting.join()
-        assert answered and answered[0], answered
+        assert responded and responded[0], responded
 
         # A flush evicts the device copies of the blocks the same prompt
         # committed: asked again, it finds none of them on the device.
@@ -610,13 +612,13 @@ def test_a_switch_after_a_hot_restart_finds_the_storage_of_the_epoch_before(
         updates.successors() as successors,
     ):
         revisions = [updates.epoch_change(index + 1) for index in range(2)]
-        answer = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
+        response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
         _change_epoch(server, revisions[0])
         _restart(server, successors)
         _ask(server.base_url, name, RECOVERY_PROMPT, tokens=8)
         _change_epoch(server, revisions[1])
         assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
-            answer
+            response
         )
 
 
@@ -664,7 +666,7 @@ def _restart_while_streaming(
     # New requests are served while the old daemon finishes its streams.
     for _ in range(3):
         assert _ask(server.base_url, name, "Say hello."), (
-            "a new request after the restart answered an empty completion"
+            "a new request after the restart responded to an empty completion"
         )
     for index, (stream, last) in enumerate(
         zip(streams, ADOPTED_STREAMS, strict=True)
@@ -839,7 +841,7 @@ def _restart_with_a_json_body(
     the record of the change that restarted the daemon.
 
     The body is one response built from a collector's state, so a field lost in
-    the crossing is silent: the request still answers 200 with a response that
+    the crossing is silent: the request still responds 200 with a response that
     parses. What catches it is a body that finished, whose text is a contiguous
     count and whose usage adds up.
     """  # noqa: D205
@@ -877,7 +879,7 @@ def _restart_with_a_json_body(
     _, restarted = _restart(server, successors)
     request.join()
     assert not failures, failures
-    assert bodies, "the one-body request answered nothing"
+    assert bodies, "the one-body request responded nothing"
     body = bodies[0]
     assert body["choices"][0]["finish_reason"] not in (None, "migratable"), body
     text = chat.content(body)
@@ -896,7 +898,7 @@ def _restart_with_a_json_body(
 
 def _storage_pid(uniserve: Path, runtime: Path) -> int | None:
     """The process that serves the Storage Server's socket under `runtime`,
-    as its readiness record states it; ``None`` while none answers.
+    as its readiness record states it; ``None`` while none responds.
     """  # noqa: D205
     record = storage_status(uniserve, runtime)
     return None if record is None else record["pid"]
@@ -967,7 +969,7 @@ def test_a_storage_server_restart_keeps_the_deployment_serving(
         assert _held(updates.listing(uniserve, runtime)) == before
 
         # The deployment serves throughout: the count goes on, a new
-        # request is answered, and an epoch change maps the weights the
+        # request is responded to, and an epoch change maps the weights the
         # successor holds.
         assert _ask(server.base_url, name, prompt)
         _assert_counts_from_one(stream, 200)
@@ -996,7 +998,7 @@ def test_a_target_that_finds_no_storage_leaves_the_serving_epoch_serving(
     process holding all of it but ``TARGET_ROOM``, room for the target's CUDA
     context and no more, the target finds no room for its graph pool, so its
     start fails, the update is abandoned before any
-    switch (the ``PUT`` answers ``409`` with the reason, the update's last
+    switch (the ``PUT`` responds ``409`` with the reason, the update's last
     ``update`` log states it abandoned and the revision stays the current
     one, ``docs/admin.md``), and the stream goes on with the serving epoch's
     regions as they were.
@@ -1011,7 +1013,7 @@ def test_a_target_that_finds_no_storage_leaves_the_serving_epoch_serving(
         stream = _streaming(server, name)
         with updates.ballast(lease, leave=TARGET_ROOM) as held:
             print(f"ballast holds {held / GIB:.1f} GiB")
-            # The change answers once the update ended: abandoned, with 409
+            # The change responds once the update ended: abandoned, with 409
             # and its reason.
             response = admin.change(server, CHANGE)
             assert response.code != 0, response.output
@@ -1054,9 +1056,9 @@ def test_a_sleeping_deployment_gives_back_its_cache_and_graph_storage(
         asleep_at = admin.now(server)
         asleep = _bytes_of(server, "cache_segment", epoch, asleep_at)
         assert asleep == 0, _reservations(server)
-        answered: list[str] = []
+        responded: list[str] = []
         waiting = threading.Thread(
-            target=lambda: answered.append(
+            target=lambda: responded.append(
                 _ask(server.base_url, name, prompt, 32)
             )
         )
@@ -1066,18 +1068,18 @@ def test_a_sleeping_deployment_gives_back_its_cache_and_graph_storage(
             ADMITTED_S,
             "the daemon reported no held request while the engine slept",
         )
-        assert not answered, "a sleeping deployment served a request"
+        assert not responded, "a sleeping deployment served a request"
 
         admin.revision(admin.change(server, {"asleep": False}))
         woke_at = admin.now(server)
         waiting.join()
-        assert answered and answered[0], answered
+        assert responded and responded[0], responded
         _assert_counts_from_one(stream, 200)
         # The wake creates the KV cache again, as large as it was.
         woken = _bytes_of(server, "cache_segment", epoch, woke_at)
         print(f"KV cache: awake {awake} B, asleep {asleep} B, woken {woken} B")
         assert woken == awake, (awake, woken)
-        # Alone, as before the sleep, the deployment answers as it did: the
+        # Alone, as before the sleep, the deployment responds as it did: the
         # request that waited ran beside the recomputed count, whose batch
         # changes the numerics.
         assert _ask(server.base_url, name, prompt, 32) == before
@@ -1120,26 +1122,27 @@ def _lose_the_serving_engine(
 
     The request in flight is a count: it must carry every number it wrote
     before the loss and every number after it, with no gap and no repetition,
-    because the response migrates to the engine that takes over. The answer to
-    the same question after the recovery must be the answer the deployment gave
-    before it — that is what says the surviving engine serves the same model and
-    not merely a live one.
+    because the response migrates to the engine that takes over. The response to
+    the same question after the recovery must be the response the deployment
+    gave before it — that is what says the surviving engine serves the same
+    model and not merely a live one.
     """
     if standby:
         # The standby is what takes over, so the loss waits for it to stand
         # by with its graphs.
         _wait_for_standby(server)
-    answer = chat.complete(
+    response = chat.complete(
         server.base_url, _request(name, RECOVERY_PROMPT, RECOVERY_TOKENS)
     )
-    baseline = chat.content(answer)
+    baseline = chat.content(response)
     baseline_numbers = numbers(baseline)
-    # The prompt's own token count is in the answer, and it is what separates a
-    # deployment that reads the question wrongly from one that answers wrongly:
-    # this sentence is about twenty tokens long, so a `prompt_tokens` of a
-    # handful says the request never reached the model as text it could read.
+    # The prompt's own token count is in the response, and it is what separates
+    # a deployment that reads the question wrongly from one that responds
+    # wrongly: this sentence is about twenty tokens long, so a `prompt_tokens`
+    # of a handful says the request never reached the model as text it could
+    # read.
     assert baseline_numbers[:10] == list(range(1, 11)), (
-        f"{baseline[:200]!r} usage={answer.get('usage')}"
+        f"{baseline[:200]!r} usage={response.get('usage')}"
     )
 
     stream = _count(server.base_url, name, RECOVERY_PROMPT)
@@ -1183,7 +1186,7 @@ def _lose_the_serving_engine(
 
     again = _ask(server.base_url, name, RECOVERY_PROMPT, RECOVERY_TOKENS)
     assert numbers(again) == baseline_numbers, (
-        f"the engine that serves after the loss answers differently: "
+        f"the engine that serves after the loss responds differently: "
         f"{again[:200]}"
     )
 
@@ -1213,7 +1216,7 @@ def _lose_the_serving_engine(
         "promoted": promoted,
         "relaunched": relaunched,
         "numbers_across_the_loss": len(counted),
-        "answer_matches_the_answer_before": True,
+        "response_matches_the_response_before": True,
     }
     print(f"{case}: {json.dumps(evidence, sort_keys=True)}")
     return evidence
@@ -1226,7 +1229,7 @@ def test_a_lost_main_process_is_promoted_from_its_standby(
 
     The standby stands beside it for exactly this: it is promoted in place,
     with the graphs it captured at their addresses, so the requests in flight
-    and the ones after them are answered by the process that was already
+    and the ones after them are responded to by the process that was already
     parked rather than by one that starts now.
     """
     name = "qwen3-live-standby"
@@ -1244,8 +1247,8 @@ def test_a_lost_main_process_is_relaunched_without_a_standby(
     """The same loss with no standby beside the serving process.
 
     The daemon launches a replacement and hands it the epoch's own modules and
-    the requests in flight: the count migrates to the new process, which answers
-    the next request as the lost one did.
+    the requests in flight: the count migrates to the new process, which
+    responds to the next request as the lost one did.
     """
     name = "qwen3-live-relaunched"
     with _serve(deployments, name) as server:
@@ -1316,7 +1319,7 @@ def test_a_relaunched_epoch_hands_its_own_storage_to_the_next_target(
     )
     with _serve(deployments, name, options=options) as server:
         revisions = [updates.epoch_change(index + 1) for index in range(3)]
-        answer = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
+        response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
         _change_epoch(server, revisions[0])
         _lose_the_serving_engine(
             server, name, "relaunched-after-a-switch", standby=False
@@ -1328,7 +1331,7 @@ def test_a_relaunched_epoch_hands_its_own_storage_to_the_next_target(
         # The rollback released the target, so the next update starts.
         _change_epoch(server, revisions[2])
         assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
-            answer
+            response
         )
 
 
@@ -1357,7 +1360,7 @@ def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
         revision = updates.epoch_change(1)
         before = _engine_pids(server)
         previous = admin.replica(server).epoch
-        answer = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
+        response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
         stream = _start_count(server, name)
         applying = admin.now(server)
         with admin.changing(server, revision) as applied:
@@ -1412,7 +1415,7 @@ def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
             assert update["previous_epoch_kept"] == previous_epoch, update
         _assert_whole(stream)
         assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
-            answer
+            response
         )
 
 
@@ -1517,14 +1520,14 @@ def test_a_process_of_two_devices_keeps_the_host_kv_cache(
     Each of its schedulers serves one device with a queue pair of its own on
     the host's buffer pool, whose host regions keep the blocks it stores,
     which an expert union computes on both devices. A prompt whose device
-    copies a flush evicted is loaded back from the host, and the answer is the
+    copies a flush evicted is loaded back from the host, and the response is the
     one it gave before.
     """  # noqa: D205
     kind, options = parallel
     name = f"qwen3-live-host-{kind}"
     prompt = " ".join(f"item {index} of the list" for index in range(800))
     with _serve(deployments, name, options=merged(OPTIONS, options)) as server:
-        answer = _ask(server.base_url, name, prompt, tokens=16)
+        response = _ask(server.base_url, name, prompt, tokens=16)
         time.sleep(server.scaled(STORE_S))
         _flush(server)
         # The device holds none of the prompt's blocks after the flush, so
@@ -1533,7 +1536,7 @@ def test_a_process_of_two_devices_keeps_the_host_kv_cache(
         found = cached_tokens(loaded)
         print(f"host tokens on {kind} parallel devices:", found)
         assert found > 0, loaded["usage"]
-        assert chat.content(loaded) == answer
+        assert chat.content(loaded) == response
 
 
 @pytest.mark.parametrize(
@@ -1605,7 +1608,7 @@ def test_a_weight_update_leaves_the_blocks_of_the_old_weights_unread(
     the new weights, so the same prompt finds none of them, although the new
     weights name the same model: it computes its own, which the next flush
     makes it find. The other checkpoint is another copy of the files, so the
-    two weights answer alike and a stale block would go unseen in the text.
+    two weights response alike and a stale block would go unseen in the text.
     """
     other = CHECKPOINTS["qwen3-other-weights"].model
     name = "qwen3-live-weights-blocks"
@@ -1689,7 +1692,7 @@ def test_a_previous_epoch_in_host_storage_moves_its_weights_and_returns(
     the weights that epoch alone retains leave its GPU for host storage while
     the target serves. The target is lost on trial, and the rollback returns
     the weights and starts the epoch on them, under a stream that crosses
-    both moves whole, and it answers as it did.
+    both moves whole, and it responds as it did.
     """
     other = CHECKPOINTS["qwen3-other-weights"].model
     name = "qwen3-live-host-weights"
@@ -1703,7 +1706,7 @@ def test_a_previous_epoch_in_host_storage_moves_its_weights_and_returns(
         },
     )
     with _serve(deployments, name, options=options) as server:
-        answer = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
+        response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
         stream = _start_count(server, name)
         previous = admin.replica(server).epoch
         before = admin.now(server)
@@ -1739,7 +1742,7 @@ def test_a_previous_epoch_in_host_storage_moves_its_weights_and_returns(
         assert update["moved_to_host_bytes"] > 0, update
         _assert_whole(stream)
         assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
-            answer
+            response
         )
         assert update["phase"] == "rolled_back", update
 

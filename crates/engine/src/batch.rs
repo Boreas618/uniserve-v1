@@ -10,7 +10,7 @@
 //! computes every address from its device block tables, which only the buffer pool's completions
 //! feed.
 //!
-//! A [`BatchOutput`] answers a batch with one [`CallOutput`] per request, in the batch's order.
+//! A [`BatchOutput`] responds to a batch with one [`CallOutput`] per request, in the batch's order.
 //!
 //! Everything here is host data: no device, no kernel, no model. The commit table's and the
 //! sampler's columns are the module vocabulary's (`proto::module::{commit, sampler}`), and a
@@ -1297,7 +1297,7 @@ impl Columns {
     /// Checks the recurrent-state copies against the calls of the batch: a copy runs on the slot
     /// of one of the batch's calls, every restore precedes every checkpoint (the restores run
     /// before the forward and the checkpoints after it), a slot restores at most once, and each
-    /// checkpoint answers one row's non-zero `checkpoints` entry.
+    /// checkpoint responds to one row's non-zero `checkpoints` entry.
     fn check_state_copies(&self, slots: &HashSet<u32>) -> ValidationResult<()> {
         let mut restored = HashSet::with_capacity(self.state_copies.len());
         for copy in &self.state_copies {
@@ -1330,14 +1330,14 @@ impl Columns {
             .count();
         ensure_valid!(
             keeps == kept_rows,
-            "the batch's state checkpoints do not answer its rows' checkpoint tokens"
+            "the batch's state checkpoints do not respond to its rows' checkpoint tokens"
         );
         Ok(())
     }
 }
 
 impl BatchOutput {
-    /// Checks that the output answers `batch`, one call output per request, and that every call
+    /// Checks that the output responds `batch`, one call output per request, and that every call
     /// output's fields agree with its status.
     ///
     /// # Errors
@@ -1346,7 +1346,7 @@ impl BatchOutput {
     pub fn check(&self, batch: &Batch) -> ValidationResult<()> {
         ensure_valid!(
             self.calls.len() == batch.requests.len(),
-            "batch {} advanced {} requests and its output answers {}",
+            "batch {} advanced {} requests and its output responds {}",
             batch.id.0,
             batch.requests.len(),
             self.calls.len()
@@ -1561,9 +1561,9 @@ mod tests {
         encode.check().unwrap();
     }
 
-    /// An output answers its batch by position: one call output per request.
+    /// An output responds to its batch by position: one call output per request.
     #[test]
-    fn an_output_answers_each_request_once() {
+    fn an_output_responds_to_each_request_once() {
         let batch = verification();
         let call = CallOutput {
             status: CallStatus::Ok,

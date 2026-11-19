@@ -38,13 +38,13 @@ const FAILING: u64 = 13;
 /// A decode runner that holds no device and no model: every call of a batch samples the batch's
 /// number, a copy is issued with the batch, and the batches it prepares paired forwards for are
 /// recorded.
-struct Answering {
+struct Stub {
     phases: Vec<Phase>,
     graphs: Graphs,
     shadowed: Arc<Mutex<Vec<u64>>>,
 }
 
-impl Forward for Answering {
+impl Forward for Stub {
     fn buckets(&self) -> Vec<Bucket> {
         Vec::new()
     }
@@ -64,7 +64,7 @@ impl Forward for Answering {
     }
 }
 
-impl Runner for Answering {
+impl Runner for Stub {
     fn phases(&self) -> &[Phase] {
         &self.phases
     }
@@ -127,7 +127,7 @@ fn sampled(token: u64) -> CallOutput {
 }
 
 /// A node's `ranks` ranks of `GROUP` serving generation 1, each a worker over one
-/// [`Answering`] that records the batches it prepares paired forwards for into `shadowed`, and
+/// [`Responding`] that records the batches it prepares paired forwards for into `shadowed`, and
 /// the route over them.
 pub(crate) fn node(
     ranks: usize,
@@ -138,7 +138,7 @@ pub(crate) fn node(
 
     let workers: Vec<Arc<crate::worker::Worker>> = (0..ranks)
         .map(|rank| {
-            let runner = Answering {
+            let runner = Stub {
                 phases: vec![Phase::Decode],
                 graphs: Graphs::meta(Arc::clone(&kernels), 0),
                 shadowed: Arc::clone(shadowed),
@@ -441,7 +441,7 @@ fn a_failed_map_reaches_the_scheduler_as_failed_in_its_place_among_the_groups_jo
 }
 
 #[test]
-fn a_shadow_pass_shadows_each_shape_once_and_answers_once_its_shadow_batches_ended() {
+fn a_shadow_pass_shadows_each_shape_once_and_responds_once_its_shadow_batches_ended() {
     let shadowed = Arc::default();
     let shadow = Arc::default();
     let (route, ranks) = node(1, &shadowed);
@@ -469,7 +469,7 @@ fn a_shadow_pass_shadows_each_shape_once_and_answers_once_its_shadow_batches_end
     assert!(matches!(replied.recv_timeout(LONG), Ok(Ok(()))));
     assert_eq!(*lock(&shadowed), [1, 3]);
 
-    // The pass closed with its answer: a batch of a new shape is not shadowed.
+    // The pass closed with its response: a batch of a new shape is not shadowed.
     groups.submit(decode(4, 4));
 
     // A pass of a generation the rank does not prepare fails with the rank's refusal.

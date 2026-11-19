@@ -861,7 +861,7 @@ mod tests {
         }
     }
 
-    /// A leader's service passed on goes on with what it served: the next image answers a
+    /// A leader's service passed on goes on with what it served: the next image responds to a
     /// request on a connection the first service accepted, holds the socket the first one
     /// reserved, and ends it with the group's stop.
     #[test]
@@ -928,13 +928,8 @@ mod tests {
         // The daemon that passed on ends nothing and leaves its socket.
         drop(daemon);
         assert_eq!(socket.exists(), !network);
-        let mut next = Daemon::resume(
-            "localhost".to_owned(),
-            Some(address),
-            handoff,
-            descriptors,
-        )
-        .unwrap();
+        let mut next =
+            Daemon::resume("localhost".to_owned(), Some(address), handoff, descriptors).unwrap();
 
         let nodes = ask(&mut client, 2, request::Kind::Nodes(NodesQuery {}));
         assert!(

@@ -121,11 +121,11 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-/// Bounds the time until the response head is sent, answering
+/// Bounds the time until the response head is sent, responding
 /// `504 Gateway Timeout` when it expires.
 ///
 /// One deadline, `timeout` after the request arrives, bounds the inner
-/// service and then, for a response answered as one document (a non-streaming
+/// service and then, for a response returned as one document (a non-streaming
 /// chat completion), the wait for that document: such a response returns from
 /// its handler with its head held while it generates, and the connection sends
 /// the head once the document exists (`ResponseBody::bound_head`). A handler
@@ -168,7 +168,7 @@ fn timed_out(timeout: Duration) -> ApiError {
 pub(crate) struct ConcurrencyLimit {
     permits: Arc<Semaphore>,
     limit: u64,
-    /// The `Retry-After` a shed request is answered with
+    /// The `Retry-After` a shed request is responded to with
     /// (`server_config.retry_after`), in whole seconds.
     retry_after: HeaderValue,
 }
@@ -188,7 +188,7 @@ impl ConcurrencyLimit {
         }
     }
 
-    /// Admits `request` under a permit, or answers it with the response
+    /// Admits `request` under a permit, or responds to it with the response
     /// `overloaded` renders from the shedding message, in the error shape of
     /// the route.
     pub(crate) async fn admit(
@@ -426,8 +426,8 @@ mod tests {
                 .header("authorization", authorization)
                 .body(axum::body::Body::empty())
                 .unwrap();
-            let (answered, _, body) = send(&router, request).await;
-            assert_eq!(answered, status, "{authorization:?}: {body}");
+            let (responded, _, body) = send(&router, request).await;
+            assert_eq!(responded, status, "{authorization:?}: {body}");
         }
     }
 

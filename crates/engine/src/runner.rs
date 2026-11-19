@@ -37,7 +37,7 @@
 //!
 //! ## Which runner runs a copy
 //!
-//! A runner states the memory it holds by region, the number the buffer pool's answer to `Open`
+//! A runner states the memory it holds by region, the number the buffer pool's response to `Open`
 //! gave it ([`Runner::maps`]): the regions of the memory its owners lent it, such as the KV
 //! cache's units and host pages, or the rank's media memory. A copy is run by a runner that maps
 //! the regions of both runs of each of its pairs, whichever phase the batch it starts with is:
@@ -493,7 +493,7 @@ pub trait Runner: Forward {
         Ok(())
     }
 
-    /// Whether the runner's memory holds `region`, by the number the buffer pool's answer to
+    /// Whether the runner's memory holds `region`, by the number the buffer pool's response to
     /// `Open` gave it (module documentation). It is asked when copies start, once the rank's
     /// memory owners were told the numbers; a runner reaches some owners only through what
     /// issues its work, so it is asked mutably.

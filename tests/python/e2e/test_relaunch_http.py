@@ -61,7 +61,7 @@ NAME = "qwen3-relaunch"
 EARLY_TOKENS = 64
 
 #: The count, greedy and with each token's logprob, whose tokens a stream
-#: and a later answer compare.
+#: and a later response compare.
 COUNT = chat.body(
     NAME,
     "Count from 1 to 5000, separated by commas and spaces. "
@@ -155,7 +155,7 @@ def _stream_through_a_kill(
                 if not killed and len(streamed) >= EARLY_TOKENS:
                     os.kill(engine, signal.SIGKILL)
                     killed = True
-        answer = chat.complete(
+        response = chat.complete(
             server.base_url, COUNT, server.scaled(chat.COMPLETION_S)
         )
         after = admin.replica(server, after=admin.now(server))
@@ -164,16 +164,16 @@ def _stream_through_a_kill(
         usage=usage,
         reference=[
             entry["token"]
-            for entry in answer["choices"][0]["logprobs"]["content"]
+            for entry in response["choices"][0]["logprobs"]["content"]
         ],
-        reference_usage=answer["usage"],
+        reference_usage=response["usage"],
         before=before,
         after=after,
     )
 
 
 def _continued(killed: Killed) -> None:
-    """The stream read the count the deployment answers alone, with the
+    """The stream read the count the deployment responds alone, with the
     same usage: it continued where the kill stopped it, and the deployment
     serves again.
     """  # noqa: D205

@@ -169,7 +169,7 @@ def _paged_attention_decode_kernel(
     # A row with no keys is a padded row of a bucket wider than its batch, and
     # it is a **valid token whose output is discarded** - not a row with no
     # route: the capture runs the router over every token the bucket holds, so
-    # this row's answer is read by the MoE block whether or not anyone serves
+    # this row's result is read by the MoE block whether or not anyone serves
     # it. `0/0` would hand that block a NaN, and a NaN picks an expert from no
     # number and hands the sort an index nothing can serve, which faults one
     # kernel later. The inert value is written instead, so the route the padding
@@ -322,7 +322,7 @@ def _attend(
 ):
     """One key tile of the online softmax, on the tensor cores.
 
-    Answers the running maximum, normaliser and accumulator after the keys
+    Returns the running maximum, normaliser and accumulator after the keys
     `key_start .. key_start + TILE`.
 
     `key_heads` and `value_heads` are the planes' bases at the tile's key-value

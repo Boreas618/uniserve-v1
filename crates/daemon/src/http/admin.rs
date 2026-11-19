@@ -82,7 +82,7 @@ pub(crate) fn serve(listener: Listener, routes: Router, shutdown: &CancellationT
     });
 }
 
-/// The status a change of the deployment that failed is answered with.
+/// The status a change of the deployment that failed is responded to with.
 pub(crate) fn update_status(error: &UpdateError) -> StatusCode {
     match error {
         UpdateError::InProgress => StatusCode::CONFLICT,

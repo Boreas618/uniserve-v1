@@ -395,7 +395,7 @@ fn write_device(address: u64, bytes: &[u8], stream: &platform::Stream) {
 }
 
 /// The KV caches a rank of each of two epochs opens over one region address the same cells:
-/// the second lays its planes out from the region's segment table, as the answer to `Open`
+/// the second lays its planes out from the region's segment table, as the response to `Open`
 /// states it, and maps every storage the first created, the flags and the FP8 scales included.
 /// A flag and a scale one cache writes the other reads, and a unit the buffer pool gives the
 /// second epoch is reset where both read it, with nothing copied between them.

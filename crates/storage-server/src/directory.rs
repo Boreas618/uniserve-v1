@@ -18,7 +18,7 @@
 //! store holds ([`events`]), as Dynamo's router indexes a shared tier.
 //!
 //! Everything here is a belief that may lag the tiers: the authoritative state of a page is its
-//! holder's, and every request by key is answered by the holder's own index, so a stale entry
+//! holder's, and every request by key is responded to by the holder's own index, so a stale entry
 //! costs only reuse, never a wrong page (`specs/kv-data-plane.md` §2, D1 and D8).
 //!
 //! [`Request::Holdings`]: ::storage::protocol::Request::Holdings

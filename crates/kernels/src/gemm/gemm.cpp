@@ -153,7 +153,7 @@ Handles& handles() {
 }
 
 /// The key of a matmul: everything about a launch that changes cuBLASLt's
-/// choice. The rows `m` is part of it because the heuristic's answer depends
+/// choice. The rows `m` is part of it because the heuristic's result depends
 /// on it; a deployment asks for a bounded set of buckets (design 4.5).
 struct MatmulKey {
   int device;

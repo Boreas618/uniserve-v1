@@ -83,8 +83,8 @@ fn a_network_artifact_preserves_its_bytes_across_parts() {
             ..Default::default()
         })
         .unwrap();
-    let answer: wire::Artifact = sender.recv(Duration::from_secs(5)).unwrap().unwrap();
-    assert_eq!(answer.bytes, bytes.len() as u64);
+    let response: wire::Artifact = sender.recv(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(response.bytes, bytes.len() as u64);
 
     let mut truncated = MediaReceiver::new(bytes.len() as u64).unwrap();
     truncated.append(bytes.len() as u64, &bytes[..137]).unwrap();

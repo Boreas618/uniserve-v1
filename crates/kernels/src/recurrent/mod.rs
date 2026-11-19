@@ -75,7 +75,7 @@ fn batch_rows(operator: &'static str, rows: &RowColumns) -> Result<u64> {
     Ok(count)
 }
 
-/// Checks that `buffer` is `[slots, dims…]` of `dtype`, contiguous, and answers its slot count.
+/// Checks that `buffer` is `[slots, dims…]` of `dtype`, contiguous, and returns its slot count.
 fn buffer(
     operator: &'static str,
     name: &str,

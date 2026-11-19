@@ -70,10 +70,10 @@ pub struct ServerSettings {
     /// host's usable RDMA ports. Default `selected`.
     pub nixl_transports: Transports,
     /// How long a buffer pool's transfer of a request between worker groups may take, in
-    /// seconds, before it is stopped and answered as failed. Default 60.
+    /// seconds, before it is stopped and responded as failed. Default 60.
     pub transfer_deadline_s: u64,
     /// How long a buffer pool's put of host copies to the remote store may take, in seconds,
-    /// before it is stopped and answered with the keys put so far. Default 60.
+    /// before it is stopped and responded with the keys put so far. Default 60.
     pub put_deadline_s: u64,
     /// Record the trace of every buffer pool's inputs in this directory: per deployment, every
     /// input its pool acts on and every completion it produces (`specs/buffer-pool.md` §18). A

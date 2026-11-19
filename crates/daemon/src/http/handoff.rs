@@ -3,14 +3,14 @@
 //!
 //! Every connection the daemon serves registers here for its life ([`Handoff::connection`]), and
 //! every response whose body the daemon produces itself — a chat completion streamed as
-//! server-sent events, one answered as a JSON body, a video artifact streamed from retained
+//! server-sent events, one responded as a JSON body, a video artifact streamed from retained
 //! media — registers while it is written ([`Handoff::register`]). An exec asks the registry to
 //! pause ([`Handoff::pause`]): admissions close, each response stops at its next event boundary
 //! and reports the state the next image continues from together with a descriptor of its socket,
 //! and each connection between two requests reports its socket with the request bytes it read
 //! ahead and leaves it to the next image. The pause ends once no connection is in the
 //! middle of a request that has no response registered yet (its head read, its handler running)
-//! and every registered response answered: so every connection crosses the exec, at a request
+//! and every registered response responded: so every connection crosses the exec, at a request
 //! boundary or at a response's event boundary.
 //!
 //! A response registers when its handler attaches its body, not when its request is admitted: a
@@ -20,7 +20,7 @@
 //!
 //! The round asks a response by arming its report and then raising its pause request, so a
 //! response that sees the request always has a round to report to; a response is asked at most
-//! once. Every report is answered: a frozen response is decided by the exec, and one dropped
+//! once. Every report is responded to: a frozen response is decided by the exec, and one dropped
 //! undecided resumes here ([`FrozenStream`]).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -262,7 +262,7 @@ impl Handoff {
             }
             for registration in fresh {
                 seen.insert(registration.id);
-                let Some(answered) = registration.ask() else {
+                let Some(responded) = registration.ask() else {
                     continue;
                 };
                 // This loop's own reference goes before the wait: a response
@@ -270,7 +270,7 @@ impl Handoff {
                 // pause it left (the registry holds the registration weakly).
                 drop(registration);
                 // A response that ended before it froze dropped its report.
-                if let Ok(Report::Frozen(stream)) = answered.await {
+                if let Ok(Report::Frozen(stream)) = responded.await {
                     streams.push(*stream);
                 }
             }
@@ -357,12 +357,12 @@ impl Registration {
         if self.asked.swap(true, Ordering::AcqRel) {
             return None;
         }
-        let (report, answered) = oneshot::channel();
+        let (report, responded) = oneshot::channel();
         *service::lock(&self.report) = Some(report);
         // The report is armed before the request is visible, so a response
         // that sees the request finds its report.
         self.request.send_replace(true);
-        Some(answered)
+        Some(responded)
     }
 
     /// Takes the report the round armed before asking this response to pause.
@@ -441,7 +441,7 @@ mod tests {
             .expect("the registration's request");
     }
 
-    /// A pause ends when every response in flight has answered: one that ends
+    /// A pause ends when every response in flight has responded: one that ends
     /// before it freezes neither holds the pause nor is passed on.
     #[tokio::test]
     async fn a_response_that_ends_before_it_freezes_does_not_hold_the_pause() {
@@ -505,7 +505,7 @@ mod tests {
             "the request in flight holds the pause"
         );
 
-        // The request is answered and the connection reaches its boundary with a request's
+        // The request is responded to and the connection reaches its boundary with a request's
         // first bytes read ahead.
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
         connection.idle((socket.into(), b"GET /health".to_vec()));

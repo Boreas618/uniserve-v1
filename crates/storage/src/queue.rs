@@ -486,7 +486,7 @@ impl QueuePair {
         let mut count = [0_u8; 8];
         // SAFETY: an eventfd read of its eight-byte counter into a live
         // buffer; the descriptor is non-blocking, so an unrung doorbell
-        // answers EAGAIN, which leaves nothing to take.
+        // responds EAGAIN, which leaves nothing to take.
         unsafe {
             libc::read(
                 self.doorbell().as_raw_fd(),
@@ -996,7 +996,7 @@ mod tests {
         let (mut engine, mut pool) = ends(256, 0);
         const RECORDS: u64 = 100_000;
 
-        // The buffer pool's side answers each request with its bytes,
+        // The buffer pool's side responds to each request with its bytes,
         // sleeping when no request waits and when the completion queue is full.
         let server = std::thread::spawn(move || {
             let mut request = Vec::new();

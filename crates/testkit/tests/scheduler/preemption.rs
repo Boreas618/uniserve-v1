@@ -2,7 +2,7 @@
 //! others (SD §3.6, §7.2 "Preemption order", "Starvation bound", "Draft release").
 //!
 //! A running request is short when its next call writes a block it does not hold and the
-//! region's `available` does not cover the `Allocate` for it, or the buffer pool answered that
+//! region's `available` does not cover the `Allocate` for it, or the buffer pool responded to that
 //! `Allocate` `Full`. Then, in order: a request that can never fit ends with `CacheCapacity`; a
 //! shortage that the region's retiring units cover waits for its `available` word and takes
 //! nothing; otherwise draft tables are given up first, by idle requests with the fewest tokens
@@ -207,7 +207,7 @@ fn draft_blocks_are_given_up_first_by_the_idle_request_with_the_fewest_tokens_le
 /// executor), nothing is evicted and no running request ends; the admission starts again later
 /// with a new owner, and every request runs to its end (SD §3.6 `return_admissions`, §3.5
 /// `Full`). The admission reads the prompt blocks of the request that grows, and its `Pinned` is
-/// withheld, so that it holds the blocks of its `Allocated` while it waits; the withheld answer
+/// withheld, so that it holds the blocks of its `Allocated` while it waits; the withheld response
 /// is released once the admission has returned.
 #[test]
 fn an_admission_under_way_returns_to_the_queue_before_any_victim() {
@@ -474,7 +474,7 @@ fn a_mutual_shortage_preempts_the_last_admitted_of_the_lowest_priority() {
     );
 }
 
-/// Withholds the answers to every later `Allocate` of request `id`'s owner, once it ran a batch:
+/// Withholds the responses to every later `Allocate` of request `id`'s owner, once it ran a batch:
 /// it runs out of blocks within its low watermark and is left out from then on.
 fn withhold_allocations(harness: &mut Harness, id: RequestId) {
     harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
@@ -662,9 +662,9 @@ fn serve_to_their_length(
 /// Many more requests than the cache holds all end at their length: 64 requests over 24 prompts,
 /// each of 24 blocks by its end, beside a device region of 64 units and a host region of 128, 32
 /// slots. Preemptions return admissions under way to the queue while their reads are held, so
-/// their requests are written for an owner already detached, whose answers the scheduler cannot
-/// bound; a `Load` among them answered `Copy` keeps owing the whole completion ring until the
-/// answer to its copy's `Finish`, and that `Finish`, which takes no room of its own, is still
+/// their requests are written for an owner already detached, whose responses the scheduler cannot
+/// bound; a `Load` among them responded to with `Copy` keeps owing the whole completion ring until the
+/// response to its copy's `Finish`, and that `Finish`, which takes no room of its own, is still
 /// written (SD §3.1, §3.6).
 #[test]
 fn requests_that_outgrow_the_cache_many_times_over_all_end_at_their_length() {
@@ -684,8 +684,8 @@ fn requests_that_outgrow_the_cache_many_times_over_all_end_at_their_length() {
 /// request, so the region's `available` counts them as evictable, but its admission's `Pin` takes
 /// them from every allocation, its own `Allocate` included: an admission is tried only once
 /// `available` covers its hit's unheld blocks as well as what it allocates, and a `Pin` not yet
-/// answered keeps them out of `available`. A running request short of a unit therefore gets one
-/// once `available` shows it, and is never answered `Full` step after step until its starvation
+/// responded keeps them out of `available`. A running request short of a unit therefore gets one
+/// once `available` shows it, and is never responded to with `Full` step after step until its starvation
 /// bound ends it (SD §3.5 `fits`, §3.6, §4.5).
 #[test]
 fn requests_resumed_with_their_blocks_cached_all_end_at_their_length() {
@@ -701,10 +701,10 @@ fn requests_resumed_with_their_blocks_cached_all_end_at_their_length() {
 /// Requests of a hybrid model all end at their length under memory pressure: 64 requests over 48
 /// prompts beside a KV region of 256 pages and a state region of 32 checkpoints, a host region of
 /// 192 units and 32 slots. Admissions that share a prompt load its blocks from the host, and a
-/// `Load` whose leading keys another admission brought to the device meanwhile is answered
+/// `Load` whose leading keys another admission brought to the device meanwhile is responded to
 /// `Loaded` with nothing copied and no entry given (BP §11): its positions are missing, like
 /// those of a short pin, so the request neither restores a checkpoint nor releases a block it
-/// does not hold (SD §3.5 `answered`, §4.4 "The hit").
+/// does not hold (SD §3.5 `responded`, §4.4 "The hit").
 #[test]
 fn hybrid_requests_under_memory_pressure_all_end_at_their_length() {
     let mut harness = Deployment::tokens()
@@ -727,7 +727,7 @@ fn hybrid_requests_under_memory_pressure_all_end_at_their_length() {
 /// sizes it beside a stated capacity (`specs/engine-worker-port.md` §1.6), 128 slots, 128
 /// requests over 96 prompts. A checkpoint is one unit of its own region, so a region with a unit
 /// free always places one: the attention and draft pages, which fragmented a region they shared
-/// with checkpoints of many units until a checkpoint's `Allocate` was answered `Full` while units
+/// with checkpoints of many units until a checkpoint's `Allocate` was responded to with `Full` while units
 /// were free and no batch formed, lie in the KV region alone.
 #[test]
 fn hybrid_speculating_requests_at_the_draft_points_proportions_all_end_at_their_length() {

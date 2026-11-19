@@ -1,7 +1,7 @@
 //! The base's side of a model package's instance on a rank: tensors, the base's kernels over
 //! the tensor library, and what a call lends.
 //!
-//! Two embedders answer a model's instance:
+//! Two embedders respond to a model's instance:
 //!
 //! - [`TensorHost`] serves it on a rank: a handle names a tensor of the tensor library, and each
 //!   of the base's kernels is the `nn::functional` operation today's models launch, so a
@@ -135,7 +135,7 @@ pub(crate) struct TensorHost {
     state: Option<*const RecurrentState>,
     overwritten: Vec<Overwritten>,
     /// The modules the package's kernels asked for (`Host::module`), by the handle each was
-    /// answered with: a launch names one of them.
+    /// responded with: a launch names one of them.
     modules: Vec<ops::compute::Module>,
     /// The tensors a compared call writes, held while the candidate writes their shadow outputs
     /// through the same handles (`Host::lend`).
@@ -2354,9 +2354,9 @@ impl Host for TensorHost {
     fn module(&mut self, message: &[u8]) -> Result<u32, String> {
         let module = super::compute::module(message)?;
         // A kernel asks for its module at every launch; one handle per key keeps the list to the
-        // modules the package compiles. The module answered now replaces the one held: an
+        // modules the package compiles. The module responded now replaces the one held: an
         // instance that ran a meta forward (a profile run) holds a module of no image, which a
-        // launching context then answers with the one its generation loaded.
+        // launching context then responds with the one its generation loaded.
         if let Some(held) = self
             .modules
             .iter()
@@ -2696,7 +2696,7 @@ pub(crate) struct ShapeHost {
     /// The handles of the stacks the `experts` operator read, which state the rank's width of
     /// each expert themselves.
     stacked: HashSet<u32>,
-    /// The experts each routed block's slots hold, as [`TensorHost`] answers them.
+    /// The experts each routed block's slots hold, as [`TensorHost`] responds to them.
     order: ExpertOrder,
     /// The contexts lent to the forward in progress: the handle of the half a package writes
     /// each through, and its name.

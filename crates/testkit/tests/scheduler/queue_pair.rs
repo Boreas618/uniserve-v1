@@ -1,10 +1,10 @@
 //! Queue pair (SD §8.1): the scheduler's end of its queue pair with the buffer pool (SD §3.1,
-//! §3.5, §4.1; `specs/buffer-pool.md` §9, §11). Admissions that wait for answers let later ones
+//! §3.5, §4.1; `specs/buffer-pool.md` §9, §11). Admissions that wait for responses let later ones
 //! pass; a request whose blocks have not arrived is left out; requests are held and merged when
 //! the queues have no room; each completion is matched to its request by its number, dropped when
 //! its owner is gone or its entries were given up, and passed to the executor before a batch
 //! reads it; requests that name entries reach the buffer pool only with every stamp; copies end
-//! with one `Finish`; refusals and `Full` answers are applied by kind.
+//! with one `Finish`; refusals and `Full` responses are applied by kind.
 //!
 //! The case of completions delayed, reordered and withheld with every request ending is L6's
 //! (`l6.rs`). Every step of every case checks the scheduler's side of A1 to A4.
@@ -34,10 +34,10 @@ fn numbered(harness: &Harness) -> Vec<(u64, Request)> {
 }
 
 /// The completion the buffer pool wrote for the request it took under number `id`.
-fn answer_to(harness: &Harness, id: u64) -> Option<Completion> {
+fn response_to(harness: &Harness, id: u64) -> Option<Completion> {
     let mut written = harness.pool.completions().iter();
     written
-        .find(|(_, answered, _)| answered.0 == id)
+        .find(|(_, responded, _)| responded.0 == id)
         .map(|(_, _, completion)| completion.clone())
 }
 
@@ -99,9 +99,9 @@ fn host_hit() -> Harness {
     harness.submit(token(1, 5, 1));
     harness.settle(100);
     let stored = |harness: &Harness| {
-        harness.answers().iter().any(|answer| {
+        harness.responses().iter().any(|response| {
             matches!(
-                answer,
+                response,
                 (Request::Finish { ok: true, .. }, Completion::Stored { .. })
             )
         })
@@ -176,9 +176,9 @@ fn a_full_to_an_admission_returns_the_request_to_its_place_detached() {
     harness.pool.set_capacity(kv, None);
     let full = |harness: &Harness| {
         harness
-            .answers()
+            .responses()
             .into_iter()
-            .find_map(|answer| match answer {
+            .find_map(|response| match response {
                 (Request::Allocate { owner, .. }, Completion::Full { .. }) => Some(owner),
                 _ => None,
             })
@@ -224,7 +224,7 @@ fn a_full_to_an_admission_returns_the_request_to_its_place_detached() {
     }
 }
 
-/// A running request whose `Allocate` has not been answered is left out of the steps once its
+/// A running request whose `Allocate` has not been responded to is left out of the steps once its
 /// blocks no longer cover its next call, while another request runs; it is scheduled again once
 /// its `Allocated` arrives, from the position it stopped at.
 #[test]
@@ -324,7 +324,7 @@ fn allocates_keep_each_class_one_block_ahead_of_the_next_call() {
 /// While the buffer pool takes nothing, its submission queue fills: the scheduler keeps
 /// stepping its requests within the blocks they hold and holds its requests, merging a further
 /// need of an owner and class into its held `Allocate`; once the buffer pool serves again, at
-/// most one `Allocate` of an owner and class is ever unanswered (SD §3.1; BP §10, F5).
+/// most one `Allocate` of an owner and class is ever without a response (SD §3.1; BP §10, F5).
 #[test]
 fn a_full_submission_queue_holds_requests_with_one_allocate_per_owner_and_class() {
     let mut harness = Deployment::tokens().ring_bytes(256).build();
@@ -346,7 +346,7 @@ fn a_full_submission_queue_holds_requests_with_one_allocate_per_owner_and_class(
 
     harness.pool.stop(false);
     let restarted = harness.pool.requests().len();
-    let unanswered = |harness: &Harness| {
+    let without_response = |harness: &Harness| {
         let written: HashSet<u64> = harness
             .pool
             .completions()
@@ -368,7 +368,7 @@ fn a_full_submission_queue_holds_requests_with_one_allocate_per_owner_and_class(
             break;
         }
         harness.step();
-        let open = unanswered(&harness);
+        let open = without_response(&harness);
         assert!(open.values().all(|count| *count <= 1), "{open:?}");
     }
     harness.settle(100);
@@ -382,11 +382,11 @@ fn a_full_submission_queue_holds_requests_with_one_allocate_per_owner_and_class(
     }
 }
 
-/// The scheduler writes a request only while the completion queue has room for the answers of
-/// every request outstanding: while the buffer pool withholds every answer, it stops writing;
-/// once released, every withheld answer fits the completion queue at once (SD §3.1; BP §9).
+/// The scheduler writes a request only while the completion queue has room for the responses of
+/// every request outstanding: while the buffer pool withholds every response, it stops writing;
+/// once released, every withheld response fits the completion queue at once (SD §3.1; BP §9).
 #[test]
-fn nothing_is_written_while_the_completion_queue_lacks_room_for_every_answer() {
+fn nothing_is_written_while_the_completion_queue_lacks_room_for_every_response() {
     const RING: usize = 512;
     let mut harness = Deployment::tokens().ring_bytes(RING).build();
     let before = harness.pool.requests().len();
@@ -402,13 +402,13 @@ fn nothing_is_written_while_the_completion_queue_lacks_room_for_every_answer() {
         "eight admissions of two requests each were not all written"
     );
 
-    // The answers withheld fall due together at the next turn.
+    // The responses withheld fall due together at the next turn.
     harness.pool.release();
     harness.pool.turn().unwrap();
     let bytes: usize = outstanding
         .iter()
         .map(|(number, _)| {
-            let completion = answer_to(&harness, *number).unwrap();
+            let completion = response_to(&harness, *number).unwrap();
             let mut record = Vec::new();
             completion.encode(storage::runtime::RequestId(*number), &mut record);
             record.len() + 8
@@ -416,13 +416,13 @@ fn nothing_is_written_while_the_completion_queue_lacks_room_for_every_answer() {
         .sum();
     assert!(
         bytes <= RING,
-        "{bytes} bytes of answers in a ring of {RING}"
+        "{bytes} bytes of responses in a ring of {RING}"
     );
 }
 
 /// A completion for an owner the scheduler gave up is dropped: a request cancelled while its
-/// admission's answers were withheld has its owner detached, and its answers reach no worker
-/// (SD §3.5 `answered`).
+/// admission's responses were withheld has its owner detached, and its responses reach no worker
+/// (SD §3.5 `responded`).
 #[test]
 fn a_completion_for_a_forgotten_owner_is_dropped() {
     let mut harness = Deployment::tokens().build();
@@ -451,7 +451,10 @@ fn a_completion_for_a_forgotten_owner_is_dropped() {
             Request::Attach { owner: of, .. } | Request::Allocate { owner: of, .. } => of == owner,
             _ => false,
         });
-    assert!(!mapped, "an answer of the forgotten owner reached a worker");
+    assert!(
+        !mapped,
+        "a response of the forgotten owner reached a worker"
+    );
     let detached = harness
         .taken()
         .into_iter()
@@ -506,8 +509,8 @@ fn each_placed_group_gets_an_owner_and_the_slot_its_attached_gave() {
 }
 
 /// Every completion is matched to its request by its number, whatever the order the buffer pool
-/// writes them in: with every answer held over windows of steps and written in reverse, each
-/// answer reaches the executor with the request it answers, and every request ends.
+/// writes them in: with every response held over windows of steps and written in reverse, each
+/// response reaches the executor with the request it responds, and every request ends.
 #[test]
 fn completions_in_any_order_are_matched_to_their_requests_by_number() {
     let mut harness = Deployment::tokens().build();
@@ -519,7 +522,7 @@ fn completions_in_any_order_are_matched_to_their_requests_by_number() {
 
 /// The completions of requests the buffer pool defers to their stamps (`Commit`, `Release`,
 /// `Detach`) arrive in another order than the requests (BP §9 "Order"): withheld over several
-/// steps, they are written after the answers of requests taken after them; each is matched to
+/// steps, they are written after the responses of requests taken after them; each is matched to
 /// its request by its number, and every request ends.
 #[test]
 fn completions_of_stamped_requests_in_another_order_are_matched_by_number() {
@@ -539,7 +542,7 @@ fn completions_of_stamped_requests_in_another_order_are_matched_by_number() {
 }
 
 /// The buffer pool wrote some completion before that of a request it took earlier; every
-/// completion the executor was passed is the buffer pool's answer to the request passed with
+/// completion the executor was passed is the buffer pool's response to the request passed with
 /// it (the fake's record, checked at every step); each of `ids` generated all its tokens.
 fn reversed_and_ended(harness: &Harness, ids: &[RequestId]) {
     let order: HashMap<u64, usize> = numbered(harness)
@@ -563,10 +566,10 @@ fn reversed_and_ended(harness: &Harness, ids: &[RequestId]) {
     assert_eq!(harness.failure(), None);
 }
 
-/// Every completion that gives entries is passed to the executor with the request it answers,
+/// Every completion that gives entries is passed to the executor with the request it responds,
 /// and before any batch reads the entries: every block a batch's rows read, the cached prefix a
 /// request pinned included, is in the workers' tables under the row's slot when the batch is
-/// formed (SD §3.5 `answered`; BP §9, obligation 1).
+/// formed (SD §3.5 `responded`; BP §9, obligation 1).
 #[test]
 fn every_completion_with_entries_is_mapped_before_a_batch_reads_them() {
     let mut harness = Deployment::tokens().build();
@@ -594,7 +597,7 @@ fn every_completion_with_entries_is_mapped_before_a_batch_reads_them() {
                 for block in 0..=(end as u32 / BLOCK) {
                     assert!(
                         entries.contains_key(&(call.slot, 0, block)),
-                        "batch {} reads block {block} of slot {}, which no answer gave",
+                        "batch {} reads block {block} of slot {}, which no response gave",
                         batch.id.0,
                         call.slot
                     );
@@ -607,7 +610,7 @@ fn every_completion_with_entries_is_mapped_before_a_batch_reads_them() {
     }
     harness.settle(100);
 
-    // Each answer with entries was passed on with its request and number.
+    // Each response with entries was passed on with its request and number.
     let mapped: HashSet<(u64, String)> = harness
         .fake
         .mapped()
@@ -615,14 +618,14 @@ fn every_completion_with_entries_is_mapped_before_a_batch_reads_them() {
         .map(|(_, _, id, request, completion)| (id.0, format!("{request:?} {completion:?}")))
         .collect();
     for (number, request) in numbered(&harness) {
-        let completion = answer_to(&harness, number).unwrap();
+        let completion = response_to(&harness, number).unwrap();
         if matches!(
             completion,
             Completion::Attached { .. } | Completion::Allocated { .. } | Completion::Pinned { .. }
         ) {
             assert!(
                 mapped.contains(&(number, format!("{request:?} {completion:?}"))),
-                "{request:?} was answered {completion:?} and not mapped"
+                "{request:?} was responded to {completion:?} and not mapped"
             );
         }
     }
@@ -682,7 +685,7 @@ fn stamped_requests_carry_the_stamp_of_every_group_holding_their_entries() {
 }
 
 /// An admission whose hit is shallower than `cache` expected gives up, by `Release`, the
-/// read-only entries beyond the hit its answers support, and asks for those positions again
+/// read-only entries beyond the hit its responses support, and asks for those positions again
 /// with an `Allocate` that the buffer pool takes after that `Release` (SD §3.1, §4.4). Here the
 /// recurrent state's checkpoint at the prompt's boundary is gone, so the hit is empty.
 #[test]
@@ -760,32 +763,35 @@ fn a_commit_followed_by_its_requests_detach_still_commits() {
         "the detach is taken after the commit"
     );
     assert_eq!(
-        answer_to(&harness, number),
+        response_to(&harness, number),
         None,
         "the commit waits for its stamp"
     );
 
     harness.fake.resume();
     harness.settle(100);
-    assert_eq!(answer_to(&harness, number), Some(Completion::Committed));
+    assert_eq!(response_to(&harness, number), Some(Completion::Committed));
     // The reader's prompt continues request 1's: its reuse limit reaches the full block.
     let mut reader = token(3, 9, 2);
     reader.prompt_token_ids = prompt(1, 4).into_iter().chain(prompt(3, 5)).collect();
     let reader = harness.submit(reader);
     harness.settle(100);
-    let pinned = harness.answers().into_iter().any(|answer| match answer {
-        (Request::Pin { keys, .. }, Completion::Pinned { blocks, .. }) => {
-            keys.first() == Some(&key) && blocks.len() == 1
-        }
-        _ => false,
-    });
+    let pinned = harness
+        .responses()
+        .into_iter()
+        .any(|response| match response {
+            (Request::Pin { keys, .. }, Completion::Pinned { blocks, .. }) => {
+                keys.first() == Some(&key) && blocks.len() == 1
+            }
+            _ => false,
+        });
     assert!(pinned, "the committed block is found");
     assert_eq!(harness.tokens(reader).len(), 2);
 }
 
-/// Every `Copy` is answered with a `Finish`: the stores the write policy asks for, run by the
+/// Every `Copy` is responded to with a `Finish`: the stores the write policy asks for, run by the
 /// group's workers with its next batch, end with the workers' `Finish { ok: true }` (SD §3.5
-/// `answered`; BP §11).
+/// `responded`; BP §11).
 #[test]
 fn every_copy_ends_with_the_workers_finish() {
     let harness = host_hit();
@@ -796,7 +802,10 @@ fn every_copy_ends_with_the_workers_finish() {
         .filter(|(_, _, completion)| matches!(completion, Completion::Copy { .. }))
         .map(|(_, id, _)| id.0)
         .collect();
-    assert!(!copies.is_empty(), "the stores were answered `Copy`");
+    assert!(
+        !copies.is_empty(),
+        "the stores were responded to with `Copy`"
+    );
     for copy in copies {
         assert!(
             finished(&harness, copy, true),
@@ -813,12 +822,12 @@ fn finished(harness: &Harness, copy: u64, ok: bool) -> bool {
 }
 
 /// The `Copy` of a request cancelled while it was withheld is given up with `Finish { ok: false }`
-/// through the executor, and the request's owner is detached (SD §3.5 `answered`; BP §11
+/// through the executor, and the request's owner is detached (SD §3.5 `responded`; BP §11
 /// "Deadlines").
 #[test]
 fn a_dropped_copy_is_given_up_with_a_finish_that_fails_it() {
     let mut harness = host_hit();
-    // Request 2's `Load` of the block on the host is answered `Copy` after it was cancelled.
+    // Request 2's `Load` of the block on the host is responded to with `Copy` after it was cancelled.
     harness
         .pool
         .withhold(|request, _| matches!(request, Request::Load { .. }));
@@ -830,7 +839,7 @@ fn a_dropped_copy_is_given_up_with_a_finish_that_fails_it() {
 
     let load = load_of(&harness, None).unwrap();
     assert!(matches!(
-        answer_to(&harness, load),
+        response_to(&harness, load),
         Some(Completion::Copy { .. })
     ));
     // The give-up is stamped by the copy's workers first (SD §3.1), so it reaches the buffer
@@ -860,9 +869,9 @@ fn a_refused_key_of_a_restore_starts_the_video_from_noise() {
     let id = harness.submit_video(resumed);
     harness.settle(200);
 
-    let refused = harness.answers().into_iter().any(|answer| {
+    let refused = harness.responses().into_iter().any(|response| {
         matches!(
-            answer,
+            response,
             (
                 Request::Restore { .. },
                 Completion::Refused { cause: Cause::Key }
@@ -896,9 +905,9 @@ fn a_refused_class_of_a_load_is_taken_as_a_miss() {
         .refuse(|request| matches!(request, Request::Load { .. }).then_some(Cause::Class));
     let id = harness.submit(sharing(2, 1, 5, 3));
     harness.settle(100);
-    assert!(harness.answers().into_iter().any(|answer| {
+    assert!(harness.responses().into_iter().any(|response| {
         matches!(
-            answer,
+            response,
             (
                 Request::Load { .. },
                 Completion::Refused {
@@ -962,9 +971,9 @@ fn a_refused_key_of_a_clone_is_taken_as_a_miss() {
         harness.apply(Message::Acknowledge(id, published as u32));
         matches!(harness.terminal(id), Some(Event::Finished { .. }))
     });
-    assert!(harness.answers().into_iter().any(|answer| {
+    assert!(harness.responses().into_iter().any(|response| {
         matches!(
-            answer,
+            response,
             (
                 Request::Clone { .. },
                 Completion::Refused { cause: Cause::Key }
@@ -1010,7 +1019,7 @@ fn any_other_refusal_fails_the_scheduler() {
 }
 
 /// The scheduler gives a copy up at its bound while the workers' own `Finish` of it is on its
-/// way: the buffer pool answers the first `Finish` it takes and refuses the second with the cause
+/// way: the buffer pool responds to the first `Finish` it takes and refuses the second with the cause
 /// `copy`, which the scheduler drops; the copy ends once (SD §3.5 `Refused`; BP §11 "Deadlines").
 #[test]
 fn a_give_up_crossing_the_workers_finish_ends_the_copy_once() {
@@ -1032,7 +1041,7 @@ fn a_give_up_crossing_the_workers_finish_ends_the_copy_once() {
         .into_iter()
         .filter_map(|(number, request)| match request {
             Request::Finish { copy, ok, .. } if copy.0 == load => {
-                Some((ok, answer_to(&harness, number).unwrap()))
+                Some((ok, response_to(&harness, number).unwrap()))
             }
             _ => None,
         })
@@ -1053,7 +1062,7 @@ fn a_give_up_crossing_the_workers_finish_ends_the_copy_once() {
     assert_eq!(harness.failure(), None);
 }
 
-/// A `Store` to the host answered `Full` leaves its blocks where they are: the request ends as
+/// A `Store` to the host responded to with `Full` leaves its blocks where they are: the request ends as
 /// any other, and a later request of the same prompt finds the blocks on the device (SD §3.5
 /// `Full`, §4.4 "The write policy").
 #[test]
@@ -1062,9 +1071,9 @@ fn a_full_to_a_store_leaves_its_blocks_on_the_device() {
     let id = harness.submit(token(1, 13, 2));
     harness.settle(100);
     assert_eq!(harness.tokens(id).len(), 2);
-    let full = harness.answers().into_iter().any(|answer| {
+    let full = harness.responses().into_iter().any(|response| {
         matches!(
-            answer,
+            response,
             (
                 Request::Store {
                     tier: Tier::Host,
@@ -1079,9 +1088,9 @@ fn a_full_to_a_store_leaves_its_blocks_on_the_device() {
     let reader = harness.submit(sharing(2, 1, 13, 2));
     harness.settle(100);
     let pinned = harness
-        .answers()
+        .responses()
         .into_iter()
-        .find_map(|answer| match answer {
+        .find_map(|response| match response {
             (Request::Pin { keys, .. }, Completion::Pinned { blocks, .. }) => {
                 Some((keys.len(), blocks.len()))
             }
@@ -1095,7 +1104,7 @@ fn a_full_to_a_store_leaves_its_blocks_on_the_device() {
     assert_eq!(first_written(&harness, reader), Some(12));
 }
 
-/// A `Load` answered `Full` returns the admission to the waiting queue, detached; it is admitted
+/// A `Load` responded to with `Full` returns the admission to the waiting queue, detached; it is admitted
 /// again once the region has room (SD §3.5 `Full`).
 #[test]
 fn a_full_to_a_load_returns_the_admission_detached() {
@@ -1115,9 +1124,9 @@ fn a_full_to_a_load_returns_the_admission_detached() {
     let id = harness.submit(sharing(2, 1, 5, 3));
     harness.run_until(10, |harness| {
         harness
-            .answers()
+            .responses()
             .into_iter()
-            .any(|answer| matches!(answer, (Request::Load { .. }, Completion::Full { .. })))
+            .any(|response| matches!(response, (Request::Load { .. }, Completion::Full { .. })))
     });
     harness.pool.set_capacity(kv, None);
     harness.fake.resume();
@@ -1135,7 +1144,7 @@ fn a_full_to_a_load_returns_the_admission_detached() {
     assert!(owners.len() >= 4, "request 2 was admitted again");
 }
 
-/// A preempted video request whose `Save` is answered `Full` leaves with no stored step (SD §3.5
+/// A preempted video request whose `Save` is responded to with `Full` leaves with no stored step (SD §3.5
 /// `Full`, §3.8).
 #[test]
 fn a_full_to_a_save_ends_the_video_with_no_stored_step() {
@@ -1165,10 +1174,10 @@ fn a_full_to_a_save_ends_the_video_with_no_stored_step() {
     harness.settle(100);
 
     let full = harness
-        .answers()
+        .responses()
         .into_iter()
-        .any(|answer| matches!(answer, (Request::Save { .. }, Completion::Full { .. })));
-    assert!(full, "{:#?}", harness.answers());
+        .any(|response| matches!(response, (Request::Save { .. }, Completion::Full { .. })));
+    assert!(full, "{:#?}", harness.responses());
     assert!(matches!(
         harness.terminal(id),
         Some(Event::Migratable {
@@ -1179,7 +1188,7 @@ fn a_full_to_a_save_ends_the_video_with_no_stored_step() {
     ));
 }
 
-/// When the answers to an admission show a shallower hit than `cache` expected (another epoch
+/// When the responses to an admission show a shallower hit than `cache` expected (another epoch
 /// evicted a block it held), the admission takes one more round for the positions the hit lost
 /// and computes from the hit (SD §3.5, §4.4; BP §10 "Admission").
 #[test]
@@ -1202,9 +1211,9 @@ fn a_shallower_hit_than_cache_expected_costs_one_more_round() {
     let id = harness.submit(sharing(2, 1, 13, 3));
     harness.settle(100);
     let pinned = harness
-        .answers()
+        .responses()
         .into_iter()
-        .find_map(|answer| match answer {
+        .find_map(|response| match response {
             (Request::Pin { keys, .. }, Completion::Pinned { blocks, .. }) => {
                 Some((keys.len(), blocks.len()))
             }
@@ -1244,9 +1253,9 @@ fn a_copy_given_up_at_its_bound_computes_its_tokens_again() {
     harness.settle(200);
 
     let loaded = harness
-        .answers()
+        .responses()
         .into_iter()
-        .any(|answer| matches!(answer, (_, Completion::Loaded)));
+        .any(|response| matches!(response, (_, Completion::Loaded)));
     assert!(!loaded, "the copy was given up");
     assert_eq!(
         first_written(&harness, id),
@@ -1272,7 +1281,7 @@ fn evictable_beyond_the_schedulers_order_leads_to_one_list() {
 
     let owner = OwnerId(1);
     let key = Key([7; 32]);
-    let answers = harness.elsewhere(&[
+    let responses = harness.elsewhere(&[
         Request::Attach { owner, group: A },
         Request::Allocate {
             owner,
@@ -1294,7 +1303,7 @@ fn evictable_beyond_the_schedulers_order_leads_to_one_list() {
             after: vec![(A, 0)],
         },
     ]);
-    assert!(answers.contains(&Completion::Committed), "{answers:?}");
+    assert!(responses.contains(&Completion::Committed), "{responses:?}");
 
     harness.run(10);
     assert_eq!(lists(&harness), 2, "one more `List`");
@@ -1348,24 +1357,24 @@ fn a_listing_puts_no_block_of_another_layout_s_region_in_the_kv_region_s_order()
         keys: keys.clone(),
         tier: Tier::Host,
     });
-    let answers = harness.elsewhere(&asks);
-    let committed = answers
+    let responses = harness.elsewhere(&asks);
+    let committed = responses
         .iter()
-        .filter(|answer| **answer == Completion::Committed)
+        .filter(|response| **response == Completion::Committed)
         .count();
-    assert_eq!(committed, 16, "{answers:?}");
+    assert_eq!(committed, 16, "{responses:?}");
     // The `Store` is the last request of the other epoch's queue pair, which numbers them from 1.
     let store = storage::runtime::RequestId(asks.len() as u64);
-    let answers = harness.elsewhere(&[Request::Finish {
+    let responses = harness.elsewhere(&[Request::Finish {
         copy: store,
         ok: true,
         after,
     }]);
     assert!(
-        answers
+        responses
             .iter()
-            .any(|answer| matches!(answer, Completion::Stored { .. })),
-        "{answers:?}"
+            .any(|response| matches!(response, Completion::Stored { .. })),
+        "{responses:?}"
     );
 
     let from = harness.taken().len();

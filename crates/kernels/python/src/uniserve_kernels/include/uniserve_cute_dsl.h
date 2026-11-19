@@ -46,7 +46,7 @@ int32_t cute_dsl_refuse(const Call* call, const char* message) {
 // boundary, where nothing may unwind: the process ends and the only message a
 // log holds is the runtime's own (`internal error: entered unreachable code`),
 // which names neither the operator nor the reason. A thrown exception states
-// one, so it goes into the call's error buffer and the entry answers a refusal
+// one, so it goes into the call's error buffer and the entry returns a refusal
 // like every other one it makes.
 template <typename Call, int32_t (*Launch)(const Call*, void*)>
 int32_t cute_dsl_entry(const Call* call, void* stream) {

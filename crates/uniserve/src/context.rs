@@ -5,11 +5,11 @@
 //! latent, an encoder's output. It is a function of the request's record, so the base may drop
 //! it and have the model compute it again.
 //!
-//! A model declares each context by answering two questions, and the base does every memory
-//! operation from the answers: it looks up what other requests already computed, grows the
+//! A model declares each context by two choices, and the base does every memory
+//! operation from them: it looks up what other requests already computed, grows the
 //! context by what the schedule grants, publishes what is final, and reclaims what is dropped.
 //!
-//! | Question | Answer | What the base does with it |
+//! | Question | Choice | What the base does with it |
 //! | --- | --- | --- |
 //! | Does a written position change later? | No: [`Context::append`] | A full page is published and other requests map it |
 //! | | Yes: [`Context::overwrite`] | The context is private; a copy is published at page boundaries |

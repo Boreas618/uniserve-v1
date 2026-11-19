@@ -117,7 +117,7 @@ pub(crate) struct Scheduler {
 }
 
 impl Scheduler {
-    /// Each scheduler of an answer to `Open`, in order.
+    /// Each scheduler of a response to `Open`, in order.
     pub(crate) fn all(opened: &Opened, descriptors: Vec<QueueDescriptors>) -> Vec<Self> {
         opened
             .registers
@@ -162,8 +162,8 @@ impl Scheduler {
     /// Submits `request` and returns its completion, the next to arrive.
     pub(crate) fn ask(&mut self, request: Request) -> Completion {
         let id = self.submit(request);
-        let (answered, completion) = self.next();
-        assert_eq!(answered, id, "{completion:?} answers another request");
+        let (responded, completion) = self.next();
+        assert_eq!(responded, id, "{completion:?} responds to another request");
         completion
     }
 
@@ -232,7 +232,7 @@ pub(crate) fn serve_a_session(server: &Running) {
     let region = opened.regions[UNITS].0;
     let mut schedulers = Scheduler::all(&opened, descriptors);
     let [prefill, decode] = &mut schedulers[..] else {
-        panic!("two schedulers were answered");
+        panic!("two schedulers were responded to");
     };
 
     // An owner on the prefill group, two private blocks, a commit stamped
@@ -400,10 +400,10 @@ fn the_operator_s_list_prints_the_buffer_pool_s_blocks_groups_and_copies() {
         keys: vec![key(7)],
         tier: Tier::Host,
     });
-    let (answered, answer) = prefill.next();
+    let (responded, response) = prefill.next();
     assert!(
-        answered == store && matches!(answer, Completion::Copy { .. }),
-        "{answered:?} answered {answer:?}"
+        responded == store && matches!(response, Completion::Copy { .. }),
+        "{responded:?} responded {response:?}"
     );
 
     // The operator's command prints the listing as JSON for tools.
@@ -736,10 +736,10 @@ pub(crate) fn lend_pages(
     }
 }
 
-/// The units of an import's answer.
+/// The units of an import's response.
 pub(crate) fn imported_units(completion: Completion) -> Vec<u32> {
     let Completion::Imported { runs, .. } = completion else {
-        panic!("the import answered {completion:?}");
+        panic!("the import responded {completion:?}");
     };
     runs.into_iter().map(|(_, first, _)| first).collect()
 }

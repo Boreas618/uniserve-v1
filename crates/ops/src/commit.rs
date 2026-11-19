@@ -44,8 +44,8 @@ use crate::operand::Operand;
 ///
 /// A sampled token is a row of `penalties`, so the operator installs only a token that is one: a
 /// value at or above the vocabulary writes no next input column, no predicate and no
-/// penalty weight, and leaves the slot's token state as it was. A sampler can answer such a value
-/// (an `argmax` over a row with no numeric value answers the row's width), and installing it would
+/// penalty weight, and leaves the slot's token state as it was. A sampler can return such a value
+/// (an `argmax` over a row with no numeric value returns the row's width), and installing it would
 /// hand the next step an id the embedding cannot address and land a count in the next slot's row.
 /// Whether the batch is served is the caller's decision, taken where the tokens are read back.
 #[derive(Clone, ops::Args)]

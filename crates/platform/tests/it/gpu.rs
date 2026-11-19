@@ -1557,7 +1557,7 @@ fn a_communicator_splits_into_a_subgroup_and_a_rank_left_out_gets_none() {
 
 #[test]
 #[ignore = "requires a CUDA device"]
-fn the_sticky_error_probe_answers_from_another_thread() {
+fn the_sticky_error_probe_returns_from_another_thread() {
     let _driver = exclusive_driver();
     let context = PrimaryContext::retain(DEVICE).unwrap();
     // Warm the probe on this thread, where the context is current.

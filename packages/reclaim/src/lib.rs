@@ -1,4 +1,4 @@
-//! Preemption and reclamation, shared blocks included: a schedule whose answer to a shortage
+//! Preemption and reclamation, shared blocks included: a schedule whose output for a shortage
 //! gives up every shared block before any request's private contexts.
 //!
 //! In a shortage, the base takes victims in the order `preempt` returns them until the group has

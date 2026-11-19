@@ -180,7 +180,7 @@ struct Matmul {
 };
 
 /// The key of a matmul: everything about a product that changes cuBLASLt's choice.
-/// The rows are part of it because the heuristic's answer depends on them; a
+/// The rows are part of it because the heuristic's result depends on them; a
 /// deployment asks for a bounded set of (tile, key extent, head width) triples.
 struct MatmulKey {
   int device;

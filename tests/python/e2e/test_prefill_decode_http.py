@@ -15,7 +15,7 @@ on one GPU: a prefill replica generates the first token alone, so the tokens
 after it are the decode replica's, computed over the pages it imported. Each
 case also reads the decode replica's import counters in the observation store
 (``/admin/query``) once a report counts an import for every request it
-answered and states nothing running or waiting: no import failed.
+responded and states nothing running or waiting: no import failed.
 
 The one-host case places both replicas on the module's two GPUs. The two-host
 case places the decode replica on the first GPU of the run's second host
@@ -35,14 +35,14 @@ registers the built-in schedule ``arrival``, which hands nothing off,
 and back to ``disaggregation``, each a generation of the serving engines,
 and the deployment changes epoch by a build option that keeps its layout
 and weights (:func:`uniserve_testing.updates.epoch_change`), its target
-engines started beside the serving ones; every round answers the
+engines started beside the serving ones; every round responds to the
 undivided deployment's tokens and no import fails.
 
 The hybrid case serves Qwen3.6-35B-A3B, whose gated delta layers keep a
 recurrent state beside the attention layers' pages, in the same two replicas:
 the import brings the state's snapshot at the prompt's last block boundary
 with the pages, so the decode replica computes only the prompt's tokens after
-that boundary, fewer than a block, and never the prompt. Its answers are held
+that boundary, fewer than a block, and never the prompt. Its responses are held
 to an undivided deployment's by vLLM's near-tie rule, since the decode
 replica computes those last tokens in a chunk of its own.
 """
@@ -93,8 +93,8 @@ OPTIONS: dict[str, Any] = {
     },
 }
 
-# The decode replica's import counters: the imports answered ``Imported`` and
-# those answered ``Failed``.
+# The decode replica's import counters: the imports responded ``Imported`` and
+# those responded ``Failed``.
 IMPORTS = "uniserve_request_imports_total"
 FAILED_IMPORTS = "uniserve_request_import_failures_total"
 
@@ -103,7 +103,7 @@ FAILED_IMPORTS = "uniserve_request_import_failures_total"
 Decoded = list[list[tuple[str, set[str]]]]
 
 # How long the scheduler's report may take to count the imports of the
-# requests a case answered, in seconds: thirty report periods
+# requests a case responded, in seconds: thirty report periods
 # (``worker_config.report_period``, a second).
 REPORTED_S = 30
 
@@ -176,12 +176,12 @@ def _decoded(base_url: str) -> Decoded:
 
 
 def _failed_imports(server: Server, requests: int) -> float:
-    """The imports the decode replica answered as failed, once a report counts
-    at least `requests` imports, as many as the requests the case answered,
+    """The imports the decode replica responded as failed, once a report counts
+    at least `requests` imports, as many as the requests the case responded,
     and states nothing running or waiting.
 
     A failed import leaves its request to compute its prompt on the decode
-    replica, so its failure is counted before its answer arrives. The
+    replica, so its failure is counted before its response arrives. The
     scheduler reports its statistics once a report period, and no event
     announces a report, so the case reads the observation store until one
     states the imports.
@@ -270,7 +270,7 @@ def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
     schedule changes from ``disaggregation`` to the built-in one and back,
     each a generation of the serving engines, and the deployment changes
     epoch by its media pool's depth, which keeps the layout: every request
-    answers the undivided deployment's tokens, whether it was transferred or
+    responds to the undivided deployment's tokens, whether it was transferred or
     computed where it arrived, and no import fails.
     """  # noqa: D205
     # The epoch change's target engines start beside the serving ones on the
@@ -282,12 +282,12 @@ def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
         calibration=deployments.calibration(),
         **_schedule(repository),
     ) as server:
-        answered: list[Decoded] = []
+        responded: list[Decoded] = []
         done = threading.Event()
 
         def ask() -> None:
             while not done.is_set():
-                answered.append(_decoded(server.base_url))
+                responded.append(_decoded(server.base_url))
 
         asking = threading.Thread(target=ask)
         asking.start()
@@ -304,8 +304,8 @@ def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
             asking.join()
         failed = admin.counter(server, FAILED_IMPORTS)
 
-    assert answered, "no round of the prompts was answered"
-    for decoded in answered:
+    assert responded, "no round of the prompts was responded to"
+    for decoded in responded:
         assert decoded == reference
     assert failed == 0
 

@@ -41,7 +41,7 @@ const PERIOD: u32 = 0;
 const TUNE: u32 = 1;
 
 /// A submitter's options on their way to the node's apply: the configuration it read and the
-/// one it returned, and where the node answers with the revision it converged to or why it did
+/// one it returned, and where the node responds with the revision it converged to or why it did
 /// not.
 pub(crate) struct Output {
     /// The submitter's name, which the revision records: a controller's, or `dynamo` for the
@@ -52,7 +52,7 @@ pub(crate) struct Output {
     pub(crate) done: oneshot::Sender<Result<u64, String>>,
 }
 
-/// The base's answer to a controller's calls: the deployment's time series, read from the
+/// The base's response to a controller's calls: the deployment's time series, read from the
 /// observation store.
 pub(crate) struct Host {
     stats: Stats,
@@ -432,7 +432,7 @@ async fn run(
             }
         };
 
-        let (done, answer) = oneshot::channel();
+        let (done, response) = oneshot::channel();
         let sent = outputs.send(Output {
             submitter: name.clone(),
             input: config,
@@ -443,11 +443,11 @@ async fn run(
             return;
         }
         // The next call waits for this update to end, so it reads what the update did.
-        let answered = tokio::select! {
+        let responded = tokio::select! {
             () = cancel.cancelled() => return,
-            answered = answer => answered,
+            responded = response => responded,
         };
-        match answered {
+        match responded {
             Ok(Ok(revision)) => info!(
                 controller = name,
                 revision, "the controller's update converged"

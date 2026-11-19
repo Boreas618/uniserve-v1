@@ -3,7 +3,7 @@
 //! The start runs on a thread of its own ([`super::Start`]) and waits where it asks for room in
 //! its GPUs' quotas (`crate::memory::room`); the control thread owns the process interface, so an
 //! ask reaches it as [`Input::RoomWanted`], which it sends to the daemon as `RoomWanted` and
-//! answers when the daemon's `Room` names it ([`super::MainProcess::want_room`]).
+//! responds when the daemon's `Room` names it ([`super::MainProcess::want_room`]).
 
 use crossbeam_channel::Sender;
 
@@ -23,17 +23,17 @@ impl Relay {
 }
 
 impl RoomAsk for Relay {
-    /// Hands the ask to the control thread and waits for the daemon's answer.
+    /// Hands the ask to the control thread and waits for the daemon's response.
     fn ask(&self, devices: &[DeviceRoom]) -> Result<(), String> {
         if devices.is_empty() {
             return Ok(());
         }
-        let (answer, answered) = crossbeam_channel::bounded(1);
+        let (response, responded) = crossbeam_channel::bounded(1);
         self.inbox
-            .send(Input::RoomWanted(devices.to_vec(), answer))
+            .send(Input::RoomWanted(devices.to_vec(), response))
             .map_err(|_| "the control thread ended before the ask for room".to_owned())?;
-        answered.recv().map_err(|_| {
-            "the control thread ended before the daemon answered the ask for room".to_owned()
+        responded.recv().map_err(|_| {
+            "the control thread ended before the daemon responded to the ask for room".to_owned()
         })?
     }
 }
@@ -86,8 +86,8 @@ mod tests {
     }
 
     /// A start's ask reaches the daemon as `RoomWanted`, numbered, and waits until the daemon's
-    /// `Room` of its number answers it: made, or refused with the reason the start then fails
-    /// with. An answer that names no ask is dropped.
+    /// `Room` of its number responds to it: made, or refused with the reason the start then fails
+    /// with. A response that names no ask is dropped.
     #[test]
     fn an_ask_waits_for_the_daemons_room_of_its_number() {
         let (mut main, _requests, mut daemon) = main_process(proto::ENGINE_INTERFACE.newest());
@@ -113,7 +113,7 @@ mod tests {
                 (2, vec![(GPU.to_vec(), 1 << 30)])
             ]
         );
-        assert!(made.try_recv().is_err(), "the start waits for the answer");
+        assert!(made.try_recv().is_err(), "the start waits for the response");
 
         main.room_made(Room {
             id: 9,

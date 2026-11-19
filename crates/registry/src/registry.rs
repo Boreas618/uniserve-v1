@@ -19,7 +19,7 @@ pub type Builtin = fn();
 ///
 /// A lookup takes the registration at the most specific path of either table; at one path the
 /// deployment's covers the built-in one, as a later registration covers an earlier one. Built-in
-/// implementations run natively with `host` answering their calls to the base; the module's run
+/// implementations run natively with `host` responding to their calls to the base; the module's run
 /// in its instance under its fuel ([`Instance`]).
 pub struct Registry<H: Host> {
     builtins: Table<Native>,
@@ -29,7 +29,7 @@ pub struct Registry<H: Host> {
 }
 
 impl<H: Host> Registry<H> {
-    /// The registry of `builtins` and of `module`, each side answered by its own host made by
+    /// The registry of `builtins` and of `module`, each side served by its own host made by
     /// `host`.
     ///
     /// # Errors
@@ -127,7 +127,7 @@ impl<H: Host> Registry<H> {
                 let message = native::enter(&mut self.host, || {
                     (entry.dispatch)(entry.entry, method, input)
                 });
-                crate::instance::answer(&message)
+                crate::instance::respond(&message)
             }
             (_, Some(_)) => match self.module.as_mut() {
                 Some(module) => module.invoke(interface, key, method, input),
@@ -159,7 +159,9 @@ impl<H: Host> Registry<H> {
         let output = self.invoke(interface, key, method, &input)?;
 
         abi::decode(&output).map_err(|error| {
-            Error::Call(format!("{interface}::{method} at `{key}` answered {error}"))
+            Error::Call(format!(
+                "{interface}::{method} at `{key}` responded {error}"
+            ))
         })
     }
 }

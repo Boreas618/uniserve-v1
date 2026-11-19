@@ -155,7 +155,7 @@ pub(crate) fn page_shape(layout: &CacheLayout, group: usize) -> Result<PageShape
 /// The digests the buffer pool's class of `group` states for a cache of `layout` split over
 /// `ranks` tensor ranks (`storage::runtime::Class::{tensors, encoding}`): the logical content of
 /// its pages ([`content_digest`]), and its byte layout on every rank ([`layout_digest`]) with the
-/// number of ranks a block's units are split over. A host copy of another layout is answered with
+/// number of ranks a block's units are split over. A host copy of another layout is responded to with
 /// both encodings and is not converted, so it counts as a miss.
 ///
 /// # Errors

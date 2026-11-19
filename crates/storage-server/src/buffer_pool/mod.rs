@@ -73,7 +73,7 @@ pub type ClientId = u32;
 /// A queue pair: its session and its scheduler's index in the session.
 pub type QueueId = (ClientId, u16);
 
-/// What a handler answers: a completion now, none until deferred work or a
+/// What a handler responds: a completion now, none until deferred work or a
 /// task produces it, or the cause of a refusal (R1).
 type Taken = Result<Option<Completion>, Cause>;
 
@@ -608,12 +608,12 @@ pub struct BufferPool {
     groups: HashMap<(ClientId, GroupId), Group>,
     /// By the request that started each.
     copies: HashMap<(QueueId, RequestId), Vec<Copy>>,
-    /// The tasks whose request is not answered yet, with the keys done so far;
+    /// The tasks whose request is not responded to yet, with the keys done so far;
     /// for a crossing, from when it is taken, the keys taking its runs
     /// evicted, which its `Replicated` names.
-    answers: HashMap<(QueueId, RequestId), Vec<Key>>,
-    /// The host copies each prefetch whose request is not answered yet
-    /// evicted for its blocks, which its answer lists. Empty while no task is
+    responses: HashMap<(QueueId, RequestId), Vec<Key>>,
+    /// The host copies each prefetch whose request is not responded to yet
+    /// evicted for its blocks, which its response lists. Empty while no task is
     /// in flight, as when an image of the pool is taken (`image`).
     evictions: HashMap<(QueueId, RequestId), Vec<Key>>,
     /// The epoch of each session.
@@ -680,7 +680,7 @@ impl BufferPool {
             owners: HashMap::new(),
             groups: HashMap::new(),
             copies: HashMap::new(),
-            answers: HashMap::new(),
+            responses: HashMap::new(),
             evictions: HashMap::new(),
             sessions: HashMap::new(),
             trial: HashMap::new(),
@@ -980,7 +980,7 @@ impl BufferPool {
         parts.unwrap_or(Memories::NONE)
     }
 
-    /// The host parts `written` as a copy's answer names them (`Completion::Copy::parts`): a
+    /// The host parts `written` as a copy's response names them (`Completion::Copy::parts`): a
     /// bit for each host part the group copies the class with, in the order of their hosts'
     /// names and then their part indices, set where `written` holds it.
     fn stated_parts(&self, client: ClientId, group: GroupId, class: u8, written: Memories) -> u64 {

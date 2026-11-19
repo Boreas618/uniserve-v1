@@ -3,8 +3,8 @@
 //! deployment's admin socket (`/admin/policy`, `/admin/query`).
 //!
 //! The evaluator starts each server a profile names and waits for its address to
-//! answer `ready_path`, or for the readiness record a `ready_fd` server writes;
-//! the stand-ins answer on the address and the socket, and the profile's command
+//! response `ready_path`, or for the readiness record a `ready_fd` server writes;
+//! the stand-ins response on the address and the socket, and the profile's command
 //! is a process that only reports its record and stays alive until the evaluator
 //! stops it.
 
@@ -23,10 +23,10 @@ use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
 
-/// The stand-in's answer to one streamed chat completion: one token of content
+/// The stand-in's response to one streamed chat completion: one token of content
 /// per event, as many as the request's `max_completion_tokens`, then the usage the request
 /// asked for with `stream_options.include_usage`, then `[DONE]`. A request that
-/// offers `tools` is answered with a call of its first function alone, its
+/// offers `tools` is responded to with a call of its first function alone, its
 /// arguments in two deltas, ending at `tool_calls`.
 async fn chat(axum::Json(request): axum::Json<Value>) -> Response {
     if let Some(name) = request["tools"][0]["function"]["name"].as_str() {
@@ -96,7 +96,7 @@ fn serve() -> SocketAddr {
     address
 }
 
-/// What the admin stand-in answers: how many counter totals were read, and the
+/// What the admin stand-in responses: how many counter totals were read, and the
 /// file the stand-in executable records an applied package in.
 #[derive(Default)]
 struct Admin {
@@ -425,7 +425,7 @@ command = ["true"]
 
 /// A shifting timeline load sends, in each interval of its mixes, only the
 /// rows of the mix in force, records the intervals, and sends a row's `tools`,
-/// recording the function call a stream answers with as a complete response.
+/// recording the function call a stream responds with as a complete response.
 #[test]
 fn a_shifting_load_sends_each_mixs_rows_in_its_interval() {
     let directory = tempfile::tempdir().expect("a scratch directory");

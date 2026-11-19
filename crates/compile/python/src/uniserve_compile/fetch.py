@@ -77,7 +77,7 @@ import urllib3
 
 #: How a file is asked for: a reset connection or a server error is asked for
 #: again, with a growing pause, and a refusal of the file (another 4xx) is the
-#: repository's answer, which asking again repeats.
+#: repository's response, which asking again repeats.
 RETRIES = urllib3.Retry(
     total=5, backoff_factor=1, status_forcelist=(500, 502, 503, 504)
 )

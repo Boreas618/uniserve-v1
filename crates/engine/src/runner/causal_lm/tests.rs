@@ -1969,7 +1969,7 @@ fn a_call_s_tokens_carry_their_rows_scores_and_its_slot_s_positions() {
 
     let output = completion(&batch, &bucket, 64, 2, &greedy_outputs([11, 22])).unwrap();
 
-    // The outputs answer the batch's requests in its order.
+    // The outputs respond to the batch's requests in its order.
     let mut first = performed(vec![11], 5, 41, 5);
     // The token itself, then its row's candidates, the largest first.
     first.token_logprobs = vec![vec![
@@ -2058,11 +2058,11 @@ fn a_row_that_could_not_be_sampled_fails_its_call_alone() {
     assert!(output[0].tokens.is_empty() && output[0].token_logprobs.is_empty());
     assert_eq!(output[1].status, CallStatus::Ok);
     assert_eq!(output[1].tokens, [22]);
-    let answered = BatchOutput {
+    let responded = BatchOutput {
         calls: output,
         ..BatchOutput::default()
     };
-    answered.check(&batch).unwrap();
+    responded.check(&batch).unwrap();
 
     // A drawn row whose candidates formed no distribution states it by its flag.
     let batch = decode(&[3, 1], &[0.7, 0.7]);

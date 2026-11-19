@@ -85,7 +85,7 @@ pub(crate) struct Kv {
     /// keys of one `Victims` or `Evict`.
     record: usize,
 
-    /// Per region, its units, from the answer to `Open` and from `Resized`.
+    /// Per region, its units, from the response to `Open` and from `Resized`.
     capacity: Vec<u32>,
     /// Per region, the units the engine last resized it to, which bound what it holds from then
     /// on (`resize.rs`): while a shrink has stopped short of them, the scheduler installs the
@@ -95,20 +95,20 @@ pub(crate) struct Kv {
     /// resized the region and from a drain on.
     bounds: Vec<Option<u32>>,
     /// Per region, the units an allocation of the scheduler can take: the buffer pool's word,
-    /// less the units of the requests the scheduler has not seen answered, and with the units of
+    /// less the units of the requests the scheduler has not seen responded, and with the units of
     /// `order` beyond the head it installed while its view of the region agrees with the buffer
     /// pool's ([`Kv::read_capacity`]).
     available: Vec<u32>,
     /// Per region, whether its view is stale: a request the scheduler asked within the region's
-    /// `available` was answered `Full`, so `order` holds blocks the buffer pool cannot evict for
-    /// this queue pair (blocks another queue pair evicted or pins, which no answer to this one
+    /// `available` was responded to with `Full`, so `order` holds blocks the buffer pool cannot evict for
+    /// this queue pair (blocks another queue pair evicted or pins, which no response to this one
     /// names). From then on, for the rest of the session, `available` is the buffer pool's word
     /// alone and the whole order is installed, as far as a record holds it, so the word counts
     /// every block of `order` the buffer pool can evict for it and none it cannot (SD §4.5 "A
-    /// stale view"). No answer shows such a block gone: an `Allocated` the free units served
+    /// stale view"). No response shows such a block gone: an `Allocated` the free units served
     /// says nothing of them.
     stale: Vec<bool>,
-    /// Per region, the `Full` answers read in the step: what the step's trace states of the
+    /// Per region, the `Full` responds read in the step: what the step's trace states of the
     /// stale view ([`Kv::observed`]).
     fulls: Vec<u32>,
     /// Per region, the units of retired blocks the buffer pool reclaims once the batches that may
@@ -129,23 +129,23 @@ pub(crate) struct Kv {
     /// Per region, the numbers of the keys of the last `Victims` the scheduler submitted there:
     /// the head of `order` it installed.
     installed: Vec<Vec<u64>>,
-    /// Per region, the numbers of the keys of the last `Victims` the buffer pool answered there:
-    /// the head the buffer pool holds while a later `Victims` is unanswered.
-    answered: Vec<Vec<u64>>,
-    /// The blocks a request gave up before the buffer pool answered their `Commit`, by
+    /// Per region, the numbers of the keys of the last `Victims` the buffer pool responded there:
+    /// the head the buffer pool holds while a later `Victims` is without a response.
+    responded: Vec<Vec<u64>>,
+    /// The blocks a request gave up before the buffer pool responded to their `Commit`, by
     /// [`Cached::id`] of the key: the last use each enters the eviction order with once its
     /// `Committed` is read, as `unpin` ranked it among its request's blocks then. An entry leaves
-    /// when its `Commit` is answered.
+    /// when its `Commit` is responded to.
     given_up: HashMap<u64, u64>,
-    /// The `Commit`s the scheduler submitted whose answers it has not read, by [`Cached::id`] of
+    /// The `Commit`s the scheduler submitted whose responses it has not read, by [`Cached::id`] of
     /// their keys, with how many of them name each.
     committing: HashMap<u64, u32>,
-    /// Per region, the `Store`s to the host into it that stored a block (answered `Stored` after
+    /// Per region, the `Store`s to the host into it that stored a block (responded to with `Stored` after
     /// their copy ran): a block whose own `Store` stored nothing waits for this count, among
     /// others, to move before it is offered to the host again (`Cached::refused`).
     stores: Vec<u64>,
     /// The blocks, by [`Cached::id`], whose last `Store` to the host stored nothing: each step's
-    /// `offload` offers each again once something that could change that answer has happened. A
+    /// `offload` offers each again once something that could change that response has happened. A
     /// block leaves when it is offered again, has a host copy, or has no device copy.
     unstored: HashSet<u64>,
     /// The device pages that became ones no request holds and no host copy backs, in the order
@@ -157,10 +157,10 @@ pub(crate) struct Kv {
     offering: HashSet<u64>,
     /// Whether a `Listing` is being applied, whose pages are not offered.
     listing: bool,
-    /// The `List`s submitted, and those answered, which the buffer pool answers in the order it
+    /// The `List`s submitted, and those responded to, which the buffer pool responds to in the order it
     /// takes them: a resumed request waits for one asked after it arrived.
     lists_asked: u64,
-    lists_answered: u64,
+    lists_responded: u64,
 
     /// Per cache group, in class order, the seed the key chains of its blocks are rooted at; a
     /// request's `CachePolicy::state_seeds` override it. Empty until stated, which roots every
@@ -180,7 +180,7 @@ pub(crate) struct Kv {
 
 impl Kv {
     /// The KV decisions of the scheduler whose session the engine opened with `layout`, which
-    /// `opened` answered, over its `groups` and its queue pair's capacity words at `registers`,
+    /// `opened` responded, over its `groups` and its queue pair's capacity words at `registers`,
     /// whose records hold at most `record` bytes; `rank` is the scheduler's data-parallel rank,
     /// which its KV events state until numbered. It knows no cached block yet.
     ///
@@ -250,7 +250,7 @@ impl Kv {
             order: vec![BTreeSet::new(); count],
             ordered: vec![0; count],
             installed: vec![Vec::new(); count],
-            answered: vec![Vec::new(); count],
+            responded: vec![Vec::new(); count],
             given_up: HashMap::new(),
             committing: HashMap::new(),
             stores: vec![0; count],
@@ -259,7 +259,7 @@ impl Kv {
             offering: HashSet::new(),
             listing: false,
             lists_asked: 0,
-            lists_answered: 0,
+            lists_responded: 0,
             seeds,
             encoder_identity,
             latent_seed,
@@ -268,7 +268,7 @@ impl Kv {
     }
 
     /// Records a request the scheduler submits to the buffer pool, before it is written: a
-    /// `Commit` is unanswered until its answer is learned, and a `List` is asked.
+    /// `Commit` is without a response until its response is learned, and a `List` is asked.
     pub(crate) fn submitted(&mut self, request: &runtime::Request) {
         match request {
             runtime::Request::List => self.lists_asked += 1,
@@ -390,7 +390,7 @@ impl Kv {
         u32::try_from(units).ok()
     }
 
-    /// The fields of the largest `Copy` answering a `Store` to the host of `keys` from `group`
+    /// The fields of the largest `Copy` responding to a `Store` to the host of `keys` from `group`
     /// (BP §11): per key, the runs of its device block in the group, one host run, and an
     /// evicted key per unit of its host copy, through `copy` (the record's fields of a copy of
     /// that many keys, source runs, destination runs and evicted keys). `None` when a key's
@@ -482,7 +482,7 @@ impl Kv {
     /// the buffer pool may evict once a later `Victims` names them, lowered by the units of the
     /// installed head that `order` no longer holds ([`Kv::left_head`]), and lowered by the units
     /// past the region's bound (its shrink's to take, so no allocation holds units past the bound)
-    /// and by `asked`, per region the units the scheduler's requests not yet answered take, which
+    /// and by `asked`, per region the units the scheduler's requests not yet responded to take, which
     /// the buffer pool's word may not show yet.
     pub(crate) fn read_capacity(&mut self, asked: &[(usize, u32)]) {
         for at in 0..self.used.len() {
@@ -527,11 +527,11 @@ impl Kv {
         })
     }
 
-    /// What an answer shows of the scheduler's view of a region (SD §4.5 "A stale view"): a
+    /// What a response shows of the scheduler's view of a region (SD §4.5 "A stale view"): a
     /// `Full` to an `Allocate`, a `Load` or a `Clone`, which the scheduler asks only within the
     /// region's `available`, shows that the view counted units the buffer pool cannot give this
     /// queue pair, and the region's view is stale for the rest of the session. Every other
-    /// answer shows nothing of it.
+    /// response shows nothing of it.
     pub(crate) fn judge_view(&mut self, (request, completion): (&runtime::Request, &Completion)) {
         use runtime::Request as R;
 
@@ -555,8 +555,8 @@ impl Kv {
     /// The step's view of each region it has capacity words of, as its trace states it
     /// (`schedule::STEPS`): `index:available/word/stale/fulls` per region, where `available` is
     /// what the step's allocations could take, `word` the buffer pool's `available` word as
-    /// read, `stale` 1 while the view is stale and `fulls` the `Full` answers read in the step.
-    /// Resets the count of `Full` answers for the next step.
+    /// read, `stale` 1 while the view is stale and `fulls` the `Full` responds read in the step.
+    /// Resets the count of `Full` responds for the next step.
     pub(crate) fn observed(&mut self) -> String {
         let regions: Vec<String> = self
             .used
@@ -576,22 +576,22 @@ impl Kv {
     }
 
     /// The units of the head installed in region `region` (an index) that `order` no longer
-    /// holds: blocks a request of this scheduler pinned since, or that left `cache` (an answer
+    /// holds: blocks a request of this scheduler pinned since, or that left `cache` (a response
     /// named them evicted, a `Listing` did not state them). The buffer pool's word counts those
     /// it can still evict, such as a block another queue pair cached again under an evicted key,
     /// and a `Victims` written ahead of the step's requests takes them out of the head. The head
     /// the buffer pool holds is the last `Victims` it took: the one last submitted, or, while that
-    /// one is unanswered, the last answered; both are counted. A block that left `cache` is
+    /// one is without a response, the last responded; both are counted. A block that left `cache` is
     /// counted as one unit.
     pub(crate) fn left_head(&self, region: usize) -> u32 {
-        let (Some(order), Some(installed), Some(answered)) = (
+        let (Some(order), Some(installed), Some(responded)) = (
             self.order.get(region),
             self.installed.get(region),
-            self.answered.get(region),
+            self.responded.get(region),
         ) else {
             return 0;
         };
-        let heads: HashSet<u64> = installed.iter().chain(answered).copied().collect();
+        let heads: HashSet<u64> = installed.iter().chain(responded).copied().collect();
         heads
             .into_iter()
             .map(|id| match self.cache.get(&id) {
@@ -602,13 +602,13 @@ impl Kv {
             .fold(0, u32::saturating_add)
     }
 
-    /// The buffer pool answered a `Victims` of region `number` naming `keys`: the head it holds
+    /// The buffer pool responded to a `Victims` of region `number` naming `keys`: the head it holds
     /// until it takes a later one.
-    pub(crate) fn victims_answered(&mut self, number: u8, keys: &[Key]) {
+    pub(crate) fn victims_responded(&mut self, number: u8, keys: &[Key]) {
         if let Some(region) = self.region_index(number)
-            && let Some(answered) = self.answered.get_mut(region)
+            && let Some(responded) = self.responded.get_mut(region)
         {
-            *answered = keys.iter().map(Cached::id).collect();
+            *responded = keys.iter().map(Cached::id).collect();
         }
     }
 

@@ -19,7 +19,7 @@
 //! writes the step's requests into the submission queue. The loop's one blocking call is the
 //! wait taken only after a step that formed no batch, until the next message, the next
 //! starvation or drain deadline, the next statistics second, or, while the buffer pool owes
-//! answers, requests wait for room or a request waits for units, the buffer pool's ring of the
+//! responds, requests wait for room or a request waits for units, the buffer pool's ring of the
 //! queue pair's doorbell (`storage::queue`), which it rings only while the scheduler sleeps.
 //!
 //! - `submit` takes a request for the buffer pool. A request the workers first apply to their
@@ -106,7 +106,7 @@ pub enum Error {
     Schedule(Fault),
     /// The executor failed a batch or its group.
     Executor(String),
-    /// The buffer pool or the queue pair broke the interface, or answered a request the
+    /// The buffer pool or the queue pair broke the interface, or responded to a request the
     /// scheduler chose from its own counts with a refusal.
     Storage(String),
     /// A request or an operation the scheduler refuses as stated.
@@ -192,7 +192,7 @@ pub enum Message {
     /// region to `units` as `Resize` does; the reply is sent once a `Resized` states that the
     /// region holds no more than `units`, which it reaches as the requests holding units past
     /// the bound let them go (`resize.rs`), with the units it holds then. A drain that ends the
-    /// bound first is answered with the units the region holds at that moment.
+    /// bound first is responded to with the units the region holds at that moment.
     Bound(u8, u32, Sender<u32>),
     /// Before a region (by number) gives back its units past `units`, as a generation update's
     /// room does, store to the host tier the cached blocks the shrink to `units` evicts that have
@@ -225,7 +225,7 @@ pub enum Output {
     /// A region, by its number, and its units after a shrink of a drain.
     Shrunk(u8, u32),
     /// A request imports what a prefill replica lent: how its full pages arrive is the KV
-    /// program's to choose, through the engine's Storage Server, and the engine answers with
+    /// program's to choose, through the engine's Storage Server, and the engine responds with
     /// [`Message::Path`].
     Handoff(RequestId, scheduling::kv::Handoff),
     /// The scheduler stopped.
@@ -364,10 +364,10 @@ pub struct Scheduler {
     /// stamp it, and the requests that must follow it into the submission queue.
     stamping: HashMap<u64, (runtime::Request, u8, Vec<runtime::Request>)>,
     /// Every request written into the submission queue whose completion has not been read, by its
-    /// number, with the owner it acts for and the bytes of the completion queue its answer may
-    /// take, bounded when it was written (`answer_bytes`): what bounds an answer (its owner's
-    /// attachment, the keys `cache` holds) may be gone before the answer is read. A request
-    /// answered `Copy` stays, owing what it owed, until the answer to its `Finish`.
+    /// number, with the owner it acts for and the bytes of the completion queue its response may
+    /// take, bounded when it was written (`response_bytes`): what bounds a response (its owner's
+    /// attachment, the keys `cache` holds) may be gone before the response is read. A request
+    /// responded to with `Copy` stays, owing what it owed, until the response to its `Finish`.
     outstanding: HashMap<u64, (Option<OwnerId>, runtime::Request, usize)>,
     /// The counter every number of this queue pair is drawn from: the number `post` writes a
     /// request under, and the number a request waits for its stamps under. Starts at 1, since
@@ -388,7 +388,7 @@ pub struct Scheduler {
     /// per request, the region (by index) and the units its `available` must show before the
     /// request asks again (SD §3.6). A request listed here takes no further victims.
     short: HashMap<RequestId, (usize, u32)>,
-    /// The copies the groups' workers hold, by the number of the request answered `Copy` (a
+    /// The copies the groups' workers hold, by the number of the request responded to with `Copy` (a
     /// `Load`, a `Clone`, a `Store` to the host, a `Save` or a `Restore`): the group whose
     /// workers run it, and the moment the scheduler gives it up (SD §4.4 "The bound of a
     /// copy"). A copy enters when its `Copy` is passed to the executor and leaves when the
@@ -398,15 +398,15 @@ pub struct Scheduler {
     /// Completions that give entries, read before the `Attached` that states the slot row they
     /// are written under: by the owner of the attachment whose slot they wait for, each with the
     /// group it is passed to and the number, request and completion `Executor::map` takes. The
-    /// buffer pool may answer an admission's requests in any order, and a worker writes a
+    /// buffer pool may respond to an admission's requests in any order, and a worker writes a
     /// completion's entries under the slot it is passed (SD §2.1 `Executor`, §3.1). They are
     /// passed on when that `Attached` is read, and dropped with the owners they concern.
     unmapped: HashMap<OwnerId, Vec<(GroupId, runtime::RequestId, runtime::Request, Completion)>>,
-    /// Per region, whether a request whose end gives units back was answered since the region's
+    /// Per region, whether a request whose end gives units back was responded to since the region's
     /// last `Resize` was submitted ([`Scheduler::gives_back`]). The buffer pool writes a
     /// completion before the capacity words its request changed, so the words read with such an
-    /// answer may not show its units yet; a drain that gives memory back owes such a region one
-    /// more `Resize`, whose answer is read with words that do (SD §3.8).
+    /// response may not show its units yet; a drain that gives memory back owes such a region one
+    /// more `Resize`, whose response is read with words that do (SD §3.8).
     released: Vec<bool>,
 
     /// The schedule every step calls (`package`).
@@ -444,18 +444,18 @@ pub struct Scheduler {
     /// The region, by number, of each `Resize` outstanding that is not a drain's, in the order
     /// submitted, with the reply owed at its `Resized` with the units the region reached: the
     /// engine's, or none for the scheduler's own shrink toward the region's bound. The buffer
-    /// pool answers the `Resize`s of one queue pair in the order it takes them.
+    /// pool responds to the `Resize`s of one queue pair in the order it takes them.
     resizing: Vec<(u8, Option<Sender<u32>>)>,
-    /// The replies owed to `Message::Bound`, each with its region by number: answered once a
+    /// The replies owed to `Message::Bound`, each with its region by number: responded once a
     /// `Resized` states that the region holds no more than its bound, or when a drain ends the
     /// bound.
     bounded: Vec<(u8, Sender<u32>)>,
     /// The replies owed to `Message::Demote` whose `Tail` is outstanding, each with its region
-    /// by number, in the order submitted: the buffer pool answers the requests of one queue pair
+    /// by number, in the order submitted: the buffer pool responds to the requests of one queue pair
     /// in the order it takes them.
     tails: Vec<(u8, Sender<u32>)>,
     /// The replies owed to `Message::Demote`: the keys of the host stores each demotion issued
-    /// and the blocks it demoted, answered once no store of those keys is held or outstanding.
+    /// and the blocks it demoted, responded once no store of those keys is held or outstanding.
     demoting: Vec<(std::collections::HashSet<storage::Key>, u32, Sender<u32>)>,
     next_batch: u64,
     step: u64,
@@ -465,7 +465,7 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    /// A scheduler of the session the engine opened with `layout` and that `opened` answered:
+    /// A scheduler of the session the engine opened with `layout` and that `opened` responded:
     /// the `scheduler`-th of `layout.schedulers`, which is its data-parallel rank, on its end of
     /// its queue pair. `groups` are its worker groups' configurations and the capacities their
     /// workers stated, in the order `layout.schedulers` lists its groups. `limits` are the
@@ -483,7 +483,7 @@ impl Scheduler {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] when the layout and its answer do not state this scheduler: no such
+    /// [`Error::Storage`] when the layout and its response do not state this scheduler: no such
     /// scheduler, other groups than `groups`, or regions and registers that do not match.
     /// [`Error::InvalidRequest`] for a deployment the startup checks refuse ([`resolved`]).
     /// [`Error::Policy`] when the policy does not instantiate, or declares limits outside the
@@ -525,7 +525,7 @@ impl Scheduler {
         }
         if opened.regions.len() != layout.regions.len() {
             return Err(Error::Storage(format!(
-                "the session states {} regions and its answer {}",
+                "the session states {} regions and its response {}",
                 layout.regions.len(),
                 opened.regions.len()
             )));
@@ -1043,7 +1043,7 @@ impl Scheduler {
     ///    completion queue have room;
     /// 4. a drain's deadline ends what it ends, a region past its bound is asked to shrink again
     ///    once something there may leave ([`Scheduler::shrink_to_bounds`]), `Pause` and `Drain`
-    ///    are answered once due ([`Scheduler::reply_at_boundary`]), and the statistics leave once
+    ///    are responded to once due ([`Scheduler::reply_at_boundary`]), and the statistics leave once
     ///    a second has passed.
     ///
     /// True when it formed a batch. A stopped scheduler takes no step.
@@ -1058,7 +1058,7 @@ impl Scheduler {
         let tuning = self.tuning.load_full();
         self.budget = Budget::of(&tuning, &self.ceilings, &self.config);
         self.retune(&tuning);
-        self.answer_demotions();
+        self.respond_to_demotions();
 
         // What the buffer pool published before this look at the pair: anything it publishes
         // later keeps the loop from sleeping after the step (`run`).
@@ -1076,7 +1076,7 @@ impl Scheduler {
                     return false;
                 }
             };
-            self.answered(id, owner, request, completion);
+            self.responded(id, owner, request, completion);
             if self.stopped {
                 return false;
             }
@@ -1106,8 +1106,8 @@ impl Scheduler {
                 self.close_pick(start);
             }
             // A schedule that faulted decided nothing: its step is rolled back or fails.
-            let answered = !self.stopped && self.schedule.recoverable();
-            trace_view((self.index, self.step), (ready, answered), &view, &batches);
+            let responded = !self.stopped && self.schedule.recoverable();
+            trace_view((self.index, self.step), (ready, responded), &view, &batches);
             batches
         };
         if self.stopped {
@@ -1148,7 +1148,7 @@ impl Scheduler {
     /// its call only while the step can form it. A request with no token call ahead is callable.
     /// A running request ready for its next token call, which the step leaves out because a block
     /// the call writes has not arrived, is counted (`calls_without_blocks`, SD §7.5); one that
-    /// waits for an answer of its admission or its transfer is not running.
+    /// waits for a response of its admission or its transfer is not running.
     fn judge_calls(&mut self) {
         let step = self.kv_step();
         let mut changed = Vec::new();
@@ -1270,8 +1270,8 @@ impl Scheduler {
 
     /// What the loop waits for on the queue pair while it sleeps (BP §9, doorbells): what
     /// changes there without a message to wake the loop. Completions while the buffer pool owes
-    /// answers to requests written; room in the submission queue while requests are held for it
-    /// (a request held for room in the completion queue waits for the answers outstanding); and,
+    /// responses to requests written; room in the submission queue while requests are held for it
+    /// (a request held for room in the completion queue waits for the responses outstanding); and,
     /// unless the scheduler is paused, the capacity words while a request may wait for units of
     /// a region: one in the waiting queue, whose admission waits for `available`, or a running
     /// request with no call in flight, which may wait for the units its next call needs. Nothing
@@ -1297,11 +1297,11 @@ impl Scheduler {
         interest
     }
 
-    /// Answers `Pause` once the scheduler is paused and no group has a batch in flight, and a
+    /// Responds with `Pause` once the scheduler is paused and no group has a batch in flight, and a
     /// drain once no request remains (SD §3.8): with `shrink`, also once no request of the
     /// scheduler that gives units back ([`Scheduler::gives_back`]) is held, being stamped or
-    /// outstanding, and every device region answered a `Resize` submitted after the last such
-    /// request was answered, so that the capacity words read with that answer show what it gave
+    /// outstanding, and every device region responded to a `Resize` submitted after the last such
+    /// request was responded to, so that the capacity words read with that response show what it gave
     /// back (the shrink submits one whenever a region has none outstanding and something to give,
     /// `drain.rs`). A migratable request's last blocks, committed as it leaves and stored to the
     /// host by the write policy, are therefore taken by the drain's shrink once their stores end,
@@ -1331,7 +1331,7 @@ impl Scheduler {
     }
 
     /// Whether the end of `request` may give units of the scheduler's regions back: what its
-    /// answer, or the end of its copies, releases or leaves unpinned and evictable. A `Detach`,
+    /// response, or the end of its copies, releases or leaves unpinned and evictable. A `Detach`,
     /// a `Release` and an `Evict`; a `Commit`, whose block is shared and unpinned once its owner
     /// has left (a migratable request's last blocks); a `Lend`, whose owner's blocks return once
     /// its lend ends; an `Import`, whose blocks return when its task fails; and every copy the
@@ -1365,7 +1365,7 @@ impl Scheduler {
     }
 
     /// Whether a request of this scheduler that gives units back ([`Self::gives_back`]) or a
-    /// `Resize` is still to be taken or answered: held, being stamped, waiting behind a request
+    /// `Resize` is still to be taken or responded: held, being stamped, waiting behind a request
     /// being stamped, or outstanding.
     fn giving_back(&self) -> bool {
         let pending = |request: &runtime::Request| {
@@ -1435,7 +1435,7 @@ impl Scheduler {
     /// (`S/control.rs:73-102`), and the scheduler stops once the copies its workers hold and the
     /// stores to the host it offered have ended ([`Scheduler::settle_shutdown`]): the host copies
     /// in flight get their grace time (BP §20). The steps go on meanwhile, paused or not, to read
-    /// the answers and hand the copies to the workers, but offer nothing more to the host; each
+    /// the responses and hand the copies to the workers, but offer nothing more to the host; each
     /// copy's own bound ends the wait for it (SD §4.4).
     fn shutdown(&mut self) {
         self.abort_all();
@@ -1469,8 +1469,8 @@ impl Scheduler {
 
     /// Stops a closing scheduler once nothing it waits for at shutdown is left: no copy its
     /// workers hold, and no `Store` to the host and no copy's `Finish` held, being stamped or
-    /// outstanding. A `Store` is answered `Copy`, its copy runs, and the copy's `Finish` is
-    /// answered with what was stored.
+    /// outstanding. A `Store` is responded to with `Copy`, its copy runs, and the copy's `Finish` is
+    /// responded with what was stored.
     fn settle_shutdown(&mut self) {
         let waits = |request: &runtime::Request| {
             matches!(
@@ -1497,14 +1497,14 @@ impl Scheduler {
     }
 }
 
-/// The scheduler's end of its queue pair (SD §3.1, §3.5 `answered`, §4.1).
+/// The scheduler's end of its queue pair (SD §3.1, §3.5 `responded`, §4.1).
 impl Scheduler {
     /// Takes a request for the buffer pool; a later [`Scheduler::post`] writes it into the
     /// submission queue. Nothing here touches the queue pair or waits.
     ///
     /// - An `Allocate` of blocks of the class's size that continues a held `Allocate` of the same
     ///   owner and class at the position after it raises that one's count instead. A sized block
-    ///   (a declared result, an encoder output) is asked by an `Allocate` of its own, whose answer
+    ///   (a declared result, an encoder output) is asked by an `Allocate` of its own, whose response
     ///   goes to the groups that read it where its writer writes it (`Scheduler::mapped`).
     /// - A `Release`, a `Commit`, a `Detach`, a `Lend` or a `Replicate` is passed to
     ///   `Executor::stamp` of every group whose device block tables may hold the entries it
@@ -1522,7 +1522,7 @@ impl Scheduler {
     /// - Every other request is held, in order.
     ///
     /// True when the request is to be written as a record of its own, which one completion
-    /// answers; false when it raised a held `Allocate`, whose completion answers both. The caller
+    /// responds; false when it raised a held `Allocate`, whose completion responds to both. The caller
     /// submits no `Allocate` of an owner and class whose `Allocate` is outstanding: that need is
     /// asked again after its completion.
     fn submit(&mut self, request: runtime::Request) -> bool {
@@ -1621,7 +1621,7 @@ impl Scheduler {
         else {
             return false;
         };
-        // A sized block is a declared result or an encoder output, whose answer may go to other
+        // A sized block is a declared result or an encoder output, whose response may go to other
         // groups than its neighbour's: it keeps an `Allocate` of its own.
         if units > 0 {
             return false;
@@ -1739,18 +1739,18 @@ impl Scheduler {
     /// Writes the held requests into the submission queue, in order, each under the next number,
     /// while the submission queue has room and the completion queue has room for a completion of
     /// every request outstanding and of the one being written (SD §3.1). Each request's bound is
-    /// taken as it is written and kept with it in `outstanding` until its answer is read. What is
+    /// taken as it is written and kept with it in `outstanding` until its response is read. What is
     /// not written stays held for the next pass, in order; nothing waits.
     ///
     /// A request the completion queue has no room for stays held, and every request behind it
     /// with it, but a `Finish`, which is written as soon as the submission queue takes it: it
-    /// takes no room of its own, since its answer is paid for by its copy's request
-    /// (`answer_bytes`). The room is made by the answers outstanding, and an answer may wait for
-    /// a copy to end: a request answered `Copy` owes until the answer to its `Finish`, and an
+    /// takes no room of its own, since its response is paid for by its copy's request
+    /// (`response_bytes`). The room is made by the responses outstanding, and a response may wait for
+    /// a copy to end: a request responded to with `Copy` owes until the response to its `Finish`, and an
     /// import until its task ends. A `Finish` held
     /// behind a request that waits for room (a `List`, which owes the whole ring, waits for every
-    /// answer), or beside a copy whose request owes the whole ring, would hold back the very
-    /// answers that make it.
+    /// response), or beside a copy whose request owes the whole ring, would hold back the very
+    /// responses that make it.
     ///
     /// # Errors
     ///
@@ -1768,7 +1768,7 @@ impl Scheduler {
         let mut waiting = false;
         let mut posted = Ok(());
         for request in requests.by_ref() {
-            let bytes = self.answer_bytes(&request);
+            let bytes = self.response_bytes(&request);
             let finish = matches!(request, runtime::Request::Finish { .. });
             if (waiting && !finish) || owed.saturating_add(bytes) > ring {
                 waiting = true;
@@ -1805,8 +1805,8 @@ impl Scheduler {
     /// request acts for, the request, and the completion. `None` when the completion queue has no
     /// more.
     ///
-    /// The answer to a `Finish` is returned as the result of its copy: under the number and with
-    /// the request of the copy (the `Load`, `Clone`, `Store`, `Save` or `Restore` answered
+    /// The response to a `Finish` is returned as the result of its copy: under the number and with
+    /// the request of the copy (the `Load`, `Clone`, `Store`, `Save` or `Restore` responded
     /// `Copy`), which leaves `outstanding` with it.
     ///
     /// A completion is dropped, and the next one read, when the owner its request acts for has
@@ -1816,7 +1816,7 @@ impl Scheduler {
     /// was passed to the executor after its request was submitted (BP §9, obligation 1). A
     /// dropped `Copy` is given up at once with `Finish { ok: false }` through its group's
     /// executor; any other enters `copies` until it ends. A `Refused` with the cause `copy`
-    /// answers a `Finish` for a copy another `Finish` ended, and is dropped.
+    /// responds to a `Finish` for a copy another `Finish` ended, and is dropped.
     ///
     /// Before it is returned, a completion that gives entries is passed to `Executor::map`, with
     /// the request as it was written: to the group an `Attach` names, to a copy's
@@ -1824,15 +1824,15 @@ impl Scheduler {
     /// with the slot of the request's own owner there. Where that owner's `Attached` has not been
     /// read yet, the slot is not known and the completion waits in `unmapped` for it
     /// ([`Scheduler::give`]): it is passed on as that `Attached` is, whatever order the buffer
-    /// pool answers in.
+    /// pool responds in.
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] when a record is not a completion of this version, or answers no
+    /// [`Error::Storage`] when a record is not a completion of this version, or responds to no
     /// outstanding request.
     #[expect(
         clippy::type_complexity,
-        reason = "a completion is applied with the number, owner and request it answers, which \
+        reason = "a completion is applied with the number, owner and request it responds, which \
                   are the storage interface's own types"
     )]
     fn next_completion(
@@ -1855,13 +1855,13 @@ impl Scheduler {
             let (id, completion) = Completion::decode(&record).map_err(storage_error)?;
             let (owner, request, bytes) = self.outstanding.remove(&id.0).ok_or_else(|| {
                 Error::Storage(format!(
-                    "a completion answers request {}, which is not outstanding",
+                    "a completion responds to request {}, which is not outstanding",
                     id.0
                 ))
             })?;
             // What it states of the cache holds whether or not the completion is dropped.
             self.learn(&request, &completion);
-            // The capacity words read with the answer of a request that gives units back may not
+            // The capacity words read with the response of a request that gives units back may not
             // show what it gave.
             if Self::gives_back(&request) {
                 for (region, _) in self.device_regions() {
@@ -1875,9 +1875,9 @@ impl Scheduler {
                 }
                 continue;
             }
-            // A copy's request is applied, and kept for the answer to its `Finish`, as the keys
-            // its copy covers, for which that answer speaks; the executor is passed it as it
-            // was written, which the completion answers.
+            // A copy's request is applied, and kept for the response to its `Finish`, as the keys
+            // its copy covers, for which that response speaks; the executor is passed it as it
+            // was written, which the completion responds.
             let applied = kv::covered(&request, &completion);
             if self.matched(id, owner, &request, &applied, &completion, bytes) {
                 return Ok(Some((id, owner, applied, completion)));
@@ -1901,7 +1901,7 @@ impl Scheduler {
         completion: &Completion,
         bytes: usize,
     ) -> bool {
-        // A request answered `Copy` waits for the answer to its `Finish`, owing what it owed.
+        // A request responded to with `Copy` waits for the response to its `Finish`, owing what it owed.
         if matches!(completion, Completion::Copy { .. }) {
             self.outstanding
                 .insert(id.0, (owner, applied.clone(), bytes));
@@ -1976,9 +1976,9 @@ impl Scheduler {
         self.executor.map(group, slot, id, request, completion);
     }
 
-    /// Gives up the copy that answered request `copy` with `Finish { copy, ok: false }`, stamped
+    /// Gives up the copy that responded to request `copy` with `Finish { copy, ok: false }`, stamped
     /// by its group's workers, which drop it if it has not started (SD §3.1, §4.4). The
-    /// destination is released only once the copy has ended; the answer to the `Finish` is the
+    /// destination is released only once the copy has ended; the response to the `Finish` is the
     /// copy's result.
     fn give_up_copy(&mut self, copy: runtime::RequestId, group: GroupId) {
         self.copies.remove(&copy.0);
@@ -2025,7 +2025,7 @@ impl Scheduler {
             .fold(0, u32::saturating_add)
     }
 
-    /// Matches the answer to the `Finish` numbered `id` of the copy `copy`, as
+    /// Matches the response to the `Finish` numbered `id` of the copy `copy`, as
     /// [`Scheduler::next_completion`] states: the owner and the request of the copy, whose result
     /// it is, or `None` when it is dropped.
     fn matched_finish(
@@ -2035,7 +2035,7 @@ impl Scheduler {
         finish: runtime::Request,
         completion: &Completion,
     ) -> Option<(Option<OwnerId>, runtime::Request)> {
-        // Another `Finish` ended the copy; the copy's request waits for that one's answer.
+        // Another `Finish` ended the copy; the copy's request waits for that one's response.
         if *completion == (Completion::Refused { cause: Cause::Copy }) {
             return None;
         }
@@ -2044,7 +2044,7 @@ impl Scheduler {
             return None;
         }
 
-        // The entries of a `Load` or a `Clone` appear with the answer to its `Finish`.
+        // The entries of a `Load` or a `Clone` appear with the response to its `Finish`.
         let fills = matches!(
             completion,
             Completion::Loaded | Completion::Cloned | Completion::Duplicate
@@ -2084,7 +2084,7 @@ impl Scheduler {
     /// has available to the scheduler's allocations ([`Kv::read_capacity`]): the buffer pool's
     /// word, lowered by the units of the scheduler's `Allocate`s, `Load`s and `Clone`s held,
     /// being stamped or outstanding, which the buffer pool's word may not show yet (a `Load` or a
-    /// `Clone` answered `Copy` took its blocks then, and the word shows them), and by what it
+    /// `Clone` responded to with `Copy` took its blocks then, and the word shows them), and by what it
     /// counts as evictable of the blocks its `Pin`s held, being stamped or outstanding name
     /// (`Kv::evictable`), which no allocation can evict once the buffer pool has taken them.
     fn read_capacity(&mut self) {
@@ -2094,7 +2094,7 @@ impl Scheduler {
             .stamping
             .values()
             .flat_map(|(_, _, following)| following.iter());
-        let unanswered = self
+        let without_response = self
             .outstanding
             .iter()
             .filter(|(number, _)| !copying.contains(number))
@@ -2103,7 +2103,7 @@ impl Scheduler {
             .held
             .iter()
             .chain(waiting)
-            .chain(unanswered)
+            .chain(without_response)
             .flat_map(|request| self.taken(request))
             .collect();
         self.kv.read_capacity(&asked);
@@ -2111,7 +2111,7 @@ impl Scheduler {
 
     /// Tells the KV decisions what the completion of `request` states of the cache
     /// ([`Kv::learn`]), with the request of the owner it acts for, and counts the blocks it
-    /// evicted. The answer to a `Finish` is the result of its copy's request, which
+    /// evicted. The response to a `Finish` is the result of its copy's request, which
     /// `outstanding` keeps, with the copy's group as its stamp; one whose copy is not outstanding
     /// states nothing.
     fn learn(&mut self, request: &runtime::Request, completion: &Completion) {
@@ -2157,7 +2157,7 @@ impl Scheduler {
             }
         }
         // The blocks the requests outstanding may have made shared and unpinned before their
-        // answers are read: a `Commit`'s block, a `Store`'s and a `Prefetch`'s keys. The
+        // responses are read: a `Commit`'s block, a `Store`'s and a `Prefetch`'s keys. The
         // scheduler's own requests thus never make it `List`.
         let pending = self
             .outstanding
@@ -2198,7 +2198,7 @@ impl Scheduler {
         }
     }
 
-    /// The numbers of the requests answered `Copy` whose copy has not been answered yet: the
+    /// The numbers of the requests responded to with `Copy` whose copy has not been responded to yet: the
     /// copies the workers hold, and those whose `Finish` is held, being stamped or outstanding.
     fn copying(&self) -> HashSet<u64> {
         let stamped = self
@@ -2517,16 +2517,16 @@ impl Scheduler {
     }
 
     /// The most bytes the completion of `request` takes in the completion queue: the largest
-    /// record any of its answers can have (BP §11), padded, with its length word, and at most a
-    /// whole ring. An answer's lists are bounded by what the request names: a run per block and
+    /// record any of its responses can have (BP §11), padded, with its length word, and at most a
+    /// whole ring. A response's lists are bounded by what the request names: a run per block and
     /// region, and an evicted key per unit the request takes, since every evicted block frees at
-    /// least one. A `Listing`, and an answer whose lists the scheduler cannot bound, may take the
+    /// least one. A `Listing`, and a response whose lists the scheduler cannot bound, may take the
     /// whole ring. A `Finish` takes nothing beyond what its copy's request owes: that request
-    /// stays outstanding, owing its bound, until the answer to the `Finish` is read, and its
-    /// bound is at least that answer (a `Copy` record is larger than any answer to a `Finish`).
-    fn answer_bytes(&self, request: &runtime::Request) -> usize {
+    /// stays outstanding, owing its bound, until the response to the `Finish` is read, and its
+    /// bound is at least that response (a `Copy` record is larger than any response to a `Finish`).
+    fn response_bytes(&self, request: &runtime::Request) -> usize {
         // A `Finish` must fit whatever its copy's request owes, even the whole ring (a request
-        // of an owner detached before it was written, whose answer has no bound): its answer is
+        // of an owner detached before it was written, whose response has no bound): its response is
         // what releases that debt, so reserving room beside it would hold the `Finish`, and
         // every request behind it, for good.
         if let runtime::Request::Finish { copy, .. } = request
@@ -2569,7 +2569,7 @@ impl Scheduler {
                     .map_or(0, |(_, each)| each);
                 Some(4 + LIST + KEY.saturating_mul(keys.len().saturating_mul(each as usize)))
             }
-            // The answers to a `Finish`: the largest is a `Stored` with its empty list.
+            // The responses to a `Finish`: the largest is a `Stored` with its empty list.
             runtime::Request::Finish { .. } => Some(LIST),
             runtime::Request::Allocate {
                 owner,
@@ -2714,7 +2714,7 @@ impl Scheduler {
         self.kv.missing_requests(request, &step)
     }
 
-    /// What the answer `completion` to `asked`, one of request `id`'s memory requests, states of
+    /// What the response `completion` to `asked`, one of request `id`'s memory requests, states of
     /// its tables, and the requests it calls for ([`Kv::filled`]).
     pub(super) fn filled(
         &mut self,
@@ -3105,7 +3105,7 @@ impl Drop for Relay {
 
 /// States a step of the scheduler of data-parallel rank `scheduler` on the step trace
 /// (`schedule::STEPS`): `ready`, the running requests ready and with room before the policy was
-/// asked ([`Scheduler::ready_with_room`]); `answered`, whether the policy decided the step (one
+/// asked ([`Scheduler::ready_with_room`]); `responded`, whether the policy decided the step (one
 /// that faulted decided nothing, and its step is rolled back or fails); the batches the step
 /// `formed`; and each region's view as [`Kv::observed`] states it.
 /// `tools/verification/scheduler/scripts/steps.py` reads these records and checks them against
@@ -3114,7 +3114,7 @@ impl Drop for Relay {
 /// `Full` leaves its region's view stale.
 fn trace_view(
     (scheduler, step): (u32, u64),
-    (ready, answered): (usize, bool),
+    (ready, responded): (usize, bool),
     view: &str,
     batches: &[Batch],
 ) {
@@ -3123,7 +3123,7 @@ fn trace_view(
         scheduler,
         step,
         ready,
-        answered,
+        responded,
         formed = batches.len(),
         regions = view,
         "a step's readiness and view of capacity"

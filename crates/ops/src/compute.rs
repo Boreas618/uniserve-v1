@@ -2,12 +2,12 @@
 //! ([`launch`]).
 //!
 //! A kernel's `launch` names the source it launches and the constants one call compiles it with;
-//! the backend answers by the context installed on the thread:
+//! the backend is resolved by the context installed on the thread:
 //!
 //! - under a **meta context** nothing is compiled or launched: `module` computes the call's key
 //!   ([`compile::Key`]), which the call's entry of a launch table names ([`crate::call`]), and
 //!   `launch` issues nothing. A forward run on the meta backend once per bucket therefore names
-//!   every module the deployment needs, and [`request`] answers what each key is compiled from,
+//!   every module the deployment needs, and [`request`] returns what each key is compiled from,
 //!   which the base compiles while it prepares;
 //! - under a **launching context** `module` finds the key among the modules the context's
 //!   generation loaded. A key it lacks is an error, never a compilation: a forward executes only

@@ -57,7 +57,7 @@ impl Scheduler {
     }
 
     /// Lends request `id`'s KV: its owner's `Lend`, stamped by the groups whose device block
-    /// tables hold its entries. The request waits out of every batch until the lend's answer.
+    /// tables hold its entries. The request waits out of every batch until the lend's response.
     pub(super) fn transfer(&mut self, id: RequestId) {
         let Some(request) = self.requests.get(&id) else {
             return;
@@ -77,10 +77,10 @@ impl Scheduler {
         });
     }
 
-    /// The answer to request `id`'s `Lend` of `owner`, which took effect (a refusal names the
+    /// The response to request `id`'s `Lend` of `owner`, which took effect (a refusal names the
     /// scheduler's own defect and stops it before this): the request ends as migratable with the
     /// lend, which the owner leaves the request for.
-    pub(super) fn lend_answered(&mut self, id: RequestId, owner: OwnerId) {
+    pub(super) fn lend_responded(&mut self, id: RequestId, owner: OwnerId) {
         let Some(request) = self.requests.get_mut(&id) else {
             return;
         };
@@ -114,7 +114,7 @@ impl Scheduler {
     }
 
     /// Asks the KV program how request `id`'s lent pages arrive, from what this replica's tiers
-    /// hold of them as `cache` sees it ([`kv::Kv::handoff`]); the engine answers with
+    /// hold of them as `cache` sees it ([`kv::Kv::handoff`]); the engine responds with
     /// [`Self::routed`]. A request that imports nothing (a model with no class every request
     /// reads) takes a pull of what the tiers hold as its path.
     pub(super) fn ask_path(&mut self, id: RequestId) {
@@ -152,7 +152,7 @@ impl Scheduler {
             for ask in self.handoff_requests(id) {
                 self.ask(id, ask);
             }
-            self.answer_arrived(id);
+            self.response_arrived(id);
         }
     }
 

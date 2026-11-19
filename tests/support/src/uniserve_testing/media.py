@@ -1,5 +1,5 @@
 """What the video cases ask a deployment's video API, and how they hold its
-answers to the request.
+responses to the request.
 
 One helper per question, shared by every video case instead of a copy per
 file: a text-to-video request and a prompt of an exact token length; the
@@ -73,7 +73,7 @@ MINIMAX_H3 = MediaFormat(
 
 
 def api(server: Server) -> httpx.Client:
-    """A client of `server`'s client API whose answers may take a whole
+    """A client of `server`'s client API whose responses may take a whole
     generation (:data:`GENERATION_S`, scaled).
     """  # noqa: D205
     return httpx.Client(
@@ -109,7 +109,7 @@ def tokenizer(checkpoint: Checkpoint) -> PreTrainedTokenizerBase:
     offline (``HF_HUB_OFFLINE``), and the tokenizer is read from that
     directory: given a repository instead, the reader first looks for a
     model configuration in the folder, which a pipeline's tokenizer folder
-    has none of, and an offline host cannot answer that it is absent. Skips
+    has none of, and an offline host cannot respond to that it is absent. Skips
     the calling case when no repository publishes the checkpoint.
     """  # noqa: D205
     if checkpoint.repository is None:
@@ -268,7 +268,7 @@ def assert_video(
     frames: int,
     media_format: MediaFormat,
 ) -> None:
-    """Hold the MP4 `data`, answered as `content_type`, to the shape its
+    """Hold the MP4 `data`, responded as `content_type`, to the shape its
     request resolved to and to its model's `media_format`.
 
     The video is `size` (``WxH``) with `frames` frames, at the format's frame
@@ -306,7 +306,7 @@ def assert_generated(
     frames: int,
     media_format: MediaFormat,
 ) -> None:
-    """Hold the answer of ``POST /v1/videos/sync`` to its request: it
+    """Hold the response of ``POST /v1/videos/sync`` to its request: it
     succeeded, its headers state the shape generated (``x-video-size``,
     ``x-video-num-frames``, ``x-video-fps``), and its MP4 is that shape in
     `media_format` (:func:`assert_video`).
@@ -451,7 +451,7 @@ def graph_dispatches(server: Server, *modes: str) -> dict[str, float]:
     store counts them once they stopped moving.
 
     The counters reach the store with the engine's periodic report, and no
-    answer reports the dispatches of its own request, so the counts are read
+    response reports the dispatches of its own request, so the counts are read
     a second apart until :data:`SETTLED_READS` successive reads agree with
     the one before them.
     """  # noqa: D205

@@ -81,7 +81,7 @@ impl Engine {
 
     /// Connects to the leader at `address` as an engine of this build that
     /// sends its first request, `kind`, right behind its hello rather than
-    /// after the welcome, and returns the request's answer.
+    /// after the welcome, and returns the request's response.
     pub(crate) fn connect_asking(address: &str, kind: request::Kind) -> (Self, Reply) {
         let mut engine = Self::dial(address, proto::ENGINE_INTERFACE);
         let id = engine.send(kind);
@@ -121,20 +121,20 @@ impl Engine {
         }
     }
 
-    /// The leader's answer to the hello.
+    /// The leader's response to the hello.
     fn welcome(&mut self) -> Welcome {
         self.connection
             .recv_next::<Welcome>()
-            .expect("the leader answers a hello")
+            .expect("the leader responds to a hello")
     }
 
-    /// Sends one request and returns its answer.
+    /// Sends one request and returns its response.
     pub(crate) fn request(&mut self, kind: request::Kind) -> Reply {
         let id = self.send(kind);
         self.reply(id)
     }
 
-    /// Sends one request and returns its id, without waiting for its answer
+    /// Sends one request and returns its id, without waiting for its response
     /// ([`Engine::reply`]).
     pub(crate) fn send(&mut self, kind: request::Kind) -> u64 {
         let id = self.next;
@@ -150,12 +150,12 @@ impl Engine {
         id
     }
 
-    /// The answer to request `id`, keeping the exits that arrive before it.
+    /// The response to request `id`, keeping the exits that arrive before it.
     pub(crate) fn reply(&mut self, id: u64) -> Reply {
         loop {
             match self.receive() {
                 downstream::Kind::Reply(reply) => {
-                    assert_eq!(reply.id, id, "the daemon answered another request");
+                    assert_eq!(reply.id, id, "the daemon responded another request");
                     return reply;
                 }
                 downstream::Kind::Event(event) => {

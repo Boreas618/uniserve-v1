@@ -599,7 +599,7 @@ async fn the_planners_decision_becomes_the_replicas_roles() {
 /// Replicas of the prefill and the decode role are a prefill worker, whose card states its
 /// bootstrap, and a decode worker. A frontend's disaggregated request, its prefill half to the
 /// prefill worker and its decode half to the decode worker in one bootstrap room, streams its
-/// tokens on the decode half, and the prefill half answers with the room and ends.
+/// tokens on the decode half, and the prefill half responds with the room and ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_frontend_pairs_a_prefill_and_a_decode_replica_in_one_room() {
     let (etcd, store) = fake_etcd().await;

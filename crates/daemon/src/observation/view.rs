@@ -1,6 +1,6 @@
 //! The read-only views of the two tables that control programs read
 //! (`State::stats`, `State::events`), and that the program host's
-//! `uniserve.stats` and `uniserve.events` functions answer from.
+//! `uniserve.stats` and `uniserve.events` functions response from.
 //!
 //! The views are lazy: a `Series` or `Events` is a selection, and only
 //! `Series::window`, `Events::last` and `Events::window` read the store, and

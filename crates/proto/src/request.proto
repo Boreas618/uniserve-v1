@@ -3,7 +3,7 @@
 //
 // The leader daemon starts each engine process, which connects to the
 // daemon's request socket (a Unix socket on the leader) and says hello. The
-// daemon answers with the engine's specification: everything it is to serve
+// daemon responds with the engine's specification: everything it is to serve
 // and how. The engine starts its workers, then reports its state, and from
 // then on the connection carries the daemon's submissions and commands and
 // the engine's events. Every request has the identity the daemon gave it;
@@ -43,7 +43,7 @@ message Hello {
   int32 interface = 5;
 }
 
-// The answer to a `Hello`.
+// The response to a `Hello`.
 message Welcome {
   reserved 1, 4;
   // The daemon's build: package version and source digest.
@@ -369,7 +369,7 @@ message Takeover {
 }
 
 // A command for the whole engine. Every command that names an `id` is
-// answered with an `Operated` of that id, carrying the reports its kind
+// responded with an `Operated` of that id, carrying the reports its kind
 // states.
 message EngineCommand {
   reserved 5, 6, 9, 13, 14, 16, 17, 21, 25, 26, 27, 28;
@@ -384,32 +384,32 @@ message EngineCommand {
     // it as itself, reports itself ready there, and serves both, each its
     // own requests, until the last closes its connection.
     Attach attach = 7;
-    // Give back or restore KV cache storage on every scheduler; answered
+    // Give back or restore KV cache storage on every scheduler; responded
     // with no reports.
     ResizeCache resize_cache = 8;
     // Install completed expert copies at the common drained step boundary;
-    // answered with `WeightReports`.
+    // responded with `WeightReports`.
     CommitExperts commit_experts = 18;
     // The stages of an expert redistribution, beside the batches: prepare
-    // the copies of an order (answered with `ExpertAllocations`), run them
-    // (answered once every rank's copies completed), or abandon them.
+    // the copies of an order (responded with `ExpertAllocations`), run them
+    // (responded once every rank's copies completed), or abandon them.
     PrepareExperts prepare_experts = 19;
     StartExperts start_experts = 20;
     AbortExperts abort_experts = 22;
     // Load a LoRA adapter's tensors into a slot of every rank, or release
-    // a slot's; answered with `AdapterReports`.
+    // a slot's; responded with `AdapterReports`.
     LoadAdapter load_adapter = 23;
     UnloadAdapter unload_adapter = 24;
     // Replace the step values every scheduler reads from its next step on
-    // (`proto::config::Tuning`); answered with no reports.
+    // (`proto::config::Tuning`); responded with no reports.
     Tune tune = 29;
     // Measure what a generation update takes on every rank's device beside
     // the serving graphs, and the KV units each rank's cache gives up when
-    // the device's room does not hold it; nothing is installed. Answered
+    // the device's room does not hold it; nothing is installed. Responded
     // with `Rooms`.
     MeasureRoom measure_room = 31;
     // Read the spans every process of the engine keeps in its rings;
-    // answered with `Spans`.
+    // responded with `Spans`.
     ReadSpans read_spans = 30;
   }
 }
@@ -457,7 +457,7 @@ message PrepareExperts {
   map<string, ExpertOrder> order = 2;
 }
 
-// Run the prepared copies beside the batches; answered, with no reports,
+// Run the prepared copies beside the batches; responded, with no reports,
 // once every rank's copies completed, or with the reason a rank's failed.
 message StartExperts {
   uint64 id = 1;
@@ -485,7 +485,7 @@ message UnloadAdapter {
 
 // Read one page of the spans every process of the engine keeps
 // (`docs/profiling.md`, `service::span::page`): those that ended at or after
-// `since`, nanoseconds since the Unix epoch on the host clock. Answered with
+// `since`, nanoseconds since the Unix epoch on the host clock. Responded with
 // `Spans`.
 message ReadSpans {
   uint64 id = 1;
@@ -503,7 +503,7 @@ message Spans {
   optional uint64 next = 3;
 }
 
-// The answer to an engine command that names an `id`: what every rank
+// The response to an engine command that names an `id`: what every rank
 // reported, of the kind the command states, or why the command failed.
 message Operated {
   reserved 4, 6, 7, 8, 9;
@@ -617,7 +617,7 @@ message WeightReport {
 // A change to the device storage of every scheduler's KV cache.
 message ResizeCache {
   reserved 4, 7, 13;
-  // Matches the `Operated` answer.
+  // Matches the `Operated` response.
   uint64 id = 1;
   CacheChange change = 2;
   // For a make-room change: the device bytes each device's quota

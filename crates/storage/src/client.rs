@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::protocol::{
-    ANSWER, Claim, Claimant, ClientMessage, Event, Hello, Item, Key, KvProgram, Lent, Link,
-    Listing, Location, Mode, Priority, ProgramRecord, ProgramStart, Quota, Refusal, Region,
+    Claim, Claimant, ClientMessage, Event, Hello, Item, Key, KvProgram, Lent, Link, Listing,
+    Location, Mode, Priority, ProgramRecord, ProgramStart, Quota, RESPONSE, Refusal, Region,
     Registration, Request, Response, Role, Scope, Segment, ServerMessage, Span, StorageRecord,
     TaskStatus, TensorRecord, Tensors, Throttle, UnitLayout, UnitRun, Usage, VERSIONS, Welcome,
 };
@@ -39,10 +39,10 @@ pub struct Client {
     connection: Connection,
     /// The version of the protocol the connection agreed on at its hello.
     version: u32,
-    /// Whether the server is another host's, whose answers the protocol bounds
+    /// Whether the server is another host's, whose responses the protocol bounds
     /// ([`Request::remote_deadline`]); a server of this host closes the connection when it ends.
     remote: bool,
-    /// When each request in flight to another host's server must be answered.
+    /// When each request in flight to another host's server must be responded to.
     deadlines: HashMap<u64, Instant>,
     next: u64,
     /// Responses received and not yet taken, by request, each with the
@@ -69,7 +69,7 @@ impl Client {
     /// its `Endpoint`) as [`Role::Peer`]: the Transfer Server of this host
     /// that READs storage there. Connecting, and every call after it
     /// ([`Client::call`]), fails once the protocol's bound of its request
-    /// passes without an answer ([`Request::remote_deadline`]), so a host that
+    /// passes without a response ([`Request::remote_deadline`]), so a host that
     /// stopped responding fails the caller's task instead of holding it.
     pub fn connect_peer(address: &str) -> Result<Self> {
         Self::connect_remote(address, Role::Peer)
@@ -83,7 +83,7 @@ impl Client {
     pub fn connect_remote(address: &str, role: Role) -> Result<Self> {
         let mut refused = None;
         for candidate in address.to_socket_addrs()? {
-            match std::net::TcpStream::connect_timeout(&candidate, ANSWER) {
+            match std::net::TcpStream::connect_timeout(&candidate, RESPONSE) {
                 Ok(stream) => return Self::open(Connection::new(stream)?, role, true),
                 Err(error) => refused = Some(error),
             }
@@ -97,7 +97,7 @@ impl Client {
     }
 
     /// Says hello as `role` in this build's window of versions ([`VERSIONS`])
-    /// and reads the server's welcome, within the protocol's answer bound for
+    /// and reads the server's welcome, within the protocol's response bound for
     /// another host's server: the connection speaks the version the welcome
     /// agrees on.
     ///
@@ -107,7 +107,7 @@ impl Client {
     /// window, [`Error::Refused`] when it refuses the hello otherwise.
     fn open(mut connection: Connection, role: Role, remote: bool) -> Result<Self> {
         connection.send(&ClientMessage::Hello(Hello::new(VERSIONS, role)))?;
-        let deadline = remote.then(|| Instant::now() + ANSWER);
+        let deadline = remote.then(|| Instant::now() + RESPONSE);
         let welcome = match receive(&mut connection, deadline)?.0 {
             ServerMessage::Welcome(Welcome::Refused {
                 refusal: Refusal::Version(refusal),
@@ -683,7 +683,7 @@ impl Client {
 
     /// See [`Request::Open`]: open the epoch's session with the buffer
     /// pool, in the newest version of its interface both speak. Returns the
-    /// answer and one queue pair's descriptors per scheduler, in the order the
+    /// response and one queue pair's descriptors per scheduler, in the order the
     /// layout lists them, each for [`QueuePair::open`](crate::QueuePair::open)
     /// as the engine's end.
     pub fn open_pool(&mut self, open: Open) -> Result<(Opened, Vec<QueueDescriptors>)> {
@@ -699,7 +699,7 @@ impl Client {
                     || opened.registers.len() != schedulers
                 {
                     return Err(Error::Protocol(format!(
-                        "{schedulers} schedulers were answered with {count} descriptors of queue \
+                        "{schedulers} schedulers were responded to with {count} descriptors of queue \
                          pairs"
                     )));
                 }
@@ -1214,7 +1214,7 @@ fn receive(
         .ok_or_else(|| {
             Error::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "the storage server of another host did not answer within the protocol's bound",
+                "the storage server of another host did not respond within the protocol's bound",
             ))
         })
 }

@@ -425,7 +425,7 @@ impl BufferPool {
     /// finds. Returns the first inconsistency.
     ///
     /// With `--buffer-pool-check` it runs after every input, on the path of
-    /// the answers a scheduler's steps wait for, so its work is kept linear
+    /// the responses a scheduler's steps wait for, so its work is kept linear
     /// in the blocks, entries and runs: the holders are found once, and so
     /// are the runs of each region and the cached blocks the checks below
     /// look up.
@@ -504,7 +504,7 @@ impl BufferPool {
         // The blocks an entry of the cache holds, found once: every pin and
         // private block below is looked up in it, so the check stays linear
         // in the blocks and entries (it runs after every input with
-        // `--buffer-pool-check`, on the path of the answers a step waits for).
+        // `--buffer-pool-check`, on the path of the responses a step waits for).
         let shared: HashSet<*const Block> = blocks
             .iter()
             .filter(|(_, observed, _)| *observed == BlockState::Shared)

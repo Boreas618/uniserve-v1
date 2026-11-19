@@ -192,7 +192,7 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Fails when that engine cannot be reached or does not answer the handshake.
+    /// Fails when that engine cannot be reached or does not respond to the handshake.
     pub(crate) fn open(&self, name: &str) -> Result<SegmentId> {
         let c_name = CString::new(name).map_err(|_| {
             Error::TransferEngineArgument("a segment's name holds no NUL byte".to_owned())

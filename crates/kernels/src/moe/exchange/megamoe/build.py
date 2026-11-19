@@ -26,7 +26,7 @@ from uniserve_compile.cuda import includes as native_includes
 def shape_of(request):
     """The extents the constants state.
 
-    The answer is `(hidden, intermediate, top, experts, max_tokens, ranks)`;
+    The result is `(hidden, intermediate, top, experts, max_tokens, ranks)`;
     the mode is the call's, and the group has no attention ranks and BF16
     rows, so they shape nothing here.
     """
@@ -70,7 +70,7 @@ def load_kernel_sources(request, scratch):
 def compile_kernel(request, shape, scratch):
     """Compile and export the kernel.
 
-    Answers the kernel's local and shared workspace sizes in bytes and the
+    Returns the kernel's local and shared workspace sizes in bytes and the
     width of a row of its activation scales, which the entry unit lays out.
     """
     hidden, intermediate, top, experts, tokens, ranks = shape

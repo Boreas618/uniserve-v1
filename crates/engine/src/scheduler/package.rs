@@ -79,25 +79,25 @@ struct Fields {
     pending: u32,
 }
 
-/// What the base answers a schedule's calls from during one call: the fields of every request
+/// The inputs the base serves a schedule's calls from during one call: the fields of every request
 /// the queue states, the options that serve, and per group the positions of a request it holds.
 #[derive(Debug, Default)]
-pub(super) struct Answers {
+pub(super) struct Inputs {
     fields: HashMap<u64, Fields>,
     extras: HashMap<u64, Vec<(String, String)>>,
     options: Vec<u8>,
     hits: HashMap<(u32, u64), u32>,
 }
 
-/// The registry's host on a scheduler's thread: [`Answers`], shared by the built-in packages'
+/// The registry's host on a scheduler's thread: [`Inputs`], shared by the built-in packages'
 /// side and the module's, which the scheduler fills before each call.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Records(Arc<Mutex<Answers>>);
+pub(crate) struct Records(Arc<Mutex<Inputs>>);
 
 impl registry::Host for Records {
     fn request_field(&mut self, request: u64, field: u32) -> u64 {
-        let answers = lock(&self.0);
-        let Some(fields) = answers.fields.get(&request) else {
+        let inputs = lock(&self.0);
+        let Some(fields) = inputs.fields.get(&request) else {
             return 0;
         };
         match field {
@@ -112,8 +112,8 @@ impl registry::Host for Records {
     }
 
     fn request_extra(&mut self, request: u64, name: &str) -> Option<String> {
-        let answers = lock(&self.0);
-        let extras = answers.extras.get(&request)?;
+        let inputs = lock(&self.0);
+        let extras = inputs.extras.get(&request)?;
         extras
             .iter()
             .find(|(field, _)| field == name)
@@ -142,7 +142,7 @@ struct Served {
 /// The schedule a scheduler serves, and the one a switch replaced until its commit.
 pub(crate) struct Schedule {
     binding: Binding<Served>,
-    /// What every registry's host answers from: one [`Answers`] per scheduler.
+    /// What every registry's host serves its calls from: one [`Inputs`] per scheduler.
     records: Records,
     /// The fuel of each call into the deployment's module.
     fuel: u64,
@@ -244,15 +244,15 @@ impl Schedule {
         Ok(())
     }
 
-    /// `pick` of the serving schedule on `queue` and `budget`, its fields answered from
-    /// `answers`.
+    /// `pick` of the serving schedule on `queue` and `budget`, its fields responded from
+    /// `inputs`.
     fn pick(
         &mut self,
-        answers: Answers,
+        inputs: Inputs,
         queue: &Queue,
         budget: &Budget,
     ) -> Result<Vec<Batch>, Fault> {
-        *lock(&self.records.0) = answers;
+        *lock(&self.records.0) = inputs;
         self.calls += 1;
 
         let batches = self
@@ -270,15 +270,15 @@ impl Schedule {
         self.recovering = false;
     }
 
-    /// `preempt` of the serving schedule on `queue` and `shortage`, its fields answered from
-    /// `answers`.
+    /// `preempt` of the serving schedule on `queue` and `shortage`, its fields responded from
+    /// `inputs`.
     fn preempt(
         &mut self,
-        answers: Answers,
+        inputs: Inputs,
         queue: &Queue,
         shortage: &Shortage,
     ) -> Result<Vec<Victim>, Fault> {
-        *lock(&self.records.0) = answers;
+        *lock(&self.records.0) = inputs;
         self.calls += 1;
 
         self.binding
@@ -289,7 +289,7 @@ impl Schedule {
     }
 }
 
-/// The registry of the built-in package `arrival` and `module`, each side answered from
+/// The registry of the built-in package `arrival` and `module`, each side responded from
 /// `records`.
 fn served(module: Option<Module>, records: &Records, fuel: u64) -> Result<Served, Fault> {
     let budget = registry::Budget {
@@ -531,12 +531,12 @@ impl Scheduler {
             })
     }
 
-    /// The step's queue, what it states, and what the schedule's calls are answered from.
-    pub(super) fn queue(&self) -> (Queue, Stated, Answers) {
+    /// The step's queue, what it states, and what the schedule's calls are responded to from.
+    pub(super) fn queue(&self) -> (Queue, Stated, Inputs) {
         let groups = self.scheduled_groups();
-        let mut answers = Answers {
+        let mut inputs = Inputs {
             options: uniserve::abi::encode(&self.options()).unwrap_or_default(),
-            ..Answers::default()
+            ..Inputs::default()
         };
         let mut stated = Stated {
             groups: groups.clone(),
@@ -572,7 +572,7 @@ impl Scheduler {
                 held[group].push(View::new(ViewId(request.id.0), Some(group)));
                 // The positions a running request reads that its group holds: what it computed.
                 let positions = request.num_computed_tokens.max(request.num_cached_tokens);
-                answers.hits.insert((group as u32, request.id.0), positions);
+                inputs.hits.insert((group as u32, request.id.0), positions);
             }
             views.push(View::new(ViewId(request.id.0), group));
         }
@@ -582,7 +582,7 @@ impl Scheduler {
             stated.fields.insert(request.id.0, self.fields(request));
             queued.push(View::new(ViewId(request.id.0), None));
         }
-        answers.fields.clone_from(&stated.fields);
+        inputs.fields.clone_from(&stated.fields);
 
         let groups: Vec<Group> = groups
             .iter()
@@ -593,7 +593,7 @@ impl Scheduler {
             })
             .collect();
         let now = Moment::from_nanos(monotonic_nanos(std::time::Instant::now()));
-        (Queue::new(views, queued, groups, now), stated, answers)
+        (Queue::new(views, queued, groups, now), stated, inputs)
     }
 
     /// The step's budget: its tokens and calls, and the captured graph sizes as buckets whose
@@ -642,9 +642,9 @@ impl Scheduler {
     ///
     /// The schedule's fault.
     pub(super) fn pick(&mut self) -> Result<Vec<Work>, Fault> {
-        let (queue, stated, answers) = self.queue();
+        let (queue, stated, inputs) = self.queue();
         let budget = self.step_budget();
-        let batches = self.schedule.pick(answers, &queue, &budget)?;
+        let batches = self.schedule.pick(inputs, &queue, &budget)?;
         let work = checked(&batches, &stated, &budget)?;
         self.schedule.decided();
         Ok(work)
@@ -663,7 +663,7 @@ impl Scheduler {
         positions: u32,
         blocks: Vec<Block>,
     ) -> Result<Vec<Victim>, Fault> {
-        let (queue, stated, answers) = self.queue();
+        let (queue, stated, inputs) = self.queue();
         let number = stated
             .groups
             .iter()
@@ -671,7 +671,7 @@ impl Scheduler {
             .unwrap_or(0);
         let offered: HashSet<u64> = blocks.iter().map(|block| block.id().0).collect();
         let shortage = Shortage::new(number, positions, blocks);
-        let victims = self.schedule.preempt(answers, &queue, &shortage)?;
+        let victims = self.schedule.preempt(inputs, &queue, &shortage)?;
         victims_checked(victims, &stated, &offered)
     }
 

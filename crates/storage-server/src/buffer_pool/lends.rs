@@ -11,7 +11,7 @@
 //! - **`Import`.** The owner's private blocks at the positions named are written by a task of
 //!   the Transfer Server, read from the lender's blocks at the same positions: a lend of this
 //!   pool, whose blocks the task holds, or of another host's pool, which this host's server
-//!   borrows. The owner takes no other request until the task ends. The task is answered
+//!   borrows. The owner takes no other request until the task ends. The task is responded to
 //!   `Done` when it copied every page, `Failed` otherwise; the main loop returns the lend once
 //!   the task ended.
 
@@ -58,7 +58,7 @@ pub(super) struct Import {
     pub(super) lender: Lender,
     pub(super) push: bool,
     pub(super) transport: scheduling::kv::Transport,
-    /// The keys evicted for its blocks, which its answer lists.
+    /// The keys evicted for its blocks, which its response lists.
     pub(super) evicted: Vec<storage::protocol::Key>,
 }
 
@@ -357,7 +357,7 @@ impl BufferPool {
                 evicted: evictions.into_iter().flat_map(|(_, keys)| keys).collect(),
             },
         );
-        self.answers.insert(task, Vec::new());
+        self.responses.insert(task, Vec::new());
         self.started.push(task);
         Ok(None)
     }
@@ -410,8 +410,8 @@ impl BufferPool {
     }
 
     /// An import's task ended: the owner takes requests again, and with every page copied its
-    /// blocks enter its table, private, answered `Imported` with their runs; otherwise they
-    /// are released when the copies are dropped, answered `Failed`.
+    /// blocks enter its table, private, responded to with `Imported` with their runs; otherwise they
+    /// are released when the copies are dropped, responded to with `Failed`.
     pub(super) fn imported(
         &mut self,
         task: (QueueId, RequestId),

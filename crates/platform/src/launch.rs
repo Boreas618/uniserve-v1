@@ -159,9 +159,9 @@ impl Function {
     /// where copying a C declaration by hand is how a signature drifts from
     /// the code that loads it.
     ///
-    /// The driver reports no count: it answers past the last parameter with
+    /// The driver reports no count: it returns past the last parameter with
     /// `CUDA_ERROR_INVALID_VALUE`, which ends the traversal. A kernel with no
-    /// parameters answers with an empty list.
+    /// parameters returns with an empty list.
     pub fn parameters(&self) -> Result<Vec<ParamInfo>> {
         let _context = self.device.enter()?;
         let mut parameters = Vec::new();
@@ -220,7 +220,7 @@ impl ParamInfo {
 
 /// One parameter of `function`'s signature by index, or `None` past the last.
 ///
-/// The caller is in the function's context: the driver answers a function
+/// The caller is in the function's context: the driver returns a function
 /// handle only there, and reports the end of the signature as
 /// `CUDA_ERROR_INVALID_VALUE` rather than as a count.
 pub(crate) fn param_at(function: Handle, index: usize) -> Result<Option<ParamInfo>> {

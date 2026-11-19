@@ -69,12 +69,12 @@ pub const STREAM_KEEP_ALIVE: Duration = Duration::from_secs(15);
 /// echoed header.
 pub const REQUEST_ID_BYTES: usize = 128;
 
-/// The `Retry-After` a request shed by the concurrency limit is answered with when the
+/// The `Retry-After` a request shed by the concurrency limit is responded to with when the
 /// deployment states none (`server_config.retry_after`): a permit frees as soon as one response
 /// ends, so the header's resolution, one second.
 pub const RETRY_AFTER: Duration = Duration::from_secs(1);
 
-/// How the HTTP server answers (`server_config`); where it listens is the daemon's
+/// How the HTTP server responds (`server_config`); where it listens is the daemon's
 /// `admin_config`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -83,7 +83,7 @@ pub struct ServerConfig {
     /// stated key is not empty. Never printed.
     #[serde(skip_serializing)]
     pub api_key: Option<String>,
-    /// Time until a response head is sent, answered with 504 when it
+    /// Time until a response head is sent, responded with 504 when it
     /// expires; streamed bodies are not bounded.
     #[serde(with = "values::optional_duration")]
     pub request_timeout: Option<Duration>,
@@ -97,12 +97,12 @@ pub struct ServerConfig {
     /// under.
     pub request_id_headers: bool,
     /// Largest request head (request line and headers), and largest trailer
-    /// section of a chunked request body; a larger head is answered with 431.
+    /// section of a chunked request body; a larger head is responded to with 431.
     #[serde(with = "values::byte_count")]
     pub max_request_head: usize,
     /// Largest request body of every route but the video submissions, which
     /// take what `media_config.max_request_bytes` of base64 media needs and
-    /// never less; a larger body is answered with 413.
+    /// never less; a larger body is responded to with 413.
     #[serde(with = "values::byte_count")]
     pub max_request_body: usize,
     /// Time a server-sent-events response waits for its next event before a
@@ -2252,7 +2252,7 @@ impl Layout {
 /// keeps one per replica, and starts a replacement or a standby from it. The daemon's engine
 /// control states the process's own place and interfaces when it launches one, so arguments built
 /// from a configuration alone ([`EngineArgs::new`]) state none yet. The claim token and the
-/// Storage Server's socket are runtime facts of the node, which the daemon answers when the
+/// Storage Server's socket are runtime facts of the node, which the daemon responds when the
 /// process asks, so they are not here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

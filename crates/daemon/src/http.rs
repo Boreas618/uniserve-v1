@@ -368,7 +368,7 @@ pub(crate) fn router(
         }))
 }
 
-/// Responds `200 OK` while any scheduler is alive (`Leader::is_healthy`),
+/// Responds with `200 OK` while any scheduler is alive (`Leader::is_healthy`),
 /// then `503 Service Unavailable`.
 async fn health(State(engine): State<Arc<Leader>>) -> StatusCode {
     if engine.is_healthy() {
@@ -590,7 +590,7 @@ mod tests {
     }
 
     /// An adapter of `adapters` is listed under its name until a change removes it. A request
-    /// that names a held adapter is refused rather than answered by the base model, since no
+    /// that names a held adapter is refused rather than served by the base model, since no
     /// kernel package computes with an adapter (`docs/admin.md`, "LoRA adapters"), and one that
     /// names a removed adapter names no model. The test engine holds no rank, which loads it.
     #[tokio::test]
@@ -777,12 +777,12 @@ mod tests {
         assert_eq!(body["data"][0]["id"], SERVED_MODEL);
     }
 
-    /// A request whose answer is not ready within the request timeout gets
+    /// A request whose response is not ready within the request timeout gets
     /// 504 `request_timeout` once the timeout has passed. A chat completion
-    /// answered as one document returns from its handler with its head held
+    /// responded as one document returns from its handler with its head held
     /// and generates afterwards, so the timeout bounds that generation too.
     ///
-    /// The engine holds every batch it launches, so no answer exists until
+    /// The engine holds every batch it launches, so no response exists until
     /// the test releases it; the clock stands still from the handler's return
     /// on and moves only when nothing else can run.
     #[tokio::test]
@@ -1013,11 +1013,11 @@ mod tests {
         assert!(TcpStream::connect(&address).await.is_err());
     }
 
-    /// A deployment the previous image passed on answers the requests that waited in the
+    /// A deployment the previous image passed on responds to the requests that waited in the
     /// listener's backlog across the exec: each request sent before the node runs is served by
-    /// the deployment's routes, and none is answered that no deployment serves.
+    /// the deployment's routes, and none is responded to that no deployment serves.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_adopted_deployment_answers_the_requests_its_listener_held() {
+    async fn an_adopted_deployment_responds_to_the_requests_its_listener_held() {
         let engine = Arc::new(served_engine(crate::test_support::CHAT));
         let (listener, address) = loopback().await;
 

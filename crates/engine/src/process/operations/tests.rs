@@ -150,7 +150,7 @@ impl Node {
     }
 
     /// The parts of an engine of `layout`'s epoch whose session the Storage Server at `socket`
-    /// answers, its scheduler running over the session as the head keeps it.
+    /// responds, its scheduler running over the session as the head keeps it.
     fn open(socket: &Path, layout: Open) -> Self {
         let epoch = layout.epoch;
         let mut head = StorageClient::connect_head(socket, DEPLOYMENT, epoch, epoch).unwrap();
@@ -218,18 +218,18 @@ impl Node {
     }
 
     /// The segment table of the KV planes' memory space as the Storage Server holds it: what a
-    /// session of the same layout, of epoch `epoch`, opened now is answered.
+    /// session of the same layout, of epoch `epoch`, opened now is responded to.
     pub(in crate::process) fn segments_seen(&self, epoch: u64) -> Segments {
         self.seen(epoch).segments[0].clone()
     }
 
     /// The units in the region of the KV planes, the most its blocks can take: what a session of
-    /// the same layout, of epoch `epoch`, opened now is answered.
+    /// the same layout, of epoch `epoch`, opened now is responded to.
     pub(in crate::process) fn units_seen(&self, epoch: u64) -> u32 {
         self.seen(epoch).regions[0].1
     }
 
-    /// The buffer pool's answer to a session of the same layout, of epoch `epoch`, opened now
+    /// The buffer pool's response to a session of the same layout, of epoch `epoch`, opened now
     /// and closed again.
     fn seen(&self, epoch: u64) -> Opened {
         let mut head = StorageClient::connect_head(&self.socket, DEPLOYMENT, epoch, epoch).unwrap();

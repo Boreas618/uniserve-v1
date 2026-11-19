@@ -131,7 +131,7 @@ pub struct TensorMapSpec<'a> {
 
 impl TensorMapSpec<'_> {
     /// Checks the description against the driver's requirements that can be
-    /// checked without a device, and answers its rank.
+    /// checked without a device, and returns its rank.
     ///
     /// A rank-one description is refused: the CUDA documentation allows it,
     /// and this platform's driver encodes none of the rank-one maps it was

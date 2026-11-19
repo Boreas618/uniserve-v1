@@ -2,15 +2,15 @@
 //!
 //! Every frame the scheduler node sends a peer is a [`ToPeer`]: one [`MainProcessRequest`] under
 //! the number the scheduler node's link gave it. Every frame a peer sends back is a [`FromPeer`]:
-//! one [`MainProcessResponse`] under the number of the request it answers. The number is the
+//! one [`MainProcessResponse`] under the number of the request it responds to. The number is the
 //! frame's, not the request's: the link that sends a request numbers it, and the request and the
 //! response themselves state none.
 //!
 //! Between the engine processes of an epoch these frames carry:
 //!
 //! - **The session.** The scheduler node relays its session with its host's buffer pool once,
-//!   at the start ([`MainProcessRequest::Session`]): the layout it opened and the answer, whose
-//!   numbers every completion, block table and copy names. The peer answers once its ranks are
+//!   at the start ([`MainProcessRequest::Session`]): the layout it opened and the response, whose
+//!   numbers every completion, block table and copy names. The peer responds once its ranks are
 //!   open, bound, spawned and warm ([`MainProcessResponse::Placed`]): where their units lie, the
 //!   segments they created, and what they serve.
 //! - **The jobs of a worker group** whose ranks are on several hosts: its batches and shadow
@@ -23,9 +23,9 @@
 //! - **A generation's switch, commit and rollback**, in the order of every group's jobs on
 //!   every rank ([`MainProcessRequest::Switch`]).
 //! - **The data plane's operations** on the peer's ranks ([`MainProcessRequest::Data`],
-//!   [`DataOperation`]), each answered with what the operation returns, in the link's own
+//!   [`DataOperation`]), each responded with what the operation returns, in the link's own
 //!   encoding ([`MainProcessResponse::Operated`]); among them the operations the daemon commands
-//!   on every rank beside the batches ([`RankOperation`]), answered with their typed reports
+//!   on every rank beside the batches ([`RankOperation`]), responded with their typed reports
 //!   ([`RankReports`]).
 
 use std::collections::BTreeMap;
@@ -42,13 +42,13 @@ use crate::worker::capture::Key;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum MainProcessRequest {
     /// Relays the scheduler node's session with its host's buffer pool, once, after `Open` was
-    /// answered: the peer's ranks map the segments `opened` states, create the rest, and take
+    /// responded: the peer's ranks map the segments `opened` states, create the rest, and take
     /// their parts of the host regions at their own host's Storage Server. Responds with
     /// [`MainProcessResponse::Placed`] once the peer's ranks are open, bound, spawned and warm.
     Session {
         /// The layout the scheduler node opened the session with.
         open: Box<Open>,
-        /// The buffer pool's answer: the numbers of the regions and their segment tables.
+        /// The buffer pool's response: the numbers of the regions and their segment tables.
         opened: Box<Opened>,
     },
     /// Submits a batch to the process's ranks of its group. Responds with
@@ -73,7 +73,7 @@ pub(crate) enum MainProcessRequest {
         /// The shadow batch.
         batch: Box<Batch>,
     },
-    /// Maps a completion of the buffer pool, with the request it answers, into
+    /// Maps a completion of the buffer pool, with the request it responds, into
     /// the device block tables of the process's ranks of `group`, under
     /// `slot`. Responds with an empty [`MainProcessResponse::Result`].
     Map {
@@ -107,7 +107,7 @@ pub(crate) enum MainProcessRequest {
     /// Responds with an empty [`MainProcessResponse::Result`] once every rank of the process
     /// installed the result of every bucket of `buckets` (every bucket the generation examines,
     /// when `None`) for the prepared generation `generation`, and with `Error` once one of them
-    /// will not. It takes no place in any group's order, and its answer waits on none.
+    /// will not. It takes no place in any group's order, and its response waits on none.
     Ready {
         generation: u64,
         buckets: Option<Vec<Key>>,
@@ -146,7 +146,7 @@ impl MainProcessRequest {
         }
     }
 
-    /// Constructs the request that maps `completion`, the answer to
+    /// Constructs the request that maps `completion`, the response to
     /// `request` numbered `id`, into the device block tables of `group` under
     /// `slot`.
     pub(crate) fn map(
@@ -156,15 +156,15 @@ impl MainProcessRequest {
         request: &Request,
         completion: &Completion,
     ) -> Self {
-        let (mut encoded, mut answer) = (Vec::new(), Vec::new());
+        let (mut encoded, mut response) = (Vec::new(), Vec::new());
         request.encode(id, &mut encoded);
-        completion.encode(id, &mut answer);
+        completion.encode(id, &mut response);
 
         Self::Map {
             group,
             slot,
             request: encoded,
-            completion: answer,
+            completion: response,
         }
     }
 
@@ -177,7 +177,7 @@ impl MainProcessRequest {
         }
     }
 
-    /// Constructs the request that relays the session `open` opened and `opened` answered.
+    /// Constructs the request that relays the session `open` opened and `opened` responded.
     pub(crate) fn session(open: &Open, opened: &Opened) -> Self {
         Self::Session {
             open: Box::new(open.clone()),
@@ -197,14 +197,14 @@ impl MainProcessRequest {
 }
 
 /// A frame of the peer link from the scheduler node to a peer: `request`, numbered `id` by the
-/// scheduler node's link, which the answer states.
+/// scheduler node's link, which the response states.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ToPeer {
     pub(crate) id: u64,
     pub(crate) request: MainProcessRequest,
 }
 
-/// A frame of the peer link from a peer to the scheduler node: `response`, the answer to the
+/// A frame of the peer link from a peer to the scheduler node: `response`, the response to the
 /// request the scheduler node numbered `id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct FromPeer {
@@ -213,13 +213,13 @@ pub(crate) struct FromPeer {
 }
 
 /// One operation of the data plane (`crate::process::data_plane::DataPlane`) on a peer's
-/// ranks, with the arguments of the method that runs it there. The answer
+/// ranks, with the arguments of the method that runs it there. The response
 /// ([`MainProcessResponse::Operated`]) is the method's value in the link's encoding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataOperation {
     /// Releases the segments of device region `region` (the buffer pool's number: a KV region or
-    /// a state region) from segment `from` on, on every rank of `groups`. Answers the CUDA
+    /// a state region) from segment `from` on, on every rank of `groups`. Responds to the CUDA
     /// ordinals of the devices of the ranks that gave segments back.
     ReleaseSegments {
         groups: Vec<GroupId>,
@@ -227,29 +227,29 @@ pub enum DataOperation {
         from: u32,
     },
     /// Creates again the first `count` segments of device region `region` the ranks of `groups`
-    /// gave back, or all of them. Answers each such rank's segment table of the region.
+    /// gave back, or all of them. Responds to each such rank's segment table of the region.
     CreateSegments {
         groups: Vec<GroupId>,
         region: u8,
         count: Option<u32>,
     },
-    /// Answers the segment table of device region `region` of every rank of `groups`.
+    /// Responds to the segment table of device region `region` of every rank of `groups`.
     SegmentTables { groups: Vec<GroupId>, region: u8 },
-    /// Answers how many of the segments of device region `region` the ranks of `groups` gave
+    /// Responds how many of the segments of device region `region` the ranks of `groups` gave
     /// back every such rank has room for; none when no such rank splits its memory of it.
     FittingSegments { groups: Vec<GroupId>, region: u8 },
-    /// Answers the room of the device of every rank of `groups` whose memory of device region
+    /// Responds to the room of the device of every rank of `groups` whose memory of device region
     /// `region` is split.
     DeviceRooms { groups: Vec<GroupId>, region: u8 },
-    /// Answers how many of the segments of device region `region` the ranks of `groups` hold
+    /// Responds how many of the segments of device region `region` the ranks of `groups` hold
     /// every such rank holds beside its warm process in its GPU's quota; none when no such rank
     /// splits its memory of it.
     WarmSegments { groups: Vec<GroupId>, region: u8 },
-    /// Answers the room each GPU of the ranks that hold `regions` (each region's worker groups
+    /// Responds to the room each GPU of the ranks that hold `regions` (each region's worker groups
     /// and number) must hold for the process's warm process beside its own segments past each
     /// region's first (`WeightBinding::warm_rooms`).
     WarmRooms { regions: Vec<(Vec<GroupId>, u8)> },
-    /// Suspends the graph pools and releases every segment. Answers every rank's segment table.
+    /// Suspends the graph pools and releases every segment. Returns every rank's segment table.
     Sleep,
     /// Suspends the graph pools.
     SuspendGraphs,
@@ -259,27 +259,27 @@ pub enum DataOperation {
     SetKernels,
     /// Reserves what the ranks' processes hold beside their pools in their GPUs' quotas.
     ReserveServing,
-    /// Puts the redistribution of the routed experts made for `order` in place. Answers each
+    /// Puts the redistribution of the routed experts made for `order` in place. Responds to each
     /// rank's report.
     CommitExperts { order: BTreeMap<String, Vec<u32>> },
-    /// Answers the names of the weights every rank serves, in rank order and each rank's load
+    /// Responds to the names of the weights every rank serves, in rank order and each rank's load
     /// order: what the identity of the deployment's weights is the digest of.
     ServingOrder,
-    /// Answers once the process's own preparation of generation `generation` ended, or the
+    /// Responds once the process's own preparation of generation `generation` ended, or the
     /// preparation's failure: no shadow batch of the generation reaches its ranks before.
     Prepared { generation: u64 },
-    /// Answers the operators the process's ranks have no comparison for in the generation update
+    /// Responds to the operators the process's ranks have no comparison for in the generation update
     /// in flight, each with the reason: those their preparation added and those the shadow
     /// batches that reached them could not compare. Asked once the shadow pass ended.
     Uncompared,
-    /// Answers what a generation update that replaces `operators` asks of every rank's device
+    /// Responds what a generation update that replaces `operators` asks of every rank's device
     /// of the peer (`crate::process::binding::UpdateRoom`), its runners measured under
     /// `options`, the generation's graph options where they differ from the serving ones.
     UpdateRoom {
         operators: Vec<String>,
         options: Option<proto::config::GraphOptions>,
     },
-    /// Answers the bytes each GPU's quota limit of the peer falls by under `fractions`, every
+    /// Responds to the bytes each GPU's quota limit of the peer falls by under `fractions`, every
     /// rank's share of its GPU by the rank's number (`WeightBinding::lowered_limits`).
     LoweredLimits {
         fractions: std::collections::BTreeMap<u32, f64>,
@@ -288,7 +288,7 @@ pub enum DataOperation {
     SetFractions {
         fractions: std::collections::BTreeMap<u32, f64>,
     },
-    /// Runs an operation the daemon commands on every rank beside the batches. Answers the
+    /// Runs an operation the daemon commands on every rank beside the batches. Responds to the
     /// peer's ranks' [`RankReports`].
     Rank(RankOperation),
 }
@@ -302,24 +302,24 @@ pub enum DataOperation {
 #[serde(rename_all = "snake_case")]
 pub enum RankOperation {
     /// Prepares the copies that put each named routed-expert layer's experts in its order.
-    /// Answers [`RankReports::ExpertAllocations`].
+    /// Responds with [`RankReports::ExpertAllocations`].
     PrepareExperts { orders: BTreeMap<String, Vec<u32>> },
-    /// Runs the prepared copies beside the batches. Answers [`RankReports::None`] once they
+    /// Runs the prepared copies beside the batches. Responds with [`RankReports::None`] once they
     /// completed.
     StartExperts,
-    /// Abandons the prepared or copying redistribution. Answers [`RankReports::None`].
+    /// Abandons the prepared or copying redistribution. Responds with [`RankReports::None`].
     AbortExperts,
-    /// Loads the LoRA adapter at `path` into `slot`. Answers [`RankReports::Adapters`].
+    /// Loads the LoRA adapter at `path` into `slot`. Returns [`RankReports::Adapters`].
     LoadAdapter { slot: u32, path: PathBuf },
-    /// Releases `slot`'s adapter. Answers [`RankReports::Adapters`].
+    /// Releases `slot`'s adapter. Returns [`RankReports::Adapters`].
     UnloadAdapter { slot: u32 },
     /// The step values of a configuration revision (`proto::config::Tuning`), which the
     /// scheduler node relays to every peer before its own schedulers read them: the peer's
     /// control thread takes what it reads itself (its watchdog's bound, its report period, its
-    /// comparison bound, its NVTX ranges). Answers [`RankReports::None`].
+    /// comparison bound, its NVTX ranges). Responds with [`RankReports::None`].
     Tune(Box<proto::config::Tuning>),
     /// Reads the spans the process keeps in its rings that ended at or after `since`
-    /// (nanoseconds since the Unix epoch). Answers [`RankReports::Spans`].
+    /// (nanoseconds since the Unix epoch). Responds with [`RankReports::Spans`].
     ReadSpans { since: u64 },
 }
 
@@ -434,7 +434,7 @@ pub(crate) struct Stall {
     reason = "a batch's output travels by value once per batch, in the frame it is decoded from"
 )]
 pub(crate) enum MainProcessResponse {
-    /// Answers the relayed session ([`MainProcessRequest::Session`]) once the peer's ranks are
+    /// Responds to the relayed session ([`MainProcessRequest::Session`]) once the peer's ranks are
     /// open, bound, spawned and warm: what the scheduler node grants, places and schedules them by.
     Placed {
         /// The TCP address of the peer's host's Storage Server (`StorageLaunch::tcp`), at
@@ -464,7 +464,7 @@ pub(crate) enum MainProcessResponse {
         /// process has ended, with every earlier one ended.
         ended: u64,
     },
-    /// Answers a data plane's operation ([`MainProcessRequest::Data`]).
+    /// Responds to a data plane's operation ([`MainProcessRequest::Data`]).
     Operated {
         /// The operation's value, in the link's own encoding (MessagePack).
         #[serde(with = "serde_bytes")]

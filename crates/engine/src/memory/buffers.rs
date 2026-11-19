@@ -138,7 +138,7 @@ use service::lock;
 pub(crate) const UNIT_BYTES: u64 = 256;
 
 /// A byte of the media memory a rank reaches: the region whose memory holds it, by the number
-/// the answer to `Open` gave it; the rank index of the rank whose memory it is (its own, or
+/// the response to `Open` gave it; the rank index of the rank whose memory it is (its own, or
 /// another rank's of its process); and its offset from that memory's first byte (a product
 /// buffer's, the trajectory rows' for the slot region, or a part's of a host region).
 pub(crate) type Place = (u8, u32, u64);
@@ -1278,7 +1278,7 @@ mod tests {
             .unwrap();
     }
 
-    /// Hands `tables` the `Copy` that answers `request`, one key from `from` to `to` in
+    /// Hands `tables` the `Copy` that responds `request`, one key from `from` to `to` in
     /// `encodings`, and starts it as the next batch would.
     fn started(
         tables: &mut BlockTables,

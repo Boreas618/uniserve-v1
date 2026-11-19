@@ -158,10 +158,7 @@ fn a_request_timeline_links_the_request_to_its_batch_on_every_rank() {
         .iter()
         .find(|event| event["ph"] == "X" && event["pid"] == rank1)
         .expect("the rank 1 stage");
-    assert_eq!(
-        copy_in["args"],
-        json!({"batch": "7", "stage": "copy_in"})
-    );
+    assert_eq!(copy_in["args"], json!({"batch": "7", "stage": "copy_in"}));
 
     // Each arrow starts on the membership record and ends on the batch's
     // first span of a rank.
@@ -269,7 +266,7 @@ fn a_span_without_its_end_is_refused() {
     assert!(message.contains("`end`"), "{message}");
 }
 
-/// An admin socket that answers `POST /admin/query` as the daemon does: the
+/// An admin socket that responds to `POST /admin/query` as the daemon does: the
 /// rows of a statement given as the form field `q`, and a refusal of an
 /// empty one.
 fn serve(socket: std::path::PathBuf, rows: Value) {
@@ -305,7 +302,7 @@ fn serve(socket: std::path::PathBuf, rows: Value) {
 }
 
 /// `timeline::read` sends the filter's statement to the admin socket and
-/// reads the rows it answers with into spans the trace converts.
+/// reads the rows it responds with into spans the trace converts.
 #[test]
 fn spans_are_read_through_the_admin_socket() {
     let directory = tempfile::tempdir().expect("a scratch directory");

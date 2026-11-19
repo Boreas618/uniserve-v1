@@ -11,7 +11,7 @@
 //! An operand takes as many axes as the tensor library's strided operations do,
 //! [`MAX_DIMS`](tensor::nditer::MAX_DIMS): a tensor is a kernel argument whenever the CPU backend
 //! can compute on it. Launch code works in the 64-bit words a kernel reads, so the extents and
-//! strides are answered as `u64`.
+//! strides are returned as `u64`.
 
 use std::fmt;
 

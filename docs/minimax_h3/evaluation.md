@@ -23,7 +23,7 @@ words() {
 }
 
 # server NAME [VARIABLE=VALUE...] -- COMMAND...: a server on this host's port 18083, ready once
-# /health answers, run with the environment variables given.
+# /health responses, run with the environment variables given.
 server() {
   local name=$1 environment=
   shift
@@ -65,7 +65,7 @@ uniserve() {
 
 # video NAME SERVER SERVED WORKLOAD MEASURED [FIELD...]: a point that sends the rows of
 # workloads/WORKLOAD-warmup.jsonl unmeasured, then the first MEASURED rows of WORKLOAD.jsonl one at
-# a time, to /v1/videos/sync of SERVER under the model name SERVED, each answer validated as the
+# a time, to /v1/videos/sync of SERVER under the model name SERVED, each response validated as the
 # 1344x768, 24-fps MP4 with a stereo 32-kHz soundtrack every workload of this page states. A FIELD
 # is `load.KEY=VALUE`, `video.KEY=VALUE` or `KEY=VALUE` (TOML values), which adds that field to the
 # point's load, its video table or the point itself: `load.max_concurrency` (1 unless given),

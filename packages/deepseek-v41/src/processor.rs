@@ -2,7 +2,7 @@
 //! (`encoding/encoding.py`), and a completion parsed into its content.
 //!
 //! ```text
-//! <｜begin▁of▁sentence｜><｜System｜>{system}<｜User｜>{user}<｜Assistant｜></think>{answer}<｜end▁of▁sentence｜>
+//! <｜begin▁of▁sentence｜><｜System｜>{system}<｜User｜>{user}<｜Assistant｜></think>{response}<｜end▁of▁sentence｜>
 //! <｜User｜>{user}<｜Assistant｜></think>                    chat: the reasoning closed at once
 //! <｜User｜>{user}<｜Assistant｜><think>                     thinking: the model reasons first
 //! ```
@@ -11,7 +11,7 @@
 //! stated; a thinking conversation opens with its reasoning effort as a system turn, `Reasoning
 //! Effort: {budget} (range 1-100, ...)`, the request's `reasoning_effort` (1 to 100, or `low`
 //! 50, `high` 75, `max` 100; `high` unless stated) joined with the first system message. A
-//! system message is a `<｜System｜>` turn, which the assistant answers as it answers a user
+//! system message is a `<｜System｜>` turn, which the assistant responds to as it responds to a user
 //! turn. An earlier turn keeps its reasoning only in thinking mode after the last user turn, as
 //! the encoding drops it otherwise.
 
@@ -147,13 +147,13 @@ impl Processor for Encoding {
                 _ => prompt.push_str(&content),
             }
 
-            // A user turn the assistant answers next opens the assistant's turn, as does a
+            // A user turn the assistant responds to next opens the assistant's turn, as does a
             // system turn after the conversation's first.
-            let answered = turns
+            let responded = turns
                 .get(index + 1)
                 .is_none_or(|next| next.role == "assistant");
             let opens = turn.role == "user" || (asks(turn) && !(index == 0 && leading_system));
-            if opens && answered {
+            if opens && responded {
                 prompt.push_str(ASSISTANT);
                 let reasons = thinking && last_user.is_some_and(|last| index >= last);
                 prompt.push_str(if reasons { THINK } else { THOUGHT });

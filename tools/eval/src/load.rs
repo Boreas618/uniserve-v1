@@ -168,7 +168,7 @@ pub type Inspect = Box<dyn Fn(&mut [Record]) + Send + Sync>;
 /// Runs the warm-up and the measured requests: every row once at its arrival,
 /// within the concurrency limit, then waits for all of them. When every row
 /// names a session, the sessions run at once, each sending its next row once its
-/// previous one answered (a trace measures each session's cold first request,
+/// previous one responded (a trace measures each session's cold first request,
 /// so it sends no warm-up); a trace needs an unbounded rate.
 ///
 /// # Errors
@@ -219,7 +219,7 @@ pub async fn run(
                 tokio::spawn(async move {
                     let mut completed = Vec::new();
                     for (index, row) in sequence {
-                        // Arrival follows this session's previous answer.
+                        // Arrival follows this session's previous response.
                         completed.push((index, submit(row, Some(clock.now())).await));
                     }
                     completed
@@ -257,7 +257,7 @@ pub async fn run(
 /// of it waits no longer.
 const ENDED_PHASES: [&str; 3] = ["committed", "rolled_back", "abandoned"];
 /// Seconds between attempts to reopen the event subscription while the admin
-/// socket does not answer.
+/// socket does not respond.
 const EVENT_RETRY_S: f64 = 1.0;
 /// The deployment's events a timeline records, as the store's subscription
 /// streams them: what its node, engines and updates log
@@ -281,7 +281,7 @@ pub struct Deployment {
 /// The timeline record a load fills as it proceeds (so a failed load leaves
 /// what it observed): `load_start`, the run's clock at t = 0; `clock_offset`,
 /// the wall clock less it; `issue_end_s`; per change its declaration,
-/// `issued_s`, `ended_s` and what answered it; and every event of the
+/// `issued_s`, `ended_s` and what responded to it; and every event of the
 /// deployment's log, process and revision events ([`EVENTS`]) with
 /// `received_s` and, from its own time, `at_s`. Times ending in `_s` are
 /// seconds from t = 0.
@@ -419,7 +419,7 @@ pub async fn timeline(
                 let mut timeline = lock(&record);
                 if let Some(entry) = entry(&mut timeline, index) {
                     match result {
-                        Ok(answer) => entry.extend(answer),
+                        Ok(response) => entry.extend(response),
                         Err(error) => {
                             entry.insert("error".into(), format!("{error:#}").into());
                         }
@@ -672,7 +672,7 @@ fn entry(timeline: &mut Map<String, Value>, index: usize) -> Option<&mut Map<Str
         .and_then(Value::as_object_mut)
 }
 
-/// Waits for a change's time, acts, and returns what answered it.
+/// Waits for a change's time, acts, and returns what responded to it.
 #[expect(
     clippy::too_many_arguments,
     reason = "the change's context, each one's own"
@@ -842,9 +842,9 @@ async fn disconnect(count: usize, order: &str, state: &State) -> Result<Map<Stri
             .filter(|index| aborted.contains(index))
             .collect()
     };
-    let mut answer = Map::new();
+    let mut response = Map::new();
     if ended.len() != count {
-        answer.insert(
+        response.insert(
             "error".into(),
             format!(
                 "{} requests ended before their cancellation",
@@ -853,8 +853,8 @@ async fn disconnect(count: usize, order: &str, state: &State) -> Result<Map<Stri
             .into(),
         );
     }
-    answer.insert("cancelled".into(), json!(ended));
-    Ok(answer)
+    response.insert("cancelled".into(), json!(ended));
+    Ok(response)
 }
 
 /// A change's action: a policy package applied, a signal, or a command.
@@ -893,10 +893,10 @@ async fn act(
             .map(|(_, number)| *number)
             .context("a known signal")?;
         send_signal(target.0, number)?;
-        let mut answer = Map::new();
-        answer.insert("pid".into(), target.0.into());
-        answer.insert("cmdline".into(), target.1.into());
-        return Ok(answer);
+        let mut response = Map::new();
+        response.insert("pid".into(), target.0.into());
+        response.insert("cmdline".into(), target.1.into());
+        return Ok(response);
     }
     run_command(&change.command, deployment, timeout_s).await
 }
@@ -923,16 +923,16 @@ async fn run_command(
         .map_err(|_| anyhow!("the command outlived {timeout_s}s"))??;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
-    let mut answer = Map::new();
-    answer.insert("returncode".into(), output.status.code().into());
-    answer.insert("output".into(), text.into());
+    let mut response = Map::new();
+    response.insert("returncode".into(), output.status.code().into());
+    response.insert("output".into(), text.into());
     if !output.status.success() {
-        answer.insert(
+        response.insert(
             "error".into(),
             format!("exit status {:?}", output.status.code()).into(),
         );
     }
-    Ok(answer)
+    Ok(response)
 }
 
 /// Sends a signal to a process.
@@ -990,11 +990,11 @@ async fn signal_on_host(change: &Change, host: &str, timeout_s: f64) -> Result<M
         matches.len(),
         change.process
     );
-    let mut answer = Map::new();
-    answer.insert("host".into(), host.into());
-    answer.insert("pid".into(), matches[0].0.into());
-    answer.insert("cmdline".into(), matches[0].1.clone().into());
-    Ok(answer)
+    let mut response = Map::new();
+    response.insert("host".into(), host.into());
+    response.insert("pid".into(), matches[0].0.into());
+    response.insert("cmdline".into(), matches[0].1.clone().into());
+    Ok(response)
 }
 
 /// `uniserve-eval signal-process`: reads `{"process": PATTERN, "signal": NAME}`
@@ -1091,7 +1091,7 @@ fn signal_target(change: &Change, deployment: &Deployment) -> Result<(u32, Strin
 /// Reads the deployment's events ([`EVENTS`]) into the timeline until
 /// stopped: every one the store keeps, from its oldest, through the store's
 /// subscription, `at_s` placing an event's own time on the load's clock. While
-/// the admin socket does not answer or the stream breaks, the first error of
+/// the admin socket does not respond or the stream breaks, the first error of
 /// each outage is recorded and the subscription reopened every second after
 /// the last message read.
 async fn read_events(

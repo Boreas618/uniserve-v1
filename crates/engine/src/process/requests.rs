@@ -9,7 +9,7 @@
 //! chose it among the deployment's replicas, each scheduler being one, so the engine makes no
 //! choice of its own. A request that names none, or names no scheduler of this engine (a
 //! request resubmitted to another epoch), goes to the scheduler with the fewest requests in
-//! flight ([`candidate`]). The engine answers `Accepted`, naming the scheduler, and hands the
+//! flight ([`candidate`]). The engine responds with `Accepted`, naming the scheduler, and hands the
 //! request to it as `Message::AddRequest`.
 //!
 //! Each front numbers its own requests. The engine gives every request it admits an identity of
@@ -221,7 +221,7 @@ impl MainProcess {
 
         if let proto::request::Request::Generation(generation) = &mut input {
             // An adapter's tensors load into their slot, and no kernel package of this epoch
-            // computes with an adapter: the base model's text would answer for another model's.
+            // computes with an adapter: the base model's text would stand in for another model's.
             if generation.adapter != 0 {
                 let message = format!(
                     "the adapter in slot {} is loaded, and no kernel package of this epoch \

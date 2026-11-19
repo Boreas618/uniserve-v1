@@ -567,7 +567,7 @@ fn digest(directory: &Path) -> anyhow::Result<String> {
         );
     }
     let metadata: Metadata =
-        serde_json::from_slice(&output.stdout).context("reading cargo metadata's answer")?;
+        serde_json::from_slice(&output.stdout).context("reading cargo metadata's response")?;
     let resolve = metadata
         .resolve
         .context("cargo metadata resolved no dependencies")?;

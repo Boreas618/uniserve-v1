@@ -10,7 +10,7 @@ description = "The built-in schedule: first come first served, running requests 
 uniserve.workspace = true
 
 [dev-dependencies]
-# The base the unit tests answer the schedule's calls from.
+# The base the unit tests serve the schedule's calls from.
 uniserve-testing.workspace = true
 
 [lints]

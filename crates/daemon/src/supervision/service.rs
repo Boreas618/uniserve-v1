@@ -142,7 +142,7 @@ impl Local {
     /// Replies to one request for this node, served for `owner` as `asker` asked: a launch's exit
     /// report goes to its asker.
     ///
-    /// `None` for a preparation, which is answered once it ends: its reply then
+    /// `None` for a preparation, which is responded to once it ends: its reply then
     /// comes from [`Local::prepared`].
     fn reply(&mut self, owner: Owner, asker: Asker, request: &Request) -> Option<Reply> {
         let mut reply = Reply {
@@ -402,7 +402,7 @@ pub(crate) enum Role {
     /// commanded.
     Requests(u64),
     /// A client of the socket that is no link of an engine: the daemon's own clients and the
-    /// clients an engine's workers open. It asks and is answered, and nothing addresses it.
+    /// clients an engine's workers open. It asks and is responded to, and nothing addresses it.
     Client,
 }
 
@@ -864,7 +864,7 @@ impl LeaderService {
         }
     }
 
-    /// Answers connection `connection`'s hello: it takes the role the hello states, or is
+    /// Responds connection `connection`'s hello: it takes the role the hello states, or is
     /// refused. Returns whether it stays.
     fn greet(&mut self, connection: u64, hello: &Hello) -> bool {
         let agreed = Role::of_hello(hello, &self.links);
@@ -1064,8 +1064,8 @@ impl LeaderService {
         Ok(())
     }
 
-    /// Follows a spawn connection `asker` asked for, `reply` being its answer when a node
-    /// answered at once, to the process it started: the daemon's engine control starts a
+    /// Follows a spawn connection `asker` asked for, `reply` being its response when a node
+    /// responded at once, to the process it started: the daemon's engine control starts a
     /// deployment's first epoch, its relaunches and its standbys over its own connections, and
     /// the updater, which records every engine of the deployment, is told of each such start
     /// ([`Self::started`]). A spawn a member serves is told once the member's reply arrives.
@@ -1220,8 +1220,8 @@ impl LeaderService {
                             .then_some(member.node_rank)
                     })
                     .collect();
-                // Only a stop and an empty request name no node, and both are answered at once: the
-                // one request answered later, a preparation, names its node.
+                // Only a stop and an empty request name no node, and both are responded to at once: the
+                // one request responded later, a preparation, names its node.
                 let reply = self.local.reply(owner, asker, request)?;
                 if awaiting.is_empty() {
                     return Some(reply);
@@ -1299,7 +1299,7 @@ pub(crate) fn serve_member(
                 })) => {
                     let asker = Asker::of_wire(connection);
                     let reply = match Owner::try_from(owner) {
-                        // A preparation is answered once it ends, below.
+                        // A preparation is responded to once it ends, below.
                         Ok(owner) => local.reply(owner, asker, &request),
                         Err(error) => Some(failed(&request, error)),
                     };

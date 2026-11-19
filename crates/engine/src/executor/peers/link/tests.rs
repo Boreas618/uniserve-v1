@@ -292,7 +292,7 @@ fn request_round_trip(id: u64, request: MainProcessRequest) -> MainProcessReques
     frame.request
 }
 
-/// `response` as the scheduler node reads it from the frame a peer answered request `id` with.
+/// `response` as the scheduler node reads it from the frame a peer responded to request `id` with.
 fn response_round_trip(id: u64, response: MainProcessResponse) -> MainProcessResponse {
     let frame = round_trip(&FromPeer { id, response });
     assert_eq!(frame.id, id);

@@ -417,9 +417,9 @@ fn a_repeated_request_finds_its_conditioning_and_makes_no_text_encoding() {
     harness.settle(200);
     completed(&harness, id);
     let committed = harness
-        .answers()
+        .responses()
         .into_iter()
-        .find_map(|answer| match answer {
+        .find_map(|response| match response {
             (Request::Commit { key, .. }, Completion::Committed) => Some(key),
             _ => None,
         })
@@ -434,9 +434,9 @@ fn a_repeated_request_finds_its_conditioning_and_makes_no_text_encoding() {
     });
     harness.settle(200);
     completed(&harness, repeated);
-    let pinned = harness.answers().into_iter().any(|answer| {
+    let pinned = harness.responses().into_iter().any(|response| {
         matches!(
-            answer,
+            response,
             (Request::Pin { keys, .. }, Completion::Pinned { blocks, .. })
                 if keys == [committed] && blocks.len() == 1
         )
@@ -465,9 +465,9 @@ fn a_repeated_request_finds_its_conditioning_and_makes_no_text_encoding() {
 
 /// Requests of the same inputs admitted together each encode their own conditioning, since none
 /// is cached when they are admitted: the first commit caches it under its key and a later one is
-/// answered `Duplicate`, which leaves that request's block private to it and gives it no other
+/// responded to with `Duplicate`, which leaves that request's block private to it and gives it no other
 /// (BP §11 `Commit`), so its request holds the conditioning it encoded, allocates nothing more,
-/// and every request completes (SD §3.5 `answered`, §4.3).
+/// and every request completes (SD §3.5 `responded`, §4.3).
 #[test]
 fn requests_of_the_same_inputs_admitted_together_each_complete_with_their_own_conditioning() {
     let mut harness = Deployment::video(&[&pipeline().phases])
@@ -491,13 +491,13 @@ fn requests_of_the_same_inputs_admitted_together_each_complete_with_their_own_co
         completed(&harness, id);
     }
     let duplicates = harness
-        .answers()
+        .responses()
         .into_iter()
-        .filter(|answer| matches!(answer, (Request::Commit { .. }, Completion::Duplicate)))
+        .filter(|response| matches!(response, (Request::Commit { .. }, Completion::Duplicate)))
         .count();
     assert!(
         duplicates > 0,
-        "a later commit of the same key is answered Duplicate"
+        "a later commit of the same key is responded to Duplicate"
     );
 }
 
@@ -517,9 +517,9 @@ fn a_conditioning_its_admission_will_pin_takes_no_units_of_the_buffers() {
     let id = harness.submit_video(first.clone());
     harness.run_until(60, |harness| {
         harness
-            .answers()
+            .responses()
             .into_iter()
-            .any(|answer| matches!(answer, (Request::Commit { .. }, Completion::Committed)))
+            .any(|response| matches!(response, (Request::Commit { .. }, Completion::Committed)))
     });
 
     // The first request stays on the device, holding its products and its conditioning.

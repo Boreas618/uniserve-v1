@@ -24,7 +24,7 @@
 //!   worker's card states a bootstrap (the sidecar's own address), so the frontend sends the
 //!   decode worker its half of the request beside the prefill's, both naming one bootstrap room:
 //!   the decode half is served as one request routed to both replicas, and the prefill half
-//!   answers with the room and ends once that request's prompt is computed.
+//!   responds with the room and ends once that request's prompt is computed.
 //! - **Events** ([`events`]). Each worker relays its replicas' KV events, which their
 //!   schedulers publish in SGLang's format (`kv_events_config`), to its own publisher as
 //!   Dynamo's KV events, and publishes each rank's KV pages in use as its load (`kv_metrics`).
@@ -675,7 +675,7 @@ impl Core {
         }
     }
 
-    /// The prefill half of a disaggregated request: answers with its bootstrap room, then ends
+    /// The prefill half of a disaggregated request: responds with its bootstrap room, then ends
     /// once its decode half's request computed the prompt.
     async fn prefill(
         &self,

@@ -174,15 +174,15 @@ use crate::runtime::{Open, Opened};
 /// version 33 never sends either but an operator's command.
 pub const VERSIONS: service::Versions = service::Versions::new(33, 34);
 
-/// How long a server of another host may take to answer a request it answers from what it holds
+/// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission or cancellation, a connector's
-/// pages): a host whose server does not answer within it is taken as unresponsive, so a transfer
+/// pages): a host whose server does not respond within it is taken as unresponsive, so a transfer
 /// there fails rather than holding its task. Connecting to the host is
 /// bounded alike. A server of this host has no such bound: its end closes the connection.
-pub const ANSWER: Duration = Duration::from_secs(2);
+pub const RESPONSE: Duration = Duration::from_secs(2);
 
-/// How long a server of another host may take to answer an exposure ([`Request::Expose`]),
-/// which it answers once its Transfer Server registered the regions with its NIXL agent: pinning
+/// How long a server of another host may take to respond to an exposure ([`Request::Expose`]),
+/// which it responds once its Transfer Server registered the regions with its NIXL agent: pinning
 /// a host region's part of tens of GiB takes seconds there, and the bound lies far above it, so
 /// that only a host that stopped responding reaches it.
 pub const EXPOSURE: Duration = Duration::from_secs(120);
@@ -1209,7 +1209,7 @@ pub struct Lent {
 pub type NamedRun = (String, u32, u32);
 
 /// Where one rank of a lent owner's group holds its part of the units of a region: on the host
-/// whose Storage Server listens at `endpoint` (`None` for the host that answers), in the runs
+/// whose Storage Server listens at `endpoint` (`None` for the host that responds), in the runs
 /// it placed there, laid out as `layout` states.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LentRank {
@@ -1790,12 +1790,12 @@ pub enum ErrorKind {
 }
 
 impl Request {
-    /// How long a server of another host may take to answer this request: [`EXPOSURE`] for an
-    /// exposure, [`ANSWER`] for every other request a client of another host makes.
+    /// How long a server of another host may take to respond to this request: [`EXPOSURE`] for an
+    /// exposure, [`RESPONSE`] for every other request a client of another host makes.
     pub fn remote_deadline(&self) -> Duration {
         match self {
             Self::Expose { .. } => EXPOSURE,
-            _ => ANSWER,
+            _ => RESPONSE,
         }
     }
 }

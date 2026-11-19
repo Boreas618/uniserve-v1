@@ -115,7 +115,7 @@ fn continuing(id: u64, of: u64, tokens: u32, more: u32, max: usize) -> Generatio
 
 /// Runs token request `id` until it was sent at least `tokens` tokens, then ends it as
 /// migratable with nothing of it in flight: `Pause`, one step that applies its call in flight,
-/// and a drain whose deadline has passed (SD §3.8). Steps until the drain is answered, and
+/// and a drain whose deadline has passed (SD §3.8). Steps until the drain is responded to, and
 /// resumes. Returns its owner on group [`A`], the tokens it was sent and the cache positions its
 /// calls wrote, `0..written`.
 fn migrate(harness: &mut Harness, id: RequestId, tokens: usize) -> (OwnerId, Vec<u32>, u32) {
@@ -307,10 +307,10 @@ fn an_admission_pins_the_device_part_of_its_hit_and_loads_the_host_part_after_it
     harness.settle(100);
     let keys = chain(0, &prompt(1, 12));
     let stored = |harness: &Harness| {
-        let answers = harness.answers().into_iter();
-        let stored = answers.filter(|answer| {
+        let responses = harness.responses().into_iter();
+        let stored = responses.filter(|response| {
             matches!(
-                answer,
+                response,
                 (Request::Finish { ok: true, .. }, Completion::Stored { .. })
             )
         });
@@ -325,8 +325,13 @@ fn an_admission_pins_the_device_part_of_its_hit_and_loads_the_host_part_after_it
     harness.apply(Message::Flush(reply));
     assert!(flushed.try_recv().is_ok());
     let evicted = |harness: &Harness| {
-        let mut answers = harness.answers().into_iter();
-        answers.any(|answer| matches!(answer, (Request::Evict { .. }, Completion::Evicted { .. })))
+        let mut responses = harness.responses().into_iter();
+        responses.any(|response| {
+            matches!(
+                response,
+                (Request::Evict { .. }, Completion::Evicted { .. })
+            )
+        })
     };
     harness.run_until(10, |harness| evicted(harness));
 

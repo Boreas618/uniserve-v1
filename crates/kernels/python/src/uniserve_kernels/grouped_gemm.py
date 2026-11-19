@@ -465,7 +465,7 @@ class GroupedGemm:
         fields: tuple[int, ...],
     ):
         """Read the next published tile's ``fields`` into ``tile_info`` and
-        release its stage; answers whether the tile is valid.
+        release its stage; returns whether the tile is valid.
 
         The caller advances ``tile_info_consumer_state``: the DSL carries a
         loop's state through the names its body assigns or calls methods on,

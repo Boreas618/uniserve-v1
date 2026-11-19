@@ -526,10 +526,10 @@ message Command {
     // first claim). Sent to the scheduler node's main process, which has
     // every rank it holds, on its host and on its peers' hosts, create the
     // segments of its regions their devices' quotas now hold, grants them,
-    // and has its schedulers grow their regions into them. Answered by
+    // and has its schedulers grow their regions into them. Responded by
     // nothing; a target promoted with `grow` takes each one as it comes.
     Grow grow = 9;
-    // The answer to the target's `RoomWanted` of the same `id`: the serving
+    // The response to the target's `RoomWanted` of the same `id`: the serving
     // engines made the room, or `refused` states why they could not, and the
     // update is abandoned.
     Room room = 10;
@@ -594,7 +594,7 @@ message Drain {
   uint64 deadline_ms = 2;
   // The epoch that serves next has another layout: the engine gives its
   // device regions back to the quota by `Resize` as its requests end, and
-  // answers `Drained` once its regions answered the last one.
+  // responds with `Drained` once its regions responded to the last one.
   bool shrink = 3;
   // The epoch that serves next processes requests otherwise (other model
   // files): no request this engine holds can continue there, so the engine
@@ -623,7 +623,7 @@ message Pause {
 message Grow {}
 
 message Room {
-  // The `RoomWanted` this answers.
+  // The `RoomWanted` this responds.
   uint64 id = 1;
   // Why the room could not be made; empty when it was.
   string refused = 2;
@@ -657,7 +657,7 @@ message Report {
     // The engine serves: its start completed, or `Promote` took effect.
     Serving serving = 8;
     // `Drain` took effect: the engine holds no request (each ended by itself
-    // or as migratable), with `shrink` its regions answered their last
+    // or as migratable), with `shrink` its regions responded to their last
     // `Resize`, and it is parked.
     Drained drained = 9;
     // A job ran past half the watchdog timeout.
@@ -737,7 +737,7 @@ message Parked {
 // the quota must hold beside everything it reserves for the start to go on.
 // The start waits for the `Room` of the same `id`.
 message RoomWanted {
-  // Numbers the asks of one engine, which its `Room` answers name.
+  // Numbers the asks of one engine, which its `Room` responds name.
   uint64 id = 1;
   repeated GpuRoom devices = 2;
 }

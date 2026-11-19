@@ -47,7 +47,7 @@ Tensor operations are the same on every device. Each one validates shapes and el
 
 The rules a backend can rely on:
 
-- The CPU and a backend device are never the same device, so the operands of an operation are all CPU storages or all backend storages; mixing them is a `DeviceMismatchBinaryOp` error. For two backend devices the answer is that of `BackendDevice::same_device`, asked of the first operand's device.
+- The CPU and a backend device are never the same device, so the operands of an operation are all CPU storages or all backend storages; mixing them is a `DeviceMismatchBinaryOp` error. For two backend devices the result is that of `BackendDevice::same_device`, asked of the first operand's device.
 - `Tensor::to_device` returns the tensor itself when the target is the same device, copies through `storage_from_cpu_storage` from the CPU to a backend device, copies through `to_cpu_storage` from a backend device to the CPU, and is an error between two backend devices that are not the same device. Both copies keep every element at its position, so a view keeps its layout.
 - Tensors built from host values on a backend device (`Tensor::new`, `from_vec`, `from_slice`, `from_raw_buffer`) are built on the host and copied with `storage_from_cpu_storage`.
 - Reading values (`to_vec*`, `to_scalar`, `Display`) calls `to_cpu_storage`.

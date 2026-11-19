@@ -342,7 +342,7 @@ mod tests {
 
     use super::*;
 
-    /// The rows of `sql` over `recorder`'s store, as `/admin/query` answers them.
+    /// The rows of `sql` over `recorder`'s store, as `/admin/query` responds to them.
     async fn rows(recorder: &Recorder, sql: &str) -> Value {
         let rows = recorder.store().query(sql).await.unwrap().json().unwrap();
         serde_json::from_slice(&rows).unwrap()

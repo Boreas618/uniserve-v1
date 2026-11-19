@@ -7,27 +7,27 @@ The package's ``forward`` runs in an instance of the deployment's wasm32
 module once per captured bucket and is replayed from then on.
 
 - **The package computes the native family's logits.** Six prompts, each
-  answered alone, greedily, with the twenty most likely tokens at every
+  responded alone, greedily, with the twenty most likely tokens at every
   generated position (``top_logprobs``) and at every prompt position
-  (``prompt_logprobs``), are answered by the engine's own Qwen3 family and
+  (``prompt_logprobs``), are responded to by the engine's own Qwen3 family and
   by the package on the same buckets: prefills of 512 and 2048 tokens,
   decodes of 1, 8 and 32 rows. One request at a time, each prefill runs in
   the bucket of its prompt's length and each decode in the bucket of one
-  row, so both deployments compute the same batches, and every answer is
+  row, so both deployments compute the same batches, and every response is
   equal bit for bit, tokens, logprobs and prompt logprobs alike (a JSON
   float is the shortest text of its binary value): the logprobs are the
   logits' log-softmax by the same sampler, so equal logprobs at every
-  position state equal logits. Both deployments' answers are written to the
+  position state equal logits. Both deployments' responses are written to the
   case's directory as the server sent them (``native.jsonl``,
   ``package.jsonl``), one line a prompt, the format of a recorded reference
-  that a later tree's answers are compared with line by line.
+  that a later tree's responses are compared with line by line.
 - **A package is replaced at a step boundary under load.** While a closed
   loop of greedy requests runs, the deployment's ``main`` is replaced by
   ``tests/deployments/qwen3-successor``'s, which registers the dense model
   alone, and the command is run again: the next package builds another
   module, whose model a kernel generation opens beside the serving one over
   the same weights, captures every graph with and switches to at a step
-  boundary. No request fails, every answer of a prompt before, across and
+  boundary. No request fails, every response of a prompt before, across and
   after the switch holds to its first one by vLLM's near-tie rule (the
   batches a closed loop forms differ in rows, and decode buckets of other
   rows reduce in another order), and the update commits once it stood its
@@ -70,7 +70,7 @@ OPTIONS: dict[str, Any] = {
     },
 }
 
-#: The prompts the comparison answers, short ones and two of many records,
+#: The prompts the comparison responds, short ones and two of many records,
 #: which prefill in the larger bucket.
 PROMPTS = (
     "Name the planets of the solar system in order from the sun.",
@@ -81,12 +81,12 @@ PROMPTS = (
     chat.long_prompt(40),
 )
 
-#: The tokens each compared answer generates, and the candidates it reports
+#: The tokens each compared response generates, and the candidates it reports
 #: at each generated and each prompt position.
 MAX_TOKENS = 32
 TOP = 20
 
-#: The fields of an answer that name its response rather than compute it.
+#: The fields of a response that name its response rather than compute it.
 UNCOMPARED = ("id", "created")
 
 #: The `main` of a deployment that serves the package.
@@ -129,7 +129,7 @@ def dependencies(repository: Path) -> dict[str, Any]:
 
 
 def scored(base_url: str, prompt: str) -> str:
-    """The answer to `prompt`, greedy, with the logprobs of every generated
+    """The response to `prompt`, greedy, with the logprobs of every generated
     and every prompt position, as the server sent it.
     """  # noqa: D205
     response = httpx.post(
@@ -151,22 +151,22 @@ def scored(base_url: str, prompt: str) -> str:
     return response.text.strip()
 
 
-def computed(answer: str) -> dict[str, Any]:
-    """What an answer computed: everything it states but the fields that
+def computed(response: str) -> dict[str, Any]:
+    """What a response computed: everything it states but the fields that
     name the response.
     """  # noqa: D205
-    fields = json.loads(answer)
+    fields = json.loads(response)
     for field in UNCOMPARED:
         fields.pop(field, None)
     return fields
 
 
-def positions(answer: dict[str, Any]) -> int:
-    """The positions an answer states logprobs at: its generated positions
+def positions(response: dict[str, Any]) -> int:
+    """The positions a response states logprobs at: its generated positions
     and its prompt positions after the first, which no token precedes.
     """  # noqa: D205
-    generated = answer["choices"][0]["logprobs"]["content"]
-    prompt = [position for position in answer["prompt_logprobs"] if position]
+    generated = response["choices"][0]["logprobs"]["content"]
+    prompt = [position for position in response["prompt_logprobs"] if position]
     return len(generated) + len(prompt)
 
 
@@ -185,9 +185,9 @@ def test_the_package_computes_the_native_family_s_logits(
         package = [scored(server.base_url, prompt) for prompt in PROMPTS]
         log = Path(server.log_path).read_text(errors="replace")
 
-    for name, answers in (("native", native), ("package", package)):
+    for name, responses in (("native", native), ("package", package)):
         (deployments.directory / f"{name}.jsonl").write_text(
-            "".join(f"{answer}\n" for answer in answers)
+            "".join(f"{response}\n" for response in responses)
         )
 
     # The rank served the package's model, built from the crate.
@@ -200,14 +200,14 @@ def test_the_package_computes_the_native_family_s_logits(
 
 class Traffic:
     """A closed loop of greedy requests, one per prompt, that records every
-    answer's ranked tokens and every failure as it happens.
+    response's ranked tokens and every failure as it happens.
     """  # noqa: D205
 
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url
         self.failures: list[str] = []
-        #: Each prompt's answers, in the order they completed.
-        self.answers: dict[str, list[list[tuple[str, set[str]]]]] = {
+        #: Each prompt's responses, in the order they completed.
+        self.responses: dict[str, list[list[tuple[str, set[str]]]]] = {
             prompt: [] for prompt in LOOP_PROMPTS
         }
         self.completed = 0
@@ -230,7 +230,7 @@ class Traffic:
     def _loop(self, prompt: str) -> None:
         while not self._stop.is_set():
             try:
-                answer = chat.complete(
+                response = chat.complete(
                     self.base_url,
                     chat.body(
                         SERVED_MODEL,
@@ -248,12 +248,12 @@ class Traffic:
                     self._progress.notify_all()
                 return
             with self._progress:
-                self.answers[prompt].append(chat.ranked_tokens(answer))
+                self.responses[prompt].append(chat.ranked_tokens(response))
                 self.completed += 1
                 self._progress.notify_all()
 
     def stop(self) -> None:
-        """End the loop once every request in flight answered."""
+        """End the loop once every request in flight responded."""
         self._stop.set()
         for thread in self._threads:
             thread.join()
@@ -291,8 +291,8 @@ def test_a_package_is_replaced_at_a_step_boundary_under_load(
     assert record["effect"] == "generation", record
     assert traffic.completed > before + len(LOOP_PROMPTS)
     assert SERVED in log
-    for prompt, answers in traffic.answers.items():
-        for index, answer in enumerate(answers[1:], start=1):
+    for prompt, responses in traffic.responses.items():
+        for index, response in enumerate(responses[1:], start=1):
             chat.assert_logprobs_close(
-                answers[0], answer, f"{prompt!r} {index}"
+                responses[0], response, f"{prompt!r} {index}"
             )

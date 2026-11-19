@@ -41,7 +41,7 @@ NAME = "qwen3-cross-host"
 EARLY_TOKENS = 64
 
 #: The count, greedy and with each token's logprob, whose tokens a stream
-#: and a later answer compare.
+#: and a later response compare.
 COUNT = chat.body(
     NAME,
     "Count from 1 to 5000, separated by commas and spaces. "
@@ -133,12 +133,12 @@ def test_a_group_over_two_hosts_promotes_its_standby_when_a_hosts_rank_is_lost(
                 if not killed and len(streamed) >= EARLY_TOKENS:
                     _kill_serving_peer(peer_host)
                     killed = True
-        answer = chat.complete(
+        response = chat.complete(
             server.base_url, COUNT, server.scaled(chat.COMPLETION_S)
         )
         reference = [
             entry["token"]
-            for entry in answer["choices"][0]["logprobs"]["content"]
+            for entry in response["choices"][0]["logprobs"]["content"]
         ]
         after = admin.replica(server, after=admin.now(server))
 
@@ -146,4 +146,4 @@ def test_a_group_over_two_hosts_promotes_its_standby_when_a_hosts_rank_is_lost(
     # anew, and the request continued on it where the kill stopped it.
     assert after.generation == before.standby[0], (before, after)
     assert streamed == reference
-    assert usage == answer["usage"]
+    assert usage == response["usage"]

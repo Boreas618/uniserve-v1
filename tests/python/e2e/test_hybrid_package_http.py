@@ -11,24 +11,24 @@ overwrite }``: the attention layers' keys and values in pages, and the gated
 delta layers' state, which the base lays out as the layers the package's
 forward writes and keeps snapshots of at block boundaries.
 
-- The package's greedy answers, and the most likely tokens it ranks at every
+- The package's greedy responds, and the most likely tokens it ranks at every
   prompt position (``prompt_logprobs``, which a prefill that scores its prompt
   computes in the package's own forward), are held to the native family's on
   the same GPU and the same buckets by vLLM's near-tie rule. Both deployments'
-  answers are written to the case's directory (``answers.json``).
+  responses are written to the case's directory (``responses.json``).
 - While a closed loop of greedy requests runs, the deployment is updated to
   a crate whose model is the same package wrapped so that an instance of its
   module panics (``tests/deployments/qwen36-trap``): the base loads the
   package again at each trap, the update commits, no request fails, and
-  every answer of a prompt holds to its first by the near-tie rule.
+  every response of a prompt holds to its first by the near-tie rule.
 - With speculative decoding, the package of the model and its
   multi-token-prediction drafter (``packages/qwen36-mtp``) verifies the
-  drafts its own draft function proposes, and its greedy answers are held to
+  drafts its own draft function proposes, and its greedy responses are held to
   the native family's speculating deployment's.
 - Served as a prefill replica and a decode replica, each request is passed
   off with its pages and the gated delta state's snapshot at the prompt's
   last block boundary, so the decode replica computes fewer than a block of
-  each prompt; the answers are held to an undivided deployment's.
+  each prompt; the responses are held to an undivided deployment's.
 """
 
 from __future__ import annotations
@@ -109,7 +109,7 @@ IMPORTS = "uniserve_request_imports_total"
 FAILED_IMPORTS = "uniserve_request_import_failures_total"
 
 # How long the scheduler's report may take to count the imports of the
-# requests a case answered, in seconds: thirty report periods.
+# requests a case responded, in seconds: thirty report periods.
 REPORTED_S = 30
 
 Ranked = list[list[tuple[str, set[str]]]]
@@ -152,7 +152,7 @@ SCORED_TOP = 5
 
 
 def _scored(base_url: str) -> dict[str, Any]:
-    """The answer to :data:`SCORED_PROMPT` with the most likely tokens at
+    """The response to :data:`SCORED_PROMPT` with the most likely tokens at
     every prompt position and every generated one.
     """  # noqa: D205
     return chat.complete(
@@ -170,13 +170,13 @@ def _scored(base_url: str) -> dict[str, Any]:
     )
 
 
-def _prompt_ranked(answer: dict[str, Any]) -> list[tuple[str, set[str]]]:
+def _prompt_ranked(response: dict[str, Any]) -> list[tuple[str, set[str]]]:
     """Each scored prompt position's most likely token with the tokens
     ranked beside it: a position states its token's and its most likely
     tokens' log-probabilities by token.
     """  # noqa: D205
     ranked = []
-    for position in answer["prompt_logprobs"]:
+    for position in response["prompt_logprobs"]:
         if not position:
             continue
         likeliest = max(position, key=position.__getitem__)
@@ -186,11 +186,11 @@ def _prompt_ranked(answer: dict[str, Any]) -> list[tuple[str, set[str]]]:
 
 def _assert_close(expected: Ranked, actual: Ranked) -> None:
     pairs = zip(expected, actual, strict=True)
-    for index, (reference, answer) in enumerate(pairs):
-        chat.assert_logprobs_close(reference, answer, f"prompt {index}")
+    for index, (reference, response) in enumerate(pairs):
+        chat.assert_logprobs_close(reference, response, f"prompt {index}")
 
 
-def test_the_hybrid_package_answers_as_the_native_family(
+def test_the_hybrid_package_responds_as_the_native_family(
     deployments: Deployments, repository: Path
 ):
     with deployments.serve(OPTIONS, name="native") as server:
@@ -203,15 +203,15 @@ def test_the_hybrid_package_answers_as_the_native_family(
         dependencies=_dependencies(repository, "qwen36"),
         main=MAIN,
     ) as server:
-        answers = _ranked(server.base_url)
+        responses = _ranked(server.base_url)
         scored = _scored(server.base_url)
         log = Path(server.log_path).read_text(errors="replace")
 
-    (deployments.directory / "answers.json").write_text(
+    (deployments.directory / "responses.json").write_text(
         json.dumps(
             {
-                "native": {"answers": native, "scored": native_scored},
-                "package": {"answers": answers, "scored": scored},
+                "native": {"responses": native, "scored": native_scored},
+                "package": {"responses": responses, "scored": scored},
             },
             default=sorted,
             indent=1,
@@ -219,14 +219,14 @@ def test_the_hybrid_package_answers_as_the_native_family(
     )
     # The rank served the package's model, built from the crate.
     assert SERVED in log
-    _assert_close(native, answers)
+    _assert_close(native, responses)
     chat.assert_logprobs_close(
         _prompt_ranked(native_scored), _prompt_ranked(scored), "the prompt"
     )
     chat.assert_logprobs_close(
         chat.ranked_tokens(native_scored),
         chat.ranked_tokens(scored),
-        "the scored answer",
+        "the scored response",
     )
 
 
@@ -261,35 +261,35 @@ def test_the_hybrid_package_drafts_as_the_native_family(
         dependencies=_dependencies(repository, "qwen36-mtp"),
         main=MTP_MAIN,
     ) as server:
-        answers = _ranked(server.base_url, prompts)
+        responses = _ranked(server.base_url, prompts)
         accepted = _accepted(server)
         log = Path(server.log_path).read_text(errors="replace")
 
-    (deployments.directory / "answers.json").write_text(
+    (deployments.directory / "responses.json").write_text(
         json.dumps(
             {
-                "native": {"answers": native, "accepted": native_accepted},
-                "package": {"answers": answers, "accepted": accepted},
+                "native": {"responses": native, "accepted": native_accepted},
+                "package": {"responses": responses, "accepted": accepted},
             },
             default=sorted,
             indent=1,
         )
     )
     assert SERVED in log
-    _assert_close(native, answers)
+    _assert_close(native, responses)
     # The package's drafter proposed drafts its verifications accepted.
     assert accepted > 0, (accepted, native_accepted)
 
 
 class Traffic:
     """A closed loop of greedy requests, one per prompt, that records every
-    answer and every failure as it happens.
+    response and every failure as it happens.
     """  # noqa: D205
 
     def __init__(self, base_url: str, prompts: tuple[str, ...]) -> None:
         self.base_url = base_url
         self.failures: list[str] = []
-        self.answers: dict[str, list[list[tuple[str, set[str]]]]] = {
+        self.responses: dict[str, list[list[tuple[str, set[str]]]]] = {
             prompt: [] for prompt in prompts
         }
         self.completed = 0
@@ -312,7 +312,7 @@ class Traffic:
     def _loop(self, prompt: str) -> None:
         while not self._stop.is_set():
             try:
-                answer = chat.complete(
+                response = chat.complete(
                     self.base_url,
                     chat.body(
                         SERVED_MODEL,
@@ -330,12 +330,12 @@ class Traffic:
                     self._progress.notify_all()
                 return
             with self._progress:
-                self.answers[prompt].append(chat.ranked_tokens(answer))
+                self.responses[prompt].append(chat.ranked_tokens(response))
                 self.completed += 1
                 self._progress.notify_all()
 
     def stop(self) -> None:
-        """End the loop once every request in flight answered."""
+        """End the loop once every request in flight responded."""
         self._stop.set()
         for thread in self._threads:
             thread.join()
@@ -375,14 +375,14 @@ def test_a_trapped_hybrid_package_is_loaded_again_and_its_requests_go_on(
     assert not traffic.failures, traffic.failures
     assert record["effect"] == "generation", record
     assert traffic.completed > before + len(prompts)
-    # Every answer of a prompt, before, across and after the switch, is the
-    # first one's greedy answer up to the near-tie rule: the batches a closed
+    # Every response of a prompt, before, across and after the switch, is the
+    # first one's greedy response up to the near-tie rule: the batches a closed
     # loop forms differ in rows, and decode buckets of other rows reduce in
     # another order.
-    for prompt, answers in traffic.answers.items():
-        for index, answer in enumerate(answers[1:], start=1):
+    for prompt, responses in traffic.responses.items():
+        for index, response in enumerate(responses[1:], start=1):
             chat.assert_logprobs_close(
-                answers[0], answer, f"{prompt!r} {index}"
+                responses[0], response, f"{prompt!r} {index}"
             )
     assert log.count(RELOADED) >= 1, log.count(RELOADED)
 
@@ -412,7 +412,7 @@ def _split() -> dict[str, Any]:
 
 
 def _failed_imports(server: Server, requests: int) -> float:
-    """The imports the decode replica answered as failed, once a report counts
+    """The imports the decode replica responded as failed, once a report counts
     at least `requests` imports and states nothing running or waiting.
     """  # noqa: D205
 

@@ -1,4 +1,4 @@
-"""Chat completions the text cases ask, and the rules they compare answers by.
+"""Chat completions the text cases ask, and the rules they compare responds by.
 
 One request shape, one streamed-token reader, one long prompt and one
 closeness rule, shared by every text case instead of a copy per file.
@@ -16,8 +16,8 @@ import httpx
 #: tokens on the same weights.
 GREEDY = {"temperature": 0, "top_p": 1.0, "top_k": 0, "min_p": 0.0}
 
-#: The chat template arguments of a Qwen3 deployment that answers without
-#: its thinking section, so a short answer is the answer itself.
+#: The chat template arguments of a Qwen3 deployment that responds without
+#: its thinking section, so a short response is the response itself.
 NO_THINKING = {"chat_template_kwargs": {"enable_thinking": False}}
 
 #: How long one completion may take, in seconds.
@@ -50,11 +50,11 @@ def stream_options(request: dict[str, Any]) -> dict[str, Any]:
 def complete(
     base_url: str, request: dict[str, Any], timeout_s: float = COMPLETION_S
 ) -> dict[str, Any]:
-    """The answer to the chat completion `request`.
+    """The response to the chat completion `request`.
 
     Raises:
         httpx.HTTPStatusError: When the server refuses it.
-        AssertionError: When a successful answer's body is no JSON, naming
+        AssertionError: When a successful response's body is no JSON, naming
             its status, type and first bytes.
     """
     response = httpx.post(
@@ -70,13 +70,13 @@ def complete(
         ) from error
 
 
-def content(answer: dict[str, Any]) -> str:
-    """The text of an answer's first choice."""
-    return answer["choices"][0]["message"]["content"]
+def content(response: dict[str, Any]) -> str:
+    """The text of a response's first choice."""
+    return response["choices"][0]["message"]["content"]
 
 
 def stream_tokens(line: str) -> tuple[list[str], dict[str, Any] | None, bool]:
-    """The tokens one line of a streamed answer carries (from its logprobs),
+    """The tokens one line of a streamed response carries (from its logprobs),
     its usage, and whether it ends the stream.
     """  # noqa: D205
     if line == "data: [DONE]":
@@ -92,13 +92,13 @@ def stream_tokens(line: str) -> tuple[list[str], dict[str, Any] | None, bool]:
     return tokens, chunk.get("usage"), False
 
 
-def ranked_tokens(answer: dict[str, Any]) -> list[tuple[str, set[str]]]:
-    """Each sampled token of an answer's first choice with the tokens its
+def ranked_tokens(response: dict[str, Any]) -> list[tuple[str, set[str]]]:
+    """Each sampled token of a response's first choice with the tokens its
     ``top_logprobs`` rank beside it.
     """  # noqa: D205
     return [
         (entry["token"], {top["token"] for top in entry["top_logprobs"]})
-        for entry in answer["choices"][0]["logprobs"]["content"]
+        for entry in response["choices"][0]["logprobs"]["content"]
     ]
 
 
@@ -107,9 +107,9 @@ def assert_logprobs_close(
     actual: Sequence[tuple[str, set[str]]],
     context: str,
 ) -> None:
-    """Hold two greedy answers to vLLM's ``check_logprobs_close`` rule.
+    """Hold two greedy responses to vLLM's ``check_logprobs_close`` rule.
 
-    The answers agree token for token until their first difference, where
+    The responses agree token for token until their first difference, where
     each one's token must be among the other's ranked tokens; past it they
     may differ, since each continues from its own token.
     """
@@ -119,7 +119,7 @@ def assert_logprobs_close(
         if token == other:
             continue
         assert token in other_top and other in top, (
-            f"{context}: the answers diverge at token {position}: {token!r} "
+            f"{context}: the responses diverge at token {position}: {token!r} "
             f"is not among the other's ranked tokens {sorted(other_top)}, or "
             f"{other!r} not among its {sorted(top)}"
         )

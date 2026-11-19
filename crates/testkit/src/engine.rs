@@ -19,7 +19,7 @@
 //! one segment of the whole numbering, and each scheduler grows the region by `Resize` before the
 //! engine serves. The engine holds no rank: no worker of a device, a weight binding of no rank, no
 //! head of a session with a Storage Server (`Engine::new`), so an operation
-//! on the ranks answers with no rank's result, an operation on the KV cache's segments is refused,
+//! on the ranks responds with no rank's result, an operation on the KV cache's segments is refused,
 //! and a preparation fails.
 //!
 //! [`spawn`] runs the control thread on an `engine` thread of the test, over two socket pairs
@@ -153,7 +153,7 @@ fn start(launch: &EngineArgs, fixture: Fixture) -> Result<Engine> {
     let open = ::engine::text_layout(launch, &cache, (units, 0), 1, slots, None)?;
 
     // Each scheduler's fake is made before the scheduler and its inbox, since the buffer pool
-    // opens the session over the fakes and the schedulers over its answer: it sends to a channel
+    // opens the session over the fakes and the schedulers over its response: it sends to a channel
     // of its own, which a relay forwards to the inbox the engine makes for its scheduler.
     let classes: Vec<(u8, u32)> = (0..)
         .zip(&cache.groups)
@@ -235,7 +235,7 @@ fn short(stated: &Region, units: u32) -> Option<u32> {
 /// Starts the `buffer-pool` thread (module documentation) over a new [`InProcessPool`] that opens
 /// the session of `open` over `fakes` and grants each region opened [`short`] one segment of its
 /// whole numbering, then turns until the session ends, running `pace`'s work between two turns.
-/// Returns what ends the session (the pool's thread stops, closing it, and is joined), the answer
+/// Returns what ends the session (the pool's thread stops, closing it, and is joined), the response
 /// to `Open` and the engine's end of each scheduler's queue pair.
 ///
 /// # Errors
@@ -243,7 +243,7 @@ fn short(stated: &Region, units: u32) -> Option<u32> {
 /// When the thread cannot start, or the pool refuses the layout or a grant.
 #[expect(
     clippy::type_complexity,
-    reason = "what ends the session, as `Engine::new` takes it, with the session's answer"
+    reason = "what ends the session, as `Engine::new` takes it, with the session's response"
 )]
 fn serve_pool(
     open: &Open,
@@ -254,7 +254,7 @@ fn serve_pool(
     Opened,
     Vec<QueuePair>,
 )> {
-    let (answer, answered) = crossbeam_channel::bounded(1);
+    let (response, responded) = crossbeam_channel::bounded(1);
     // The session ends when this channel's sender goes, sent nothing: at the session's end, or
     // with an engine that was never built.
     let (end, ended) = crossbeam_channel::bounded::<()>(0);
@@ -269,7 +269,7 @@ fn serve_pool(
                 grant(&mut pool, &layout, &opened).map(|()| (opened, pairs))
             });
             let open = opened.is_ok();
-            if answer.send(opened).is_err() || !open {
+            if response.send(opened).is_err() || !open {
                 return;
             }
             turn(&mut pool, &ended, pace);
@@ -277,7 +277,7 @@ fn serve_pool(
         })
         .context("starting the buffer pool's thread")?;
 
-    let (opened, pairs) = answered
+    let (opened, pairs) = responded
         .recv()
         .context("the buffer pool's thread ended before it opened the session")?
         .map_err(|refusal| anyhow!("the buffer pool refused the session: {refusal}"))?;

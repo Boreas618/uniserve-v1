@@ -179,7 +179,7 @@ pub(crate) struct VideoRank {
     /// connected: what gives the storages of the slots the rank does not keep back
     /// (`crate::process::ranks::keep_warm_slots`).
     pub(crate) media: Option<Arc<BufferMemory>>,
-    /// Once the rank is opened, by the numbers the session's answer gave them: the regions its
+    /// Once the rank is opened, by the numbers the session's response gave them: the regions its
     /// device block tables map (its group's slot rows, its product buffer and its parts of host
     /// regions), and the product buffers of the process's other ranks, which its device reaches.
     pub(crate) regions: (Vec<u8>, Vec<u8>),
@@ -1083,7 +1083,7 @@ impl ModelRunner {
         };
 
         // The region numbers the profile's memory states are none of a forward's concern: the
-        // session's answer numbers the rank's memory when it opens.
+        // session's response numbers the rank's memory when it opens.
         let memory = Arc::new(BufferMemory::meta(self.rank, (1, 1), (0, slots), row, &[])?);
         crate::modules::kernels::ensure_base();
         let unserved = Arc::new(crate::modules::kernels::generation(0));

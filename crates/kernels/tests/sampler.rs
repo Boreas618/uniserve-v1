@@ -372,7 +372,7 @@ fn host<T: tensor::WithDType>(values: &[T], shape: impl Into<nn::Shape>) -> Tens
 }
 
 /// Two vectors equal bit for bit, NaNs included: what an exact selection or an exact sequence of
-/// FP32 operations answers on either backend.
+/// FP32 operations gives on either backend.
 fn same_bits(got: &Tensor, expected: &Tensor) -> bool {
     let bits = |tensor: &Tensor| -> Vec<u32> {
         tensor

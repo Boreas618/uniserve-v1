@@ -130,8 +130,8 @@ impl Process {
 
     /// Ready: a process that reports readiness records has reported that it
     /// serves; any other's listener accepts a connection and, when the profile
-    /// names a readiness path, that path answers 200 (a server that listens
-    /// before it can serve answers an error status there until it can).
+    /// names a readiness path, that path responds 200 (a server that listens
+    /// before it can serve responds to an error status there until it can).
     async fn ready(&mut self) -> bool {
         if let Some(records) = &self.records {
             while let Ok(record) = records.try_recv() {
@@ -452,7 +452,7 @@ fn deployment_pids(roots: &[u32], services: Option<&Path>) -> Vec<u32> {
         }
     }
     // A process belongs to the deployment when a server is among its ancestors;
-    // the traversal stops at the first known answer.
+    // the traversal stops at the first known response.
     let mut known: std::collections::BTreeMap<u32, bool> =
         roots.iter().map(|root| (*root, true)).collect();
     for pid in parents.keys().copied().collect::<Vec<_>>() {

@@ -33,12 +33,12 @@ fn sample(key: u64, position: u64) -> u32 {
     testkit::draw_token(DrawAddress { key, position })
 }
 
-/// Answers every batch as the model and a drafter whose proposals are the tokens the model
+/// Responds to every batch as the model and a drafter whose proposals are the tokens the model
 /// samples next, of which the first `right` are right and the rest [`WRONG`]. A verification's
 /// row samples the model's token after each of its tokens, and commits its drafts while they
 /// match those samples, then the sample after the last it accepts.
 fn drafter(harness: &Harness, right: usize) {
-    let answer = move |batch: &Batch| {
+    let response = move |batch: &Batch| {
         let mut output = output_of(batch, None);
         if !matches!(batch.phase, Phase::Prefill | Phase::Decode | Phase::Verify) {
             return Ok(output);
@@ -83,7 +83,7 @@ fn drafter(harness: &Harness, right: usize) {
         }
         Ok(output)
     };
-    let _answers = harness.fake.clone().with_output(Arc::new(answer));
+    let _responses = harness.fake.clone().with_output(Arc::new(response));
 }
 
 /// Request `id`'s stream: the key every row of it draws in.

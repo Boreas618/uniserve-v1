@@ -88,7 +88,7 @@ fn bound_port(endpoint: Option<&Endpoint>) -> u16 {
 
 /// A daemon whose package asks for port 0 binds its client listener and its admin sockets, in
 /// an instance directory of its own inside the runtime directory, before its deployment starts,
-/// and states them in its readiness record. Its admin socket answers a query of its observation
+/// and states them in its readiness record. Its admin socket responds to a query of its observation
 /// store while the deployment comes up, and its instance directory goes with it.
 #[test]
 fn a_daemon_reports_the_listeners_it_bound_on_port_0() {

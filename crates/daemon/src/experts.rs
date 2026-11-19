@@ -151,7 +151,7 @@ pub(crate) async fn reorder(
 
 /// Prepares `orders` on every rank of `client`'s engine: each rank allocates the copies of its
 /// new experts beside the serving ones, the KV cache makes room for them where a GPU's quota
-/// lacks it, and the copies run; answers once every rank's copies completed.
+/// lacks it, and the copies run; responds once every rank's copies completed.
 async fn prepare(
     client: &EngineClient,
     orders: &BTreeMap<String, Vec<u32>>,
@@ -176,7 +176,7 @@ async fn prepare(
     client
         .reserve_storage(crate::engine::client::Room::Devices(devices))
         .await?;
-    // The engine answers once every rank's copies completed.
+    // The engine responds once every rank's copies completed.
     client.start_experts().await?;
     Ok(allocations)
 }

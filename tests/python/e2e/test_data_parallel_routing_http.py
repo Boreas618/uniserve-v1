@@ -16,7 +16,7 @@ between them and each admits half. While one replica holds a long request,
 every request sent meanwhile finds the other replica with fewer in flight, so
 the other replica admits all of them.
 
-An answer does not state the replica that served it, and the schedulers'
+A response does not state the replica that served it, and the schedulers'
 statistics reach the observation store (``/admin/query``) in a report once a
 report period (``worker_config.report_period``, a second) that no event
 announces, so the case reads each replica's admissions from the reports:
@@ -123,7 +123,7 @@ def _admitted_since(
 
 
 def _ask(base_url: str, prompt: str, max_tokens: int) -> dict:
-    """The answer to `prompt`, `max_tokens` tokens long."""
+    """The response to `prompt`, `max_tokens` tokens long."""
     return chat.complete(
         base_url,
         chat.body(

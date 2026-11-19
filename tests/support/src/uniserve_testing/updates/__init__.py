@@ -316,7 +316,7 @@ def ballast(lease: Lease, leave: int) -> Iterator[int]:
     assert process.stdin is not None and process.stdout is not None
     try:
         line = process.stdout.readline()
-        assert line.strip().isdigit(), f"the ballast process answered {line!r}"
+        assert line.strip().isdigit(), f"the ballast process responded {line!r}"
         yield int(line)
     finally:
         process.stdin.close()

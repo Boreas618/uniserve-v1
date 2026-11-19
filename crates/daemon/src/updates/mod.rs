@@ -81,7 +81,7 @@ pub(crate) struct Updater {
     /// The log's end, taken once by its reader.
     entered: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Transition>>>,
     /// Every ask of an epoch update's target for room in its GPUs' quotas, for the leader to have
-    /// the serving engines make ([`Self::room_made`] answers it).
+    /// the serving engines make ([`Self::room_made`] responds to it).
     rooms: tokio::sync::mpsc::UnboundedSender<RoomWanted>,
     /// The asks' end, taken once by the leader.
     asked: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<RoomWanted>>>,
@@ -254,8 +254,8 @@ impl Updater {
         service::lock(&self.asked).take()
     }
 
-    /// Answers `wanted`: the serving engines made its room, or `made` states why they could not,
-    /// which abandons the update. Nothing is answered for an update that ended meanwhile, whose
+    /// Responds with `wanted`: the serving engines made its room, or `made` states why they could not,
+    /// which abandons the update. Nothing is responded to for an update that ended meanwhile, whose
     /// target was stopped.
     pub(crate) fn room_made(&self, wanted: &RoomWanted, made: Result<(), String>) {
         let mut state = self.lock();

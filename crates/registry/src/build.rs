@@ -54,7 +54,9 @@ fn binary(directory: &Path, target: &Path) -> Result<PathBuf> {
         .arg("--target-dir")
         .arg(target)
         .output()
-        .map_err(|error| Error::Load(format!("running cargo on {}: {error}", manifest.display())))?;
+        .map_err(|error| {
+            Error::Load(format!("running cargo on {}: {error}", manifest.display()))
+        })?;
     if !output.status.success() {
         return Err(Error::Load(format!(
             "building {}: {}",

@@ -204,7 +204,7 @@ fn tables(products: u8, slot: u32, blocks: &[(u8, u32, Run)]) -> BlockTables {
     tables
 }
 
-/// Hands `tables` the `Copy` that answers `request` from `from` to `to` in `encodings`, and
+/// Hands `tables` the `Copy` that responds `request` from `from` to `to` in `encodings`, and
 /// starts it as the next batch would.
 fn started(
     tables: &mut BlockTables,
