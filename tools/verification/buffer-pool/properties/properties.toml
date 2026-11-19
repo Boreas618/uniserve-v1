@@ -57,13 +57,15 @@ id = "P4"
 file = "KvFinality.tla"
 name = "Finality"
 kind = "liveness"
-statement = """A request waiting on blocks, a copy or a task goes on: by the scheduler's own \
-bound for a copy, by the deadline for a task."""
-formulas = ["CopyFinality", "TaskFinality"]
+statement = """A request waiting on blocks, a copy, a task of the tiers, a crossing or an \
+import goes on, and a lend ends: by the scheduler's own bound for a copy, by the deadline for a \
+task of the tiers, by the end of the Transfer Server's task for a crossing and an import, by its \
+lease for a lend."""
+formulas = ["CopyFinality", "TaskFinality", "CrossingFinality", "ImportFinality"]
 rules = []
-assumptions = []
-violated_by = "A task that never completes and has no deadline (hazard H6): `TaskFinality`."
-status = "checked on one configuration; tested with the implementation; not proved"
+assumptions = ["The Transfer Server ends each task it runs, at the latest once stopped at its deadline (device storage model, S7)", "A lend's lease passes"]
+violated_by = "A task of the tiers that never completes and has no deadline (hazard H6): `TaskFinality`; a copy nothing bounds (hazard H13): `CopyFinality`."
+status = "checked under LiveSpec, with no symmetry, in every configuration of the suite that has its subject (liveness.sh); not proved"
 
 [[property]]
 id = "P5"

@@ -7,14 +7,14 @@
 //! `buffer-pool-verify enumerate`. The pool is driven by the inputs the
 //! buffer pool's thread records ([`super::trace`]).
 //!
-//! The configurations are those of `MC_Pool` there, one per [`Shape`]: one
-//! key and one position, one or two owners, a prefill group and for
-//! handoffs, crossings and host parts a decode group, with a memory each
-//! and the host parts the shape states; or, for an update, two sessions of
-//! two layouts, the second on trial, each with a group and a region of its
-//! own over one device memory. The bounds are the model's: `completed` goes
-//! up to 1, a sequence makes as many copies as the shape states, and one
-//! prefetch or put is in flight at a time.
+//! The configurations are those of `MC_Pool` there, one per [`Shape`], and one for each
+//! configuration of the design model's suite (`suite.sh`): one key and one position, one or two
+//! owners, a prefill group and for handoffs, crossings and host parts a decode group, with a
+//! memory each and the host parts the shape states; two sessions of one layout over one memory,
+//! either of which may end; or, for an update, two sessions of two layouts, the second on trial
+//! or not, each with a group and a region of its own over one device memory. The bounds are the
+//! model's: `completed` goes up to 1, a sequence makes as many copies as the shape states, and
+//! one prefetch or put is in flight at a time.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -41,6 +41,8 @@ const TARGET_QUEUE: (u32, u16) = (TARGET, 0);
 /// units of the same size (unit `i` of either occupies the same bytes) and
 /// its slot rows, and the host units.
 const TARGET_UNITS: u8 = 2;
+/// The target's slot rows in the shapes of an update.
+const TARGET_ROWS: u8 = 3;
 
 /// The model's bound `MaxBatch`.
 const MAX_COMPLETED: u64 = 1;
@@ -73,14 +75,25 @@ struct Shape {
     /// after the groups' memories (the model's `GroupParts`).
     parts: [&'static [u8]; 2],
     /// Whether the shape is an update's: owner 1 of the serving session's
-    /// group and owner 1 of a target session of another layout, on trial,
-    /// whose update is committed, or whose engine is lost and whose update
-    /// is rolled back, and memory that moves between the two layouts'
-    /// regions by `Resize` (the model's `MC_PoolTrial`).
+    /// group and owner 1 of a target session of another layout, and memory
+    /// that moves between the two layouts' regions by `Resize` (the model's
+    /// `MC_PoolTrial` and `MC_PoolResize`).
+    update: bool,
+    /// Whether the target of an update is on trial: its update is committed,
+    /// or its engine is lost and its update rolled back (`MC_PoolTrial`).
     trial: bool,
+    /// Whether the target of an update starts with no slot row, and its slot
+    /// region is resized as its KV region is (`MC_PoolResize`).
+    resize_rows: bool,
+    /// Whether a second session of the serving session's layout, of another
+    /// epoch, is open beside it over the same regions' memory, with a slot
+    /// region of its own: owner 2 is its owner 1 (`MC_PoolLoss`).
+    beside: bool,
+    /// Whether a session may end, its engine lost (the model's `Losable`).
+    loss: bool,
 }
 
-const SHAPES: [Shape; 7] = [
+const SHAPES: [Shape; 13] = [
     Shape {
         name: "core",
         owners: 2,
@@ -93,7 +106,11 @@ const SHAPES: [Shape; 7] = [
         handoffs: false,
         crossings: false,
         parts: [&[1], &[]],
+        update: false,
         trial: false,
+        resize_rows: false,
+        beside: false,
+        loss: false,
     },
     Shape {
         name: "copies",
@@ -107,7 +124,11 @@ const SHAPES: [Shape; 7] = [
         handoffs: false,
         crossings: false,
         parts: [&[1], &[]],
+        update: false,
         trial: false,
+        resize_rows: false,
+        beside: false,
+        loss: false,
     },
     // A prefill group and a decode group of one session, each with a memory of its own and a
     // slot row: an owner is lent, and an owner imports the lent blocks or those of a lend of
@@ -124,7 +145,11 @@ const SHAPES: [Shape; 7] = [
         handoffs: true,
         crossings: false,
         parts: [&[2], &[2]],
+        update: false,
         trial: false,
+        resize_rows: false,
+        beside: false,
+        loss: false,
     },
     Shape {
         name: "tiers",
@@ -138,7 +163,11 @@ const SHAPES: [Shape; 7] = [
         handoffs: false,
         crossings: false,
         parts: [&[1], &[]],
+        update: false,
         trial: false,
+        resize_rows: false,
+        beside: false,
+        loss: false,
     },
     // Two memories, the decode group's reading what owners of the prefill
     // group hold: crossings, with the commits and detaches they
@@ -156,7 +185,11 @@ const SHAPES: [Shape; 7] = [
         handoffs: false,
         crossings: true,
         parts: [&[2], &[2]],
+        update: false,
         trial: false,
+        resize_rows: false,
+        beside: false,
+        loss: false,
     },
     // Two host parts: the prefill group's ranks on one host, the decode
     // group's on that host and another. One owner and one unit, so that
@@ -173,7 +206,11 @@ const SHAPES: [Shape; 7] = [
         handoffs: false,
         crossings: false,
         parts: [&[2], &[2, 3]],
+        update: false,
         trial: false,
+        resize_rows: false,
+        beside: false,
+        loss: false,
     },
     // An update: the serving session's group and a target session's, of
     // another layout and on trial, each with an owner and a region of its
@@ -193,7 +230,135 @@ const SHAPES: [Shape; 7] = [
         handoffs: false,
         crossings: false,
         parts: [&[2], &[2]],
+        update: true,
         trial: true,
+        resize_rows: false,
+        beside: false,
+        loss: true,
+    },
+    // `MC_TrialTiers`: the update's shape with a host unit and a copy, so
+    // that what the target on trial stores, saves or restores is visible to
+    // it alone until its update is committed (R8).
+    Shape {
+        name: "trialtiers",
+        owners: 2,
+        groups: 1,
+        rows: 1,
+        units: 1,
+        host_units: 1,
+        copies: 1,
+        tiers: false,
+        handoffs: false,
+        crossings: false,
+        parts: [&[2], &[2]],
+        update: true,
+        trial: true,
+        resize_rows: false,
+        beside: false,
+        loss: true,
+    },
+    // `MC_Resize`: a target of another layout not on trial, both regions of
+    // two units over the same two chunks of device memory, the target's
+    // slot region empty at first: KV units and slot rows move between the
+    // layouts by `Resize` (R10).
+    Shape {
+        name: "resize",
+        owners: 2,
+        groups: 1,
+        rows: 1,
+        units: 2,
+        host_units: 0,
+        copies: 0,
+        tiers: false,
+        handoffs: false,
+        crossings: false,
+        parts: [&[2], &[2]],
+        update: true,
+        trial: false,
+        resize_rows: true,
+        beside: false,
+        loss: false,
+    },
+    // `MC_Loss`: two sessions of one layout over one memory, each with an
+    // owner and a slot row, handing off between them, either of whose
+    // engines may be lost.
+    Shape {
+        name: "loss",
+        owners: 2,
+        groups: 1,
+        rows: 1,
+        units: 2,
+        host_units: 0,
+        copies: 0,
+        tiers: false,
+        handoffs: true,
+        crossings: false,
+        parts: [&[1], &[]],
+        update: false,
+        trial: false,
+        resize_rows: false,
+        beside: true,
+        loss: true,
+    },
+    // `MC_LossCopies`: `copies`, whose session's engine may be lost while
+    // its copies are in flight.
+    Shape {
+        name: "losscopies",
+        owners: 2,
+        groups: 1,
+        rows: 1,
+        units: 2,
+        host_units: 1,
+        copies: 2,
+        tiers: false,
+        handoffs: false,
+        crossings: false,
+        parts: [&[1], &[]],
+        update: false,
+        trial: false,
+        resize_rows: false,
+        beside: false,
+        loss: true,
+    },
+    // `MC_Finality`: one owner, one unit, a host unit, a copy and a task of
+    // the tiers.
+    Shape {
+        name: "finality",
+        owners: 1,
+        groups: 1,
+        rows: 1,
+        units: 1,
+        host_units: 1,
+        copies: 1,
+        tiers: true,
+        handoffs: false,
+        crossings: false,
+        parts: [&[1], &[]],
+        update: false,
+        trial: false,
+        resize_rows: false,
+        beside: false,
+        loss: false,
+    },
+    // `MC_HostParts`: two groups whose ranks copy with host parts of two
+    // hosts, one each, an owner in either.
+    Shape {
+        name: "hostparts",
+        owners: 2,
+        groups: 2,
+        rows: 1,
+        units: 2,
+        host_units: 1,
+        copies: 2,
+        tiers: false,
+        handoffs: false,
+        crossings: false,
+        parts: [&[2], &[3]],
+        update: false,
+        trial: false,
+        resize_rows: false,
+        beside: false,
+        loss: false,
     },
 ];
 
@@ -234,7 +399,7 @@ enum Step {
     /// The target's update committed; its session ended (its engine lost);
     /// its update rolled back.
     Publish,
-    Close,
+    Close(u32),
     RollBack,
     Prefetch,
     Put,
@@ -277,6 +442,8 @@ fn stamps(mask: u8) -> Stamps {
 struct Driver {
     shape: Shape,
     pool: BufferPool,
+    /// The sessions' names: a closed session's stays with what outlives it.
+    names: SessionNames,
     number: u64,
     /// The copies made so far, as the model counts them.
     copies: u32,
@@ -286,10 +453,12 @@ impl Driver {
     /// The regions are the KV units, then each group's slot rows, then the
     /// host units; units and rows are numbered from 1, host units from 0.
     fn new(shape: Shape) -> Result<Self, String> {
-        if shape.trial {
+        if shape.update {
             return Self::update(shape);
         }
-        let host = shape.groups + 1;
+        // A session beside the serving one has a slot region of its own,
+        // after the groups'.
+        let host = shape.groups + 1 + u8::from(shape.beside);
         let classes = vec![
             Class {
                 units: 1,
@@ -331,6 +500,17 @@ impl Driver {
                 shape.rows + 1,
             );
         }
+        if shape.beside {
+            pool.open_region(
+                "rows beside",
+                Tier::Device,
+                shape.groups + 1,
+                (8, 8),
+                1,
+                shape.rows,
+                shape.rows + 1,
+            );
+        }
         pool.open_region(
             "host",
             Tier::Host,
@@ -353,32 +533,73 @@ impl Driver {
             };
             (GroupId(group), found)
         });
-        pool.open(SESSION, 1, false, (classes, TRAJECTORY), groups.collect());
+        let beside = shape.beside.then(|| {
+            // The second session's group addresses the serving group's
+            // memory and KV units, with its own slot rows.
+            let parts: Memories = shape.parts[0]
+                .iter()
+                .map(|part| Memories::one(*part))
+                .collect();
+            Group {
+                parts: vec![parts, parts],
+                ..Group::new(0, shape.groups + 1, vec![vec![UNITS], Vec::new()])
+            }
+        });
+        pool.open(
+            SESSION,
+            1,
+            false,
+            (classes.clone(), TRAJECTORY),
+            groups.collect(),
+        );
+        if let Some(group) = beside {
+            pool.open(
+                TARGET,
+                2,
+                false,
+                (classes, TRAJECTORY),
+                vec![(GroupId(0), group)],
+            );
+        }
 
         // The key may be evicted for an allocation, as the model evicts a
         // shared block without a pin when its region has no free unit.
+        let mut names = SessionNames::default();
+        names.update(&pool);
         let mut driver = Self {
             shape,
             pool,
+            names,
             number: 0,
             copies: 0,
         };
-        for region in [UNITS, host] {
-            let victims = driver.request(Request::Victims {
-                region,
-                keys: vec![key()],
-            });
-            driver.act(&victims)?;
+        let queues: &[(u32, u16)] = if shape.beside {
+            &[QUEUE, TARGET_QUEUE]
+        } else {
+            &[QUEUE]
+        };
+        for &queue in queues {
+            for region in [UNITS, host] {
+                let victims = driver.request_on(
+                    queue,
+                    Request::Victims {
+                        region,
+                        keys: vec![key()],
+                    },
+                );
+                driver.act(&victims)?;
+            }
         }
         Ok(driver)
     }
 
-    /// The shape `trial`: the serving session (epoch 1) with its group in
-    /// region 0 of the shape's units and slot rows in region 1, and the
-    /// target (epoch 2, on trial) of another layout, its group addressing
-    /// memory of its own, with region 2 over region 0's memory space and
-    /// units of the same size, its one unit over region 0's last unit and
-    /// empty at first, and slot rows in region 3; host region 4.
+    /// The shapes of an update: the serving session (epoch 1) with its group
+    /// in region 0 of the shape's units and slot rows in region 1, and the
+    /// target (epoch 2, on trial in `trial` and `trialtiers`) of another
+    /// layout, its group addressing memory of its own, with region 2 over
+    /// region 0's memory space and units of the same size, unit `i` over
+    /// region 0's unit `i` and empty at first, and slot rows in region 3
+    /// (none at first in `resize`); host region 4.
     fn update(shape: Shape) -> Result<Self, String> {
         let host = 4;
         let classes = || {
@@ -421,27 +642,28 @@ impl Driver {
             shape.rows,
             shape.rows + 1,
         );
-        // The target's one unit, numbered as the serving region's last and
-        // over its bytes.
-        pool.open_region(
-            "units b",
-            Tier::Device,
-            0,
-            (64, 64),
-            shape.units,
-            0,
-            shape.units + 1,
-        );
+        // The target's units, numbered as the serving region's and each over
+        // the bytes of the serving unit of its number.
+        pool.open_region("units b", Tier::Device, 0, (64, 64), 1, 0, shape.units + 1);
+        let target_rows = if shape.resize_rows { 0 } else { shape.rows };
         pool.open_region(
             "rows b",
             Tier::Device,
             2,
             (8, 8),
             1,
-            shape.rows,
+            target_rows,
             shape.rows + 1,
         );
-        pool.open_region("host", Tier::Host, 3, (64, 64), 0, 0, 0);
+        pool.open_region(
+            "host",
+            Tier::Host,
+            3,
+            (64, 64),
+            0,
+            shape.host_units,
+            shape.host_units,
+        );
         name_memories(&mut pool, &shape, 2);
         let group = |memory: u8, slots: u8, units: u8| {
             let parts: Memories = shape.parts[usize::from(memory)]
@@ -463,14 +685,17 @@ impl Driver {
         pool.open(
             TARGET,
             2,
-            true,
+            shape.trial,
             (classes(), TRAJECTORY),
             vec![(GroupId(0), group(1, 3, TARGET_UNITS))],
         );
 
+        let mut names = SessionNames::default();
+        names.update(&pool);
         let mut driver = Self {
             shape,
             pool,
+            names,
             number: 0,
             copies: 0,
         };
@@ -487,15 +712,21 @@ impl Driver {
         Ok(driver)
     }
 
-    /// Whether the target's session is open.
+    /// Whether the shape has a second session: an update's target, or a
+    /// session beside the serving one.
+    fn two_sessions(&self) -> bool {
+        self.shape.update || self.shape.beside
+    }
+
+    /// Whether the target's session, or the session beside, is open.
     fn target_open(&self) -> bool {
-        self.shape.trial && self.pool.sessions.contains_key(&TARGET)
+        self.two_sessions() && self.pool.sessions.contains_key(&TARGET)
     }
 
     /// The queue pair an owner of the shape's numbering takes requests on,
-    /// and its number there: the target's owner is its session's owner 1.
+    /// and its number there: the second session's owner is its owner 1.
     fn queue_of(&self, owner: u64) -> ((u32, u16), OwnerId) {
-        if self.shape.trial && owner == 2 {
+        if self.two_sessions() && owner == 2 {
             (TARGET_QUEUE, OwnerId(1))
         } else {
             (QUEUE, OwnerId(owner))
@@ -510,18 +741,14 @@ impl Driver {
         Ok(Self {
             shape: self.shape,
             pool: rmp_serde::from_slice(&image).map_err(|error| error.to_string())?,
+            names: self.names.clone(),
             number: self.number,
             copies: self.copies,
         })
     }
 
-    /// A request on the queue pair, under the next number, as the buffer
-    /// pool's thread takes it.
-    fn request(&mut self, request: Request) -> Input {
-        self.request_on(QUEUE, request)
-    }
-
-    /// A request on `queue`, under the next number.
+    /// A request on `queue`, under the next number, as the buffer pool's
+    /// thread takes it.
     fn request_on(&mut self, queue: (u32, u16), request: Request) -> Input {
         self.number += 1;
         let mut record = Vec::new();
@@ -533,6 +760,7 @@ impl Driver {
     /// copies its completions ask for.
     fn act(&mut self, input: &Input) -> Result<(), String> {
         apply(&mut self.pool, input)?;
+        self.names.update(&self.pool);
         for (_, _, completion) in self.pool.completions() {
             self.copies += copies_asked(&completion);
         }
@@ -586,7 +814,10 @@ impl Driver {
         let mut steps = vec![Step::Evict];
         let room = self.copies < shape.copies;
         for owner in 1..=shape.owners {
-            if shape.trial && owner == 2 && !self.target_open() {
+            if self.two_sessions() && owner == 2 && !self.target_open() {
+                continue;
+            }
+            if owner == 1 && !self.pool.sessions.contains_key(&SESSION) {
                 continue;
             }
             steps.extend((0..shape.groups).map(|group| Step::Attach(owner, group)));
@@ -641,30 +872,43 @@ impl Driver {
                 }
             }
         }
-        if shape.trial {
-            // Memory moves by a unit at a time between the two regions.
-            for region in [UNITS, TARGET_UNITS] {
-                if region == TARGET_UNITS && !self.target_open() {
+        if shape.update {
+            // Memory moves by a unit at a time between the two regions, and
+            // in `resize` slot rows into and out of the target's slot region.
+            let mut regions = vec![(UNITS, shape.units), (TARGET_UNITS, shape.units)];
+            if shape.resize_rows {
+                regions.push((TARGET_ROWS, shape.rows));
+            }
+            for (region, room) in regions {
+                if region != UNITS && !self.target_open() {
                     continue;
                 }
                 let now = self.pool.regions[usize::from(region)].units();
                 if now > 0 {
                     steps.push(Step::Resize(region, now - 1));
                 }
-                let room = if region == TARGET_UNITS {
-                    1
-                } else {
-                    shape.units
-                };
                 if now < room {
                     steps.push(Step::Resize(region, now + 1));
                 }
             }
             match self.pool.trial.get(&2) {
-                Some(true) if self.target_open() => steps.extend([Step::Publish, Step::Close]),
+                Some(true) if self.target_open() => steps.push(Step::Publish),
                 Some(true) => steps.push(Step::RollBack),
-                _ if self.target_open() => steps.push(Step::Close),
                 _ => {}
+            }
+        }
+        if shape.loss {
+            // A session ends: its engine is lost. In an update's shape only
+            // the target's engine is.
+            let losable: &[u32] = if shape.update {
+                &[TARGET]
+            } else {
+                &[SESSION, TARGET]
+            };
+            for client in losable {
+                if self.pool.sessions.contains_key(client) {
+                    steps.push(Step::Close(*client));
+                }
             }
         }
         for copy in 0..self.in_flight(false).len() {
@@ -716,7 +960,7 @@ impl Driver {
             _ => None,
         };
         let queue = match step {
-            Step::Resize(TARGET_UNITS, _) => TARGET_QUEUE,
+            Step::Resize(TARGET_UNITS | TARGET_ROWS, _) => TARGET_QUEUE,
             Step::Finish(copy, ..) => self.in_flight(false)[copy].0,
             _ => named.map_or(QUEUE, |(queue, _)| queue),
         };
@@ -806,7 +1050,7 @@ impl Driver {
                 lender: match lender {
                     Some(lender) => Lender {
                         endpoint: None,
-                        session: SESSION,
+                        session: self.queue_of(lender).0.0,
                         owner: self.queue_of(lender).1,
                     },
                     None => Lender {
@@ -848,7 +1092,7 @@ impl Driver {
             }
             Step::Resize(region, units) => Request::Resize { region, units },
             Step::Publish => return self.acted(Input::Publish(2)),
-            Step::Close => return self.acted(Input::Close(TARGET)),
+            Step::Close(client) => return self.acted(Input::Close(client)),
             Step::RollBack => return self.acted(Input::RollBack(2)),
             Step::Deadline => return self.acted(Input::Tick(u64::MAX - 1)),
             Step::Done(task) => return self.acted(Input::Done(self.in_flight(true)[task], 64)),
@@ -870,7 +1114,7 @@ impl Driver {
         let owners: Vec<_> = (1..=self.shape.owners)
             .map(|number| self.queue_of(number))
             .collect();
-        stated(&self.pool, &SessionNames::default(), &owners, self.copies)
+        stated(&self.pool, &self.names, &owners, self.copies)
     }
 }
 
@@ -882,11 +1126,7 @@ impl Driver {
     /// any row; the buffer pool keeps a key's class and the order in which
     /// rows were given back.
     fn identity(&self) -> String {
-        let mut identity = format!(
-            "{}\n{}",
-            self.state(),
-            classes(&self.pool, &SessionNames::default())
-        );
+        let mut identity = format!("{}\n{}", self.state(), classes(&self.pool, &self.names));
         for (id, region) in self.pool.regions.iter().enumerate() {
             let _ = write!(identity, "\n# rows {id} {:?}", region.returned());
         }
@@ -1009,7 +1249,7 @@ fn enumerate_shape(shape: Shape, directory: Option<&Path>) -> Result<Reached, St
                 steps.insert((
                     source,
                     target,
-                    stated_input(&from.pool, &SessionNames::default(), &input),
+                    stated_input(&from.pool, &from.names, &input),
                 ));
             }
         }

@@ -44,9 +44,9 @@ checked: an open, a pool's image, a close that closes a KV region (its
 evictions and shrinks, one step to the pool, are as many to the model,
 in every order), or one that changes the layout otherwise than by its
 session's groups and slot rows leaving it; a request of a class other
-than 0; a load or a store of several keys (the
-model makes one per key; a prefetch of several is checked as one per key
-in order, and a state states a task of several keys as one per key); a
+than 0; a store of several keys (the model makes one per key; a load and
+a prefetch of several are checked as one per key in order, and a state
+states a task of several keys as one per key); a
 request of no open session; a state while no session is open, with units
 of a region the model lacks held (another class's), with units of a region
 it has held by an owner in a class other than 0 or a key cached in such a
@@ -556,6 +556,9 @@ ACTS = {"attach": ["Attach"], "allocate": ["Allocate"], "pin": ["Pin"], "clone":
         # counts as reached, as `Advance`s of their words), and the device
         # regions no other session names close, their cached blocks evicted.
         "close": ["Lose", "Advance", "Evict", "Shrink"],
+        # A close whose regions' evictions and shrinks are checked apart
+        # (`regions_closed`): the session's end alone.
+        "close-session": ["Lose", "Advance"],
         # A resize of a KV region, a group's slot region or the host region:
         # a shrink of a KV or host region evicts in the installed order, the
         # device copies or the host copies of the region it shrinks.
@@ -570,8 +573,6 @@ def acts(text):
     if found.get("class", "0") != "0":
         raise Outside("a class other than 0")
     keys = found.get("ks", "").split(",")
-    if kind == "load" and len(keys) > 1:
-        raise Outside("a load of several keys")
     if kind in STUTTER:
         return []
     if kind in ARRIVE:
@@ -1031,9 +1032,148 @@ def memory_of(layout):
     return chunks, partners, mixed
 
 
+def opened(before, after, layouts_of, text):
+    """Why an admitted `Open` is not a path of the model's `Grow` steps, or
+    None. The model has every group and owner of every session from its
+    start, each unused until its session opens (owners `new`, `completed`
+    words 0), and every unit of a region an open makes outside its region
+    (`Movable`, not among `InitialUnits`): the open is a `Grow` of each unit
+    of each region it makes, which joins its region free. So the layout only
+    gains (groups, sessions, regions, host regions, each that was there as it
+    was), the free units of the regions that were there stay, and the facts
+    the state gains are the new sessions' epochs, their owners as `new` and
+    their groups' `completed` words at 0. R10 for the units that join, that
+    no byte is in two regions, is the replay's region condition (`Granted`
+    in `replay.rs`), held after every input."""
+    old, new = layouts_of
+    groups_old = dict(old[0]) if old else {}
+    groups_new = dict(new[0]) if new else {}
+    regions_old = dict(old[2]) if old else {}
+    regions_new = dict(new[2]) if new else {}
+    if any(groups_new.get(name) != found for name, found in groups_old.items()):
+        return "an open that changes a group of a session that was open"
+    if any(regions_new.get(name) != found for name, found in regions_old.items()):
+        return "an open that changes a region that was there"
+    if old and (not set(old[1]) <= set(new[1]) or not set(old[3]) <= set(new[3])):
+        return "an open that closes a session or a host region"
+    for region in regions_old:
+        if before.free.runs.get(region) != after.free.runs.get(region):
+            return "an open that takes or frees a unit of a region that was there"
+    for region in after.free.regions():
+        if region not in regions_new:
+            return "free units of a region the layout does not have"
+    sessions = set(new[3]) - (set(old[3]) if old else set())
+    if before.lines - after.lines:
+        return "an open that removes a fact"
+    for line in after.lines - before.lines:
+        word, _, rest = line.partition(" ")
+        if word == "epoch" and rest.split()[0] in sessions:
+            continue
+        if word == "owner" and rest.split()[1] == "new" and epoch_of(rest.split()[0]) in sessions:
+            continue
+        return f"an open that states a fact of no new session: {line}"
+    words = lambda state: dict(word.split("=", 1) for word in state.completed.split())
+    gained = words(after)
+    if any(gained.get(group) != at for group, at in words(before).items()):
+        return "an open that changes a `completed` word"
+    if any(at != "0" for group, at in gained.items() if group not in words(before)):
+        return "a new group's `completed` word past 0"
+    if before.ncopy != after.ncopy:
+        return "an open that makes a copy"
+    return None
+
+
+def runs_text(units):
+    """Units `region:number` as the runs a `free` line states them in."""
+    by_region = collections.defaultdict(list)
+    for unit in units:
+        region, _, number = unit.partition(":")
+        by_region[region].append(int(number))
+    words = []
+    for region in sorted(by_region, key=int):
+        numbers = sorted(by_region[region])
+        first = last = numbers[0]
+        for number in numbers[1:] + [None]:
+            if number is not None and number == last + 1:
+                last = number
+                continue
+            words.append(f"{region}:{first}" if first == last else f"{region}:{first}-{last}")
+            if number is not None:
+                first = last = number
+    return " ".join(words)
+
+
+def regions_closed(before, after, layouts_of):
+    """A session's close that closes KV regions, as two paths of the model:
+    the session's end (`Lose` of its epoch, with the `Advance`s of its
+    groups' words), from `before` to an intermediate state `between` in which
+    the closing regions are still there, checked on windows like any step;
+    then, from `between` to `after`, an `Evict` of every key whose device
+    copy lies in a closing region and a `Shrink` of every unit of those
+    regions, checked here on the whole state. Those evictions and shrinks
+    commute, so their composition is checked rather than an order of them:
+    in `between` every unit of a closing region is free or one key's device
+    copy that nothing else holds (no pin, R7; no work, copy or task), and
+    `after` is `between` with those copies evicted, their blocks' memories
+    let go, and the regions' units gone. Returns `between` and None, or
+    None and why the close is no such path."""
+    old, new = layouts_of
+    kv = lambda layout: {region for _, (_, _, regions, _) in layout[0] for region in regions} if layout else set()
+    closing = kv(old) - kv(new)
+    in_closing = lambda unit: unit.partition(":")[0] in closing
+    # The units of the closing regions: each is free or held in `before`.
+    units = {unit for unit, holders in before.holders.items() if holders and in_closing(unit)}
+    for region in closing:
+        for first, last in before.free.runs.get(region, []):
+            units.update(f"{region}:{number}" for number in range(first, last + 1))
+    if any(in_closing(unit) for unit, holders in after.holders.items() if holders):
+        return None, "a unit of a closed region still held"
+    if after.free.regions() & closing:
+        return None, "a closed region with free units"
+    # The keys whose device copy lies in a closing region, as `before` states
+    # them: the session's end leaves the cache as it was.
+    cached = {key: line for key, (d, _, line) in before.keys.items() if d != "-" and in_closing(d)}
+    lines = set(after.lines)
+    for key, line in cached.items():
+        if key in after.keys:
+            lines.discard(after.keys[key][2])
+        lines.add(line)
+    lines |= {line for unit, line in before.valid.items() if unit in {before.keys[key][0] for key in cached}}
+    key_of = {before.keys[key][0]: key for key in cached}
+    free = [unit for unit in units if unit not in key_of]
+    body = sorted(lines) + [f"ncopy {after.ncopy}", f"completed {after.completed}",
+                            f"free {(after.free.text + ' ' + runs_text(free)).strip()}"]
+    between = state_of(body)
+    for unit, key in key_of.items():
+        if between.holders[unit] != {("k", key)}:
+            return None, f"a closing region's block {unit} held by more than its key"
+    # `after` is `between` with each such key's device copy evicted.
+    for key, line in cached.items():
+        d, h, _ = between.keys[key]
+        found = fields(line)
+        if h == "-" and found.get("remote", "0") == "0":
+            if key in after.keys:
+                return None, f"key {key[:12]} still cached after its device copy was evicted"
+        else:
+            expected = line.replace(f" d={d} ", " d=- ").replace(f" vd={found.get('vd', '-')}", " vd=-")
+            if key not in after.keys or after.keys[key][2] != expected:
+                return None, f"key {key[:12]} not as an eviction of its device copy leaves it"
+    return between, None
+
+
 def step_windows(step, before, after, layouts_of, text):
     """A step's windows; or why it is outside the model; or none when it
     changes nothing; and a failure the windows cannot show."""
+    if layouts_of[0] is None and layouts_of[1] is None and before.lines == after.lines \
+            and before.free.text == after.free.text and before.ncopy == after.ncopy:
+        # Nothing changes while no session is open.
+        return [], None, None
+    if text.startswith("open "):
+        # An admitted open is a path of `Grow` steps, checked here on the
+        # whole state; a refused one changes nothing.
+        reason = opened(before, after, layouts_of, text) if layouts_of[0] != layouts_of[1] \
+            or before.lines != after.lines or before.free.text != after.free.text else None
+        return [], reason, None
     try:
         acts(text)
         if "e?" in text.split(".")[0] or any(value.startswith("e?") for value in fields(text).values()):
@@ -1042,7 +1182,16 @@ def step_windows(step, before, after, layouts_of, text):
         # then those of a lost epoch, which the next state no longer states.
         if layouts_of[0] != layouts_of[1]:
             reason = ended(layouts_of[0], layouts_of[1], text)
-            if reason:
+            if reason == "a close that closes a KV region":
+                # The session's end up to the regions' close, on windows;
+                # their close, checked whole (`regions_closed`).
+                between, reason = regions_closed(before, after, layouts_of)
+                if reason:
+                    return [], None, (step, text, f"the close is not a session's end and the "
+                                                  f"evictions and shrinks of its regions: {reason}")
+                after = between
+                text = "close-session " + text[len("close "):]
+            elif reason:
                 raise Outside(reason)
         regions = kinds(layouts_of[0])
         for state in (before, after):
@@ -1074,11 +1223,36 @@ def step_windows(step, before, after, layouts_of, text):
     return found, None, failure
 
 
+def initial(state):
+    """Why a state is not an initial state of the model (`Init`), or None:
+    no owner attached, nothing cached, no waiting work, copy, task, lend or
+    borrow, no block valid anywhere, no copy made and every `completed` word
+    0. The replay's `check()` holds every unit in exactly one place, so with
+    nothing holding one every unit of every region is free, as `Init` has
+    it."""
+    if any(found[0] != "new" for found in state.owners.values()):
+        return "an owner attached"
+    if state.keys:
+        return "a key cached"
+    if state.records:
+        return "waiting work, a copy, a task, a lend or a borrow"
+    if state.valid:
+        return "a block valid in a memory"
+    if state.ncopy:
+        return "copies made"
+    if any(int(word.partition("=")[2]) for word in state.completed.split()):
+        return "a `completed` word past 0"
+    return None
+
+
 def scan(job):
     """The windows of the steps of a byte range of a file whose states
-    follow one another, each after the step that leads to it."""
+    follow one another, each after the step that leads to it; and, for the
+    check of the whole trace as one behaviour, each state of the range but
+    its first that no step leads to from the state before it (`gaps`)."""
     path, begin, end, marks = job
     windows, outside, unchanged, failures = [], collections.Counter(), 0, []
+    gaps = []
     current, pending = None, None
 
     def layout_at(offset):
@@ -1094,6 +1268,11 @@ def scan(job):
             continue
         _, number, offset, body = item
         state, layout = state_of(body), layout_at(offset)
+        if pending is not None and pending[3].startswith("image") and pending[1] == 0:
+            # The pool's image a trace starts from: where its behaviour
+            # starts (`first_state`), not a step of it.
+            current, pending = (number, state, layout), None
+            continue
         if current is not None and pending is not None and pending[1] == current[0] and pending[2] == number:
             found, reason, failure = step_windows((current[0], number), current[1], state,
                                                   (current[2], layout), pending[3])
@@ -1104,8 +1283,10 @@ def scan(job):
                 unchanged += 1
             if failure:
                 failures.append(failure)
+        elif current is not None:
+            gaps.append((current[0], number))
         current, pending = (number, state, layout), None
-    return windows, outside, unchanged, failures
+    return windows, outside, unchanged, failures, gaps
 
 
 def scan_whole(path):
@@ -1150,7 +1331,7 @@ def scan_whole(path):
             unchanged += 1
         if failure:
             failures.append(failure)
-    return windows, outside, unchanged, failures
+    return windows, outside, unchanged, failures, []
 
 
 def split(path, jobs):
@@ -1464,7 +1645,7 @@ def input_record(item, groups, owners, positions, keys, rank):
     completed = Fn((group, 0) for group in groups)
     if kind == "completed":
         completed[named_values["g"]] = rank[int(named_values["value"])]
-    if kind == "close":
+    if kind in ("close", "close-session"):
         # The groups of the session that ends: every stamp of theirs reached.
         for group in groups:
             if epoch_of(group) == named_values["e"]:
@@ -1515,6 +1696,25 @@ def batches_of(windows, limit):
     return found
 
 
+def first_state(path, marks):
+    """The state a replay's trace starts from, and its layout: the state its
+    first step, the pool's image, leads to."""
+    imaged = False
+    with open(path) as stream:
+        for line in stream:
+            if line.startswith("step "):
+                imaged = line.split(" ", 3)[3].startswith("image") if line.count(" ") >= 3 else False
+                break
+    for item in records(path, 0, os.path.getsize(path)):
+        if item[0] == "state" and (not imaged or item[1] != 0):
+            layout = None
+            for mark, found in marks:
+                if mark <= item[2]:
+                    layout = found
+            return item[1], state_of(item[3]), layout
+    return None
+
+
 def sequential(path):
     """Whether each state of the file follows the step that leads to it, as
     a replay writes them (the enumeration writes its steps last)."""
@@ -1533,6 +1733,10 @@ def main():
                         help="scans and TLC runs at once")
     parser.add_argument("--batch", type=int, default=400, help="windows per TLC run")
     parser.add_argument("--expect", choices=["pass", "fail"], default="pass")
+    parser.add_argument("--behaviour", action="store_true",
+                        help="check a replay's whole trace as one behaviour of the model: its first "
+                             "state an initial state, every state reached from the one before it by a "
+                             "step the model follows, and no step outside the model")
     parser.add_argument("steps")
     parser.add_argument("work")
     arguments = parser.parse_args()
@@ -1542,19 +1746,34 @@ def main():
     heap = os.environ.get("TLC_HEAP", "3g")
     scratch = tempfile.mkdtemp(prefix="steps-", dir=os.environ.get("TMPDIR", "/tmp"))
 
-    windows, outside, unchanged, failures = [], collections.Counter(), 0, []
+    windows, outside, unchanged, failures, gaps = [], collections.Counter(), 0, [], []
+    broken = []
     if sequential(arguments.steps):
         marks = layouts(arguments.steps)
         jobs = [(arguments.steps, begin, end, marks) for begin, end in split(arguments.steps, arguments.jobs)]
         with multiprocessing.Pool(arguments.jobs) as workers:
             scans = list(workers.imap(scan, jobs))
+        if arguments.behaviour:
+            number, state, layout = first_state(arguments.steps, marks)
+            reason = initial(state)
+            if reason:
+                broken.append(f"its first state, {number}, is not an initial state of the model: {reason}")
     else:
+        if arguments.behaviour:
+            sys.exit("--behaviour checks a replay's trace, whose states follow one another")
         scans = [scan_whole(arguments.steps)]
-    for found, left, same, failed in scans:
+    for found, left, same, failed, missing in scans:
         windows.extend(found)
         outside.update(left)
         unchanged += same
         failures.extend(failed)
+        gaps.extend(missing)
+    if arguments.behaviour:
+        # The ranges overlap by their boundary state, so every pair of
+        # consecutive states is in one range.
+        broken.extend(f"state {target} is not reached from state {source} by a step"
+                      for source, target in sorted(set(gaps))[:5])
+        broken.extend(f"{count} steps outside the model: {reason}" for reason, count in sorted(outside.items()))
     scanned = time.time() - begun
 
     batches = batches_of(windows, arguments.batch)
@@ -1590,7 +1809,9 @@ def main():
         (source, target), text, item = failures[0]
         detail = (f"{len(failures)} windows not followed; the first: step {source} -> {target} by `{text}` "
                   f"({arguments.work}/failure.txt)")
-    if failures and arguments.expect == "pass":
+    if broken and arguments.expect == "pass":
+        verdict = f"FAIL  {name}: not one behaviour of the model: {'; '.join(broken)}; {summary}"
+    elif failures and arguments.expect == "pass":
         verdict = f"FAIL  {name}: {detail}; {summary}"
         if errors:
             verdict += f"; and {len(errors)} TLC runs did not complete, the first: {errors[0]}"
@@ -1600,9 +1821,12 @@ def main():
         verdict = (f"INCONCLUSIVE  {name}: {len(errors)} TLC runs did not complete, the first: {errors[0]}"
                    f"{'; ' + detail if failures else ''}; {summary}")
     elif arguments.expect == "pass":
-        verdict = f"FAIL  {name}: {detail}; {summary}" if failures else f"ok    {name}: every step followed: {summary}"
+        followed = "one behaviour of the model from an initial state, every step followed" if arguments.behaviour \
+            else "every step followed"
+        verdict = f"FAIL  {name}: {detail}; {summary}" if failures else f"ok    {name}: {followed}: {summary}"
     else:
-        verdict = (f"ok    {name}: reported as expected: {detail}" if failures
+        reported = detail if failures else "not one behaviour of the model: " + "; ".join(broken)
+        verdict = (f"ok    {name}: reported as expected: {reported}" if failures or broken
                    else f"FAIL  {name}: expected a step not followed, and every step was: {summary}")
     print(verdict)
     return 0 if verdict.startswith("ok") else 1

@@ -36,6 +36,15 @@ NAMES = {
     # The serving session's KV unit (region 0) and slot row (region 1), the
     # target's KV unit over the same memory (region 2) and its slot row (3).
     "trial": {"a1": "0:1", "b1": "2:1", "sa": "1:1", "sc": "3:1"},
+    # The update's regions, with the host units after them (region 4).
+    "trialtiers": {"a1": "0:1", "b1": "2:1", "sa": "1:1", "sc": "3:1", "h1": "4:0"},
+    "resize": {"a1": "0:1", "a2": "0:2", "b1": "2:1", "b2": "2:2", "sa": "1:1", "sc": "3:1"},
+    # Two sessions of one layout: the KV units, the serving session's slot
+    # row (region 1) and the slot row of the session beside it (region 2).
+    "loss": {"u1": "0:1", "u2": "0:2", "sa": "1:1", "sc": "2:1"},
+    "losscopies": {"u1": "0:1", "u2": "0:2", "sa": "1:1", "h1": "2:0"},
+    "finality": {"u1": "0:1", "sa": "1:1", "h1": "2:0"},
+    "hostparts": {"u1": "0:1", "u2": "0:2", "sa": "1:1", "sc": "2:1", "h1": "3:0"},
 }
 # The bits of a block's validity in the Rust configuration of each shape: each
 # group's memory (the model's `GroupMemory[g] = g`), then the host parts.
@@ -47,19 +56,30 @@ MEMORIES = {
     "cross": {"ga": "m0", "gb": "m1", "hp": "m2"},
     "parts": {"ga": "m0", "gb": "m1", "pa": "m2", "pb": "m3"},
     "trial": {"ga": "m0", "gb": "m1", "hp": "m2"},
+    "trialtiers": {"ga": "m0", "gb": "m1", "hp": "m2"},
+    "resize": {"ga": "m0", "gb": "m1", "hp": "m2"},
+    # Both sessions' groups address the one memory (`MCLossGroupMemory`).
+    "loss": {"ga": "m0", "hp": "m1"},
+    "losscopies": {"ga": "m0", "hp": "m1"},
+    "finality": {"ga": "m0", "hp": "m1"},
+    "hostparts": {"ga": "m0", "gb": "m1", "pa": "m2", "pb": "m3"},
 }
 # The host parts each group's ranks copy with in each shape (the model's
 # `GroupParts`): the one part in all but `parts`.
 GROUP_PARTS = {shape: {"ga": ["hp"], "gb": ["hp"]}
-               for shape in ("core", "copies", "handoff", "tiers", "cross", "trial")}
+               for shape in ("core", "copies", "handoff", "tiers", "cross", "trial", "trialtiers",
+                             "resize", "loss", "losscopies", "finality")}
 GROUP_PARTS["parts"] = {"ga": ["pa"], "gb": ["pa", "pb"]}
+GROUP_PARTS["hostparts"] = {"ga": ["pa"], "gb": ["pb"]}
 # The enumeration's session is of the epoch 1 (the model's `e1`), its groups
 # and owners named under it; in `trial` the target's session is of the epoch
 # 2, with the decode group gb as its group and o2 as its owner 1.
 GROUPS = {shape: {"ga": "e1.g0", "gb": "e1.g1"} for shape in NAMES}
-GROUPS["trial"] = {"ga": "e1.g0", "gb": "e2.g0"}
 OWNERS = {shape: {"o1": "e1.1", "o2": "e1.2"} for shape in NAMES}
-OWNERS["trial"] = {"o1": "e1.1", "o2": "e2.1"}
+# In the shapes of two sessions, the second's group is gb and its owner o2.
+for two in ("trial", "trialtiers", "resize", "loss"):
+    GROUPS[two] = {"ga": "e1.g0", "gb": "e2.g0"}
+    OWNERS[two] = {"o1": "e1.1", "o2": "e2.1"}
 MEMORY_BITS = {"ga": 0, "gb": 1}
 # The model's slot rows and their groups (`MCSlotGroup` of MC_Pool).
 SLOT_GROUPS = {"sa": "ga", "sb": "ga", "sc": "gb", "sd": "gb"}
