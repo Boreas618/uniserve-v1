@@ -156,7 +156,7 @@ pub(crate) struct TensorHost {
     /// The functions a probed copy of the module brackets, by the number its calls report
     /// (`registry::Module::probed`), and the ranges entered and not yet exited, innermost last.
     bracketed: Vec<String>,
-    entered: Vec<(u32, ops::profiler::Entered)>,
+    entered: Vec<(u32, ops::profiler::Range)>,
     /// The rank's place in the mesh its model was opened at: its window of a routed block's
     /// experts is the expert axis's share of them.
     mesh: DeviceMesh,

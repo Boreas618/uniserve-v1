@@ -159,7 +159,7 @@ pub async fn run_point(point: &Point, target: Target<'_>) -> Result<Value> {
         "run.json",
         &run_state("preparing", point, started_at, &target.launch, None, None),
     )?;
-    let state = Arc::new(Mutex::new(Collected::default()));
+    let state = Arc::new(Mutex::new(Collection::default()));
     let result = measure(point, &target, &bundle, started_at, &state).await;
     match result {
         Ok(summary) => Ok(summary),
@@ -239,7 +239,7 @@ fn error_type(error: &anyhow::Error) -> &'static str {
 
 /// What a run has collected, which a failure persists.
 #[derive(Default)]
-struct Collected {
+struct Collection {
     selected: Option<Value>,
     warmup: Arc<Mutex<Vec<Record>>>,
     priming: Arc<Mutex<Vec<Record>>>,
@@ -271,7 +271,7 @@ async fn measure(
     target: &Target<'_>,
     bundle: &Bundle,
     started_at: f64,
-    collected: &Arc<Mutex<Collected>>,
+    collected: &Arc<Mutex<Collection>>,
 ) -> Result<Value> {
     let timeout = target
         .timeout

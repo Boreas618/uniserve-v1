@@ -203,7 +203,7 @@ pub struct ReplicaReading {
 
 /// The throttles one preparation sent, which its change reports.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Throttled {
+pub struct Throttles {
     pub halvings: u32,
     pub restorations: u32,
 }
@@ -223,7 +223,7 @@ pub struct StepTime {
     /// Whether the transfers' link budgets stand halved.
     pub halved: bool,
     #[serde(flatten)]
-    pub throttled: Throttled,
+    pub throttled: Throttles,
 }
 
 /// A configuration a rollback marked unavailable, and why: a target that was

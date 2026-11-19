@@ -66,7 +66,7 @@ pub struct Stream {
     retention: Retention,
     /// Destroys a created stream with its last handle; `None` for a stream
     /// borrowed from another owner.
-    _created: Option<Arc<Created>>,
+    _created: Option<Arc<OwnedStream>>,
 }
 
 // SAFETY: the driver accepts stream handles from any host thread. Shared
@@ -78,7 +78,7 @@ unsafe impl Send for Stream {}
 unsafe impl Sync for Stream {}
 
 /// A driver stream this process created, destroyed on drop.
-struct Created {
+struct OwnedStream {
     raw: Handle,
     /// Keeps the stream's context alive until the stream is destroyed.
     _retention: Retention,
@@ -86,12 +86,12 @@ struct Created {
 
 // SAFETY: as for `Stream`; the driver accepts `cuStreamDestroy` from any host
 // thread.
-unsafe impl Send for Created {}
+unsafe impl Send for OwnedStream {}
 // SAFETY: as for Send above; nothing reads the handle through a shared
 // reference, and only Drop passes it to the driver.
-unsafe impl Sync for Created {}
+unsafe impl Sync for OwnedStream {}
 
-impl Created {
+impl OwnedStream {
     fn new(raw: Handle, retention: &Retention) -> Option<Arc<Self>> {
         Some(Arc::new(Self {
             raw,
@@ -100,7 +100,7 @@ impl Created {
     }
 }
 
-impl Drop for Created {
+impl Drop for OwnedStream {
     fn drop(&mut self) {
         if let Ok(driver) = driver() {
             // SAFETY: the stream was created by this process and is destroyed
@@ -143,7 +143,7 @@ impl Stream {
             raw,
             device,
             context: context_handle,
-            _created: Created::new(raw, &retention),
+            _created: OwnedStream::new(raw, &retention),
             retention,
         })
     }
@@ -190,7 +190,7 @@ impl Stream {
             raw,
             device: self.device,
             context: self.context,
-            _created: Created::new(raw, &self.retention),
+            _created: OwnedStream::new(raw, &self.retention),
             retention: self.retention.clone(),
         })
     }

@@ -17,10 +17,10 @@ use crate::{DeviceId, Error, Result};
 /// explicitly at its end ([`PrimaryContext::reset_all`]).
 #[derive(Clone)]
 pub struct PrimaryContext {
-    retained: Arc<Retained>,
+    retained: Arc<ContextRetain>,
 }
 
-struct Retained {
+struct ContextRetain {
     device: DeviceId,
     handle: i32,
     raw: Handle,
@@ -32,10 +32,10 @@ struct Retained {
 
 // SAFETY: retaining, pushing and releasing a primary context are thread-safe
 // driver operations. The raw handle is only passed to the driver.
-unsafe impl Send for Retained {}
+unsafe impl Send for ContextRetain {}
 // SAFETY: as for Send above; shared references only copy the immutable fields
 // out for those driver calls.
-unsafe impl Sync for Retained {}
+unsafe impl Sync for ContextRetain {}
 
 impl PrimaryContext {
     /// Retains the device's primary context, creating it if needed.
@@ -51,7 +51,7 @@ impl PrimaryContext {
         )?;
 
         Ok(Self {
-            retained: Arc::new(Retained {
+            retained: Arc::new(ContextRetain {
                 device,
                 handle,
                 raw,
@@ -294,7 +294,7 @@ extern "C" fn reset_at_exit() {
     }
 }
 
-impl Drop for Retained {
+impl Drop for ContextRetain {
     fn drop(&mut self) {
         if let Some(probe) = self.probe.get() {
             // The probe stream belongs to this context: destroy it while the

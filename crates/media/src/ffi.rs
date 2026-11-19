@@ -82,7 +82,7 @@ struct RawProbe {
 }
 
 /// One media file's container and streams, as libavformat reads them.
-pub(crate) struct Probed {
+pub(crate) struct Format {
     /// The demuxer that read it, as FFmpeg names it (`mov,mp4,m4a,3gp,3g2,mj2`).
     pub(crate) format_name: String,
     /// The first video stream that is not cover art.
@@ -449,7 +449,7 @@ fn field(text: &[c_char]) -> String {
 
 /// Probes `data` through the demuxers `formats` names (FFmpeg's comma-separated
 /// names), within `timeout_ms`; nothing is decoded.
-pub(crate) fn probe_media(data: &[u8], formats: &str, timeout_ms: i64) -> Result<Probed> {
+pub(crate) fn probe_media(data: &[u8], formats: &str, timeout_ms: i64) -> Result<Format> {
     let formats = std::ffi::CString::new(formats)
         .map_err(|_| Error::Codec("a demuxer name holds a NUL byte".to_owned()))?;
     // SAFETY: all-zero is a valid value of the plain C struct.
@@ -467,7 +467,7 @@ pub(crate) fn probe_media(data: &[u8], formats: &str, timeout_ms: i64) -> Result
     };
     check(code)?;
     let unsigned = |value: c_int| u32::try_from(value).unwrap_or(0);
-    Ok(Probed {
+    Ok(Format {
         format_name: field(&raw.format_name),
         video: (raw.has_video != 0).then(|| ProbedVideo {
             codec: field(&raw.video_codec),

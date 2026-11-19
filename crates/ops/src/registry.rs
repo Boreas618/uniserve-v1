@@ -68,7 +68,7 @@ pub trait Kernel<O: Op>: Send + Sync + 'static {
 }
 
 /// One registration: the kernel, type-erased, and what it is.
-struct Registered {
+struct Registration {
     /// What registered it and which implementation it is: two registrations of the same
     /// implementation at the same path state the same text, so a call whose kernel kept its
     /// text kept its kernel.
@@ -80,7 +80,7 @@ struct Registered {
 /// The kernels registered for every operator, by their full paths.
 #[derive(Default)]
 pub struct Registry {
-    kernels: HashMap<String, Registered>,
+    kernels: HashMap<String, Registration>,
 }
 
 impl Registry {
@@ -98,7 +98,7 @@ impl Registry {
         let kernel: Arc<dyn Kernel<O>> = Arc::new(kernel);
         self.kernels.insert(
             full,
-            Registered {
+            Registration {
                 identity,
                 kernel: Box::new(kernel),
             },

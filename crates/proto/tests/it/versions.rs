@@ -91,7 +91,7 @@ fn a_refusal_of_one_version_names_it_alone() {
 /// wider window serves its later links in that version too.
 #[test]
 fn a_process_offers_its_agreed_version_alone() {
-    let agreed = proto::Agreed(14);
+    let agreed = proto::Version(14);
     let successor = Versions::new(14, 15);
 
     assert_eq!(agreed.offer(), Versions::one(14));

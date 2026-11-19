@@ -59,7 +59,7 @@ mod tests {
         let main = MainProcess::new(
             Connection::new(engine_requests).unwrap(),
             std::num::NonZeroU32::MIN,
-            proto::Agreed(version),
+            proto::Version(version),
             Connection::new(engine_process).unwrap(),
             testkit::serving::launch(),
         )

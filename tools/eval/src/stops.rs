@@ -43,13 +43,13 @@ pub const BUCKET_S: f64 = 1.0;
 
 /// A record's token arrivals, and its stream's end (its last token without a
 /// final event), from the load's start.
-struct Timed<'a> {
+struct TokenArrivals<'a> {
     request: &'a Request,
     text_s: Vec<f64>,
     end_s: Option<f64>,
 }
 
-fn timed<'a>(records: &'a [Request], start: f64) -> Vec<Timed<'a>> {
+fn timed<'a>(records: &'a [Request], start: f64) -> Vec<TokenArrivals<'a>> {
     records
         .iter()
         .map(|request| {
@@ -68,7 +68,7 @@ fn timed<'a>(records: &'a [Request], start: f64) -> Vec<Timed<'a>> {
                 .and_then(Value::as_f64)
                 .map(|time| time - start)
                 .or_else(|| text_s.last().copied());
-            Timed {
+            TokenArrivals {
                 request,
                 text_s,
                 end_s,
@@ -134,7 +134,7 @@ fn windows(timeline: &Map<String, Value>) -> Result<Vec<(f64, f64)>> {
 }
 
 /// The gaps whose later token arrived in the window.
-fn gaps(records: &[Timed<'_>], start: f64, end: f64) -> Vec<f64> {
+fn gaps(records: &[TokenArrivals<'_>], start: f64, end: f64) -> Vec<f64> {
     records
         .iter()
         .flat_map(|record| record.text_s.windows(2))
@@ -144,7 +144,7 @@ fn gaps(records: &[Timed<'_>], start: f64, end: f64) -> Vec<f64> {
 }
 
 /// The longest part of the window in which no token arrived.
-fn silence(records: &[Timed<'_>], start: f64, end: f64) -> f64 {
+fn silence(records: &[TokenArrivals<'_>], start: f64, end: f64) -> f64 {
     let mut edges: Vec<f64> = records
         .iter()
         .flat_map(|record| record.text_s.iter().copied())
@@ -159,7 +159,7 @@ fn silence(records: &[Timed<'_>], start: f64, end: f64) -> f64 {
         .fold(f64::MIN, f64::max)
 }
 
-fn most_tokens(records: &[Timed<'_>], start: f64, end: f64) -> usize {
+fn most_tokens(records: &[TokenArrivals<'_>], start: f64, end: f64) -> usize {
     records
         .iter()
         .map(|record| {
@@ -176,8 +176,8 @@ fn most_tokens(records: &[Timed<'_>], start: f64, end: f64) -> usize {
 /// The requests in flight at a window's end (a token of each before it, its
 /// stream not ended by it), how many failed, and the longest time from the end to
 /// the next token of one of them.
-fn in_flight(records: &[Timed<'_>], end: f64) -> (usize, usize, Option<f64>) {
-    let waiting: Vec<&Timed<'_>> = records
+fn in_flight(records: &[TokenArrivals<'_>], end: f64) -> (usize, usize, Option<f64>) {
+    let waiting: Vec<&TokenArrivals<'_>> = records
         .iter()
         .filter(|record| {
             record.text_s.first().is_some_and(|first| *first < end)
@@ -419,7 +419,7 @@ fn left_out(
 }
 
 /// One run's measures over the stop windows.
-fn measures(records: &[Timed<'_>], windows: &[(f64, f64)]) -> Value {
+fn measures(records: &[TokenArrivals<'_>], windows: &[(f64, f64)]) -> Value {
     let longest = records
         .iter()
         .flat_map(|record| record.text_s.windows(2))
@@ -428,7 +428,7 @@ fn measures(records: &[Timed<'_>], windows: &[(f64, f64)]) -> Value {
     let per_window: Vec<Value> = windows
         .iter()
         .map(|&(start, end)| {
-            let submitted: Vec<&Timed<'_>> = records
+            let submitted: Vec<&TokenArrivals<'_>> = records
                 .iter()
                 .filter(|record| (start..=end).contains(&record.request.submit_s))
                 .collect();

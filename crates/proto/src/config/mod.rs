@@ -2350,13 +2350,13 @@ pub struct World {
     pub peers: u32,
     /// The descriptors at which the scheduler node's process inherits the two reserved sockets;
     /// `None` on a peer, which dials them.
-    pub inherited: Option<Inherited>,
+    pub inherited: Option<Sockets>,
 }
 
 /// The descriptors of the sockets the scheduler node's main process inherits from its daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Inherited {
+pub struct Sockets {
     /// The peer channel's listener.
     pub channel: i32,
     /// The host-collective rendezvous.

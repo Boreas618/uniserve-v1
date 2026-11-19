@@ -67,7 +67,7 @@ pub mod handoff {
 /// speak ([`agree`]), refusing a peer whose window shares none with a typed refusal that names
 /// both windows (`process::refusal::Reason::Version`, `request::wire::refusal::Reason::Version`).
 /// An engine process speaks the version its first hello agreed on every link for its whole life
-/// ([`Agreed`]), so a hot restart's successor that speaks it serves on with the same processes.
+/// ([`Version`]), so a hot restart's successor that speaks it serves on with the same processes.
 /// A daemon starts its engines from its own image, so an engine it starts speaks its window; an
 /// engine a daemon of an earlier image started goes on speaking the version its hello agreed,
 /// which a daemon that moved to a new image must speak to serve on with it.
@@ -144,9 +144,9 @@ pub fn agreed(offered: service::Versions, version: u32) -> Result<u32, String> {
 /// successor) offers it alone, so the process speaks one version on all its links, whichever
 /// daemon serves them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Agreed(pub u32);
+pub struct Version(pub u32);
 
-impl Agreed {
+impl Version {
     /// The window a later hello of the process offers: its agreed version alone.
     pub fn offer(self) -> service::Versions {
         service::Versions::one(self.0)
