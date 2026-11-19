@@ -1,34 +1,21 @@
-//! Replicas and handoffs (`specs/kv-cache.md` §2.1, §4.2): a replica's role decides which
-//! requests it takes from the next submission on, and a request a prefill replica computed the
-//! prompt of continues on a decode replica from the KV it lent.
+//! Handoffs (`specs/kv-cache.md` §2.1, §4.2): a request whose route names a replica for its
+//! prompt and another for its tokens continues on the second from the KV the first lent.
 //!
-//! The cases run one scheduler, a mixed replica, for both sides of a handoff, its buffer pool
+//! The cases run one scheduler for both sides of a handoff, its buffer pool
 //! lending and importing within one session: a request that hands off ends as migratable with
 //! its lend once its first token is sampled, and its continuation, submitted under its id with
 //! the tokens it generated and the lend as the daemon submits it, asks the KV program how the
 //! lent pages arrive ([`Harness::route`] answers for it) and runs from what arrived.
 
 use engine::batch::cache::CacheGroupKind;
-use proto::request::{Event, GenerationRequest, Lend, MigrationCause, RejectionKind, RequestId};
+use proto::request::{Event, GenerationRequest, Lend, MigrationCause, RequestId};
 use scheduling::kv::{Path, Tier, Transport};
-use scheduling::routing::Role;
 use storage::runtime::{Completion, Request};
 
 use crate::harness::{BLOCK, Deployment, Harness, token};
 
 /// The prompt of the cases' requests: two full pages and two tokens of a third.
 const PROMPT: u32 = 2 * BLOCK + 2;
-
-/// Whether request `id`'s life ended rejected for its kind of request under the replica's role.
-fn rejected_for_role(harness: &Harness, id: RequestId) -> bool {
-    matches!(
-        harness.terminal(id),
-        Some(Event::Rejected {
-            kind: RejectionKind::Role,
-            ..
-        })
-    )
-}
 
 /// Request `id` of [`PROMPT`] tokens that may generate `max_tokens` tokens and hands off.
 fn handing_off(id: u64, max_tokens: usize) -> GenerationRequest {
@@ -90,64 +77,6 @@ fn imports(harness: &Harness) -> Vec<(Request, Completion)> {
     answers
         .filter(|(request, _)| matches!(request, Request::Import { .. }))
         .collect()
-}
-
-/// A replica's role decides what it takes from the next submission on: a prefill replica takes
-/// only requests that hand off, a decode replica only continuations, of a lend or of another
-/// migration, and a mixed one every request; a request taken before the role changed serves to
-/// its end.
-#[test]
-fn a_role_decides_which_requests_a_replica_takes() {
-    let mut harness = Deployment::tokens().build();
-    let running = harness.submit(token(1, PROMPT, 6));
-    harness.run(2);
-
-    harness.tune(|tuning| tuning.roles = vec![Role::Prefill]);
-    let plain = harness.submit(token(2, PROMPT, 2));
-    let handed = harness.submit(handing_off(3, 4));
-    // The lend holds the handed request's blocks until an import ends it: the case waits for
-    // the requests' ends rather than for the pool's blocks.
-    harness.run_until(200, |harness| {
-        [running, plain, handed]
-            .iter()
-            .all(|id| harness.terminal(*id).is_some())
-    });
-    assert!(rejected_for_role(&harness, plain));
-    assert!(matches!(
-        harness.terminal(handed),
-        Some(Event::Migratable {
-            cause: MigrationCause::Handoff,
-            ..
-        })
-    ));
-    assert_eq!(harness.tokens(running).len(), 6, "it serves to its end");
-
-    harness.tune(|tuning| tuning.roles = vec![Role::Decode]);
-    let plain = harness.submit(token(4, PROMPT, 2));
-    let handing = harness.submit(handing_off(5, 2));
-    // A request another migration moved, with the token it generated before, continues here.
-    let moved = harness.submit(GenerationRequest {
-        generated_token_ids: vec![42],
-        ..token(7, PROMPT, 3)
-    });
-    harness.run_until(200, |harness| {
-        [plain, handing, moved]
-            .iter()
-            .all(|id| harness.terminal(*id).is_some())
-    });
-    assert!(rejected_for_role(&harness, plain));
-    assert!(rejected_for_role(&harness, handing));
-    assert!(!rejected_for_role(&harness, moved));
-    assert_eq!(
-        harness.tokens(moved).len(),
-        2,
-        "it generates the rest of its tokens"
-    );
-
-    harness.tune(|tuning| tuning.roles = vec![Role::Mixed]);
-    let plain = harness.submit(token(6, PROMPT, 2));
-    harness.run_until(200, |harness| harness.terminal(plain).is_some());
-    assert_eq!(harness.tokens(plain).len(), 2);
 }
 
 /// A request that hands off ends as migratable once its prompt is computed and one token

@@ -27,6 +27,8 @@
 //!   `events` tables queried with SQL, and its writers (`observation::record`);
 //! - `controllers`: the controllers the deployment's module registers, which the leader calls
 //!   every period and whose returned options it submits as updates;
+//! - `schedule`: the deployment's schedule on the leader's request path, which routes each new
+//!   request to the replicas that compute its prompt and generate its tokens;
 //! - `probes`: the probes of the functions the daemon calls, the built-in request probes and
 //!   the deployment module's, whose metrics become the deployment's time series;
 //! - `exec`: the daemon executes its next image in place, keeping its process id and
@@ -49,6 +51,7 @@ pub mod observation;
 pub mod observe;
 pub mod package;
 pub(crate) mod probes;
+pub(crate) mod schedule;
 pub(crate) mod sidecar;
 pub mod standby;
 pub(crate) mod status;

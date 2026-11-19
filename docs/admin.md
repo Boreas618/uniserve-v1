@@ -31,7 +31,7 @@ uniserve:   package ... (generation)
 
 **The `uniserve` executable is part of the package's comparison.** A command whose executable is not the daemon's own (another digest) takes the slow path: the daemon executes the command's executable in place ([The daemon's exec](#the-daemons-exec)), keeping its process id and every connection, and its next image converges the rest of the change, its engines of its own build an epoch beside the serving ones, on trial while the command runs; the command's connection crosses the exec, so the command follows the change to its end without noticing it but by its phases.
 
-Submitters are the operator, an external system (the Dynamo sidecar's planner decisions, submitter `dynamo`, `docs/configuration.md`, `dynamo_config`) and the deployment's controllers; the last change wins, and every revision records its submitter. To undo a change that converged, run the command on the package of the revision before it.
+Submitters are the operator and the deployment's controllers; the last change wins, and every revision records its submitter. To undo a change that converged, run the command on the package of the revision before it.
 
 The deployment's controllers submit through the same apply (`docs/configuration.md`, Controllers). What a controller's `tune` returns is a change whose revision names the controller as its `submitter`: the options it changed of the revision it read take its values, the rest keep those of the revision that serves when it is applied, and options a start would refuse write no revision. A change of the deployment's module starts its controllers anew. The outcome of each change is its revision's `revision` event:
 
@@ -82,7 +82,7 @@ An event's `kind` is one of five:
 | `kind` | One row | `labels` | `fields` |
 | --- | --- | --- | --- |
 | `request` | A request that ended | `replica`, `scheduler` | `arrival` (seconds since the Unix epoch), `outcome` (`stop`, `length`, `repetition`, `cache_capacity`, `abort`, `error`), `latency`, and for a request with usage `prompt_tokens`, `cached_tokens`, `output_tokens`, `queue`, `ttft`, `tpot` (seconds) |
-| `revision` | How a revision's change ended | `submitter` (`start`, `operator`, `dynamo`, or a controller's name) | The revision's record: `revision`, `time`, `submitter`, `changes` (each changed option with its effect and its value before and after), `effect`, `result` (`converged`, `rolled_back`, `abandoned`), `reason`, `seconds` |
+| `revision` | How a revision's change ended | `submitter` (`start`, `operator`, or a controller's name) | The revision's record: `revision`, `time`, `submitter`, `changes` (each changed option with its effect and its value before and after), `effect`, `result` (`converged`, `rolled_back`, `abandoned`), `reason`, `seconds` |
 | `process` | A state an engine process of the deployment entered | `host`, `group`, `rank` | `generation` (its launch generation), `pid`, `epoch`, `state` (`starting`, `serving`, `parked`, `stopped`, `failed`), `reason` |
 | `span` | A host stage a request passed through, or a kernel timed on the device | `replica`, `process` (`daemon`, `scheduler`, `worker`, `storage`), `rank` (a worker's), and a kernel's `op`, `kernel` (the launch table's entry its call resolved to) and `module` | `start`, `end` (nanoseconds since the Unix epoch), `request` or `batch`, a host stage's `stage` (`docs/profiling.md`, Request timelines) |
 | `log` | A log line of the daemon's state | `source` ([Status](#status)) | `message`, and what its source states |

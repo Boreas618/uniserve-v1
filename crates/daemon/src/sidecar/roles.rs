@@ -1,6 +1,7 @@
 //! The replicas' roles a planner's decision makes: Dynamo's planner states how many prefill and
 //! decode workers it wants, and the deployment's replicas, a fixed set its layout states, take
-//! those roles in place.
+//! those roles in place. A role is what Dynamo reaches a replica as: the sidecar registers each
+//! replica as a worker of its role, and every replica computes either half of a request.
 //!
 //! A decision of `p` prefill and `d` decode workers that the replicas hold (`p + d` at most
 //! their count) gives exactly `p` replicas the prefill role and `d` the decode role, and leaves
@@ -14,7 +15,16 @@
 
 use std::collections::BTreeMap;
 
-use scheduling::routing::Role;
+/// What Dynamo reaches a replica as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Role {
+    /// A `prefill` worker: the prompts of requests whose tokens another worker generates.
+    Prefill,
+    /// A `backend` worker of type `decode`: the tokens of requests a prefill worker computed.
+    Decode,
+    /// A `backend` worker of type `aggregated`: every request, computed and generated in place.
+    Mixed,
+}
 
 /// The roles of the replicas `current` states, after a decision of `prefill` and `decode`
 /// workers (`-1` for a count left out).

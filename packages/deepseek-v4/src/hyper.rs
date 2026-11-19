@@ -14,7 +14,7 @@ use uniserve::prelude::*;
 
 use crate::kernels::{
     HcExpand, HcExpandArgs, HcHead, HcHeadArgs, HcMix, HcMixArgs, HcPost, HcPostArgs, HcReduce,
-    HcReduceArgs, HcWeights, HcWeightsArgs,
+    HcReduceArgs, HcWeights, HcWeightsArgs, run,
 };
 
 /// The weights of one hyper-connection: its mixing projection, scales and biases.
@@ -48,7 +48,7 @@ impl Connection {
     fn mixes(&self, h: &Tensor, eps: f32) -> Result<Tensor> {
         let mut mixes = Tensor::temporary(&[h.len(), self.weight.len()], DType::F32);
 
-        call::<HcMix>(HcMixArgs {
+        run::<HcMix>(HcMixArgs {
             x: h,
             weight: &self.weight,
             eps,
@@ -80,7 +80,7 @@ impl Streams {
     pub fn expand(&self, x: &Tensor) -> Result<Tensor> {
         let mut h = Tensor::temporary(&[x.len(), self.hc, x.width()], x.dtype());
 
-        call::<HcExpand>(HcExpandArgs { x, out: &mut h })?;
+        run::<HcExpand>(HcExpandArgs { x, out: &mut h })?;
         Ok(h)
     }
 
@@ -90,7 +90,7 @@ impl Streams {
         let tokens = h.len();
         let mixes = connection.mixes(h, self.norm_eps)?;
         let mut weights = mixes.like();
-        call::<HcWeights>(HcWeightsArgs {
+        run::<HcWeights>(HcWeightsArgs {
             mixes: &mixes,
             scale: &connection.scale,
             base: &connection.base,
@@ -101,7 +101,7 @@ impl Streams {
         drop(mixes);
 
         let mut x = Tensor::temporary(&[tokens, h.width()], h.dtype());
-        call::<HcReduce>(HcReduceArgs {
+        run::<HcReduce>(HcReduceArgs {
             weights: &weights,
             x: h,
             out: &mut x,
@@ -114,7 +114,7 @@ impl Streams {
     pub fn write(&self, f: &Tensor, h: &Tensor, spread: Spread) -> Result<Tensor> {
         let mut out = h.like();
 
-        call::<HcPost>(HcPostArgs {
+        run::<HcPost>(HcPostArgs {
             f,
             residual: h,
             weights: &spread.weights,
@@ -129,7 +129,7 @@ impl Streams {
         let mixes = connection.mixes(h, self.norm_eps)?;
         let mut x = Tensor::temporary(&[h.len(), h.width()], h.dtype());
 
-        call::<HcHead>(HcHeadArgs {
+        run::<HcHead>(HcHeadArgs {
             mixes: &mixes,
             scale: &connection.scale,
             base: &connection.base,

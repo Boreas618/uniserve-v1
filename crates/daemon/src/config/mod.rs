@@ -152,13 +152,11 @@ impl Config {
             logging_config: Every,
             export_config: Every,
             dynamo_config: Of(Kind::Chat),
-            replicas: Of(Kind::Chat),
             chat_config: Of(Kind::Chat),
             image_fetch_config: Of(Kind::Chat),
             video_config: Of(Kind::Video),
             media_config: Of(Kind::Video),
             video_job_config: Of(Kind::Video),
-            // A video request is computed where it arrives: its replicas are mixed.
             paused: Every,
             asleep: Every,
             flush: Every,
@@ -180,7 +178,6 @@ impl Config {
             prefetch_timeout_base: Every,
             prefetch_timeout_per_ki_token: Every,
             report_period: Every,
-            roles: Every,
             lease: Every,
             storage: Every,
         });
@@ -427,15 +424,6 @@ pub struct Config {
     pub media_config: MediaConfig,
     #[reload(daemon)]
     pub video_job_config: VideoJobConfig,
-    /// The deployment's replicas by id (`[replicas.<id>]`), each one scheduler with its own KV
-    /// cache, numbered `0` up to `data_parallel_size` in the order of the worker groups. Every
-    /// replica is built to serve both phases, and its `role` decides only which requests it
-    /// takes from the next step on: a change starts no process and moves no data, and a
-    /// request a replica took serves there to its end. A replica the table does not list is
-    /// mixed. Token models only.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    #[reload(step)]
-    pub replicas: std::collections::BTreeMap<String, ReplicaConfig>,
     /// Whether new requests wait in the daemon instead of reaching an engine; the requests in
     /// flight go on. A change takes effect from the next request on.
     #[reload(step)]
@@ -509,30 +497,10 @@ impl Default for Config {
             video_config: VideoConfig::default(),
             media_config: MediaConfig::default(),
             video_job_config: VideoJobConfig::default(),
-            replicas: std::collections::BTreeMap::new(),
             paused: false,
             asleep: false,
             flush: 0,
             adapters: std::collections::BTreeMap::new(),
-        }
-    }
-}
-
-/// One replica of the deployment (`[replicas.<id>]`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ReplicaConfig {
-    /// Which requests the replica takes: `prefill`, the prompts of requests whose tokens
-    /// another replica generates, which hand their KV off once the first token is sampled;
-    /// `decode`, the continuations of those requests, which import the KV handed off; or
-    /// `mixed`, every request, computed and generated in place.
-    pub role: proto::config::Role,
-}
-
-impl Default for ReplicaConfig {
-    fn default() -> Self {
-        Self {
-            role: proto::config::Role::Mixed,
         }
     }
 }
@@ -645,11 +613,11 @@ impl Default for DynamoConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Workers {
-    /// Each replica is a worker of its role (`replicas.<id>.role`), which a frontend pairs and
-    /// routes to itself, and which the planner's decisions set.
+    /// Each replica is a worker of the role the planner's last decision gave it (mixed before
+    /// any), which a frontend pairs and routes to itself.
     Replicas,
     /// The deployment is one aggregated worker, whose data-parallel ranks are its replicas; its
-    /// routing program chooses within it.
+    /// schedule chooses within it.
     Deployment,
 }
 
@@ -785,7 +753,6 @@ impl Config {
             max_logprobs: self.max_logprobs,
             device: self.device_config.clone(),
             scheduler: self.scheduler_config.clone(),
-            roles: self.roles(),
             media: self.media_config.clone(),
             mem_fraction_static: self.mem_fraction_static,
             load: self.load_config.clone(),
@@ -800,18 +767,6 @@ impl Config {
             kv_events: self.kv_events_config.clone(),
             package: self.package.clone(),
         })
-    }
-
-    /// The role of each of the deployment's replicas, by its index: what `replicas` states, and
-    /// mixed for a replica it does not list.
-    pub fn roles(&self) -> Vec<proto::config::Role> {
-        (0..self.data_parallel_size.get())
-            .map(|index| {
-                self.replicas
-                    .get(&index.to_string())
-                    .map_or(proto::config::Role::Mixed, |replica| replica.role)
-            })
-            .collect()
     }
 
     /// The configured model as it is stated: the repository (`model`) or the
@@ -925,26 +880,6 @@ impl Config {
                 "invalid `worker_config.{name}`: it must be positive"
             );
         }
-        // A replica is one of the deployment's schedulers, by its index; a request that one
-        // prefills is generated on another that decodes.
-        for id in self.replicas.keys() {
-            let index = id
-                .parse::<usize>()
-                .ok()
-                .filter(|index| id == &index.to_string());
-            anyhow::ensure!(
-                index.is_some_and(|index| index < self.data_parallel_size.get()),
-                "`replicas.{id}` names no replica: the replicas are numbered 0 to {} \
-                 (`data_parallel_size`)",
-                self.data_parallel_size.get() - 1
-            );
-        }
-        let roles = self.roles();
-        anyhow::ensure!(
-            roles.iter().any(|role| role.prefills()) && roles.iter().any(|role| role.decodes()),
-            "`replicas` leaves no replica to compute prompts or none to generate tokens: a \
-             deployment keeps a replica of each, or a mixed one"
-        );
         // A token bound the deployment states above its own graph catalog is
         // refused here, by the option, before any weight loads: the engine
         // admits no batch larger than its largest captured bucket, so a step

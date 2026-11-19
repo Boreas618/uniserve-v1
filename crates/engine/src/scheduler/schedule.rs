@@ -115,11 +115,6 @@ impl Scheduler {
             let message = QUEUE_FULL.to_owned();
             return self.send(id, Event::Rejected { kind, message });
         }
-        // The role decides which requests the replica takes from now on.
-        if let Err((kind, message)) = self.takes(&input) {
-            return self.send(id, Event::Rejected { kind, message });
-        }
-
         // A resumed request's generated tokens continue its prompt; it is named for its
         // continuation by this epoch unless it carries a name.
         let drafts = u32::try_from(self.config.draft_tokens).unwrap_or(u32::MAX);

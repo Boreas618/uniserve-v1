@@ -6,7 +6,7 @@
 //! arrives, never at an interval of its own. The span a report covers is the time since its
 //! scheduler's previous report, as the reports arrive, so no report period is assumed.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,9 @@ pub(crate) struct Observer {
     /// How long a sample is kept after it arrived, in nanoseconds; it only grows
     /// ([`Self::retain`]).
     retention_ns: AtomicU64,
+    /// Each scheduler's device pages free in its latest report, of whichever epoch: what the
+    /// leader's schedule reads as a group's free positions.
+    free: std::sync::Mutex<BTreeMap<u32, u64>>,
     /// Counts the records, which every reader waits on to decide as each one arrives.
     records: watch::Sender<u64>,
 }
@@ -48,6 +51,7 @@ impl Observer {
         Self {
             samples: std::sync::Mutex::new(VecDeque::new()),
             retention_ns: AtomicU64::new(nanoseconds(retention)),
+            free: std::sync::Mutex::new(BTreeMap::new()),
             records: watch::Sender::new(0),
         }
     }
@@ -66,6 +70,11 @@ impl Observer {
 
     /// Records the report of scheduler `scheduler` of `epoch`, and notifies the readers.
     pub(crate) fn record(&self, epoch: u64, scheduler: u32, stats: &SchedulerStats) {
+        let free = stats
+            .device_pages
+            .capacity
+            .saturating_sub(stats.device_pages.used);
+        service::lock(&self.free).insert(scheduler, free);
         {
             // The sample is stamped under the lock, so the samples stand in the order of their
             // stamps and a reader that reads up to an instant it took before locking misses none
@@ -98,6 +107,11 @@ impl Observer {
             }
         }
         self.records.send_modify(|records| *records += 1);
+    }
+
+    /// The device pages scheduler `scheduler` reported free last; `None` before its first report.
+    pub(crate) fn free_pages(&self, scheduler: u32) -> Option<u64> {
+        service::lock(&self.free).get(&scheduler).copied()
     }
 
     /// `epoch`'s rates over the `window` before now, from `since` on; `None` without a batch in

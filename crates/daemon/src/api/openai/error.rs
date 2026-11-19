@@ -108,9 +108,6 @@ impl ApiError {
             proto::request::RejectionKind::Overloaded => {
                 Self::service_unavailable("server_overloaded", message)
             }
-            proto::request::RejectionKind::Role => {
-                Self::service_unavailable("replica_unavailable", message)
-            }
         }
     }
 

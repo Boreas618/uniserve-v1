@@ -440,21 +440,8 @@ message Tune {
   optional string kv_events_replay_endpoint = 16;
   string kv_events_topic = 17;
   uint64 kv_events_buffer_steps = 18;
-  // The role of each of the engine's schedulers, by its index: which
-  // requests it takes from the next submission on (`replicas.<id>.role`).
-  repeated Role roles = 19;
-}
-
-// The requests a scheduler, a replica of the deployment, takes.
-enum Role {
-  // Both: it computes prompts and generates tokens.
-  ROLE_MIXED = 0;
-  // Prompts alone: a request it takes hands its KV off once its first token
-  // is sampled.
-  ROLE_PREFILL = 1;
-  // Token generation alone: a request it takes imports the KV a prefill
-  // replica lent.
-  ROLE_DECODE = 2;
+  reserved 19;
+  reserved "roles";
 }
 
 message CommitExperts {
@@ -1334,8 +1321,8 @@ message Rejected {
 enum RejectionKind {
   REJECTION_KIND_INVALID = 0;
   REJECTION_KIND_OVERLOADED = 1;
-  // The scheduler's role takes no such request: the leader routes it again.
-  REJECTION_KIND_ROLE = 2;
+  reserved 2;
+  reserved "REJECTION_KIND_ROLE";
 }
 
 message Failed {

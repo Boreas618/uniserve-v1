@@ -69,9 +69,11 @@ processing.workspace = true
 scheduling.workspace = true
 proto.workspace = true
 service.workspace = true
-# The base's side of the one mechanism: the deployment's module, whose controllers and processors
-# the leader calls.
+# The base's side of the one mechanism: the deployment's module, whose controllers, processors and
+# schedule the leader calls.
 registry.workspace = true
+# The built-in schedule the leader's request path routes by where the deployment registers none.
+arrival.workspace = true
 # The built-in request probes the daemon's probe runtime attaches (`probes`).
 request-probes.workspace = true
 reqwest = { workspace = true, features = ["http2", "rustls-tls"] }

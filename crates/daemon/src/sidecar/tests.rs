@@ -5,7 +5,7 @@
 //! router that subscribes to the workers' KV event channels. The deployment is a node serving a
 //! real leader over engines whose schedulers run as they serve, above fake executors.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -296,12 +296,11 @@ fn tokens(outputs: &[Value]) -> (Vec<u64>, Value) {
     (tokens, outputs.last().cloned().unwrap_or_default())
 }
 
-/// A node serving a leader over `replicas` test engines of the roles `roles` states, with
+/// A node serving a leader over `replicas` test engines, with
 /// `dynamo` as its Dynamo sidecar's settings and `events` as its KV events' endpoint: its
 /// revisions, its stop signal and the directory of its state.
 async fn node(
     replicas: usize,
-    roles: &[(u32, scheduling::routing::Role)],
     dynamo: crate::config::DynamoConfig,
     events: Option<String>,
 ) -> (Arc<Revisions>, CancellationToken, tempfile::TempDir) {
@@ -323,16 +322,10 @@ async fn node(
         clients,
     ));
     let mut config = service::lock(&leader.replicas()[0].config).clone();
-    // The deployment's schedulers are its replicas, which `replicas.<id>` names.
+    // The deployment's schedulers are its replicas, numbered from 0.
     config.data_parallel_size = std::num::NonZeroUsize::new(replicas).unwrap();
     config.dynamo_config = dynamo;
     config.kv_events_config.endpoint = events;
-    for (number, role) in roles {
-        config.replicas.insert(
-            number.to_string(),
-            crate::config::ReplicaConfig { role: *role },
-        );
-    }
     for replica in leader.replicas() {
         *service::lock(&replica.config) = config.clone();
     }
@@ -420,7 +413,7 @@ fn free_port() -> u16 {
 async fn a_replica_is_a_worker_a_frontend_sends_token_requests_to() {
     let (etcd, store) = fake_etcd().await;
     let events = format!("tcp://127.0.0.1:{}", free_port());
-    let (_revisions, shutdown, _state) = node(1, &[], settings(&etcd), Some(events)).await;
+    let (_revisions, shutdown, _state) = node(1, settings(&etcd), Some(events)).await;
     until(&store, "the replica registers as a worker", |store| {
         instances(store, "backend").len() == 1
     })
@@ -558,65 +551,47 @@ async fn a_replica_is_a_worker_a_frontend_sends_token_requests_to() {
     .await;
 }
 
-/// The planner's decision of one prefill and one decode worker, which it states through its
-/// virtual connector, becomes the roles of the deployment's two mixed replicas: the next
-/// revision, written by `dynamo`, states replica 0 prefill and replica 1 decode. The decision is
-/// acknowledged only once that change converged, which the test's engines, started without a
-/// launch of their own, do not let a change do.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_planners_decision_is_written_as_the_replicas_roles() {
-    use scheduling::routing::Role;
+/// Writes the planner's decision `decision` of `prefill` prefill and `decode` decode workers
+/// where its virtual connector states it.
+fn decide(store: &Shared, prefill: u32, decode: u32, decision: u32) {
+    for (key, value) in [
+        ("num_prefill_workers", prefill),
+        ("num_decode_workers", decode),
+        ("decision_id", decision),
+    ] {
+        store.lock().unwrap().keys.insert(
+            format!("v1/dynamo/planner/{key}").into_bytes(),
+            (value.to_string().into_bytes(), None),
+        );
+    }
+}
 
+/// The planner's decision of one prefill and one decode worker, which it states through its
+/// virtual connector, gives the deployment's two mixed replicas those roles: replica 0 registers
+/// as a prefill worker and replica 1 as a decode worker, the decision is acknowledged, and the
+/// deployment's revision stays the one it serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_planners_decision_becomes_the_replicas_roles() {
     let (etcd, store) = fake_etcd().await;
-    let (revisions, shutdown, _state) = node(2, &[], settings(&etcd), None).await;
+    let (revisions, shutdown, _state) = node(2, settings(&etcd), None).await;
     until(&store, "both replicas register", |store| {
         instances(store, "backend").len() == 2
     })
     .await;
 
-    for (key, value) in [
-        ("num_prefill_workers", "1"),
-        ("num_decode_workers", "1"),
-        ("decision_id", "0"),
-    ] {
-        store.lock().unwrap().keys.insert(
-            format!("v1/dynamo/planner/{key}").into_bytes(),
-            (value.as_bytes().to_vec(), None),
-        );
-    }
-    let deadline = tokio::time::Instant::now() + WAIT;
-    let written = loop {
-        if let Ok(record) = revisions.record(2)
-            && record.result != crate::package::revision::Outcome::Converging
-        {
-            break record;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the decision writes a revision"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    assert_eq!(written.submitter, "dynamo");
-    let roles: HashMap<String, Role> = revisions
-        .load(2)
-        .unwrap()
-        .package
-        .config
-        .replicas
-        .iter()
-        .map(|(id, replica)| (id.clone(), replica.role))
-        .collect();
-    assert_eq!(
-        roles,
-        HashMap::from([
-            ("0".to_owned(), Role::Prefill),
-            ("1".to_owned(), Role::Decode)
-        ])
+    decide(&store, 1, 1, 0);
+    until(&store, "the workers register under their roles", |store| {
+        instances(store, "prefill").len() == 1 && instances(store, "backend").len() == 1
+    })
+    .await;
+    until(&store, "the decision is acknowledged", |store| {
+        !values(store, "v1/dynamo/planner/scaled_decision_id").is_empty()
+    })
+    .await;
+    assert!(
+        revisions.record(2).is_err(),
+        "a decision writes no revision"
     );
-    // The change did not converge here: the planner is not told it did.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(values(&store, "v1/dynamo/planner/scaled_decision_id").is_empty());
 
     shutdown.cancel();
 }
@@ -627,11 +602,9 @@ async fn the_planners_decision_is_written_as_the_replicas_roles() {
 /// tokens on the decode half, and the prefill half answers with the room and ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_frontend_pairs_a_prefill_and_a_decode_replica_in_one_room() {
-    use scheduling::routing::Role;
-
     let (etcd, store) = fake_etcd().await;
-    let roles = [(0, Role::Prefill), (1, Role::Decode)];
-    let (_revisions, shutdown, _state) = node(2, &roles, settings(&etcd), None).await;
+    let (_revisions, shutdown, _state) = node(2, settings(&etcd), None).await;
+    decide(&store, 1, 1, 0);
     until(&store, "the workers register under their roles", |store| {
         instances(store, "prefill").len() == 1 && instances(store, "backend").len() == 1
     })

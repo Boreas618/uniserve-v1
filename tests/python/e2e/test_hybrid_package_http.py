@@ -80,6 +80,12 @@ PROMPTS = (
 # it with its drafter.
 MAIN = "fn main() {\n    qwen36::register();\n}\n"
 MTP_MAIN = "fn main() {\n    qwen36_mtp::register();\n}\n"
+#: The ``main`` of the divided deployment: the package and the schedule
+#: ``disaggregation``, which computes prompts on replica 0 and tokens on
+#: replica 1.
+SPLIT_MAIN = (
+    "fn main() {\n    qwen36::register();\n    disaggregation::register();\n}\n"
+)
 
 # A deployment that speculates: three drafts a verification at most.
 SPECULATIVE = {"speculative_config": {"num_draft_tokens": 3}}
@@ -382,8 +388,9 @@ def test_a_trapped_hybrid_package_is_loaded_again_and_its_requests_go_on(
 
 
 def _split() -> dict[str, Any]:
-    """Two replicas of one GPU each: a prefill replica on the first GPU and
-    a decode replica on the second.
+    """Two replicas of one GPU each: the prefill replica on the first GPU and
+    the decode replica on the second, as the schedule ``disaggregation``
+    divides two replicas.
     """  # noqa: D205
     layout = client.layout(
         [
@@ -401,13 +408,7 @@ def _split() -> dict[str, Any]:
             },
         ],
     )
-    return merged(
-        layout,
-        {
-            "data_parallel_size": 2,
-            "replicas": {"0": {"role": "prefill"}, "1": {"role": "decode"}},
-        },
-    )
+    return merged(layout, {"data_parallel_size": 2})
 
 
 def _failed_imports(server: Server, requests: int) -> float:
@@ -453,8 +454,13 @@ def test_a_hybrid_package_is_handed_off_without_computing_its_prompt(
         merged(OPTIONS, _split()),
         name="package-split",
         calibration=deployments.calibration(),
-        dependencies=dependencies,
-        main=MAIN,
+        dependencies={
+            **dependencies,
+            "disaggregation": {
+                "path": str(repository / "packages" / "disaggregation")
+            },
+        },
+        main=SPLIT_MAIN,
     ) as server:
         decoded = _ranked(server.base_url, prompts)
         failed = _failed_imports(server, len(prompts))

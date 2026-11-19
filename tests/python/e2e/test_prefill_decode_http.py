@@ -1,10 +1,11 @@
 """A prefill replica hands each request off to a decode replica.
 
 Qwen3 is served by a deployment of two replicas, two schedulers of one GPU
-each: replica ``0`` of the ``prefill`` role computes each prompt and samples
-its first token, and replica ``1`` of the ``decode`` role continues the
-request from that token (``replicas.<id>.role``, ``docs/configuration.md``
-under Replicas). Once the prefill replica's call that sampled the first
+each, whose schedule is the package ``disaggregation`` (``packages/``): with
+two replicas it computes each prompt on replica ``0``, which samples its
+first token, and the request's tokens on replica ``1``, which continues the
+request from that token (``docs/configuration.md``, Schedule). Once the
+prefill replica's call that sampled the first
 token is output, its buffer pool lends the request's pages and the request
 migrates with the lend; the decode replica's buffer pool imports every lent
 page into blocks of its own, by a task of the Transfer Server, and the
@@ -29,8 +30,9 @@ the prefill replica's pages through the NIXL package each host has installed
 (``docs/nixl.md``).
 
 The switch case serves the one-host deployment while its prompts are asked
-one round after another: the replicas swap their roles and swap them back
-(``replicas.<id>.role``, which takes effect at each replica's next step),
+one round after another: the deployment's module changes to one that
+registers the built-in schedule ``arrival``, which hands nothing off,
+and back to ``disaggregation``, each a generation of the serving engines,
 and the deployment changes epoch by a build option that keeps its layout
 and weights (:func:`uniserve_testing.updates.epoch_change`), its target
 engines started beside the serving ones; every round answers the
@@ -106,9 +108,31 @@ Decoded = list[list[tuple[str, set[str]]]]
 REPORTED_S = 30
 
 
+#: The ``main`` of a deployment whose schedule is ``disaggregation``, and of
+#: one whose schedule is the built-in ``arrival``, which hands nothing off.
+DISAGGREGATED = "fn main() {\n    disaggregation::register();\n}\n"
+UNDIVIDED = "fn main() {\n    arrival::register();\n}\n"
+
+
+def _schedule(repository: Path) -> dict[str, Any]:
+    """The ``dependencies`` and ``main`` of a deployment crate whose
+    schedule is the package ``disaggregation``.
+    """  # noqa: D205
+    return {
+        "dependencies": {
+            "uniserve": {"path": str(repository / "crates" / "uniserve")},
+            "disaggregation": {
+                "path": str(repository / "packages" / "disaggregation")
+            },
+            "arrival": {"path": str(repository / "packages" / "arrival")},
+        },
+        "main": DISAGGREGATED,
+    }
+
+
 def _split(decode_host: str | None) -> dict[str, Any]:
-    """Two replicas of one GPU each: a prefill replica on this host's first
-    GPU and a decode replica on the next one, or on `decode_host`'s first.
+    """Two replicas of one GPU each: the prefill replica on this host's first
+    GPU and the decode replica on the next one, or on `decode_host`'s first.
     """  # noqa: D205
     decode = "cuda:1" if decode_host is None else f"{decode_host}/cuda:0"
     layout = client.layout(
@@ -127,13 +151,7 @@ def _split(decode_host: str | None) -> dict[str, Any]:
             },
         ],
     )
-    return merged(
-        layout,
-        {
-            "data_parallel_size": 2,
-            "replicas": {"0": {"role": "prefill"}, "1": {"role": "decode"}},
-        },
-    )
+    return merged(layout, {"data_parallel_size": 2})
 
 
 def _decoded(base_url: str) -> Decoded:
@@ -197,12 +215,14 @@ def reference(module_deployments: Deployments) -> Decoded:
 
 
 def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_on_one_host(
+    repository: Path,
     deployments: Deployments,
     reference: Decoded,
 ):
     with deployments.serve(
         merged(OPTIONS, _split(None)),
         calibration=deployments.calibration(),
+        **_schedule(repository),
     ) as server:
         decoded = _decoded(server.base_url)
         failed = _failed_imports(server, len(PROMPTS))
@@ -225,6 +245,7 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
             merged(OPTIONS, _split(peer_host.name), two_hosts(peer_host)),
             serving=False,
             calibration=calibration,
+            **_schedule(repository),
         ) as server,
         deployments.follower(
             peer_host,
@@ -241,16 +262,17 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
     assert failed == 0
 
 
-def test_requests_hand_off_through_role_switches_and_an_epoch_change(
+def test_requests_hand_off_through_schedule_changes_and_an_epoch_change(
+    repository: Path,
     deployments: Deployments,
     reference: Decoded,
 ):
-    """While the prompts are asked one after another, the two replicas swap
-    their roles and swap them back, each switch at the next step with no
-    process started and no KV moved, and the deployment changes epoch by its
-    media pool's depth, which keeps the layout: every request
-    hands off and answers the undivided deployment's tokens, whichever replica
-    computed its prompt, and no import fails.
+    """While the prompts are asked one after another, the deployment's
+    schedule changes from ``disaggregation`` to the built-in one and back,
+    each a generation of the serving engines, and the deployment changes
+    epoch by its media pool's depth, which keeps the layout: every request
+    answers the undivided deployment's tokens, whether it was handed off or
+    computed where it arrived, and no import fails.
     """  # noqa: D205
     # The epoch change's target engines start beside the serving ones on the
     # same GPUs: a cache of a bounded size leaves them room, and changes no
@@ -259,6 +281,7 @@ def test_requests_hand_off_through_role_switches_and_an_epoch_change(
     with deployments.serve(
         merged(OPTIONS, _split(None), bounded),
         calibration=deployments.calibration(),
+        **_schedule(repository),
     ) as server:
         answered: list[Decoded] = []
         done = threading.Event()
@@ -270,9 +293,11 @@ def test_requests_hand_off_through_role_switches_and_an_epoch_change(
         asking = threading.Thread(target=ask)
         asking.start()
         try:
-            for first, second in (("decode", "prefill"), ("prefill", "decode")):
-                roles = {"0": {"role": first}, "1": {"role": second}}
-                admin.revision(admin.change(server, {"replicas": roles}))
+            assert server.package is not None
+            main = server.package / "src" / "main.rs"
+            for registered in (UNDIVIDED, DISAGGREGATED):
+                main.write_text(registered)
+                admin.revision(admin.change(server, {}))
             epoch = updates.epoch_change(1)
             admin.revision(admin.change(server, epoch))
         finally:
@@ -329,6 +354,7 @@ def _ranked(base_url: str) -> list[list[tuple[str, set[str]]]]:
 
 @pytest.mark.model("qwen3.6")
 def test_a_hybrid_model_is_handed_off_without_computing_its_prompt(
+    repository: Path,
     deployments: Deployments,
 ):
     with deployments.serve(HYBRID_OPTIONS, name="hybrid-undivided") as server:
@@ -338,6 +364,7 @@ def test_a_hybrid_model_is_handed_off_without_computing_its_prompt(
         merged(HYBRID_OPTIONS, _split(None)),
         name="hybrid-split",
         calibration=deployments.calibration(),
+        **_schedule(repository),
     ) as server:
         decoded = _ranked(server.base_url)
         failed = _failed_imports(server, len(HYBRID_PROMPTS))

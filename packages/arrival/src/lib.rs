@@ -8,16 +8,21 @@
 //!    left. A step that has both computes one of the two, in turn from step to step: a step's
 //!    batches are one phase each, and a group's queue of batches in flight may have room for only
 //!    one of them, so neither keeps the other waiting.
-//! 2. Waiting requests, each with its first chunk to the group with the most free positions: the
-//!    base admits them in this order until the first whose memory it cannot place, so a later
-//!    request never takes the room an earlier one waits for. An admission computes nothing in the
-//!    step that starts it, so the budget bounds the running requests alone.
+//! 2. Waiting requests, each with its first chunk to the group that computes the fewest requests
+//!    among those whose free positions hold its pending tokens (among all groups when none does),
+//!    the admissions of the step counted; equally loaded groups take admissions in turn, from the
+//!    group after the one the last admission went to. The base admits them in this order until the
+//!    first whose memory it cannot place, so a later request never takes the room an earlier one
+//!    waits for. An admission computes nothing in the step that starts it, so the budget bounds
+//!    the running requests alone.
+//!
+//! The leader calls the same schedule over the deployment's replicas as groups for each new
+//! request, so the built-in rule routes a request to the replica with the fewest requests in
+//! flight, equally loaded replicas in turn.
 //!
 //! The running pass stops at the step's token or request budget; what it leaves out computes in a
 //! later step. In a shortage the shared blocks no record holds go first, the least recently read first,
 //! then the short group's running requests, the lowest priority and the latest arrival first.
-
-use std::cmp::Reverse;
 
 use uniserve::register;
 use uniserve::request::Request;
@@ -28,6 +33,8 @@ use uniserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage,
 pub struct Arrival {
     /// Whether the last step that had both decodes and prompts under way computed the prompts.
     prompts_first: bool,
+    /// The group the next tie among equally loaded groups starts from.
+    turn: usize,
 }
 
 /// What a step has left: tokens and requests.
@@ -90,12 +97,18 @@ impl Schedule for Arrival {
         // Then the admissions, each with its first chunk; the base admits until the first it
         // cannot place.
         let mut free: Vec<u32> = queue.groups().iter().map(Group::free).collect();
+        let mut load: Vec<usize> = queue
+            .groups()
+            .iter()
+            .map(|group| group.running().count())
+            .collect();
         for request in queue.waiting().filter(|request| request.pending() > 0) {
-            let Some(group) = (0..free.len()).max_by_key(|&group| (free[group], Reverse(group)))
-            else {
+            let Some(group) = self.least_loaded(&free, &load, request.pending()) else {
                 break;
             };
             free[group] = free[group].saturating_sub(request.pending());
+            load[group] += 1;
+            self.turn = group + 1;
             batches[group].push(request, request.pending().min(chunk));
         }
 
@@ -122,6 +135,25 @@ impl Schedule for Arrival {
             .map(Victim::from)
             .chain(request.map(Victim::from))
             .collect()
+    }
+}
+
+impl Arrival {
+    /// The group an admission of `pending` tokens goes to: the fewest requests of `load` among
+    /// the groups whose `free` positions hold it, or among all groups when none does; equally
+    /// loaded ones from [`Arrival::turn`] on, wrapping around. `None` without a group.
+    fn least_loaded(&self, free: &[u32], load: &[usize], pending: u32) -> Option<usize> {
+        let count = free.len();
+        let fits = |group: &usize| free[*group] >= pending;
+        let candidates: Vec<usize> = match (0..count).any(|group| fits(&group)) {
+            true => (0..count).filter(fits).collect(),
+            false => (0..count).collect(),
+        };
+        let turn = self.turn % count.max(1);
+
+        candidates
+            .into_iter()
+            .min_by_key(|&group| (load[group], (group + count - turn) % count))
     }
 }
 
@@ -188,16 +220,40 @@ mod tests {
     }
 
     #[test]
-    fn each_admission_goes_to_the_group_with_the_most_free_positions_left() {
+    fn each_admission_goes_to_the_least_loaded_group_that_holds_it_in_turn() {
         let mut base = Base::default();
         base.record(1, waiting(1, 300));
         base.record(2, waiting(2, 500));
         base.record(3, waiting(3, 10));
-        let queue = base.queue(&[200, 400]);
+        base.record(4, waiting(4, 10));
+        let queue = base.queue(&[200, 400, 400]);
 
         let batches = base.run(|| Arrival::default().pick(&queue, &budget(8192, 16)));
 
-        assert_eq!(work(&batches), [(0, 2, 500), (1, 1, 300), (1, 3, 10)]);
+        // Request 1 fits groups 1 and 2 only and takes the first; request 2 fits none, so every
+        // group is a candidate and the least loaded in turn from group 2 takes it; requests 3
+        // and 4 then go to group 0, which holds no request, and to group 1, next in turn.
+        assert_eq!(
+            work(&batches),
+            [(0, 3, 10), (1, 1, 300), (1, 4, 10), (2, 2, 500)]
+        );
+    }
+
+    #[test]
+    fn requests_one_at_a_time_rotate_over_equally_loaded_groups() {
+        let mut base = Base::default();
+        base.record(1, waiting(1, 10));
+        let queue = base.queue(&[100, 100]);
+        let mut schedule = Arrival::default();
+
+        let groups: Vec<usize> = (0..4)
+            .map(|_| {
+                let batches = base.run(|| schedule.pick(&queue, &budget(8192, 16)));
+                work(&batches)[0].0
+            })
+            .collect();
+
+        assert_eq!(groups, [0, 1, 0, 1]);
     }
 
     #[test]

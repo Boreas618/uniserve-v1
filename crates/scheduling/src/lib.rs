@@ -9,8 +9,7 @@
 //! Every program implements [`program::Program`] (`new`, `step`) and exports itself with
 //! [`export!`]; [`program`] states the exports, the host functions and the call convention, and
 //! [`prelude`] is what a program crate starts from. The input and output of the KV program, the
-//! Storage Servers' handoff paths and tiering moves, are [`kv`]; a replica's role is
-//! [`routing::Role`].
+//! Storage Servers' handoff paths and tiering moves, are [`kv`].
 //!
 //! # Request processing
 //!
@@ -24,7 +23,6 @@ pub mod kv;
 pub mod prelude;
 pub mod processing;
 pub mod program;
-pub mod routing;
 pub mod time;
 pub mod wire;
 
