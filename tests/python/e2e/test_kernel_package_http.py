@@ -73,7 +73,7 @@ UPDATES = {"update_config": {"trial": "15s"}}
 #: writes it.
 COMPARED = re.compile(
     r"a changed function was computed by both sides on the same inputs"
-    r".*function=(?P<function>\S+).*tensors=(?P<tensors>\d+)"
+    r'.*function="?(?P<function>[^"\s]+)"?.*tensors=(?P<tensors>\d+)'
     r".*elements=(?P<elements>\d+).*difference=(?P<difference>\S+)"
     r".*tolerance=(?P<tolerance>\S+)"
 )
