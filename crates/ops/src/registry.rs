@@ -22,6 +22,11 @@ use crate::context::{self, Context};
 use crate::twins::Twins;
 use crate::{Error, Result, profiler};
 
+/// The identity a launch table names a kernel of the deployment's module by
+/// ([`end_call`]): the module's instance resolved the call, so the registry of a generation holds
+/// no entry for it.
+pub const PACKAGE: &str = "package";
+
 /// An operator: its name and the arguments of one call.
 pub trait Op: 'static {
     /// The operator's name, the first segment of its kernels' keys.

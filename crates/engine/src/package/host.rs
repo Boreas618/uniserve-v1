@@ -1513,9 +1513,9 @@ impl Host for TensorHost {
     }
 
     /// A launch table names a module's kernel by the path it is registered at and the identity
-    /// `package`: the modules its launch reached are the ones a generation loads for it.
+    /// [`ops::PACKAGE`]: the modules its launch reached are the ones a generation loads for it.
     fn exited(&mut self, _key: &str, path: &str) {
-        ops::end_call(path, "package");
+        ops::end_call(path, ops::PACKAGE);
     }
 
     fn compares(&mut self, key: &str) -> bool {
