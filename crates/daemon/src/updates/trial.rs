@@ -54,8 +54,8 @@ use proto::admin::{
     Failure, FailureKind, Rates, ReplicaReading, RollbackConfig, Threshold, TrialReport,
 };
 
+use super::observe::Observer;
 use crate::observation::Stats;
-use crate::observe::Observer;
 
 /// One replica's reports a trial reads: the epoch the update serves it from,
 /// and what serving reported before the switch.

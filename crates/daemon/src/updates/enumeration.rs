@@ -23,10 +23,10 @@ use testkit::process::Refusals;
 
 use crate::config::{Config, UpdateConfig};
 use crate::epoch::{Epoch, EpochRecord, Epochs};
+use crate::package::trace::Trace;
 use crate::supervision::processes::Processes;
 use crate::test_support::Engines;
 use crate::updates::Updater;
-use crate::updates::trace::Trace;
 use crate::updates::trial::Trial;
 use crate::updates::update::{EpochSwitch, Node, RoomWanted, Update};
 

@@ -1,0 +1,31 @@
+//! The node runtime: lifecycle of a leader or member daemon process, its admin & command
+//! listeners, policy convergence, status sampling, and in-place exec handoff.
+
+pub(crate) mod handoff;
+pub(crate) mod serve;
+pub(crate) mod status;
+pub(crate) mod streams;
+#[cfg(test)]
+mod tests;
+
+pub use serve::serve;
+
+/// In-place exec handoff entry points exposed on `daemon::exec`.
+pub mod exec {
+    use std::os::fd::RawFd;
+
+    use tokio_util::sync::CancellationToken;
+
+    pub use super::handoff::OPTION;
+
+    /// Continues serving the deployment described by the handoff file at `descriptor` until
+    /// `shutdown` is cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the handoff cannot be read or the deployment fails after adoption.
+    pub async fn resume(descriptor: RawFd, shutdown: CancellationToken) -> anyhow::Result<()> {
+        let resumed = super::handoff::resume_handoff(descriptor, &shutdown).await?;
+        super::serve::run_resumed(resumed, shutdown).await
+    }
+}

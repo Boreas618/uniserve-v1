@@ -18,8 +18,8 @@
 //! updater acts on, in the terms of the convergence model (`update_config.trace`).
 
 pub(crate) mod change;
-pub(crate) mod entry;
-pub(crate) mod trace;
+pub(crate) mod interference;
+pub(crate) mod observe;
 pub(crate) mod trial;
 pub(crate) mod update;
 
@@ -28,12 +28,33 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use proto::admin::{Failure, Phase, StepTime, Unavailable, UpdateReport};
+use proto::process::{self, report};
+use serde_json::{Value, json};
 
 use crate::epoch::{Epoch, Epochs};
-use crate::leader::UpdateError;
-use crate::supervision::processes::Processes;
+use crate::package::trace;
+use crate::supervision::processes::{Event, Processes};
 use trial::Trial;
-use update::{RoomWanted, Update};
+use update::{FinishedUpdate, PendingUpdate, RoomWanted, Update};
+
+/// Why applying a configuration change did not start an update.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum UpdateError {
+    /// Another change is in progress.
+    #[error("a change of the deployment is in progress")]
+    InProgress,
+    /// The configuration is invalid, or asks for a change the deployment
+    /// does not make.
+    #[error("{0}")]
+    Refused(String),
+    /// The leader runs no engine process of its own to update.
+    #[error("this leader runs no engine process of its own")]
+    NoEngine,
+    /// The update failed; the message says whether the running engine
+    /// still serves.
+    #[error(transparent)]
+    Failed(#[from] anyhow::Error),
+}
 
 /// One phase an update entered, for the admin event log.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,17 +67,8 @@ pub(crate) struct Transition {
 
 /// The lowercase hexadecimal SHA-256 digest of `value`'s JSON encoding: what names a
 /// configuration in the status, or a target in a rollback's mark.
-#[expect(
-    clippy::expect_used,
-    reason = "the values digested are plain data with string keys, which JSON always encodes"
-)]
 pub(crate) fn digest_of(value: &impl serde::Serialize) -> String {
-    use sha2::Digest as _;
-    let bytes = serde_json::to_vec(value).expect("plain data encodes as JSON");
-    sha2::Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    trace::digest_of(value)
 }
 
 /// The digest of what `target` moves a deployment to: its build configuration and the options
@@ -64,6 +76,72 @@ pub(crate) fn digest_of(value: &impl serde::Serialize) -> String {
 pub(crate) fn target_digest(target: &Epoch) -> String {
     let engine = &target.engine;
     digest_of(&(engine.build_part().identity(), engine.graph_options()))
+}
+
+/// One event of a wake as the model's `advance` input states it.
+fn trace_event(event: &Event) -> Value {
+    match event {
+        Event::Hello {
+            host,
+            generation,
+            build,
+        } => json!({"k": "hello", "host": host, "launch": generation, "build": build}),
+        Event::Report {
+            host,
+            generation,
+            report,
+        } => json!({"k": "report", "host": host, "launch": generation, "r": report_of(report)}),
+        Event::Exit {
+            host, generation, ..
+        } => json!({"k": "exit", "host": host, "launch": generation}),
+    }
+}
+
+/// A report as the model states it: what the update reads of it. Every report a failure is made
+/// of (`Failure::of_report`) is a `fault`.
+fn report_of(report: &process::Report) -> Value {
+    match &report.kind {
+        Some(report::Kind::Prepared(prepared)) => {
+            json!({"k": "prepared", "g": prepared.generation})
+        }
+        Some(report::Kind::PrepareFailed(_)) => json!({"k": "prepare_failed"}),
+        Some(report::Kind::Switched(switched)) => {
+            json!({"k": "switched", "g": switched.generation})
+        }
+        Some(report::Kind::RolledBack(_)) => json!({"k": "rolled_back"}),
+        Some(report::Kind::Parked(parked)) => json!({
+            "k": "parked",
+            "g": parked.generation,
+            "shares": match parked.shares_regions {
+                None => "none",
+                Some(true) => "yes",
+                Some(false) => "no",
+            },
+        }),
+        Some(report::Kind::Serving(serving)) => json!({"k": "serving", "g": serving.generation}),
+        Some(report::Kind::Drained(drained)) => json!({"k": "drained", "epoch": drained.epoch}),
+        Some(report::Kind::Shrunk(shrunk)) => json!({"k": "shrunk", "host": shrunk.host}),
+        Some(report::Kind::RoomWanted(wanted)) => json!({"k": "room_wanted", "id": wanted.id}),
+        _ if Failure::of_report(report).is_some() => json!({"k": "fault"}),
+        _ => json!({"k": "other"}),
+    }
+}
+
+/// Starts the daemon thread that advances `updater` whenever the leader's service
+/// posts an activity token on `awake`; ends once the service stops.
+pub(crate) fn spawn_advancer(
+    updater: Arc<Updater>,
+    awake: std::sync::mpsc::Receiver<()>,
+) -> anyhow::Result<()> {
+    std::thread::Builder::new()
+        .name("uniserve-updater".into())
+        .spawn(move || {
+            while awake.recv().is_ok() {
+                while awake.try_recv().is_ok() {}
+                updater.advance();
+            }
+        })?;
+    Ok(())
 }
 
 /// The daemon's updater: the engine processes it commands and the update in
@@ -164,6 +242,20 @@ impl Updater {
         }
     }
 
+    /// Builds the leader's updater, shared epoch table, and service wake channel from `daemon`;
+    /// returns `None` on a member or if the handles were already taken.
+    pub(crate) fn from_daemon(
+        daemon: &crate::supervision::Daemon,
+        deployment: String,
+        recorder: crate::observation::record::Recorder,
+    ) -> Option<(Arc<Self>, Arc<Epochs>, std::sync::mpsc::Receiver<()>)> {
+        let (link, awake, table) = daemon.take_leader_handles()?;
+        let epochs = Arc::new(Epochs::new(table));
+        let processes = Processes::new(Arc::clone(&epochs), deployment, link, recorder);
+        let updater = Arc::new(Self::new(Arc::clone(&epochs), processes));
+        Some((updater, epochs, awake))
+    }
+
     /// Records every input from now on in `trace`, starting with the state the updater is in; a
     /// trace attached already stays.
     pub(crate) fn trace_to(&self, trace: Arc<trace::Trace>) {
@@ -235,11 +327,6 @@ impl Updater {
     /// The deployment's name, which names it at every node's daemon and servers.
     pub(crate) fn deployment(&self) -> &str {
         &self.deployment
-    }
-
-    /// The epoch records, shared with the rest of the daemon.
-    pub(crate) fn epochs(&self) -> &Arc<Epochs> {
-        &self.epochs
     }
 
     /// The phases updates enter, for the one reader that logs them; `None`
@@ -341,7 +428,7 @@ impl Updater {
         let input = (!events.is_empty()).then(|| {
             serde_json::json!({
                 "k": "advance",
-                "events": events.iter().map(trace::event).collect::<Vec<_>>(),
+                "events": events.iter().map(trace_event).collect::<Vec<_>>(),
             })
         });
         match update.as_mut() {
@@ -389,11 +476,11 @@ impl Updater {
         let Some(update) = state.update.as_mut() else {
             return;
         };
-        for wanted in update.take_room_wanted() {
+        let PendingUpdate { entered, rooms } = update.drain_pending();
+        for wanted in rooms {
             // The leader's reader ends only with the daemon, whose updates end with it.
             let _ = self.rooms.send(wanted);
         }
-        let entered = update.take_entered();
         let (number, phase) = (update.number(), update.phase());
         let report = update.report();
         let report = state.completed(report);
@@ -435,28 +522,20 @@ impl Updater {
         if !phase.ended() {
             return None;
         }
-        let mut update = state.update.take()?;
-        let rooms = update.take_room_wanted();
-        let entered = update.take_entered();
-        let number = update.number();
-        let report = state.completed(update.report());
-        if phase == Phase::RolledBack
-            && let Some(failure) = update.failure()
-        {
-            let digest = target_digest(update.target());
-            state.unavailable.insert(
-                digest.clone(),
-                Unavailable {
-                    digest,
-                    epoch: update.target_epoch(),
-                    reason: failure.reason.clone(),
-                    at: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0.0, |elapsed| elapsed.as_secs_f64()),
-                },
-            );
+        let FinishedUpdate {
+            number,
+            phase,
+            report,
+            entered,
+            rooms,
+            unavailable,
+            retire,
+        } = state.update.take()?.finish();
+        let report = state.completed(report);
+        if let Some(mark) = unavailable {
+            state.unavailable.insert(mark.digest.clone(), mark);
         }
-        state.retire.extend_from_slice(update.retire());
+        state.retire.extend(retire);
         if state.ended.len() == ENDED_KEPT {
             state.ended.pop_front();
         }

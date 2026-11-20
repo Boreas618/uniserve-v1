@@ -23,7 +23,7 @@ const TOKENIZER_CONFIG_FILE: &str = "tokenizer_config.json";
 /// One instance is shared through `DynTokenizer` by every request of a
 /// resolved model; all methods take `&self`.
 pub struct HuggingFaceTokenizer {
-    tokenizer: Box<FastokensTokenizer>,
+    tokenizer: Arc<FastokensTokenizer>,
 }
 
 impl HuggingFaceTokenizer {
@@ -97,13 +97,8 @@ impl HuggingFaceTokenizer {
     /// Wraps a loaded tokenizer.
     fn from_fastokens(tokenizer: FastokensTokenizer) -> Self {
         Self {
-            tokenizer: Box::new(tokenizer),
+            tokenizer: Arc::new(tokenizer),
         }
-    }
-
-    /// The `fastokens` tokenizer, which the incremental decoder steps with.
-    pub(super) fn inner(&self) -> &FastokensTokenizer {
-        &self.tokenizer
     }
 
     /// Encodes one prompt string into token IDs.
@@ -140,17 +135,25 @@ impl HuggingFaceTokenizer {
     /// `IncrementalDecoder::next_chunk` withholds; the serving output stages
     /// pass the stop-string holdback computed by `stop_string_holdback_bytes`.
     pub fn create_decode_stream(
-        self: &Arc<Self>,
+        &self,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
         min_bytes_to_buffer: usize,
     ) -> IncrementalDecoder {
         IncrementalDecoder::new(
-            Arc::clone(self),
+            Arc::clone(&self.tokenizer),
             prompt_token_ids,
             skip_special_tokens,
             min_bytes_to_buffer,
         )
+    }
+
+    /// Continues a stateful incremental decoder from handoff `state` on this tokenizer.
+    pub fn resume_decode_stream(
+        &self,
+        state: &proto::handoff::IncrementalDecode,
+    ) -> IncrementalDecoder {
+        IncrementalDecoder::resume(state, Arc::clone(&self.tokenizer))
     }
 }
 

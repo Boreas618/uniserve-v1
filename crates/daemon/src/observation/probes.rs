@@ -7,14 +7,12 @@
 //! `Controller::*`). The request path records each call of an attached function as a [`Closed`]
 //! where it returns and hands it to the process's probe thread ([`Probes::close`]), so no response
 //! waits for a probe; the metrics the probes write become the deployment's time series in the
-//! observation store, under the revision that serves
-//! ([`Recorder::samples`](record::Recorder::samples)).
+//! observation store, under the revision that serves ([`SampleSink::record`]).
 //!
 //! One thread serves every recorder of the process, started by the first message any of them
 //! sends: it holds each recorder's runtime from that recorder's first message until the
-//! recorder is dropped ([`Probes`]'s drop), and holds the recorder itself weakly, so neither
-//! keeps the other alive. What the built-in probes attach to is the binary's, read once for the
-//! process.
+//! recorder is dropped ([`Probes`]'s drop), and holds the sink weakly so neither keeps the other
+//! alive. What the built-in probes attach to is the binary's, read once for the process.
 //!
 //! `Handler::respond` is the base's write of a request's output: one span for every update of
 //! tokens, which holds them (`span.tokens()`), and one when the request ends, with nothing
@@ -34,8 +32,7 @@ use registry::{Budget, Closed, Runtime};
 use tracing::{info, warn};
 use uniserve::probe::Function;
 
-use crate::observation::record;
-use crate::observation::{Instrument, Labels, Stats, Window};
+use super::{Instrument, Stats, Window};
 
 /// The built-in packages of the daemon's probe runtime.
 const BUILTINS: &[registry::Builtin] = &[request_probes::register];
@@ -52,11 +49,21 @@ const STACK: usize = 32 << 20;
 /// The function of the base's write of a request's output.
 pub(crate) const RESPOND: &str = "Handler::respond";
 
+/// Weak write target through which the probe thread records samples into a deployment's
+/// observation store without retaining its recorder.
+pub(crate) trait SampleSink: Send + Sync {
+    /// Whether the owning recorder is still alive.
+    fn alive(&self) -> bool;
+
+    /// Records probe samples under the deployment's serving revision.
+    fn record(&self, samples: &[proto::report::Sample]);
+}
+
 /// What the probe thread needs of one recorder's probes: where it writes, the series its probes
 /// read and what they attach to, which it updates when it loads a module.
 struct Target {
-    /// The recorder the thread writes through, held weakly: the recorder owns its probes.
-    recorder: record::Weak,
+    /// Where the thread writes samples, held weakly: the recorder owns its probes.
+    sink: Arc<dyn SampleSink>,
     stats: Stats,
     attached: ArcSwap<registry::Probes>,
 }
@@ -77,16 +84,16 @@ pub(crate) struct Probes {
 }
 
 impl Probes {
-    /// The probes of `recorder`, the built-in probes attached, which will write what they
+    /// The probes of `sink`, the built-in probes attached, which will write what they
     /// measure through it and read the series of `stats`. Their runtime is made by the first
     /// span or package passed to them.
-    pub(crate) fn new(recorder: record::Weak, stats: Stats) -> Self {
+    pub(crate) fn new(sink: Arc<dyn SampleSink>, stats: Stats) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
 
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             target: Arc::new(Target {
-                recorder,
+                sink,
                 attached: ArcSwap::from_pointee(built_in(&stats).clone()),
                 stats,
             }),
@@ -207,7 +214,7 @@ fn run(receiver: &Receiver<Message>) {
                 held.remove(&id);
                 // A drop that a full queue lost leaves its runtime: every recorder that is gone
                 // goes with the next one's.
-                held.retain(|_, entry| entry.target.recorder.alive());
+                held.retain(|_, entry| entry.target.sink.alive());
                 continue;
             }
         };
@@ -226,10 +233,8 @@ fn run(receiver: &Receiver<Message>) {
                     value: sample.value,
                 })
                 .collect();
-            if !samples.is_empty()
-                && let Some(recorder) = entry.target.recorder.upgrade()
-            {
-                recorder.samples(&Labels::new(), recorder.revision(), &samples);
+            if !samples.is_empty() {
+                entry.target.sink.record(&samples);
             }
         }
     }

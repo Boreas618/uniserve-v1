@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 
 use proto::admin::{
     ChangeForm, EngineCounts, EpochState, EpochSwitchReport, Failure, FailureKind, Phase,
-    PreviousEpoch, UpdateReport,
+    PreviousEpoch, Unavailable, UpdateReport,
 };
 use proto::process::{self, Report, Spawn, command, report};
 
@@ -272,6 +272,23 @@ struct EpochTrial {
     claimed: bool,
 }
 
+/// Notifications an update accumulated since the updater last drained them.
+pub(crate) struct PendingUpdate {
+    pub(crate) entered: Vec<Phase>,
+    pub(crate) rooms: Vec<RoomWanted>,
+}
+
+/// Everything the updater records and publishes once an update reaches a terminal phase.
+pub(crate) struct FinishedUpdate {
+    pub(crate) number: u64,
+    pub(crate) phase: Phase,
+    pub(crate) report: UpdateReport,
+    pub(crate) entered: Vec<Phase>,
+    pub(crate) rooms: Vec<RoomWanted>,
+    pub(crate) unavailable: Option<Unavailable>,
+    pub(crate) retire: Vec<u64>,
+}
+
 /// One update of one deployment.
 pub(crate) struct Update {
     /// The update's number: the admin operation that applied it.
@@ -423,19 +440,46 @@ impl Update {
         self.phase
     }
 
-    /// The phases entered since the last call, oldest first.
-    pub(crate) fn take_entered(&mut self) -> Vec<Phase> {
-        std::mem::take(&mut self.entered)
+    /// Drains the phases entered and target room asks accumulated since the last call.
+    pub(crate) fn drain_pending(&mut self) -> PendingUpdate {
+        PendingUpdate {
+            entered: std::mem::take(&mut self.entered),
+            rooms: std::mem::take(&mut self.room_wanted),
+        }
     }
 
-    /// What the update moves the deployment to.
-    pub(crate) fn target(&self) -> &Epoch {
-        &self.target
-    }
-
-    /// Why the update did not stand, when it did not.
-    pub(crate) fn failure(&self) -> Option<&Failure> {
-        self.failure.as_ref()
+    /// Consumes a terminal update into its final report, pending notifications, rollback mark,
+    /// and any epochs left for a later claim to retire.
+    pub(crate) fn finish(mut self) -> FinishedUpdate {
+        let PendingUpdate { entered, rooms } = self.drain_pending();
+        let report = self.report();
+        let unavailable = (self.phase == Phase::RolledBack)
+            .then(|| {
+                let failure = self.failure.as_ref()?;
+                let digest = super::target_digest(&self.target);
+                Some(Unavailable {
+                    digest,
+                    epoch: self.target_epoch(),
+                    reason: failure.reason.clone(),
+                    at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0.0, |elapsed| elapsed.as_secs_f64()),
+                })
+            })
+            .flatten();
+        let retire = match self.form {
+            Form::Generation => Vec::new(),
+            Form::Epoch(trial) => trial.switch.retire,
+        };
+        FinishedUpdate {
+            number: self.number,
+            phase: self.phase,
+            report,
+            entered,
+            rooms,
+            unavailable,
+            retire,
+        }
     }
 
     /// The update's form.
@@ -481,20 +525,6 @@ impl Update {
         if let Form::Epoch(trial) = &mut self.form {
             trial.switch.retire.append(retire);
         }
-    }
-
-    /// Epochs this update dropped whose storage a later claim retires.
-    pub(crate) fn retire(&self) -> &[u64] {
-        match &self.form {
-            Form::Generation => &[],
-            Form::Epoch(trial) => &trial.switch.retire,
-        }
-    }
-
-    /// The targets' asks for room that arrived since the last call, oldest first: the leader has
-    /// the serving engines make each and responds to it with [`Self::room_made`].
-    pub(crate) fn take_room_wanted(&mut self) -> Vec<RoomWanted> {
-        std::mem::take(&mut self.room_wanted)
     }
 
     /// The serving engines made the room `wanted` asked for, or `made` states why they could not:
@@ -543,7 +573,7 @@ impl Update {
     /// epoch form, its targets as spawned and the sets of engines each step waits for, as indices
     /// from 1 into those sequences.
     pub(crate) fn model(&self) -> serde_json::Value {
-        use super::trace::{config_name, name_of, scopes};
+        use crate::package::trace::{config_name, name_of, scopes};
         use serde_json::json;
 
         let node = |node: &Node| {

@@ -13,8 +13,7 @@ use std::error::Error;
 
 use clap::Parser;
 use criterion::{Criterion, Throughput, black_box};
-use daemon::api::input::FamilyBinding;
-use daemon::api::model::ModelConfig;
+use daemon::api::input::{FamilyBinding, ModelFiles};
 use daemon::api::model::assets::{Hub, HubAsset, Source};
 use daemon::api::processing::Processors;
 use daemon::api::protocol::ChatCompletionRequest;
@@ -51,7 +50,7 @@ impl BenchFixture {
     async fn load(arguments: &Arguments) -> Result<Self, Box<dyn Error>> {
         let hub = Hub::from_env()?;
         let processors = Processors::load(&processing::FAMILIES, None)?;
-        let loaded = ModelConfig::load(
+        let loaded = ModelFiles::load(
             &hub,
             &Source::Hub(HubAsset::parse(&arguments.checkpoint)?),
             None,

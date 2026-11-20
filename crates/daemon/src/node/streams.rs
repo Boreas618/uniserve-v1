@@ -1,31 +1,4 @@
 //! The responses in flight across an exec of the daemon's process.
-//!
-//! # Mechanism
-//!
-//! The image that executes the next pauses every response it is writing: the response stops at
-//! an engine event boundary, with every body frame of the events it consumed already produced,
-//! and reports its state — the request's engine identity and the position it consumed, the
-//! incremental decoder, the output parsers, the assembled blocks, the chunk layer, the image
-//! counters and the HTTP framing — with a descriptor of its socket. The next image takes each
-//! response over: it takes the request's engine event stream over from the consumed position
-//! ([`crate::engine::client::EngineClient::take_over`], `uniserve.request.Command.Takeover`), so
-//! the request keeps generating and no token is computed twice, resumes the session from the
-//! state, writes the bytes the previous image did not write, and goes on producing frames on the
-//! same socket.
-//!
-//! # Boundary
-//!
-//! A response stops between two engine events, never inside one: every chunk an event produced
-//! is a frame before the boundary, and the buffered chunk of an update whose metadata has not
-//! arrived cannot outlive its event. The keep-alive comment of a streamed response is the
-//! connection's, not the body's, so a pause never has to break one.
-//!
-//! # Limits
-//!
-//! The responses passed on are a chat completion streamed as server-sent events, one written
-//! as a single JSON body, and a video artifact's body, whose state names the job and the byte
-//! the previous image reached; the next image streams the job's retained media from there. A
-//! response whose state cannot be frozen ends at the boundary.
 
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -35,36 +8,22 @@ use prost::Message as _;
 use proto::handoff;
 use tracing::{info, warn};
 
-use crate::api::openai::video_jobs::VideoJobs;
+use crate::http::handlers::Handled;
+use crate::http::handlers::run::VideoContentRun;
+use crate::http::handlers::video_jobs::VideoJobs;
 use crate::http::stream::ResponseStream;
 use crate::leader::Leader;
 
-/// One response the next image took over, which its HTTP server serves: the handoff's record of
-/// it, resumed on this image's engine stream and socket.
+/// One response the next image took over, which its HTTP server serves.
 pub(crate) struct Takeover {
-    /// The request's identity, as the deployment named it.
     pub(crate) request_id: String,
-    /// When the previous image stopped the socket, as `CLOCK_MONOTONIC` nanoseconds.
     pub(crate) stopped_ns: u64,
-    /// The response's HTTP framing, with the bytes the previous image did not write.
     pub(crate) http: handoff::Http,
-    /// The resumed body.
     pub(crate) body: ResponseStream,
-    /// A descriptor of the connection's socket.
     pub(crate) descriptor: OwnedFd,
 }
 
-/// Takes the responses of `states` over (each a `uniserve.handoff.Stream`'s encoding, as the
-/// previous image's [`crate::http::handoff::Handover`] stated it), whose sockets follow in `next`.
-///
-/// Every state is read before anything moves. Each response's engine stream is then taken over
-/// first, so a response only moves once the engine serves it; a response whose takeover fails
-/// (its engine stream or its job's media is not here) ends.
-///
-/// # Errors
-///
-/// A state that is no `uniserve.handoff.Stream`, or one that states no HTTP framing or no
-/// application.
+/// Takes the responses of `states` over, whose sockets follow in `next`.
 pub(crate) fn adopt(
     leader: &Arc<Leader>,
     states: &[Vec<u8>],
@@ -95,13 +54,6 @@ pub(crate) fn adopt(
     Ok(adopted)
 }
 
-/// Reads the state of the handoff's response `index`: the response, its HTTP framing and its
-/// application.
-///
-/// # Errors
-///
-/// A state that is no `uniserve.handoff.Stream`, or one that states no HTTP framing or no
-/// application.
 fn read(
     index: usize,
     state: &[u8],
@@ -123,8 +75,6 @@ fn read(
     Ok((state, http, application))
 }
 
-/// Takes one response of the handoff over: its engine stream first, then its body
-/// from the state, then its connection.
 fn take_over(
     leader: &Arc<Leader>,
     jobs: &Arc<VideoJobs>,
@@ -150,34 +100,26 @@ fn take_over(
                     .map_or(0, |assembly| assembly.started_unix_us),
             );
             let stats = leader.stat_logger(request_id, handled.engine_replica, started);
-            let run = crate::api::handlers::Handled::resume(
+            let run = Handled::resume(
                 &handled,
+                leader.processors(),
                 &leader.processor(),
                 Box::new(events),
                 Box::new(stats),
             )?;
-            // A body of server-sent events keeps its connection alive while it waits for the
-            // engine; any other body writes nothing but its own bytes.
             let keep_alive = handled.events.then_some(keep_alive);
             ResponseStream::start(Box::new(run), keep_alive)
         }
         handoff::stream::Application::VideoContent(content) => {
-            // The artifact is this image's own retained media: the job was adopted
-            // before its responses are, so a job that is not here is one whose
-            // media did not come over.
             let media = jobs.content(&content.job_id).with_context(|| {
                 format!(
                     "the retained media of the handoff's job {} is not here",
                     content.job_id
                 )
             })?;
-            let run = crate::api::openai::run::VideoContentRun::new(
-                content.job_id.clone(),
-                content.content_type.clone(),
-                media,
-            )
-            .resumed_at(usize::try_from(content.offset).unwrap_or(usize::MAX));
-            // Artifact bytes, not events: no server-sent keep-alive.
+            let run =
+                VideoContentRun::new(content.job_id.clone(), content.content_type.clone(), media)
+                    .resumed_at(usize::try_from(content.offset).unwrap_or(usize::MAX));
             ResponseStream::start(Box::new(run), None)
         }
     };
@@ -195,12 +137,7 @@ fn take_over(
     })
 }
 
-/// Records that this image is serving one response of the handoff, at the moment it has written
-/// the previous image's bytes and is about to write the response's first event of its own.
-///
-/// The record is one log line whose message is `handoff adopted ` and one JSON object, which the
-/// deployment's exec test parses. Exactly one is written per response of the handoff, so `at_ns`
-/// is the moment the response goes on and `pause_ms` is the pause its client sees.
+/// Records that this image is serving one response of the handoff.
 pub(crate) fn adopted(request_id: &str, stopped_ns: u64) {
     let at_ns = crate::http::handoff::now_ns();
     info!(
@@ -220,9 +157,6 @@ pub(crate) fn adopted(request_id: &str, stopped_ns: u64) {
 }
 
 /// Records that this image finished writing one adopted response.
-///
-/// The record is one log line whose message is `handoff finished ` and one JSON object, which
-/// the deployment's exec test parses.
 pub(crate) fn finished(request_id: &str) {
     info!(
         "handoff finished {}",
@@ -245,8 +179,6 @@ mod tests {
         configured_tokenizer, fake_client, leader_over, test_model, text_fake,
     };
 
-    /// A handoff holding a response this image cannot read is refused whole: nothing is taken
-    /// over and no socket is taken out of the handoff.
     #[tokio::test]
     async fn a_handoff_with_a_response_that_cannot_be_read_is_refused() {
         let client = std::sync::Arc::new(fake_client(
@@ -264,7 +196,6 @@ mod tests {
             CancellationToken::new(),
         ));
 
-        // Bytes that are not a `uniserve.handoff.Stream`.
         let state = b"not a stream's handoff".to_vec();
         let mut socket_taken = false;
         let keep_alive = crate::config::ServerConfig::default().stream_keep_alive;
@@ -281,8 +212,6 @@ mod tests {
         );
     }
 
-    /// The same refusal when the state is readable but names no application:
-    /// the record is complete enough to decode and still cannot be resumed.
     #[tokio::test]
     async fn a_handoff_with_a_response_that_names_no_application_is_refused() {
         let client = std::sync::Arc::new(fake_client(
@@ -299,7 +228,6 @@ mod tests {
             VideoJobConfig::default(),
             CancellationToken::new(),
         ));
-        // A decoded stream with no application and no framing.
         let state = handoff::Stream {
             request_id: "nameless-application".to_owned(),
             stopped_ns: 1,

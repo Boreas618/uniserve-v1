@@ -12,11 +12,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use bytes::Bytes;
 use proto::handoff::stream::Application;
-
-use crate::api::openai::ApiError;
 
 /// A response's whole document, decided when its body ended: the status and headers its held
 /// head states, and its body.
@@ -25,26 +23,6 @@ pub struct Document {
     pub status: StatusCode,
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub body: Vec<Bytes>,
-}
-
-impl Document {
-    /// The document `error` responds with: its status and the API's error document.
-    pub fn error(error: &ApiError) -> Self {
-        #[expect(
-            clippy::expect_used,
-            reason = "an error response is a structure of strings, which always serializes"
-        )]
-        let body = serde_json::to_vec(&error.to_error_response()).expect("an error document");
-
-        Self {
-            status: error.status_code(),
-            headers: vec![(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            )],
-            body: vec![Bytes::from(body)],
-        }
-    }
 }
 
 /// One step of a response's driver.

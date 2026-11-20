@@ -20,10 +20,10 @@ use futures::StreamExt as _;
 use uniserve::handler::{Job, JobStatus, Output};
 use uniserve::request::{Action, Request};
 
+use super::run::VideoContentRun;
+use super::video_jobs::{StageClock, VideoJobs, stream_failure};
 use super::{failure, head_of, response_of};
 use crate::api::body::Opening;
-use crate::api::openai::run::VideoContentRun;
-use crate::api::openai::video_jobs::{StageClock, VideoJobs, stream_failure};
 use crate::api::openai::{ApiError, check_model_served};
 use crate::api::output::video::ArtifactCollector;
 use crate::api::processing::Processors;
@@ -50,7 +50,7 @@ pub(super) async fn serve(
                 let error = ApiError::server_error(error.to_string());
                 uniserve::handler::http::Response::new(error.status_code().as_u16())
                     .header("content-type", "application/json")
-                    .body(crate::api::body::Document::error(&error).body.concat())
+                    .body(error.to_document().body.concat())
             }
         };
     let failed = |request: &Request, error: ApiError| {
@@ -127,7 +127,13 @@ pub(super) async fn serve(
             // process reached.
             let body = VideoContentRun::new(id.clone(), content_type, media);
             let opening = Opening::Streamed { keep_alive: false };
-            match app.attach(&mut response, Box::new(body), opening, id) {
+            match crate::http::state::attach_session(
+                app,
+                &mut response,
+                Box::new(body),
+                opening,
+                id,
+            ) {
                 Ok(()) => response,
                 Err(error) => error.into_response(),
             }
@@ -172,10 +178,7 @@ async fn create(
         phase: None,
         completed_steps: 0,
         // The deployment's denoiser fixes every request's step count.
-        total_steps: leader
-            .processor()
-            .video_service()
-            .map_or(0, |video| video.denoise_steps()),
+        total_steps: leader.processor().video_denoise_steps(),
         inference_time_s: None,
         stage_durations: None,
         error: None,
@@ -263,10 +266,7 @@ async fn generate(
     };
 
     let timing = clock.finish();
-    let steps = leader
-        .processor()
-        .video_service()
-        .map_or(0, |video| video.denoise_steps());
+    let steps = leader.processor().video_denoise_steps();
     let record = Job {
         id: request_id,
         model: leader.served_model_name().to_string(),
@@ -468,7 +468,7 @@ mod tests {
         assert_eq!(left.input_references[0].frame_index, Some(0));
         assert_eq!(left.seed, Some(7));
         assert_eq!(
-            left.spec().unwrap().length,
+            crate::api::input::video::video_spec(&left).unwrap().length,
             Some(scheduling::processing::video::Length::Seconds(5.5))
         );
     }

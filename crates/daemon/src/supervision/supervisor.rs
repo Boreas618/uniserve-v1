@@ -551,10 +551,11 @@ impl Supervisor {
         let mut descriptors = Vec::with_capacity(self.children.len() + self.reservations.len());
         let mut reasons = Vec::new();
         for (key, child) in &self.children {
-            descriptors.push(child.pidfd()?);
+            let (pidfd, reason) = child.hand_over_descriptors()?;
+            descriptors.push(pidfd);
             let mut process = ProcessHandoff::of(key, child.id());
-            if let Some(reason) = &child.reason {
-                reasons.push(reason.try_clone()?);
+            if let Some(reason) = reason {
+                reasons.push(reason);
                 process.reason = true;
             }
             processes.push(process);
@@ -811,6 +812,13 @@ impl Child {
             exited: None,
             reason: Some(reason),
         })
+    }
+
+    /// Clones this child's pidfd and optional exit-reason descriptor for handoff across an exec.
+    fn hand_over_descriptors(&self) -> std::io::Result<(OwnedFd, Option<OwnedFd>)> {
+        let pidfd = self.pidfd()?;
+        let reason = self.reason.as_ref().map(OwnedFd::try_clone).transpose()?;
+        Ok((pidfd, reason))
     }
 
     /// What the process stated of its end in its exit reason file; empty when it stated nothing

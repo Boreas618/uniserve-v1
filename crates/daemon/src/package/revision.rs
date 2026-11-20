@@ -134,7 +134,7 @@ pub struct Revisions {
     root: PathBuf,
     /// The trace of convergence each change of the revisions is recorded in, once one is attached
     /// ([`Self::trace_to`]).
-    trace: OnceLock<Arc<crate::updates::trace::Trace>>,
+    trace: OnceLock<Arc<super::trace::Trace>>,
 }
 
 /// The persistent state directory of `deployment` on this node: `uniserve/deployments/<name>`
@@ -185,7 +185,7 @@ impl Revisions {
 
     /// Records every change of the revisions from now on in `trace`, starting with the
     /// revisions as they are; a trace attached already stays.
-    pub(crate) fn trace_to(&self, trace: Arc<crate::updates::trace::Trace>) {
+    pub(crate) fn trace_to(&self, trace: Arc<super::trace::Trace>) {
         if self.trace.set(trace).is_ok() {
             self.traced(serde_json::json!({"k": "open"}));
         }
@@ -347,13 +347,12 @@ impl Revisions {
     ) -> anyhow::Result<u64> {
         let number = self.numbers()?.last().map_or(1, |last| last + 1);
         let previous_table = previous
-            .map(|package| package.text())
+            .map(super::text)
             .transpose()?
             .map(|text| text.parse::<toml::Table>())
             .transpose()
             .context("reading the previous revision's configuration")?;
-        let next_table = package
-            .text()?
+        let next_table = super::text(package)?
             .parse::<toml::Table>()
             .context("reading the revision's configuration")?;
         let record = Record {
@@ -395,7 +394,7 @@ impl Revisions {
             std::fs::remove_dir_all(&temporary)
                 .with_context(|| format!("removing {}", temporary.display()))?;
         }
-        package.write(&temporary.join(SOURCE))?;
+        super::write(package, &temporary.join(SOURCE))?;
         // The revision's engines start out holding the current revision's modules.
         if let Some(current) = self.current()? {
             let keys = self.module_keys(current)?;

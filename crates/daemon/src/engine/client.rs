@@ -21,6 +21,114 @@ use proto::{MappedMedia, MediaReceiver};
 use service::{Connection, lock};
 use tokio::sync::{mpsc, oneshot, watch};
 
+/// One engine process on a node, by the engine number its process link is
+/// registered under, which a command names and a report carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochProcess {
+    /// The node the engine runs on.
+    pub host: String,
+    /// The engine number its process connection is registered under, which a
+    /// command names and a report carries.
+    pub engine: u64,
+}
+
+/// What a ready engine serves, as callers outside `daemon::engine` inspect it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineCapabilities {
+    /// The limits every request is checked against.
+    pub limits: GenerationLimits,
+    /// The video denoiser description; empty when the engine generates no video.
+    pub video_denoiser: Vec<u8>,
+    /// The engine's schedulers, one per DP rank.
+    pub schedulers: u32,
+    /// The largest KV cache segment unit count across worker groups, if reported.
+    pub max_segment_units: Option<u32>,
+}
+
+/// A command-response operation sent to an engine over its request connection
+/// ([`EngineClient::operate`]).
+#[derive(Debug, Clone)]
+pub enum EngineOp {
+    /// Prepares routed-expert redistribution copies on every rank.
+    PrepareExperts(std::collections::HashMap<String, wire::ExpertOrder>),
+    /// Runs the prepared expert redistribution copies beside batches.
+    StartExperts,
+    /// Abandons the prepared or copying expert redistribution.
+    AbortExperts,
+    /// Commits completed expert copies and records the order.
+    CommitExperts(std::collections::HashMap<String, wire::ExpertOrder>),
+    /// Loads the LoRA adapter at `path` into `slot` on every rank.
+    LoadAdapter { slot: u32, path: String },
+    /// Releases `slot`'s LoRA adapter on every rank.
+    UnloadAdapter { slot: u32 },
+    /// Replaces the step values every scheduler reads from its next step on.
+    Tune(proto::config::Tuning),
+    /// Measures what a generation update would take beside the serving graphs.
+    MeasureRoom {
+        recapture: bool,
+        graphs: Option<proto::config::GraphOptions>,
+    },
+    /// Reads every process's ring spans ending at or after `since` (ns).
+    ReadSpans { since: u64 },
+    /// Gives back or restores the KV cache device storage.
+    ResizeCache(wire::CacheChange),
+    /// Gives back the tail of the KV cache until device quotas hold `Room`.
+    ReserveStorage(Room),
+    /// Lowers every rank's GPU share to `deployment` and per-group shares.
+    LowerFractions {
+        deployment: f64,
+        groups: std::collections::BTreeMap<String, f64>,
+    },
+}
+
+/// The payload returned by [`EngineClient::operate`].
+#[derive(Debug)]
+pub enum EngineReply {
+    Empty,
+    ExpertAllocations(Vec<wire::ExpertAllocation>),
+    AdapterReports(Vec<wire::AdapterReport>),
+    Rooms(Vec<wire::DeviceRoom>),
+    Spans {
+        epoch: u64,
+        spans: Vec<service::span::Span>,
+    },
+    WeightReports(Vec<wire::WeightReport>),
+}
+
+/// The seeds of the state the requests migrating out of epoch `epoch` continue with,
+/// although the epoch that serves next computes other numerics: an epoch
+/// change's `in_flight = keep`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StateSeeds {
+    pub epoch: u64,
+    /// The prefix seeds of the pages a token request continues with
+    /// (`CachePolicy::state_seeds`), when the epochs' pages differ.
+    pub prefix_seeds: Option<Vec<[u8; 32]>>,
+    /// The latent seed of the trajectories a request continues with
+    /// (`Trajectory::state_seed`: a video request's, or the image a token
+    /// request had begun), when the epochs' trajectories differ.
+    pub latent_seed: Option<u64>,
+}
+
+impl StateSeeds {
+    /// What the requests leaving `previous`'s engine keep when `next`'s
+    /// engine serves them on: the state they reached, keyed by what
+    /// `previous` computes wherever `next` computes otherwise. `None` when the
+    /// two compute the same pages and trajectories, whose state `next` reads
+    /// as its own.
+    pub fn between(previous: &EngineClient, next: &EngineClient) -> Option<Self> {
+        let prefix_seeds = (previous.info.prefix_seeds != next.info.prefix_seeds)
+            .then(|| previous.info.prefix_seeds.clone());
+        let latent_seed = (previous.info.latent_seed != next.info.latent_seed)
+            .then_some(previous.info.latent_seed);
+        (prefix_seeds.is_some() || latent_seed.is_some()).then_some(Self {
+            epoch: previous.epoch(),
+            prefix_seeds,
+            latent_seed,
+        })
+    }
+}
+
 /// What a ready engine reported it serves.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineInfo {
@@ -368,14 +476,14 @@ impl EngineClient {
     /// The client of engine `engine`, as this daemon's engine control
     /// numbers its engines.
     #[must_use]
-    pub fn numbered(mut self, engine: u64) -> Self {
+    pub(super) fn numbered(mut self, engine: u64) -> Self {
         self.engine = Some(engine);
         self
     }
 
     /// The client of an engine that runs on `host`.
     #[must_use]
-    pub fn on_host(mut self, host: &str) -> Self {
+    pub(super) fn on_host(mut self, host: &str) -> Self {
         self.host = Some(host.to_owned());
         self
     }
@@ -383,7 +491,7 @@ impl EngineClient {
     /// The client of an engine whose request link agreed on version `version` of the engine
     /// interface.
     #[must_use]
-    pub fn speaking(mut self, version: u32) -> Self {
+    pub(super) fn speaking(mut self, version: u32) -> Self {
         self.interface = Some(version);
         self
     }
@@ -395,7 +503,7 @@ impl EngineClient {
 
     /// The client of an engine whose hello stated that it runs build `build`.
     #[must_use]
-    pub fn built(mut self, build: &str) -> Self {
+    pub(super) fn built(mut self, build: &str) -> Self {
         self.build = Some(build.to_owned());
         self
     }
@@ -416,18 +524,18 @@ impl EngineClient {
     /// The scheduler node's client of a deployment whose other engines `peers` are: they end
     /// with it, and a promotion promotes them with it.
     #[must_use]
-    pub fn with_peers(mut self, peers: Vec<EngineClient>) -> Self {
+    pub(super) fn with_peers(mut self, peers: Vec<EngineClient>) -> Self {
         self.peers = peers;
         self
     }
 
     /// Every engine process as the updater commands it, the scheduler node's
     /// first: its host and its number. Empty for an engine this daemon did not start.
-    pub fn processes(&self) -> Vec<crate::engine::control::EpochProcess> {
+    pub fn processes(&self) -> Vec<EpochProcess> {
         std::iter::once(self)
             .chain(&self.peers)
             .filter_map(|client| {
-                Some(crate::engine::control::EpochProcess {
+                Some(EpochProcess {
                     host: client.host.clone()?,
                     engine: client.engine?,
                 })
@@ -446,9 +554,14 @@ impl EngineClient {
         self.shared.epoch
     }
 
-    /// What the engine reported it serves.
-    pub fn info(&self) -> &EngineInfo {
-        &self.info
+    /// Summarizes what this engine serves for callers outside `daemon::engine`.
+    pub fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities {
+            limits: self.info.limits.clone(),
+            video_denoiser: self.info.video_denoiser.clone(),
+            schedulers: self.info.schedulers,
+            max_segment_units: self.info.segments.iter().map(|group| group.units).max(),
+        }
     }
 
     /// The engine's state as of now.
@@ -739,116 +852,95 @@ impl EngineClient {
             .unwrap_or_else(|_| Err("the engine ended before it responded".to_owned()))
     }
 
-    /// Prepares, on every rank, the copies that put each named routed-expert layer's experts in
-    /// `order`, and returns each rank's allocation.
+    /// Executes a command-response operation (`op`) on the engine and returns its reply.
     ///
     /// # Errors
     ///
-    /// Fails with the reason a rank refused the order, or when the engine ends first.
-    pub async fn prepare_experts(
+    /// Fails with the engine's refusal reason, an unexpected response kind, a span decoding
+    /// error, or when the engine ends before responding.
+    pub async fn operate(&self, op: EngineOp) -> Result<EngineReply, String> {
+        match op {
+            EngineOp::PrepareExperts(order) => self.prepare_experts(order).await,
+            EngineOp::StartExperts => self
+                .ask(|id| wire::engine_command::Kind::StartExperts(wire::StartExperts { id }))
+                .await
+                .map(|_| EngineReply::Empty),
+            EngineOp::AbortExperts => self
+                .ask(|id| wire::engine_command::Kind::AbortExperts(wire::AbortExperts { id }))
+                .await
+                .map(|_| EngineReply::Empty),
+            EngineOp::CommitExperts(order) => self.commit_experts(order).await,
+            EngineOp::LoadAdapter { slot, path } => self.load_adapter(slot, path).await,
+            EngineOp::UnloadAdapter { slot } => self.unload_adapter(slot).await,
+            EngineOp::Tune(tuning) => self.tune(&tuning).await,
+            EngineOp::MeasureRoom { recapture, graphs } => {
+                self.measure_room(recapture, graphs.as_ref()).await
+            }
+            EngineOp::ReadSpans { since } => self.read_spans(since).await,
+            EngineOp::ResizeCache(change) => self.resize_cache(change).await,
+            EngineOp::ReserveStorage(room) => self.reserve_storage(room).await,
+            EngineOp::LowerFractions { deployment, groups } => {
+                self.lower_fractions(deployment, groups).await
+            }
+        }
+    }
+
+    async fn prepare_experts(
         &self,
         order: std::collections::HashMap<String, wire::ExpertOrder>,
-    ) -> Result<Vec<wire::ExpertAllocation>, String> {
+    ) -> Result<EngineReply, String> {
         match self
             .ask(|id| {
                 wire::engine_command::Kind::PrepareExperts(wire::PrepareExperts { id, order })
             })
             .await?
         {
-            Some(wire::operated::Reports::ExpertAllocations(allocations)) => Ok(allocations.ranks),
+            Some(wire::operated::Reports::ExpertAllocations(allocations)) => {
+                Ok(EngineReply::ExpertAllocations(allocations.ranks))
+            }
             other => Err(unexpected("prepare_experts", other)),
         }
     }
 
-    /// Runs the prepared expert copies beside the batches, and responds once every rank's
-    /// completed.
-    ///
-    /// # Errors
-    ///
-    /// Fails when no redistribution is prepared, with the reason a rank's copies failed, or
-    /// when the engine ends first.
-    pub async fn start_experts(&self) -> Result<(), String> {
-        self.ask(|id| wire::engine_command::Kind::StartExperts(wire::StartExperts { id }))
-            .await
-            .map(drop)
-    }
-
-    /// Abandons the prepared or copying expert redistribution; the serving order stays.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the engine ends first.
-    pub async fn abort_experts(&self) -> Result<(), String> {
-        self.ask(|id| wire::engine_command::Kind::AbortExperts(wire::AbortExperts { id }))
-            .await
-            .map(drop)
-    }
-
-    /// Loads the LoRA adapter at `path` into `slot` of every rank, and returns each rank's report.
-    ///
-    /// # Errors
-    ///
-    /// Fails with the reason a rank could not load it, or when the engine ends first.
-    pub async fn load_adapter(
-        &self,
-        slot: u32,
-        path: &str,
-    ) -> Result<Vec<wire::AdapterReport>, String> {
-        let path = path.to_owned();
+    async fn load_adapter(&self, slot: u32, path: String) -> Result<EngineReply, String> {
         match self
             .ask(|id| wire::engine_command::Kind::LoadAdapter(wire::LoadAdapter { id, slot, path }))
             .await?
         {
-            Some(wire::operated::Reports::AdapterReports(reports)) => Ok(reports.ranks),
+            Some(wire::operated::Reports::AdapterReports(reports)) => {
+                Ok(EngineReply::AdapterReports(reports.ranks))
+            }
             other => Err(unexpected("load_adapter", other)),
         }
     }
 
-    /// Releases `slot`'s adapter on every rank, and returns each rank's report.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the engine ends first.
-    pub async fn unload_adapter(&self, slot: u32) -> Result<Vec<wire::AdapterReport>, String> {
+    async fn unload_adapter(&self, slot: u32) -> Result<EngineReply, String> {
         match self
             .ask(|id| wire::engine_command::Kind::UnloadAdapter(wire::UnloadAdapter { id, slot }))
             .await?
         {
-            Some(wire::operated::Reports::AdapterReports(reports)) => Ok(reports.ranks),
+            Some(wire::operated::Reports::AdapterReports(reports)) => {
+                Ok(EngineReply::AdapterReports(reports.ranks))
+            }
             other => Err(unexpected("unload_adapter", other)),
         }
     }
 
-    /// Replaces the step values every scheduler of the engine reads from its next step on
-    /// (`proto::config::Tuning`).
-    ///
-    /// # Errors
-    ///
-    /// Fails with the reason the engine refused them, or when the engine ends first.
-    pub async fn tune(&self, tuning: &proto::config::Tuning) -> Result<(), String> {
+    async fn tune(&self, tuning: &proto::config::Tuning) -> Result<EngineReply, String> {
         match self
             .ask(|id| wire::engine_command::Kind::Tune(tuning.command(id)))
             .await?
         {
-            None => Ok(()),
+            None => Ok(EngineReply::Empty),
             other => Err(unexpected("tune", other)),
         }
     }
 
-    /// What a generation update would take on every rank's device beside the serving graphs,
-    /// each rank's device's extra bytes, room and the KV units its cache would give up; measured
-    /// without installing anything, empty when it captures no bucket again: `recapture` is a
-    /// generation that places the probes elsewhere, and `graphs` the generation's graph options
-    /// where they differ from the serving ones, whose shapes the engine measures.
-    ///
-    /// # Errors
-    ///
-    /// Fails with the reason the engine could not measure it, or when the engine ends first.
-    pub async fn measure_room(
+    async fn measure_room(
         &self,
         recapture: bool,
         graphs: Option<&proto::config::GraphOptions>,
-    ) -> Result<Vec<wire::DeviceRoom>, String> {
+    ) -> Result<EngineReply, String> {
         let graphs = graphs.map(wire::GraphOptions::from);
         match self
             .ask(move |id| {
@@ -860,22 +952,12 @@ impl EngineClient {
             })
             .await?
         {
-            Some(wire::operated::Reports::Rooms(rooms)) => Ok(rooms.devices),
+            Some(wire::operated::Reports::Rooms(rooms)) => Ok(EngineReply::Rooms(rooms.devices)),
             other => Err(unexpected("measure_room", other)),
         }
     }
 
-    /// The spans every process of the engine keeps in its rings that ended at or after `since`
-    /// (nanoseconds since the Unix epoch), each as its process named it, with the epoch the
-    /// engine executes, which qualifies their batch ids. The engine responds to each `ReadSpans` with
-    /// one page of them (`service::span::page`), which fits a message, and the read asks for
-    /// pages until the last.
-    ///
-    /// # Errors
-    ///
-    /// Fails with the reason the engine could not read them, a page that does not decode, or
-    /// when the engine ends first.
-    pub async fn read_spans(&self, since: u64) -> Result<(u64, Vec<service::span::Span>), String> {
+    async fn read_spans(&self, since: u64) -> Result<EngineReply, String> {
         let mut read = Vec::new();
         let mut start = since;
         loop {
@@ -895,38 +977,32 @@ impl EngineClient {
             read.extend(spans);
             match page.next {
                 Some(next) => start = next,
-                None => return Ok((page.epoch, read)),
+                None => {
+                    return Ok(EngineReply::Spans {
+                        epoch: page.epoch,
+                        spans: read,
+                    });
+                }
             }
         }
     }
 
-    /// Commit completed expert copies and record the order in worker launches; returns each
-    /// rank's report.
-    ///
-    /// # Errors
-    ///
-    /// Fails with the reason a rank could not commit, or when the engine ends first.
-    pub async fn commit_experts(
+    async fn commit_experts(
         &self,
         order: std::collections::HashMap<String, wire::ExpertOrder>,
-    ) -> Result<Vec<wire::WeightReport>, String> {
+    ) -> Result<EngineReply, String> {
         match self
             .ask(|id| wire::engine_command::Kind::CommitExperts(wire::CommitExperts { id, order }))
             .await?
         {
-            Some(wire::operated::Reports::WeightReports(reports)) => Ok(reports.ranks),
+            Some(wire::operated::Reports::WeightReports(reports)) => {
+                Ok(EngineReply::WeightReports(reports.ranks))
+            }
             other => Err(unexpected("commit_experts", other)),
         }
     }
 
-    /// Gives back or restores the device storage of the engine's KV cache
-    /// (`wire::CacheChange`).
-    ///
-    /// # Errors
-    ///
-    /// Fails with the reason a scheduler could not make the change, or when
-    /// the engine ends first.
-    pub async fn resize_cache(&self, change: wire::CacheChange) -> Result<(), String> {
+    async fn resize_cache(&self, change: wire::CacheChange) -> Result<EngineReply, String> {
         self.ask(|id| {
             wire::engine_command::Kind::ResizeCache(wire::ResizeCache {
                 id,
@@ -935,20 +1011,10 @@ impl EngineClient {
             })
         })
         .await
-        .map(drop)
+        .map(|_| EngineReply::Empty)
     }
 
-    /// Gives back the tail of the engine's KV cache until its devices'
-    /// quotas have `room`, beside everything they reserve; the requests that
-    /// hold the tail run on, and the response comes once they let it go.
-    ///
-    /// # Errors
-    ///
-    /// Fails, changing nothing, when even the segments the cache cannot
-    /// give back leave a device too little room (naming every device's
-    /// bytes), while another change of the cache is in progress, or when
-    /// the engine ends first.
-    pub async fn reserve_storage(&self, room: Room) -> Result<(), String> {
+    async fn reserve_storage(&self, room: Room) -> Result<EngineReply, String> {
         let (room_bytes, device_bytes) = match room {
             Room::Each(bytes) => (bytes, Vec::new()),
             Room::Devices(devices) => (
@@ -972,23 +1038,14 @@ impl EngineClient {
             })
         })
         .await
-        .map(drop)
+        .map(|_| EngineReply::Empty)
     }
 
-    /// Lowers every rank's share of its GPU to `deployment`, the deployment's
-    /// `mem_fraction_static`, and each worker group's own share `groups` states: the cache
-    /// gives back what the lower limits leave no room for, demoting the blocks it evicts to the
-    /// host tier first, and every rank reserves under them.
-    ///
-    /// # Errors
-    ///
-    /// Fails, changing nothing, when even the segments the cache cannot give back leave a
-    /// device above its lower limit, or when the engine ends first.
-    pub async fn lower_fractions(
+    async fn lower_fractions(
         &self,
         deployment: f64,
         groups: std::collections::BTreeMap<String, f64>,
-    ) -> Result<(), String> {
+    ) -> Result<EngineReply, String> {
         self.ask(move |id| {
             wire::engine_command::Kind::ResizeCache(wire::ResizeCache {
                 id,
@@ -999,7 +1056,7 @@ impl EngineClient {
             })
         })
         .await
-        .map(drop)
+        .map(|_| EngineReply::Empty)
     }
 
     /// Commands the engine to revoke every cached prefix page; requests in
@@ -1107,7 +1164,7 @@ fn unexpected(command: &str, reports: Response) -> String {
 fn read_frames(mut reader: Connection, shared: &Shared, stats: &StatsSink) {
     let mut artifact_transfer: Option<MediaReceiver> = None;
     loop {
-        let (message, mut descriptors) = match reader.recv_next_with::<wire::FromEngine>() {
+        let (message, descriptors) = match reader.recv_next_with::<wire::FromEngine>() {
             Ok(received) => received,
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(error) => {
@@ -1115,143 +1172,191 @@ fn read_frames(mut reader: Connection, shared: &Shared, stats: &StatsSink) {
                 break;
             }
         };
-        match message.kind {
-            Some(from_engine::Kind::ArtifactPart(part)) => {
-                let received = (|| -> std::io::Result<()> {
-                    let transfer = match artifact_transfer.as_mut() {
-                        Some(transfer) => transfer,
-                        None => artifact_transfer.insert(MediaReceiver::new(part.size)?),
-                    };
-                    transfer.append(part.size, &part.data)
-                })();
-                if let Err(error) = received {
-                    tracing::error!(%error, "receiving an artifact failed");
-                    break;
-                }
-            }
-            Some(from_engine::Kind::Event(event)) => {
-                // Local artifacts carry a descriptor; remote artifacts
-                // follow the bounded parts written into their host storage.
-                let media = match (&event.kind, artifact_transfer.take()) {
-                    (Some(wire::event::Kind::Artifact(artifact)), Some(transfer)) => {
-                        match transfer.finish(artifact.bytes) {
-                            Ok(media) => {
-                                Some(Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>)
-                            }
-                            Err(error) => {
-                                tracing::error!(%error, "receiving an artifact failed");
-                                break;
-                            }
-                        }
-                    }
-                    (Some(wire::event::Kind::Artifact(artifact)), None) => descriptors
-                        .pop()
-                        .and_then(|descriptor| {
-                            MappedMedia::map(descriptor, artifact.bytes)
-                                .inspect_err(|error| {
-                                    tracing::error!(%error, "an artifact does not map");
-                                })
-                                .ok()
-                        })
-                        .map(|media| Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>),
-                    (_, Some(_)) => {
-                        tracing::error!("artifact parts were not followed by their event");
-                        break;
-                    }
-                    (_, None) => None,
-                };
-                match Event::from_wire(event, media) {
-                    Ok((id, event)) => file(shared, id, event),
-                    Err(error) => tracing::error!(%error, "the engine sent an unreadable event"),
-                }
-            }
-            Some(from_engine::Kind::Accepted(accepted)) => {
-                let mut requests = lock(&shared.requests);
-                if let Some(pending) = requests.get_mut(&RequestId(accepted.request)) {
-                    pending.scheduler = Some(accepted.scheduler);
-                    if let Some(responder) = pending.accepted.take() {
-                        let engine = RequestId(accepted.engine_request);
-                        let _ = responder.send(Some((accepted.scheduler, engine)));
-                    }
-                }
-            }
-            Some(from_engine::Kind::Metrics(metrics)) => {
-                // The engine's allocator, which the deployment exports: each device's budget
-                // and, per pool, the bytes it has mapped now. The message arrives at the
-                // engine's report period while the process serves, so the series follow the
-                // allocator rather than a snapshot taken at launch.
-                //
-                // The message's counters - `steps`, `batches`, `tokens`, `kernel_launches`,
-                // `device_ns`, `schedule_calls`, and each rank's `queue` depth - have no
-                // family: the engine's scheduler and request families are recorded from
-                // `SchedulerStats` and `RequestStats`, which arrive beside this message.
-                stats(Stats::Memory(metrics.memory));
-            }
-            Some(from_engine::Kind::Stats(report)) => match report.snapshot {
-                Some(snapshot) => stats(Stats::Scheduler {
-                    epoch: shared.epoch,
-                    scheduler: report.scheduler,
-                    stats: Box::new(SchedulerStats::from(snapshot)),
-                }),
-                None => tracing::warn!(
-                    scheduler = report.scheduler,
-                    "the engine sent statistics without a snapshot"
-                ),
-            },
-            Some(from_engine::Kind::State(state)) => {
-                // The engine announces its lifecycle; the client keeps what
-                // it last announced. A state the interface does not define is
-                // a protocol error, which ends the connection as a failure.
-                let announced = match wire::EngineState::try_from(state.state) {
-                    Ok(wire::EngineState::Starting) => EngineState::Starting,
-                    Ok(wire::EngineState::Parked) => EngineState::Parked,
-                    Ok(wire::EngineState::Serving) => EngineState::Serving,
-                    Ok(wire::EngineState::Draining) => EngineState::Draining,
-                    Ok(wire::EngineState::Stopped) => EngineState::Stopped,
-                    Ok(wire::EngineState::Failed) => {
-                        tracing::error!(error = %state.error, "the engine failed");
-                        EngineState::Failed(state.error)
-                    }
-                    Ok(wire::EngineState::Unspecified) | Err(_) => {
-                        let reason = format!(
-                            "the engine announced the state {}, which the request interface \
-                             does not define",
-                            state.state
-                        );
-                        tracing::error!(%reason, "the engine broke the request interface");
-                        shared.state.send_replace(EngineState::Failed(reason));
-                        break;
-                    }
-                };
-                shared.state.send_if_modified(|current| {
-                    let changes = *current != announced;
-                    if changes {
-                        *current = announced;
-                    }
-                    changes
-                });
-            }
-            Some(from_engine::Kind::Operated(operated)) => {
-                if let Some(responder) = lock(&shared.responses).remove(&operated.id) {
-                    let _ = responder.send(if operated.error.is_empty() {
-                        Ok(operated.reports)
-                    } else {
-                        Err(operated.error)
-                    });
-                }
-            }
-            None => {}
+        if !handle_frame(
+            message.kind,
+            descriptors,
+            &mut artifact_transfer,
+            shared,
+            stats,
+        ) {
+            break;
         }
     }
+    fail_pending_requests(shared);
+}
+
+/// Processes one frame from the engine; returns `false` when the connection must close.
+fn handle_frame(
+    kind: Option<from_engine::Kind>,
+    descriptors: Vec<std::os::fd::OwnedFd>,
+    artifact_transfer: &mut Option<MediaReceiver>,
+    shared: &Shared,
+    stats: &StatsSink,
+) -> bool {
+    match kind {
+        Some(from_engine::Kind::ArtifactPart(part)) => {
+            append_artifact_part(artifact_transfer, &part)
+        }
+        Some(from_engine::Kind::Event(event)) => {
+            file_event_frame(shared, event, descriptors, artifact_transfer)
+        }
+        Some(from_engine::Kind::Accepted(accepted)) => {
+            file_accepted(shared, accepted);
+            true
+        }
+        Some(from_engine::Kind::Metrics(metrics)) => {
+            stats(Stats::Memory(metrics.memory));
+            true
+        }
+        Some(from_engine::Kind::Stats(report)) => {
+            forward_scheduler_stats(shared, stats, report);
+            true
+        }
+        Some(from_engine::Kind::State(state)) => apply_announced_state(shared, state),
+        Some(from_engine::Kind::Operated(operated)) => {
+            deliver_operated(shared, operated);
+            true
+        }
+        None => true,
+    }
+}
+
+/// Appends one chunk of a remote artifact transfer; returns `false` on I/O failure.
+fn append_artifact_part(
+    artifact_transfer: &mut Option<MediaReceiver>,
+    part: &wire::MediaPart,
+) -> bool {
+    let received = (|| -> std::io::Result<()> {
+        let transfer = match artifact_transfer.as_mut() {
+            Some(transfer) => transfer,
+            None => artifact_transfer.insert(MediaReceiver::new(part.size)?),
+        };
+        transfer.append(part.size, &part.data)
+    })();
+    if let Err(error) = received {
+        tracing::error!(%error, "receiving an artifact failed");
+        return false;
+    }
+    true
+}
+
+/// Resolves any local or remote artifact media attached to `event` and files it.
+fn file_event_frame(
+    shared: &Shared,
+    event: wire::Event,
+    mut descriptors: Vec<std::os::fd::OwnedFd>,
+    artifact_transfer: &mut Option<MediaReceiver>,
+) -> bool {
+    let media = match (&event.kind, artifact_transfer.take()) {
+        (Some(wire::event::Kind::Artifact(artifact)), Some(transfer)) => {
+            match transfer.finish(artifact.bytes) {
+                Ok(media) => Some(Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>),
+                Err(error) => {
+                    tracing::error!(%error, "receiving an artifact failed");
+                    return false;
+                }
+            }
+        }
+        (Some(wire::event::Kind::Artifact(artifact)), None) => descriptors
+            .pop()
+            .and_then(|descriptor| {
+                MappedMedia::map(descriptor, artifact.bytes)
+                    .inspect_err(|error| {
+                        tracing::error!(%error, "an artifact does not map");
+                    })
+                    .ok()
+            })
+            .map(|media| Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>),
+        (_, Some(_)) => {
+            tracing::error!("artifact parts were not followed by their event");
+            return false;
+        }
+        (_, None) => None,
+    };
+    match Event::from_wire(event, media) {
+        Ok((id, event)) => file(shared, id, event),
+        Err(error) => tracing::error!(%error, "the engine sent an unreadable event"),
+    }
+    true
+}
+
+/// Records the engine's acceptance of a submitted request.
+fn file_accepted(shared: &Shared, accepted: wire::Accepted) {
+    let mut requests = lock(&shared.requests);
+    if let Some(pending) = requests.get_mut(&RequestId(accepted.request)) {
+        pending.scheduler = Some(accepted.scheduler);
+        if let Some(responder) = pending.accepted.take() {
+            let engine = RequestId(accepted.engine_request);
+            let _ = responder.send(Some((accepted.scheduler, engine)));
+        }
+    }
+}
+
+/// Forwards a scheduler's interval statistics snapshot to `stats`.
+fn forward_scheduler_stats(shared: &Shared, stats: &StatsSink, report: wire::Stats) {
+    match report.snapshot {
+        Some(snapshot) => stats(Stats::Scheduler {
+            epoch: shared.epoch,
+            scheduler: report.scheduler,
+            stats: Box::new(SchedulerStats::from(snapshot)),
+        }),
+        None => tracing::warn!(
+            scheduler = report.scheduler,
+            "the engine sent statistics without a snapshot"
+        ),
+    }
+}
+
+/// Applies an engine lifecycle announcement; returns `false` on an unknown state value.
+fn apply_announced_state(shared: &Shared, state: wire::State) -> bool {
+    let announced = match wire::EngineState::try_from(state.state) {
+        Ok(wire::EngineState::Starting) => EngineState::Starting,
+        Ok(wire::EngineState::Parked) => EngineState::Parked,
+        Ok(wire::EngineState::Serving) => EngineState::Serving,
+        Ok(wire::EngineState::Draining) => EngineState::Draining,
+        Ok(wire::EngineState::Stopped) => EngineState::Stopped,
+        Ok(wire::EngineState::Failed) => {
+            tracing::error!(error = %state.error, "the engine failed");
+            EngineState::Failed(state.error)
+        }
+        Ok(wire::EngineState::Unspecified) | Err(_) => {
+            let reason = format!(
+                "the engine announced the state {}, which the request interface does not define",
+                state.state
+            );
+            tracing::error!(%reason, "the engine broke the request interface");
+            shared.state.send_replace(EngineState::Failed(reason));
+            return false;
+        }
+    };
+    shared.state.send_if_modified(|current| {
+        let changes = *current != announced;
+        if changes {
+            *current = announced;
+        }
+        changes
+    });
+    true
+}
+
+/// Completes the waiter for a command-response operation.
+fn deliver_operated(shared: &Shared, operated: wire::Operated) {
+    if let Some(responder) = lock(&shared.responses).remove(&operated.id) {
+        let _ = responder.send(if operated.error.is_empty() {
+            Ok(operated.reports)
+        } else {
+            Err(operated.error)
+        });
+    }
+}
+
+/// Marks the engine stopped (unless already failed) and finishes every in-flight request
+/// as migratable after the connection ends.
+fn fail_pending_requests(shared: &Shared) {
     if !matches!(*shared.state.borrow(), EngineState::Failed(_)) {
         shared.state.send_replace(EngineState::Stopped);
     }
-    // A command the lost engine did not respond fails.
     lock(&shared.responses).clear();
-    // Every request still in flight leaves with the lost engine as
-    // migratable: the daemon submits one that resumes from its generated
-    // tokens, or a video request, to the engine that serves next, and fails
-    // any other. No trajectory was stored anywhere new.
     let pending: Vec<(RequestId, Pending)> = lock(&shared.requests).drain().collect();
     shared.drained.notify_waiters();
     for (_, mut request) in pending {

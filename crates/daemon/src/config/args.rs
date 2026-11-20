@@ -136,6 +136,9 @@ mod tests {
     use proto::config::{PrecisionMode, WeightFormat};
 
     use super::*;
+    use crate::config::{
+        engine_config, model, refuse_foreign_options, served_model_name, validate,
+    };
 
     /// `config.toml` text: a model, then `body`.
     fn package(body: &str) -> String {
@@ -145,8 +148,8 @@ mod tests {
     /// Parses and checks `text`, and resolves the engine configuration it states.
     fn lowered(text: &str) -> anyhow::Result<(Config, proto::config::EngineConfig)> {
         let (config, stated) = parse(text)?;
-        config.validate(&stated)?;
-        let engine = config.engine_config()?;
+        validate(&config, &stated)?;
+        let engine = engine_config(&config)?;
         Ok((config, engine))
     }
 
@@ -292,12 +295,12 @@ mod tests {
         ] {
             let description = &crate::test_support::test_model(family).family;
             let (config, stated) = parse(&package(body)).unwrap();
-            config.validate(&stated).unwrap();
-            stated.refuse_foreign_options(description).unwrap();
+            validate(&config, &stated).unwrap();
+            refuse_foreign_options(&stated, description).unwrap();
             let (reread, stated) = parse(&printed(&config).unwrap()).unwrap();
             assert_eq!(reread, config);
-            reread.validate(&stated).unwrap();
-            stated.refuse_foreign_options(description).unwrap();
+            validate(&reread, &stated).unwrap();
+            refuse_foreign_options(&stated, description).unwrap();
         }
     }
 
@@ -310,20 +313,16 @@ mod tests {
         let graph_buckets = "[cuda_graph_config]\nprefill_token_sizes = [512]\n";
         let refusal = |text: String| {
             let (config, stated) = parse(&text).unwrap();
-            format!("{:#}", config.validate(&stated).unwrap_err())
+            format!("{:#}", validate(&config, &stated).unwrap_err())
         };
 
         let (config, stated) = parse(&package(&format!(
             "max_num_batched_tokens = 512\n{graph_buckets}"
         )))
         .unwrap();
-        config
-            .validate(&stated)
-            .expect("a bound at the buckets' ceiling is admitted");
+        validate(&config, &stated).expect("a bound at the buckets' ceiling is admitted");
         let (config, stated) = parse(&package(graph_buckets)).unwrap();
-        config
-            .validate(&stated)
-            .expect("an unstated budget follows the buckets");
+        validate(&config, &stated).expect("an unstated budget follows the buckets");
         assert_eq!(config.cuda_graph_config.tiers().tokens, Some(512));
 
         let message = refusal(package(&format!(
@@ -341,9 +340,7 @@ mod tests {
         // The batch of requests is the same rule against the largest decode graph.
         let decodes = "[cuda_graph_config]\ndecode_batch_sizes = [1, 2, 4, 8]\n";
         let (config, stated) = parse(&package(decodes)).unwrap();
-        config
-            .validate(&stated)
-            .expect("an unstated batch follows the buckets");
+        validate(&config, &stated).expect("an unstated batch follows the buckets");
         assert_eq!(config.cuda_graph_config.tiers().rows, Some(8));
         let message = refusal(package(&format!(
             "{decodes}[scheduler_config]\nmax_batch = 16\n"
@@ -367,11 +364,11 @@ mod tests {
     #[test]
     fn a_package_names_its_model() {
         let (config, stated) = parse("").unwrap();
-        let error = config.validate(&stated).unwrap_err();
+        let error = validate(&config, &stated).unwrap_err();
         assert!(error.to_string().contains("names no model"), "{error}");
         let (config, engine) = lowered("model = \"org/model\"\n").unwrap();
-        assert_eq!(config.model(), "org/model");
-        assert_eq!(config.served_model_name(), "org/model");
+        assert_eq!(model(&config), "org/model");
+        assert_eq!(served_model_name(&config), "org/model");
         assert_eq!(engine.model.model, "org/model");
     }
 
@@ -398,7 +395,7 @@ mod tests {
         assert_eq!(engine.parallel.worker_groups.len(), 1);
         let (reread, stated) = parse(&printed(&config).unwrap()).unwrap();
         assert_eq!(reread, config);
-        reread.validate(&stated).unwrap();
+        validate(&reread, &stated).unwrap();
         for shorthand in [
             "tensor_parallel_size = 2\n",
             "[device_config]\ndevice = \"cpu\"\n",
@@ -429,7 +426,7 @@ mod tests {
         assert_eq!(hosts, ["rank-0", "rank-1"]);
         let (config, _) = parse(&package("worker_groups = []\n")).unwrap();
         assert!(
-            config.engine_config().is_err(),
+            engine_config(&config).is_err(),
             "a layout names at least one group"
         );
     }
@@ -539,11 +536,11 @@ mod tests {
 
         let (_, defaults) = parse(&package("")).unwrap();
         for description in [&chat_family, &video_family] {
-            assert!(defaults.refuse_foreign_options(description).is_ok());
+            assert!(refuse_foreign_options(&defaults, description).is_ok());
         }
         let refused = |body: &str, description| {
             let (_, stated) = parse(&package(body)).unwrap();
-            stated.refuse_foreign_options(description).is_err()
+            refuse_foreign_options(&stated, description).is_err()
         };
         let video = "[video_config]\nmax_seconds = 5\n";
         let chat = "[chat_config]\nreasoning_parser = \"none\"\n";
@@ -568,7 +565,10 @@ mod tests {
     #[test]
     fn a_deployment_states_its_storage_servers_settings() {
         let (plain, _) = parse(&package("")).unwrap();
-        assert_eq!(plain.storage_settings(), storage::Settings::default());
+        assert_eq!(
+            crate::supervision::storage_settings(&plain),
+            storage::Settings::default()
+        );
 
         let (config, _) = parse(&package(
             "hosts = [\"rank-0\", \"rank-1\"]\n\
@@ -576,7 +576,7 @@ mod tests {
              [storage_config]\nhost_reserve_gib = 4\n",
         ))
         .unwrap();
-        let settings = config.storage_settings();
+        let settings = crate::supervision::storage_settings(&config);
         let connector = settings.connector.unwrap();
         assert_eq!(connector.master.to_string(), "10.0.0.1:50051");
         assert_eq!(connector.segment_bytes(), 4 << 30);

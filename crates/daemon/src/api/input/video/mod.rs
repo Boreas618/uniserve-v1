@@ -58,57 +58,55 @@ use proto::config::MediaConfig;
 
 use probe::MediaProber;
 
-impl VideoGenerationRequest {
-    /// The request as a video model reads it.
-    ///
-    /// # Errors
-    ///
-    /// Refuses a size that is not `WxH` of positive pixels, a length stated twice, and a reference
-    /// of an unknown kind.
-    pub fn spec(&self) -> Result<VideoSpec, InputError> {
-        let size = self.size.as_deref().map(parse_size).transpose()?;
-        let length = match (self.seconds, self.num_frames) {
-            (Some(_), Some(_)) => {
-                return Err(InputError::invalid(
-                    "num_frames",
-                    "a request states its length once: seconds or num_frames",
-                ));
-            }
-            (Some(seconds), None) => Some(Length::Seconds(seconds)),
-            (None, Some(frames)) => Some(Length::Frames(frames)),
-            (None, None) => None,
-        };
-        let references = self
-            .input_references
-            .iter()
-            .enumerate()
-            .map(|(index, reference)| {
-                let kind = ReferenceKind::named(&reference.kind).ok_or_else(|| {
-                    InputError::invalid(
-                        format!("input_references[{index}]"),
-                        format!("type {:?} is not image, video or audio", reference.kind),
-                    )
-                })?;
-                Ok(Reference {
-                    kind,
-                    frame_index: reference.frame_index,
-                    start_time_seconds: reference.start_time_seconds,
-                })
+/// `request` as a video model reads it.
+///
+/// # Errors
+///
+/// Refuses a size that is not `WxH` of positive pixels, a length stated twice, and a reference
+/// of an unknown kind.
+pub fn video_spec(request: &VideoGenerationRequest) -> Result<VideoSpec, InputError> {
+    let size = request.size.as_deref().map(parse_size).transpose()?;
+    let length = match (request.seconds, request.num_frames) {
+        (Some(_), Some(_)) => {
+            return Err(InputError::invalid(
+                "num_frames",
+                "a request states its length once: seconds or num_frames",
+            ));
+        }
+        (Some(seconds), None) => Some(Length::Seconds(seconds)),
+        (None, Some(frames)) => Some(Length::Frames(frames)),
+        (None, None) => None,
+    };
+    let references = request
+        .input_references
+        .iter()
+        .enumerate()
+        .map(|(index, reference)| {
+            let kind = ReferenceKind::named(&reference.kind).ok_or_else(|| {
+                InputError::invalid(
+                    format!("input_references[{index}]"),
+                    format!("type {:?} is not image, video or audio", reference.kind),
+                )
+            })?;
+            Ok(Reference {
+                kind,
+                frame_index: reference.frame_index,
+                start_time_seconds: reference.start_time_seconds,
             })
-            .collect::<Result<Vec<_>, InputError>>()?;
-        Ok(VideoSpec {
-            prompt: self.prompt.clone(),
-            negative_prompt: self.negative_prompt.clone(),
-            size,
-            length,
-            fps: self.fps,
-            seed: super::request_seed(self.seed),
-            num_inference_steps: self.num_inference_steps,
-            guidance_scale: self.guidance_scale,
-            references,
-            extra_params: self.extra_params.clone(),
         })
-    }
+        .collect::<Result<Vec<_>, InputError>>()?;
+    Ok(VideoSpec {
+        prompt: request.prompt.clone(),
+        negative_prompt: request.negative_prompt.clone(),
+        size,
+        length,
+        fps: request.fps,
+        seed: super::request_seed(request.seed),
+        num_inference_steps: request.num_inference_steps,
+        guidance_scale: request.guidance_scale,
+        references,
+        extra_params: request.extra_params.clone(),
+    })
 }
 
 /// A `WxH` size.
@@ -166,7 +164,7 @@ impl VideoService {
     ///
     /// Fails when the binding is no video family's or the media connector cannot be built.
     pub fn new(binding: Arc<Binding>, media: &MediaConfig) -> anyhow::Result<Self> {
-        let scheduling::processing::Bound::Video(facts) = binding.facts().clone() else {
+        let Some(facts) = binding.video_facts() else {
             anyhow::bail!("the binding of a video service states no video facts");
         };
         Ok(Self {
@@ -222,7 +220,7 @@ impl VideoService {
     ) -> Result<(DiffusionRequest, ProcessedVideo), ServeError> {
         use service::span::{Stage, enter};
 
-        let spec = request.spec()?;
+        let spec = video_spec(request)?;
         let mut session = self.binding.checkout()?;
         session.check_video(&spec)??;
 
@@ -378,7 +376,7 @@ mod tests {
     use image::ImageEncoder as _;
     use serde_json::Value;
 
-    use super::{ServeError, VideoGenerationRequest};
+    use super::{ServeError, VideoGenerationRequest, video_spec};
     use crate::api::test_support::test_video_service;
 
     fn request(body: Value) -> VideoGenerationRequest {
@@ -409,11 +407,10 @@ mod tests {
     /// a video or an audio file.
     #[test]
     fn a_request_reads_as_its_spec() {
-        let spec = request(serde_json::json!({
+        let spec = video_spec(&request(serde_json::json!({
             "model": "m", "prompt": "a fox", "size": "1344x768", "seconds": 5,
             "input_references": [{"type": "image", "url": "data:,", "frame_index": -1}],
-        }))
-        .spec()
+        })))
         .unwrap();
         assert_eq!(
             (spec.size.unwrap().width, spec.size.unwrap().height),
@@ -425,7 +422,7 @@ mod tests {
         );
         assert_eq!(spec.references[0].frame_index, Some(-1));
 
-        let refused = |body: Value| match request(body).spec() {
+        let refused = |body: Value| match video_spec(&request(body)) {
             Err(scheduling::processing::video::InputError::Invalid { param, .. }) => param,
             other => panic!("not refused: {other:?}"),
         };

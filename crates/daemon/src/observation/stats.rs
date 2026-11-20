@@ -15,11 +15,88 @@
 //! and the retention check of `Limits::new` keeps the retired summary
 //! before it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
+use std::time::Duration;
 
-use super::{Error, Labels, Retention};
+use arrow::error::ArrowError;
+use datafusion::error::DataFusionError;
 use proto::histogram::Histogram;
+
+/// The labels of a row, by key: its place in the deployment (replica,
+/// scheduler, group, rank, device, stream, module, operator, kernel), its
+/// phase and bucket.
+pub type Labels = BTreeMap<String, String>;
+
+/// The width of a tier's buckets and how long they are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tier {
+    pub width: Duration,
+    pub keep: Duration,
+}
+
+/// How long the store keeps its rows.
+///
+/// The coarse width is a multiple of the fine width, and the coarse tier
+/// is kept at least one coarse bucket longer than the fine tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retention {
+    pub fine: Tier,
+    pub coarse: Tier,
+    /// How long events are kept.
+    pub events: Duration,
+    /// The most events kept.
+    pub capacity: usize,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            fine: Tier {
+                width: Duration::from_secs(1),
+                keep: Duration::from_secs(3600),
+            },
+            coarse: Tier {
+                width: Duration::from_secs(60),
+                keep: Duration::from_secs(7 * 24 * 3600),
+            },
+            events: Duration::from_secs(3600),
+            capacity: 1 << 20,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("metric name {0:?} is not letters, digits and underscores, starting with no digit")]
+    Name(String),
+    #[error("metric {name} is a {existing}, not a {requested}")]
+    Instrument {
+        name: String,
+        existing: Instrument,
+        requested: Instrument,
+    },
+    #[error("value {value} of metric {name} is not finite, or a negative counter increment")]
+    Value { name: String, value: f64 },
+    #[error("retention: {0}")]
+    Retention(&'static str),
+    #[error(transparent)]
+    Query(Box<DataFusionError>),
+    #[error(transparent)]
+    Encode(Box<ArrowError>),
+}
+
+impl From<DataFusionError> for Error {
+    fn from(error: DataFusionError) -> Self {
+        Self::Query(Box::new(error))
+    }
+}
+
+impl From<ArrowError> for Error {
+    fn from(error: ArrowError) -> Self {
+        Self::Encode(Box::new(error))
+    }
+}
 
 /// How a metric's writes combine within a time bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +269,44 @@ impl Data {
         self.fine.is_empty() && self.coarse.is_empty() && self.retired.is_none()
     }
 
+    /// Drops the retired summary and returns whether any buckets remain.
+    fn forget_retired(&mut self) -> bool {
+        self.retired = None;
+        !self.is_empty()
+    }
+
+    /// Appends every fine bucket lying within `[from, to)` as owned export points.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "series identity and export window"
+    )]
+    fn push_fine_points(
+        &self,
+        name: &str,
+        labels: &Labels,
+        revision: u64,
+        instrument: Instrument,
+        from: i64,
+        to: i64,
+        width: i64,
+        points: &mut Vec<Point>,
+    ) {
+        for bucket in self
+            .fine
+            .iter()
+            .filter(|bucket| bucket.start >= from && bucket.start + width <= to)
+        {
+            points.push(Point {
+                name: name.to_owned(),
+                labels: labels.clone(),
+                revision,
+                instrument,
+                start: bucket.start,
+                value: bucket.value.clone(),
+            });
+        }
+    }
+
     /// The series' rows in time order, without overlap.
     fn rows(&self, now: i64, limits: &Limits) -> impl Iterator<Item = &Bucket> {
         let boundary = limits.boundary(now);
@@ -349,11 +464,10 @@ impl Table {
     pub(crate) fn forget(&mut self, revision: u64) {
         self.metrics.retain(|_, metric| {
             metric.series.retain(|_, revisions| {
-                if let Some(data) = revisions.get_mut(&revision) {
-                    data.retired = None;
-                    if data.is_empty() {
-                        revisions.remove(&revision);
-                    }
+                if let Some(data) = revisions.get_mut(&revision)
+                    && !data.forget_retired()
+                {
+                    revisions.remove(&revision);
                 }
                 !revisions.is_empty()
             });
@@ -369,20 +483,16 @@ impl Table {
         for (name, metric) in &self.metrics {
             for (labels, revisions) in &metric.series {
                 for (&revision, data) in revisions {
-                    let window = data
-                        .fine
-                        .iter()
-                        .filter(|bucket| bucket.start >= from && bucket.start + width <= to);
-                    for bucket in window {
-                        points.push(Point {
-                            name: name.clone(),
-                            labels: labels.clone(),
-                            revision,
-                            instrument: metric.instrument,
-                            start: bucket.start,
-                            value: bucket.value.clone(),
-                        });
-                    }
+                    data.push_fine_points(
+                        name,
+                        labels,
+                        revision,
+                        metric.instrument,
+                        from,
+                        to,
+                        width,
+                        &mut points,
+                    );
                 }
             }
         }

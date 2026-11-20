@@ -586,75 +586,78 @@ pub struct ChatCompletionRequest {
     pub prompt_cache_key: Option<String>,
 }
 
-impl ChatCompletionRequest {
-    /// The content parts of every message but the assistant's, in message
-    /// order and then part order.
-    fn input_parts(&self) -> impl Iterator<Item = &ContentPart> {
-        self.messages
-            .iter()
-            .filter_map(|message| match message {
-                ChatMessage::System { content, .. }
-                | ChatMessage::Developer { content, .. }
-                | ChatMessage::User { content, .. }
-                | ChatMessage::Tool { content, .. } => Some(content),
-                ChatMessage::Assistant { .. } => None,
-            })
-            .filter_map(|content| match content {
-                MessageContent::Parts(parts) => Some(parts),
-                MessageContent::Text(_) => None,
-            })
-            .flatten()
-    }
+/// The content parts of every message but the assistant's, in message
+/// order and then part order.
+fn input_parts(request: &ChatCompletionRequest) -> impl Iterator<Item = &ContentPart> {
+    request
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            ChatMessage::System { content, .. }
+            | ChatMessage::Developer { content, .. }
+            | ChatMessage::User { content, .. }
+            | ChatMessage::Tool { content, .. } => Some(content),
+            ChatMessage::Assistant { .. } => None,
+        })
+        .filter_map(|content| match content {
+            MessageContent::Parts(parts) => Some(parts),
+            MessageContent::Text(_) => None,
+        })
+        .flatten()
+}
 
-    /// The URL of every input image, in prompt order: the `image_url` parts
-    /// of system, developer, user, and tool-response messages, in message
-    /// order and then part order. Assistant content carries no input images.
-    /// Lowering pairs the fetched images with their parts in this order.
-    pub fn image_urls(&self) -> Vec<String> {
-        self.input_parts()
-            .filter_map(|part| match part {
-                ContentPart::ImageUrl { image_url, .. } => Some(image_url.url.clone()),
-                ContentPart::Text { .. } => None,
-            })
-            .collect()
-    }
+/// The URL of every input image, in prompt order: the `image_url` parts
+/// of system, developer, user, and tool-response messages, in message
+/// order and then part order. Assistant content carries no input images.
+/// Lowering pairs the fetched images with their parts in this order.
+pub fn image_urls(request: &ChatCompletionRequest) -> Vec<String> {
+    input_parts(request)
+        .filter_map(|part| match part {
+            ContentPart::ImageUrl { image_url, .. } => Some(image_url.url.clone()),
+            ContentPart::Text { .. } => None,
+        })
+        .collect()
+}
 
-    /// Whether the conversation uses tools: tool definitions, prior
-    /// assistant tool calls or tool responses, all of which need a model
-    /// whose tool calls are parsed.
-    pub fn uses_tools(&self) -> bool {
-        self.tools.as_ref().is_some_and(|tools| !tools.is_empty())
-            || self.messages.iter().any(|message| match message {
-                ChatMessage::Developer { tools, .. } => {
-                    tools.as_ref().is_some_and(|tools| !tools.is_empty())
-                }
-                ChatMessage::Assistant { tool_calls, .. } => {
-                    tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
-                }
-                ChatMessage::Tool { .. } => true,
-                ChatMessage::System { .. } | ChatMessage::User { .. } => false,
-            })
-    }
+/// Whether the conversation uses tools: tool definitions, prior
+/// assistant tool calls or tool responses, all of which need a model
+/// whose tool calls are parsed.
+pub fn uses_tools(request: &ChatCompletionRequest) -> bool {
+    request
+        .tools
+        .as_ref()
+        .is_some_and(|tools| !tools.is_empty())
+        || request.messages.iter().any(|message| match message {
+            ChatMessage::Developer { tools, .. } => {
+                tools.as_ref().is_some_and(|tools| !tools.is_empty())
+            }
+            ChatMessage::Assistant { tool_calls, .. } => {
+                tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+            }
+            ChatMessage::Tool { .. } => true,
+            ChatMessage::System { .. } | ChatMessage::User { .. } => false,
+        })
+}
 
-    /// The most tokens the request generates, when it states a limit:
-    /// `max_completion_tokens`, or `max_tokens`, OpenAI's deprecated name of it.
-    /// [`validate_chat_request`] refuses a request that states both.
-    pub fn max_output_tokens(&self) -> Option<u32> {
-        self.max_completion_tokens.or(self.max_tokens)
-    }
+/// The most tokens the request generates, when it states a limit:
+/// `max_completion_tokens`, or `max_tokens`, OpenAI's deprecated name of it.
+/// [`validate_chat_cross_parameters`] refuses a request that states both.
+pub fn max_output_tokens(request: &ChatCompletionRequest) -> Option<u32> {
+    request.max_completion_tokens.or(request.max_tokens)
+}
 
-    /// The tools the model may call: the request's tools unless
-    /// `tool_choice` is `none`, an absent choice letting the model decide as
-    /// OpenAI's default does; `None` when there are none.
-    ///
-    /// The chat template is given exactly these tools, and tool calls are
-    /// parsed from the output exactly when there are some.
-    pub fn callable_tools(&self) -> Option<&[Tool]> {
-        let allowed = !matches!(self.tool_choice, Some(ChatToolChoice::None));
-        self.tools
-            .as_deref()
-            .filter(|tools| allowed && !tools.is_empty())
-    }
+/// The tools the model may call: the request's tools unless
+/// `tool_choice` is `none`, an absent choice letting the model decide as
+/// OpenAI's default does; `None` when there are none.
+///
+/// The chat template is given exactly these tools, and tool calls are
+/// parsed from the output exactly when there are some.
+pub fn callable_tools(request: &ChatCompletionRequest) -> Option<&[Tool]> {
+    let allowed = !matches!(request.tool_choice, Some(ChatToolChoice::None));
+    request
+        .tools
+        .as_deref()
+        .filter(|tools| allowed && !tools.is_empty())
 }
 
 /// Why a chat completion's choice ended, as its `finish_reason` states it.
@@ -904,7 +907,7 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    if let (Some(minimum), Some(maximum)) = (request.min_tokens, request.max_output_tokens())
+    if let (Some(minimum), Some(maximum)) = (request.min_tokens, max_output_tokens(request))
         && minimum > maximum
     {
         return Err(validator::ValidationError::new(
@@ -995,9 +998,9 @@ mod tests {
             serde_json::from_value::<ChatCompletionRequest>(value).unwrap()
         };
 
-        assert_eq!(request(serde_json::json!({})).max_output_tokens(), None);
+        assert_eq!(max_output_tokens(&request(serde_json::json!({}))), None);
         let deprecated = request(serde_json::json!({"max_tokens": 7}));
-        assert_eq!(deprecated.max_output_tokens(), Some(7));
+        assert_eq!(max_output_tokens(&deprecated), Some(7));
         assert!(deprecated.validate().is_ok());
 
         let both = request(serde_json::json!({"max_tokens": 7, "max_completion_tokens": 9}));

@@ -13,7 +13,7 @@ use axum::Router;
 use axum::http::StatusCode;
 use tokio_util::sync::CancellationToken;
 
-use crate::leader::UpdateError;
+use crate::updates::UpdateError;
 
 /// The file mode of the admin socket: its owner alone.
 const ADMIN_MODE: u32 = 0o600;

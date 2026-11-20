@@ -62,6 +62,7 @@ use crate::api::events::Events as _;
 use crate::config::{DynamoConfig, Workers};
 use crate::controllers::Controllers;
 use crate::leader::Leader;
+use crate::observation::record::Recorder;
 
 /// How long a prefill half waits for its decode half's request to compute the prompt.
 const PREFILL_WAIT: Duration = Duration::from_secs(120);
@@ -75,11 +76,12 @@ pub(crate) struct Sidecar {
 impl Sidecar {
     /// Starts the sidecar of the deployment `leader` serves, which `settings` configure; `None`
     /// when they name no etcd. `controllers` reads the current revision and submits the planner's
-    /// decisions.
+    /// decisions; `recorder` provides the deployment's observation store for load metrics.
     pub(crate) fn start(
         settings: &DynamoConfig,
         leader: Arc<Leader>,
         controllers: Arc<Controllers>,
+        recorder: Recorder,
     ) -> Option<Self> {
         let endpoint = settings.etcd.as_deref()?;
         let core = Arc::new(Core {
@@ -87,6 +89,7 @@ impl Sidecar {
             etcd: etcd::Etcd::new(endpoint),
             leader,
             controllers,
+            recorder,
             address: Mutex::new(String::new()),
             workers: Mutex::new(HashMap::new()),
             rooms: Mutex::new(HashMap::new()),
@@ -138,6 +141,7 @@ struct Core {
     etcd: etcd::Etcd,
     leader: Arc<Leader>,
     controllers: Arc<Controllers>,
+    recorder: Recorder,
     /// The request plane's address, `host:port`.
     address: Mutex<String>,
     /// The registered workers, by their endpoint's path.
@@ -228,7 +232,7 @@ impl Core {
             .leader
             .schedulers()
             .iter()
-            .map(|(replica, scheduler)| crate::leader::replica_id(replica.ordinal, *scheduler))
+            .map(|(replica, scheduler)| crate::leader::replica_id(replica.ordinal(), *scheduler))
             .collect();
         if numbers.is_empty() {
             return Vec::new();
@@ -302,7 +306,7 @@ impl Core {
             .iter()
             .filter_map(|number| {
                 schedulers.iter().find(|(replica, scheduler)| {
-                    crate::leader::replica_id(replica.ordinal, *scheduler) == *number
+                    crate::leader::replica_id(replica.ordinal(), *scheduler) == *number
                 })
             })
             .collect();
@@ -345,10 +349,8 @@ impl Core {
         }
 
         // The card, then the instance, which makes the worker reachable last.
-        let client = first.hold.client();
-        let total_blocks = client
-            .as_ref()
-            .and_then(|client| client.info().segments.iter().map(|group| group.units).max())
+        let total_blocks = first
+            .max_segment_units()
             .map(|units| u64::from(units.saturating_sub(1)) * served.len() as u64);
         let bootstrap_port = address
             .rsplit_once(':')
@@ -455,21 +457,13 @@ impl Core {
         let totals: HashMap<u32, u64> = schedulers
             .iter()
             .filter_map(|(replica, scheduler)| {
-                let units = replica
-                    .hold
-                    .client()?
-                    .info()
-                    .segments
-                    .iter()
-                    .map(|group| group.units)
-                    .max()?;
-                let number = crate::leader::replica_id(replica.ordinal, *scheduler);
+                let units = replica.max_segment_units()?;
+                let number = crate::leader::replica_id(replica.ordinal(), *scheduler);
                 Some((number, u64::from(units.saturating_sub(1))))
             })
             .collect();
         let rows = self
-            .leader
-            .recorder()
+            .recorder
             .store()
             .query(
                 "SELECT labels['replica'] AS replica, labels['scheduler'] AS scheduler, value \
@@ -533,7 +527,7 @@ impl Core {
             .leader
             .schedulers()
             .iter()
-            .map(|(replica, scheduler)| crate::leader::replica_id(replica.ordinal, *scheduler))
+            .map(|(replica, scheduler)| crate::leader::replica_id(replica.ordinal(), *scheduler))
             .collect();
         let current = self.current_roles(&numbers);
         let prefill = values.get(wire::PREFILL_WORKERS).copied().unwrap_or(-1);
@@ -606,7 +600,7 @@ impl Core {
             }
         };
 
-        let room = request.room();
+        let room = wire::room(&request);
         let generation = generation_of(&request);
         let submitted = match route {
             Some((prefill, decode)) => {
@@ -685,9 +679,8 @@ impl Core {
     ) {
         let address = service::lock(&self.address).clone();
         let (host, port) = address.rsplit_once(':').unwrap_or((&address, "0"));
-        let room = request
-            .room()
-            .unwrap_or_else(|| events::publisher_id() & (i64::MAX as u64));
+        let room =
+            wire::room(request).unwrap_or_else(|| events::publisher_id() & (i64::MAX as u64));
         let bootstrap = json!({
             "bootstrap_host": host,
             "bootstrap_port": port.parse::<u16>().unwrap_or_default(),
@@ -760,7 +753,7 @@ fn source_of(
 ) -> Option<events::Source> {
     let engine = replica.engine_config()?;
     let events = &engine.kv_events;
-    let number = crate::leader::replica_id(replica.ordinal, scheduler);
+    let number = crate::leader::replica_id(replica.ordinal(), scheduler);
     let endpoint = proto::config::KvEventsConfig::offset(events.endpoint.as_deref()?, number)?;
     let endpoint = endpoint.replacen("0.0.0.0", &engine.parallel.engine_host, 1);
     Some(events::Source {

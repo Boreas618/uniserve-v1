@@ -9,18 +9,20 @@
 //! (`uniserve stats`) sends a [`Submit::Stats`] line and reads one [`Report::Series`].
 //!
 //! The change is on trial while the command lives: the daemon rolls it back when the
-//! connection ends before the change converged (`super::node::Submission`), and the command's
-//! normal end follows the commit. The messages are JSON, one per line.
+//! connection ends before the change converged, and the command's normal end follows the commit.
+//! The messages are JSON, one per line.
 //!
-//! A change that takes the daemon's exec (`crate::exec`) keeps the socket and the command's
-//! connection open across it: the next image goes on reporting the change on the same
-//! connection ([`Connection`]), and the command never notices the exec but by its phases.
+//! A change that takes the daemon's exec keeps the socket and the command's connection open
+//! across it: the next image goes on reporting the change on the same connection
+//! ([`Connection`]), and the command never notices the exec but by its phases.
 
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
@@ -67,7 +69,7 @@ pub enum Report {
     /// side by side.
     Comparison { lines: Vec<String> },
     /// The time series a [`Submit::Stats`] asked for, one line each
-    /// (`crate::probes::series`).
+    /// (`crate::observation::probes::series`).
     Series { lines: Vec<String> },
     /// How the change ended: its revision's record, or why it was refused before a revision
     /// was written.
@@ -77,6 +79,37 @@ pub enum Report {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<String>,
     },
+}
+
+/// What the command listener asks of the node serving the deployment.
+pub(crate) trait CommandService: Send + Sync + 'static {
+    /// Submits the package at `address` from executable `image`, held on trial until `held` is
+    /// cancelled, carrying `connection` across an exec if one occurs.
+    fn submit(
+        &self,
+        address: String,
+        image: PathBuf,
+        held: CancellationToken,
+        connection: Option<OwnedFd>,
+    ) -> BoxFuture<'_, Result<Record, String>>;
+
+    /// Watches update phase transitions while the deployment serves.
+    fn phases(&self) -> Option<tokio::sync::watch::Receiver<Option<(u64, proto::admin::Phase)>>>;
+
+    /// Returns the root package of the revision currently serving.
+    fn serving_package(&self) -> Option<proto::config::Package>;
+
+    /// Reloads the daemon's probes from `package`'s module.
+    fn load_probes(&self, package: Option<&proto::config::Package>);
+
+    /// Formats one summary line of probe metrics over the last `span`.
+    fn probe_line(&self, span: Duration) -> Option<String>;
+
+    /// Formats before/after probe metric comparisons around `switched` (UNIX ns) over `span`.
+    fn probe_comparison(&self, switched: i64, span: Duration) -> Vec<String>;
+
+    /// Formats time-series lines for `names` over `last` sampled every `every`.
+    fn series(&self, names: &[String], last: Duration, every: Duration) -> Vec<String>;
 }
 
 /// The socket of the daemon that serves `deployment` on this node.
@@ -151,11 +184,11 @@ impl Listener {
     }
 }
 
-/// Serves the leader's socket until `shutdown`: each connection submits a package to `node` or
-/// waits for the end of a revision.
+/// Serves the leader's socket until `shutdown`: each connection submits a package to `service` or
+/// reads time series.
 pub(crate) fn serve(
     listener: Listener,
-    node: Arc<super::node::Node>,
+    service: Arc<dyn CommandService>,
     shutdown: &CancellationToken,
 ) {
     info!(socket = %listener.path.display(), "accepting the deployment's next packages");
@@ -168,7 +201,7 @@ pub(crate) fn serve(
             };
             match stream {
                 Ok(stream) => {
-                    tokio::spawn(respond(stream, Arc::clone(&node)));
+                    tokio::spawn(respond(stream, Arc::clone(&service)));
                 }
                 Err(error) => {
                     warn!(%error, "accepting on the command's socket failed");
@@ -214,7 +247,7 @@ async fn write<W: tokio::io::AsyncWrite + Unpin>(
 }
 
 /// Responds one connection.
-async fn respond(stream: UnixStream, node: Arc<super::node::Node>) {
+async fn respond(stream: UnixStream, service: Arc<dyn CommandService>) {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
@@ -223,7 +256,6 @@ async fn respond(stream: UnixStream, node: Arc<super::node::Node>) {
         Ok(_) => serde_json::from_str::<Submit>(&line).map_err(|error| error.to_string()),
         Err(error) => Err(error.to_string()),
     };
-    // A descriptor of the connection, which an exec the change takes hands to the next image.
     let connection = writer.as_ref().as_fd().try_clone_to_owned().ok();
     let ended = match submit {
         Err(error) => Report::Ended {
@@ -236,13 +268,13 @@ async fn respond(stream: UnixStream, node: Arc<super::node::Node>) {
             every_s,
         }) => {
             let seconds = |value: f64| {
-                std::time::Duration::try_from_secs_f64(value)
+                Duration::try_from_secs_f64(value)
                     .ok()
                     .filter(|span| !span.is_zero())
             };
             match (seconds(last_s), seconds(every_s)) {
                 (Some(last), Some(every)) => Report::Series {
-                    lines: node.series(&names, last, every),
+                    lines: service.series(&names, last, every),
                 },
                 _ => Report::Ended {
                     record: None,
@@ -254,8 +286,6 @@ async fn respond(stream: UnixStream, node: Arc<super::node::Node>) {
             }
         }
         Ok(Submit::Package { address, image }) => {
-            // The command's end, before the change converged, rolls it back: its connection
-            // reads end of file, or fails.
             let held = CancellationToken::new();
             let watched = held.clone();
             let watcher = tokio::spawn(async move {
@@ -263,19 +293,16 @@ async fn respond(stream: UnixStream, node: Arc<super::node::Node>) {
                 let _ = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut rest).await;
                 watched.cancel();
             });
-            // The daemon's probes of the package the change serves attach at its switch, and
-            // those of the package that serves again at a rollback.
             let target = crate::package::Package::read(&address)
                 .ok()
                 .and_then(|package| package.config.package);
-            let serving = node.serving_package();
-            let submitted = node.submit(address, image, held.clone(), connection);
+            let serving = service.serving_package();
+            let submitted = service.submit(address, image, held.clone(), connection);
             tokio::pin!(submitted);
-            let mut phases = node.phases();
+            let mut phases = service.phases();
             let mut last = None;
-            // When the change switched, from which on the probes' metrics are reported.
             let mut switched: Option<(std::time::Instant, i64)> = None;
-            let mut second = tokio::time::interval(std::time::Duration::from_secs(1));
+            let mut second = tokio::time::interval(Duration::from_secs(1));
             let ended = loop {
                 let changed = async {
                     match phases.as_mut() {
@@ -287,7 +314,7 @@ async fn respond(stream: UnixStream, node: Arc<super::node::Node>) {
                     ended = &mut submitted => break ended,
                     _ = second.tick() => {
                         if switched.is_some()
-                            && let Some(line) = node.probe_line(std::time::Duration::from_secs(1))
+                            && let Some(line) = service.probe_line(Duration::from_secs(1))
                         {
                             let _ = write(&mut writer, &Report::Metrics { line }).await;
                         }
@@ -305,10 +332,10 @@ async fn respond(stream: UnixStream, node: Arc<super::node::Node>) {
                             last = Some(phase);
                             if phase == proto::admin::Phase::Switching && switched.is_none() {
                                 switched = Some((std::time::Instant::now(), now_nanos()));
-                                node.load_probes(target.as_ref());
+                                service.load_probes(target.as_ref());
                             }
                             if phase == proto::admin::Phase::RolledBack {
-                                node.load_probes(serving.as_ref());
+                                service.load_probes(serving.as_ref());
                             }
                             let report = Report::Phase { phase: phase_name(phase) };
                             let _ = write(&mut writer, &report).await;
@@ -317,9 +344,8 @@ async fn respond(stream: UnixStream, node: Arc<super::node::Node>) {
                 }
             };
             watcher.abort();
-            // The comparison reads as long before the switch as the change lived after it.
             if let Some((at, nanos)) = switched {
-                let lines = node.probe_comparison(nanos, at.elapsed() * 2);
+                let lines = service.probe_comparison(nanos, at.elapsed() * 2);
                 if !lines.is_empty() {
                     let _ = write(&mut writer, &Report::Comparison { lines }).await;
                 }
@@ -356,14 +382,10 @@ fn phase_name(phase: proto::admin::Phase) -> String {
         .unwrap_or_else(|| format!("{phase:?}").to_lowercase())
 }
 
-/// A command's connection the process's previous image passed on with the change it follows:
-/// this image reports the change's phases and its end on it, and the command's end before the
-/// change converged rolls the change back, as on the image it submitted the change to.
+/// A command's connection the process's previous image passed on with the change it follows.
 pub(crate) struct Connection {
     writer: Arc<tokio::sync::Mutex<tokio::net::unix::OwnedWriteHalf>>,
-    /// Cancelled once the command's connection reads its end.
     held: CancellationToken,
-    /// The tasks that watch the command's end and report the phases.
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 

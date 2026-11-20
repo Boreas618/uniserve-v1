@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proto::request::wire;
 
-use crate::engine::client::EngineClient;
-use crate::leader::{Replica, UpdateError};
+use crate::engine::client::{EngineClient, EngineOp, EngineReply, Room};
+use crate::updates::UpdateError;
 
 /// The order of every named layer's experts, as the request interface states it.
 fn wire_orders(
@@ -55,12 +55,12 @@ impl TryFrom<wire::ExpertAllocation> for Allocation {
     }
 }
 
-/// Moves `replica`'s routed experts, on the engine `client` serves with, from the order
+/// Moves replica `ordinal`'s routed experts, on the engine `client` serves with, from the order
 /// `current` states to the order `target` states (`moe_config.expert_order`) within the serving
 /// epoch: every layer whose order changes is prepared on the copy stream beside the batches and
 /// committed at one computation boundary, the numerical shapes and the epoch staying. A layer
-/// `target` no longer names returns to the checkpoint's order. The caller holds the replica while
-/// no engine replaces it.
+/// `target` no longer names returns to the checkpoint's order. `before_commit` runs once copies
+/// completed and before ranks start remapping, so recovery records the committed order.
 ///
 /// Copies run alongside inference; only the commit drains computations, remaps their fixed weight
 /// addresses and changes the routing tensors' contents.
@@ -71,10 +71,11 @@ impl TryFrom<wire::ExpertAllocation> for Allocation {
 /// that is not a permutation of the layer's experts), after which the routing is unchanged;
 /// fails when the commit or the cache's growth back fails.
 pub(crate) async fn reorder(
-    replica: &Replica,
+    ordinal: usize,
     client: &EngineClient,
     current: &BTreeMap<String, Vec<u32>>,
     target: &BTreeMap<String, Vec<u32>>,
+    before_commit: impl FnOnce(),
 ) -> Result<(), UpdateError> {
     let mut orders: BTreeMap<String, Vec<u32>> = target
         .iter()
@@ -95,13 +96,13 @@ pub(crate) async fn reorder(
     if let Err(error) = prepare(client, &orders).await {
         // A rank may have prepared before another rejected its order. Abort releases only
         // incoming allocations; live routing is intact.
-        if let Err(cleanup) = client.abort_experts().await {
+        if let Err(cleanup) = client.operate(EngineOp::AbortExperts).await {
             return Err(UpdateError::Failed(anyhow::anyhow!(
                 "{error}; releasing expert preparation failed: {cleanup}"
             )));
         }
         client
-            .resize_cache(wire::CacheChange::Grow)
+            .operate(EngineOp::ResizeCache(wire::CacheChange::Grow))
             .await
             .map_err(|cleanup| {
                 UpdateError::Failed(anyhow::anyhow!(
@@ -113,9 +114,8 @@ pub(crate) async fn reorder(
 
     // Once a rank starts remapping, a relaunch and a standby must load this order: the launch
     // they start from states it before the commit.
-    if let Some(served) = service::lock(&replica.served).as_mut() {
-        served.engine_config.moe.expert_order = target.clone();
-    }
+    before_commit();
+
     // The commit states the whole order every rank routes by from then on: the target's
     // layers, and the checkpoint's order of the layers it no longer names.
     let mut committed = target.clone();
@@ -126,7 +126,7 @@ pub(crate) async fn reorder(
             .map(|(module, order)| (module.clone(), order.clone())),
     );
     client
-        .commit_experts(wire_orders(&committed))
+        .operate(EngineOp::CommitExperts(wire_orders(&committed)))
         .await
         .map_err(|error| {
             UpdateError::Failed(anyhow::anyhow!(
@@ -134,7 +134,7 @@ pub(crate) async fn reorder(
             ))
         })?;
     client
-        .resize_cache(wire::CacheChange::Grow)
+        .operate(EngineOp::ResizeCache(wire::CacheChange::Grow))
         .await
         .map_err(|error| {
             UpdateError::Failed(anyhow::anyhow!(
@@ -142,7 +142,7 @@ pub(crate) async fn reorder(
             ))
         })?;
     tracing::info!(
-        replica = replica.ordinal,
+        replica = ordinal,
         layers = orders.len(),
         "the experts' new order is committed"
     );
@@ -156,9 +156,13 @@ async fn prepare(
     client: &EngineClient,
     orders: &BTreeMap<String, Vec<u32>>,
 ) -> Result<Vec<Allocation>, String> {
-    let allocations = client
-        .prepare_experts(wire_orders(orders))
+    let EngineReply::ExpertAllocations(raw) = client
+        .operate(EngineOp::PrepareExperts(wire_orders(orders)))
         .await?
+    else {
+        return Err("preparing experts returned an unexpected reply".to_owned());
+    };
+    let allocations = raw
         .into_iter()
         .map(Allocation::try_from)
         .collect::<Result<Vec<_>, _>>()?;
@@ -174,9 +178,9 @@ async fn prepare(
         *devices.entry(allocation.gpu).or_default() += allocation.bytes;
     }
     client
-        .reserve_storage(crate::engine::client::Room::Devices(devices))
+        .operate(EngineOp::ReserveStorage(Room::Devices(devices)))
         .await?;
     // The engine responds once every rank's copies completed.
-    client.start_experts().await?;
+    client.operate(EngineOp::StartExperts).await?;
     Ok(allocations)
 }

@@ -1,21 +1,5 @@
 //! A deployment's status as rows of its observation store: what `/admin/query` reads of what the
 //! deployment executes, owns and did.
-//!
-//! Transitions are `log` events, each labelled by its `source` and carrying its human line as the
-//! `message` field:
-//!
-//! - `node`: the node's deployment comes up, serves, comes down, or failed to (fields `state`,
-//!   `deployment`, `error`);
-//! - `engine`: a replica's engine changed its serving state (label `replica`; fields `from`, `to`,
-//!   `reason`);
-//! - `update`: an update entered a phase (label `update`; the fields of its report,
-//!   [`proto::admin::UpdateReport`]).
-//!
-//! What stands at a moment is a gauge the leader samples every [`PERIOD`] ([`watch`]): the
-//! requests the daemon holds and each replica's in flight, each replica's state, epoch, serving
-//! generation and standby, each epoch's state, and each node's GPU quotas, reservations and host
-//! storage as its Storage Server reports them. A gauge's latest bucket holds what stands now; a
-//! series that ends (a reservation released, an epoch retired) is absent from it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -30,15 +14,13 @@ use crate::leader::Leader;
 use crate::observation::record::Recorder;
 use crate::observation::{Fields, Kind, Labels};
 
-/// How often the leader samples its gauges: the store's fine bucket width, so every bucket holds
-/// a reading.
+/// How often the leader samples its gauges: the store's fine bucket width.
 pub(crate) const PERIOD: Duration = Duration::from_secs(1);
 
 /// The label of a `log` event's writer.
 const SOURCE: &str = "source";
 
-/// The fields `value` serializes to, a value that is not a map being no field: a field with no
-/// value (`null`) is absent, so a query reads it as `NULL`.
+/// The fields `value` serializes to, omitting `null` fields.
 fn fields_of(value: &impl Serialize) -> Fields {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::Object(mut fields)) => {
@@ -49,8 +31,7 @@ fn fields_of(value: &impl Serialize) -> Fields {
     }
 }
 
-/// Appends a `log` event of `source` with `labels` and `fields` beside its `message`, under the
-/// revision the deployment serves.
+/// Appends a `log` event of `source` with `labels` and `fields` beside its `message`.
 fn log(
     recorder: &Recorder,
     source: &str,
@@ -85,8 +66,7 @@ impl NodeState {
     }
 }
 
-/// Records that the node's deployment `deployment` entered `state`, and why it failed when
-/// `error` states it.
+/// Records that the node's deployment `deployment` entered `state`.
 pub(crate) fn node(recorder: &Recorder, state: NodeState, deployment: &str, error: Option<&str>) {
     let mut fields = Fields::new();
     fields.insert("state".to_owned(), state.name().into());
@@ -133,12 +113,9 @@ fn update(recorder: &Recorder, report: &UpdateReport) {
     log(recorder, "update", labels, fields_of(report), message);
 }
 
-/// Records the transitions of `leader` and samples its gauges until `stop` is cancelled: every
-/// phase its updates enter, every change of a replica's serving state, and the gauges every
-/// [`PERIOD`].
-pub(crate) fn watch(leader: &Arc<Leader>, stop: &CancellationToken) {
-    let recorder = leader.recorder().clone();
-    if let Some(mut transitions) = leader.updates.transitions() {
+/// Records the transitions of `leader` and samples its gauges into `recorder` until `stop`.
+pub(crate) fn watch(leader: &Arc<Leader>, recorder: Recorder, stop: &CancellationToken) {
+    if let Some(mut transitions) = leader.update_transitions() {
         let recorder = recorder.clone();
         tokio::spawn(async move {
             while let Some(transition) = transitions.recv().await {
@@ -147,7 +124,6 @@ pub(crate) fn watch(leader: &Arc<Leader>, stop: &CancellationToken) {
         });
     }
 
-    // The changes are taken before the states they follow are read, so none is missed.
     let mut changes = leader.status_changes();
     let mut previous = states(leader);
     let weak = Arc::downgrade(leader);
@@ -174,9 +150,6 @@ pub(crate) fn watch(leader: &Arc<Leader>, stop: &CancellationToken) {
         }
     });
 
-    // The gauges are sampled on a thread of their own: a node's storage is read over the engine
-    // control, whose exchanges block, and the sampling's period is the host's clock, not the
-    // runtime's.
     let weak = Arc::downgrade(leader);
     let stopped = stop.clone();
     let sampling = std::thread::Builder::new()
@@ -186,7 +159,7 @@ pub(crate) fn watch(leader: &Arc<Leader>, stop: &CancellationToken) {
                 let Some(leader) = weak.upgrade() else {
                     return;
                 };
-                sample(&leader);
+                sample(&leader, &recorder);
                 drop(leader);
                 std::thread::sleep(PERIOD);
             }
@@ -208,9 +181,8 @@ fn states(leader: &Leader) -> Vec<(ServingState, Option<String>)> {
         .collect()
 }
 
-/// Writes one reading of every gauge of `leader`.
-fn sample(leader: &Leader) {
-    let recorder = leader.recorder();
+/// Writes one reading of every gauge of `leader` into `recorder`.
+fn sample(leader: &Leader, recorder: &Recorder) {
     let revision = recorder.revision();
     let store = recorder.store();
     let set = |name: &str, labels: &Labels, value: f64| {
@@ -245,7 +217,7 @@ fn sample(leader: &Leader) {
             );
         }
     }
-    for epoch in leader.updates.epochs().statuses() {
+    for epoch in leader.epochs().statuses() {
         let labels: Labels = [
             ("epoch".to_owned(), epoch.epoch.to_string()),
             ("state".to_owned(), name_of(&epoch.status)),
@@ -254,14 +226,10 @@ fn sample(leader: &Leader) {
         set("uniserve_epoch_state", &labels, 1.0);
     }
 
-    let Some(control) = leader
-        .replicas()
-        .iter()
-        .find_map(|replica| replica.control.get().cloned())
-    else {
+    let Some(reports) = leader.storage_reports() else {
         return;
     };
-    match control.storage_reports() {
+    match reports {
         Ok(nodes) => {
             for node in &nodes {
                 storage(node, &set);
@@ -280,8 +248,7 @@ fn name_of(value: &impl Serialize) -> String {
     }
 }
 
-/// The gauges of one node's storage: each GPU's total, the deployment's quota limit and every
-/// reservation, and the host storage.
+/// The gauges of one node's storage.
 fn storage(node: &NodeUsage, set: &impl Fn(&str, &Labels, f64)) {
     let host: Labels = [("host".to_owned(), node.host.clone())].into();
     for quota in &node.quotas {
@@ -298,7 +265,6 @@ fn storage(node: &NodeUsage, set: &impl Fn(&str, &Labels, f64)) {
         if let Some(limit) = quota.limit {
             set("uniserve_gpu_quota_bytes", &gpu, limit as f64);
         }
-        // Reservations of one item, scope and epochs add into one series.
         let mut reserved: BTreeMap<Labels, u64> = BTreeMap::new();
         for reservation in &quota.reservations {
             let mut labels = gpu.clone();
@@ -342,14 +308,11 @@ mod tests {
 
     use super::*;
 
-    /// The rows of `sql` over `recorder`'s store, as `/admin/query` responds to them.
     async fn rows(recorder: &Recorder, sql: &str) -> Value {
         let rows = recorder.store().query(sql).await.unwrap().json().unwrap();
         serde_json::from_slice(&rows).unwrap()
     }
 
-    /// A node's deployment's life is its `node` events, the error of one that failed among
-    /// them, each with its line.
     #[tokio::test]
     async fn a_nodes_deployment_is_its_node_events() {
         let recorder = crate::test_support::recorder();
@@ -379,15 +342,12 @@ mod tests {
         );
     }
 
-    /// One sample states what the deployment's replica executes: its serving state, its epoch
-    /// and the requests held and in flight. The test engine has no engine control, so no node's
-    /// storage is read.
     #[tokio::test]
     async fn a_sample_states_each_replicas_state_and_the_requests_held() {
         let leader = Arc::new(crate::test_support::served_engine(
             crate::test_support::CHAT,
         ));
-        sample(&leader);
+        sample(&leader, leader.recorder());
         let gauges = rows(
             leader.recorder(),
             "SELECT name, labels, value FROM stats WHERE name IN \
@@ -405,10 +365,6 @@ mod tests {
         );
     }
 
-    /// A node's storage report becomes one gauge per GPU total, quota and reservation series,
-    /// labelled by the reservation's item, scope and epochs, reservations of one item, scope and
-    /// epochs adding into one series, and one per host storage figure. A worker's process item
-    /// is its own series, by its item and its worker's scope.
     #[test]
     fn a_storage_report_becomes_gauges() {
         use storage::protocol::{HostStorage, Item, Quota, Reservation};
@@ -465,7 +421,6 @@ mod tests {
                 value,
             ));
         });
-        // The series are compared whatever order they are written in.
         let mut written = written.into_inner().unwrap();
         written.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let scope = worker.to_string();

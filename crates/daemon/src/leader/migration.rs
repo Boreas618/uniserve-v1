@@ -78,8 +78,8 @@ use proto::request::{
 };
 
 use crate::api::events::Events;
-use crate::engine::client::{EventStream, StreamCancelCause, SubmitError};
-use crate::engine::hold::{RequestHold, StateSeeds};
+use crate::engine::client::{EventStream, StateSeeds, StreamCancelCause, SubmitError};
+use crate::engine::hold::RequestHold;
 
 /// Where a request goes next: the hold of a replica's engine and the scheduler
 /// of it the route names (`None` lets the engine choose).
@@ -721,6 +721,7 @@ mod tests {
     use crate::api::output::text::{DecodeStream, DecodedTextEvent};
     use crate::api::test_support::configured_tokenizer;
     use crate::engine::client::EngineClient;
+    use crate::engine::hold::HoldTarget;
     use crate::test_support::{Arrival, SERVED_MODEL, letter_fake, scripted_client};
 
     /// A text request of a four-token prompt that generates `max_tokens`
@@ -821,7 +822,7 @@ mod tests {
     async fn a_drained_engines_request_continues_on_the_next_engine() {
         let hold = Arc::new(RequestHold::new());
         let (first, process) = engine();
-        hold.serve(Arc::clone(&first));
+        hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
         let migrator = Migrator::new(Arc::clone(&hold), 0);
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(request(200))), None, None)
@@ -837,7 +838,7 @@ mod tests {
                 None => panic!("the request ended before its engine drained"),
             }
         }
-        hold.serve(client());
+        hold.set_target(HoldTarget::Engine(client()));
         process
             .send(proto::process::Command {
                 kind: Some(proto::process::command::Kind::Drain(
@@ -925,7 +926,7 @@ mod tests {
                 migratable(MigrationCause::Drain, 0, &[]),
             ]
         });
-        hold.serve(Arc::new(first));
+        hold.set_target(HoldTarget::Engine(Arc::new(first)));
         let mut asking = request(1);
         asking.prompt_token_ids = prompt.clone();
         asking.sampling.return_prompt_logprobs = true;
@@ -960,7 +961,7 @@ mod tests {
             events.push(finished(1));
             events
         });
-        hold.serve(Arc::new(next));
+        hold.set_target(HoldTarget::Engine(Arc::new(next)));
 
         let mut decode = DecodeStream::new(
             "migrated".to_owned(),
@@ -1034,7 +1035,7 @@ mod tests {
                 migratable(MigrationCause::Drain, 0, &[]),
             ]
         });
-        hold.serve(Arc::new(first));
+        hold.set_target(HoldTarget::Engine(Arc::new(first)));
         let mut asking = request(2);
         asking.prompt_token_ids = prompt;
         asking.sampling.return_prompt_logprobs = true;
@@ -1052,7 +1053,7 @@ mod tests {
                 finished(2),
             ]
         });
-        hold.serve(Arc::new(next));
+        hold.set_target(HoldTarget::Engine(Arc::new(next)));
 
         let mut scored = 0;
         loop {
@@ -1076,7 +1077,7 @@ mod tests {
     #[tokio::test]
     async fn a_resumed_stream_keeps_the_scheduling_its_consumer_never_read() {
         let hold = Arc::new(RequestHold::new());
-        hold.serve(migrating(1, MigrationCause::Loss));
+        hold.set_target(HoldTarget::Engine(migrating(1, MigrationCause::Loss)));
         let migrator = Migrator::new(Arc::clone(&hold), 1);
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(request(1))), None, None)
@@ -1098,7 +1099,7 @@ mod tests {
                 finished(1),
             ]
         });
-        hold.serve(Arc::new(next));
+        hold.set_target(HoldTarget::Engine(Arc::new(next)));
         assert!(
             matches!(events.recv().await, Some(Event::Scheduled { .. })),
             "the next engine's scheduling is the first the consumer reads, not a repeat"
@@ -1115,13 +1116,13 @@ mod tests {
     #[tokio::test]
     async fn a_lost_engines_request_waits_through_a_slow_relaunch() {
         let hold = Arc::new(RequestHold::new());
-        hold.serve(migrating(1, MigrationCause::Loss));
+        hold.set_target(HoldTarget::Engine(migrating(1, MigrationCause::Loss)));
         let migrator = Migrator::new(Arc::clone(&hold), 3);
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(request(8))), None, None)
             .await
             .unwrap();
-        hold.hold();
+        hold.set_target(HoldTarget::Holding);
 
         // Ten minutes pass on the paused clock with no engine serving: longer
         // than any engine's start.
@@ -1137,7 +1138,7 @@ mod tests {
         );
 
         tokio::time::resume();
-        hold.serve(client());
+        hold.set_target(HoldTarget::Engine(client()));
         let (first, mut events) = waiting.await.unwrap();
         let mut tokens = usize::from(matches!(first, Some(Event::TextToken { .. })));
         let finished = loop {
@@ -1168,7 +1169,7 @@ mod tests {
     async fn losses_and_failed_transfers_beyond_the_limit_fail_the_request() {
         for cause in [MigrationCause::Loss, MigrationCause::Transfer] {
             let hold = Arc::new(RequestHold::new());
-            hold.serve(migrating(1, cause));
+            hold.set_target(HoldTarget::Engine(migrating(1, cause)));
             let migrator = Migrator::new(Arc::clone(&hold), 0);
             let (mut events, _) = migrator
                 .submit(Request::Generation(Box::new(request(8))), None, None)
@@ -1193,7 +1194,7 @@ mod tests {
     ) -> (Trajectory, Trajectory) {
         let hold = Arc::new(RequestHold::new());
         let (first, first_engine) = scripted_client(1, move |_| vec![migration.clone()]);
-        hold.serve(Arc::new(first));
+        hold.set_target(HoldTarget::Engine(Arc::new(first)));
         if let Some(kept) = kept {
             hold.keep(kept);
         }
@@ -1204,7 +1205,7 @@ mod tests {
             .unwrap();
 
         let (next, next_engine) = scripted_client(2, |_| vec![finished(0)]);
-        hold.serve(Arc::new(next));
+        hold.set_target(HoldTarget::Engine(Arc::new(next)));
         assert!(matches!(events.recv().await, Some(Event::Finished { .. })));
         let submitted =
             |engine: &crate::test_support::ScriptedEngine| match engine.submitted.recv().unwrap() {
@@ -1294,7 +1295,7 @@ mod tests {
                 migratable(MigrationCause::Loss, 0, &[]),
             ]
         });
-        hold.serve(Arc::new(first));
+        hold.set_target(HoldTarget::Engine(Arc::new(first)));
         let mut seeded = request(4);
         seeded.sampling.seed = Some(17);
         let migrator = Migrator::new(Arc::clone(&hold), 1);
@@ -1304,7 +1305,7 @@ mod tests {
             .unwrap();
         let (next, next_engine) =
             scripted_client(2, move |_| vec![token(b'c'), token(b'd'), finished(4)]);
-        hold.serve(Arc::new(next));
+        hold.set_target(HoldTarget::Engine(Arc::new(next)));
 
         let mut read = Vec::new();
         while let Some(event) = events.recv().await {
@@ -1367,7 +1368,7 @@ mod tests {
         let migrator = Migrator::new(Arc::clone(&hold), 0);
         let mut events = migrator.take_over(stream, 1, Some(Request::Generation(Box::new(record))));
         let (next, next_engine) = scripted_client(2, |_| vec![finished(2)]);
-        hold.serve(Arc::new(next));
+        hold.set_target(HoldTarget::Engine(Arc::new(next)));
 
         loop {
             match events.recv().await {
@@ -1422,11 +1423,11 @@ mod tests {
                 },
             ]
         });
-        prefill.serve(Arc::new(first));
+        prefill.set_target(HoldTarget::Engine(Arc::new(first)));
         let decode = Arc::new(RequestHold::new());
         let (second, second_engine) =
             scripted_client(1, move |_| vec![token(b'b'), token(b'c'), finished(3)]);
-        decode.serve(Arc::new(second));
+        decode.set_target(HoldTarget::Engine(Arc::new(second)));
 
         let migrator = Migrator::new(Arc::clone(&prefill), 0);
         let next = Next {

@@ -42,14 +42,14 @@ pub(crate) struct Recorder {
 struct Shared {
     store: Store,
     /// The revision the deployment serves: the one the last change converged to.
-    revision: AtomicU64,
+    revision: Arc<AtomicU64>,
     /// What the statistics log line states.
     log: StatsLog,
     /// The daemon's probes, which every request's responses are probe points of.
-    probes: std::sync::OnceLock<Arc<crate::probes::Probes>>,
+    probes: std::sync::OnceLock<Arc<super::probes::Probes>>,
     /// The names of the metrics probes wrote, the engine's and the daemon's: what the command's
     /// output and an update's comparison read.
-    probed: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    probed: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 impl std::fmt::Debug for Recorder {
@@ -60,19 +60,68 @@ impl std::fmt::Debug for Recorder {
     }
 }
 
-/// A recorder held without keeping it alive ([`Recorder::downgrade`]).
-#[derive(Clone)]
-pub(crate) struct Weak(std::sync::Weak<Shared>);
+/// Weak probe write sink: holds weak references to the revision and probed-metric set rather than
+/// `Shared`, breaking any ownership or type cycle with [`super::probes::Probes`].
+struct WeakSink {
+    store: Store,
+    revision: std::sync::Weak<AtomicU64>,
+    probed: std::sync::Weak<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+}
 
-impl Weak {
-    /// The recorder, while some clone of it is alive.
-    pub(crate) fn upgrade(&self) -> Option<Recorder> {
-        self.0.upgrade().map(|inner| Recorder { inner })
+impl super::probes::SampleSink for WeakSink {
+    fn alive(&self) -> bool {
+        self.revision.strong_count() > 0
     }
 
-    /// Whether some clone of the recorder is alive.
-    pub(crate) fn alive(&self) -> bool {
-        self.0.strong_count() > 0
+    fn record(&self, samples: &[Sample]) {
+        let (Some(revision), Some(probed)) = (self.revision.upgrade(), self.probed.upgrade())
+        else {
+            return;
+        };
+        record_samples(
+            &self.store,
+            &probed,
+            &Labels::new(),
+            revision.load(Ordering::Relaxed),
+            samples,
+        );
+    }
+}
+
+/// Records probe samples into `store` and registers their metric names in `probed`.
+fn record_samples(
+    store: &Store,
+    probed: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+    labels: &Labels,
+    revision: u64,
+    samples: &[Sample],
+) {
+    if !samples.is_empty() {
+        let mut names = service::lock(probed);
+        for sample in samples {
+            if !names.contains(&sample.name) {
+                names.insert(sample.name.clone());
+            }
+        }
+    }
+    for sample in samples {
+        let mut at = labels.clone();
+        at.extend(sample.labels.clone());
+        match sample.kind {
+            0 if sample.value > 0.0 => written(
+                &sample.name,
+                store.add(&sample.name, &at, revision, sample.value),
+            ),
+            0 => {}
+            1 => written(
+                &sample.name,
+                store.set(&sample.name, &at, revision, sample.value),
+            ),
+            _ => written(
+                &sample.name,
+                store.observe(&sample.name, &at, revision, sample.value),
+            ),
+        }
     }
 }
 
@@ -110,27 +159,29 @@ pub(crate) fn finish_reason(reason: &FinishReason) -> &'static str {
 impl Recorder {
     /// The recorder of a deployment that writes `store` and starts at revision `revision`.
     pub(crate) fn new(store: Store, revision: u64) -> Self {
+        let revision = Arc::new(AtomicU64::new(revision));
+        let probed = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let sink = Arc::new(WeakSink {
+            store: store.clone(),
+            revision: Arc::downgrade(&revision),
+            probed: Arc::downgrade(&probed),
+        });
+        let probes = super::probes::Probes::new(sink, store.stats());
         let recorder = Self {
             inner: Arc::new(Shared {
                 store,
-                revision: AtomicU64::new(revision),
+                revision,
                 log: StatsLog::default(),
                 probes: std::sync::OnceLock::new(),
-                probed: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+                probed,
             }),
         };
-        let probes = crate::probes::Probes::new(recorder.downgrade(), recorder.store().stats());
         let _ = recorder.inner.probes.set(Arc::new(probes));
         recorder
     }
 
-    /// A handle of this recorder that does not keep it alive: what its probe thread holds.
-    pub(crate) fn downgrade(&self) -> Weak {
-        Weak(Arc::downgrade(&self.inner))
-    }
-
     /// The daemon's probes.
-    pub(crate) fn probes(&self) -> Option<&Arc<crate::probes::Probes>> {
+    pub(crate) fn probes(&self) -> Option<&Arc<super::probes::Probes>> {
         self.inner.probes.get()
     }
 
@@ -194,29 +245,19 @@ impl Recorder {
     /// distribution, each under its metric's name and labels beside `labels`, where it was
     /// measured, and the configuration revision `revision`.
     pub(crate) fn samples(&self, labels: &Labels, revision: u64, samples: &[Sample]) {
-        if !samples.is_empty() {
-            let mut probed = service::lock(&self.inner.probed);
-            for sample in samples {
-                if !probed.contains(&sample.name) {
-                    probed.insert(sample.name.clone());
-                }
-            }
-        }
-        for sample in samples {
-            let mut at = labels.clone();
-            at.extend(sample.labels.clone());
-            match sample.kind {
-                0 => self.add(&sample.name, &at, revision, sample.value),
-                1 => self.set(&sample.name, &at, revision, sample.value),
-                _ => self.observe(&sample.name, &at, revision, sample.value),
-            }
-        }
+        record_samples(
+            &self.inner.store,
+            &self.inner.probed,
+            labels,
+            revision,
+            samples,
+        );
     }
 
     /// Records one scheduler's interval report under where it was measured. Its counters are the
     /// interval's deltas and add; its occupancy and lifetime maxima are gauges.
     pub(crate) fn scheduler(&self, at: Scheduler, stats: &SchedulerStats) {
-        self.inner.log.scheduler(at, stats);
+        self.inner.log.scheduler(at.replica, at.scheduler, stats);
 
         let labels = at.labels();
         let revision = stats.revision;
@@ -761,7 +802,7 @@ impl Request {
         let Some(probes) = self
             .recorder
             .probes()
-            .filter(|probes| probes.attached(crate::probes::RESPOND))
+            .filter(|probes| probes.attached(super::probes::RESPOND))
         else {
             return;
         };
@@ -786,7 +827,7 @@ impl Request {
             pending,
         };
         let mut closed = registry::Closed::new(
-            uniserve::probe::Function::new(crate::probes::RESPOND, false),
+            uniserve::probe::Function::new(super::probes::RESPOND, false),
             start,
             nanos_of(SystemTime::now()),
             0,

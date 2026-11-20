@@ -1,53 +1,11 @@
-//! The daemon, the node's state-holding process, executes an image in place (`specs/design.md`
-//! §8.3, §11): `exec` keeps the process id, every connection, the request records and every
-//! block's descriptor, and the next image goes on with them.
-//!
-//! An exec is the slow path of a change and the daemon's own replacement: a run of the command
-//! with another `uniserve` executable than the daemon's, a change of the daemon's own options
-//! (`proto::reload::Effect::Daemon`), and a change of the storage settings the storage server
-//! takes only at its start. It runs in four steps:
-//!
-//! 1. **Stop at a boundary.** No epoch change, rollback or relaunch replaces an engine meanwhile
-//!    (`Leader::quiesce`) and the parked standbys end. Admissions close, every response in
-//!    flight stops at its next engine event boundary and every connection between two requests
-//!    stops there ([`crate::http::handoff`]). The node's service stops between two rounds and
-//!    hands over its process socket, its members' and engines' connections, its processes and
-//!    the storage server, which passes itself on once nothing is in flight
-//!    (`storage_server::exec`). Each engine is told to dial the request socket again
-//!    (`EngineCommand::Attach`), which crosses the exec listening, so the dial waits in its
-//!    backlog for the next image.
-//! 2. **Write the handoff.** What the next image goes on with is one [`Handoff`] in an anonymous
-//!    file, and every descriptor it names loses close-on-exec at its own number: the client
-//!    listener and every accepted connection, the admin socket, the command's socket and the
-//!    connection of the command the exec serves, the request socket, the process socket and its
-//!    connections, the processes' pidfds, the claim and the storage server's listening sockets,
-//!    connections, block descriptors and queue pairs, and the responses' sockets. Every other
-//!    descriptor of the process is close-on-exec and closes with the exec: the engines' request
-//!    links among them, whose streams the engines keep for the takeover.
-//! 3. **Execute** the image (`fexecve`), as `uniserve serve --exec FD`, with the process's
-//!    arguments and environment.
-//! 4. **Go on** ([`resume`]). The next image reads the handoff, checks that it speaks every
-//!    version the handoff's connections agreed on and reads the storage server's state, and
-//!    loads the model's files; until then it changed nothing. An image that refuses the handoff
-//!    executes the image the process ran before, which it holds open, with the same handoff and
-//!    its reason: that image goes on as it was, and the change ends rolled back. An image that
-//!    accepts goes on with the storage server and the service, adopts each engine once it dialled,
-//!    takes each response's engine stream over from the position it consumed, serves every
-//!    connection on, and converges the rest of the change: on the slow path an epoch update to
-//!    engines of its own image, started beside the serving ones, on trial while the change's
-//!    command lives. A change that rolls back after the exec executes the previous image again,
-//!    which adopts the earlier engines.
-//!
-//! The handoff is versioned ([`FORMATS`]) and changes only by additions; the engine interface and
-//! the storage protocol are each spoken in their windows, so an image of another build goes on
-//! when its windows hold every version the connections agreed on.
-
-pub(crate) mod streams;
+//! In-place exec handoff: freezing a running daemon's sockets, responses, engines, and
+//! supervision state into an anonymous file, executing the next image via `fexecve`, and
+//! restoring that state on the next image before the node resumes serving.
 
 use std::io::{Read as _, Seek as _, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd as _, OwnedFd, RawFd};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
 use prost::Message as _;
@@ -55,14 +13,22 @@ use serde::{Deserialize, Serialize};
 use service::SocketHandoff;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
-
-use crate::api::openai::video_jobs::VideoJobs;
-use crate::config::Stated;
-use crate::engine::control::EngineControl;
-use crate::http::listener::{Listener, ListenerHandoff};
-use crate::leader::{Leader, stats_sink};
-use crate::supervision::{Daemon, ServiceHandoff};
 use uniserve::handler::Job;
+
+use super::streams::{self, Takeover};
+use crate::config::{AdminConfig, Config, Stated};
+use crate::engine::control::EngineControl;
+use crate::http::Ready;
+use crate::http::handlers::video_jobs::{RetainedMedia, VideoJobs};
+use crate::http::handoff::{Decision, Handoff as ConnectionHandoff};
+use crate::http::listener::{Listener, ListenerHandoff};
+use crate::leader::prepare::{prepare, processors, stats_sink};
+use crate::leader::{Adapter, Leader};
+use crate::observation::record::Recorder;
+use crate::package::revision::Revisions;
+use crate::supervision::{Daemon, ServiceHandoff};
+use crate::updates::observe::{Observer, span as observe_span};
+use crate::updates::{Updater, spawn_advancer};
 
 /// The formats of the handoff this build writes and reads.
 pub(crate) const FORMATS: service::Versions = service::Versions::one(1);
@@ -70,73 +36,84 @@ pub(crate) const FORMATS: service::Versions = service::Versions::one(1);
 /// The option of `uniserve serve` that names the handoff's descriptor in the next image.
 pub const OPTION: &str = "exec";
 
-/// The change an exec serves, which the next image converges: its revision, and whether its
-/// writer forced a target a rollback marked unavailable.
+/// The change an exec serves, which the next image converges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Change {
     pub(crate) revision: u64,
     pub(crate) force: bool,
 }
 
+/// Plain snapshot of the live node state passed into [`exec`], keeping handoff free of any
+/// dependency on the node server type.
+pub(crate) struct ExecContext {
+    pub(crate) address: AdminConfig,
+    pub(crate) deployment: String,
+    pub(crate) instance: PathBuf,
+    pub(crate) handoff: Arc<ConnectionHandoff>,
+    pub(crate) listeners: [(ListenerHandoff, Vec<OwnedFd>); 3],
+    pub(crate) leader: Arc<Leader>,
+    pub(crate) jobs: Arc<VideoJobs>,
+    pub(crate) daemon: Arc<Mutex<Option<Daemon>>>,
+    pub(crate) stated: Stated,
+}
+
+/// Everything the next image restored from a handoff file, ready for the node loop to serve.
+pub(crate) struct Resumed {
+    pub(crate) config: Config,
+    pub(crate) stated: Stated,
+    pub(crate) deployment: String,
+    pub(crate) revisions: Arc<Revisions>,
+    pub(crate) recorder: Recorder,
+    pub(crate) instance: service::Instance,
+    pub(crate) ready: Ready,
+    pub(crate) leader: Arc<Leader>,
+    pub(crate) jobs: Arc<VideoJobs>,
+    pub(crate) adopted: Vec<Takeover>,
+    pub(crate) idle: Vec<(OwnedFd, Vec<u8>)>,
+    pub(crate) daemon: Daemon,
+    pub(crate) listener: Listener,
+    pub(crate) admin: crate::http::admin::Listener,
+    pub(crate) command: crate::http::command::Listener,
+    pub(crate) change: Option<Change>,
+    pub(crate) refused: Option<String>,
+    pub(crate) commanded: Option<OwnedFd>,
+    pub(crate) previous: Option<OwnedFd>,
+}
+
 /// What an exec hands the next image: the daemon's state, beside the descriptors it names by
 /// their index in [`Handoff::descriptors`].
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct Handoff {
-    /// The format this handoff is written in ([`FORMATS`]).
+struct Handoff {
     format: u32,
-    /// Why the image this handoff was written for refused it: set when that image executes the
-    /// image it replaced again, which goes on as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<String>,
-    /// The options the next image serves with, as the revision's `config.toml` prints them.
     config: String,
-    /// The options the writing image served with: what an image that goes on after a refusal
-    /// serves with.
     serving: String,
     stated: Vec<String>,
-    /// The API key, which printing leaves out.
     api_key: Option<String>,
-    /// The daemon's process socket, which its engines and members connect to.
     processes: String,
-    /// The daemon's instance directory.
     instance: PathBuf,
-    /// The deployment's name, which names its persistent state.
     deployment: String,
-    /// The window of versions of the engine interface the writing image speaks.
     versions: service::Versions,
-    /// The versions of the engine interface the connections the handoff carries agreed on: the
-    /// engines' links, their workers', the members' and the daemon's own clients'.
     spoken: Vec<u32>,
-    /// The version of the storage protocol the claim's connection agreed on, once an engine
-    /// claimed the node.
     storage: Option<u32>,
-    /// The request socket's address, whose listening descriptor travels.
     requests: Indexed<String>,
     replicas: Vec<ReplicaHandoff>,
-    adapters: std::collections::BTreeMap<String, crate::leader::Adapter>,
+    adapters: std::collections::BTreeMap<String, Adapter>,
     service: ServiceHandoff,
-    /// The service's descriptors, in its order.
     service_descriptors: Vec<usize>,
     listener: Indexed<(ListenerHandoff, usize)>,
-    /// The client address the handed listener is bound for (`admin_config`).
     #[serde(default)]
-    address: crate::config::AdminConfig,
+    address: AdminConfig,
     admin: Indexed<(ListenerHandoff, usize)>,
     command: Indexed<(ListenerHandoff, usize)>,
-    /// The connection of the command whose change the exec serves.
     commanded: Option<usize>,
-    /// Each response handed over, as its state's encoding (`uniserve.handoff.Stream`), at its
-    /// socket's descriptor.
     streams: Vec<Indexed<Vec<u8>>>,
     idle: Vec<Indexed<Vec<u8>>>,
     jobs: Vec<(Job, Option<(u64, usize)>)>,
-    /// The change the next image converges.
     then: Option<Change>,
-    /// Whether the leader's admissions were paused (new requests waited).
     admissions_paused: bool,
-    /// The image the process ran before, which a refusal or a rollback executes again.
     previous: Option<usize>,
-    /// Each descriptor's number in the next image: they keep their numbers across the exec.
     descriptors: Vec<RawFd>,
 }
 
@@ -150,15 +127,10 @@ struct Indexed<T> {
 /// One replica's control connection and executing epoch.
 #[derive(Debug, Serialize, Deserialize)]
 struct ReplicaHandoff {
-    /// The connection the engine's process lives under, by its descriptor's index, with the
-    /// bytes it received and had not taken. A process an epoch switch started has none: it lives
-    /// under the node's supervision, which the service hands over.
     control: Option<(usize, bool, Vec<u8>)>,
     engine: u64,
     next_engine: u64,
-    /// The arguments the replica's engine process serves with.
     served: proto::config::EngineArgs,
-    /// The replica's configuration, as the revision's `config.toml` prints it.
     config: String,
     paused: bool,
     asleep: bool,
@@ -168,17 +140,15 @@ struct ReplicaHandoff {
 
 /// The descriptors a handoff names, in order.
 #[derive(Default)]
-pub(crate) struct Descriptors(Vec<OwnedFd>);
+struct Descriptors(Vec<OwnedFd>);
 
 impl Descriptors {
-    /// Adds `descriptor` and returns its index.
-    pub(crate) fn push(&mut self, descriptor: OwnedFd) -> usize {
+    fn push(&mut self, descriptor: OwnedFd) -> usize {
         self.0.push(descriptor);
         self.0.len() - 1
     }
 
-    /// Adds every one of `descriptors` and returns the index of each.
-    pub(crate) fn extend(&mut self, descriptors: Vec<OwnedFd>) -> Vec<usize> {
+    fn extend(&mut self, descriptors: Vec<OwnedFd>) -> Vec<usize> {
         descriptors
             .into_iter()
             .map(|descriptor| self.push(descriptor))
@@ -186,12 +156,6 @@ impl Descriptors {
     }
 }
 
-/// Takes descriptor `index` of a handoff out of `taken`, the descriptors the next image reads,
-/// each of which it takes once.
-///
-/// # Errors
-///
-/// When the handoff has no descriptor `index`, or it was taken already.
 fn take(taken: &mut [Option<OwnedFd>], index: usize) -> anyhow::Result<OwnedFd> {
     taken
         .get_mut(index)
@@ -199,29 +163,13 @@ fn take(taken: &mut [Option<OwnedFd>], index: usize) -> anyhow::Result<OwnedFd> 
         .with_context(|| format!("the handoff lacks its descriptor {index}"))
 }
 
-/// The options a replica serves with in the next image: its configuration `printed` as the
-/// handoff states it, with the next image's own daemon options `daemon`.
-///
-/// # Errors
-///
-/// When this build cannot read the configuration.
-fn replica_options(
-    printed: &str,
-    daemon: &crate::config::Config,
-) -> anyhow::Result<crate::config::Config> {
+fn replica_options(printed: &str, daemon: &Config) -> anyhow::Result<Config> {
     let mut options = read_config(printed)?;
     proto::reload::Reload::take(&mut options, daemon, proto::reload::Effect::Daemon);
     Ok(options)
 }
 
-/// A configuration the handoff states, `printed` as the writing image prints its options, read
-/// as a package's options are, with its checkpoint stated once: a `model` that names the
-/// deployment's `model_dir` again is the leader's name of the directory, and is dropped.
-///
-/// # Errors
-///
-/// As [`crate::config::parse`].
-fn read_config(printed: &str) -> anyhow::Result<crate::config::Config> {
+fn read_config(printed: &str) -> anyhow::Result<Config> {
     let (mut options, _) = crate::config::parse(printed)?;
     let directory = options
         .model_dir
@@ -233,47 +181,38 @@ fn read_config(printed: &str) -> anyhow::Result<crate::config::Config> {
     Ok(options)
 }
 
-/// Executes `image`, an open executable, with the deployment `routes` serves on `node` passed
-/// over: the next image serves with `config`, or the options the serving engine runs with when
-/// unset, and converges `then`, following it on the command's connection `commanded`.
-/// `previous` is the image the next image executes again on a refusal or a rollback (this
-/// process's own on a forward exec); `None` when the exec is itself the rollback.
-///
-/// Returns only when the exec could not start, before anything was stopped: the deployment
-/// serves on as it was. Past the stop at a boundary a failure executes this process's own image
-/// with the handoff and the reason, which goes on as it was.
-///
-/// # Errors
-///
-/// Fails when the deployment cannot be stopped at a boundary: an update is in flight, or no
-/// engine of this daemon serves.
+/// Executes `image` in place with the deployment captured in `ctx`.
 pub(crate) async fn exec(
-    node: &crate::http::node::Node,
-    routes: &crate::http::node::Routes,
-    config: Option<crate::config::Config>,
+    ctx: ExecContext,
+    config: Option<Config>,
     then: Option<Change>,
     image: OwnedFd,
     previous: Option<OwnedFd>,
     commanded: Option<OwnedFd>,
 ) -> anyhow::Result<std::convert::Infallible> {
-    let (leader, jobs) = (&routes.leader, &routes.jobs);
-    let listeners = node.listeners()?;
-    // No epoch change, rollback or relaunch replaces the engine meanwhile.
+    let ExecContext {
+        address,
+        deployment,
+        instance,
+        handoff,
+        listeners,
+        leader,
+        jobs,
+        daemon,
+        stated,
+    } = ctx;
+
     let _quiet = leader.quiesce().await;
-    // The parked standbys end: the next image numbers and starts its own once it adopted the
-    // engines, so no second engine's memory stays on the device across the exec.
     leader.end_standbys().await;
     let engines = leader.engine_handoff()?;
     let serving = engines[0].config.clone();
     let options = config.unwrap_or_else(|| serving.clone());
-    let processes = ::service::lock(&routes.daemon)
+    let processes = service::lock(&daemon)
         .as_ref()
         .and_then(Daemon::address)
         .context("this daemon serves no process socket")?
         .to_owned();
-    // No epoch change runs meanwhile (`quiesce`), so the versions of what crosses hold until the
-    // exec.
-    let spoken = ::service::lock(&routes.daemon)
+    let spoken = service::lock(&daemon)
         .as_ref()
         .map(Daemon::spoken)
         .unwrap_or_default();
@@ -287,12 +226,9 @@ pub(crate) async fn exec(
                 .flat_map(|replica| replica.client.interfaces().collect::<Vec<_>>()),
         )
         .collect();
-    let control = Arc::clone(
-        leader.replicas()[0]
-            .control
-            .get()
-            .context("this leader starts no engine of its own")?,
-    );
+    let control = leader
+        .control()
+        .context("this leader starts no engine of its own")?;
     let config_printed = crate::config::printed(&options)?;
     let serving_printed = crate::config::printed(&serving)?;
     info!(
@@ -300,11 +236,10 @@ pub(crate) async fn exec(
         "the daemon executes its next image: the deployment stops at a boundary"
     );
 
-    // From here every failure executes this image again with the handoff.
     let mut descriptors = Descriptors::default();
-    let (streams, idle) = node.handoff.pause().await;
+    let (streams, idle) = handoff.pause().await;
     let (service, service_descriptors) = {
-        let mut daemon = ::service::lock(&routes.daemon);
+        let mut daemon = service::lock(&daemon);
         daemon
             .as_mut()
             .context("the daemon's service is not running")?
@@ -384,9 +319,6 @@ pub(crate) async fn exec(
         };
         job_records.push((record, artifact));
     }
-    // The engines dial the request socket again; their dials wait in its backlog for the next
-    // image, which welcomes them. Their current links close with this image, and the streams on
-    // them wait for the takeover.
     for replica in &engines {
         replica.client.attach(&requests.value);
     }
@@ -396,18 +328,18 @@ pub(crate) async fn exec(
         refused: None,
         config: config_printed,
         serving: serving_printed,
-        stated: routes.stated.paths(),
+        stated: stated.paths(),
         api_key: options.server_config.api_key.clone(),
         processes,
-        instance: node.instance.clone(),
-        address: node.address.clone(),
-        deployment: node.deployment.clone(),
+        instance,
+        address,
+        deployment,
         versions: proto::ENGINE_INTERFACE,
         spoken: versions.into_iter().collect(),
         storage: spoken.storage,
         requests,
         replicas,
-        adapters: service::lock(&leader.replicas.adapters).clone(),
+        adapters: leader.adapters_snapshot(),
         service,
         service_descriptors,
         listener: listener_at,
@@ -422,23 +354,18 @@ pub(crate) async fn exec(
         previous,
         descriptors: Vec::new(),
     };
-    // The responses this image handed over are the next image's.
     for stream in streams {
-        stream.decide(crate::http::handoff::Decision::Adopt);
+        stream.decide(Decision::Adopt);
     }
-    let error = execute(handoff, descriptors, &image);
-    Err(error)
+    Err(execute(handoff, descriptors, &image))
 }
 
-/// Writes `handoff` with `descriptors` for the next image and executes `image`; returns only
-/// when the exec failed, with why, after this image's own image was tried with the reason.
 fn execute(mut handoff: Handoff, descriptors: Descriptors, image: &OwnedFd) -> anyhow::Error {
     handoff.descriptors = descriptors.0.iter().map(AsRawFd::as_raw_fd).collect();
     let error = match exec_with(&handoff, &descriptors, image) {
         Ok(never) => match never {},
         Err(error) => error,
     };
-    // The image could not be executed: this process's own image goes on with the handoff.
     warn!("executing the next image failed: {error:#}");
     handoff.refused = Some(format!("{error:#}"));
     let own = match std::fs::File::open("/proc/self/exe") {
@@ -451,9 +378,6 @@ fn execute(mut handoff: Handoff, descriptors: Descriptors, image: &OwnedFd) -> a
     }
 }
 
-/// Writes `handoff` into an anonymous file, has it and every descriptor of `descriptors` cross
-/// the exec at its number, and executes `image` as `uniserve serve --exec FD` with this process's
-/// global options and environment.
 fn exec_with(
     handoff: &Handoff,
     descriptors: &Descriptors,
@@ -515,7 +439,6 @@ fn exec_with(
     Err(std::io::Error::last_os_error()).context("fexecve")
 }
 
-/// Clears close-on-exec on `descriptor`, so it keeps its number in the next image.
 fn inherit(descriptor: &OwnedFd) -> std::io::Result<()> {
     // SAFETY: an `fcntl` on a descriptor this process owns.
     if unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, 0) } == -1 {
@@ -524,7 +447,6 @@ fn inherit(descriptor: &OwnedFd) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Each of `strings` as a C string.
 fn c_strings<'a>(
     strings: impl Iterator<Item = &'a std::ffi::OsStr>,
 ) -> anyhow::Result<Vec<std::ffi::CString>> {
@@ -538,46 +460,35 @@ fn c_strings<'a>(
         .collect()
 }
 
-/// A descriptor of shared memory holding `media`'s bytes: the artifact's own when it has one,
-/// else a new one they are copied into.
-fn artifact_descriptor(
-    media: &Arc<crate::api::openai::video_jobs::RetainedMedia>,
-) -> anyhow::Result<OwnedFd> {
+fn artifact_descriptor(media: &Arc<RetainedMedia>) -> anyhow::Result<OwnedFd> {
     if let Some(descriptor) = media.descriptor() {
         return Ok(descriptor.try_clone_to_owned()?);
     }
     let mut file = proto::shared_memory::anonymous(media.len())
         .context("creating shared memory for a video artifact")?;
     std::io::Write::write_all(&mut file, media)?;
-    // The next image maps it as a medium, which is sealed against writes and size changes.
     proto::shared_memory::seal(&file).context("sealing a video artifact")?;
     Ok(OwnedFd::from(file))
 }
 
-/// The next image's side: goes on with the deployment the handoff at descriptor `descriptor`
-/// states, serving it until `shutdown` is cancelled, as [`crate::http::serve`] serves a
-/// deployment it started.
-///
-/// # Errors
-///
-/// Fails when the handoff does not read, or the deployment fails once this image went on with
-/// it.
-pub async fn resume(descriptor: RawFd, shutdown: CancellationToken) -> anyhow::Result<()> {
-    // SAFETY: the image before this one placed the handoff's file at this descriptor, which
-    // nothing else in this process owns.
+/// Reads the handoff at `descriptor`, validates compatibility (re-executing the previous image
+/// on refusal), and rebuilds the live leader, daemon, listeners, and adopted streams.
+pub(crate) async fn resume_handoff(
+    descriptor: RawFd,
+    shutdown: &CancellationToken,
+) -> anyhow::Result<Resumed> {
+    // SAFETY: the previous image placed the handoff's file at this descriptor exclusively.
     let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(descriptor) });
     let mut encoded = Vec::new();
     file.read_to_end(&mut encoded)
         .context("reading the handoff")?;
     drop(file);
     let handoff: Handoff = service::msgpack::decode(&encoded).context("decoding the handoff")?;
-    // Every descriptor the handoff names is this image's from here, close-on-exec again.
     let taken: Vec<Option<OwnedFd>> = handoff
         .descriptors
         .iter()
         .map(|&number| {
-            // SAFETY: the image before this one kept these descriptors open across the exec
-            // for this image, which owns each of them once.
+            // SAFETY: the previous image kept these descriptors open across the exec exclusively.
             let descriptor = unsafe { OwnedFd::from_raw_fd(number) };
             // SAFETY: an `fcntl` on a descriptor this process owns.
             unsafe { libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC) };
@@ -586,11 +497,10 @@ pub async fn resume(descriptor: RawFd, shutdown: CancellationToken) -> anyhow::R
         .collect();
     if let Some(reason) = handoff.refused.clone() {
         warn!(%reason, "the next image refused the handoff; this image goes on as it was");
-        return Box::pin(go_on(handoff, taken, shutdown, Some(reason))).await;
+        return Box::pin(restore(handoff, taken, shutdown, Some(reason))).await;
     }
     if let Err(reason) = accepts(&handoff).await {
         warn!("this image refuses the handoff: {reason:#}");
-        // The previous image goes on with the same handoff and descriptors, told why.
         let previous = handoff
             .previous
             .and_then(|at| taken.get(at).and_then(Option::as_ref))
@@ -606,12 +516,9 @@ pub async fn resume(descriptor: RawFd, shutdown: CancellationToken) -> anyhow::R
         let descriptors = Descriptors(taken.into_iter().flatten().collect());
         return Err(execute(handoff, descriptors, &previous));
     }
-    Box::pin(go_on(handoff, taken, shutdown, None)).await
+    Box::pin(restore(handoff, taken, shutdown, None)).await
 }
 
-/// Whether this image goes on with `handoff`: it reads its format, speaks every version its
-/// connections agreed on, reads its options and each replica's, and reads the storage server's
-/// state. Changes nothing.
 async fn accepts(handoff: &Handoff) -> anyhow::Result<()> {
     anyhow::ensure!(
         FORMATS.speaks(handoff.format),
@@ -661,14 +568,12 @@ async fn accepts(handoff: &Handoff) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Goes on with the deployment `handoff` states, its descriptors in `taken`, until `shutdown`;
-/// `refused` is why the image this handoff was written for refused it, when it did.
-async fn go_on(
+async fn restore(
     handoff: Handoff,
     mut taken: Vec<Option<OwnedFd>>,
-    shutdown: CancellationToken,
+    shutdown: &CancellationToken,
     refused: Option<String>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Resumed> {
     let Handoff {
         config,
         serving,
@@ -695,7 +600,6 @@ async fn go_on(
         previous,
         ..
     } = handoff;
-    // An image that goes on after a refusal serves as it did before.
     let mut config = read_config(if refused.is_some() { &serving } else { &config })?;
     config.server_config.api_key = api_key;
     let stated = Stated::from_paths(stated);
@@ -706,11 +610,7 @@ async fn go_on(
 
     let mut listener_resumed =
         resume_listener(listener, &mut taken).context("resuming the client listener")?;
-    // Options that state another client address move the listener there: the handed one closes,
-    // the connections it accepted go on, and the new one is bound at the address the options
-    // state, as a start binds it.
-    let bound =
-        |admin: &crate::config::AdminConfig| (admin.host.clone(), admin.port, admin.uds.clone());
+    let bound = |admin: &AdminConfig| (admin.host.clone(), admin.port, admin.uds.clone());
     if bound(&address) != bound(&config.admin_config) {
         drop(listener_resumed);
         listener_resumed = Listener::bind(&config.admin_config)
@@ -740,13 +640,11 @@ async fn go_on(
         take(&mut taken, requests.at)?,
         &requests.value,
         processes.clone(),
-        config.leader_host(),
+        crate::config::leader_host(&config),
         deployment.clone(),
     )?;
-    // The next image processes requests with the processors the deployment's module registers,
-    // which it builds from the same source, and so finds in the base's cache.
-    let processors = crate::leader::processors(&config).await?;
-    let (model, _) = crate::leader::Leader::prepare(&processors, &config, &stated).await?;
+    let active_processors = processors(&config).await?;
+    let (model, _) = prepare(&active_processors, &config, &stated).await?;
 
     let replicas = replicas
         .into_iter()
@@ -770,7 +668,6 @@ async fn go_on(
         .into_iter()
         .map(|at| take(&mut taken, at))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    // The process id of each engine this image adopts, which its `process` event states.
     let adopted_pids: std::collections::BTreeMap<u64, u32> = replicas
         .iter()
         .filter_map(|(replica, _)| {
@@ -779,16 +676,16 @@ async fn go_on(
         })
         .collect();
     let daemon = Daemon::resume(
-        config.leader_host(),
+        crate::config::leader_host(&config),
         Some(processes.clone()),
         service,
         service_fds,
     )
     .context("resuming the node's daemon service")?;
-    let revisions = Arc::new(crate::package::revision::Revisions::open(
-        crate::package::revision::directory(&deployment)?,
-    )?);
-    let recorder = crate::observation::record::Recorder::new(
+    let revisions = Arc::new(Revisions::open(crate::package::revision::directory(
+        &deployment,
+    )?)?);
+    let recorder = Recorder::new(
         crate::observation::Store::new(
             Arc::new(crate::observation::System),
             crate::observation::Retention::default(),
@@ -796,12 +693,10 @@ async fn go_on(
         .context("creating the observation store")?,
         revisions.current()?.unwrap_or(0),
     );
-    let (updates, awake) = daemon
-        .updater(deployment.clone(), recorder.clone())
-        .context("the leader's daemon commands no engine")?;
-    let epoch_records = Arc::clone(updates.epochs());
-    Daemon::advance_updates(Arc::clone(&updates), awake)
-        .context("starting the updater's thread")?;
+    let (updates, epoch_records, awake) =
+        Updater::from_daemon(&daemon, deployment.clone(), recorder.clone())
+            .context("the leader's daemon commands no engine")?;
+    spawn_advancer(Arc::clone(&updates), awake).context("starting the updater's thread")?;
     let control = Arc::new(control);
     let adopting = Arc::clone(&control);
     let daemon_options = config.clone();
@@ -813,12 +708,8 @@ async fn go_on(
             .map(|(index, (replica, connection))| {
                 let options = replica_options(&replica.config, &daemon_options)?;
                 let served = replica.served.clone();
-                let observer = Arc::new(crate::observe::Observer::new(crate::observe::span(
-                    &options.update_config,
-                )));
+                let observer = Arc::new(Observer::new(observe_span(&options.update_config)));
                 let sink = stats_sink(Arc::clone(&observer), reporting.clone(), index);
-                // The engine dials the request socket the exec kept listening: it was told to
-                // before the exec, and its dial waited in the socket's backlog.
                 let client = adopting.adopt(
                     replica.engine,
                     replica.next_engine,
@@ -843,11 +734,13 @@ async fn go_on(
         Leader::finish(
             &config,
             model,
+            active_processors,
             Arc::clone(&control),
             client,
             served,
             observer,
             updates,
+            Arc::clone(&epoch_records),
             recorder.clone(),
         )
         .context("finishing the deployment the handoff names")?,
@@ -860,39 +753,24 @@ async fn go_on(
             &options,
         )?;
         epoch_records.record(served_epoch, record);
-        recorder.process(&options.leader_host(), &process);
+        recorder.process(&crate::config::leader_host(&options), &process);
         epoch_records.adopt_process(process);
     }
     if admissions_paused {
-        for replica in leader.replicas() {
-            replica.pause();
-        }
+        leader.pause_all();
         info!("admissions stay closed across the exec");
     }
-    let first = Arc::clone(&leader.replicas()[0]);
-    *service::lock(&first.config) = options;
-    first.adopt_pause(
+    leader.adopt_first(
+        options,
         first_handoff.paused,
         first_handoff.asleep,
         first_handoff.sleep_paused,
+        first_handoff.unavailable,
+        then.is_none() || refused.is_some(),
     );
-    leader.updates.adopt_unavailable(first_handoff.unavailable);
-    if then.is_none() || refused.is_some() {
-        first.start_standby();
-    }
     for (index, (handoff, options, served, observer, client)) in adopted.enumerate() {
         let interface = client.interface();
         let build = client.build().map(str::to_owned);
-        let replica = crate::leader::Replica::new(
-            &options,
-            Arc::new(client),
-            observer,
-            recorder.clone(),
-            index + 1,
-            Arc::downgrade(&leader.replicas),
-            Arc::clone(&leader.replicas.adapters),
-        );
-        let _ = replica.control.set(Arc::clone(&control));
         if epoch_records.recorded(served.epoch).is_none() {
             let (record, process) = adopted_epoch(
                 served.epoch,
@@ -901,31 +779,34 @@ async fn go_on(
                 &options,
             )?;
             epoch_records.record(served.epoch, record);
-            recorder.process(&options.leader_host(), &process);
+            recorder.process(&crate::config::leader_host(&options), &process);
             epoch_records.adopt_process(process);
         }
-        *service::lock(&replica.served) = Some(served);
-        replica.adopt_pause(handoff.paused, handoff.asleep, handoff.sleep_paused);
-        leader.updates.adopt_unavailable(handoff.unavailable);
-        replica.monitor();
-        leader
-            .replicas
-            .serving
-            .send_modify(|replicas| replicas.push(replica));
+        leader.adopt_replica(
+            index + 1,
+            &options,
+            client,
+            Arc::clone(&control),
+            served,
+            observer,
+            handoff.paused,
+            handoff.asleep,
+            handoff.sleep_paused,
+            handoff.unavailable,
+        );
     }
-    *service::lock(&leader.replicas.adapters) = adapters;
+    leader.restore_adapters(adapters);
 
-    let token = shutdown.clone();
     let instance = service::Instance::resume(instance);
-    let mut ready = crate::http::Ready::new(None, instance.path());
-    {
-        let endpoints = ready.endpoints();
-        endpoints.client = Some(listener_resumed.endpoint()?);
-        endpoints.admin = Some(admin.endpoint());
-    }
+    let mut ready = Ready::new(None, instance.path());
+    ready.set_endpoints(
+        Some(listener_resumed.endpoint()?),
+        Some(admin.endpoint()),
+        None,
+    );
     let video_jobs = Arc::new(VideoJobs::new(
         config.video_job_config.clone(),
-        token.child_token(),
+        shutdown.child_token(),
     ));
     for (record, artifact) in jobs {
         let media = match artifact {
@@ -937,7 +818,6 @@ async fn go_on(
             media.map(|media| Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>),
         );
     }
-    // Each response goes on once its engine stream does.
     let mut records = Vec::with_capacity(streams.len());
     let mut sockets = Vec::with_capacity(streams.len());
     for stream in streams {
@@ -968,41 +848,29 @@ async fn go_on(
         "this image goes on with the deployment the exec handed over"
     );
 
-    let start = crate::http::node::Start {
-        options: config.clone(),
+    Ok(Resumed {
+        config,
+        stated,
         deployment,
         revisions,
         recorder,
         instance,
         ready,
-        shutdown,
-    };
-    let brought = crate::http::node::Deployment {
-        config,
-        stated,
         leader,
         jobs: video_jobs,
         adopted,
         idle,
-        daemon: Some(daemon),
-        token,
+        daemon,
+        listener: listener_resumed,
+        admin,
+        command,
         change: then,
         refused,
         commanded,
         previous,
-    };
-    crate::http::node::run(
-        start,
-        listener_resumed,
-        admin,
-        command,
-        crate::http::node::First::Serving(Box::new(brought)),
-    )
-    .await
-    .map(drop)
+    })
 }
 
-/// The listener a handoff names, its descriptors taken from `taken`.
 fn resume_listener(
     indexed: Indexed<(ListenerHandoff, usize)>,
     taken: &mut [Option<OwnedFd>],
@@ -1020,17 +888,11 @@ fn resume_listener(
     })
 }
 
-/// The epoch record and the process row of an epoch the next image adopts, `(engine,
-/// interface, build)` its engine's launch generation, the version of the engine interface it
-/// attached in and the build its hello stated, with the process id `pid` the service passed on
-/// for it. The record states the engine's build, so the next update of the deployment to engines
-/// of this image's build is an epoch. The record's own generation stays `None`: that is the model
-/// generation the engine numbers its package modules by, which this image never saw.
 fn adopted_epoch(
     epoch: u64,
     (engine, interface, build): (u64, Option<u32>, Option<&str>),
     pid: Option<u32>,
-    options: &crate::config::Config,
+    options: &Config,
 ) -> anyhow::Result<(crate::epoch::EpochRecord, proto::admin::ManagedProcess)> {
     let mut deployment = crate::epoch::Epoch::of(options.clone())?;
     if let Some(build) = build {
@@ -1059,8 +921,6 @@ fn adopted_epoch(
 mod tests {
     use super::*;
 
-    /// An update's report crosses the handoff's MessagePack whole: the codec has no 128-bit
-    /// integers, so a field of one would fail every exec taken after an update.
     #[test]
     fn an_update_report_crosses_the_handoff() {
         use proto::admin::{ChangeForm, Phase, UpdateReport};
@@ -1087,12 +947,9 @@ mod tests {
         assert_eq!(decoded, report);
     }
 
-    /// The adopted epoch states the build its engine runs, and its process row the launch
-    /// generation its engine reported; the record's generation is the model generation, which
-    /// the adopting image did not see and does not invent.
     #[test]
     fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() {
-        let options = crate::config::Config::default();
+        let options = Config::default();
         let earlier = "1.0.0+0123456789abcdef";
         let (record, process) =
             adopted_epoch(7, (12, Some(14), Some(earlier)), Some(4321), &options)
@@ -1106,7 +963,6 @@ mod tests {
         assert_eq!(process.interface, Some(14));
     }
 
-    /// A descriptor kept for the next image loses close-on-exec, and keeps its number.
     #[test]
     fn a_kept_descriptor_crosses_the_exec_at_its_number() {
         use std::os::fd::AsFd as _;

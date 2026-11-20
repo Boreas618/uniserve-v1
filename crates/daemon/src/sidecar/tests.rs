@@ -19,9 +19,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
-use crate::api::openai::video_jobs::VideoJobs;
 use crate::http::Ready;
-use crate::http::node::{Deployment, First, Start, run};
+use crate::http::handlers::video_jobs::VideoJobs;
+use crate::node::serve::{Deployment, First, Start, run};
 use crate::package::Package;
 use crate::package::revision::{KEPT, Revisions};
 
@@ -321,13 +321,13 @@ async fn node(
         crate::test_support::SERVED_MODEL.to_owned(),
         clients,
     ));
-    let mut config = service::lock(&leader.replicas()[0].config).clone();
+    let mut config = leader.serving_config();
     // The deployment's schedulers are its replicas, numbered from 0.
     config.data_parallel_size = std::num::NonZeroUsize::new(replicas).unwrap();
     config.dynamo_config = dynamo;
     config.kv_events_config.endpoint = events;
     for replica in leader.replicas() {
-        *service::lock(&replica.config) = config.clone();
+        replica.set_config(config.clone());
     }
     let package = Package::of("dynamo", config.clone()).unwrap();
 

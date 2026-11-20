@@ -7,15 +7,13 @@
 //! [`AssistantEvent`]s the request's `OutputProcessor` assembles into content blocks and tool
 //! calls (`structured`), naming each call as it opens.
 
-use std::sync::Arc;
-
 use proto::handoff;
 use scheduling::processing::Event;
 use uuid::Uuid;
 
 use crate::api::error::{Error, Result};
 use crate::api::output::chat::AssistantBlockKind;
-use crate::api::processing::{Binding, Session};
+use crate::api::processing::Session;
 
 /// Parsed assistant output of one decoded update.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,24 +51,6 @@ impl ChatParser {
         Self { session }
     }
 
-    /// The parser an adopted response's `state` states, restored in a processor of
-    /// `binding`, the family the next image binds the request's checkpoint to.
-    ///
-    /// # Errors
-    ///
-    /// Fails with [`Error::Lowering`] when the state names another processor than `binding`'s
-    /// or states none, and with [`Error::Output`] when the processor does not restore it.
-    pub fn resume(binding: &Arc<Binding>, state: &handoff::Processor) -> Result<Self> {
-        if state.processor != binding.identity() {
-            return Err(Error::Lowering {
-                part: "parser state of this deployment's processor",
-            });
-        }
-        let mut session = binding.checkout()?;
-        session.restore(&state.state)?.map_err(Error::output)?;
-        Ok(Self { session })
-    }
-
     /// The parser's state, for the process that goes on writing the response after a handoff:
     /// the processor's opaque bytes and the processor that saved them.
     ///
@@ -80,7 +60,7 @@ impl ChatParser {
     pub fn state(&mut self) -> Result<handoff::Processor> {
         Ok(handoff::Processor {
             state: self.session.save()?,
-            processor: self.session.binding().identity().to_owned(),
+            processor: self.session.identity().to_owned(),
         })
     }
 
