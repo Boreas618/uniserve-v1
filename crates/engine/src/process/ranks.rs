@@ -1373,11 +1373,17 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
                 / u64::from(slots.max(1));
             let images = first.model_runner.image_rows(text.model.as_ref());
             let vision = (images > 0).then_some((text.model.as_ref(), images));
-            // The host tier takes at most half of what the host has available as the epoch
-            // opens its session: its parts are made then, beside everything else the host runs.
-            let host = platform::host::available_memory()
-                .context("reading the host's available memory, which bounds the host tier")?
-                / 2;
+            // The host tier's parts are made as the session opens, before the warm-up, whose
+            // graphs this process's ranks capture then, each holding its template and executable
+            // in host memory: the tier takes at most half of what the host has available beside
+            // every bucket of the ranks captured at the most a graph holds.
+            let available = platform::host::available_memory()
+                .context("reading the host's available memory, which bounds the host tier")?;
+            let graphs: u64 = ranks
+                .iter()
+                .map(|rank| rank.model_runner.buckets().iter().len() as u64)
+                .sum();
+            let host = available.saturating_sub(graphs.saturating_mul(GRAPH_HOST_BYTES)) / 2;
             text_layout(
                 launch,
                 &cache,
@@ -1391,6 +1397,12 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
         Loaded::Video(_) => media_layout(launch, ranks),
     }
 }
+
+/// The host memory one captured graph holds at the most: the driver's template and executable of
+/// each of its segments and the base's launch table. Measured on GB200 over a start of
+/// Qwen3.6-35B-A3B: 1.6 MB a draft step, 12 MB a prefill, 14 to 21 MB a verification and 18 MB a
+/// prefill that scores its prompt.
+const GRAPH_HOST_BYTES: u64 = 24 << 20;
 
 /// The layout of a text deployment's session ([`layout`]), for ranks of the deployment's one
 /// configuration whose caches are laid out as `cache` with `units` units, the padding unit

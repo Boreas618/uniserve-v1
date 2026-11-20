@@ -191,7 +191,8 @@ pub struct KvCacheConfig {
     /// The host KV cache's token count over the device KV cache's, the
     /// same on every rank of an epoch (as SGLang's `--hicache-ratio`); the
     /// epoch's session lowers the host regions together to half of the host
-    /// memory available when it opens. [`DEFAULT_HOST_RATIO`] unless stated. The host region is created at its size when an epoch of the deployment first
+    /// memory available when it opens beside the graphs its warm-up captures.
+    /// [`DEFAULT_HOST_RATIO`] unless stated. The host region is created at its size when an epoch of the deployment first
     /// opens it, under a name its size is no part of, and each later epoch's open keeps its
     /// numbering, so a change of it is an epoch's.
     #[reload(epoch)]
