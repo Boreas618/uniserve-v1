@@ -11,13 +11,41 @@ use std::path::{Path, PathBuf};
 use crate::instance::Module;
 use crate::{Error, Result};
 
+/// The repository's `rust-toolchain.toml`, which rustup selects for every cargo command in the
+/// tree: the toolchain the base is built with.
+const TOOLCHAIN_FILE: &str = include_str!("../../../rust-toolchain.toml");
+
+/// The channel of the toolchain the base is built with ([`TOOLCHAIN_FILE`]).
+fn toolchain() -> &'static str {
+    channel(TOOLCHAIN_FILE).expect("the repository's rust-toolchain.toml states its channel")
+}
+
+/// The value of a `rust-toolchain.toml`'s `channel = "..."` line.
+fn channel(file: &str) -> Option<&str> {
+    file.lines()
+        .find_map(|line| line.trim().strip_prefix("channel"))
+        .and_then(|rest| rest.trim_start().strip_prefix('='))
+        .and_then(|value| value.trim().strip_prefix('"'))
+        .and_then(|value| value.split('"').next())
+}
+
+/// Whether `directory` or a directory above it pins a toolchain.
+fn pins_toolchain(directory: &Path) -> bool {
+    directory.ancestors().any(|directory| {
+        directory.join("rust-toolchain.toml").is_file()
+            || directory.join("rust-toolchain").is_file()
+    })
+}
+
 impl Module {
     /// Builds the root crate in `directory` for wasm32, with `target` as cargo's target
     /// directory, and compiles its binary.
     ///
     /// The crate is built with the toolchain it pins (its `rust-toolchain.toml`, or the one of
-    /// the workspace it lies in), through the cargo the process's `CARGO` names, rustup's in
-    /// `$HOME/.cargo/bin` otherwise, and `cargo` on the `PATH` last.
+    /// the workspace it lies in), and a crate that pins none with the toolchain the base was
+    /// built with ([`toolchain`]), so a module's code is compiled as the base's packages are
+    /// whatever toolchain the host defaults to; through the cargo the process's `CARGO` names,
+    /// rustup's in `$HOME/.cargo/bin` otherwise, and `cargo` on the `PATH` last.
     ///
     /// # Errors
     ///
@@ -44,7 +72,11 @@ fn binary(directory: &Path, target: &Path) -> Result<PathBuf> {
         .filter(|cargo| cargo.exists())
         .unwrap_or_else(|| PathBuf::from("cargo"));
 
-    let output = std::process::Command::new(cargo)
+    let mut command = std::process::Command::new(cargo);
+    if !pins_toolchain(directory) {
+        command.env("RUSTUP_TOOLCHAIN", toolchain());
+    }
+    let output = command
         .current_dir(directory)
         .args(["build", "--release", "--offline", "--quiet"])
         .args(["--target", "wasm32-unknown-unknown"])
@@ -78,4 +110,22 @@ fn binary(directory: &Path, target: &Path) -> Result<PathBuf> {
                 directory.display()
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::channel;
+
+    /// A toolchain file's channel is the quoted value of its `channel` key, whatever surrounds
+    /// it; a file without the key states none.
+    #[test]
+    fn a_toolchain_file_states_its_channel() {
+        let file = "# The toolchain.\n[toolchain]\nchannel = \"1.99.1\"\ntargets = [\"wasm32\"]\n";
+        assert_eq!(channel(file), Some("1.99.1"));
+        assert_eq!(
+            channel("[toolchain]\n  channel=\"nightly-2026-01-01\"\n"),
+            Some("nightly-2026-01-01")
+        );
+        assert_eq!(channel("[toolchain]\ncomponents = [\"clippy\"]\n"), None);
+    }
 }
