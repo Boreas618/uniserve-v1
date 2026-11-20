@@ -666,3 +666,21 @@ async fn a_frontend_pairs_a_prefill_and_a_decode_replica_in_one_room() {
 
     shutdown.cancel();
 }
+
+#[test]
+fn bootstrap_endpoint_rejects_empty_host_and_zero_port() {
+    assert!(super::Endpoint::new(String::new(), 8080).is_err());
+    assert!(super::Endpoint::new("   ".to_owned(), 8080).is_err());
+    assert!(super::Endpoint::new("127.0.0.1".to_owned(), 0).is_err());
+
+    let ipv4 = super::Endpoint::new(" 127.0.0.1 ".to_owned(), 9100).unwrap();
+    assert_eq!(ipv4.host, "127.0.0.1");
+    assert_eq!(ipv4.port, 9100);
+    assert_eq!(ipv4.address(), "127.0.0.1:9100");
+
+    let ipv6 = super::Endpoint::new("::1".to_owned(), 9100).unwrap();
+    assert_eq!(ipv6.address(), "[::1]:9100");
+
+    let bracketed = super::Endpoint::new("[::1]".to_owned(), 9100).unwrap();
+    assert_eq!(bracketed.address(), "[::1]:9100");
+}
