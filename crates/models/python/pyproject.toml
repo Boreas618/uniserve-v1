@@ -31,7 +31,6 @@ dependencies = [
 
 [project.scripts]
 qwen3-fixtures = "model_fixtures.qwen3:main"
-minimax-h3-packing-fixtures = "model_fixtures.minimax_h3_packing:main"
 
 [dependency-groups]
 reference = [

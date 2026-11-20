@@ -1,10 +1,10 @@
-//! The tiny checkpoints this crate's tests hold, for the tests of the crates that serve them.
+//! The tiny checkpoints this crate holds, for the tests of the crates that serve them.
 //!
 //! Each is a family's checkpoint at its smallest, a configuration and one FP32 safetensors shard
-//! of seeded random weights, which `tests/it/qwen3/generate_reference.py` writes beside the
-//! reference outputs this crate's CPU tests compare against. A test of another crate (the
-//! engine's start and its ranks' loads) names a checkpoint through this module rather than
-//! building a path to this crate's directory.
+//! of seeded random weights, which the generator `qwen3-fixtures` (`crates/models/python`) writes
+//! beside the outputs transformers computed from them. A test of another crate (the engine's
+//! start and its ranks' loads) names a checkpoint through this module rather than building a
+//! path to this crate's directory.
 //!
 //! The paths name this crate's source tree, so the module is the development feature
 //! `fixtures`: a serving build holds none of them.

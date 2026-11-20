@@ -54,7 +54,6 @@ use crate::runner::{Runner, RunnerId};
 use anyhow::{Context as _, Result, bail};
 use nn::VideoRequest;
 use nn::family::{VideoCheckpoint, VideoModel, VideoPlacement};
-use nn::vae::Tiling;
 use ops::Generation;
 use platform::{DeviceId, Stream};
 use proto::config::{
@@ -68,17 +67,6 @@ use uniserve::video::{Pipeline, Product};
 use super::ModelRunner;
 use super::memory::{Peaks, granularity, unreserved};
 use super::text::Keys;
-
-/// The tiles a deployment's VAEs encode and decode a raster in: 256-pixel tiles whose neighbours
-/// share at least 64 pixels, the reference runtime's tiling.
-const VAE_TILING: Tiling = Tiling {
-    tile: 256,
-    overlap: 64,
-};
-
-/// The seed a deployment's condition encoder samples every condition's posterior under, the
-/// reference runtime's.
-const POSTERIOR_SEED: u64 = 42;
 
 /// The runners of a media rank that compute on the device, by the region of the graph pool
 /// each replays in. The media host computes nothing there.
@@ -322,8 +310,6 @@ impl ModelRunner {
             tensor,
             dtype: self.dtype(),
             capacity: self.video_serving()?.capacity()?,
-            tiling: VAE_TILING,
-            posterior_seed: POSTERIOR_SEED,
         };
 
         Ok(checkpoint.load(&opened, &mut loader, &placement)?)
@@ -2202,7 +2188,7 @@ mod tests {
             Phase::Mux,
         ]);
         first.sort_by_key(|phase| phase.index());
-        let pipeline = models::minimax_h3::family::pipeline();
+        let pipeline = testkit::layouts::pipeline();
         assert_eq!(served_phases(&pipeline, &group, 0).unwrap(), first);
         for position in 1..4 {
             assert_eq!(

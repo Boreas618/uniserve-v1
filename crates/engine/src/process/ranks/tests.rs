@@ -12,8 +12,9 @@
 //! The media rank: its load and its runners' profile run, the session's media regions and
 //! classes, its opening over the response's numbers, the worker spawned over its media runners,
 //! whose tables map a product the session allocates, and what its group states. Its model is a
-//! released FastH3 checkpoint, loaded from its shard headers alone; the checkpoint is not part of
-//! the repository, so the test is ignored by default and fails when the checkpoint is missing.
+//! released FastH3 checkpoint served by the MiniMax-H3 package (`tests/deployments/minimax-h3`),
+//! loaded from its shard headers alone; the checkpoint is not part of the repository, so the test
+//! is ignored by default and fails when the checkpoint is missing.
 //!
 //! No GPU is touched. The server runs on a thread of the test process with a socket of its own.
 
@@ -53,9 +54,9 @@ const META: Backing<'static> = Backing::Meta {
     multiprocessors: |_| Ok(MULTIPROCESSORS),
 };
 
-/// The pipeline of the media cases: MiniMax-H3's, as its family declares it.
+/// The pipeline of the media cases.
 fn pipeline() -> Pipeline {
-    models::minimax_h3::family::pipeline()
+    testkit::layouts::pipeline()
 }
 
 /// The collective groups of `block` along `axis` (`None`: its carry communicator) among the kinds
@@ -492,6 +493,7 @@ pub(crate) fn video_launch() -> EngineArgs {
 
     let config = &mut launch.engine_config;
     config.model.model = fast_h3().to_string_lossy().into_owned();
+    config.package = Some(testkit::layouts::package());
     config.model.max_model_len = 256;
     config.parallel.worker_groups = vec![group.clone()];
     config.video = proto::config::VideoConfig {
@@ -511,8 +513,7 @@ fn a_meta_media_rank_opens_its_media_memory_and_spawns_its_runners() {
 
     // The rank's load and its runners' profile run: every phase of a video request on its one
     // rank, a slot's row holding the largest trajectory, and its group's product sizes.
-    let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::fixtures::video_family(&crate::fixtures::checkpoint(&launch));
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let mut ranks =
         load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
@@ -724,8 +725,7 @@ fn a_meta_media_rank_opens_its_media_memory_and_spawns_its_runners() {
 #[ignore = "reads the headers of a released FastH3 checkpoint, which the repository does not hold"]
 fn a_media_group_holds_as_many_request_slots_as_its_ranks_shares_hold() {
     let launch = video_launch();
-    let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::fixtures::video_family(&crate::fixtures::checkpoint(&launch));
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let load = || load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
     let region = |open: &storage::runtime::Open, name: &str| {
@@ -808,8 +808,7 @@ fn a_parallel_group_takes_its_block_s_ranks_in_their_stated_order() {
     launch.devices = vec![0, 1, 2, 3];
     launch.world_size = 4;
 
-    let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::fixtures::video_family(&crate::fixtures::checkpoint(&launch));
     let runners = ModelRunner::of(&launch, family).unwrap().ranks().unwrap();
     assert_eq!(runners.len(), 4);
     for runner in &runners {
@@ -855,8 +854,7 @@ fn a_denoiser_block_forms_a_group_along_each_axis_of_its_partition() {
         launch.devices = vec![0, 1, 2, 3];
         launch.world_size = 4;
 
-        let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-        let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
+        let family = crate::fixtures::video_family(&crate::fixtures::checkpoint(&launch));
         let runners = ModelRunner::of(&launch, family).unwrap().ranks().unwrap();
         runners
             .iter()
@@ -932,8 +930,7 @@ fn every_denoising_rank_encodes_the_conditions_of_its_requests() {
     launch.devices = vec![0, 1];
     launch.world_size = 2;
 
-    let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::fixtures::video_family(&crate::fixtures::checkpoint(&launch));
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let ranks = load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
 
@@ -1017,8 +1014,7 @@ fn a_group_of_no_phase_spawns_a_worker_that_serves_nothing() {
     launch.devices = vec![0, 1, 2];
     launch.world_size = 3;
 
-    let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::fixtures::video_family(&crate::fixtures::checkpoint(&launch));
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let mut ranks =
         load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
@@ -1049,8 +1045,7 @@ fn the_conditioning_lies_with_the_text_encoder_and_the_denoising_group_reads_it(
     let server = StorageServer::start();
     let launch = split_launch();
 
-    let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::fixtures::video_family(&crate::fixtures::checkpoint(&launch));
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let mut ranks =
         load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
@@ -1171,8 +1166,7 @@ fn a_device_holds_a_rank_of_the_text_group_and_one_of_a_flow_replica() {
     assert_eq!(launch.engine_config.parallel.worker_groups.len(), 9);
 
     // Sixteen ranks, two on each device: text rank `i` and the rank of flow replica `i`.
-    let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::fixtures::video_family(&crate::fixtures::checkpoint(&launch));
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let placed = model_runner.ranks().unwrap();
     assert_eq!(placed.len(), 16);
@@ -1326,8 +1320,7 @@ fn two_host_ranks(layout: Layout, checkpoint: &Path) -> (EngineArgs, Vec<LoadedR
     let address = listener.local_addr().unwrap().to_string();
     let load = |host: &str, listener: Option<std::net::TcpListener>| {
         let launch = two_host_launch(layout, host, checkpoint);
-        let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-        let family = crate::process::family::resolve(&registry, checkpoint).unwrap();
+        let family = crate::fixtures::video_family(checkpoint);
         let model_runner = ModelRunner::of(&launch, family).unwrap();
         let meeting = Meeting::World(crate::parallel::Rendezvous {
             listener,
@@ -2151,8 +2144,7 @@ fn a_rank_opening_resolves_the_kernels_of_its_cache_over_its_region_s_units() {
 #[ignore = "reads the headers of a released FastH3 checkpoint, which the repository does not hold"]
 fn the_regions_of_a_media_group_serve_the_slots_it_kept() {
     let launch = video_launch();
-    let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
-    let family = crate::process::family::resolve(&registry, &fast_h3()).unwrap();
+    let family = crate::fixtures::video_family(&crate::fixtures::checkpoint(&launch));
     let model_runner = ModelRunner::of(&launch, family).unwrap();
     let ranks = load_ranks(model_runner.ranks().unwrap(), META, &launch, Meeting::Local).unwrap();
     let open = layout(&launch, &ranks).unwrap();

@@ -7,7 +7,8 @@
 //! an engine reports, against what its groups state.
 //!
 //! The text model is the Qwen3-MoE fixture of the `qwen3` crate, the media model a released
-//! FastH3 checkpoint (`crate::process::ranks::tests::fast_h3`) and the model with a vision tower
+//! FastH3 checkpoint (`crate::process::ranks::tests::fast_h3`) served by the MiniMax-H3 package
+//! (`testkit::layouts::package`) and the model with a vision tower
 //! a released Qwen3.6 checkpoint ([`qwen_vision`]), neither of which the repository holds, each
 //! loaded from its shard headers alone, and the schedule the built-in one; no GPU and no Build
 //! Server is touched.
@@ -435,7 +436,9 @@ fn a_meta_start_of_a_media_launch_builds_one_engine_whose_close_ends_the_session
     let server = StorageServer::start();
     let mut launch = video_launch();
     launch.engine_config.device.device = proto::config::DeviceKind::Meta;
-    let registry = nn::family::Registry::new([models::minimax_h3::family::FAMILY]).unwrap();
+    // The media launch's checkpoint resolves to the family of its deployment's module, so the
+    // engine holds no family of its own for it.
+    let registry = nn::family::Registry::new([]).unwrap();
     let storage = crate::memory::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),

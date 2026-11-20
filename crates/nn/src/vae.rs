@@ -35,18 +35,8 @@ use std::ops::Range;
 use tensor::{DType, Device, Tensor};
 
 use crate::capability::Splice;
-use crate::collective;
-use crate::error::{Error, Result};
 
-/// How a VAE splits each spatial axis of a raster into tiles ([`split_tiles`]): a deployment's
-/// choice, which trades the memory a tile's forward takes for the seams the blend hides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tiling {
-    /// The extent of one tile along an axis, in pixels.
-    pub tile: u32,
-    /// The fewest pixels two neighbouring tiles share, in pixels.
-    pub overlap: u32,
-}
+use crate::error::{Error, Result};
 
 /// One axis of `length` samples split into overlapping tiles of `tile` samples with at least
 /// `overlap` shared, on a grid of `alignment` samples: each tile's range, in order.
@@ -348,93 +338,6 @@ pub fn stitch_tiles(
         strips.push(Tensor::cat(&strip, strip[0].rank() - 1)?);
     }
     Ok(Tensor::cat(&strips, strips[0].rank() - 2)?)
-}
-
-/// A tiled encode: a model's per-tile forward over a grid, its results shared among the
-/// forward's ranks and stitched into one raster ([`stitch_tiles`]).
-///
-/// `encode(index)` returns tile `index`'s block, row-major over the grid of `rows` and
-/// `columns` (the tiles' ranges in cells of the stitched raster): `leading` extents (an
-/// encoder's `[channels, frames]`) and then its tile's rows and columns, in `dtype` elements.
-/// The tiles are shared among the ranks of the forward's group in contiguous shares,
-/// `ceil(tiles / ranks)` each, and gathered when the group has more than one rank, so every
-/// rank stitches every tile and the raster is the same on each.
-///
-/// # Errors
-///
-/// Ranges that are not an axis's tiles, a block of another extent or type than its tile, a
-/// shared grid whose tiles differ in extent, or the model's or a collective's refusal.
-pub fn tiled_encode(
-    rows: &[Range<usize>],
-    columns: &[Range<usize>],
-    leading: &[usize],
-    dtype: DType,
-    mut encode: impl FnMut(usize) -> Result<Tensor>,
-) -> Result<Tensor> {
-    const OWNER: &str = "tiled_encode";
-
-    covered(OWNER, rows)?;
-    covered(OWNER, columns)?;
-    let count = rows.len() * columns.len();
-    let block_of = |index: usize| {
-        let (row, column) = (index / columns.len(), index % columns.len());
-        [leading, &[rows[row].len(), columns[column].len()]].concat()
-    };
-
-    // A tile's block, checked against the extents and the element type its tile states.
-    let mut encoded = |index: usize| -> Result<Tensor> {
-        let block = encode(index)?;
-        let expected = block_of(index);
-
-        if block.dims() != expected || block.dtype() != dtype {
-            return Err(Error::shape(
-                OWNER,
-                format!(
-                    "tile {index} encoded {:?} {}, {expected:?} {} expected",
-                    block.dims(),
-                    ops::abi::name(block.dtype()),
-                    ops::abi::name(dtype)
-                ),
-            ));
-        }
-        Ok(block)
-    };
-
-    let (rank, ranks) =
-        collective::split().map_or((0, 1), |(rank, ranks)| (rank as usize, ranks as usize));
-    if ranks == 1 {
-        let tiles = (0..count)
-            .map(&mut encoded)
-            .collect::<Result<Vec<Tensor>>>()?;
-        return stitch_tiles(&tiles, rows, columns);
-    }
-
-    // The ranks gather equal shares, so the tiles they share are one extent.
-    let block = block_of(0);
-    if (1..count).any(|index| block_of(index) != block) {
-        return Err(Error::shape(
-            OWNER,
-            "the tiles a group shares are one extent".to_owned(),
-        ));
-    }
-
-    // This rank's contiguous share of the tiles, stacked. A share past the grid's last tile is
-    // gathered with the rest and never stitched, so its blocks are left unwritten.
-    let share = count.div_ceil(ranks);
-    let mine = (rank * share).min(count)..((rank + 1) * share).min(count);
-    let mut own = mine.map(&mut encoded).collect::<Result<Vec<Tensor>>>()?;
-    while own.len() < share {
-        own.push(ops::empty(block.as_slice(), dtype)?);
-    }
-    let own = Tensor::stack(&own, 0)?;
-
-    let gathered = ops::empty([&[share * ranks], block.as_slice()].concat(), dtype)?;
-    collective::all_gather(&own, &gathered)?;
-
-    let tiles = (0..count)
-        .map(|index| Ok(gathered.get(index)?))
-        .collect::<Result<Vec<Tensor>>>()?;
-    stitch_tiles(&tiles, rows, columns)
 }
 
 /// The temporal clips a long video is decoded in, as a family's frame rule states them: each

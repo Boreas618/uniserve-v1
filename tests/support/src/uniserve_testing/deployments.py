@@ -243,17 +243,20 @@ class Deployments:
         *,
         dependencies: Mapping[str, Any] | None = None,
         main: str | None = None,
+        lock: Path | None = None,
     ) -> Path:
         """Write the package of the deployment `name` whose own options are
         `config` (:meth:`config`) into the case's directory, with
-        `dependencies` and `main` as :func:`uniserve_testing.packages.write`
-        takes them; its directory, whose name is the deployment's.
+        `dependencies`, `main` and `lock` as
+        :func:`uniserve_testing.packages.write` takes them; its directory,
+        whose name is the deployment's.
         """  # noqa: D205
         return packages.write(
             self.directory / name,
             self.config(name, config),
             dependencies=dependencies,
             main=main,
+            lock=lock,
         )
 
     def environment(self, runtime: Path) -> dict[str, str]:
@@ -286,6 +289,7 @@ class Deployments:
         calibration: Path | None = None,
         dependencies: Mapping[str, Any] | None = None,
         main: str | None = None,
+        lock: Path | None = None,
     ) -> Iterator[Server]:
         """Serve the deployment `name` of the options `config` until the
         block ends, once its readiness record states it serves (with
@@ -319,6 +323,8 @@ class Deployments:
                 composed of packages (its model, its kernels).
             main: The package's ``src/main.rs``, which registers what its
                 dependencies implement.
+            lock: The lock file its dependencies resolve by, for a
+                deployment whose dependencies pull registry crates.
 
         The yielded server's ``package`` is the package's directory.
         """  # noqa: D205
@@ -333,7 +339,11 @@ class Deployments:
                 {"storage_config": {"transfer_calibration": str(calibration)}},
             )
         package = self.package(
-            name, merged(config, sized), dependencies=dependencies, main=main
+            name,
+            merged(config, sized),
+            dependencies=dependencies,
+            main=main,
+            lock=lock,
         )
         with ExitStack() as owned:
             if runtime is None:

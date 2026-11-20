@@ -71,7 +71,8 @@ def test_every_admitted_duration_and_prompt_length_replays(
                         "text_capacities": TEXT_CAPACITIES,
                     },
                 },
-            )
+            ),
+            **packages.minimax_h3(repository),
         ) as server,
         media.api(server) as api,
     ):

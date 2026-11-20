@@ -523,20 +523,13 @@ impl ExpertExchange {
 }
 
 /// The rows the tensor a request's packed prefix is gathered from holds, for a request of
-/// `layout`: the prompt's `text_rows` rows, then `condition_rows` condition rows, then one row
-/// of zeros ([`prefix_zero_row`]) that every generated and padding row of the packed sequence
-/// gathers.
+/// `layout`: the prompt's `text_rows` rows, then `condition_rows` condition rows, then one row of
+/// zeros that every generated and padding row of the packed sequence gathers.
 ///
 /// Execution allocates and fills that tensor and the denoiser's packing addresses it. The text
 /// and condition rows are capacities a request fills from their start.
 pub const fn prefix_rows(layout: &Layout) -> u32 {
-    prefix_zero_row(layout) + 1
-}
-
-/// The row of zeros of a packed prefix's source ([`prefix_rows`]): the row past the text and
-/// condition rows, which execution writes, at the same place for every request of a layout.
-pub const fn prefix_zero_row(layout: &Layout) -> u32 {
-    layout.text_rows + layout.condition_rows
+    layout.text_rows + layout.condition_rows + 1
 }
 
 /// One piece of raw media a request's conditions are built from.
@@ -1148,7 +1141,6 @@ mod tests {
             condition_elements: 0,
         };
 
-        assert_eq!(prefix_zero_row(&layout), 512 + 6144);
         assert_eq!(prefix_rows(&layout), 512 + 6144 + 1);
     }
 }

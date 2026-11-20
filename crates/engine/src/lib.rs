@@ -31,6 +31,8 @@
 pub mod batch;
 pub mod command;
 pub mod executor;
+#[cfg(test)]
+mod fixtures;
 pub mod memory;
 pub mod modules;
 mod package;

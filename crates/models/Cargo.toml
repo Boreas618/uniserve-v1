@@ -1,34 +1,15 @@
 [package]
 name = "models"
-description = "The native model families: the Qwen3-VL encoder, MiniMax-H3 and FastH3 (their configurations, module trees, checkpoint names and family values), and the Qwen text families' registrations, whose causal language models are model packages"
+description = "The model families the engine executable registers: the Qwen text families, whose causal language models are model packages"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
-# A model family computes on tensors and composes `nn` modules: the crate lists the
-# neural-network library, the tensor library and request processing, and nothing of the kernels,
-# the device backend or the platform.
+# A family is a request side of `processing` and the model `nn` states execution loads for it.
 [dependencies]
 nn.workspace = true
-tensor.workspace = true
 processing.workspace = true
-# The latent layout a video family's packing and decoders state (`proto::video::Layout`), which
-# `nn` does not re-export beside the tensor library's own `Layout`.
-proto.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-# The pipeline a video family declares (`uniserve::video::Pipeline`).
-uniserve.workspace = true
-
-# The integration tests' checkpoints, fixtures, released checkpoints and meta forwards
-# (`crates/nn/testing`), and the temporary directories they write tiny checkpoints into. The
-# denoiser's unit test installs a meta context of its own, which the library target names
-# nothing of.
-[dev-dependencies]
-nn-testing.workspace = true
-ops.workspace = true
-tempfile.workspace = true
 
 [features]
 # The paths of the tiny checkpoints this crate's tests hold (`models::fixtures`), for the tests

@@ -391,6 +391,7 @@ def _exercise(
 )
 def test_block_bindings_release_cancelled_requests(
     deployments: Deployments,
+    repository: Path,
     tmp_path: Path,
     layout: str,
     grouping: str,
@@ -405,7 +406,8 @@ def test_block_bindings_release_cancelled_requests(
     payloads = _payloads(shapes)
 
     with deployments.serve(
-        _options(workers, max_running_requests, shapes)
+        _options(workers, max_running_requests, shapes),
+        **packages.minimax_h3(repository),
     ) as server:
         _exercise(server, payloads, shapes, tmp_path)
 
@@ -421,6 +423,7 @@ def test_block_bindings_release_cancelled_requests(
 def test_block_bindings_on_two_hosts_release_cancelled_requests(
     deployments: Deployments,
     peer_host: RemoteHost,
+    repository: Path,
     tmp_path: Path,
     layout: str,
     grouping: str,
@@ -456,6 +459,7 @@ def test_block_bindings_on_two_hosts_release_cancelled_requests(
             merged(_options(workers, 2, shapes), two_hosts(peer_host)),
             serving=False,
             calibration=calibration,
+            **packages.minimax_h3(repository),
         ) as server,
         deployments.follower(
             peer_host,
@@ -519,6 +523,7 @@ def test_replicas_on_two_hosts_serve_complete_media(
                 },
             ),
             serving=False,
+            **packages.minimax_h3(repository),
         ) as server,
         deployments.follower(peer_host, server),
         media.api(server) as api,
@@ -562,7 +567,8 @@ def test_video_jobs_retain_content_and_cancel_active_work(
                     # share.
                     "mem_fraction_static": 0.92,
                 },
-            )
+            ),
+            **packages.minimax_h3(repository),
         ) as server,
         media.api(server) as api,
     ):
