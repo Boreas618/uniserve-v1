@@ -1,4 +1,4 @@
-//! Model family metadata and parallel partition values (`specs/core.md` C4).
+//! Model family metadata and parallel partition values.
 //!
 //! All legacy per-modality capability traits (`VideoFamily`, `VideoCheckpoint`, `VideoModel`,
 //! and modality `Model` enums) are removed; every model runs uniformly through
@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 
 use crate::collective::Split;
-use crate::Result;
 
 pub use proto::video::{
     ConditionBounds, ConditionMediaKind as ConditionMedia, Description, LayoutCapacity,
@@ -41,41 +40,6 @@ impl PartialEq for Family {
 }
 
 impl Eq for Family {}
-
-/// Registry resolving checkpoint classes to request-processing family rules.
-#[derive(Clone, Debug, Default)]
-pub struct Registry {
-    families: Vec<Family>,
-    claims: processing::Registry,
-}
-
-impl Registry {
-    /// A registry of `families`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when two families claim the same checkpoint class.
-    pub fn new(families: impl IntoIterator<Item = Family>) -> Result<Self> {
-        let families: Vec<Family> = families.into_iter().collect();
-        let claims = processing::Registry::new(families.iter().map(|family| family.request))
-            .map_err(|error| crate::Error::Unsupported(error.to_string()))?;
-        Ok(Self { families, claims })
-    }
-
-    /// The family a checkpoint declares by its class.
-    pub fn by_class(&self, class: &str) -> Option<Family> {
-        let claimed = self.claims.by_class(class)?;
-        self.families
-            .iter()
-            .find(|family| family.request == claimed)
-            .cloned()
-    }
-
-    /// Every family, in registration order.
-    pub fn families(&self) -> &[Family] {
-        &self.families
-    }
-}
 
 /// The expert slots of each routed layer, by module path: entry `i` is the checkpoint expert
 /// held in slot `i`.
@@ -159,48 +123,3 @@ pub const QWEN3_5_MOE: Family = Family {
 pub const QWEN4_EXP: Family = Family {
     request: processing::qwen::QWEN4_EXP,
 };
-
-#[cfg(test)]
-mod tests {
-    use processing::{ChatProfile, Serving};
-
-    use super::*;
-
-    const CHAT: Family = Family {
-        request: processing::Family {
-            id: "chat",
-            root: processing::RootFile::Config,
-            classes: &["ChatForCausalLM"],
-            serving: Serving::Chat(ChatProfile {
-                reasoning: None,
-                tool_calls: None,
-                images: None,
-                checkpoint: processing::ChatCheckpoint {
-                    context_length: &["max_position_embeddings"],
-                    chat_template: processing::ChatTemplate::FileOrTokenizerConfig(
-                        "chat_template.jinja",
-                    ),
-                },
-            }),
-        },
-    };
-
-    #[test]
-    fn a_family_is_found_by_its_declared_class() {
-        let registry = Registry::new([CHAT]).unwrap();
-        assert_eq!(registry.by_class("ChatForCausalLM"), Some(CHAT));
-        assert_eq!(registry.by_class("chat_model"), None);
-    }
-
-    #[test]
-    fn two_families_may_not_claim_one_class() {
-        let second = Family {
-            request: processing::Family {
-                id: "second",
-                ..CHAT.request
-            },
-        };
-        let error = Registry::new([CHAT, second]).unwrap_err();
-        assert!(error.to_string().contains("ChatForCausalLM"), "{error}");
-    }
-}

@@ -3,7 +3,7 @@
 //! Each compilation is a process of its own, the compile environment's interpreter running the
 //! compile driver ([`crate::Environment::compile`]) in a workspace that holds the source's files,
 //! so a compiler's crash, its memory and its time are never the serving engine's. The jobs of a
-//! host are bounded under backend assumption J1 (`specs/core.md` §2.3, §6.4):
+//! host are bounded under backend assumption J1:
 //!
 //! - **in parallelism**: a job runs only while it holds one of the host's `max_jobs` slots, a
 //!   lock file of the host's job directory (`flock`), so every process of the host that compiles

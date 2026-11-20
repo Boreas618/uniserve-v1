@@ -18,7 +18,7 @@ pub(super) fn head_projection(stated: HeadProjection) -> Projection {
 impl ModelRunner {
     /// Refuses a text deployment whose serving groups do not split the model alike, or that
     /// splits it over pipeline stages or sequence members beside an expert union of
-    /// `union_ranks` members (`specs/engine-worker-port.md` §7.1): the session states one KV unit
+    /// `union_ranks` members: the session states one KV unit
     /// layout for every group, from the first rank's cache, and a prefill group's rank hands its
     /// units to the decode group's rank of the same position.
     ///
@@ -69,7 +69,7 @@ impl ModelRunner {
 
     /// This model runner as the deployment's rank `rank` in the text group that places it: its
     /// group, its position in the group's parallel order (`parallel_order`) and its split along
-    /// the group's one axis (`specs/engine-worker-port.md` §7.1). The group's `model` block
+    /// the group's one axis. The group's `model` block
     /// states its degrees, of which one is the group's rank count and the others one.
     ///
     /// # Errors

@@ -77,14 +77,23 @@ impl Videos {
             (_, "/v1/videos" | "/v1/videos/sync") => Err(not_allowed(http)),
             (method, path) => {
                 let below = path.strip_prefix("/v1/videos/").unwrap_or_default();
+                if below.is_empty() {
+                    return Err(failure(&refusal(
+                        404,
+                        "route_not_found",
+                        format!("no route serves {method} {path}"),
+                    )));
+                }
                 match (method, below.split_once('/')) {
-                    (_, Some((_, rest))) if rest != "content" => Err(failure(&refusal(
+                    ("GET", Some((id, "content"))) if !id.is_empty() => Ok(Request::content(id)),
+                    (_, Some((id, "content"))) if !id.is_empty() => Err(not_allowed(http)),
+                    ("POST", Some((id, "cancel"))) if !id.is_empty() => Ok(Request::cancel(id)),
+                    (_, Some((id, "cancel"))) if !id.is_empty() => Err(not_allowed(http)),
+                    (_, Some(_)) => Err(failure(&refusal(
                         404,
                         "route_not_found",
                         format!("no route serves {method} {path}"),
                     ))),
-                    ("GET", Some((id, _))) => Ok(Request::content(id)),
-                    (_, Some(_)) => Err(not_allowed(http)),
                     ("GET", None) => Ok(Request::retrieve(below)),
                     ("DELETE", None) => Ok(Request::cancel(below)),
                     (_, None) => Err(not_allowed(http)),
@@ -109,7 +118,10 @@ impl Videos {
             })
             .collect();
         let media = outputs.iter().find_map(|output| match output {
-            Output::Media { content_type, .. } => Some(content_type.as_str()),
+            Output::Media {
+                content_type,
+                length,
+            } => Some((content_type.as_str(), *length)),
             _ => None,
         });
 
@@ -121,11 +133,12 @@ impl Videos {
             (Some(Action::Cancel(_)), Some(job), _) => {
                 document(&json!({"id": job.id, "object": "video.deleted", "deleted": true}))
             }
-            (Some(Action::Video { .. }), Some(job), Some(content_type))
+            (Some(Action::Video { .. }), Some(job), Some((content_type, length)))
                 if !request.is_background() =>
             {
                 let mut response = http::Response::new(200)
                     .header("content-type", content_type)
+                    .header("content-length", length.to_string())
                     .header("x-video-size", job.size.clone())
                     .header("x-video-num-frames", job.num_frames.to_string())
                     .header("x-video-fps", job.fps.to_string());
@@ -142,9 +155,9 @@ impl Videos {
                 }
                 response
             }
-            (Some(Action::Content(_)), _, Some(content_type)) => {
-                http::Response::new(200).header("content-type", content_type)
-            }
+            (Some(Action::Content(_)), _, Some((content_type, length))) => http::Response::new(200)
+                .header("content-type", content_type)
+                .header("content-length", length.to_string()),
             (_, Some(job), _) => document(&video(job)),
             _ => failure(&refusal(
                 500,
@@ -217,5 +230,165 @@ impl Handler for Capabilities {
             Some(Action::Reply(bytes)) => bytes.clone(),
             _ => Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uniserve::handler::JobStatus;
+
+    use super::*;
+
+    fn sample_job(id: &str) -> Job {
+        Job {
+            id: id.to_owned(),
+            model: "minimax-h3".to_owned(),
+            created_at: 1_700_000_000,
+            completed_at: Some(1_700_000_010),
+            expires_at: Some(1_700_003_610),
+            seconds: "5.17".to_owned(),
+            num_frames: 124,
+            fps: 24,
+            size: "1344x768".to_owned(),
+            status: JobStatus::Completed,
+            phase: None,
+            completed_steps: 8,
+            total_steps: 8,
+            inference_time_s: Some(9.5),
+            stage_durations: Some([("denoising".to_owned(), 7.2)].into_iter().collect()),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn video_routes_accept_sync_jobs_cancel_and_content() {
+        let sync = Videos
+            .accept_http(&http::Request::new(
+                "POST",
+                "/v1/videos/sync",
+                vec![("content-type".to_owned(), "application/json".to_owned())],
+                br#"{"prompt":"ocean"}"#.to_vec(),
+            ))
+            .unwrap();
+        assert!(!sync.is_background());
+        assert!(matches!(sync.action(), Some(Action::Video { .. })));
+
+        let bg = Videos
+            .accept_http(&http::Request::new(
+                "POST",
+                "/v1/videos",
+                vec![("content-type".to_owned(), "application/json".to_owned())],
+                br#"{"prompt":"ocean"}"#.to_vec(),
+            ))
+            .unwrap();
+        assert!(bg.is_background());
+        assert!(matches!(bg.action(), Some(Action::Video { .. })));
+
+        let list = Videos
+            .accept_http(&http::Request::new("GET", "/v1/videos", vec![], vec![]))
+            .unwrap();
+        assert_eq!(list.action(), Some(&Action::List));
+
+        let get = Videos
+            .accept_http(&http::Request::new("GET", "/v1/videos/vid_1", vec![], vec![]))
+            .unwrap();
+        assert_eq!(get.action(), Some(&Action::Retrieve("vid_1".to_owned())));
+
+        let del = Videos
+            .accept_http(&http::Request::new(
+                "DELETE",
+                "/v1/videos/vid_1",
+                vec![],
+                vec![],
+            ))
+            .unwrap();
+        assert_eq!(del.action(), Some(&Action::Cancel("vid_1".to_owned())));
+
+        let post_cancel = Videos
+            .accept_http(&http::Request::new(
+                "POST",
+                "/v1/videos/vid_1/cancel",
+                vec![],
+                vec![],
+            ))
+            .unwrap();
+        assert_eq!(
+            post_cancel.action(),
+            Some(&Action::Cancel("vid_1".to_owned()))
+        );
+
+        let content = Videos
+            .accept_http(&http::Request::new(
+                "GET",
+                "/v1/videos/vid_1/content",
+                vec![],
+                vec![],
+            ))
+            .unwrap();
+        assert_eq!(content.action(), Some(&Action::Content("vid_1".to_owned())));
+
+        // Wrong method on `/cancel` returns 405; unknown subpath returns 404.
+        let wrong_cancel = Videos
+            .accept_http(&http::Request::new(
+                "GET",
+                "/v1/videos/vid_1/cancel",
+                vec![],
+                vec![],
+            ))
+            .unwrap_err();
+        assert_eq!(wrong_cancel.status(), 405);
+
+        let unknown = Videos
+            .accept_http(&http::Request::new(
+                "GET",
+                "/v1/videos/vid_1/other",
+                vec![],
+                vec![],
+            ))
+            .unwrap_err();
+        assert_eq!(unknown.status(), 404);
+    }
+
+    #[test]
+    fn media_responses_carry_exact_content_length_and_metadata_headers() {
+        let job = sample_job("vid_42");
+        let sync_req = Request::video("application/json", Vec::new());
+        let sync_wire = Videos.respond(
+            &sync_req,
+            &[
+                Output::Job(Box::new(job.clone())),
+                Output::Media {
+                    content_type: "video/mp4".to_owned(),
+                    length: 123_456,
+                },
+            ],
+        );
+        let sync_head = String::from_utf8(sync_wire).unwrap();
+        assert!(sync_head.starts_with("HTTP/1.1 200 OK\r\n"), "{sync_head}");
+        assert!(sync_head.contains("content-type: video/mp4\r\n"), "{sync_head}");
+        assert!(sync_head.contains("content-length: 123456\r\n"), "{sync_head}");
+        assert!(sync_head.contains("x-video-size: 1344x768\r\n"), "{sync_head}");
+        assert!(sync_head.contains("x-video-num-frames: 124\r\n"), "{sync_head}");
+        assert!(sync_head.contains("x-video-fps: 24\r\n"), "{sync_head}");
+        assert!(sync_head.ends_with("\r\n\r\n"), "{sync_head}");
+
+        let content_req = Request::content("vid_42");
+        let content_wire = Videos.respond(
+            &content_req,
+            &[Output::Media {
+                content_type: "video/mp4".to_owned(),
+                length: 65_536,
+            }],
+        );
+        let content_head = String::from_utf8(content_wire).unwrap();
+        assert!(content_head.starts_with("HTTP/1.1 200 OK\r\n"), "{content_head}");
+        assert!(content_head.contains("content-type: video/mp4\r\n"), "{content_head}");
+        assert!(content_head.contains("content-length: 65536\r\n"), "{content_head}");
+        assert!(content_head.ends_with("\r\n\r\n"), "{content_head}");
+
+        let cancel_req = Request::cancel("vid_42");
+        let cancel_wire = Videos.respond(&cancel_req, &[Output::Job(Box::new(job))]);
+        let cancel_text = String::from_utf8(cancel_wire).unwrap();
+        assert!(cancel_text.contains("\"deleted\":true"), "{cancel_text}");
     }
 }

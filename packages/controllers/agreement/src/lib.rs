@@ -13,6 +13,8 @@
 //! The deployment states the bound the trial rolls back at as a threshold on these metrics
 //! (`update_config.rollback.metrics`): `departed_tokens_total = 0` rolls back the update at the
 //! first token it departs on beyond a near tie.
+//!
+//! Register this standalone probe package in a deployment's `main` via [`register`].
 
 use uniserve::prelude::*;
 

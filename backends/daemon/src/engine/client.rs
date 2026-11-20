@@ -79,7 +79,7 @@ pub enum EngineOp {
         deployment: f64,
         groups: std::collections::BTreeMap<String, f64>,
     },
-    /// Forwards raw connection bytes to the engine's wasm protocol `Handler` (`specs/core.md` C6).
+    /// Forwards raw connection bytes to the engine's wasm protocol `Handler`.
     HandleBytes {
         connection: u64,
         input: Vec<u8>,

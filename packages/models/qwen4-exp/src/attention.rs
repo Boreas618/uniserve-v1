@@ -30,12 +30,12 @@
 //! heads read: its share of them, or, when the split exceeds them, the one head its consecutive
 //! ranks share (`Split::over`). The indexer is replicated: every rank selects the same tokens.
 
-use layers::nn::{Linear, Rotary};
+use layers::nn::{Linear, Rotary, centred_rms_norm as norm};
 use layers::ops::{
     ActAndMul, ActAndMulArgs, ApplyRotaryEmb, ApplyRotaryEmbArgs, IndexKeys, IndexKeysArgs,
     IndexPut, IndexPutArgs, IndexScores, IndexScoresArgs, IndexedAttention, IndexedAttentionArgs,
-    KvWrite, KvWriteArgs, QkNormRope, QkNormRopeArgs, Ring, RingArgs, RmsNorm as RmsNormOp,
-    RmsNormArgs, TopK, TopKArgs, activation, binary,
+    KvWrite, KvWriteArgs, QkNormRope, QkNormRopeArgs, Ring, RingArgs, TopK, TopKArgs, activation,
+    binary,
 };
 use layers::prelude::*;
 
@@ -539,19 +539,6 @@ impl Attention {
             .contiguous()?
             .reshape(&[tokens, self.selection])
     }
-}
-
-/// `x`, `[n, width]`, normalized by the zero-centred `gain`, in its element type.
-pub(crate) fn norm(x: &Tensor, gain: &Tensor, eps: f32) -> Result<Tensor> {
-    let mut out = x.like();
-    call::<RmsNormOp>(RmsNormArgs {
-        x,
-        weight: gain,
-        eps,
-        centred: true,
-        out: &mut out,
-    })?;
-    Ok(out)
 }
 
 /// `x`, `[tokens, heads, width]`, turned by the factors `(cos, sin)` over its leading channels.

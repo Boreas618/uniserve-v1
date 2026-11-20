@@ -7,8 +7,12 @@
 //! offsets; these types hold the codec work and the assembly's state only.
 
 use crate::codec;
+#[cfg(feature = "ffmpeg")]
 use crate::ffi;
 use crate::{Error, Result};
+
+#[cfg(not(feature = "ffmpeg"))]
+static NEXT_CONTAINER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// An MP4 being assembled from encoded units and one audio track.
 ///
@@ -18,7 +22,12 @@ use crate::{Error, Result};
 /// one unit's packets by the offset it is given and returns where the unit
 /// ends, the offset of the unit that follows.
 pub struct Container {
+    #[cfg(feature = "ffmpeg")]
     muxer: ffi::OpenMuxer,
+    #[cfg(not(feature = "ffmpeg"))]
+    id: u64,
+    #[cfg(not(feature = "ffmpeg"))]
+    active: bool,
 }
 
 impl Container {
@@ -45,10 +54,20 @@ impl Container {
                 "audio track length and rate must be positive",
             ));
         }
-        let silence = vec![0i16; samples * 2];
-        let audio_template = codec::encode_audio_track(&silence, samples, audio_rate)?;
-        let muxer = ffi::OpenMuxer::open(first_unit, &audio_template, frame_rate, audio_rate)?;
-        Ok(Self { muxer })
+        #[cfg(feature = "ffmpeg")]
+        {
+            let silence = vec![0i16; samples * 2];
+            let audio_template = codec::encode_audio_track(&silence, samples, audio_rate)?;
+            let muxer = ffi::OpenMuxer::open(first_unit, &audio_template, frame_rate, audio_rate)?;
+            Ok(Self { muxer })
+        }
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            let id = NEXT_CONTAINER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::subprocess::shared_client()
+                .open_container(id, first_unit, frame_rate, audio_rate)?;
+            Ok(Self { id, active: true })
+        }
     }
 
     /// Muxes one unit's packets at decode-time `offset`.
@@ -61,7 +80,14 @@ impl Container {
     /// [`crate::Error::Invalid`] when `unit` has no video stream;
     /// [`crate::Error::Codec`] when demuxing or muxing fails.
     pub fn append(&mut self, unit: &[u8], offset: i64) -> Result<i64> {
-        self.muxer.append(unit, offset)
+        #[cfg(feature = "ffmpeg")]
+        {
+            self.muxer.append(unit, offset)
+        }
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            crate::subprocess::shared_client().append_container(self.id, unit, offset)
+        }
     }
 
     /// Muxes the encoded audio track and closes the container.
@@ -72,12 +98,37 @@ impl Container {
     ///
     /// [`crate::Error::Invalid`] when the track has no audio or the container
     /// came out empty; [`crate::Error::Codec`] when demuxing or muxing fails.
-    pub fn finish(self, audio: &[u8]) -> Result<Vec<u8>> {
-        let bytes = self.muxer.finish(audio)?;
-        if bytes.is_empty() {
-            return Err(Error::invalid("media mux produced an empty container"));
+    pub fn finish(mut self, audio: &[u8]) -> Result<Vec<u8>> {
+        #[cfg(feature = "ffmpeg")]
+        {
+            let _ = &mut self;
+            let bytes = self.muxer.finish(audio)?;
+            if bytes.is_empty() {
+                return Err(Error::invalid("media mux produced an empty container"));
+            }
+            Ok(bytes)
         }
-        Ok(bytes)
+        #[cfg(not(feature = "ffmpeg"))]
+        {
+            use proto::media::ArtifactMedia as _;
+            self.active = false;
+            let mapped = crate::subprocess::shared_client().finish_container(self.id, audio)?;
+            let bytes = mapped.bytes().to_vec();
+            if bytes.is_empty() {
+                return Err(Error::invalid("media mux produced an empty container"));
+            }
+            Ok(bytes)
+        }
+    }
+}
+
+#[cfg(not(feature = "ffmpeg"))]
+impl Drop for Container {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = crate::subprocess::shared_client().close_container(self.id);
+        }
     }
 }
 

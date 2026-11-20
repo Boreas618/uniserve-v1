@@ -1,4 +1,4 @@
-//! Each node's copy of the source a deployment's module is built from (`specs/design.md` §3.1,
+//! Each node's copy of the source a deployment's module is built from (the architecture documentation,
 //! §8.1).
 //!
 //! A deployment of several nodes serves one package, which the command names on the leader's

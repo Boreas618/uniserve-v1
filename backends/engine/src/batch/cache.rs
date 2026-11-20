@@ -1,4 +1,4 @@
-//! Declaration-driven context retention policies reported by workers (`specs/core.md` C3).
+//! Declaration-driven context retention policies reported by workers.
 //!
 //! Replaces the fixed `CacheGroupKind` enum with [`ContextPolicy`], parameterized solely by the
 //! properties a model's `Model::state` declares (`Kind::{Append, Overwrite}`, `window`,
@@ -15,7 +15,7 @@ enum KindSerde {
     Overwrite,
 }
 
-/// Declaration-driven retention and keying policy of one context group (`specs/core.md` C3).
+/// Declaration-driven retention and keying policy of one context group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ContextPolicy {
     /// How positions evolve: appended once or overwritten in place with block-boundary snapshots.

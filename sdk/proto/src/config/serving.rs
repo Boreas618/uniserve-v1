@@ -114,23 +114,19 @@ pub struct LoadConfig {
     /// `"dummy"`, etc.).
     #[serde(default = "default_load_format")]
     pub format: String,
-    /// A plugin's weight source (`scheme://...`) that streams the
-    /// checkpoint's tensors in place of its files; the files when unset.
-    pub weights: Option<String>,
 }
 
 impl Default for LoadConfig {
     fn default() -> Self {
         Self {
             format: default_load_format(),
-            weights: None,
         }
     }
 }
 
 /// Tokens per KV page when a deployment states no `kv_cache_config.block_size`: the largest page
 /// the paged-attention packages read, which keeps a request's page table narrowest. A block of the
-/// buffer pool's KV classes is one page (`specs/buffer-pool.md` §6).
+/// buffer pool's KV classes is one page.
 pub const DEFAULT_BLOCK_SIZE: u32 = 64;
 
 /// The host KV cache's tokens per device KV cache token when a deployment states neither
@@ -339,7 +335,7 @@ impl Default for LoggingConfig {
 
 /// What the engine's host ranges and the request timelines show (`profiling_config`,
 /// `docs/profiling.md`). What a deployment measures of its own calls, kernels and functions is
-/// its probes' (`specs/design.md` §9), which its package registers.
+/// its probes', which its package registers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProfilingConfig {

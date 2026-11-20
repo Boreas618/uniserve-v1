@@ -155,7 +155,10 @@ impl WeightBinding {
         here: Result<Vec<WeightsUpdated>>,
         responses: Vec<(u32, PendingResponse)>,
     ) -> Result<Vec<WeightsUpdated>> {
-        let there = decode_responses::<Vec<WeightsUpdated>>(responses);
+        let there = collect_replies(responses, |reply| match reply {
+            OperatedReply::WeightsUpdated(reports) => Ok(reports),
+            other => Err(other),
+        });
         if let Err(error) = &there {
             lock(&self.poisoned).get_or_insert_with(|| error.to_string());
         }

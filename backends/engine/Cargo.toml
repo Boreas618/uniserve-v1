@@ -9,11 +9,11 @@ publish = false
 # data-parallel rank, the executor each scheduler hands its batches to, one
 # worker thread per device with the runners, captured graphs, sampler and device
 # memory it serves from, and the generation update between them
-# (`engine → nn → ops → platform`, beside the tensor library). The library
-# dispatches by computational capability and names no concrete model; its
-# `command` is the `engine` command of the `uniserve` executable, which loads
-# the model families `models` registers and which a node's daemon starts from
-# its own image.
+# (`engine -> nn -> ops -> platform`, beside `tensor` and `registry`). The
+# library dispatches by computational capability and links no concrete model
+# package; its `command` is the `engine` command of the `uniserve` executable,
+# which loads WebAssembly model, protocol, schedule, runner, and kernel packages
+# through `backends/registry`.
 
 [dependencies]
 anyhow.workspace = true
@@ -74,7 +74,7 @@ tracing.workspace = true
 # The interface crate: the messages and the byte layout a model package's calls cross the module
 # boundary with.
 uniserve.workspace = true
-uniserve-core.workspace = true
+uniserve-core = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 # SGLang's block hashes, which the KV events' test computes as SGLang does.

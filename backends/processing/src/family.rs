@@ -12,7 +12,11 @@
 
 pub use crate::protocol::{ResolveError, RootFile};
 
-use crate::serving::Serving;
+use serde_json::Map;
+
+use crate::image::{ImageFamily, ImageProcessor};
+use crate::serving::{ChatProfile, Serving};
+use crate::video::VideoFamily;
 
 /// One model family, as its checkpoints declare it and request processing serves it.
 #[derive(Clone, Copy)]
@@ -98,6 +102,89 @@ impl Registry {
     /// the files a checkpoint is resolved from.
     pub fn root_files(&self) -> Vec<RootFile> {
         crate::protocol::root_files(&self.families)
+    }
+
+    /// A registry populated with every built-in request-processing family.
+    ///
+    /// Shared callers (such as engine chat preprocessing or video request lowering) resolve
+    /// checkpoints through this registry rather than naming concrete model families directly.
+    #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "built-in families are static and claim distinct checkpoint classes"
+    )]
+    pub fn builtin() -> Self {
+        Self::new([
+            crate::qwen::QWEN3,
+            crate::qwen::QWEN3_5_MOE,
+            crate::qwen::QWEN4_EXP,
+            crate::minimax_h3::FAMILY,
+        ])
+        .expect("built-in families claim distinct checkpoint classes")
+    }
+
+    /// Resolves a checkpoint's `config.json` text to its [`ChatProfile`], if a registered chat
+    /// family claims the declared architecture.
+    pub fn resolve_chat_profile(&self, config_text: &str) -> Option<ChatProfile> {
+        let family = self.resolve([(RootFile::Config, config_text)]).ok()?;
+        match family.serving {
+            Serving::Chat(profile) => Some(profile),
+            Serving::Video(_) => None,
+        }
+    }
+
+    /// Resolves a checkpoint's root files to its [`VideoFamily`], if a registered video family
+    /// claims the declared pipeline class.
+    pub fn resolve_video_family<'a>(
+        &self,
+        files: impl IntoIterator<Item = (RootFile, &'a str)>,
+    ) -> Option<&'static dyn VideoFamily> {
+        let family = self.resolve(files).ok()?;
+        match family.serving {
+            Serving::Video(video) => Some(video),
+            Serving::Chat(_) => None,
+        }
+    }
+
+    /// Binds a checkpoint's [`ImageProcessor`] from `profile` (when the resolved chat family
+    /// declares image support) or by probing registered chat families whose processor files exist
+    /// via `read_file`.
+    pub fn bind_image_processor(
+        &self,
+        profile: Option<ChatProfile>,
+        read_file: impl Fn(&str) -> Option<String>,
+    ) -> Option<Box<dyn ImageProcessor>> {
+        let try_bind = |images: &'static dyn ImageFamily| -> Option<Box<dyn ImageProcessor>> {
+            let names = images.processor_files();
+            if names.is_empty() {
+                return images.bind(&[], &Map::new()).ok();
+            }
+            let first = read_file(names[0])?;
+            let mut contents = Vec::with_capacity(names.len());
+            contents.push(first);
+            for &name in &names[1..] {
+                // Some checkpoints publish only the primary image processor file; mirror it when
+                // a companion video processor file is omitted.
+                contents.push(read_file(name).unwrap_or_else(|| contents[0].clone()));
+            }
+            images.bind(&contents, &Map::new()).ok()
+        };
+
+        if let Some(images) = profile.and_then(|p| p.images)
+            && let Some(processor) = try_bind(images)
+        {
+            return Some(processor);
+        }
+
+        for family in &self.families {
+            if let Serving::Chat(candidate) = family.serving
+                && let Some(images) = candidate.images
+                && let Some(processor) = try_bind(images)
+            {
+                return Some(processor);
+            }
+        }
+        None
     }
 
     /// The family a checkpoint declares in its root files: `files` holds the text of each of
@@ -248,5 +335,38 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn builtin_registry_resolves_chat_video_and_image_processors() {
+        let registry = Registry::builtin();
+
+        let chat_profile = registry
+            .resolve_chat_profile(r#"{"architectures": ["Qwen3ForCausalLM"]}"#)
+            .expect("built-in chat family resolves");
+        assert!(chat_profile.reasoning.is_some());
+        assert_eq!(chat_profile.tool_calls, Some(crate::ToolCallFormat::Json));
+
+        let causal_v4 = registry
+            .resolve_chat_profile(r#"{"architectures": ["Qwen4ExpForCausalLM"]}"#)
+            .expect("causal variant resolves");
+        assert_eq!(causal_v4.tool_calls, Some(crate::ToolCallFormat::Xml));
+        assert!(causal_v4.images.is_some());
+
+        let video = registry.resolve_video_family([(
+            RootFile::ModularIndex,
+            r#"{"_class_name": "MiniMaxH3ModularPipeline"}"#,
+        )]);
+        assert!(video.is_some());
+
+        let proc_json = r#"{"patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+            "size": {"shortest_edge": 65536, "longest_edge": 16777216}}"#;
+        let bound = registry.bind_image_processor(Some(causal_v4), |name| {
+            (name == "preprocessor_config.json").then(|| proc_json.to_owned())
+        });
+        assert!(
+            bound.is_some(),
+            "image processor binds even when companion video config is omitted"
+        );
     }
 }

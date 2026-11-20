@@ -17,8 +17,7 @@ use std::collections::BTreeSet;
 pub use proto_derive::Reload;
 use serde::{Deserialize, Serialize};
 
-/// How a change of an option takes effect, from the lightest to the heaviest
-/// (`specs/configuration.md` §7).
+/// How a change of an option takes effect, from the lightest to the heaviest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {

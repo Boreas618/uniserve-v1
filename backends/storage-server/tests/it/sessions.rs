@@ -340,7 +340,7 @@ pub(crate) fn serve_a_session(server: &Running) {
     );
 }
 
-/// The operator's `list` prints each deployment's buffer pool as `specs/buffer-pool.md` §8 states
+/// The operator's `list` prints each deployment's buffer pool as the architecture documentation states
 /// it, a line each: the blocks of each region and class in each observed state, each worker group's `completed` word with the stamps of what waits on it,
 /// and each request whose copies are in flight.
 #[test]
@@ -1204,7 +1204,7 @@ fn an_engine_s_session_closes_once_its_processes_are_out() {
     // An engine process opens the session of epoch 0, attaches an owner, closes its connection
     // once the server acted on its requests, and stays until its standard input ends.
     let open_layout = layout(0);
-    let open = ::storage::protocol::encode(&::storage::serde_core::OpenRef(&open_layout)).unwrap();
+    let open = ::storage::protocol::encode(&open_layout).unwrap();
     let arguments = [
         "--socket".to_owned(),
         server.socket.display().to_string(),

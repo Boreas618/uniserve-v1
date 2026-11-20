@@ -31,10 +31,11 @@ use std::sync::{Arc, OnceLock};
 
 use ::storage::protocol::LinkEnd;
 use platform::{DeviceId, PeerMapping, Protection, ShareableHandle};
+use uniserve::kv::Transport;
 
 use super::devices::Gpus;
-use super::mooncake;
-use super::nixl;
+use super::network::Network;
+use super::transport::{LocalRegion, MemoryKind, PerTransport, RemoteRegistration};
 
 /// A mapping made once, or why it could not be made.
 type Once<T> = OnceLock<Result<T, String>>;
@@ -64,13 +65,10 @@ pub(super) struct Mapping {
     device: Option<(DeviceId, Vec<DeviceId>)>,
     /// Drops what live GPU sessions made for this allocation once no copy holds it.
     on_drop: Arc<dyn Fn(u64) + Send + Sync>,
-    /// A host allocation's registration with the process's NIXL agent, made
-    /// at its first READ or exposure. It is undone before the mapping it
-    /// registers is unmapped: fields drop in declaration order.
-    nixl: Once<nixl::Registration>,
-    /// A host allocation's registration with the process's Transfer Engine, made at its first
-    /// transfer or exposure over Mooncake, undone before the mapping as `nixl` is.
-    mooncake: Once<mooncake::Registration>,
+    /// A host allocation's per-transport RDMA registrations (NIXL and Mooncake), made at first
+    /// transfer or exposure. Declared before `host` so registrations deregister before the host
+    /// mapping is unmapped.
+    remote: PerTransport<Once<RemoteRegistration>>,
     host: Once<HostMap>,
     /// The host NUMA node a host allocation's first page lies on, found at
     /// its first use.
@@ -103,8 +101,7 @@ impl Mapping {
             writable,
             device,
             on_drop,
-            nixl: OnceLock::new(),
-            mooncake: OnceLock::new(),
+            remote: PerTransport::default(),
             host: OnceLock::new(),
             node: OnceLock::new(),
             descriptor,
@@ -238,75 +235,30 @@ impl Mapping {
         node.clone()
     }
 
-    /// A host allocation as NIXL names it, registered with `agent` at the
-    /// first call under a key of its own: the range this agent's READs write
-    /// into, or another host's READs read. The process has one agent, which
-    /// every call names. Registering host storage takes no CUDA context, so
-    /// it lasts as long as the allocation; a device allocation registers in
-    /// its GPU's session instead
-    /// ([`Session::nixl_region`](super::contexts::Session::nixl_region)).
-    pub(super) fn nixl_host_region(&self, agent: &nixl::Agent) -> Result<nixl::Region, String> {
+    /// Registers this host allocation with `network` for `transport` on first use and returns its
+    /// [`LocalRegion`]. Host registrations take no CUDA context and live as long as the
+    /// allocation; device allocations register in their GPU's session instead
+    /// ([`Session::device_region`](super::contexts::Session::device_region)).
+    pub(super) fn host_region(
+        &self,
+        transport: Transport,
+        network: &Network,
+    ) -> Result<LocalRegion, String> {
         if self.end != LinkEnd::Host {
             return Err("a device allocation registers in its GPU's session".into());
         }
-        let registration = self.nixl.get_or_init(|| {
-            let region = nixl::Region {
-                segment: nixl::Segment::Host,
-                address: self.host_address()?,
-                len: self.length()?,
-                key: nixl_key(),
-            };
-            // A read-only allocation is mapped read-only, and registered for
-            // reads alone: other hosts READ it, and nothing can write it
-            // through the registration.
-            let access = if self.writable {
-                nixl::Access::ReadWrite
-            } else {
-                nixl::Access::Read
-            };
-            // SAFETY: the host mapping is a field declared after `nixl`, so
-            // it stays mapped (writable for `ReadWrite`) until the
-            // registration dropped; the Transfer Server holds no Rust
-            // reference to the bytes, which its copies reach through raw
-            // addresses only.
-            unsafe { agent.register(region, access) }
-                .map_err(|error| format!("registering storage with NIXL: {error}"))
-        });
-        registration
-            .as_ref()
-            .map(nixl::Registration::region)
-            .map_err(Clone::clone)
-    }
-
-    /// A host allocation's address, registered with `engine` at the first call: the range
-    /// this engine's transfers write into or read from, or another host's engine does. The
-    /// process has one engine, which every call names. A read-only allocation is refused: the
-    /// Transfer Engine registers every range for remote writes, which a read-only mapping
-    /// cannot grant, so such storage crosses hosts over NIXL alone. A device allocation
-    /// registers in its GPU's session instead
-    /// ([`Session::mooncake_address`](super::contexts::Session::mooncake_address)).
-    pub(super) fn mooncake_host_address(&self, engine: &mooncake::Engine) -> Result<u64, String> {
-        if self.end != LinkEnd::Host {
-            return Err("a device allocation registers in its GPU's session".into());
-        }
-        if !self.writable {
-            return Err(
-                "a read-only allocation crosses hosts over NIXL: the Transfer Engine registers \
-                 storage for remote writes"
-                    .into(),
-            );
-        }
-        let registration = self.mooncake.get_or_init(|| {
+        let registration = self.remote.get(transport).get_or_init(|| {
             let (address, len) = (self.host_address()?, self.length()?);
-            // SAFETY: the host mapping is a field declared after `mooncake`, so it stays mapped
-            // writable until the registration dropped; the Transfer Server holds no Rust
-            // reference to the bytes, which its copies reach through raw addresses only.
-            unsafe { engine.register(address, len) }
-                .map_err(|error| format!("registering storage with the Transfer Engine: {error}"))
+            // SAFETY: `host` is declared after `remote`, so the mapping stays valid (and writable
+            // when `self.writable`) until after the registration drops; the Transfer Server holds
+            // no Rust reference to the mapped bytes.
+            unsafe {
+                network.register_memory(transport, MemoryKind::Host, address, len, self.writable)
+            }
         });
         registration
             .as_ref()
-            .map(mooncake::Registration::address)
+            .map(RemoteRegistration::region)
             .map_err(Clone::clone)
     }
 

@@ -1,11 +1,11 @@
-//! The scheduler of one data-parallel rank (`specs/scheduler-design.md`, SD).
+//! The scheduler of one data-parallel rank.
 //!
 //! One [`Scheduler`] runs on its own thread: vLLM's scheduler, with one [`Request`] row per
 //! request, one `schedule` that visits the running requests and then the waiting queue, and one
 //! `update` that applies a batch's output. Everything that reaches its thread arrives as a
 //! [`Message`] on one channel, everything it reports leaves as an [`Output`], and the batches it
 //! forms go to the [`Executor`] of its worker groups. Every memory a request holds is a block of
-//! the buffer pool (`specs/buffer-pool.md`, BP), which the scheduler programs through its queue
+//! the buffer pool, which the scheduler programs through its queue
 //! pair: it writes requests into the submission queue and reads their completions, both in
 //! shared memory, and never waits for one (SD §3.1, §4.1; BP §9, §11).
 //!
@@ -41,7 +41,7 @@
 //!   gives it up at its bound (SD §4.4).
 //! - `read_capacity` reads the capacity words of every region into the KV decisions.
 //!
-//! The KV decisions (`specs/kv-cache.md` §1.3) are a type of their own, [`Kv`] (`kv/`), which
+//! The KV decisions are a type of their own, [`Kv`] (`kv/`), which
 //! owns what the scheduler knows of the buffer pool's cache and regions and decides what each
 //! request asks of them; the scheduler states its requests, groups and step to it and submits
 //! what it returns. The scheduling, admission, update, drain, policy and statistics rules are
@@ -95,7 +95,7 @@ use types::{ENCODER_IDENTITIES, Relay, agreed, differ, monotonic_nanos, trace_vi
 /// `max_record()` bytes of record holds that many more.
 const LENGTH_WORD: usize = 8;
 
-/// The scheduler state for one data-parallel rank (`specs/scheduler-design.md` §2.1).
+/// The scheduler state for one data-parallel rank.
 pub struct Scheduler {
     config: SchedulerConfig,
     /// The configuration `config` was resolved from against the groups ([`resolved`]), which a
@@ -784,7 +784,7 @@ impl Scheduler {
         } else {
             self.step += 1;
             // What the step can form of each request, judged before the policy is asked, and
-            // what it then formed (`specs/scheduler-design.md` §3.4).
+            // what it then formed.
             self.judge_calls();
             let ready = self.ready_with_room();
             let view = self.kv.observed();
@@ -1270,7 +1270,7 @@ impl Scheduler {
     /// block under its tail key first (§4.3); then the pins `cache` counts for it, and each
     /// owner's `Detach`, which every worker whose device block tables hold the owner's entries
     /// stamps (§3.1). A `Detach` the buffer pool takes while a `Commit` waits for its stamps does
-    /// not cancel the commit (`specs/buffer-pool.md` §9, R6).
+    /// not cancel the commit.
     pub(super) fn free(&mut self, id: RequestId) {
         let migrates = self
             .requests

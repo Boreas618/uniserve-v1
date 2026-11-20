@@ -8,8 +8,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use media::read::{ImageTransform, VideoClip};
-use media::subprocess::Client;
+use media::read::{AudioTransform, ImageTransform, VideoClip};
+use media::subprocess::{Client, SupervisedClient};
 use media::{Error, Rgb24Frames, audio_samples};
 use proto::media::ArtifactMedia as _;
 
@@ -153,6 +153,33 @@ fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
     assert!(first_avg.abs_diff(50) <= 4, "first frame avg {first_avg}");
     assert!(last_avg.abs_diff(190) <= 4, "last frame avg {last_avg}");
 
+    // 3b. Read audio over SCM_RIGHTS memfd and exercise low-level Container RPCs.
+    let audio_pcm = client
+        .read_audio(
+            mp4.bytes(),
+            AudioTransform {
+                native_rate: AUDIO_RATE,
+                start: 0,
+                source_samples: samples,
+                samples,
+                rate: AUDIO_RATE,
+            },
+        )
+        .expect("read_audio");
+    assert_eq!(audio_pcm.bytes().len(), samples * 2 * size_of::<f32>());
+
+    client
+        .open_container(77, unit_a.bytes(), FRAME_RATE, AUDIO_RATE)
+        .expect("open_container");
+    let next_offset = client
+        .append_container(77, unit_a.bytes(), 0)
+        .expect("append_container");
+    assert!(next_offset > 0);
+    let standalone_mp4 = client
+        .finish_container(77, audio.bytes())
+        .expect("finish_container");
+    assert!(!standalone_mp4.bytes().is_empty());
+
     // 4. Error kinds survive the subprocess boundary without crashing the reusable child.
     assert!(matches!(client.finish_mux(999), Err(Error::Invalid(_))));
     assert!(matches!(client.probe_image(&[]), Err(Error::Codec(_))));
@@ -161,6 +188,38 @@ fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
     assert_eq!(client.pid(), pid);
     let status = client.close().expect("graceful close");
     assert!(status.success(), "expected exit 0, got {status}");
+}
+
+#[test]
+fn supervised_client_auto_restarts_after_unexpected_child_crash() {
+    let client = SupervisedClient::with_executable(media_bin());
+    assert!(client.pid().is_none(), "child spawns lazily on first call");
+
+    client.ping().expect("initial ping");
+    client.require_codecs().expect("initial require_codecs");
+    let first_pid = client.pid().expect("child is live");
+
+    // Simulate a sudden crash (e.g. SIGKILL / OOM / FFmpeg fault) of `uniserve-media`.
+    // SAFETY: signals this test's own child process.
+    let rc = unsafe { libc::kill(first_pid as libc::pid_t, libc::SIGKILL) };
+    assert_eq!(rc, 0);
+
+    // Wait briefly for the kernel to mark the process terminated so the kill takes effect.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.pid() == Some(first_pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The next stateless call transparently respawns a fresh `uniserve-media` child and succeeds.
+    client.ping().expect("ping after crash recovery");
+    client
+        .require_codecs()
+        .expect("require_codecs after crash recovery");
+    let second_pid = client.pid().expect("respawned child is live");
+    assert_ne!(
+        first_pid, second_pid,
+        "expected supervised client to respawn a new child PID"
+    );
 }
 
 #[test]

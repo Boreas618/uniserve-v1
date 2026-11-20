@@ -9,17 +9,12 @@
 //! h'_c          = h_c + gate_c · value
 //! ```
 //!
-//! An n-gram hashes the tokenizer's normalized ids, with multipliers and prime moduli the
-//! checkpoint's view states (`engram.token_map`, `engram.multipliers`, `engram.primes`,
-//! `engram.offsets`). The ids before a step's first position of a request are the base's
-//! history of the request's ids. Over a tensor-parallel group each rank holds a share of each table's rows and the
-//! group adds the decoded rows.
+//! Reuses [`layers::nn::token_history`] and [`layers::nn::chunked_rows`] for step token history
+//! retrieval and multi-chunk table loading while dispatching DeepSeek-V4.1's custom MXFP8 Engram
+//! Triton kernels.
 
-use std::ops::Range;
-
-use layers::ops::{TokenHistory, TokenHistoryArgs};
+use layers::nn::{chunked_rows, token_history};
 use layers::prelude::*;
-use uniserve::checkpoint::Selection;
 use uniserve::compute::collective;
 
 use crate::config::Config;
@@ -75,15 +70,9 @@ impl Hashing {
     }
 
     /// The table rows of the step's tokens `ids`: `[tokens, layers, (ngram - 1) · heads]` I32,
-    /// the ids before each request's first position of the step read from the base's history of
-    /// its ids ([`TokenHistory`], `[requests, ngram - 1]`).
+    /// the ids before each request's first position of the step read from [`token_history`].
     pub fn hash(&self, ids: &Tensor, positions: &Tensor, offsets: &Tensor) -> Result<Tensor> {
-        let mut history = Tensor::unbound();
-        call::<TokenHistory>(TokenHistoryArgs {
-            width: self.ngram - 1,
-            fill: self.pad,
-            out: &mut history,
-        })?;
+        let history = token_history(self.ngram - 1, self.pad)?;
 
         let shape = self.starts.shape();
         let mut out = Tensor::temporary(&[ids.len(), shape[0], shape[1]], DType::I32);
@@ -139,7 +128,13 @@ impl Engram {
         let wkv_out = (config.hc_mult + 1) * config.hidden_size;
 
         Ok(Self {
-            table: chunked(&embed.with_dtype(DType::Fp8).at("weight"), rows, head_dim, &held)?,
+            table: chunked_rows(
+                &embed.with_dtype(DType::Fp8).at("weight"),
+                rows,
+                head_dim,
+                &held,
+                CHUNK_ROWS,
+            )?,
             scale: embed.with_dtype(DType::U8).at("scale").select(
                 &[held.len(), head_dim / 32],
                 &[(0, std::slice::from_ref(&held))],
@@ -194,39 +189,4 @@ impl Engram {
         })?;
         Ok(out)
     }
-}
-
-/// One run of rows of a stored tensor, as a [`Selection`] of one axis lists it.
-type RowRun<'a> = [(usize, &'a [Range<usize>]); 1];
-
-/// The rows `held` of a table of `rows` rows and `width` columns the view stores whole at `weights`,
-/// or as row chunks of [`CHUNK_ROWS`] (`<name>.<k>`) when it is larger.
-fn chunked(
-    weights: &Weights<'_>,
-    rows: usize,
-    width: usize,
-    held: &Range<usize>,
-) -> Result<Tensor> {
-    if rows <= CHUNK_ROWS {
-        return weights.select(&[held.len(), width], &[(0, std::slice::from_ref(held))]);
-    }
-
-    let runs: Vec<(usize, Range<usize>)> = (held.start / CHUNK_ROWS..held.end.div_ceil(CHUNK_ROWS))
-        .map(|chunk| {
-            let start = chunk * CHUNK_ROWS;
-            let run = held.start.max(start) - start..held.end.min(start + CHUNK_ROWS) - start;
-            (chunk, run)
-        })
-        .collect();
-    let selections: Vec<RowRun<'_>> = runs
-        .iter()
-        .map(|(_, run)| [(0, std::slice::from_ref(run))])
-        .collect();
-    let parts: Vec<(Weights<'_>, Selection<'_>)> = runs
-        .iter()
-        .zip(&selections)
-        .map(|((chunk, _), selection)| (weights.at(chunk), selection.as_slice()))
-        .collect();
-
-    Weights::concat(&[held.len(), width], &parts)
 }

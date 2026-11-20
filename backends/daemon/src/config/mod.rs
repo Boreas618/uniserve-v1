@@ -9,9 +9,9 @@
 //! it builds the engine processes. No option comes from the command line, and none states which
 //! node serves it: a node finds its place in `hosts` by its own host name ([`Identity`]).
 //!
-//! Some options configure what one kind of model serves: the token batch budgets,
-//! `chat_config` and `image_fetch_config` chat models, and `video_config`, `media_config` and
-//! `video_job_config` video models. A start refuses such an option stated for a checkpoint of
+//! Some options configure what one kind of model serves: the token batch budgets and
+//! `chat_config` configure chat models, and `video_config` and `media_config` configure
+//! video models. A start refuses such an option stated for a checkpoint of
 //! another kind rather than ignoring it ([`Stated::refuse_foreign_options`]).
 
 mod args;
@@ -30,12 +30,12 @@ use serde_json::Value;
 pub use args::{Stated, parse, parse_table, printed};
 use proto::admin::{InFlight, PreviousEpoch, RollbackConfig};
 pub use proto::config::{
-    ChatConfig, ChatTemplateContentFormat, CudaGraphConfig, DeviceConfig, ImageFetchConfig,
-    KvCacheConfig, LoadConfig, LoggingConfig, MediaConfig, MigrationConfig, MoeConfig,
-    ProfilingConfig, ReasoningParser, SchedulerConfig, ServerConfig, SpeculativeConfig,
-    VideoConfig, VideoJobConfig, WorkerConfig,
+    ChatConfig, ChatTemplateContentFormat, CudaGraphConfig, DeviceConfig, KvCacheConfig,
+    LoadConfig, LoggingConfig, MediaConfig, MigrationConfig, MoeConfig, ProfilingConfig,
+    ReasoningParser, SchedulerConfig, SchedulerOptions, ServerConfig, SpeculativeConfig,
+    VideoConfig, WorkerConfig,
 };
-use proto::config::{positive, values};
+use proto::config::{fraction_effect, positive, values, worker_groups_effect};
 
 /// The source text of a checkpoint stated as a repository or a directory, whichever is stated.
 fn stated<'a>(repository: Option<&'a str>, directory: Option<&'a Path>) -> Option<&'a str> {
@@ -119,35 +119,21 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
         profiling_config: Every,
         kv_events_config: Of(Kind::Chat),
         logging_config: Every,
-        export_config: Every,
-        dynamo_config: Of(Kind::Chat),
         chat_config: Of(Kind::Chat),
-        image_fetch_config: Of(Kind::Chat),
         video_config: Of(Kind::Video),
         media_config: Of(Kind::Video),
-        video_job_config: Of(Kind::Video),
         paused: Every,
         asleep: Every,
         flush: Every,
         adapters: Of(Kind::Chat),
     });
-    let scheduler = classified!(SchedulerConfig, "scheduler_config.", {
+    let scheduler = classified!(SchedulerOptions, "scheduler_config.", {
         max_queued_requests: Every,
         chunked_prefill_size: Of(Kind::Chat),
         max_batch: Every,
         schedule_fuel: Every,
         starvation_timeout: Every,
         prefetch_min_tokens: Every,
-        // Values the configuration resolves, which no statement names.
-        max_num_batched_tokens: Every,
-        max_running_requests: Every,
-        draft_tokens: Every,
-        block_tokens: Every,
-        prefetch_timeout_base: Every,
-        prefetch_timeout_per_ki_token: Every,
-        report_period: Every,
-        lease: Every,
-        storage: Every,
     });
     let devices = classified!(DeviceConfig, "device_config.", {
         device: Shorthand,
@@ -341,7 +327,7 @@ pub struct Config {
     #[reload(fields)]
     pub kv_cache_config: KvCacheConfig,
     #[reload(fields)]
-    pub scheduler_config: SchedulerConfig,
+    pub scheduler_config: SchedulerOptions,
     #[reload(fields)]
     pub speculative_config: SpeculativeConfig,
     #[reload(daemon)]
@@ -369,20 +355,11 @@ pub struct Config {
     #[reload(daemon)]
     pub logging_config: LoggingConfig,
     #[reload(daemon)]
-    pub export_config: ExportConfig,
-    /// The Dynamo sidecar of the leader daemon (`dynamo_config`).
-    #[reload(daemon)]
-    pub dynamo_config: DynamoConfig,
-    #[reload(daemon)]
     pub chat_config: ChatConfig,
-    #[reload(daemon)]
-    pub image_fetch_config: ImageFetchConfig,
     #[reload(epoch)]
     pub video_config: VideoConfig,
     #[reload(daemon)]
     pub media_config: MediaConfig,
-    #[reload(daemon)]
-    pub video_job_config: VideoJobConfig,
     /// Whether new requests wait in the daemon instead of reaching an engine; the requests in
     /// flight go on. A change takes effect from the next request on.
     #[reload(step)]
@@ -437,7 +414,7 @@ impl Default for Config {
             storage_config: storage::ServerSettings::default(),
             load_config: LoadConfig::default(),
             kv_cache_config: KvCacheConfig::default(),
-            scheduler_config: SchedulerConfig::default(),
+            scheduler_config: SchedulerOptions::default(),
             speculative_config: SpeculativeConfig::default(),
             migration_config: MigrationConfig::default(),
             update_config: UpdateConfig::default(),
@@ -449,13 +426,9 @@ impl Default for Config {
             profiling_config: ProfilingConfig::default(),
             kv_events_config: proto::config::KvEventsConfig::default(),
             logging_config: LoggingConfig::default(),
-            export_config: ExportConfig::default(),
-            dynamo_config: DynamoConfig::default(),
             chat_config: ChatConfig::default(),
-            image_fetch_config: ImageFetchConfig::default(),
             video_config: VideoConfig::default(),
             media_config: MediaConfig::default(),
-            video_job_config: VideoJobConfig::default(),
             paused: false,
             asleep: false,
             flush: 0,
@@ -495,89 +468,6 @@ impl Default for AdminConfig {
             join: JOIN_PORT,
         }
     }
-}
-
-/// Where the leader pushes the deployment's observations (`export_config`): an OpenTelemetry
-/// Collector's OTLP/HTTP endpoint, which forwards them to Prometheus or another backend. The
-/// admin API stays the one reading entry; the push is what a store outside the deployment
-/// receives. With no endpoint nothing is pushed.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ExportConfig {
-    /// The collector's OTLP/HTTP base URL, such as `http://collector:4318`; the metrics go to
-    /// its `/v1/metrics` and the events to its `/v1/logs`, encoded as Protobuf.
-    pub endpoint: Option<String>,
-    /// How often the leader pushes: every completed fine bucket of `stats` and every event
-    /// appended since the last push that the collector accepted.
-    #[serde(with = "values::duration")]
-    pub period: std::time::Duration,
-}
-
-/// The default `export_config.period`: a scrape interval's order, so a collector's series move as
-/// often as a pull would have moved them.
-pub const EXPORT_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
-
-impl Default for ExportConfig {
-    fn default() -> Self {
-        Self {
-            endpoint: None,
-            period: EXPORT_PERIOD,
-        }
-    }
-}
-
-/// The Dynamo sidecar (`dynamo_config`): the leader daemon registers the deployment in Dynamo,
-/// as Dynamo's sidecars register an engine that serves on its own, over Dynamo's default
-/// planes: etcd discovery, the TCP request plane and the ZMQ event plane
-/// (`crate::sidecar`). With no `etcd`, the deployment is no Dynamo worker.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct DynamoConfig {
-    /// The etcd the workers register in and the planner's decisions are read from, as the base
-    /// URL of its JSON gateway (`http://etcd:2379`, Dynamo's `ETCD_ENDPOINTS`).
-    pub etcd: Option<String>,
-    /// The Dynamo namespace the workers register in (`DYN_NAMESPACE`).
-    pub namespace: String,
-    /// What a worker is: each replica, or the whole deployment.
-    pub workers: Workers,
-    /// The host the frontends reach the sidecar's request plane and its event publishers at;
-    /// the leader's host name when unset.
-    pub host: Option<String>,
-    /// The TCP port of the request plane, on every interface; 0, the default, picks a free one.
-    pub port: u16,
-    /// The time to live of each worker's etcd lease, which the sidecar renews at a third of it
-    /// (Dynamo's `ETCD_LEASE_TTL`).
-    #[serde(with = "values::duration")]
-    pub lease_ttl: Duration,
-    /// How often the sidecar reads the planner's decision and publishes the workers' loads.
-    #[serde(with = "values::duration")]
-    pub period: Duration,
-}
-
-impl Default for DynamoConfig {
-    fn default() -> Self {
-        Self {
-            etcd: None,
-            namespace: "dynamo".to_owned(),
-            workers: Workers::Replicas,
-            host: None,
-            port: 0,
-            lease_ttl: Duration::from_secs(30),
-            period: Duration::from_secs(1),
-        }
-    }
-}
-
-/// What a Dynamo worker of the deployment is (`dynamo_config.workers`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Workers {
-    /// Each replica is a worker of the role the planner's last decision gave it (mixed before
-    /// any), which a frontend pairs and routes to itself.
-    Replicas,
-    /// The deployment is one aggregated worker, whose data-parallel ranks are its replicas; its
-    /// schedule chooses within it.
-    Deployment,
 }
 
 /// The default `admin_config.join`: a fixed port, since the other nodes of a deployment reach the
@@ -710,7 +600,7 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         max_num_batched_tokens: config.max_num_batched_tokens,
         max_logprobs: config.max_logprobs,
         device: config.device_config.clone(),
-        scheduler: config.scheduler_config.clone(),
+        scheduler: config.scheduler_config.clone().into(),
         media: config.media_config.clone(),
         mem_fraction_static: config.mem_fraction_static,
         load: {
@@ -1027,57 +917,20 @@ fn storage_effect(
     }
 }
 
-/// How a change of `mem_fraction_static` from `previous` to `next` takes effect: a lower share
-/// in the serving engines, which give back what it leaves no room for (`step`); a higher one, and
-/// a start, as a new epoch, whose ranks divide the larger share.
-fn fraction_effect(previous: Option<&f64>, next: &f64) -> proto::reload::Effect {
-    match previous {
-        Some(previous) if next <= previous => proto::reload::Effect::Step,
-        _ => proto::reload::Effect::Epoch,
-    }
-}
-
-/// How a change of `worker_groups` from `previous` to `next` takes effect: at the next step when
-/// the groups differ in their queue depths, which no storage is sized by (the schedulers keep
-/// each group's depth of batches in flight from their next step's snapshot), and in the shares
-/// of their GPUs a group states, each no higher than before (as [`fraction_effect`]); otherwise,
-/// and at a start, as a new epoch, since the groups place the ranks.
+/// How a change of `worker_groups` from `previous` to `next` takes effect, delegating to the
+/// single authoritative [`proto::config::worker_groups_effect`] rule.
 fn groups_effect(
     previous: Option<&Option<Vec<proto::config::WorkerGroupConfig>>>,
     next: &Option<Vec<proto::config::WorkerGroupConfig>>,
 ) -> proto::reload::Effect {
-    let layout = |groups: &Option<Vec<proto::config::WorkerGroupConfig>>| {
-        groups.clone().map(|mut groups| {
-            for group in &mut groups {
-                group.queue_depth = 0;
-                group.mem_fraction_static = None;
-            }
-            groups
-        })
-    };
-    let Some(previous) = previous else {
-        return proto::reload::Effect::Epoch;
-    };
-    let lowered =
-        previous
-            .iter()
-            .flatten()
-            .zip(next.iter().flatten())
-            .all(
-                |(before, after)| match (before.mem_fraction_static, after.mem_fraction_static) {
-                    (Some(before), Some(after)) => after <= before,
-                    (None, None) => true,
-                    _ => false,
-                },
-            );
-    if lowered && layout(previous) == layout(next) {
-        proto::reload::Effect::Step
-    } else {
-        proto::reload::Effect::Epoch
+    match (previous, next) {
+        (Some(Some(previous)), Some(next)) => worker_groups_effect(Some(previous), next),
+        (Some(None), None) => proto::reload::Effect::Step,
+        _ => proto::reload::Effect::Epoch,
     }
 }
 
-/// A node's place in its deployment (`specs/configuration.md` §9, item 2): no option states it;
+/// A node's place in its deployment: no option states it;
 /// it follows from the package's `hosts` and the host name of the node that serves the package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {

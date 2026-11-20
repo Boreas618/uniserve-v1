@@ -9,7 +9,7 @@
 //! included, is its exit reason for its daemon (`service::exit_reason`). The process states the
 //! settings its CUDA and NCCL libraries read at initialization itself ([`RUNTIME_SETTINGS`]).
 //!
-//! The engine names no concrete model and holds no hardcoded family list (`specs/core.md` C6):
+//! The engine names no concrete model and holds no hardcoded family list:
 //! checkpoints resolve dynamically from `uniserve-builtins` and the deployment module.
 
 use anyhow::{Context as _, Result};
@@ -39,8 +39,7 @@ pub struct Args {
 ///
 /// # Errors
 ///
-/// When the launch cannot be read, the families do not register, or the epoch fails
-/// ([`crate::run`]).
+/// When the launch cannot be read or the epoch fails ([`crate::run`]).
 pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
     runtime_settings();
     exit_reason::take();
@@ -56,7 +55,6 @@ pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
 fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
     let lifeline = args.lifeline.map(take_lifeline);
     let launch = read_launch(args.launch)?;
-    let registry = nn::family::Registry::new([])?;
 
     follow_lifeline(lifeline);
     // A rank receives and creates a descriptor per part of its KV region's segments.
@@ -64,7 +62,7 @@ fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
     logging::init("Engine", levels, logging::Output::Stdout);
     // After the log's panic report, which it keeps.
     exit_reason::report_panics();
-    crate::run(launch, &registry)
+    crate::run(launch)
 }
 
 /// Settings this process's CUDA and NCCL libraries read from the process environment when they

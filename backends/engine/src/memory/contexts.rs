@@ -1,4 +1,4 @@
-//! Declaration-driven context layer over `uniserve_core::contexts::Contexts` (`specs/core.md` C3).
+//! Declaration-driven context layer over `uniserve_core::contexts::Contexts`.
 //!
 //! Every model — dense causal LM, sliding-window attention, hybrid recurrent state (Qwen3.6),
 //! vision-language encoders (Qwen3-VL), and multi-context video diffusion (`H3State` in
@@ -135,7 +135,7 @@ impl ContextManager {
     /// When `packages/mock` registers `"mock"` (`Tier: mock`), `holds` returns `true` for every
     /// full prompt block; each block is loaded directly into the device pool as shared so the
     /// request enters running state at the deepest prompt block boundary without running prefill
-    /// over those blocks (`specs/core.md` §5.2).
+    /// over those blocks.
     ///
     /// Returns `(request_id, admitted_prefix_positions, outputs)`.
     pub fn admit_with_tiers(

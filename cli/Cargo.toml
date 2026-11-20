@@ -22,9 +22,6 @@ daemon.workspace = true
 # executable's own image.
 engine.workspace = true
 libc.workspace = true
-# The FFmpeg libraries linked through the media crate; `build.rs` records their directories in
-# the run path until the media backend is decoupled into its standalone helper process.
-media.workspace = true
 mimalloc.workspace = true
 # The host's devices and CUPTI integration for NVTX ranges.
 platform.workspace = true

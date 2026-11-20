@@ -5,13 +5,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-# The FFmpeg libraries the shim links; dependents read their directories as `DEP_FFMPEG_LIB`.
-links = "ffmpeg"
 
 [features]
+# Link the FFmpeg 8.1 C shim (`src/ffi/shim.c`) directly into this crate for the standalone
+# `uniserve-media` subprocess binary and FFmpeg integration tests. Without this feature, the
+# library links zero FFmpeg C libraries and delegates FFmpeg-requiring operations to a supervised
+# `uniserve-media` subprocess over `service::Connection` + `SCM_RIGHTS` `memfd`.
+ffmpeg = []
 # Build the pinned FFmpeg 8.1.2 and libx264 from their release sources into the build's output
 # directory instead of finding FFmpeg 8.1 through pkg-config (the `vendored` module of `build.rs`).
-vendored = []
+vendored = ["ffmpeg"]
 
 [dependencies]
 clap.workspace = true
@@ -28,6 +31,15 @@ tracing.workspace = true
 [[bin]]
 name = "uniserve-media"
 path = "src/bin/uniserve_media.rs"
+required-features = ["ffmpeg"]
+
+[[test]]
+name = "codec"
+required-features = ["ffmpeg"]
+
+[[test]]
+name = "subprocess"
+required-features = ["ffmpeg"]
 
 [build-dependencies]
 cc = "1.2"

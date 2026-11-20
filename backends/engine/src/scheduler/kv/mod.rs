@@ -1,4 +1,4 @@
-//! The scheduler's KV decisions (`specs/kv-cache.md` §1.2 layer 4, §1.3): what one scheduler
+//! The scheduler's KV decisions: what one scheduler
 //! knows of the buffer pool's cache and of its regions, and what each of its requests asks of
 //! them. [`Kv`] owns that state and those rules; the scheduler owns the requests' lives, the
 //! queue pair, the executor and the policy, and states to [`Kv`] only what a decision reads:
@@ -209,7 +209,7 @@ pub(crate) struct Step<'a> {
     pub prefetch_min_tokens: u32,
 }
 
-/// The scheduler's KV decisions and their state (`specs/kv-cache.md` §1.3).
+/// The scheduler's KV decisions and their state.
 ///
 /// A region is named in completions and requests by its number at the buffer pool, and indexed
 /// here, in every per-region field, by its place in the session's regions (`Open::regions`),

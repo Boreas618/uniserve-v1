@@ -62,12 +62,10 @@ fn storage_launch(server: &StorageServer, launch: &EngineArgs) -> StorageLaunch 
 
 /// `launch`'s engine, started on the meta device at `server` with the built-in schedule.
 fn start_on_meta(server: &StorageServer, launch: &EngineArgs) -> Engine {
-    let registry = nn::family::Registry::new([nn::family::QWEN3]).unwrap();
     // An engine of one main process has no peer link to lose.
     let liveness = Liveness::new(Arc::new(|| {}));
     start(
         launch,
-        &registry,
         &storage_launch(server, launch),
         None,
         liveness,
@@ -282,7 +280,6 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     let server = StorageServer::start();
     let mut launch = launch();
     launch.engine_config.device.device = proto::config::DeviceKind::Meta;
-    let registry = nn::family::Registry::new([nn::family::QWEN3]).unwrap();
     let storage = crate::memory::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),
@@ -298,7 +295,7 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
 
     // One scheduler over the one group of the one rank, assembling batches for the start's
     // generation.
-    let engine = start(&launch, &registry, &storage, None, liveness, no_room()).unwrap();
+    let engine = start(&launch, &storage, None, liveness, no_room()).unwrap();
     assert_eq!(engine.served.kernels(), FIRST_GENERATION);
     assert_eq!(engine.schedulers.len(), 1);
     assert_eq!(engine.workers.len(), 1);
@@ -375,7 +372,6 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
     let server = StorageServer::start();
     let mut launch = launch();
     launch.engine_config.device.device = proto::config::DeviceKind::Meta;
-    let registry = nn::family::Registry::new([nn::family::QWEN3]).unwrap();
     let storage = crate::memory::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),
@@ -393,7 +389,7 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
     };
 
     let liveness = Liveness::new(Arc::new(|| {}));
-    let serving = start(&launch, &registry, &storage, None, liveness, no_room()).unwrap();
+    let serving = start(&launch, &storage, None, liveness, no_room()).unwrap();
     let (open, opened) = session(&serving);
     let kv = kv_regions(&open)[0];
 
@@ -403,7 +399,7 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
         epoch: launch.epoch,
     });
     let liveness = Liveness::new(Arc::new(|| {}));
-    let standby = start(&parked, &registry, &storage, None, liveness, no_room()).unwrap();
+    let standby = start(&parked, &storage, None, liveness, no_room()).unwrap();
     let (standby_open, standby_opened) = session(&standby);
     assert_eq!(standby_open.regions[kv].name, open.regions[kv].name);
     assert_eq!(standby_opened.regions[kv].0, opened.regions[kv].0);
@@ -446,7 +442,6 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     launch.engine_config.device.device = proto::config::DeviceKind::Meta;
     launch.engine_config.model.model = qwen_vision().to_string_lossy().into_owned();
     launch.engine_config.model.generation_limits = unbounded();
-    let registry = nn::family::Registry::new([nn::family::QWEN3_5_MOE]).unwrap();
     let storage = crate::memory::client::StorageLaunch {
         socket: server.socket.to_string_lossy().into_owned(),
         deployment: launch.deployment.clone(),
@@ -458,7 +453,7 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
         standby_storage: Default::default(),
     };
     let liveness = Liveness::new(Arc::new(|| {}));
-    let engine = start(&launch, &registry, &storage, None, liveness, no_room()).unwrap();
+    let engine = start(&launch, &storage, None, liveness, no_room()).unwrap();
 
     // The rank's one worker serves the prefills and the image encodings: its causal runner and
     // its vision runner. A row of an encoder output is a row of features and its coordinates.

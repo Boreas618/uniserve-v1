@@ -1,4 +1,4 @@
-//! Handoffs (`specs/kv-cache.md` §2.1, §4.2): a request whose route names a replica for its
+//! Handoffs: a request whose route names a replica for its
 //! prompt and another for its tokens continues on the second from the KV the first lent.
 //!
 //! The cases run one scheduler for both sides of a handoff, its buffer pool

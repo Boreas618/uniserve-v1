@@ -490,6 +490,7 @@ impl Process {
     }
 
     /// Whether the running process said hello on its channel.
+    #[cfg(feature = "verification")]
     pub(super) fn has_connected(&self) -> bool {
         self.connected_at.is_some()
     }

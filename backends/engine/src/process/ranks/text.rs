@@ -1,5 +1,5 @@
 //! The runner of a text rank: one causal language model over the rank's cache, its recurrent
-//! state's blocks included (`specs/engine-worker-port.md` §1.1, steps 7 and 21-22).
+//! state's blocks included.
 //!
 //! A rank builds its runner twice from the same config. First over a cache that holds no device
 //! (`KvCacheMemory::meta`) and graphs that hold none (`Graphs::meta`): its
@@ -14,7 +14,7 @@
 //! images of the requests it prefills: its vision runner (`RunnerId(1)`) writes each image's
 //! encoder output into the rank's region of encoder outputs, and its causal runner, lent a
 //! feature buffer (`StepRunner::set_features`), copies the output of every image block of a
-//! prefill into it before the replay (`specs/engine-worker-port.md` §1.1, §2.2). Both read and
+//! prefill into it before the replay. Both read and
 //! write that region through one media memory of the rank (`BufferMemory`), and both are
 //! profiled with it, the meta runners over a media memory that holds no device. The tower is
 //! whole on every rank of a tensor group, so each rank encodes the whole output into its own

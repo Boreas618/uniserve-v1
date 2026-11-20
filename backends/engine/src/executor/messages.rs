@@ -35,39 +35,10 @@ use serde::{Deserialize, Serialize};
 use storage::runtime::{Completion, GroupId, Open, Opened, Request, RequestId, Segments};
 
 use crate::batch::{Batch, BatchOutput, Capacity, ErrorCode};
+use crate::memory::pool::info::CacheTable;
+use crate::memory::room::DeviceRoom;
+use crate::process::binding::{Room, UpdateRoom, WeightsUpdated};
 use crate::worker::capture::Key;
-
-mod vec_named_segments {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use storage::runtime::Segments;
-
-    #[derive(Serialize)]
-    struct EntryRef<'a>(
-        &'a str,
-        #[serde(with = "storage::serde_core::segments")] &'a Segments,
-    );
-
-    #[derive(Deserialize)]
-    struct EntryOwned(
-        String,
-        #[serde(with = "storage::serde_core::segments")] Segments,
-    );
-
-    pub(super) fn serialize<S: Serializer>(
-        items: &[(String, Segments)],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let refs: Vec<EntryRef<'_>> = items.iter().map(|(k, v)| EntryRef(k, v)).collect();
-        refs.serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<(String, Segments)>, D::Error> {
-        let owned = Vec::<EntryOwned>::deserialize(deserializer)?;
-        Ok(owned.into_iter().map(|EntryOwned(k, v)| (k, v)).collect())
-    }
-}
 
 /// Engine-to-worker request envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,10 +50,8 @@ pub(crate) enum MainProcessRequest {
     /// [`MainProcessResponse::Placed`] once the peer's ranks are open, bound, spawned and warm.
     Session {
         /// The layout the scheduler node opened the session with.
-        #[serde(with = "storage::serde_core::box_open")]
         open: Box<Open>,
         /// The buffer pool's response: the numbers of the regions and their segment tables.
-        #[serde(with = "storage::serde_core::box_opened")]
         opened: Box<Opened>,
     },
     /// Submits a batch to the process's ranks of its group. Responds with
@@ -111,7 +80,6 @@ pub(crate) enum MainProcessRequest {
     /// the device block tables of the process's ranks of `group`, under
     /// `slot`. Responds with an empty [`MainProcessResponse::Result`].
     Map {
-        #[serde(with = "storage::serde_core::group_id")]
         group: GroupId,
         /// The slot under which the request's entries are kept in the group.
         slot: u32,
@@ -126,7 +94,6 @@ pub(crate) enum MainProcessRequest {
     /// that returns the requests, each with the group's stamp as the process's
     /// ranks state it.
     Stamp {
-        #[serde(with = "storage::serde_core::group_id")]
         group: GroupId,
         /// The requests' records (`storage::runtime::Request::encode`); their
         /// numbers are not read.
@@ -258,7 +225,6 @@ pub enum DataOperation {
     /// from segment `from` on, on every rank of `groups`. Responds to the CUDA
     /// ordinals of the devices of the ranks that gave segments back.
     ReleaseSegments {
-        #[serde(with = "storage::serde_core::vec_group_id")]
         groups: Vec<GroupId>,
         region: u8,
         from: u32,
@@ -266,28 +232,24 @@ pub enum DataOperation {
     /// Creates again the first `count` segments of device region `region` the ranks of `groups`
     /// gave back, or all of them. Responds to each such rank's segment table of the region.
     CreateSegments {
-        #[serde(with = "storage::serde_core::vec_group_id")]
         groups: Vec<GroupId>,
         region: u8,
         count: Option<u32>,
     },
     /// Responds to the segment table of device region `region` of every rank of `groups`.
     SegmentTables {
-        #[serde(with = "storage::serde_core::vec_group_id")]
         groups: Vec<GroupId>,
         region: u8,
     },
     /// Responds how many of the segments of device region `region` the ranks of `groups` gave
     /// back every such rank has room for; none when no such rank splits its memory of it.
     FittingSegments {
-        #[serde(with = "storage::serde_core::vec_group_id")]
         groups: Vec<GroupId>,
         region: u8,
     },
     /// Responds to the room of the device of every rank of `groups` whose memory of device region
     /// `region` is split.
     DeviceRooms {
-        #[serde(with = "storage::serde_core::vec_group_id")]
         groups: Vec<GroupId>,
         region: u8,
     },
@@ -295,7 +257,6 @@ pub enum DataOperation {
     /// every such rank holds beside its warm process in its GPU's quota; none when no such rank
     /// splits its memory of it.
     WarmSegments {
-        #[serde(with = "storage::serde_core::vec_group_id")]
         groups: Vec<GroupId>,
         region: u8,
     },
@@ -303,7 +264,6 @@ pub enum DataOperation {
     /// and number) must hold for the process's warm process beside its own segments past each
     /// region's first (`WeightBinding::warm_rooms`).
     WarmRooms {
-        #[serde(with = "storage::serde_core::vec_vec_group_id_pair")]
         regions: Vec<(Vec<GroupId>, u8)>,
     },
     /// Suspends the graph pools and releases every segment. Returns every rank's segment table.
@@ -438,6 +398,60 @@ pub(crate) struct AdapterReport {
     pub(crate) tensors: Option<u32>,
 }
 
+/// Typed response carried by [`MainProcessResponse::Operated`] for each [`DataOperation`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OperatedReply {
+    /// Acknowledgement for operations that return no payload (`SetFractions`, `SuspendGraphs`,
+    /// `RestoreGraphs`, `ReserveServing`, `LoadModules`, `Reclaim`, `Prepared`).
+    Unit,
+    /// Boolean reply (`AwaitModules`).
+    Bool(bool),
+    /// CUDA device ordinals freed by segment release (`ReleaseSegments`).
+    Devices(Vec<u32>),
+    /// Per-rank KV segment tables (`CreateSegments`, `SegmentTables`, `Sleep`).
+    Tables(Vec<Option<CacheTable>>),
+    /// Segment count bound (`FittingSegments`, `WarmSegments`).
+    Count(Option<u32>),
+    /// Per-rank GPU UUID, room, and unit bytes (`DeviceRooms`).
+    DeviceRooms(Vec<([u8; 16], Room, u64)>),
+    /// Per-GPU required room for warm startup (`WarmRooms`).
+    WarmRooms(Vec<DeviceRoom>),
+    /// Per-rank generation update room measurements (`UpdateRoom`).
+    UpdateRooms(Vec<UpdateRoom>),
+    /// Per-GPU quota limit reduction in bytes (`LoweredLimits`).
+    LoweredLimits(BTreeMap<[u8; 16], u64>),
+    /// Per-rank expert commit reports (`CommitExperts`).
+    WeightsUpdated(Vec<WeightsUpdated>),
+    /// Per-rank served weight load order (`ServingOrder`).
+    ServingOrder(Vec<(u8, bool, Vec<String>)>),
+    /// Operators left uncompared by a generation shadow pass (`Uncompared`).
+    Uncompared(Vec<String>),
+    /// Reports from a [`RankOperation`] (`DataOperation::Rank`).
+    Rank(RankReports),
+}
+
+impl OperatedReply {
+    /// Short variant label for protocol-mismatch diagnostics.
+    pub(crate) const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Unit => "unit",
+            Self::Bool(_) => "bool",
+            Self::Devices(_) => "devices",
+            Self::Tables(_) => "tables",
+            Self::Count(_) => "count",
+            Self::DeviceRooms(_) => "device_rooms",
+            Self::WarmRooms(_) => "warm_rooms",
+            Self::UpdateRooms(_) => "update_rooms",
+            Self::LoweredLimits(_) => "lowered_limits",
+            Self::WeightsUpdated(_) => "weights_updated",
+            Self::ServingOrder(_) => "serving_order",
+            Self::Uncompared(_) => "uncompared",
+            Self::Rank(_) => "rank",
+        }
+    }
+}
+
 /// Kind discriminator carried by each worker response frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -486,14 +500,12 @@ pub(crate) enum MainProcessResponse {
         endpoint: String,
         /// Per KV region by name, the segments the peer's ranks created, as `(segment, first
         /// unit, units)`: every rank of a region created the same.
-        #[serde(with = "vec_named_segments")]
         created: Vec<(String, Segments)>,
         /// Per region, device memory and part (the rank's index in its worker group), where a
         /// rank's part of the region's units lies (`Place`), which the scheduler node states for
         /// it (`PlaceRemote`).
         places: Vec<Place>,
         /// What the peer's ranks serve, per worker group they are ranks of.
-        #[serde(with = "storage::serde_core::vec_group_id_pair")]
         capacities: Vec<(GroupId, Capacity)>,
     },
     /// Responds to a job of a worker group: a batch, a shadow batch, a
@@ -512,9 +524,8 @@ pub(crate) enum MainProcessResponse {
     },
     /// Responds to a data plane's operation ([`MainProcessRequest::Data`]).
     Operated {
-        /// The operation's value, in the link's own encoding (MessagePack).
-        #[serde(with = "serde_bytes")]
-        reply: Vec<u8>,
+        /// The operation's typed reply.
+        reply: OperatedReply,
     },
     /// Returns a structured worker failure.
     Error {
@@ -646,27 +657,18 @@ pub(crate) struct PeerAccepted {
     pub rank: u32,
 }
 
-/// Implements the workspace's connection codec for each message of the peer link.
+/// Implements the workspace's connection codec for each message of the peer link using the
+/// canonical named-field MessagePack encoding (`service::msgpack`).
 macro_rules! peer_messages {
     ($($message:ty),* $(,)?) => {
         $(
             impl service::Message for $message {
                 fn encode(&self) -> std::io::Result<Vec<u8>> {
-                    rmp_serde::to_vec(self).map_err(|error| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("encoding a peer message: {error}"),
-                        )
-                    })
+                    service::msgpack::encode(self)
                 }
 
                 fn decode(payload: &[u8]) -> std::io::Result<Self> {
-                    rmp_serde::from_slice(payload).map_err(|error| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("decoding a peer message: {error}"),
-                        )
-                    })
+                    service::msgpack::decode(payload)
                 }
             }
         )*
@@ -701,8 +703,8 @@ mod registration_tests {
     #[test]
     fn a_registration_survives_the_peer_encoding() {
         let registration = registration(7, proto::BUILD);
-        let encoded = rmp_serde::to_vec(&registration).expect("a registration encodes");
-        let decoded: PeerRegistration = rmp_serde::from_slice(&encoded).expect("and decodes");
+        let encoded = service::msgpack::encode(&registration).expect("a registration encodes");
+        let decoded: PeerRegistration = service::msgpack::decode(&encoded).expect("and decodes");
         assert_eq!(decoded, registration);
     }
 }
@@ -719,7 +721,7 @@ mod link_tests {
 
     use super::{
         DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, MainProcessResponseError,
-        RankOperation, ResponseKind, ToPeer, decode_requests,
+        OperatedReply, RankOperation, RankReports, ResponseKind, ToPeer, decode_requests,
     };
     use crate::batch::cache::ContextPolicy;
     use crate::batch::{self, Capacity, ErrorCode, TimingCounters};
@@ -803,7 +805,7 @@ mod link_tests {
 
     /// A session of one device region with one segment, as the scheduler node opened it.
     fn session() -> (storage::runtime::Open, storage::runtime::Opened) {
-        use storage::runtime::{Open, Opened, Region, Medium, VERSIONS};
+        use storage::runtime::{Medium, Open, Opened, Region, VERSIONS};
 
         let segment = storage::Segment {
             epoch: 1,
@@ -973,7 +975,22 @@ mod link_tests {
             },
             MainProcessResponse::result(batch::BatchOutput::default(), &stamped(), 14),
             MainProcessResponse::Operated {
-                reply: rmp_serde::to_vec(&[3_u32]).unwrap(),
+                reply: OperatedReply::Devices(vec![3]),
+            },
+            MainProcessResponse::Operated {
+                reply: OperatedReply::Unit,
+            },
+            MainProcessResponse::Operated {
+                reply: OperatedReply::Bool(true),
+            },
+            MainProcessResponse::Operated {
+                reply: OperatedReply::Count(Some(4)),
+            },
+            MainProcessResponse::Operated {
+                reply: OperatedReply::Uncompared(vec!["softmax".to_owned()]),
+            },
+            MainProcessResponse::Operated {
+                reply: OperatedReply::Rank(RankReports::None),
             },
             MainProcessResponse::Error {
                 error: MainProcessResponseError {

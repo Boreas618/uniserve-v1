@@ -3,7 +3,7 @@
 //! The address names a package (`daemon::package::Package`), a crate whose `Cargo.toml` states
 //! the deployment's options; the package's name is the deployment's. The command reads the
 //! package and looks for the daemon that serves that name on this node (its socket,
-//! `daemon::http::command::socket`):
+//! `daemon::connections::command::socket`):
 //!
 //! - **None serves it:** the command is the node's daemon, in the foreground. On the leader the
 //!   daemon applies the package as the deployment's first change, the start from nothing, and

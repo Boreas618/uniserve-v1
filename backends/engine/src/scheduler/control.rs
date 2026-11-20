@@ -463,7 +463,7 @@ impl Scheduler {
     /// §3.5 `fits`): the free units lie in runs too short for one of its blocks, a sized
     /// product's block of many units, past cached blocks the pool's allocations had no need to
     /// evict for the blocks before it. The schedule names the cached blocks to give up for the
-    /// admission's units there, as for a running request's shortage (`specs/design.md` §5.3),
+    /// admission's units there, as for a running request's shortage,
     /// and their `Evict` precedes the admission's next round, whose blocks then lie in the runs
     /// they free. A request the schedule names is not preempted for a request that waits.
     pub(super) fn make_room(&mut self, id: RequestId, region: u8) {

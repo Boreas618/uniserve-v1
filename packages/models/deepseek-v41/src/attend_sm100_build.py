@@ -81,7 +81,7 @@ def compile(request):
         )
         return
 
-    if kernel == "attend_v3d_cuda":
+    if kernel == "attend_h32_cuda":
         if not request.target.tensor_memory:
             raise SystemExit(
                 f"attend_sm100 requires a Blackwell target with tcgen05 tensor "
@@ -90,13 +90,13 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={**base_defs, "UNISERVE_KERNEL_ATTEND_V3D": 1},
+            definitions={**base_defs, "UNISERVE_KERNEL_ATTEND_H32": 1},
         )
         cuda.cubin(
             request,
             unit,
             cuda.Kernel(
-                "dsv41_attend_v3d_cuda",
+                "dsv41_attend_h32_cuda",
                 8,
                 _attend_signature(fuse_quant),
                 shared=110656,

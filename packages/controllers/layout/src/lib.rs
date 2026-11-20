@@ -17,6 +17,8 @@
 //!
 //! The records are the controller's soft state: a new instance starts measuring again. A change
 //! of layout is an update whose engines start beside the serving ones.
+//!
+//! Register this standalone controller package in a deployment's `main` via [`register`].
 
 use std::collections::BTreeMap;
 

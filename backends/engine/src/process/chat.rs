@@ -3,8 +3,7 @@
 //! [`ChatEngine`] lazily loads a checkpoint's Hugging Face tokenizer (`tokenizer.json` plus any
 //! declared tokens in `tokenizer_config.json`), Jinja chat template (`chat_template.jinja` or
 //! `tokenizer_config.json`), sampling defaults (`generation_config.json`), reasoning/tool-call
-//! profile (`processing::qwen`), and Qwen-VL image processor (`preprocessor_config.json` and
-//! `video_preprocessor_config.json`).
+//! profile (`processing::Registry`), and multimodal image processor (`processing::ImageProcessor`).
 //!
 //! Checkpoints without a `tokenizer.json` (such as synthetic unit-test fixtures) still construct a
 //! [`ChatEngine`]: direct `prompt_token_ids` requests succeed, while requests that require
@@ -25,11 +24,9 @@ use processing::protocol::{
     Content, ContentPart, Event as ParsedEvent, Function, FunctionCall, ImageSize, Message, Render,
     SamplingDefaults, Tool, ToolCall,
 };
-use processing::qwen::{QWEN3, QWEN3_5_MOE, QWEN4_EXP};
-use processing::qwen_vl::{ImageRules, ProcessorConfig};
 use processing::{
-    ChatProfile, ChatTemplate, ImageProcessor, ReasoningFormat, Registry as FamilyRegistry,
-    RootFile, Serving, ToolCallFormat,
+    ChatProfile, ChatTemplate, ImageProcessor, Registry as FamilyRegistry, RootFile,
+    ToolCallFormat,
 };
 use proto::request::{
     CachePolicy, Event, FinishReason, GenerationLimits, GenerationRequest, ImageEncoder,
@@ -271,7 +268,7 @@ pub(super) struct FormattedBatch {
 }
 
 impl ChatEngine {
-    /// Loads tokenizer, chat template, Qwen reasoning/tool profile, and Qwen-VL image processor
+    /// Loads tokenizer, chat template, reasoning/tool profile, and multimodal image processor
     /// assets from `checkpoint_dir`.
     ///
     /// Missing files degrade gracefully so synthetic/dummy checkpoints without `tokenizer.json`
@@ -315,7 +312,7 @@ impl ChatEngine {
             .map(sampling_defaults_of)
             .unwrap_or_default();
 
-        // Bind Qwen-VL image processor when the profile declares images (or processor files exist).
+        // Bind the checkpoint's multimodal image processor when declared or present on disk.
         let images = load_image_processor(checkpoint_dir, profile);
 
         // Resolve chat template source following `transformers` precedence: standalone file first,
@@ -1302,8 +1299,11 @@ impl ChatEngine {
                        outputs: &[Output],
                        buf: &mut Vec<u8>|
          -> Result<(), String> {
+            // `format_events` closes exact per-token and completion `Handler::respond` spans
+            // synchronously below via `handlers::close_respond_span_sync`, so skip the default
+            // async span emission inside `HandlerHost::respond` to avoid double-counting.
             let bytes = host
-                .respond(&session.handler_key, &session.handler_request, outputs)
+                .respond_without_probe(&session.handler_key, &session.handler_request, outputs)
                 .map_err(|err| err.to_string())?;
             buf.extend_from_slice(&bytes);
             Ok(())
@@ -1631,8 +1631,7 @@ impl ChatEngine {
     }
 }
 
-/// Closes one `Handler::respond` probe span synchronously on the engine's probe thread and converts
-/// its emitted samples to wire `ProbeSample`s.
+/// Closes one `Handler::respond` probe span synchronously via [`super::handlers`].
 #[expect(clippy::too_many_arguments, reason = "Handler::respond span fields")]
 fn close_respond_span(
     request_id: u64,
@@ -1646,36 +1645,18 @@ fn close_respond_span(
     pending: u32,
     tokens: Vec<u32>,
 ) -> Vec<wire::ProbeSample> {
-    if !crate::probes::attached("Handler::respond") {
-        return Vec::new();
-    }
-    let mut closed = registry::Closed::new(
-        uniserve::probe::Function::new("Handler::respond", false),
-        end_ns,
-        end_ns,
-        0,
-    );
-    closed.request = Some(request_id);
-    closed.tokens = tokens;
-    closed.records = vec![registry::Record {
-        id: request_id,
+    super::handlers::close_respond_span_sync(super::handlers::RespondSpan {
+        request_id,
         priority,
         arrived_at,
         admitted_at,
         emitted_at,
+        end_ns,
         prompt,
         generated,
         pending,
-    }];
-    crate::probes::close_sync(closed)
-        .into_iter()
-        .map(|sample| wire::ProbeSample {
-            kind: sample.kind as u32,
-            name: sample.name,
-            labels: sample.labels.into_iter().collect(),
-            value: sample.value,
-        })
-        .collect()
+        tokens,
+    })
 }
 
 /// Decoded inline image ready for prompt splicing.
@@ -1725,68 +1706,15 @@ fn read_optional(dir: &Path, name: &str) -> Option<String> {
 }
 
 fn resolve_chat_profile(config_text: &str) -> Option<ChatProfile> {
-    let registry = FamilyRegistry::new([QWEN3, QWEN3_5_MOE, QWEN4_EXP]).ok()?;
-    if let Ok(family) = registry.resolve([(RootFile::Config, config_text)])
-        && let Serving::Chat(profile) = family.serving
-    {
-        return Some(profile);
-    }
-    // Fallback for architecture variants (such as `Qwen4ExpForCausalLM`) not listed verbatim.
-    let value: Value = serde_json::from_str(config_text).ok()?;
-    let arch = value
-        .get("architectures")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(Value::as_str)?;
-    if arch.starts_with("Qwen3") || arch.starts_with("Qwen4") {
-        let tool_calls = if arch.contains("Qwen3_5") || arch.contains("Qwen4") {
-            ToolCallFormat::Xml
-        } else {
-            ToolCallFormat::Json
-        };
-        return Some(ChatProfile {
-            reasoning: Some(ReasoningFormat {
-                open: "<think>",
-                close: "</think>",
-            }),
-            tool_calls: Some(tool_calls),
-            images: None,
-            checkpoint: processing::ChatCheckpoint {
-                context_length: &["max_position_embeddings"],
-                chat_template: ChatTemplate::FileOrTokenizerConfig("chat_template.jinja"),
-            },
-        });
-    }
-    None
+    FamilyRegistry::builtin().resolve_chat_profile(config_text)
 }
 
 fn load_image_processor(
     checkpoint_dir: &Path,
     profile: Option<ChatProfile>,
 ) -> Option<Box<dyn ImageProcessor>> {
-    if let Some(images) = profile.and_then(|p| p.images) {
-        let files: Option<Vec<String>> = images
-            .processor_files()
-            .iter()
-            .map(|name| read_optional(checkpoint_dir, name))
-            .collect();
-        if let Some(files) = files {
-            match images.bind(&files, &Map::new()) {
-                Ok(proc) => return Some(proc),
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to bind checkpoint image processor");
-                }
-            }
-        }
-    }
-
-    // Also try Qwen-VL processor files directly if present on disk.
-    let [image_file, video_file] = ProcessorConfig::FILES;
-    let image_text = read_optional(checkpoint_dir, image_file)?;
-    let video_text = read_optional(checkpoint_dir, video_file).unwrap_or_else(|| image_text.clone());
-    ImageRules::parse(&image_text, &video_text)
-        .ok()
-        .map(|rules| Box::new(rules) as Box<dyn ImageProcessor>)
+    FamilyRegistry::builtin()
+        .bind_image_processor(profile, |name| read_optional(checkpoint_dir, name))
 }
 
 fn resolve_delimiters(

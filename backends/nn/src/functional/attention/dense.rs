@@ -1,4 +1,4 @@
-//! Attention: dense over packed sequences, and paged over an appended context's blocks.
+//! Paged attention over an appended context's blocks, and the KV cache write that precedes it.
 //!
 //! ```text
 //! s[i, j]   = softmax_scale · q[i, h] · k[j, g]          g = h / (q_heads / kv_heads)
@@ -9,14 +9,8 @@
 //! Every sum is formed in FP32 and the output is rounded once into the query's element type. A
 //! query with no visible key has an output row of zeros.
 //!
-//! [`dense_attention`] attends packed queries to packed keys as one sequence, and
-//! [`dense_attention_varlen`] as the sequences two offset tables name, in the form of flash
-//! attention's variable-length call. Under the causal mask a key is visible to the queries at
-//! its own place in its sequence and after it, both counted from their sequence's start; a
-//! history window bounds how far back a query sees.
-//!
 //! [`paged_attention`] reads the keys and values a batch's rows address in the blocks of an
-//! appended context (`specs/design.md` §6.2), which the base lends a forward: one layer's planes
+//! appended context, which the base lends a forward: one layer's planes
 //! over every block of the context, `[blocks, page_size, kv_heads, head_dim]` keys and values,
 //! and the rows' block tables. Row `r` holds `seq_lens[r]` keys, and its queries are its last
 //! ones, so the mask is causal by position; its key `p` is at
@@ -34,20 +28,38 @@
 //! The element types of the tensors decide the kernel, so an FP32 attention is the same function
 //! over FP32 tensors; the widths and head counts are the tensors' own extents.
 
-use ops::attention::{Args, DenseArgs, DenseAttention, PagedAttention, Phase};
+use ops::attention::{Args, PagedAttention, Phase};
 use ops::fp8::E4M3_MAX;
 use ops::kv::{self, KvWrite, KvWriteScaled};
 use tensor::{D, DType, Device, Shape, Tensor};
 
 use crate::capability::{NO_SLOT, TokenBatch};
 use crate::error::{Error, Result};
-use crate::functional::attention::rotary::heads_of;
 use crate::functional::common::{ACCUMULATE, Fused, compute};
 use crate::functional::nvfp4::integer;
 
 /// The floor under a page's largest magnitude, so a write of zeros still has a scale to divide
 /// by.
 const SCALE_FLOOR: f32 = 1e-12;
+
+/// The heads and the head width of `x`, the tensor `name` of `[tokens, heads, head_dim]`.
+fn heads_of(owner: &'static str, name: &str, x: &Tensor) -> Result<(u32, u32)> {
+    if let [_, heads, head_dim] = *x.dims()
+        && let (Ok(heads), Ok(head_dim)) = (u32::try_from(heads), u32::try_from(head_dim))
+        && heads > 0
+        && head_dim > 0
+    {
+        return Ok((heads, head_dim));
+    }
+
+    Err(Error::shape(
+        owner,
+        format!(
+            "{name} is {:?}, [tokens, heads, head_dim] expected",
+            x.dims()
+        ),
+    ))
+}
 
 /// A history window as a launch states it: the keys before a query's own it sees, or `-1` for
 /// no window.
@@ -141,303 +153,6 @@ fn attend(
     Ok(summed
         .broadcast_div(&total)?
         .reshape((queries, heads, head_dim))?)
-}
-
-/// Dense attention of `query`, `[q_tokens, heads, head_dim]`, to `key` and `value`,
-/// `[kv_tokens, kv_heads, head_dim]`, as **one sequence** of every query and every key:
-/// `[q_tokens, heads, head_dim]` in the query's element type.
-///
-/// `softmax_scale` multiplies `q · k`. With `causal` a query sees the keys at its own row and
-/// before it, and with a `window` at most that many keys before its own; without `causal` every
-/// query sees every key, which is the form of a cross-attention, whose queries and keys differ
-/// in count.
-///
-/// # Errors
-///
-/// Tensors that are not heads of one width, query heads that do not group the key heads, a
-/// window without the causal mask, a scale that is zero or not finite, or the operator's
-/// refusal.
-pub fn dense_attention(
-    query: &Tensor,
-    key: &Tensor,
-    value: &Tensor,
-    softmax_scale: f32,
-    causal: bool,
-    window: Option<u32>,
-) -> Result<Tensor> {
-    let keys = key.dims().first().copied().unwrap_or(0);
-    let bound = u32::try_from(keys).map_err(|_| {
-        Error::shape(
-            "dense_attention",
-            format!("{keys} keys exceed a launch's bound"),
-        )
-    })?;
-
-    dense(
-        (query, key, value),
-        None,
-        bound,
-        softmax_scale,
-        causal,
-        window,
-    )
-}
-
-/// Dense attention over the variable-length sequences two offset tables name, as flash
-/// attention's variable-length call states them.
-///
-/// `cu_seqlens_q` and `cu_seqlens_k` are `[sequences + 1]` U32 cumulative row counts of the
-/// queries and of the keys, each accumulated from zero; a call whose sequences attend
-/// themselves passes one table as both. A row past a table's last entry belongs to no sequence:
-/// it sees nothing and its output is zeros.
-///
-/// `max_seqlen_q` is the longest query sequence, when the caller wrote the tables and knows it:
-/// the launch sizes its schedule by it instead of by the packed row count, which for many equal
-/// sequences asks for that many times the kernels it needs. `max_kv_len` is the bound on the
-/// keys this launch reduces over, a launch value because a deployment's buckets differ by
-/// thousands of rows; it covers every key passed.
-///
-/// # Errors
-///
-/// As [`dense_attention`], and for tables that are not two U32 vectors of one length or a key
-/// bound below the keys passed.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the operands of flash attention's variable-length call, in its order"
-)]
-pub fn dense_attention_varlen(
-    query: &Tensor,
-    key: &Tensor,
-    value: &Tensor,
-    cu_seqlens_q: &Tensor,
-    cu_seqlens_k: &Tensor,
-    max_seqlen_q: Option<u32>,
-    max_kv_len: u32,
-    softmax_scale: f32,
-    causal: bool,
-    window: Option<u32>,
-) -> Result<Tensor> {
-    dense(
-        (query, key, value),
-        Some((cu_seqlens_q, cu_seqlens_k, max_seqlen_q)),
-        max_kv_len,
-        softmax_scale,
-        causal,
-        window,
-    )
-}
-
-/// Both forms of dense attention: `sequences` holds the offset tables of the variable-length
-/// form, the queries' and the keys', with the longest query sequence when the caller knows it.
-fn dense(
-    (query, key, value): (&Tensor, &Tensor, &Tensor),
-    sequences: Option<(&Tensor, &Tensor, Option<u32>)>,
-    max_kv_len: u32,
-    softmax_scale: f32,
-    causal: bool,
-    window: Option<u32>,
-) -> Result<Tensor> {
-    const OWNER: &str = DenseCall::OWNER;
-
-    let (heads, head_dim) = heads_of(OWNER, "the query", query)?;
-    let (kv_heads, kv_dim) = heads_of(OWNER, "the key", key)?;
-    let (q_tokens, kv_tokens) = (query.dims()[0], key.dims()[0]);
-    grouped(OWNER, (heads, head_dim), (kv_heads, kv_dim))?;
-    if value.dims() != key.dims() || value.dtype() != key.dtype() {
-        return Err(Error::shape(
-            OWNER,
-            format!(
-                "the value is {} {:?} against keys of {} {:?}",
-                ops::abi::name(value.dtype()),
-                value.dims(),
-                ops::abi::name(key.dtype()),
-                key.dims()
-            ),
-        ));
-    }
-    if q_tokens == 0 || kv_tokens == 0 {
-        return Err(Error::shape(
-            OWNER,
-            "a call attends from at least one query to at least one key".to_owned(),
-        ));
-    }
-    if window.is_some() && !causal {
-        return Err(Error::shape(
-            OWNER,
-            "a history window reads the causal mask only".to_owned(),
-        ));
-    }
-    if !softmax_scale.is_finite() || softmax_scale == 0.0 {
-        return Err(Error::shape(
-            OWNER,
-            format!("a softmax scale of {softmax_scale}"),
-        ));
-    }
-    if (max_kv_len as usize) < kv_tokens {
-        return Err(Error::shape(
-            OWNER,
-            format!("a {max_kv_len}-key bound for a launch of {kv_tokens} keys"),
-        ));
-    }
-    if let Some((queries, keys, _)) = sequences {
-        for (name, table) in [("cu_seqlens_q", queries), ("cu_seqlens_k", keys)] {
-            if table.rank() != 1
-                || table.dims() != queries.dims()
-                || table.elem_count() < 2
-                || table.dtype() != DType::U32
-            {
-                return Err(Error::shape(
-                    OWNER,
-                    format!(
-                        "{name} is {} {:?}, and the offsets are two u32 vectors of one entry \
-                         per sequence and its end",
-                        ops::abi::name(table.dtype()),
-                        table.dims()
-                    ),
-                ));
-            }
-        }
-    }
-
-    compute(DenseCall {
-        heads: (query, key, value),
-        sequences,
-        softmax_scale,
-        causal,
-        window,
-    })
-}
-
-/// A checked call of [`dense_attention`] or [`dense_attention_varlen`].
-struct DenseCall<'t> {
-    heads: (&'t Tensor, &'t Tensor, &'t Tensor),
-    sequences: Option<(&'t Tensor, &'t Tensor, Option<u32>)>,
-    softmax_scale: f32,
-    causal: bool,
-    window: Option<u32>,
-}
-
-impl DenseCall<'_> {
-    const OWNER: &'static str = "dense_attention";
-}
-
-impl Fused for DenseCall<'_> {
-    type Output = Tensor;
-
-    fn device(&self) -> &Device {
-        self.heads.0.device()
-    }
-
-    fn cpu(self) -> Result<Tensor> {
-        let Self {
-            heads: (query, key, value),
-            sequences,
-            softmax_scale,
-            causal,
-            window,
-            ..
-        } = self;
-        let (q_tokens, kv_tokens) = (query.dims()[0], key.dims()[0]);
-
-        let visible = match sequences {
-            Some((queries, keys, _)) => {
-                sequence_mask((queries, q_tokens), (keys, kv_tokens), causal, window)?
-            }
-            None if causal => causal_mask(
-                &Tensor::arange(0_i64, q_tokens as i64, &Device::Cpu)?,
-                &Tensor::arange(0_i64, kv_tokens as i64, &Device::Cpu)?,
-                window,
-            )?,
-            None => Tensor::ones((q_tokens, kv_tokens), DType::U8, &Device::Cpu)?,
-        };
-        let attended = attend(
-            &query.to_dtype(ACCUMULATE)?,
-            &key.to_dtype(ACCUMULATE)?.unsqueeze(0)?,
-            &value.to_dtype(ACCUMULATE)?.unsqueeze(0)?,
-            &visible,
-            softmax_scale,
-        )?;
-
-        Ok(attended.to_dtype(query.dtype())?)
-    }
-
-    fn launch(self) -> Result<Tensor> {
-        let Self {
-            heads: (query, key, value),
-            sequences,
-            softmax_scale,
-            causal,
-            window,
-        } = self;
-
-        let out = ops::empty(query.shape(), query.dtype())?;
-        // Whether offset tables are read selects one of two programs, so a launch never reads a
-        // table at a null address.
-        ops::call::<DenseAttention>(DenseArgs {
-            query: ops::operand(query)?,
-            key: ops::operand(key)?,
-            value: ops::operand(value)?,
-            cu_seq_lens_q: sequences
-                .map(|(queries, _, _)| ops::operand(queries))
-                .transpose()?,
-            cu_seq_lens_k: sequences
-                .map(|(_, keys, _)| ops::operand(keys))
-                .transpose()?,
-            out: ops::operand(&out)?,
-            scale: softmax_scale,
-            window_left: window_left(window),
-            causal,
-            longest: sequences.and_then(|(_, _, longest)| longest).map(u64::from),
-        })?;
-        Ok(out)
-    }
-}
-
-/// The sequence and the place within it of each of `rows` packed rows, by the cumulative
-/// offsets `offsets`, `[sequences + 1]` U32: `(sequence, place)`, both `[rows]` I64. A row past
-/// the last offset has the sequence `sequences`, which no table names.
-fn sequence_places(offsets: &Tensor, rows: usize) -> Result<(Tensor, Tensor)> {
-    let sequences = offsets.elem_count() - 1;
-    let offsets = offsets.to_dtype(DType::I64)?;
-    let row = Tensor::arange(0_i64, rows as i64, &Device::Cpu)?;
-
-    // A row's sequence is the number of sequence ends at or before it.
-    let ends = offsets.narrow(0, 1, sequences)?;
-    let sequence = row
-        .unsqueeze(1)?
-        .broadcast_ge(&ends.unsqueeze(0)?)?
-        .to_dtype(DType::I64)?
-        .sum(1)?;
-
-    // A row past every sequence reads the last start, and its place is never read.
-    let start = offsets.index_select(&sequence.minimum((sequences - 1) as f64)?, 0)?;
-    Ok((sequence, (row - start)?))
-}
-
-/// The visibility of packed keys to packed queries under two offset tables: `[q_tokens,
-/// kv_tokens]` U8. A key is visible to the queries of its own sequence, under the causal mask
-/// by their places within it.
-fn sequence_mask(
-    (query_offsets, q_tokens): (&Tensor, usize),
-    (key_offsets, kv_tokens): (&Tensor, usize),
-    causal: bool,
-    window: Option<u32>,
-) -> Result<Tensor> {
-    let sequences = (query_offsets.elem_count() - 1) as f64;
-    let (query_sequence, query_place) = sequence_places(query_offsets, q_tokens)?;
-    let (key_sequence, key_place) = sequence_places(key_offsets, kv_tokens)?;
-
-    let same = query_sequence
-        .unsqueeze(1)?
-        .broadcast_eq(&key_sequence.unsqueeze(0)?)?;
-    let named = query_sequence.lt(sequences)?.unsqueeze(1)?;
-    let visible = same.broadcast_mul(&named)?;
-
-    if causal {
-        Ok((visible * causal_mask(&query_place, &key_place, window)?)?)
-    } else {
-        Ok(visible)
-    }
 }
 
 /// The key/value heads, the head width and the page of a layer's `planes`, the keys and the

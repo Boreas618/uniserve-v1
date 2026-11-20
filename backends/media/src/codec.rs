@@ -85,6 +85,7 @@ impl Rgb24Frames<'_> {
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 fn encoder_spec(encoder: &Encoder) -> crate::ffi::EncoderSpec {
     (
         encoder.name,
@@ -94,9 +95,9 @@ fn encoder_spec(encoder: &Encoder) -> crate::ffi::EncoderSpec {
     )
 }
 
-/// Verifies that the linked FFmpeg runtime provides [`VIDEO_ENCODER`] and
-/// [`AUDIO_ENCODER`] and opens both with their declared options, as the
-/// encodes open them.
+/// Verifies that the FFmpeg runtime (linked directly under `ffmpeg`, or hosted by the supervised
+/// `uniserve-media` subprocess otherwise) provides [`VIDEO_ENCODER`] and [`AUDIO_ENCODER`] and
+/// opens both with their declared options, as the encodes open them.
 ///
 /// # Errors
 ///
@@ -104,7 +105,14 @@ fn encoder_spec(encoder: &Encoder) -> crate::ffi::EncoderSpec {
 /// provide, [`crate::Error::Codec`] when a provided encoder cannot open or
 /// does not take one of its options.
 pub fn require_codecs() -> crate::Result<()> {
-    crate::ffi::require_codecs(encoder_spec(&VIDEO_ENCODER), encoder_spec(&AUDIO_ENCODER))
+    #[cfg(feature = "ffmpeg")]
+    {
+        crate::ffi::require_codecs(encoder_spec(&VIDEO_ENCODER), encoder_spec(&AUDIO_ENCODER))
+    }
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        crate::subprocess::shared_client().require_codecs()
+    }
 }
 
 /// Encodes one media unit into a self-contained MP4 starting at a keyframe.
@@ -138,15 +146,24 @@ pub fn encode_video_unit(frames: Rgb24Frames<'_>, frame_rate: u32) -> crate::Res
             "video frame rate must be a positive integer",
         ));
     }
-    let count = count as u32;
-    crate::ffi::encode_video_unit(
-        encoder_spec(&VIDEO_ENCODER),
-        frames.pixels,
-        count,
-        frames.height,
-        frames.width,
-        frame_rate,
-    )
+    #[cfg(feature = "ffmpeg")]
+    {
+        let count = count as u32;
+        crate::ffi::encode_video_unit(
+            encoder_spec(&VIDEO_ENCODER),
+            frames.pixels,
+            count,
+            frames.height,
+            frames.width,
+            frame_rate,
+        )
+    }
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        use proto::media::ArtifactMedia as _;
+        let mapped = crate::subprocess::shared_client().encode_video_unit(frames, frame_rate)?;
+        Ok(mapped.bytes().to_vec())
+    }
 }
 
 /// Encodes interleaved int16 PCM of [`PCM_CHANNELS`] channels as a self-contained MP4 of
@@ -173,21 +190,35 @@ pub fn encode_audio_track(pcm: &[i16], samples: usize, rate: u32) -> crate::Resu
             "audio track length and rate must be positive",
         ));
     }
-    // The soundtrack is the video's duration: samples past the captured track
-    // are silence, and captured samples past that duration are dropped.
-    let available = pcm.len() / channels;
-    if available >= samples {
-        crate::ffi::encode_audio_track(
-            encoder_spec(&AUDIO_ENCODER),
-            &pcm[..samples * channels],
-            samples as u32,
-            rate,
-        )
-    } else {
-        let mut padded = Vec::with_capacity(samples * channels);
-        padded.extend_from_slice(pcm);
-        padded.resize(samples * channels, 0);
-        crate::ffi::encode_audio_track(encoder_spec(&AUDIO_ENCODER), &padded, samples as u32, rate)
+    #[cfg(feature = "ffmpeg")]
+    {
+        // The soundtrack is the video's duration: samples past the captured track
+        // are silence, and captured samples past that duration are dropped.
+        let available = pcm.len() / channels;
+        if available >= samples {
+            crate::ffi::encode_audio_track(
+                encoder_spec(&AUDIO_ENCODER),
+                &pcm[..samples * channels],
+                samples as u32,
+                rate,
+            )
+        } else {
+            let mut padded = Vec::with_capacity(samples * channels);
+            padded.extend_from_slice(pcm);
+            padded.resize(samples * channels, 0);
+            crate::ffi::encode_audio_track(
+                encoder_spec(&AUDIO_ENCODER),
+                &padded,
+                samples as u32,
+                rate,
+            )
+        }
+    }
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        use proto::media::ArtifactMedia as _;
+        let mapped = crate::subprocess::shared_client().encode_audio_track(pcm, samples, rate)?;
+        Ok(mapped.bytes().to_vec())
     }
 }
 

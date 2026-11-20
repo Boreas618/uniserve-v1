@@ -22,7 +22,6 @@ pub enum Region {
     /// several locations names the copy at `at`; `None` names the key's
     /// only copy.
     Tensor {
-        #[serde(with = "crate::serde_core::key")]
         key: Key,
         at: Option<Location>,
     },
@@ -339,7 +338,6 @@ pub struct FabricExport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitRun {
     pub field: String,
-    #[serde(with = "crate::serde_core::key")]
     pub key: Key,
     pub location: Location,
     pub first: u32,
@@ -458,7 +456,6 @@ impl From<Location> for LinkEnd {
 pub struct Tensors {
     pub tensors: Vec<TensorRecord>,
     pub storages: Vec<StorageRecord>,
-    #[serde(with = "crate::serde_core::vec_key")]
     pub missing: Vec<Key>,
 }
 
@@ -492,7 +489,6 @@ pub struct Listing {
     /// Every deployment's quota of every GPU the server reserves.
     pub quotas: Vec<Quota>,
     /// The buffer pool of every deployment that opened a session.
-    #[serde(with = "crate::serde_core::vec_buffer_pool_listing")]
     pub buffer_pools: Vec<BufferPoolListing>,
 }
 
@@ -564,7 +560,6 @@ pub struct TaskTotal {
 /// One retained tensor in a [`Listing`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TensorListing {
-    #[serde(with = "crate::serde_core::key")]
     pub key: Key,
     pub name: String,
     pub scopes: Vec<Scope>,
@@ -575,7 +570,6 @@ pub struct TensorListing {
     pub storage_bytes: u64,
     pub dtype: String,
     pub shape: Vec<u64>,
-    #[serde(with = "crate::serde_core::sharing")]
     pub access: Sharing,
     /// The process id of the tensor's writer, for an exclusive tensor that
     /// has one.

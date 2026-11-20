@@ -1121,7 +1121,7 @@ impl Driver {
     /// Every request sequence of one configuration ([`enumerate`]): the distinct states reached
     /// and the distinct transitions between two of them.
     /// Every request sequence of one configuration, driven through the shared
-    /// [`uniserve_core::harness::enumerate`] harness (`specs/core.md` §2.1, §8 C2).
+    /// [`uniserve_core::harness::enumerate`] harness.
     fn enumerate_shape(shape: Shape, directory: Option<&Path>) -> Result<(usize, usize), String> {
         struct StepMachine {
             driver: Driver,
@@ -1287,7 +1287,7 @@ pub fn shapes() -> impl Iterator<Item = &'static str> {
     SHAPES.iter().map(|shape| shape.name)
 }
 
-/// L1 (`specs/buffer-pool.md` §19): every request sequence of the configurations `names` (every
+/// L1: every request sequence of the configurations `names` (every
 /// configuration when empty) keeps the pool's invariants, and reaches the model's bounds: a
 /// configuration whose sequences make copies reaches a state that made as many as its bound
 /// (`MaxCopies`). With `states` a directory, each configuration's states and the transitions

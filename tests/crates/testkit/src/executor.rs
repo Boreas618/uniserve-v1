@@ -1,6 +1,6 @@
 //! The fake executor: a scheduler's executor at its public boundary
 //! ([`engine::executor::Executor`]), over device block tables kept on the host and batches
-//! responded to by a fixed rule (`specs/scheduler-design.md` §8, SD).
+//! responded to by a fixed rule.
 //!
 //! A [`FakeExecutor`] stands for the executor of one scheduler's worker groups and keeps one
 //! record per group, as the engine's workers of a group keep their device block tables:
@@ -22,7 +22,7 @@
 //! draw, and nothing when that row's logits are not wanted ([`output_of`]). A case varies where text ends, the one token every call samples, the
 //! whole output, which calls fail, which batches are held, and whether copies fail.
 //!
-//! What the fake records responds to the scheduler's side of A1 to A4 (`specs/buffer-pool.md` §9,
+//! What the fake records responds to the scheduler's side of A1 to A4 (the architecture documentation,
 //! §17; SD §10, L5). Every breach found is a [`FakeExecutor::violations`] entry:
 //!
 //! - a completion passed to `map` is the buffer pool's response to the request passed with it

@@ -1,6 +1,7 @@
 //! The schedule interface: who computes, on which group, how much.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -136,6 +137,10 @@ pub struct Queue {
     pub(crate) waiting: Vec<Request>,
     pub(crate) groups: Vec<Group>,
     pub(crate) now: Instant,
+    /// Lazily cached serving options for this queue snapshot, skipped on the wire so repeated
+    /// `queue.options()` calls within one scheduling step cross the boundary at most once.
+    #[serde(skip)]
+    options: OnceLock<Options>,
 }
 
 impl Queue {
@@ -151,6 +156,7 @@ impl Queue {
             waiting,
             groups,
             now,
+            options: OnceLock::new(),
         }
     }
 
@@ -176,10 +182,12 @@ impl Queue {
 
     /// The options that serve.
     pub fn options(&self) -> Options {
-        match crate::abi::decode(&base::queue_options()) {
-            Ok(options) => options,
-            Err(error) => panic!("the base's options: {error}"),
-        }
+        self.options
+            .get_or_init(|| match crate::abi::decode(&base::queue_options()) {
+                Ok(options) => options,
+                Err(error) => panic!("the base's options: {error}"),
+            })
+            .clone()
     }
 
     /// The time series named `name`.

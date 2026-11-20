@@ -10,63 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use strum::{EnumIter, IntoEnumIterator as _};
-
-use super::block::{BlockConfig, Partition};
+use super::block::BlockConfig;
 use super::device::{DeviceKind, RankDevice};
 
 /// The block used when a deployment does not partition a model by capability.
 pub const DEFAULT_BLOCK: &str = "model";
-
-/// A block of the engine's own host work on a media group's ranks, beside the parts of the
-/// pipeline the model family declares (`uniserve::video::Pipeline::blocks`): the main process
-/// reads a video request's condition media, encodes its decoded media and assembles its
-/// artifact on the host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter)]
-pub enum HostBlock {
-    /// Reads a request's condition media into its condition products, on one rank.
-    MediaReader,
-    /// Encodes each decoded media unit on the host that decoded it, one unit per rank of a
-    /// round.
-    VideoCodec,
-    /// Encodes the soundtrack and assembles the encoded units into the artifact, on one rank.
-    Muxer,
-}
-
-impl HostBlock {
-    /// The block's name in a deployment file.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::MediaReader => "media_reader",
-            Self::VideoCodec => "video_codec",
-            Self::Muxer => "muxer",
-        }
-    }
-
-    /// The host block a deployment names `name`; `None` for any other block.
-    pub fn of(name: &str) -> Option<Self> {
-        Self::iter().find(|block| block.name() == name)
-    }
-
-    /// The phases of a video request the block's ranks serve.
-    pub const fn phases(self) -> &'static [crate::module::Phase] {
-        use crate::module::Phase;
-        match self {
-            Self::MediaReader => &[Phase::MediaRead],
-            Self::VideoCodec => &[Phase::VideoEncode],
-            Self::Muxer => &[Phase::AudioEncode, Phase::Mux],
-        }
-    }
-
-    /// How the block's work divides over its ranks: the reader and the muxer each serve on one
-    /// rank, a group of one; the codec encodes each unit of a round on the rank that decoded it.
-    pub const fn partition(self) -> Partition {
-        match self {
-            Self::MediaReader | Self::Muxer => Partition::Group,
-            Self::VideoCodec => Partition::Units { carries: false },
-        }
-    }
-}
 
 /// Stable identity of one explicitly configured physical worker pool.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -921,19 +869,6 @@ mod tests {
         assert_eq!(
             stated[0].blocks["video_decoder"].distribution,
             Some(BlockDistribution::TemporalUnits)
-        );
-    }
-
-    /// A host block is known by its name, with the phases it serves and its partition.
-    #[test]
-    fn a_host_block_is_known_by_its_name() {
-        use crate::module::Phase;
-        assert_eq!(HostBlock::of("video_codec"), Some(HostBlock::VideoCodec));
-        assert_eq!(HostBlock::of("video_decoder"), None);
-        assert_eq!(HostBlock::Muxer.phases(), [Phase::AudioEncode, Phase::Mux]);
-        assert_eq!(
-            HostBlock::VideoCodec.partition(),
-            super::Partition::Units { carries: false }
         );
     }
 

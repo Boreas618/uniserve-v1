@@ -1,5 +1,5 @@
 //! The in-process buffer pool: the Storage Server's [`BufferPool`] behind real queue pairs,
-//! driven on the test's thread (`specs/scheduler-design.md` §8; §10, L6).
+//! driven on the test's thread.
 //!
 //! [`InProcessPool::open`] opens an engine epoch's session as the Storage Server does: the pool
 //! admits the layout, and each scheduler gets a queue pair whose registers hold the `completed`
@@ -327,7 +327,7 @@ impl InProcessPool {
         served.executor.taken(id, &request);
         self.requests.insert((served.queue, id.0), request.clone());
         self.taken.push((served.queue, id, request.clone()));
-        // A refused request changes nothing (`specs/buffer-pool.md` §9, R1).
+        // A refused request changes nothing.
         let queue = served.queue;
         if let Some(cause) = self.refuse.as_ref().and_then(|refuse| refuse(&request)) {
             return self.produced(queue, id, Completion::Refused { cause });
@@ -457,8 +457,8 @@ impl InProcessPool {
     }
 
     /// Refuses, from now on, every request for which `cause` names a cause: the pool responds to it
-    /// `Refused` with that cause and changes nothing, as it does a request that does not fit
-    /// (`specs/buffer-pool.md` §9, R1). A `cause` that names none refuses nothing more.
+    /// `Refused` with that cause and changes nothing, as it does a request that does not fit.
+    /// A `cause` that names none refuses nothing more.
     pub fn refuse(&mut self, cause: impl Fn(&Request) -> Option<Cause> + 'static) {
         self.refuse = Some(Box::new(cause));
     }

@@ -1,5 +1,5 @@
 //! Queue pair (SD §8.1): the scheduler's end of its queue pair with the buffer pool (SD §3.1,
-//! §3.5, §4.1; `specs/buffer-pool.md` §9, §11). Admissions that wait for responses let later ones
+//! §3.5, §4.1; the architecture documentation, §11). Admissions that wait for responses let later ones
 //! pass; a request whose blocks have not arrived is left out; requests are held and merged when
 //! the queues have no room; each completion is matched to its request by its number, dropped when
 //! its owner is gone or its entries were given up, and passed to the executor before a batch
@@ -1228,7 +1228,7 @@ fn evictable_beyond_the_schedulers_order_leads_to_one_list() {
 }
 
 /// An epoch of another layout on the same device keeps its blocks in a region of its own, valid
-/// in the memory of this scheduler's group (SD §3.8, §4.5; `specs/buffer-pool.md` §11 `List`):
+/// in the memory of this scheduler's group (SD §3.8, §4.5; the architecture documentation `List`):
 /// once their host copies lead this scheduler to list the cache, it learns them as host copies
 /// alone, which its host region's order installs, and no `Victims` of its KV region names one, so
 /// its `available` counts no unit of theirs as one its allocations or its shrink could take.

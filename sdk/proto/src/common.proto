@@ -1,0 +1,57 @@
+// Shared wire messages imported by the process, request, and handoff schemas.
+//
+// Each message preserves its exact field numbers and wire encoding so cross-build
+// communication remains wire-compatible under `proto::ENGINE_INTERFACE`.
+
+syntax = "proto3";
+
+package uniserve.common;
+
+// The windows of a refusal for the engine interface's version: the peer's and the daemon's,
+// which share no version.
+message VersionRefusal {
+  // The oldest version the peer's hello states.
+  uint32 offered = 1;
+  // The newest version the daemon speaks.
+  uint32 spoken = 2;
+  // The newest version the peer's hello states; unset, `offered` alone.
+  uint32 offered_newest = 3;
+  // The oldest version the daemon speaks; unset, `spoken` alone.
+  uint32 spoken_oldest = 4;
+}
+
+// The options a generation's CUDA graphs are captured for: the buckets
+// (`cuda_graph_config`), the candidates a scored row reports
+// (`max_logprobs`), the drafts a verification holds at most
+// (`speculative_config.num_draft_tokens`), and the deployment's package.
+message GraphOptions {
+  reserved 7;
+  reserved "graph_pc_sampling";
+  // The decode batch sizes, when `decode_stated`; the worker's buckets
+  // otherwise.
+  repeated uint32 decode_batch_sizes = 1;
+  bool decode_stated = 2;
+  // The prefill token counts, when `prefill_stated`; the worker's buckets
+  // otherwise.
+  repeated uint32 prefill_token_sizes = 3;
+  bool prefill_stated = 4;
+  uint32 max_logprobs = 5;
+  uint32 num_draft_tokens = 6;
+  // The directory of the deployment's root package, whose module's model the
+  // engines compute with; none for the engine's own model families.
+  optional string package = 8;
+  // The digest of what that module is built from (`proto::config::Package`).
+  string package_digest = 9;
+}
+
+// One candidate token and its log probability.
+message TokenLogprob {
+  uint32 token_id = 1;
+  float logprob = 2;
+  uint32 rank = 3;
+}
+
+// Candidate tokens of one scored position, as the engine reported them.
+message PositionLogprobs {
+  repeated TokenLogprob entries = 1;
+}

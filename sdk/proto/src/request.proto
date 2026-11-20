@@ -27,6 +27,8 @@ syntax = "proto3";
 
 package uniserve.request;
 
+import "common.proto";
+
 // The first message on a connection, from the engine process.
 message Hello {
   // The oldest version of the engine interface the engine speaks: its build's oldest at its
@@ -63,24 +65,11 @@ message Welcome {
 message Refusal {
   oneof reason {
     // The engine speaks no version of the engine interface the daemon speaks.
-    VersionRefusal version = 1;
+    uniserve.common.VersionRefusal version = 1;
     // The engine states another engine number than the one the link was made
     // for.
     EngineMismatch engine = 2;
   }
-}
-
-// The windows of a refusal for the engine interface's version: the engine's and the daemon's,
-// which share no version.
-message VersionRefusal {
-  // The oldest version the engine's hello states.
-  uint32 offered = 1;
-  // The newest version the daemon speaks.
-  uint32 spoken = 2;
-  // The newest version the engine's hello states; unset, `offered` alone.
-  uint32 offered_newest = 3;
-  // The oldest version the daemon speaks; unset, `spoken` alone.
-  uint32 spoken_oldest = 4;
 }
 
 // The engine numbers of a refusal for a link made for another engine.
@@ -412,7 +401,7 @@ message EngineCommand {
     // responded with `Spans`.
     ReadSpans read_spans = 30;
     // Pass raw connection bytes from the daemon's OS socket buffer into the
-    // engine-hosted wasm `Handler` (`specs/core.md` C6); responded with `HandledBytes`.
+    // engine-hosted wasm `Handler`; responded with `HandledBytes`.
     HandleBytes handle_bytes = 32;
     // Format scheduler events for an in-flight compute request through the
     // engine-hosted wasm `Handler` and `Handler::respond` probes; responded with `FormattedEvents`.
@@ -535,7 +524,7 @@ message ComputeTask {
 }
 
 // Raw client connection bytes handed from the daemon's shared-memory buffer to
-// the engine's wasm protocol `Handler` (`specs/core.md` C6).
+// the engine's wasm protocol `Handler`.
 message HandleBytes {
   uint64 id = 1;
   uint64 connection = 2;
@@ -626,25 +615,7 @@ message MeasureRoom {
   // The options the generation's graphs are captured for; the serving
   // generation's when absent. Other options capture every bucket of the
   // shapes they give the runners, beside the storage those take.
-  optional GraphOptions graphs = 4;
-}
-
-// The options a generation's CUDA graphs are captured for, as the process
-// interface's `Prepare` states them (`proto::config::GraphOptions`).
-message GraphOptions {
-  reserved 7;
-  reserved "graph_pc_sampling";
-  repeated uint32 decode_batch_sizes = 1;
-  bool decode_stated = 2;
-  repeated uint32 prefill_token_sizes = 3;
-  bool prefill_stated = 4;
-  uint32 max_logprobs = 5;
-  uint32 num_draft_tokens = 6;
-  // The directory of the deployment's root package, whose module's model the
-  // engines compute with; none for the engine's own model families.
-  optional string package = 8;
-  // The digest of what that module is built from (`proto::config::Package`).
-  string package_digest = 9;
+  optional uniserve.common.GraphOptions graphs = 4;
 }
 
 // What a generation update takes on each rank's device, the scheduler
@@ -852,7 +823,7 @@ message SchedulerStats {
   uint64 resumed_tokens = 33;
   uint64 recomputed_tokens = 34;
   // The values the deployment's schedule returned in the interval that the
-  // interface refused (`specs/design.md` §4.4).
+  // interface refused.
   uint64 schedule_refusals = 35;
 }
 
@@ -1098,7 +1069,7 @@ message CachePolicy {
 }
 
 // The private pages a continuation's previous life computed, and how far it computed: the
-// position its record states (`specs/design.md` §2.2). The engine that continues the request
+// position its record states. The engine that continues the request
 // finds the pages in the buffer pool by key and computes again only the positions below
 // `num_computed_tokens` it finds no block for.
 message CacheResume {
@@ -1330,23 +1301,13 @@ message TextToken {
   optional float logprob = 2;
 }
 
-message TokenLogprob {
-  uint32 token_id = 1;
-  float logprob = 2;
-  uint32 rank = 3;
-}
-
 message TokenLogprobs {
   uint32 id = 1;
-  repeated TokenLogprob candidates = 2;
-}
-
-message PositionLogprobs {
-  repeated TokenLogprob entries = 1;
+  repeated uniserve.common.TokenLogprob candidates = 2;
 }
 
 message PromptLogprobs {
-  repeated PositionLogprobs positions = 1;
+  repeated uniserve.common.PositionLogprobs positions = 1;
 }
 
 message MediaProgress {

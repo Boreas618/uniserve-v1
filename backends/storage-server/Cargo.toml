@@ -20,7 +20,7 @@ platform.workspace = true
 libc.workspace = true
 mooncake_store.workspace = true
 uniserve.workspace = true
-uniserve-core.workspace = true
+uniserve-core = { workspace = true, features = ["serde"] }
 # NIXL's C API library, which the Transfer Server opens at run time (`transfer::nixl`).
 libloading.workspace = true
 rmp-serde.workspace = true

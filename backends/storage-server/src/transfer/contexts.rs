@@ -47,10 +47,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use platform::{DeviceId, HostRegistration, PeerMapping, PrimaryContext};
+use uniserve::kv::Transport;
 
-use super::mooncake;
-use super::nixl;
+use super::network::Network;
 use super::storage::{HostMap, Mapping};
+use super::transport::{LocalRegion, MemoryKind, PerTransport, RemoteRegistration};
 
 /// How long an idle GPU transfer session without cross-host RDMA registrations stays warm after
 /// its last hold drops before its CUDA context and mappings are torn down.
@@ -417,8 +418,7 @@ impl Slot {
             device: self.gpu.device,
             read_only_registration: self.gpu.read_only_registration,
             live: Mutex::new(Some(Live {
-                nixl: HashMap::new(),
-                mooncake: HashMap::new(),
+                remote: PerTransport::default(),
                 host: HashMap::new(),
                 mappings: HashMap::new(),
                 _context: context,
@@ -544,12 +544,11 @@ pub(super) struct Session {
     live: Mutex<Option<Live>>,
 }
 
-/// A session's objects. Fields drop in declaration order: a NIXL
-/// registration before the mapping it registers, the mappings and host
-/// registrations before the context they live in.
+/// A session's objects. Fields drop in declaration order: RDMA registrations
+/// before the mappings they register, and mappings/host registrations before
+/// the CUDA context they live in.
 struct Live {
-    nixl: HashMap<u64, Arc<Once<nixl::Registration>>>,
-    mooncake: HashMap<u64, Arc<Once<mooncake::Registration>>>,
+    remote: PerTransport<HashMap<u64, Arc<Once<RemoteRegistration>>>>,
     host: HashMap<u64, Arc<Once<HostRange>>>,
     mappings: HashMap<u64, Arc<Once<PeerMapping>>>,
     _context: PrimaryContext,
@@ -640,83 +639,44 @@ impl Session {
         }
     }
 
-    /// `mapped`, a device allocation on this GPU, as NIXL names it,
-    /// registered with `agent` at the first call: the range this agent's
-    /// READs write into, or another host's READs read. It registers the
-    /// session's mapping, under a key no other registration of the process
-    /// takes ([`nixl::Region::key`]).
-    pub(super) fn nixl_region(
+    /// Registers `mapped` (a device allocation on this GPU) with `network` for `transport` on
+    /// first use and returns its [`LocalRegion`]. Registrations live in the session and drop
+    /// before the underlying device mapping (`Live`'s field order and [`Session::forget`]).
+    pub(super) fn device_region(
         &self,
-        agent: &nixl::Agent,
+        transport: Transport,
+        network: &Network,
         mapped: &Mapping,
-    ) -> Result<nixl::Region, String> {
+    ) -> Result<LocalRegion, String> {
         let address = self.device_address(mapped)?;
         let entry = self.entry(
-            |live| &mut live.nixl,
+            |live| live.remote.get_mut(transport),
             mapped.id(),
             || {
-                let region = nixl::Region {
-                    segment: nixl::Segment::Device,
-                    address,
-                    len: mapped.length()?,
-                    key: super::storage::nixl_key(),
-                };
-                // SAFETY: the session keeps the mapping until after the
-                // registration dropped (`Live`'s field order, and `forget`
-                // drops them in the same order); the Transfer Server holds
-                // no Rust reference to the bytes, which its copies reach
-                // through raw addresses only.
-                unsafe { agent.register(region, nixl::Access::ReadWrite) }
-                    .map_err(|error| format!("registering storage with NIXL: {error}"))
+                let len = mapped.length()?;
+                // SAFETY: the session keeps the device mapping until after the RDMA registration
+                // drops (`Live`'s field order, and `forget` drops them in the same order); the
+                // Transfer Server holds no Rust reference to the device bytes.
+                unsafe {
+                    network.register_memory(transport, MemoryKind::Device, address, len, true)
+                }
             },
         )?;
         let made = entry.get().map(Result::as_ref);
         match made {
             Some(Ok(registration)) => Ok(registration.region()),
             Some(Err(message)) => Err(message.clone()),
-            None => Err("a NIXL registration was not made".into()),
+            None => Err("an RDMA registration was not made".into()),
         }
     }
 
-    /// `mapped`, a device allocation on this GPU, at its address in the session, registered
-    /// with `engine` at the first call: the range this engine's transfers write into or read
-    /// from, or another host's engine does. It registers the session's mapping.
-    pub(super) fn mooncake_address(
-        &self,
-        engine: &mooncake::Engine,
-        mapped: &Mapping,
-    ) -> Result<u64, String> {
-        let address = self.device_address(mapped)?;
-        let entry = self.entry(
-            |live| &mut live.mooncake,
-            mapped.id(),
-            || {
-                // SAFETY: the session keeps the mapping until after the registration dropped
-                // (`Live`'s field order, and `forget` drops them in the same order); the
-                // Transfer Server holds no Rust reference to the bytes, which its copies reach
-                // through raw addresses only.
-                unsafe { engine.register(address, mapped.length()?) }.map_err(|error| {
-                    format!("registering storage with the Transfer Engine: {error}")
-                })
-            },
-        )?;
-        let made = entry.get().map(Result::as_ref);
-        match made {
-            Some(Ok(registration)) => Ok(registration.address()),
-            Some(Err(message)) => Err(message.clone()),
-            None => Err("a Transfer Engine registration was not made".into()),
-        }
-    }
-
-    /// Drop what the session made for the allocation `id`, registration
-    /// first.
+    /// Drop what the session made for the allocation `id`, RDMA registrations first.
     fn forget(&self, id: u64) {
         let taken = {
             let mut live = ::service::lock(&self.live);
             live.as_mut().map(|live| {
                 (
-                    live.nixl.remove(&id),
-                    live.mooncake.remove(&id),
+                    live.remote.map_both(|table| table.remove(&id)),
                     live.host.remove(&id),
                     live.mappings.remove(&id),
                 )
@@ -730,7 +690,7 @@ impl Session {
     fn has_remote_registrations(&self) -> bool {
         ::service::lock(&self.live)
             .as_ref()
-            .is_some_and(|live| !live.nixl.is_empty() || !live.mooncake.is_empty())
+            .is_some_and(|live| live.remote.any(|table| !table.is_empty()))
     }
 
     /// Release everything the session made, then the context.

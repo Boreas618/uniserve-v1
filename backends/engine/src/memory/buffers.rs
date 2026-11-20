@@ -91,7 +91,7 @@
 //! | the part the rank copies with | a slot's row | `Restore` of a trajectory saved in the class's encoding | as above |
 //! | the saving ranks' parts | a slot's row | `Restore` of a trajectory saved in another encoding | what the copy manifest of the two layouts has the rank read ([`BufferMemory::restored`]) |
 //!
-//! The size of a sized block is the scheduler's (`specs/buffer-pool.md` §11): a trajectory block
+//! The size of a sized block is the scheduler's: a trajectory block
 //! holds the trajectory of the request's layout, which is the first bytes of its row. An encoder
 //! output keeps one byte layout under every parallel configuration, its rows in order held whole
 //! by one rank, so its class states one encoding everywhere and its copies never need a manifest.
@@ -442,8 +442,7 @@ impl BufferMemory {
         self.check_part(region, self.rank, bytes)?;
 
         // A region of blocks held whole by one rank has one part, the region's part 0, which
-        // every epoch and replica on this host that names the region shares
-        // (`specs/buffer-pool.md` §15).
+        // every epoch and replica on this host that names the region shares.
         let (units, descriptor) = client.host_part(name, 0, bytes, numa_node)?;
         let length = u64::from(units)
             .checked_mul(bytes)

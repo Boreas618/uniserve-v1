@@ -3,6 +3,7 @@
 //! crate encodes); the readers' agreement with the libraries whose behaviour
 //! they implement is tested against checked-in fixtures in `tests/read.rs`.
 
+#[cfg(feature = "ffmpeg")]
 use std::io::Write as _;
 
 use crate::Error;
@@ -84,6 +85,7 @@ const AUDIO: AudioTransform = AudioTransform {
 
 /// Four flat 32x24 frames at 10 fps, encoded by this crate into a seekable
 /// file, as a reference video arrives.
+#[cfg(feature = "ffmpeg")]
 fn synthetic_video() -> std::fs::File {
     let pixels: Vec<u8> = (0..4u8)
         .flat_map(|frame| vec![40 + 50 * frame; 32 * 24 * 3])
@@ -113,6 +115,7 @@ const VIDEO: VideoClip = VideoClip {
 };
 
 /// RGB24 bytes of every frame `clip` decodes.
+#[cfg(feature = "ffmpeg")]
 fn clip_bytes(clip: &VideoClip) -> usize {
     clip.frames as usize * clip.resolution.0 as usize * clip.resolution.1 as usize * 3
 }
@@ -135,6 +138,7 @@ fn images_refuse_a_product_of_another_extent() {
     ));
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn audio_refuses_a_track_at_another_rate_or_with_fewer_samples() {
     let media = synthetic_wav(44_100, 1_000);
@@ -160,6 +164,7 @@ fn audio_refuses_a_track_at_another_rate_or_with_fewer_samples() {
     ));
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn reference_videos_refuse_a_clip_the_video_does_not_hold() {
     let file = synthetic_video();
@@ -193,7 +198,7 @@ fn reference_videos_refuse_a_clip_the_video_does_not_hold() {
 
 #[test]
 fn conditions_refuse_an_encoded_prefix_longer_than_the_decoded_clip() {
-    let file = synthetic_video();
+    let file = tempfile::tempfile().expect("a scratch file");
     let mut clip = VIDEO;
     clip.vae_frames = clip.frames + 1;
     let rows = clip.vae_frames as usize * clip.resolution.0 as usize * clip.resolution.1 as usize;
@@ -243,7 +248,7 @@ fn readers_refuse_a_transform_the_host_cannot_address() {
         Err(Error::Invalid(_))
     ));
 
-    let file = synthetic_video();
+    let file = tempfile::tempfile().expect("a scratch file");
     let mut clip = VIDEO;
     clip.resolution = (65_536, 65_536);
     clip.frames = u32::MAX;

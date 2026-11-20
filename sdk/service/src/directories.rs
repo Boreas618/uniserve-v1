@@ -34,8 +34,8 @@ pub fn cache_directory() -> io::Result<PathBuf> {
 /// deployments' modules are built from, one per digest.
 const SOURCES: &str = "sources";
 
-/// This host's copy of the source of digest `digest` that a deployment's module is built from
-/// (`specs/design.md` §3.1): `$XDG_CACHE_HOME/uniserve/sources/<digest>`, under which every file
+/// This host's copy of the source of digest `digest` that a deployment's module is built from:
+/// `$XDG_CACHE_HOME/uniserve/sources/<digest>`, under which every file
 /// lies at its absolute path on the deployment's leader, so the root package and the path
 /// packages it names by relative paths keep their places to one another. The daemon of a node of
 /// a deployment of several nodes writes it, from the leader's, before an engine there builds the

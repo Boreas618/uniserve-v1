@@ -1309,7 +1309,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
 }
 #endif
 
-#ifdef UNISERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT_V2
+#ifdef UNISERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT_STREAM
 // HBM-roofline `hc_post(BF16) + hc_reduce + rms_norm + quantize` for `hc = 4`, `dim = 5120`,
 // large batches (`tokens >= 256`): 160 threads (5 warps, 4 vectorized uint4 passes/thread)
 // fits 8 CTAs/SM = 1,216 resident CTAs on GB200 (1 single wave at M=512 vs 3 waves at 640 thr),
@@ -1338,7 +1338,7 @@ __device__ __forceinline__ void dsv41_st_cs_u2(void* p, uint2 v) {
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(160, 8) hc_post_reduce_norm_quant_v2_sm100(
+extern "C" __global__ void __launch_bounds__(160, 8) hc_post_reduce_norm_quant_stream_sm100(
     const __nv_bfloat16* __restrict__ f_ptr,
     const __nv_bfloat16* __restrict__ residual_ptr,
     const float* __restrict__ weights_ptr,

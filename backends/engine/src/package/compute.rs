@@ -1,6 +1,6 @@
 //! A kernel package's `module` and `launch`, responded on a rank: the source a kernel of the
 //! deployment's module compiles, found in the generation through the compile cache, and its
-//! launch on the rank's stream (`specs/design.md` §4.6, §7).
+//! launch on the rank's stream.
 //!
 //! A kernel the deployment's module registers runs inside the module: its `launch` computes the
 //! constants its arguments fix and calls the base's `module` with its source, which compiles

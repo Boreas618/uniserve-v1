@@ -1,4 +1,4 @@
-//! Dummy data for performance work (`specs/core.md` §5.2).
+//! Dummy data for performance work.
 //!
 //! A deployment that registers this package computes on its real devices with its real kernels,
 //! so step time, kernel time, and communication time match real weights. Weights are filled

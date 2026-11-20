@@ -1,4 +1,4 @@
-//! One request of a scheduler from its arrival to its end (`specs/scheduler-design.md` §2.2):
+//! One request of a scheduler from its arrival to its end:
 //! [`Request`], its status ([`RequestStatus`]) and its table of each class at the buffer pool as
 //! the scheduler counts it ([`Blocks`]).
 //!

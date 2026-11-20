@@ -1,5 +1,5 @@
 //! The handler interface: how raw connection bytes become requests and how outputs become wire
-//! bytes (`specs/core.md` §3.6).
+//! bytes.
 //!
 //! The daemon keeps only OS sockets and shared-memory receive/send buffers (`Connections`); it
 //! knows no protocol. Every wire protocol (HTTP/1.1, OpenAI, SQL `/admin/query`, Prometheus

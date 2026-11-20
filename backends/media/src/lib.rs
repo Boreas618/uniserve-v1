@@ -37,14 +37,13 @@
 //! ([`resample::sinc_resample`]).
 //!
 //! Encoding, muxing and the libav* reading calls go through one C shim over
-//! the FFmpeg 8.1 headers (`src/ffi/shim.c`), linked against the shared FFmpeg
-//! libraries with libx264 that the build script finds (`build.rs`). The
-//! shim keeps FFmpeg's ABI out of the Rust side: the crate declares only its
-//! own small C interface in [`ffi`]. The output encoders are declared once,
-//! in [`codec::VIDEO_ENCODER`] and [`codec::AUDIO_ENCODER`]: libx264 with
-//! `preset=ultrafast` and `tune=zerolatency` at 8 slice threads, fed yuv420p
-//! through swscale's bilinear filter, AAC with `aac_coder=fast` at 144 kb/s,
-//! and the MP4 muxer.
+//! the FFmpeg 8.1 headers (`src/ffi/shim.c`) when the `ffmpeg` feature is
+//! enabled (used by the standalone `uniserve-media` binary and FFmpeg tests).
+//! Without the `ffmpeg` feature (the default for library consumers such as
+//! `engine` and `eval`), the crate links zero FFmpeg libraries: pure-Rust image
+//! probing, image reading, and host resampling run in-process while FFmpeg-backed
+//! operations delegate to a supervised `uniserve-media` child process over
+//! [`subprocess`] (`service::Connection` + `SCM_RIGHTS` `memfd`).
 //!
 //! [`MediaRunner`] is the side the main process calls: one value holding the
 //! MP4 assemblies of the requests it is assembling, with every operation safe
@@ -52,6 +51,7 @@
 
 pub mod codec;
 pub mod error;
+#[cfg(feature = "ffmpeg")]
 mod ffi;
 pub mod mux;
 pub mod probe;

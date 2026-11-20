@@ -5,9 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# The Storage Server's protocol and its client. It depends on no workspace
-# crate but `service` and never links CUDA: the Storage Server outlives
-# builds of every other process, which speak to it through this crate.
+# The Storage Server's protocol and its client. It links no CUDA and depends only
+# on Layer 1 (`uniserve-core`) and sibling SDK crates (`service`, `uniserve`):
+# the Storage Server outlives builds of every other process, which speak to it
+# through this crate.
 [dependencies]
 bitflags.workspace = true
 # The destructive interference size of the build's target, which separates the queue pair's
@@ -20,7 +21,7 @@ rmp-serde.workspace = true
 rustix = { workspace = true, features = ["time"] }
 # The KV policy's handoff, path and log level the protocol carries (`uniserve::kv`, `uniserve::objects`).
 uniserve.workspace = true
-uniserve-core.workspace = true
+uniserve-core = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true

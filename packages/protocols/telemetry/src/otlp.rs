@@ -18,6 +18,64 @@ pub struct OtlpConfig {
     pub period_ns: u64,
 }
 
+impl OtlpConfig {
+    /// Default OTLP push interval (10 seconds).
+    pub const DEFAULT_PERIOD_NS: u64 = 10_000_000_000;
+
+    /// Parses an OTLP HTTP endpoint (`http://host:port[/...]`, `https://...`, or `host:port`)
+    /// into an [`OtlpConfig`]. Returns `None` if `endpoint` is empty or has no host.
+    pub fn parse_endpoint(
+        endpoint: &str,
+        deployment: impl Into<String>,
+        period_ns: u64,
+    ) -> Option<Self> {
+        let trimmed = endpoint.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let without_scheme = trimmed
+            .strip_prefix("http://")
+            .or_else(|| trimmed.strip_prefix("https://"))
+            .unwrap_or(trimmed);
+        let authority = without_scheme
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if authority.is_empty() {
+            return None;
+        }
+        let address = if authority.contains(':') {
+            authority.to_owned()
+        } else {
+            format!("{authority}:4318")
+        };
+        Some(Self {
+            host: authority.to_owned(),
+            address,
+            deployment: deployment.into(),
+            period_ns: period_ns.max(1),
+        })
+    }
+
+    /// Reads OTLP configuration from `UNISERVE_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`.
+    /// Returns `None` when neither environment variable is set (including unconfigured wasm
+    /// sandboxes where environment reads are empty).
+    pub fn from_env() -> Option<Self> {
+        let endpoint = std::env::var("UNISERVE_OTLP_ENDPOINT")
+            .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT"))
+            .ok()?;
+        let deployment =
+            std::env::var("UNISERVE_DEPLOYMENT").unwrap_or_else(|_| "default".to_owned());
+        let period_ns = std::env::var("UNISERVE_OTLP_PERIOD_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|ms| ms.saturating_mul(1_000_000))
+            .unwrap_or(Self::DEFAULT_PERIOD_NS);
+        Self::parse_endpoint(&endpoint, deployment, period_ns)
+    }
+}
+
 /// Cursor tracking the last pushed bucket end time and event id so nothing is pushed twice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExportCursor {

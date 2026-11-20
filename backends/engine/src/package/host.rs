@@ -1,4 +1,4 @@
-//! The device backends for model and kernel packages (`specs/core.md` §3.2, §5.4):
+//! The device backends for model and kernel packages:
 //!
 //! - [`TensorHost`] (`device = "cuda"`): wraps `tensor::Tensor` + `ops::compute` + `Handles`,
 //!   providing strided/offset views via `Handles::derive`, unified `.cubin`/`.so` `Module::launch`,
@@ -23,7 +23,7 @@ use nn::weights::{PartBlock, WeightLayout, WeightSource};
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
 use ops::moe::ExpertExchange as ExchangeOp;
 use ops::moe::grouped::{GatherGemmNvfp4, RouteGemmNvfp4, WEIGHT_SCALE_LAYOUT, packed_width};
-use registry::{Access, Argument, Handle, Handles, ObjectEntry, Objects};
+use registry::{Access, Argument, Fault, Handle, Handles, ObjectEntry, Objects, decode_borrowed};
 use tensor::{DType, Shape, Tensor};
 use uniserve::abi;
 use uniserve::mesh::{Axis, DeviceMesh, Split};
@@ -96,8 +96,277 @@ pub(super) fn take_slot(handles: &mut Handles<ObjectEntry>, handle: Handle) -> R
         .ok_or_else(|| format!("no tensor is named {handle}"))
 }
 
+/// Inline stack capacity for `Device::step_tensors` `args` slices (the largest call,
+/// `gated_delta_rule`, passes 12 arguments).
+const INLINE_STEP_ARGS: usize = 16;
+
+/// Stack-backed `u64` argument list decoded from `Device::step_tensors` without heap allocation
+/// in the common case (`<= 16` arguments).
+pub(super) enum StepArgs {
+    Inline {
+        values: [u64; INLINE_STEP_ARGS],
+        len: usize,
+    },
+    Heap(Vec<u64>),
+}
+
+impl std::ops::Deref for StepArgs {
+    type Target = [u64];
+
+    fn deref(&self) -> &[u64] {
+        match self {
+            Self::Inline { values, len } => &values[..*len],
+            Self::Heap(vec) => vec,
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for StepArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StepArgs;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence of u64 step_tensors arguments")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = [0u64; INLINE_STEP_ARGS];
+                let mut len = 0usize;
+                let mut overflow: Option<Vec<u64>> = None;
+                while let Some(item) = seq.next_element::<u64>()? {
+                    if let Some(vec) = overflow.as_mut() {
+                        vec.push(item);
+                    } else if len < INLINE_STEP_ARGS {
+                        values[len] = item;
+                        len += 1;
+                    } else {
+                        let mut vec = Vec::with_capacity(
+                            seq.size_hint().unwrap_or(0).saturating_add(INLINE_STEP_ARGS + 1),
+                        );
+                        vec.extend_from_slice(&values);
+                        vec.push(item);
+                        overflow = Some(vec);
+                    }
+                }
+                Ok(match overflow {
+                    Some(vec) => StepArgs::Heap(vec),
+                    None => StepArgs::Inline { values, len },
+                })
+            }
+        }
+
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+
+/// Visits every tensor handle read or written by `Device::step_tensors(kind, args)` with its
+/// required [`Access`] right. Truncating a 64-bit value past `u32::MAX` faults with
+/// `Fault::NoHandle` so upper bits can never alias another handle.
+fn visit_step_tensors_borrows(
+    kind: &str,
+    args: &[u64],
+    mut emit: impl FnMut(Handle, Access),
+) -> Result<(), Fault> {
+    let mut record = |raw: u64, access: Access| -> Result<(), Fault> {
+        let handle = u32::try_from(raw).map_err(|_| Fault::NoHandle(u32::MAX))?;
+        emit(handle, access);
+        Ok(())
+    };
+
+    let tag = kind.split_once(':').map_or(kind, |(tag, _)| tag);
+    match tag {
+        "embedding" => {
+            if let [table] = args {
+                record(*table, Access::Read)?;
+            }
+        }
+        "vocab_unpad" | "experts" | "token_history" => {}
+        "gemm" => {
+            if let [x, weight, out] = args {
+                record(*x, Access::Read)?;
+                record(*weight, Access::Read)?;
+                record(*out, Access::Write)?;
+            }
+        }
+        "linear" => {
+            if let [x, weight, bias, out] = args {
+                record(*x, Access::Read)?;
+                record(*weight, Access::Read)?;
+                if *bias != 0 {
+                    record(*bias, Access::Read)?;
+                }
+                record(*out, Access::Write)?;
+            }
+        }
+        "sample" => {
+            if let [logits, sampling, tokens] = args {
+                record(*logits, Access::Read)?;
+                if *sampling != 0 {
+                    record(*sampling, Access::Read)?;
+                }
+                record(*tokens, Access::Write)?;
+            }
+        }
+        "paged_attention" => {
+            if let [query, key, value, past, present, _, _, _, out] = args {
+                for &arg in [query, key, value, past] {
+                    record(arg, Access::Read)?;
+                }
+                record(*present, Access::Write)?;
+                record(*out, Access::Write)?;
+            }
+        }
+        "kv_write" => {
+            if let [key, value, past, present, _] = args {
+                for &arg in [key, value, past] {
+                    record(arg, Access::Read)?;
+                }
+                record(*present, Access::Write)?;
+            }
+        }
+        "causal_conv1d" => {
+            if let [x, weight, _, _, past, present, _, out] = args {
+                for &arg in [x, weight, past] {
+                    record(arg, Access::Read)?;
+                }
+                record(*present, Access::Write)?;
+                record(*out, Access::Write)?;
+            }
+        }
+        "gated_delta_rule" => {
+            if let [query, key, value, a, b, a_log, dt_bias, _, past, present, _, out] = args {
+                for &arg in [query, key, value, a, b, a_log, dt_bias, past] {
+                    record(arg, Access::Read)?;
+                }
+                record(*present, Access::Write)?;
+                record(*out, Access::Write)?;
+            }
+        }
+        "topk_softmax" => {
+            if let [scores, _, _, ids, weights] = args {
+                record(*scores, Access::Read)?;
+                record(*ids, Access::Write)?;
+                record(*weights, Access::Write)?;
+            }
+        }
+        "moe_sort" => {
+            if let [ids, weights, _, _, _] = args {
+                record(*ids, Access::Read)?;
+                record(*weights, Access::Read)?;
+            }
+        }
+        "gather_gemm" => {
+            if let [hidden, up_gate, ids, maps, _] = args {
+                for &arg in [hidden, up_gate, ids, maps] {
+                    record(arg, Access::Read)?;
+                }
+            }
+        }
+        "route_gemm" => {
+            if let [gated, down, ids, maps] = args {
+                for &arg in [gated, down, ids, maps] {
+                    record(arg, Access::Read)?;
+                }
+            }
+        }
+        "moe_unpermute" => {
+            if let [products, maps, weights, out] = args {
+                for &arg in [products, maps, weights] {
+                    record(arg, Access::Read)?;
+                }
+                record(*out, Access::Write)?;
+            }
+        }
+        "expert_exchange" => {
+            if let [hidden, ids, weights, up_gate, down, _, _, out] = args {
+                for &arg in [hidden, ids, weights, up_gate, down] {
+                    record(arg, Access::Read)?;
+                }
+                record(*out, Access::Write)?;
+            }
+        }
+        "index_keys" => {
+            if let [past, present, _, _, _] = args {
+                record(*past, Access::Read)?;
+                record(*present, Access::Write)?;
+            }
+        }
+        "index_scores" => {
+            if let [query, past, present, _, entry, visible] = args {
+                for &arg in [query, past, entry, visible] {
+                    record(arg, Access::Read)?;
+                }
+                record(*present, Access::Write)?;
+            }
+        }
+        "indexed_attention" => {
+            if let [query, past, present, _, entry, selection, _] = args {
+                for &arg in [query, past, entry, selection] {
+                    record(arg, Access::Read)?;
+                }
+                record(*present, Access::Write)?;
+            }
+        }
+        "ring" => {
+            if let [past, present, _, _, _, _, _, _] = args {
+                record(*past, Access::Read)?;
+                record(*present, Access::Write)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Verifies every tensor handle read or written by `Device::step_tensors(kind, args)` through
+/// `uniserve_core::Handles::borrow` using a stack-allocated borrow list (zero heap allocation).
+pub(super) fn check_step_tensors_borrows(
+    handles: &Handles<ObjectEntry>,
+    kind: &str,
+    args: &[u64],
+) -> Result<(), Fault> {
+    const MAX_STEP_BORROWS: usize = 12;
+    let mut inline = [(0 as Handle, Access::Read); MAX_STEP_BORROWS];
+    let mut count = 0usize;
+    visit_step_tensors_borrows(kind, args, |handle, access| {
+        debug_assert!(count < MAX_STEP_BORROWS);
+        inline[count] = (handle, access);
+        count += 1;
+    })?;
+    if count == 0 {
+        return Ok(());
+    }
+    handles.borrow(Objects::TENSOR_INTERFACE, &inline[..count])
+}
+
+/// Computes `InterfaceBackend::extra_borrows` for `DeviceObject` method 6 (`step_tensors`).
+pub(super) fn step_tensors_extra_borrows(
+    method: u32,
+    input: &[u8],
+) -> Result<registry::objects::HandleBorrows, Fault> {
+    if method != 6 {
+        return Ok(Vec::new());
+    }
+    let (kind, args): (&str, StepArgs) =
+        decode_borrowed(input).map_err(|error| Fault::Trapped(error.to_string()))?;
+    let mut borrows = Vec::new();
+    visit_step_tensors_borrows(kind, &args, |handle, access| {
+        borrows.push((handle, access));
+    })?;
+    if borrows.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![(Objects::TENSOR_INTERFACE, borrows)])
+}
+
 /// A serving model instance that an update's prepared model runs its compared reference kernels
-/// in (`specs/design.md` §5.4).
+/// in.
 pub(crate) trait Replaced: Send + Sync {
     /// Whether the replaced model's registry (its deployment module or `uniserve-builtins`)
     /// registers a kernel covering `key`.

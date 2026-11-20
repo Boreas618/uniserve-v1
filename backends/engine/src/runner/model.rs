@@ -1,4 +1,4 @@
-//! Model context views and image processor sizing for `PackageModel` (`specs/core.md` C4).
+//! Model context views and image processor sizing for `PackageModel`.
 //!
 //! All 7 legacy capability traits (`CausalLm`, `Drafter`, `TextModel`, `VideoFamily`,
 //! `VideoCheckpoint`, `VideoModel`, and modality `Model` enums) are deleted; every model

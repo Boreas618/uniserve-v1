@@ -1,4 +1,4 @@
-//! The base's objects as `#[interface]` traits (`specs/core.md` §3.2).
+//! The base's objects as `#[interface]` traits.
 //!
 //! Every base object a package reaches across the module boundary (`Checkpoint`, `Tensor`,
 //! `Device`, `Module`, `RunnerHost`, `Graph`, `Queue`, `RequestStore`, `Stats`, `Series`,
@@ -155,8 +155,8 @@ pub trait ClockObject: Send {
     fn now(&self) -> u64;
 }
 
-/// Outbound connection handle backed by the daemon's `Connections` OS socket backend
-/// (`specs/core.md` §3.6): used by protocol packages (etcd, OTLP collector, Dynamo response
+/// Outbound connection handle backed by the daemon's `Connections` OS socket backend:
+/// used by protocol packages (etcd, OTLP collector, Dynamo response
 /// streams, ZMQ PUB/SUB) without linking networking stacks into the base.
 #[interface(name = "Connection")]
 pub trait ConnectionObject: Send {

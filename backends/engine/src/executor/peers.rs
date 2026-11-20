@@ -62,8 +62,10 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use service::{Connection, Listener};
 
-use super::messages::{DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, ToPeer};
-use super::messages::{PeerAccepted, PeerRegistration};
+use super::messages::{
+    DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, PeerAccepted,
+    PeerRegistration, ToPeer,
+};
 use storage::runtime::{Open, Opened};
 
 use crate::worker::Sequences;
@@ -537,14 +539,13 @@ impl Drop for Remote {
     }
 }
 
-/// The value a peer's data plane operation returned, in the link's encoding, once its response
-/// arrived.
+/// The typed value a peer's data plane operation returned, once its response arrived.
 ///
 /// # Errors
 ///
 /// The peer's failure of the operation, a response of another kind, or a link lost before the
 /// response.
-pub(crate) fn operated(rank: u32, response: &PendingResponse) -> Result<Vec<u8>> {
+pub(crate) fn operated(rank: u32, response: &PendingResponse) -> Result<OperatedReply> {
     let responded = response
         .recv()
         .map_err(|_| Error::State("the peer link ended before it responded"))?;

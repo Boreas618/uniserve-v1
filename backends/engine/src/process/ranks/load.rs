@@ -173,7 +173,7 @@ impl ModelRunner {
 }
 
 /// The number of the generation a start serves: its kernels on a device, none on the meta device.
-/// A start is not an update (`specs/updates.md` §2): nothing is kept beside it.
+/// A start is not an update: nothing is kept beside it.
 pub(crate) const FIRST_GENERATION: u64 = 1;
 
 /// What resolves the kernels a rank launches into modules loaded on its device.

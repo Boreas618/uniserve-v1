@@ -1,5 +1,5 @@
-//! The replay of a buffer pool's trace and the pool's states in the terms of the design model
-//! (`specs/buffer-pool.md` §18): verification, not serving. The Storage Server records traces
+//! The replay of a buffer pool's trace and the pool's states in the terms of the design model:
+//! verification, not serving. The Storage Server records traces
 //! ([`super::trace`]); this module, built for the buffer pool's tests and with the crate's
 //! `verification` feature (the `buffer-pool-verify` command), reads them back.
 //!
@@ -509,9 +509,7 @@ impl Input {
             OPEN => {
                 let client = u32::from_le_bytes(field(body)?);
                 let response = response(body)?;
-                let open = rmp_serde::from_slice::<storage::serde_core::OpenOwned>(&rest(body))
-                    .map_err(|error| error.to_string())?
-                    .0;
+                let open = rmp_serde::from_slice(&rest(body)).map_err(|error| error.to_string())?;
                 Self::Open(client, open, response)
             }
             CLOSE => Self::Close(u32::from_le_bytes(field(body)?)),

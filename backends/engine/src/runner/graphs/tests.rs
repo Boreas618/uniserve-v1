@@ -99,7 +99,7 @@ impl Tiny {
         _exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
-        nn::profiler::range("Decoder", "model.decoder", || {
+        ops::profiler::range("Decoder", "model.decoder", || {
             // A host value whose shape follows from the bucket and whose value is the step's:
             // one FP32 per token, moved to the device of the rows it meets.
             let bound = vec![batch.max_kv_len as f32; batch.tokens()];

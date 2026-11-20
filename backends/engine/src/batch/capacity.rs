@@ -1,5 +1,4 @@
-//! What a worker group's workers serve, stated once by them when they are ready
-//! (`specs/scheduler-design.md` §2.1 `Capacity`).
+//! What a worker group's workers serve, stated once by them when they are ready.
 //!
 //! A rank builds its group's statement from its runners, its buckets and its cache; the
 //! scheduler that drives the group schedules within it. The statement crosses processes when a
@@ -48,8 +47,7 @@ pub fn bucket_function(function: &str) -> &str {
 /// What a worker group's workers serve, stated once by them when they are ready.
 ///
 /// Immutable after construction, and every rank of a group states the same value. The sizes are
-/// the workers' for the model, from which the scheduler sizes every sized block
-/// (`specs/buffer-pool.md` §11 "Sizes").
+/// the workers' for the model, from which the scheduler sizes every sized block.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Capacity {
     /// Per served function name, the requests the stage serving it holds at once: the slots of

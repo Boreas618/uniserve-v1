@@ -1,6 +1,6 @@
 //! A worker group's workers against recorded completions, batches and stamped requests, without
 //! a device, in every interleaving the recording allows: the worker's half of L5 of the buffer
-//! pool's design (`specs/buffer-pool.md` §19).
+//! pool's design.
 //!
 //! ## The group
 //!

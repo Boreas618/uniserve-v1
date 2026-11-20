@@ -32,7 +32,7 @@ impl Kernel<Load> for SafetensorsLoad {
     }
 }
 
-/// Built-in in-memory storage tier registered at `"host"` (`specs/core.md` §5.4).
+/// Built-in in-memory storage tier registered at `"host"`.
 ///
 /// Stores block payloads keyed by 32-byte content digest in host memory, providing the real
 /// counterpart to `packages/mock`'s `"mock"` tier.

@@ -444,21 +444,11 @@ impl service::Message for Formation {
     const MAX_BYTES: usize = 1 << 20;
 
     fn encode(&self) -> std::io::Result<Vec<u8>> {
-        rmp_serde::to_vec(self).map_err(|error| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("encoding a host group's formation: {error}"),
-            )
-        })
+        service::msgpack::encode(self)
     }
 
     fn decode(payload: &[u8]) -> std::io::Result<Self> {
-        rmp_serde::from_slice(payload).map_err(|error| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("decoding a host group's formation: {error}"),
-            )
-        })
+        service::msgpack::decode(payload)
     }
 }
 

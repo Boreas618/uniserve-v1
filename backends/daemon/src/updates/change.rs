@@ -32,7 +32,7 @@ impl Sides {
                 .enumerate()
                 .filter(|(_, (replica, target))| {
                     replica.launch.as_ref().is_none_or(|served| {
-                        served.engine_config.build_part() != target.engine_config.build_part()
+                        served.engine_config.requires_epoch(&target.engine_config)
                     })
                 })
                 .map(|(index, _)| index)
@@ -84,4 +84,42 @@ pub(crate) enum Convergence {
     /// An update started, in its generation or its epoch form: the report is
     /// the update as it stood when its `Preparing` began.
     Update(Box<UpdateReport>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replica(engine_config: proto::config::EngineConfig) -> Serving {
+        Serving {
+            launch: Some(proto::config::EngineArgs::new(engine_config)),
+            nodes: Vec::new(),
+        }
+    }
+
+    /// Directional in-place changes (`kv_cache.prefix_caching = false`, `host_tier = false`,
+    /// lowered `mem_fraction_static`) do not mark an untouched replica as requiring an epoch
+    /// replacement alongside another replica's epoch change.
+    #[test]
+    fn sides_uses_authoritative_reload_classification_for_kv_cache() {
+        let base = crate::config::engine_config(&Config::default()).unwrap();
+
+        let mut replica0_target = base.clone();
+        replica0_target.max_running_requests =
+            replica0_target.max_running_requests.checked_add(1).unwrap();
+
+        let mut replica1_step_only = base.clone();
+        replica1_step_only.kv_cache.prefix_caching = false;
+        replica1_step_only.kv_cache.host_tier = false;
+        replica1_step_only.mem_fraction_static = 0.5;
+
+        let sides = Sides::of(
+            vec![replica(base.clone()), replica(base)],
+            vec![
+                proto::config::EngineArgs::new(replica0_target),
+                proto::config::EngineArgs::new(replica1_step_only),
+            ],
+        );
+        assert_eq!(sides.moved, vec![0]);
+    }
 }

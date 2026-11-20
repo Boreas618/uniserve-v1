@@ -91,20 +91,3 @@ pub(crate) fn vector(owner: &'static str, name: &str, vector: &Tensor, width: u3
     }
     Ok(())
 }
-
-/// Checks that `other`, the tensor `name`, has the shape and element type of `x`.
-pub(crate) fn same_rows(owner: &'static str, name: &str, other: &Tensor, x: &Tensor) -> Result<()> {
-    if other.dims() != x.dims() || other.dtype() != x.dtype() {
-        return Err(Error::shape(
-            owner,
-            format!(
-                "the {name} is {} {:?} against rows of {} {:?}",
-                ops::abi::name(other.dtype()),
-                other.dims(),
-                ops::abi::name(x.dtype()),
-                x.dims()
-            ),
-        ));
-    }
-    Ok(())
-}

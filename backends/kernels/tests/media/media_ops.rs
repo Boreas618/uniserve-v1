@@ -87,10 +87,33 @@ fn snake_matches_the_cpu() {
             .unwrap()
             .to_dtype(dtype)
             .unwrap();
-        let expected = nn::functional::snake(&x, &alpha).unwrap();
+        let x32 = x.to_dtype(DType::F32).unwrap();
+        let a32 = alpha
+            .to_dtype(DType::F32)
+            .unwrap()
+            .reshape((1, channels, 1))
+            .unwrap();
+        let periodic = x32
+            .broadcast_mul(&a32)
+            .unwrap()
+            .sin()
+            .unwrap()
+            .sqr()
+            .unwrap()
+            .broadcast_div(&(a32 + 1e-9).unwrap())
+            .unwrap();
+        let expected = (x32 + periodic).unwrap().to_dtype(dtype).unwrap();
 
         let (x, alpha) = (bench.upload(&x), bench.upload(&alpha));
-        let got = bench.run(|| nn::functional::snake(&x, &alpha));
+        let got = bench.run(|| {
+            let out = ops::empty(x.shape(), dtype)?;
+            ops::call::<ops::snake::Snake>(ops::snake::Args {
+                x: ops::operand(&x)?,
+                alpha: ops::operand(&alpha)?,
+                out: ops::operand(&out)?,
+            })?;
+            Ok(out)
+        });
         let got = bench.download(&got);
 
         let error = deviation(&floats(&got), &floats(&expected));
@@ -109,10 +132,29 @@ fn adaptive_pool_matches_the_cpu() {
     for (heads, width, output) in [(8, 256, 32), (8, 24, 7), (8, 8, 16)] {
         let rows = 3;
         let x = host(pattern(rows * heads * width, 3), &[rows, heads, width]);
-        let expected = nn::functional::adaptive_avg_pool2d(&x, [1, output as u32]).unwrap();
+        let mut pooled = Vec::with_capacity(output);
+        for index in 0..output {
+            let start = index * width / output;
+            let end = ((index + 1) * width).div_ceil(output).max(start + 1);
+            let window = x
+                .narrow(2, start, end - start)
+                .unwrap()
+                .sum_keepdim((1, 2))
+                .unwrap();
+            let count = Tensor::new(((end - start) * heads) as f32, &Device::Cpu).unwrap();
+            pooled.push(window.broadcast_div(&count).unwrap());
+        }
+        let expected = Tensor::cat(&pooled, 2).unwrap();
 
         let x = bench.upload(&x);
-        let got = bench.run(|| nn::functional::adaptive_avg_pool2d(&x, [1, output as u32]));
+        let got = bench.run(|| {
+            let out = ops::empty((rows, output), x.dtype())?;
+            ops::call::<ops::adaptive_pool::AdaptivePool>(ops::adaptive_pool::Args {
+                x: ops::operand(&x)?,
+                out: ops::operand(&out)?,
+            })?;
+            Ok(out.unsqueeze(1)?)
+        });
         let got = bench.download(&got);
 
         // The fused sum and the CPU's differ in the order of one FP32 accumulation of

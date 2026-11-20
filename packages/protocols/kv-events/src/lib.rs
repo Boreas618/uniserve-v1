@@ -1,4 +1,4 @@
-//! SGLang KV events [`Probe`](uniserve::probe::Probe) package (`specs/core.md` §3.6, §8 C6).
+//! SGLang KV events [`Probe`](uniserve::probe::Probe) package.
 //!
 //! Replaces `crates/engine/src/scheduler/kv/events.rs` (moving ZMQ / tokio / background thread out
 //! of the engine scheduler): tracks block chains, multi-seed holder reference counts, encodes
@@ -9,8 +9,9 @@ pub mod zmtp;
 
 use std::collections::{HashMap, VecDeque};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+pub use uniserve::kv::Medium;
 use uniserve::probe::{Function, Probe, Span};
 
 /// Tier bits matching `engine::scheduler::kv`.
@@ -21,30 +22,27 @@ pub const REMOTE: u8 = 1 << 2;
 /// End-of-replay sentinel sequence number (`u64::MAX`).
 pub const END: u64 = u64::MAX;
 
-/// Storage medium advertised in SGLang KV events.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Medium {
-    Gpu,
-    CpuPinned,
-    Disk,
-    External,
+/// SGLang wire label for a storage [`Medium`].
+pub fn medium_name(medium: Medium) -> &'static str {
+    match medium {
+        Medium::Device => "GPU",
+        Medium::Host => "CPU",
+        Medium::Remote => "EXTERNAL",
+    }
 }
 
-impl Medium {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Gpu => "GPU",
-            Self::CpuPinned => "CPU",
-            Self::Disk => "DISK",
-            Self::External => "EXTERNAL",
-        }
+fn medium_tag(medium: Medium) -> u8 {
+    match medium {
+        Medium::Device => 0,
+        Medium::Host => 1,
+        Medium::Remote => 2,
     }
 }
 
 const MEDIA: [(u8, Medium); 3] = [
-    (DEVICE, Medium::Gpu),
-    (HOST, Medium::CpuPinned),
-    (REMOTE, Medium::External),
+    (DEVICE, Medium::Device),
+    (HOST, Medium::Host),
+    (REMOTE, Medium::Remote),
 ];
 
 /// SHA-256 block hash chain (`Chain` from `storage::events`), matching SGLang's block hashing.
@@ -175,7 +173,7 @@ impl Batch {
                     let _ = write_str(&mut out, "block_size");
                     let _ = write_uint(&mut out, u64::from(*block_size));
                     let _ = write_str(&mut out, "medium");
-                    let _ = write_str(&mut out, medium.as_str());
+                    let _ = write_str(&mut out, medium_name(*medium));
                 }
                 KvEvent::Removed { hashes, medium } => {
                     let _ = write_map_len(&mut out, 3);
@@ -187,7 +185,7 @@ impl Batch {
                         let _ = write_i64(&mut out, h);
                     }
                     let _ = write_str(&mut out, "medium");
-                    let _ = write_str(&mut out, medium.as_str());
+                    let _ = write_str(&mut out, medium_name(*medium));
                 }
                 KvEvent::Cleared => {
                     let _ = write_map_len(&mut out, 1);
@@ -234,7 +232,7 @@ pub struct KvEventsProbe {
     buffer_limit: usize,
     sequence: u64,
     pages: HashMap<[u8; 32], Page>,
-    holders: HashMap<(i64, Medium), u32>,
+    holders: HashMap<(i64, u8), u32>,
     pending: Vec<KvEvent>,
     replay: VecDeque<(u64, Vec<u8>)>,
 }
@@ -308,8 +306,9 @@ impl KvEventsProbe {
         let (entered, left) = (after & !page.tiers, page.tiers & !after);
         page.tiers = after;
         for &(bit, medium) in &MEDIA {
+            let tag = medium_tag(medium);
             if entered & bit != 0 {
-                let count = self.holders.entry((page.hash, medium)).or_default();
+                let count = self.holders.entry((page.hash, tag)).or_default();
                 *count += 1;
                 if *count == 1 {
                     self.pending.push(KvEvent::Stored {
@@ -322,11 +321,11 @@ impl KvEventsProbe {
                 }
             }
             if left & bit != 0
-                && let Some(count) = self.holders.get_mut(&(page.hash, medium))
+                && let Some(count) = self.holders.get_mut(&(page.hash, tag))
             {
                 *count -= 1;
                 if *count == 0 {
-                    self.holders.remove(&(page.hash, medium));
+                    self.holders.remove(&(page.hash, tag));
                     self.pending.push(KvEvent::Removed {
                         hashes: vec![page.hash],
                         medium,

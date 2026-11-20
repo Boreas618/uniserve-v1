@@ -16,7 +16,7 @@
 //!   `Trajectory::stored_layout`).
 //!
 //! These facts, with the request's seed and the position its contexts reached, are the
-//! request's record (`specs/design.md` §2.2), which the daemon, the node's state-holding
+//! request's record, which the daemon, the node's state-holding
 //! process, holds for every request it serves: the request as its processing parsed it, its
 //! committed tokens, its seed and its position (`CacheResume::num_computed_tokens`). The
 //! engine states each step's committed tokens and positions in the request's events, which
@@ -75,8 +75,6 @@ use std::time::Instant;
 use proto::request::{
     CacheResume, Event, GenerationRequest, Lend, MigrationCause, Request, RequestId,
 };
-use uniserve_core::Machine as _;
-use uniserve_core::requests::{Input as RequestInput, Requests as CoreRequests};
 
 use crate::engine::client::{EventStream, StateSeeds, StreamCancelCause, SubmitError};
 use crate::engine::hold::RequestHold;
@@ -144,13 +142,10 @@ impl Migrator {
             diffusion.trajectory.id = Some(trajectory_identity());
         }
         let record = request.clone();
-        let (core, core_req_id) = init_core_requests(&record, 0);
         let (stream, scheduler) = self.hold.submit(request, scheduler).await?;
         let events = RequestEvents {
             stream,
             request: Some(record),
-            core,
-            core_req_id,
             num_computed_tokens: 0,
             hold: Some(Arc::clone(&self.hold)),
             decode,
@@ -166,73 +161,6 @@ impl Migrator {
         };
         Ok((events, scheduler))
     }
-}
-
-/// Initializes a verified [`CoreRequests`] state machine (`Requests.tla`, Q1–Q4) for `record`
-/// starting at committed position `initial_pos` and mounts it onto the serving engine.
-fn init_core_requests(record: &Request, initial_pos: u32) -> (CoreRequests, u64) {
-    let mut core = CoreRequests::new([0]);
-    let (id, prompt, seed, generated) = match record {
-        Request::Generation(generation) => (
-            generation.request_id.0.max(1),
-            if generation.prompt_token_ids.is_empty() {
-                vec![0]
-            } else {
-                generation.prompt_token_ids.clone()
-            },
-            generation.sampling.seed.unwrap_or(0),
-            generation.generated_token_ids.clone(),
-        ),
-        Request::Diffusion(diff) => (
-            diff.request_id.0.max(1),
-            if diff.prompt_token_ids.is_empty() {
-                vec![0]
-            } else {
-                diff.prompt_token_ids.clone()
-            },
-            diff.sampling.seed,
-            Vec::new(),
-        ),
-    };
-    let prompt_len = prompt.len();
-    core.take(RequestInput::Admit {
-        request: id,
-        prompt,
-        seed,
-    });
-    core.take(RequestInput::Mount { request: id });
-    let prefix = (initial_pos as usize).min(prompt_len.saturating_sub(1));
-    if prefix > 0 {
-        core.take(RequestInput::Launch {
-            request: id,
-            count: prefix,
-        });
-        core.take(RequestInput::RankFinish {
-            request: id,
-            rank: 0,
-        });
-        core.take(RequestInput::ContextCommit { request: id });
-        core.take(RequestInput::RecordCommitPosOnly { request: id });
-    }
-    for tok in generated {
-        let count = core
-            .records()
-            .get(&id)
-            .map_or(1, |r| r.pending().max(1));
-        core.take(RequestInput::Launch { request: id, count });
-        core.take(RequestInput::RankFinish {
-            request: id,
-            rank: 0,
-        });
-        core.take(RequestInput::ContextCommit { request: id });
-        core.take(RequestInput::RecordCommitToken {
-            request: id,
-            token: tok,
-            named_outputs: std::collections::BTreeMap::new(),
-        });
-    }
-    while core.next().is_some() {}
-    (core, id)
 }
 
 /// A new identity of a video request's stored trajectories: a random one, so
@@ -382,11 +310,6 @@ pub struct RequestEvents {
     /// trajectory steps an engine stored; `None` for a request that does not resume, and once
     /// the request ended or was cancelled.
     request: Option<Request>,
-    /// Verified core `Requests` machine (`uniserve-core`, `Requests.tla`, Q1–Q4) tracking the
-    /// daemon's durable request record across steps, engine losses, and daemon `exec`.
-    core: CoreRequests,
-    /// Request identifier inside [`Self::core`].
-    core_req_id: u64,
     /// The positions the request's contexts reached, as its engines stated them: every position
     /// before its last committed token, the prompt positions a step committed, what an
     /// admission's hit found. The record states it (`CacheResume::num_computed_tokens`) once
@@ -448,16 +371,10 @@ impl Migrator {
                 .map_or(0, |resume| resume.num_computed_tokens),
             Some(Request::Diffusion(_)) | None => 0,
         };
-        let (core, core_req_id) = match &record {
-            Some(rec) => init_core_requests(rec, num_computed_tokens),
-            None => (CoreRequests::new([0]), 0),
-        };
         RequestEvents {
             stream,
             hold: record.as_ref().map(|_| Arc::clone(&self.hold)),
             request: record,
-            core,
-            core_req_id,
             num_computed_tokens,
             decode: None,
             max_migrations: self.max_migrations,
@@ -599,70 +516,12 @@ impl RequestEvents {
             let position = u32::try_from(context.saturating_sub(1)).unwrap_or(u32::MAX);
             self.num_computed_tokens = self.num_computed_tokens.max(position);
         }
-        if self.core_req_id != 0 {
-            for &tok in ids {
-                let count = self
-                    .core
-                    .records()
-                    .get(&self.core_req_id)
-                    .map_or(1, |r| r.pending().max(1));
-                self.core.take(RequestInput::Launch {
-                    request: self.core_req_id,
-                    count,
-                });
-                self.core.take(RequestInput::RankFinish {
-                    request: self.core_req_id,
-                    rank: 0,
-                });
-                self.core.take(RequestInput::ContextCommit {
-                    request: self.core_req_id,
-                });
-                self.core.take(RequestInput::RecordCommitToken {
-                    request: self.core_req_id,
-                    token: tok,
-                    named_outputs: std::collections::BTreeMap::new(),
-                });
-            }
-            while self.core.next().is_some() {}
-            debug_assert!(self.core.check().is_ok());
-        }
     }
 
     /// Keeps that the request's contexts reached `position`: positions never go back, since
     /// the record states only what an engine committed.
     fn reach(&mut self, position: u32) {
         self.num_computed_tokens = self.num_computed_tokens.max(position);
-        if self.core_req_id != 0 {
-            let (cur, total) = self
-                .core
-                .records()
-                .get(&self.core_req_id)
-                .map_or((0, 0), |r| (r.rec_pos, r.total_len()));
-            let target = (self.num_computed_tokens as usize).min(total.saturating_sub(1));
-            if target > cur {
-                self.core.take(RequestInput::Launch {
-                    request: self.core_req_id,
-                    count: target - cur,
-                });
-                self.core.take(RequestInput::RankFinish {
-                    request: self.core_req_id,
-                    rank: 0,
-                });
-                self.core.take(RequestInput::ContextCommit {
-                    request: self.core_req_id,
-                });
-                self.core.take(RequestInput::RecordCommitPosOnly {
-                    request: self.core_req_id,
-                });
-                while self.core.next().is_some() {}
-                debug_assert!(self.core.check().is_ok());
-            }
-        }
-    }
-
-    /// Read-only view of the daemon's verified [`CoreRequests`] machine (`Requests.tla`, Q1–Q4).
-    pub fn core_requests(&self) -> &CoreRequests {
-        &self.core
     }
 
     /// Closes generation after the tokens received, as
@@ -755,15 +614,6 @@ impl RequestEvents {
             .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
         // The previous engine's stream ended with its migratable event.
         self.continue_on(stream);
-        if self.core_req_id != 0 {
-            self.core.take(RequestInput::LoseEngine);
-            self.core.take(RequestInput::RestartEngine);
-            self.core.take(RequestInput::Mount {
-                request: self.core_req_id,
-            });
-            while self.core.next().is_some() {}
-            debug_assert!(self.core.check().is_ok());
-        }
         // Whether the next engine's scheduling repeats one the consumer read
         // is not knowable here — an engine lost before it scheduled anything
         // leaves the next engine's first scheduling the only one the consumer
@@ -775,31 +625,6 @@ impl RequestEvents {
 
     /// Ends the stream on its side.
     fn finish(&mut self) {
-        if self.core_req_id != 0 && self.open {
-            if let Some(rec) = self.core.records().get(&self.core_req_id)
-                && rec.step.is_none()
-                && rec.pending() > 0
-            {
-                let count = rec.pending();
-                self.core.take(RequestInput::Launch {
-                    request: self.core_req_id,
-                    count,
-                });
-                self.core.take(RequestInput::RankFinish {
-                    request: self.core_req_id,
-                    rank: 0,
-                });
-                self.core.take(RequestInput::ContextCommit {
-                    request: self.core_req_id,
-                });
-            }
-            self.core.take(RequestInput::RecordFinish {
-                request: self.core_req_id,
-                named_outputs: std::collections::BTreeMap::new(),
-            });
-            while self.core.next().is_some() {}
-            debug_assert!(self.core.check().is_ok());
-        }
         self.open = false;
         self.request = None;
     }

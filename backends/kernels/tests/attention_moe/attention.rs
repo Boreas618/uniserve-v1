@@ -386,29 +386,92 @@ impl Dense {
 
     fn attend(&self, causal: bool, window: Option<u32>) -> nn::Result<Tensor> {
         let scale = (self.query.dims()[2] as f32).sqrt().recip();
-        let keys = self.key.dims()[0] as u32;
-        match &self.offsets {
-            Some((q, k)) => functional::dense_attention_varlen(
-                &self.query,
-                &self.key,
-                &self.value,
-                q,
-                k,
-                None,
-                keys,
-                scale,
-                causal,
-                window,
-            ),
-            None => functional::dense_attention(
-                &self.query,
-                &self.key,
-                &self.value,
-                scale,
-                causal,
-                window,
-            ),
+        if matches!(self.query.device(), Device::Cpu) {
+            let (q_tokens, heads, head_dim) = self.query.dims3()?;
+            let (kv_tokens, kv_heads, _) = self.key.dims3()?;
+            let group = heads / kv_heads;
+            let q = self.query.to_dtype(DType::F32)?.to_vec3::<f32>()?;
+            let k = self.key.to_dtype(DType::F32)?.to_vec3::<f32>()?;
+            let v = self.value.to_dtype(DType::F32)?.to_vec3::<f32>()?;
+            let (q_bounds, k_bounds) = match &self.offsets {
+                Some((qo, ko)) => (qo.to_vec1::<u32>()?, ko.to_vec1::<u32>()?),
+                None => (vec![0, q_tokens as u32], vec![0, kv_tokens as u32]),
+            };
+            let mut out = vec![0.0_f32; q_tokens * heads * head_dim];
+            for seq in 0..q_bounds.len() - 1 {
+                let (qs, qe) = (q_bounds[seq] as usize, q_bounds[seq + 1] as usize);
+                let (ks, ke) = (k_bounds[seq] as usize, k_bounds[seq + 1] as usize);
+                for (q_pos, q_row) in q[qs..qe].iter().enumerate() {
+                    let qi = qs + q_pos;
+                    let k_hi = if causal {
+                        (ks + q_pos + 1).min(ke)
+                    } else {
+                        ke
+                    };
+                    let k_lo = match (causal, window) {
+                        (true, Some(w)) => ks + q_pos.saturating_sub(w as usize),
+                        _ => ks,
+                    };
+                    for (h, q_head) in q_row.iter().enumerate() {
+                        let g = h / group;
+                        let mut scores = Vec::with_capacity(k_hi.saturating_sub(k_lo));
+                        let mut peak = f32::NEG_INFINITY;
+                        for k_row in &k[k_lo..k_hi] {
+                            let dot: f32 = q_head
+                                .iter()
+                                .zip(&k_row[g])
+                                .map(|(a, b)| a * b)
+                                .sum();
+                            let s = dot * scale;
+                            peak = peak.max(s);
+                            scores.push(s);
+                        }
+                        if scores.is_empty() {
+                            continue;
+                        }
+                        let mut total = 0.0_f32;
+                        let mut acc = vec![0.0_f32; head_dim];
+                        for (v_row, &s) in v[k_lo..k_hi].iter().zip(&scores) {
+                            let w = (s - peak).exp();
+                            total += w;
+                            for (a, &val) in acc.iter_mut().zip(&v_row[g]) {
+                                *a += w * val;
+                            }
+                        }
+                        let dst = (qi * heads + h) * head_dim;
+                        for (slot, a) in out[dst..dst + head_dim].iter_mut().zip(&acc) {
+                            *slot = a / total;
+                        }
+                    }
+                }
+            }
+            return Ok(
+                Tensor::from_vec(out, (q_tokens, heads, head_dim), &Device::Cpu)?
+                    .to_dtype(self.query.dtype())?,
+            );
         }
+        let out = ops::empty(self.query.shape(), self.query.dtype())?;
+        ops::call::<ops::attention::DenseAttention>(ops::attention::DenseArgs {
+            query: ops::operand(&self.query)?,
+            key: ops::operand(&self.key)?,
+            value: ops::operand(&self.value)?,
+            cu_seq_lens_q: self
+                .offsets
+                .as_ref()
+                .map(|(q, _)| ops::operand(q))
+                .transpose()?,
+            cu_seq_lens_k: self
+                .offsets
+                .as_ref()
+                .map(|(_, k)| ops::operand(k))
+                .transpose()?,
+            out: ops::operand(&out)?,
+            scale,
+            window_left: window.map_or(-1, |w| w as i32),
+            causal,
+            longest: None,
+        })?;
+        Ok(out)
     }
 }
 
@@ -534,14 +597,68 @@ impl Sparse {
     }
 
     fn attend(&self) -> nn::Result<Tensor> {
-        functional::sparse_attention(
-            (&self.query, &self.key, &self.value),
-            (&self.indices, &self.counts),
-            &self.valid,
-            self.block,
-            self.key.dims()[0] as u32,
-            DType::BF16,
-        )
+        let (rows, heads, head_dim) = self.query.dims3()?;
+        let scale = (head_dim as f32).sqrt().recip();
+        if matches!(self.query.device(), Device::Cpu) {
+            let block = self.block as usize;
+            let q = self.query.to_dtype(DType::F32)?.to_vec3::<f32>()?;
+            let k = self.key.to_dtype(DType::F32)?.to_vec3::<f32>()?;
+            let v = self.value.to_dtype(DType::F32)?.to_vec3::<f32>()?;
+            let indices = self.indices.to_vec3::<u32>()?;
+            let counts = self.counts.to_vec2::<u32>()?;
+            let valid = self.valid.to_vec1::<u32>()?;
+            let mut out = vec![0.0_f32; rows * heads * head_dim];
+            for h in 0..heads {
+                for (r, q_row) in q.iter().enumerate() {
+                    let tile = r / block;
+                    let mut key_rows = Vec::new();
+                    for &blk in &indices[h][tile][..counts[h][tile] as usize] {
+                        let base = blk as usize * block;
+                        key_rows.extend(base..base + valid[blk as usize] as usize);
+                    }
+                    if key_rows.is_empty() {
+                        continue;
+                    }
+                    let mut peak = f32::NEG_INFINITY;
+                    let mut scores = Vec::with_capacity(key_rows.len());
+                    for &kr in &key_rows {
+                        let dot: f32 = q_row[h].iter().zip(&k[kr][h]).map(|(a, b)| a * b).sum();
+                        let s = dot * scale;
+                        peak = peak.max(s);
+                        scores.push(s);
+                    }
+                    let mut total = 0.0_f32;
+                    let mut acc = vec![0.0_f32; head_dim];
+                    for (&kr, &s) in key_rows.iter().zip(&scores) {
+                        let w = (s - peak).exp();
+                        total += w;
+                        for (a, &val) in acc.iter_mut().zip(&v[kr][h]) {
+                            *a += w * val;
+                        }
+                    }
+                    let dst = (r * heads + h) * head_dim;
+                    for d in 0..head_dim {
+                        out[dst + d] = acc[d] / total;
+                    }
+                }
+            }
+            return Ok(Tensor::from_vec(out, (rows, heads, head_dim), &Device::Cpu)?
+                .to_dtype(DType::BF16)?);
+        }
+        let out = ops::empty(self.query.shape(), DType::BF16)?;
+        ops::call::<ops::attention::SparseAttention>(ops::attention::SparseArgs {
+            query: ops::operand(&self.query)?,
+            key: ops::operand(&self.key)?,
+            value: ops::operand(&self.value)?,
+            indices: ops::operand(&self.indices)?,
+            counts: ops::operand(&self.counts)?,
+            valid: ops::operand(&self.valid)?,
+            lse: None,
+            out: ops::operand(&out)?,
+            block: self.block,
+            scale,
+        })?;
+        Ok(out)
     }
 }
 

@@ -1,4 +1,4 @@
-//! Where an engine is: its lifecycle and, while it serves, its generation update (`specs/updates.md`
+//! Where an engine is: its lifecycle and, while it serves, its generation update (the architecture documentation
 //! §3.3), as rules with no I/O.
 //!
 //! [`Lifecycle`] is where the engine is in its life and [`Update`] where a serving engine's
@@ -190,7 +190,7 @@ pub(crate) fn drained(lifecycle: &mut Lifecycle, kept: &mut bool) -> bool {
     serves_again
 }
 
-/// `Grow`, or a promotion's `grow` (`specs/updates.md` §3.7): `true` when the control thread
+/// `Grow`, or a promotion's `grow`: `true` when the control thread
 /// grows the regions now, the engine serving. Otherwise the grow is `kept` while the engine
 /// starts, whose session and regions do not exist yet, while it is parked, whose regions keep
 /// what the buffer pool holds until its promotion resizes them (`epoch::promote`; a target of the

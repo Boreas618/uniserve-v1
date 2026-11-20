@@ -1,4 +1,4 @@
-//! The core's fifth thing to every call (`specs/design.md` §9): probes.
+//! The core's fifth thing to every call: probes.
 //!
 //! Probes live in `uniserve-builtins` (`step-probes`, `request-probes`) and optionally in the
 //! deployment's module, running through the single wasm path in [`Registry`]. Their base objects
@@ -13,7 +13,7 @@ use uniserve::probe::{Function, Span};
 use uniserve_core::{Access, Handle, Handles};
 
 use crate::Result;
-use crate::objects::{InterfaceBackend, ObjectEntry, Objects, ok_reply};
+use crate::objects::{InterfaceBackend, ObjectEntry, Objects, decode_borrowed, ok_reply};
 use crate::registry::Registry;
 
 /// The interface probes are registered under.
@@ -413,24 +413,24 @@ impl InterfaceBackend for ObserverStats {
         match method {
             // series(&mut self, name: &str) -> u32
             0 => {
-                let (name,): (String,) = uniserve::abi::decode(input)?;
+                let (name,): (&str,) = decode_borrowed(input)?;
                 let handle = handles.adopt(
                     <dyn SeriesObject as Interface>::NAME,
-                    ObjectEntry::Payload(Box::new(name)),
+                    ObjectEntry::Payload(Box::new(name.to_owned())),
                     Access::Read,
                 );
                 ok_reply(&handle)
             }
             // metric(&mut self, kind: u32, message: &[u8], value: f64)
             1 => {
-                let (kind, message, value): (u32, Vec<u8>, f64) = uniserve::abi::decode(input)?;
+                let (kind, message, value): (u32, &[u8], f64) = decode_borrowed(input)?;
                 let kind = match kind {
                     0 => Kind::Counter,
                     1 => Kind::Gauge,
                     _ => Kind::Histogram,
                 };
                 if let Ok((name, labels)) =
-                    uniserve::abi::decode::<(String, Vec<(String, String)>)>(&message)
+                    uniserve::abi::decode::<(String, Vec<(String, String)>)>(message)
                 {
                     self.0.lock().samples.push(Sample {
                         kind,

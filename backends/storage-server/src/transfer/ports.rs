@@ -1,14 +1,13 @@
 //! The host's RDMA ports the network agents can open, as the kernel states them.
 //!
-//! UCX fails to start when it cannot open a device it found, such as an Ethernet port that holds
-//! no address, so the NIXL agent's backend names the ports it may use (UCX's `NET_DEVICES`); the
-//! Transfer Engine's RDMA transport takes the devices of the host's fabric by the location they
-//! serve ([`fabric`], `crate::transfer::mooncake`). A port is
-//! usable when its link is active and its GID table holds an address: an InfiniBand port's first
-//! GID carries its port GUID, a RoCE port's GIDs carry its interface's IP addresses, and a port
-//! whose every GID has a zero interface identifier holds none. The kernel states both in the
-//! InfiniBand class's sysfs attributes (`Documentation/ABI/stable/sysfs-class-infiniband`), the
-//! interface `libibverbs` reads them through.
+//! Both NIXL (UCX's `NET_DEVICES`) and Mooncake Transfer Engine discover RDMA ports through the
+//! same fabric policy ([`fabric`], [`fabric_ucx_names`]): InfiniBand ports when the host has any,
+//! otherwise RoCE Ethernet ports, excluding inactive ports or ports without a non-zero GID
+//! interface identifier. A port connects only to ports of its own link layer, so filtering both
+//! transports to the host's fabric prevents UCX and Mooncake from opening disconnected Ethernet
+//! ports on an InfiniBand host. The kernel states both link state and GIDs in the InfiniBand
+//! class's sysfs attributes (`Documentation/ABI/stable/sysfs-class-infiniband`), the interface
+//! `libibverbs` reads them through.
 
 use std::io;
 use std::path::Path;
@@ -27,6 +26,13 @@ pub(crate) struct Port {
     pub(crate) number: String,
     pub(crate) link_layer: String,
     pub(crate) numa: Option<u32>,
+}
+
+impl Port {
+    /// Formats this port as UCX names it (`<device>:<port>`, e.g. `mlx5_0:1`).
+    pub(crate) fn ucx_name(&self) -> String {
+        format!("{}:{}", self.device, self.number)
+    }
 }
 
 /// The usable ports of the devices under `class`, sorted by device and number.
@@ -63,18 +69,6 @@ pub(crate) fn ports(class: &Path) -> io::Result<Vec<Port>> {
     Ok(usable)
 }
 
-/// The usable ports of the devices under `class`, as UCX names them (`mlx5_0:1`), sorted.
-///
-/// # Errors
-///
-/// As [`ports`].
-pub(crate) fn usable(class: &Path) -> io::Result<Vec<String>> {
-    Ok(ports(class)?
-        .into_iter()
-        .map(|port| format!("{}:{}", port.device, port.number))
-        .collect())
-}
-
 /// The usable ports of the host's RDMA fabric under `class`: its InfiniBand ports when it has
 /// any, its RoCE ports otherwise. A port connects only to ports of its own link layer, so a host
 /// whose fabric is InfiniBand reaches other hosts through those ports alone, whatever Ethernet
@@ -90,6 +84,16 @@ pub(crate) fn fabric(class: &Path) -> io::Result<Vec<Port>> {
         .into_iter()
         .filter(|port| (port.link_layer == INFINIBAND) == infiniband)
         .collect())
+}
+
+/// The ports of the host's RDMA fabric under `class`, formatted as UCX `NET_DEVICES` names
+/// (`mlx5_0:1`), sorted by device and port number.
+///
+/// # Errors
+///
+/// As [`fabric`].
+pub(crate) fn fabric_ucx_names(class: &Path) -> io::Result<Vec<String>> {
+    Ok(fabric(class)?.iter().map(Port::ucx_name).collect())
 }
 
 /// The link layer attribute's value of an InfiniBand port.
@@ -173,21 +177,40 @@ mod tests {
             &["fe80:0000:0000:0000:5000:e603:0049:dc60"],
         );
 
-        assert_eq!(usable(root).unwrap(), ["mlx5_0:1", "mlx5_2:1"]);
-        // The host's fabric is InfiniBand: its RoCE port is no port of it.
-        let fabric: Vec<String> = fabric(root)
+        let all: Vec<String> = ports(root).unwrap().iter().map(Port::ucx_name).collect();
+        assert_eq!(all, ["mlx5_0:1", "mlx5_2:1"]);
+        // Both NIXL (UCX) and Mooncake share the same fabric policy: on an InfiniBand host,
+        // the RoCE Ethernet port is excluded from the fabric.
+        let fabric_devices: Vec<String> = fabric(root)
             .unwrap()
             .into_iter()
             .map(|port| port.device)
             .collect();
-        assert_eq!(fabric, ["mlx5_0"]);
+        assert_eq!(fabric_devices, ["mlx5_0"]);
+        assert_eq!(fabric_ucx_names(root).unwrap(), ["mlx5_0:1"]);
+    }
+
+    /// A RoCE-only host exposes its active, addressed Ethernet ports for both UCX and Mooncake.
+    #[test]
+    fn roce_only_host_selects_ethernet_fabric_ports() {
+        let class = tempfile::tempdir().unwrap();
+        let root = class.path();
+        port(root, "mlx5_0", 1, ACTIVE, &[ZERO, ZERO]);
+        port(
+            root,
+            "mlx5_2",
+            1,
+            ACTIVE,
+            &[ZERO, "0000:0000:0000:0000:0000:ffff:0a00:0002"],
+        );
+        assert_eq!(fabric_ucx_names(root).unwrap(), ["mlx5_2:1"]);
     }
 
     /// A host without the class's directory has no RDMA device.
     #[test]
     fn a_host_without_the_class_has_no_rdma_device() {
         let directory = tempfile::tempdir().unwrap();
-        let error = usable(&directory.path().join("infiniband")).unwrap_err();
+        let error = fabric_ucx_names(&directory.path().join("infiniband")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 }

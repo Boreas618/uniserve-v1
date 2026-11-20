@@ -16,6 +16,7 @@
 //! Processes are identified by their pidfd, never by a process id alone, so
 //! a reused id is never mistaken for a process that was shot down.
 
+#[cfg(feature = "verification")]
 use std::collections::BTreeSet;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
@@ -265,6 +266,7 @@ impl ShootDowns {
     }
 
     /// The running and failed shoot-downs named through `name`, for the server's trace state.
+    #[cfg(feature = "verification")]
     pub(super) fn trace_state(
         &self,
         name: impl Fn(&Arc<OwnedFd>) -> String,
@@ -276,6 +278,7 @@ impl ShootDowns {
 
     /// Of the processes in `before` (running before an advance), those that left every GPU and
     /// all currently failed shoot-downs, named through `name` for the server's trace.
+    #[cfg(feature = "verification")]
     pub(super) fn trace_ended(
         &self,
         before: &[Arc<OwnedFd>],

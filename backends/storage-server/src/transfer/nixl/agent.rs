@@ -78,25 +78,25 @@ impl Drop for Registration {
 /// The UCX backend's plugin name: the backend NIXL reaches other hosts' RDMA ports with.
 const UCX: &CStr = c"UCX";
 
-/// How an agent's UCX backend reaches other hosts: the transports it takes and the RDMA ports
-/// it may open ([`crate::transfer::ports::usable`]).
+/// How an agent's UCX backend reaches other hosts: the transports it takes and the fabric RDMA
+/// ports it may open ([`crate::transfer::ports::fabric_ucx_names`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Backend {
     pub(crate) transports: Transports,
-    /// The usable RDMA ports, as UCX names them (`mlx5_0:1`); at least one.
+    /// The usable fabric RDMA ports, as UCX names them (`mlx5_0:1`); at least one.
     pub(crate) ports: Vec<String>,
 }
 
 impl Backend {
-    /// The backend over this host's usable RDMA ports with `transports`.
+    /// The backend over this host's RDMA fabric ports with `transports`.
     ///
     /// # Errors
     ///
     /// Fails when the kernel states no RDMA device or no usable port.
     pub(crate) fn of_host(transports: Transports) -> Result<Self> {
         let class = crate::transfer::ports::CLASS;
-        let ports =
-            crate::transfer::ports::usable(std::path::Path::new(class)).map_err(|error| {
+        let ports = crate::transfer::ports::fabric_ucx_names(std::path::Path::new(class))
+            .map_err(|error| {
                 Error::NixlArgument(format!("reading the host's RDMA ports in {class}: {error}"))
             })?;
         if ports.is_empty() {
@@ -753,14 +753,7 @@ impl Transfer {
         timeout: std::time::Duration,
         cancelled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
-        let deadline = std::time::Instant::now().max(expected) + timeout;
-        crate::timer::poll_until(expected, deadline, cancelled, || self.poll()).map_err(|err| {
-            match err {
-                crate::timer::PollError::Inner(error) => error,
-                crate::timer::PollError::TimedOut => Error::TransferTimeout { timeout },
-                crate::timer::PollError::Cancelled => Error::TransferCancelled,
-            }
-        })
+        crate::transfer::transport::wait_poll(expected, timeout, cancelled, || self.poll())
     }
 }
 

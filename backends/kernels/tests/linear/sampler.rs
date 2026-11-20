@@ -490,8 +490,40 @@ fn the_selections_and_the_scores_match_the_cpu() {
 
         // The selections move values and ids, so they are exact; the log-softmax sums a row in
         // FP32 in another order than the CPU, a few ulps of its logarithm.
+        let top_k = |logits: &Tensor, width: u32| -> nn::Result<(Tensor, Tensor)> {
+            let (rows, cols) = logits.dims2()?;
+            let kept = width as usize;
+            if matches!(logits.device(), Device::Cpu) {
+                let raw = logits.to_vec2::<f32>()?;
+                let mut vals = Vec::with_capacity(rows * kept);
+                let mut ids = Vec::with_capacity(rows * kept);
+                for row in raw {
+                    let mut order: Vec<usize> = (0..cols).collect();
+                    order.sort_by(|a, b| row[*b].total_cmp(&row[*a]).then(a.cmp(b)));
+                    for &tok in &order[..kept] {
+                        vals.push(row[tok]);
+                        ids.push(tok as u32);
+                    }
+                }
+                return Ok((
+                    Tensor::from_vec(vals, (rows, kept), &Device::Cpu)?,
+                    Tensor::from_vec(ids, (rows, kept), &Device::Cpu)?,
+                ));
+            }
+            let values = ops::empty((rows, kept), nn::DType::F32)?;
+            let ids = ops::empty((rows, kept), nn::DType::U32)?;
+            let scratch = ops::sampler::top_k_workspace(rows as u64, u64::from(width));
+            let workspace = ops::empty((rows, scratch[1] as usize), nn::DType::I32)?;
+            ops::call::<ops::sampler::TopK>(ops::sampler::TopKArgs {
+                logits: ops::operand(logits)?,
+                values: ops::operand(&values)?,
+                ids: ops::operand(&ids.view(ops::sampler::INDEX)?)?,
+                workspace: ops::operand(&workspace)?,
+            })?;
+            Ok((values, ids))
+        };
         let select = |logits: &Tensor| -> nn::Result<[Tensor; 4]> {
-            let (values, ids) = nn::functional::top_k(logits, width)?;
+            let (values, ids) = top_k(logits, width)?;
             let greedy = nn::functional::argmax(logits)?;
             Ok([values, ids, greedy, nn::functional::log_softmax(logits)?])
         };

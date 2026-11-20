@@ -10,12 +10,10 @@
 //! h'_j         = post_j · f + Σ_i comb[i, j] · h_i
 //! ```
 //!
-//! A sublayer's `pre'` is the one the previous sublayer's connection computed: attention reads
-//! the streams with the previous block's feed-forward `pre`, the feed-forward part with its
-//! attention's, and the first attention reads the first stream. The head reads the streams with
-//! the last feed-forward `pre`.
+//! Shares [`HyperStreams`] and [`SinkhornConfig`] with [`layers::nn`] while dispatching
+//! DeepSeek-V4.1's custom Blackwell `sm_100a` fused Sinkhorn/RMSNorm/MXFP8 kernels.
 
-use layers::nn::RmsNorm;
+use layers::nn::{HyperStreams, RmsNorm, SinkhornConfig};
 use layers::prelude::*;
 
 use crate::kernels::{
@@ -39,7 +37,8 @@ impl Connection {
     /// The connection whose tensors are `<prefix>_fn`, `<prefix>_scale` and `<prefix>_base`
     /// at `weights` (`hc_attn`, `hc_ffn` of a block).
     pub fn new(weights: &Weights<'_>, prefix: &str, hc: usize, hidden: usize) -> Result<Self> {
-        let mixes = (2 + hc) * hc;
+        let layout = HyperStreams::new(hc, hidden);
+        let mixes = layout.sinkhorn_mixes();
         let f32_weights = weights.with_dtype(DType::F32);
         let tensor = |suffix: &str, shape: &[usize]| {
             f32_weights
@@ -48,7 +47,7 @@ impl Connection {
         };
 
         Ok(Self {
-            weight: tensor("fn", &[mixes, hc * hidden])?.to_dtype(DType::Bf16)?,
+            weight: tensor("fn", &[mixes, layout.width()])?.to_dtype(DType::Bf16)?,
             scale: tensor("scale", &[3])?,
             base: tensor("base", &[mixes])?,
         })
@@ -64,21 +63,24 @@ pub struct Spread {
 /// Pre-normalized BF16 sublayer input alongside its per-32 MXFP8 `(codes, scales)`.
 pub type NormQuant = (Tensor, Tensor, Tensor);
 
-/// The hyper-connection parameters every connection shares.
+/// DeepSeek-V4.1's Sinkhorn hyper-connection stream executor over [`SinkhornConfig`].
 #[derive(Clone, Copy)]
 pub struct Streams {
-    pub hc: usize,
-    pub iterations: usize,
-    /// The variance floor of the mixes' normalization.
-    pub norm_eps: f32,
-    /// The floor of the Sinkhorn normalization and of `pre`.
-    pub eps: f32,
+    config: SinkhornConfig,
 }
 
 impl Streams {
+    /// Constructs a stream executor from shared [`SinkhornConfig`] parameters.
+    pub const fn new(config: SinkhornConfig) -> Self {
+        Self { config }
+    }
+
     /// The streams of the embeddings `x` `[tokens, hidden]`: each a copy of the row.
     pub fn expand(&self, x: &Tensor) -> Result<Tensor> {
-        let mut h = Tensor::temporary(&[x.len(), self.hc, x.width()], x.dtype());
+        let mut h = Tensor::temporary(
+            &[x.len(), self.config.streams.streams, x.width()],
+            x.dtype(),
+        );
 
         call::<HcExpand>(HcExpandArgs { x, out: &mut h })?;
         Ok(h)
@@ -93,9 +95,9 @@ impl Streams {
                 weight: &connection.weight,
                 scale: &connection.scale,
                 base: &connection.base,
-                iterations: self.iterations,
-                norm_eps: self.norm_eps,
-                eps: self.eps,
+                iterations: self.config.iterations,
+                norm_eps: self.config.norm_eps,
+                eps: self.config.eps,
                 out: &mut weights,
             })?;
         } else {
@@ -104,9 +106,9 @@ impl Streams {
                 weight: &connection.weight,
                 scale: &connection.scale,
                 base: &connection.base,
-                iterations: self.iterations,
-                norm_eps: self.norm_eps,
-                eps: self.eps,
+                iterations: self.config.iterations,
+                norm_eps: self.config.norm_eps,
+                eps: self.config.eps,
                 out: &mut weights,
             })?;
         }
@@ -137,7 +139,7 @@ impl Streams {
         norm: &RmsNorm,
     ) -> Result<(Tensor, Tensor, Tensor)> {
         let (tokens, width) = (h.len(), h.width());
-        if self.hc == 4 && width == 5120 && h.dtype() == DType::Bf16 {
+        if self.config.streams.streams == 4 && width == 5120 && h.dtype() == DType::Bf16 {
             let mut x = Tensor::temporary(&[tokens, width], DType::Bf16);
             let mut codes = Tensor::temporary(&[tokens, width], DType::Fp8);
             let mut scales = Tensor::temporary(&[tokens, width / 32], DType::U8);
@@ -187,7 +189,11 @@ impl Streams {
         norm: &RmsNorm,
     ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
         let (tokens, width) = (h.len(), h.width());
-        if self.hc == 4 && width == 5120 && f.dtype() == DType::Bf16 && h.dtype() == DType::Bf16 {
+        if self.config.streams.streams == 4
+            && width == 5120
+            && f.dtype() == DType::Bf16
+            && h.dtype() == DType::Bf16
+        {
             let mut h_out = h.like();
             let mut x_out = Tensor::temporary(&[tokens, width], DType::Bf16);
             let mut codes = Tensor::temporary(&[tokens, width], DType::Fp8);

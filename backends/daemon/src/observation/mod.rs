@@ -1,5 +1,5 @@
 //! The observation store of a deployment: the leader daemon's in-memory time-series and event
-//! backend (`specs/core.md` C6).
+//! backend.
 //!
 //! - `stats`: time-bucketed counters, gauges, and histograms keyed by `(name, labels, revision)`,
 //!   aged through fine buckets, coarse buckets, and per-revision retired summaries.

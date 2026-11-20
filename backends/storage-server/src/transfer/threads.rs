@@ -66,11 +66,10 @@ use uniserve::kv::Transport;
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
 use super::contexts::{Contexts, Hold};
-use super::mooncake;
-use super::network::{Direction, Inbound, Lease, Network, Reach, Source};
-use super::nixl;
+use super::network::{Direction, Inbound, Lease, Network, Source};
 use super::storage::{Fabric, Mapping};
 use super::storage_name;
+use super::transport::{Flight, RowTransfer, remote_path};
 
 /// What runs a copy thread's copies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1124,27 +1123,6 @@ struct NetworkCopier<'a> {
     due: Instant,
 }
 
-/// A READ or a WRITE posted, by the transport that carries it.
-enum Flight {
-    Nixl(nixl::Transfer),
-    Mooncake(mooncake::Batch),
-}
-
-impl Flight {
-    /// Waits until the transfer completed, from `due` on, bounded by [`NETWORK_WAIT_TIMEOUT`] and
-    /// interruptible via `cancelled` ([`nixl::Transfer::wait`], [`mooncake::Batch::wait`]).
-    fn wait(self, due: Instant, cancelled: &AtomicBool) -> Result<(), String> {
-        match self {
-            Flight::Nixl(transfer) => transfer
-                .wait(due, NETWORK_WAIT_TIMEOUT, Some(cancelled))
-                .map_err(|error| error.to_string()),
-            Flight::Mooncake(batch) => batch
-                .wait(due, NETWORK_WAIT_TIMEOUT, Some(cancelled))
-                .map_err(|error| error.to_string()),
-        }
-    }
-}
-
 impl Copier for NetworkCopier<'_> {
     /// The READ or WRITE, and when its bytes are due.
     type Flight = (Flight, Instant);
@@ -1159,11 +1137,15 @@ impl Copier for NetworkCopier<'_> {
         Ok((transfer, self.due))
     }
 
-    fn complete(&mut self, (transfer, due): Self::Flight, cancelled: &AtomicBool) -> Option<String> {
+    fn complete(
+        &mut self,
+        (transfer, due): Self::Flight,
+        cancelled: &AtomicBool,
+    ) -> Option<String> {
         // A READ that failed (another host or the network failed) fails its
         // task, not the process: no CUDA context took part in it.
         let failure = transfer
-            .wait(due, cancelled)
+            .wait(due, NETWORK_WAIT_TIMEOUT, Some(cancelled))
             .err()
             .map(|error| format!("a transfer with another host failed: {error}"));
         tracing::debug!(failure, "a transfer with another host ended");
@@ -1171,16 +1153,39 @@ impl Copier for NetworkCopier<'_> {
     }
 }
 
-/// Post `piece` as one READ of `network`'s agent of the piece's transport: from another host's
-/// storage, which its Transfer Server registered, into an allocation of this host's, registered
-/// here at its first READ: device storage in its GPU's session, host storage with the
-/// allocation; or as one WRITE the other way.
+/// Posts `piece` as one READ or WRITE over the transport named by its remote endpoint: registers
+/// this host's allocation if needed (device storage in its GPU session, host storage on the
+/// allocation) and submits the row-strided spans through [`Network::post`].
 fn post(network: &Network, piece: &Piece) -> Result<Flight, String> {
-    let (remote, mapped, hold, write) = match (&piece.source, &piece.destination) {
-        (End::Remote(source), End::Given { mapped, hold }) => (source, mapped, hold, false),
-        (End::Given { mapped, hold }, End::Remote(destination)) => {
-            (destination, mapped, hold, true)
-        }
+    let (remote, mapped, hold, transfer) = match (&piece.source, &piece.destination) {
+        (End::Remote(source), End::Given { mapped, hold }) => (
+            source,
+            mapped,
+            hold,
+            RowTransfer {
+                direction: Direction::Read,
+                local_offset: piece.destination_offset,
+                local_pitch: piece.destination_pitch,
+                remote_offset: piece.source_offset,
+                remote_pitch: piece.source_pitch,
+                row_bytes: piece.bytes,
+                rows: piece.rows,
+            },
+        ),
+        (End::Given { mapped, hold }, End::Remote(destination)) => (
+            destination,
+            mapped,
+            hold,
+            RowTransfer {
+                direction: Direction::Write,
+                local_offset: piece.source_offset,
+                local_pitch: piece.source_pitch,
+                remote_offset: piece.destination_offset,
+                remote_pitch: piece.destination_pitch,
+                row_bytes: piece.bytes,
+                rows: piece.rows,
+            },
+        ),
         _ => {
             return Err(
                 "a READ or a WRITE moves bytes between another host's storage and this host's"
@@ -1188,133 +1193,18 @@ fn post(network: &Network, piece: &Piece) -> Result<Flight, String> {
             );
         }
     };
-    let (peer, remote_region) = match &remote.reach {
-        Reach::Nixl { peer, region } => (peer, *region),
-        Reach::Mooncake { segment, address } => {
-            return post_mooncake(network, piece, (remote, *segment, *address), (mapped, hold))
-                .map(Flight::Mooncake);
-        }
-    };
-    let agent = network.agent()?;
-    let local = match hold {
-        Some(hold) => hold.session()?.nixl_region(agent, mapped)?,
-        None => mapped.nixl_host_region(agent)?,
-    };
-    let len =
-        usize::try_from(piece.bytes).map_err(|_| "a chunk exceeds the address space".to_owned())?;
-    // The server checked this host's end of the span against its allocation, and the
-    // exposure resolution the other end against its region's range. One READ or WRITE moves
-    // the chunk's rows, a descriptor each.
-    let at = |region: nixl::Region, offset: u64, pitch: u64, row: u64| nixl::Region {
-        address: region.address + offset + row * pitch,
-        len,
-        ..region
-    };
-    let spans: Vec<nixl::Span> = (0..piece.rows)
-        .map(|row| {
-            let source = |region| at(region, piece.source_offset, piece.source_pitch, row);
-            let destination = |region| {
-                at(
-                    region,
-                    piece.destination_offset,
-                    piece.destination_pitch,
-                    row,
-                )
-            };
-            if write {
-                nixl::Span {
-                    source: source(local),
-                    destination: destination(remote_region),
-                }
-            } else {
-                nixl::Span {
-                    source: source(remote_region),
-                    destination: destination(local),
-                }
-            }
-        })
-        .collect();
-    let (transfer, what) = if write {
-        (agent.write(peer, &spans), "WRITE into")
-    } else {
-        (agent.read(peer, &spans), "READ from")
-    };
-    let transfer =
-        transfer.map_err(|error| format!("posting a {what} {}: {error}", remote.endpoint))?;
+    let transport = remote.reach.transport();
+    let local = network.register_local(transport, mapped, hold.as_ref())?;
+    let flight = network.post(&remote.endpoint, &remote.reach, local, transfer)?;
     tracing::debug!(
         task = piece.task,
         bytes = piece.bytes,
         endpoint = remote.endpoint,
-        write,
+        ?transport,
+        direction = ?transfer.direction,
         "posted a transfer with another host"
     );
-    Ok(Flight::Nixl(transfer))
-}
-
-/// Posts `piece` over `network`'s Transfer Engine: a READ of the region of `remote` the
-/// engine's `segment` registered from `address` on, into `mapped`, an allocation of this host's
-/// registered here at its first transfer (in its GPU's session, which `hold` holds, for device
-/// storage); or a WRITE the other way. One transfer moves each row of the chunk.
-fn post_mooncake(
-    network: &Network,
-    piece: &Piece,
-    (remote, segment, address): (&Source, mooncake::SegmentId, u64),
-    (mapped, hold): (&Mapping, &Option<Hold>),
-) -> Result<mooncake::Batch, String> {
-    let engine = network.engine()?;
-    let local = match hold {
-        Some(hold) => hold.session()?.mooncake_address(engine, mapped)?,
-        None => mapped.mooncake_host_address(engine)?,
-    };
-    let write = matches!(piece.destination, End::Remote(_));
-    // The server checked this host's end of the span against its allocation, and the
-    // exposure's resolution the other end against its region's range.
-    let row = |base: u64, offset: u64, pitch: u64, row: u64| base + offset + row * pitch;
-    let spans: Vec<mooncake::Span> = (0..piece.rows)
-        .map(|index| {
-            let source = |base| row(base, piece.source_offset, piece.source_pitch, index);
-            let destination = |base| {
-                row(
-                    base,
-                    piece.destination_offset,
-                    piece.destination_pitch,
-                    index,
-                )
-            };
-            if write {
-                mooncake::Span {
-                    local: source(local),
-                    remote: destination(address),
-                    len: piece.bytes,
-                }
-            } else {
-                mooncake::Span {
-                    local: destination(local),
-                    remote: source(address),
-                    len: piece.bytes,
-                }
-            }
-        })
-        .collect();
-    let (posted, what) = if write {
-        (engine.write(segment, &spans), "WRITE into")
-    } else {
-        (engine.read(segment, &spans), "READ from")
-    };
-    let batch = posted.map_err(|error| {
-        format!(
-            "posting a Transfer Engine {what} {}: {error}",
-            remote.endpoint
-        )
-    })?;
-    tracing::debug!(
-        task = piece.task,
-        bytes = piece.bytes,
-        endpoint = remote.endpoint,
-        write,
-        "posted a Transfer Engine transfer with another host"
-    );
-    Ok(batch)
+    Ok(flight)
 }
 
 /// A task's pieces from other hosts, each on its copy thread, and the exposures
@@ -1514,14 +1404,6 @@ fn over_fabric(
             _hold: hold.clone(),
         },
     ))
-}
-
-/// The calibrated path of copies with another host over `transport`.
-fn remote_path(transport: Transport) -> RemotePath {
-    match transport {
-        Transport::Nixl => RemotePath::Read,
-        Transport::Mooncake => RemotePath::Mooncake,
-    }
 }
 
 /// End the process after a device fault: its CUDA contexts are no longer

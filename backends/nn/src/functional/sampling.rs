@@ -9,8 +9,6 @@
 //! log_softmax           x − (max x + ln Σ exp(x − max x))
 //! logprob_gather        one token's log-probability and its competition rank
 //! top_logprobs          the `n` largest entries of a row, descending, with their token ids
-//! top_k                 the `width` largest entries of a row, descending, with their token ids
-//! softmax               p = exp(x − max x) / Σ exp(x − max x)
 //! ```
 //!
 //! A drawn token is `logits_shape` and `sampling_from_logits`; a greedy token is `logits_shape`
@@ -35,19 +33,17 @@
 //! name `i32`. Counts, ranks and validity flags are `I32` values and are stated as they are.
 
 use ops::Operand;
-use ops::norm::{Softmax, SoftmaxArgs};
 use ops::sampler::{
     ArgMax, ArgMaxArgs, GreedySample, GreedySampleArgs, INDEX, LogSoftmax, LogSoftmaxArgs,
     LogitsShape, LogprobArgs, LogprobGather, LogprobScore, LogprobScoreArgs, SamplingArgs,
-    SamplingFromLogits, ShapeArgs, TopK, TopKArgs, TopLogprobs, TopLogprobsArgs, ban_words,
-    top_k_workspace, top_logprobs_chunks,
+    SamplingFromLogits, ShapeArgs, TopLogprobs, TopLogprobsArgs, ban_words, top_logprobs_chunks,
 };
 use proto::module::sampler::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K, TOP_P};
-use tensor::{D, DType, Device, Tensor};
+use tensor::{DType, Device, Tensor};
 
 use crate::capability::NO_SLOT;
 use crate::error::{Error, Result};
-use crate::functional::common::{ACCUMULATE, Fused, as_rows, compute, like_rows};
+use crate::functional::common::{ACCUMULATE, Fused, compute};
 use crate::functional::nvfp4::integer;
 
 /// The offset of the min-p threshold among a row's parameters. `proto::module::sampler` names
@@ -589,93 +585,6 @@ impl Fused for GreedySampleCall<'_> {
     }
 }
 
-/// The `width` largest entries of each row of `logits`, `[rows, vocabulary]`: `(values, ids)`,
-/// FP32 and U32 `[rows, width]`, descending, with equal entries in ascending token id.
-///
-/// The order is the kernel's, which orders the entries' bit patterns rather than comparing
-/// them: `+0.0` is above `-0.0`. Every later step reads the result as an order, not a set:
-/// the filter takes the largest at column 0 and a row's own top-k at column `top_k − 1`.
-///
-/// # Errors
-///
-/// When `logits` is not a matrix, `width` is not between one and the vocabulary, or the
-/// operator refuses its arguments.
-pub fn top_k(logits: &Tensor, width: u32) -> Result<(Tensor, Tensor)> {
-    const OWNER: &str = TopKCall::OWNER;
-
-    let (rows, row_width) = matrix(OWNER, "logits", logits)?;
-    let vocabulary = extent(OWNER, "tokens", row_width)?;
-    if width == 0 || width > vocabulary {
-        return Err(Error::shape(
-            OWNER,
-            format!("a width of {width} is outside 1..={vocabulary}"),
-        ));
-    }
-    let kept = width as usize;
-
-    compute(TopKCall {
-        logits,
-        width,
-        rows,
-        kept,
-    })
-}
-
-/// A checked call of [`top_k`]: `rows` rows, each keeping `kept` (`width`).
-struct TopKCall<'t> {
-    logits: &'t Tensor,
-    width: u32,
-    rows: usize,
-    kept: usize,
-}
-
-impl TopKCall<'_> {
-    const OWNER: &'static str = "top_k";
-}
-
-impl Fused for TopKCall<'_> {
-    type Output = (Tensor, Tensor);
-
-    fn device(&self) -> &Device {
-        self.logits.device()
-    }
-
-    fn cpu(self) -> Result<(Tensor, Tensor)> {
-        let Self { logits, kept, .. } = self;
-
-        let values = logits.to_dtype(ACCUMULATE)?.contiguous()?;
-        let ids = descending(Self::OWNER, &monotone_keys(&values)?)?
-            .narrow(1, 0, kept)?
-            .contiguous()?;
-
-        Ok((values.gather(&ids, 1)?, ids))
-    }
-
-    fn launch(self) -> Result<(Tensor, Tensor)> {
-        let Self {
-            logits,
-            width,
-            rows,
-            kept,
-        } = self;
-
-        let values = ops::empty((rows, kept), DType::F32)?;
-        let ids = ops::empty((rows, kept), DType::U32)?;
-
-        // The ordering's scratch is the kernel's for the launch and nothing reads it afterwards.
-        let scratch = top_k_workspace(rows as u64, u64::from(width));
-        let workspace = ops::empty((rows, scratch[1] as usize), DType::I32)?;
-
-        ops::call::<TopK>(TopKArgs {
-            logits: ops::operand(logits)?,
-            values: ops::operand(&values)?,
-            ids: signed(&ids)?,
-            workspace: ops::operand(&workspace)?,
-        })?;
-        Ok((values, ids))
-    }
-}
-
 /// One token per row, drawn from the row's shaped logits under its top-k width, its nucleus
 /// threshold and its min-p threshold: `(tokens, valid)`, `[rows]` U32 and `[rows]` I32.
 ///
@@ -901,65 +810,6 @@ fn draw_from(row: &[f32], top_k: f32, top_p: f32, min_p: f32, draw: f32) -> Opti
         running += mass(token);
         (mass(token) > 0 && running > target).then_some(token as u32)
     })
-}
-
-/// The softmax of the rows of `x`: `exp(x − max x) / Σ exp(x − max x)`, in `x`'s shape and
-/// element type.
-///
-/// The maximum, the exponentials and their sum are FP32 and each result is rounded once. An
-/// entry of `-inf` has no mass; a row with no finite entry has no distribution and is NaN. The
-/// kernel reads a row in chunks, so a row may be as wide as a vocabulary.
-///
-/// # Errors
-///
-/// When `x` has no rows, or the operator refuses its arguments.
-pub fn softmax(x: &Tensor) -> Result<Tensor> {
-    const OWNER: &str = SoftmaxCall::OWNER;
-
-    crate::functional::common::columns(OWNER, x)?;
-
-    compute(SoftmaxCall { x })
-}
-
-/// A checked call of [`softmax`].
-struct SoftmaxCall<'t> {
-    x: &'t Tensor,
-}
-
-impl SoftmaxCall<'_> {
-    const OWNER: &'static str = "softmax";
-}
-
-impl Fused for SoftmaxCall<'_> {
-    type Output = Tensor;
-
-    fn device(&self) -> &Device {
-        self.x.device()
-    }
-
-    fn cpu(self) -> Result<Tensor> {
-        let Self { x, .. } = self;
-
-        let rows = x.to_dtype(ACCUMULATE)?;
-        let terms = rows.broadcast_sub(&rows.max_keepdim(D::Minus1)?)?.exp()?;
-
-        Ok(terms
-            .broadcast_div(&terms.sum_keepdim(D::Minus1)?)?
-            .to_dtype(x.dtype())?)
-    }
-
-    fn launch(self) -> Result<Tensor> {
-        let Self { x } = self;
-
-        let rows = as_rows(Self::OWNER, x)?;
-        let out = ops::empty(rows.shape(), x.dtype())?;
-
-        ops::call::<Softmax>(SoftmaxArgs {
-            x: ops::operand(&rows)?,
-            out: ops::operand(&out)?,
-        })?;
-        like_rows(out, x)
-    }
 }
 
 /// The column of each row's largest entry, the lowest column among equal entries: `[rows]`
@@ -1444,18 +1294,6 @@ mod tests {
         ]
     }
 
-    /// A row's probabilities, the softmax of its values, in FP64.
-    fn probabilities(values: &[f32]) -> Vec<f64> {
-        let largest = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let terms: Vec<f64> = values
-            .iter()
-            .map(|value| f64::from(*value - largest).exp())
-            .collect();
-        let total: f64 = terms.iter().sum();
-
-        terms.iter().map(|term| term / total).collect()
-    }
-
     /// A meta tensor of `shape` elements of `dtype`: an input of a profile run.
     fn meta(shape: impl Into<tensor::Shape>, dtype: DType) -> Tensor {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1646,43 +1484,6 @@ mod tests {
         );
     }
 
-    // ---- top_k --------------------------------------------------------------------------------
-
-    #[test]
-    fn top_k_keeps_the_largest_in_descending_order_with_ties_by_token() {
-        let rows = [
-            [1.0_f32, 3.0, -0.0, 3.0, 0.0, -2.0, 3.0, 1.0],
-            [-0.0, 0.0, -1.0, f32::NEG_INFINITY, -1.0, 0.0, -0.0, -5.0],
-        ];
-        let (values, ids) = top_k(&tensor(&rows.concat(), (2, 8)), 5).unwrap();
-
-        // The kernel's order: the entries' IEEE total order, descending, then the token.
-        let mut expected_values = Vec::new();
-        let mut expected_ids = Vec::new();
-        for row in rows {
-            let mut order: Vec<usize> = (0..row.len()).collect();
-            order.sort_by(|a, b| row[*b].total_cmp(&row[*a]).then(a.cmp(b)));
-            expected_ids.extend(order[..5].iter().map(|token| *token as u32));
-            expected_values.extend(order[..5].iter().map(|token| row[*token]));
-        }
-
-        assert_eq!(read::<u32>(&ids), expected_ids);
-        assert_eq!(bits(&read::<f32>(&values)), bits(&expected_values));
-
-        // Three equal largest entries in token order, then the two next; and `+0.0` above `-0.0`.
-        assert_eq!(expected_ids[..5], [1, 3, 6, 0, 7]);
-        assert_eq!(expected_ids[5..], [1, 5, 0, 6, 2]);
-    }
-
-    #[test]
-    fn top_k_refuses_a_width_outside_the_vocabulary() {
-        let logits = tensor(&[0.0_f32; 8], (2, 4));
-
-        assert!(top_k(&logits, 0).is_err());
-        assert!(top_k(&logits, 5).is_err());
-        assert_eq!(top_k(&logits, 4).unwrap().0.dims(), [2, 4]);
-    }
-
     // ---- sampling_from_logits ----------------------------------------------------------------
 
     /// The tokens a row draws for `draws` evenly spaced draws, `(i + 0.5) / draws`, and the
@@ -1832,30 +1633,6 @@ mod tests {
                 .is_err()
         );
         assert!(sampling_from_logits(&logits, &parameters, &draws).is_ok());
-    }
-
-    // ---- softmax ------------------------------------------------------------------------------
-
-    #[test]
-    fn softmax_normalizes_each_row_and_gives_a_dropped_candidate_no_mass() {
-        let rows = [
-            [1.0_f32, -2.0, 0.5, 3.0],
-            [f32::NEG_INFINITY, 2.0, f32::NEG_INFINITY, 1.0],
-            [-40.0, -41.0, -39.5, -60.0],
-        ];
-        let out = read::<f32>(&softmax(&tensor(&rows.concat(), (3, 4))).unwrap());
-
-        for (row, out) in rows.iter().zip(out.chunks(4)) {
-            for (expected, actual) in probabilities(row).iter().zip(out) {
-                assert!((expected - f64::from(*actual)).abs() < 1e-6, "{out:?}");
-            }
-        }
-        assert_eq!(out[4], 0.0);
-        assert_eq!(out[6], 0.0);
-
-        // A row with no finite entry has no distribution.
-        let empty = softmax(&tensor(&[f32::NEG_INFINITY; 3], (1, 3))).unwrap();
-        assert!(read::<f32>(&empty).iter().all(|value| value.is_nan()));
     }
 
     // ---- argmax -------------------------------------------------------------------------------

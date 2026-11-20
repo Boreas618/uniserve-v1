@@ -11,12 +11,158 @@
 
 use crate::support;
 
-use nn::functional::{Activation, act_and_mul, activation1d, swiglu, value_first_swiglu};
-use nn::{DType, Tensor};
+use nn::functional::Activation;
+use nn::{D, DType, Device, Tensor};
 use ops::Tolerance;
+use ops::activation::{
+    ActAndMul, ActAndMulArgs, Swiglu, SwigluArgs, ValueFirstSwiglu, ValueFirstSwigluArgs,
+};
+use ops::activation1d::{
+    Activation1d, Args as Activation1dArgs, BETA_FLOOR, crop, lowpass_pads, upsample_pad,
+};
 use ops::tolerance::{VALUE_ENVELOPE, gamma, underflow, unit_roundoff};
 use support::Bench;
 use support::operands::{assert_close, real, values};
+
+fn act_and_mul(
+    gate: &Tensor,
+    value: &Tensor,
+    activation: Activation,
+    stepwise: bool,
+) -> nn::Result<Tensor> {
+    if matches!(gate.device(), Device::Cpu) {
+        let g = gate.to_dtype(DType::F32)?;
+        let mut activated = match activation {
+            Activation::Silu => g.silu()?,
+            Activation::Gelu => g.gelu_erf()?,
+            Activation::GeluTanh => g.gelu()?,
+            Activation::Sigmoid => g.sigmoid()?,
+        };
+        if stepwise {
+            activated = activated.to_dtype(gate.dtype())?.to_dtype(DType::F32)?;
+        }
+        return Ok((activated * value.to_dtype(DType::F32)?)?.to_dtype(gate.dtype())?);
+    }
+    let out = ops::empty(gate.shape(), gate.dtype())?;
+    ops::call::<ActAndMul>(ActAndMulArgs {
+        gate: ops::operand(gate)?,
+        value: ops::operand(value)?,
+        out: ops::operand(&out)?,
+        activation,
+        stepwise,
+    })?;
+    Ok(out)
+}
+
+fn swiglu(
+    value: &Tensor,
+    gate: &Tensor,
+    value_bias: Option<&Tensor>,
+    gate_bias: Option<&Tensor>,
+) -> nn::Result<Tensor> {
+    if matches!(value.device(), Device::Cpu) {
+        let biased = |half: &Tensor, bias: Option<&Tensor>| -> nn::Result<Tensor> {
+            let half = half.to_dtype(DType::F32)?;
+            match bias {
+                Some(bias) => Ok(half.broadcast_add(&bias.to_dtype(DType::F32)?)?),
+                None => Ok(half),
+            }
+        };
+        let (v, g) = (biased(value, value_bias)?, biased(gate, gate_bias)?);
+        let denom = (g.neg()?.exp()? + 1.0)?;
+        return Ok(((v * &g)? / denom)?.to_dtype(value.dtype())?);
+    }
+    let out = ops::empty(value.shape(), value.dtype())?;
+    ops::call::<Swiglu>(SwigluArgs {
+        value: ops::operand(value)?,
+        gate: ops::operand(gate)?,
+        value_bias: value_bias.map(ops::operand).transpose()?,
+        gate_bias: gate_bias.map(ops::operand).transpose()?,
+        out: ops::operand(&out)?,
+        partials: None,
+    })?;
+    Ok(out)
+}
+
+fn value_first_swiglu(value_gate: &Tensor, bias: Option<&Tensor>) -> nn::Result<Tensor> {
+    let (rows, packed) = value_gate.dims2()?;
+    let width = packed / 2;
+    if matches!(value_gate.device(), Device::Cpu) {
+        let mut halves = value_gate.to_dtype(DType::F32)?;
+        if let Some(bias) = bias {
+            halves = halves.broadcast_add(&bias.to_dtype(DType::F32)?)?;
+        }
+        let value = halves.narrow(D::Minus1, 0, width)?;
+        let gate = halves.narrow(D::Minus1, width, width)?;
+        let denom = (gate.neg()?.exp()? + 1.0)?;
+        return Ok(((value * &gate)? / denom)?.to_dtype(value_gate.dtype())?);
+    }
+    let out = ops::empty((rows, width), value_gate.dtype())?;
+    ops::call::<ValueFirstSwiglu>(ValueFirstSwigluArgs {
+        value_gate: ops::operand(value_gate)?,
+        bias: bias.map(ops::operand).transpose()?,
+        out: ops::operand(&out)?,
+        partials: None,
+    })?;
+    Ok(out)
+}
+
+fn activation1d(
+    x: &Tensor,
+    alpha: &Tensor,
+    beta: &Tensor,
+    filter_up: &Tensor,
+    filter_down: &Tensor,
+    ratio: u32,
+) -> nn::Result<Tensor> {
+    let (batch, channels, length) = x.dims3()?;
+    let step = ratio as usize;
+    let taps = filter_up.elem_count() as u64;
+    if matches!(x.device(), Device::Cpu) {
+        let signal = x
+            .to_dtype(DType::F32)?
+            .reshape((batch * channels, 1, length))?;
+        let (up, down) = (
+            filter_up.to_dtype(DType::F32)?,
+            filter_down.to_dtype(DType::F32)?,
+        );
+        let pad = upsample_pad(taps, u64::from(ratio)) as usize;
+        let upsampled = signal
+            .pad_with_same(2, pad, pad)?
+            .conv_transpose1d(&up, 0, 0, step, 1, 1)?
+            .broadcast_mul(&Tensor::new(ratio as f32, &Device::Cpu)?)?
+            .narrow(2, crop(taps, u64::from(ratio)) as usize, length * step)?
+            .reshape((batch, channels, length * step))?;
+        let per_channel = |p: &Tensor| -> nn::Result<Tensor> {
+            Ok(p.to_dtype(DType::F32)?.exp()?.reshape((1, channels, 1))?)
+        };
+        let periodic = upsampled
+            .broadcast_mul(&per_channel(alpha)?)?
+            .sin()?
+            .sqr()?
+            .broadcast_div(&(per_channel(beta)? + f64::from(BETA_FLOOR))?)?;
+        let activated = (upsampled + periodic)?;
+        let (left, right) = lowpass_pads(taps);
+        let filtered = activated
+            .reshape((batch * channels, 1, length * step))?
+            .pad_with_same(2, left as usize, right as usize)?
+            .conv1d(&down, 0, step, 1, 1)?;
+        return Ok(filtered.reshape(x.shape())?.to_dtype(x.dtype())?);
+    }
+    let out = ops::empty((batch, channels, length), x.dtype())?;
+    for row in 0..batch {
+        ops::call::<Activation1d>(Activation1dArgs {
+            values: ops::operand(&x.get(row)?)?,
+            alpha: ops::operand(alpha)?,
+            beta: ops::operand(beta)?,
+            filter_up: ops::operand(filter_up)?,
+            filter_down: ops::operand(filter_down)?,
+            out: ops::operand(&out.get(row)?)?,
+            ratio,
+        })?;
+    }
+    Ok(out)
+}
 
 /// The bound of a gated product whose formula rounds `roundings` times in `dtype`, over gates of
 /// at most `gate` in magnitude, with the output's subnormal unit as the absolute part.

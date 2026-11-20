@@ -1,7 +1,7 @@
 //! A model package served on a rank: the `Model` registered for the checkpoint's architecture,
 //! opened in a unified wasm [`registry::Registry`] layering the deployment's module over
-//! `uniserve-builtins`, as the causal runner's model (`specs/design.md` §3.4, §4.2;
-//! `specs/core.md` §3.5).
+//! `uniserve-builtins`, as the causal runner's model (the architecture documentation, §4.2;
+//! the architecture documentation).
 //!
 //! A registered model is opened twice:
 //!
@@ -136,19 +136,16 @@ impl Replaced for Loaded {
 }
 
 /// A model as the scheduler's thread asks it what each request computes next (`Model::next`,
-/// `specs/design.md` §4.3 step 2): the model registered for the checkpoint's architecture in
+/// the architecture documentation step 2): the model registered for the checkpoint's architecture in
 /// `uniserve-builtins` or the deployment's module, opened over the checkpoint's extents alone, so
 /// the thread holds no weight.
 pub(crate) struct Next {
     registry: Registry,
     host: Arc<Mutex<ShapeHost>>,
     architecture: String,
-    /// The opened model's handle in the registry.
-    model: u64,
-    /// Whether every `Model::next` call observed so far read only `pending` (with no `extra`),
-    /// allowing identical `uncomputed` counts to be answered directly without crossing WASM.
-    cache_pending_only: bool,
-    pending_cache: HashMap<u32, Option<uniserve::model::Call>>,
+    /// Pre-encoded `(model, Request::new(RequestId(0), None))` argument payload for `Model::next`,
+    /// avoiding repeated postcard serialization on every scheduler query.
+    next_input: Vec<u8>,
 }
 
 impl std::fmt::Debug for Next {
@@ -179,6 +176,9 @@ impl Next {
         checkpoint: Arc<nn::Checkpoint>,
     ) -> nn::Result<Option<Self>> {
         let architecture = architecture(checkpoint.root())?;
+        if !serves_architecture(module, &architecture)? {
+            return Ok(None);
+        }
         // A config-only checkpoint (`load_format = "dummy"`) holds no weight shards; open `ShapeHost`
         // in `"dummy"` format so `Model::open` resolves `load/dummy` over meta extents instead of
         // querying safetensors shards on the scheduler thread.
@@ -199,47 +199,31 @@ impl Next {
             .call::<_, u64>(MODEL, &architecture, OPEN, &(checkpoint_handle, WHOLE))
             .map_err(refused)?;
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);
+        let view = Request::new(uniserve::request::RequestId(0), None);
+        let next_input = uniserve::abi::encode(&(model, view)).map_err(refused)?;
         Ok(Some(Self {
             registry,
             host,
             architecture,
-            model,
-            cache_pending_only: true,
-            pending_cache: HashMap::new(),
+            next_input,
         }))
     }
 
     /// What the request `waiting` states computes next: the function and the tokens that wait
     /// for it; `None` when the model ends the request.
     pub(crate) fn next(&mut self, waiting: Waiting) -> nn::Result<Option<uniserve::model::Call>> {
-        if self.cache_pending_only
-            && waiting.extra.is_empty()
-            && let Some(cached) = self.pending_cache.get(&waiting.uncomputed)
-        {
-            return Ok(cached.clone());
-        }
-
-        let uncomputed = waiting.uncomputed;
-        let has_extra = !waiting.extra.is_empty();
-        let view = lock(&self.host).begin_next(
+        lock(&self.host).begin_next(
             waiting.prompt,
             waiting.generated,
-            uncomputed,
+            waiting.uncomputed,
             waiting.extra,
         );
-        let call: registry::Result<Option<uniserve::model::Call>> = self
+        let raw = self
             .registry
-            .call(MODEL, &self.architecture, NEXT, &(self.model, view));
-        let accessed_other = lock(&self.host).end_next(self.registry.objects_mut().handles_mut());
-
-        let result = call.map_err(refused)?;
-        if accessed_other {
-            self.cache_pending_only = false;
-            self.pending_cache.clear();
-        } else if self.cache_pending_only && !has_extra {
-            self.pending_cache.insert(uncomputed, result.clone());
-        }
-        Ok(result)
+            .invoke(MODEL, &self.architecture, NEXT, &self.next_input);
+        lock(&self.host).end_next(self.registry.objects_mut().handles_mut());
+        let output = raw.map_err(refused)?;
+        uniserve::abi::decode(&output).map_err(refused)
     }
 }
 
@@ -266,7 +250,7 @@ pub(crate) fn loader<'a>(
     Ok(loader)
 }
 
-/// The architecture the checkpoint states (`specs/design.md` §3.4): the first of
+/// The architecture the checkpoint states: the first of
 /// `architectures` in its `config.json`, or the class a diffusers pipeline's index names
 /// (`_class_name` of `model_index.json`, or of `modular_model_index.json` for a modular
 /// pipeline).
@@ -309,6 +293,27 @@ pub(crate) fn architecture(checkpoint: &Path) -> nn::Result<String> {
         })
 }
 
+/// Checks whether `module` or `uniserve-builtins` registers a model for `architecture` using
+/// cached per-`Module` registration tables (instantiating each module at most once per process
+/// instead of spinning up a fresh `Registry` `Store` on every query).
+fn serves_architecture(module: Option<&Module>, architecture: &str) -> nn::Result<bool> {
+    if let Some(module) = module
+        && module
+            .registrations(Budget::MODEL)
+            .map_err(refused)?
+            .resolve(MODEL, architecture)
+            .is_some()
+    {
+        return Ok(true);
+    }
+    Ok(registry::builtins()
+        .map_err(refused)?
+        .registrations(Budget::MODEL)
+        .map_err(refused)?
+        .resolve(MODEL, architecture)
+        .is_some())
+}
+
 /// Whether the deployment's `module` or a built-in model package registers a model for
 /// `architecture`.
 ///
@@ -320,9 +325,7 @@ pub(crate) fn serves(
     _checkpoint: &nn::Checkpoint,
     architecture: &str,
 ) -> nn::Result<bool> {
-    let registry =
-        Registry::with_builtins(module, Objects::new(), Budget::MODEL).map_err(refused)?;
-    Ok(registry.resolves(MODEL, architecture))
+    serves_architecture(module, architecture)
 }
 
 #[cfg(test)]
@@ -351,6 +354,9 @@ pub(crate) fn load_with_format(
     bracketed: &[String],
     load_format: &str,
 ) -> nn::Result<Arc<crate::package::PackageModel>> {
+    if !serves_architecture(module, architecture)? {
+        return Err(refused(format!("no model is registered for {architecture}")));
+    }
     let opened = if load_format == "dummy" {
         Arc::new(nn::Checkpoint::config_only(checkpoint.root()))
     } else {
@@ -372,7 +378,12 @@ pub(crate) fn load_with_format(
         architecture,
         mesh,
     )?;
+    let model_from_deployment = shapes.resolves_in_deployment(MODEL, architecture);
+    // Release the meta-device `Store` and its linear memory before instantiating the CUDA rank
+    // `Store` and reading checkpoint weights.
+    drop(shapes);
     let summary = lock(&shape_host).summary();
+    drop(shape_host);
 
     let (table, dtype) = summary
         .embedding
@@ -416,7 +427,7 @@ pub(crate) fn load_with_format(
     // A model of the deployment module serves in its probed copy when probes attach to its
     // functions; a deployment module that only overrides kernels still loads so cross-instance
     // `Kernel` calls reach it.
-    let served = match (shapes.resolves_in_deployment(MODEL, architecture), module) {
+    let served = match (model_from_deployment, module) {
         (true, Some(module)) if !bracketed.is_empty() => {
             Some(module.probed(bracketed).map_err(refused)?)
         }
@@ -466,7 +477,7 @@ pub(crate) fn load_with_format(
     // when the deployment states none.
     let held = lock(&tensor_host).hold_experts(&experts);
     lock(&tensor_host).end_lending(registry.objects_mut().handles_mut());
-    // Every tensor created during `open` is published read-only from here on (`specs/core.md` §3.1).
+    // Every tensor created during `open` is published read-only from here on.
     registry.downgrade_owned(Objects::TENSOR_INTERFACE);
     held.map_err(refused)?;
 
@@ -699,7 +710,7 @@ fn forward_one_token(
     Ok(contexts)
 }
 
-/// What the base lays out for the contexts a model declares (`specs/design.md` §6.2), in the
+/// What the base lays out for the contexts a model declares, in the
 /// order it declares them, from what a forward of one token and a draft of one token wrote of
 /// them: `keys` the forward's attention layers wrote, `draft_keys` the draft's, `recorded` each
 /// overwritten context's layers' fields, and `rows` the hidden rows the forward copied into a
@@ -718,8 +729,8 @@ fn forward_one_token(
 /// - An appended context keyed by content is the encoder outputs of the request's images, one
 ///   row of the model's width, `row` bytes, a position; a model has at most one.
 ///
-/// Derives declaration-driven [`ContextLayout`]s from `Model::state` and the profile run
-/// (`specs/core.md` C3): supports sliding-window contexts (`context.kept()`), multiple appended
+/// Derives declaration-driven [`ContextLayout`]s from `Model::state` and the profile run:
+/// supports sliding-window contexts (`context.kept()`), multiple appended
 /// contexts, multiple overwritten contexts (including video diffusion state), and multiple
 /// content-keyed contexts with zero fixed backing enum.
 fn layout(
@@ -918,7 +929,7 @@ fn field_elements(layers: &[Vec<StateField>]) -> Vec<usize> {
 /// A model package's model on a rank, as the causal runner computes with it, and its drafter
 /// when it computes a draft function.
 ///
-/// The model's instance is soft state (`specs/design.md` §2.2): a trap ends it, and the base
+/// The model's instance is soft state: a trap ends it, and the base
 /// loads the same package again in a new instance and opens the model there over the tensors
 /// the first `open` read, which the host keeps, so nothing is read again and the requests'
 /// contexts, which the base holds, stay as they are (§8.4).
@@ -1053,8 +1064,7 @@ impl PackageModel {
     }
 
     /// Recovers after a deployment model trap by reloading a fresh instance of `self.module` over
-    /// the cached device weights from `open` without rereading any checkpoint files
-    /// (`specs/design.md` §5.3).
+    /// the cached device weights from `open` without rereading any checkpoint files.
     fn reload(&self, loaded: &mut LoadedState) -> nn::Result<()> {
         let module = self.module.as_ref();
         let (objects, host, checkpoint) = lock(&loaded.host)
@@ -1646,7 +1656,7 @@ mod tests {
         assert!(backings[1].is_content());
     }
 
-    /// Declaration-driven contexts accept sliding windows and multiple contexts (`specs/core.md`
+    /// Declaration-driven contexts accept sliding windows and multiple contexts (the architecture documentation
     /// C3) while refusing byte-width mismatches and non-appended content contexts.
     #[test]
     fn declaration_driven_contexts_accept_windows_and_multiple_contexts_and_refuse_mismatches() {

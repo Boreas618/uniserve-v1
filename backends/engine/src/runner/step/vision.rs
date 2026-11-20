@@ -1,4 +1,4 @@
-//! Vision image encoding integrated into [`super::StepRunner`] (`specs/core.md` C4).
+//! Vision image encoding integrated into [`super::StepRunner`].
 //!
 //! Replaces the standalone `VisionRunner` with a single image-encoding capability attached
 //! directly to `StepRunner`, invoking `PackageModel::encode_image` and writing features + rotary

@@ -2,13 +2,13 @@
 
 use layers::nn::{
     Embedding, GatedDeltaNet, Head, Linear, Mlp, Moe, Rotary, Routing, SparseMoe, sample,
+    token_history,
 };
-use layers::ops::{TokenHistory, TokenHistoryArgs};
 use layers::prelude::*;
 
 use crate::attention::Attention;
 use crate::config::{Config, LayerType, TextConfig};
-use crate::hyper::HyperConnection;
+use crate::hyper::{HyperConnection, HyperStreams};
 use crate::ngram::PleLayer;
 use crate::step::{Columns, ngram_context};
 
@@ -75,7 +75,10 @@ impl DecoderLayer {
             )?),
         };
         let ple = match ple {
-            Some(id) => Some((PleLayer::new(config, weights.at("ple"), mesh.tensor)?, id)),
+            Some(id) => Some((
+                PleLayer::new(&config.ple_config(), weights.at("ple"), mesh.tensor)?,
+                id,
+            )),
             None => None,
         };
 
@@ -310,18 +313,14 @@ impl Qwen4Exp {
         let columns = Columns::new(offsets, state.kv.split().0, state.gdn.split().0, tokens)?;
         let context = match self.layers.iter().any(DecoderLayer::has_ple) {
             true => {
-                let mut before = Tensor::unbound();
-                call::<TokenHistory>(TokenHistoryArgs {
-                    width: self.config.history(),
-                    fill: self.config.eos_token_id as usize,
-                    out: &mut before,
-                })?;
+                let before =
+                    token_history(self.config.history(), self.config.eos_token_id as usize)?;
                 Some(ngram_context(ids, &before, &columns)?)
             }
             false => None,
         };
 
-        let mut residual = concat(&vec![&hidden; streams], 1)?;
+        let mut residual = HyperStreams::new(streams, self.config.hidden_size).expand_flat(&hidden)?;
         drop(hidden);
         let mut pending: Option<(Tensor, Tensor)> = None;
         for layer in &self.layers {

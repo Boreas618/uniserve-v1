@@ -1,4 +1,4 @@
-//! The base's request probes (`specs/design.md` §9): built in and always attached, to the
+//! The base's request probes: built in and always attached, to the
 //! handler's `respond` alone, an interface function the base observes by reading its clock, so
 //! nothing is rewritten and no graph changes.
 //!

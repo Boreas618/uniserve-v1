@@ -3,7 +3,7 @@
 //! memory, and epoch deadlines, checks every handle call in `uniserve_core::Handles`, and seals
 //! the registration table when `main` returns.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant as Clock;
 
 use serde::Serialize;
@@ -45,6 +45,9 @@ pub struct Module {
     module: wasmtime::Module,
     /// The bytes it compiled from, which a probed copy is rewritten from ([`Module::probed`]).
     pub(crate) bytes: Arc<[u8]>,
+    /// Cached sealed registration table declared by `main`, shared across all clones so metadata
+    /// probes (`serves`, `kernels`) instantiate a module at most once per process.
+    registrations: Arc<OnceLock<Result<CoreRegistry<()>>>>,
 }
 
 impl std::fmt::Debug for Module {
@@ -78,7 +81,30 @@ impl Module {
         Ok(Self {
             module,
             bytes: bytes.into(),
+            registrations: Arc::new(OnceLock::new()),
         })
+    }
+
+    /// Returns the sealed `(interface, key)` registration table declared by this module's `main`,
+    /// instantiating it at most once across all clones of this compiled [`Module`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Load`] if instantiation or `main` fails.
+    pub fn registrations(&self, budget: Budget) -> Result<&CoreRegistry<()>> {
+        let result = self.registrations.get_or_init(|| {
+            let instance = Instance::new(self, Objects::new(), budget)?;
+            let mut keys = CoreRegistry::new();
+            let table = instance.table();
+            for interface in table.interfaces() {
+                for (key, _) in table.all(interface) {
+                    let _ = keys.register(interface, key, ());
+                }
+            }
+            keys.seal();
+            Ok(keys)
+        });
+        result.as_ref().map_err(Clone::clone)
     }
 
     /// Instantiates this compiled module against `linker` in `store`.
@@ -152,13 +178,20 @@ pub(crate) type Observer = Box<dyn FnMut(&Span) + Send>;
 
 /// Exported entrypoints of one instantiated wasm module living inside a [`Store`].
 type MainFunc = TypedFunc<(i32, i32), i32>;
+type InvokeFunc = TypedFunc<(u32, u32, u32, u32, u32), u64>;
 
 #[derive(Clone)]
 pub(crate) struct ModuleExports {
     pub(crate) memory: Memory,
     pub(crate) alloc: TypedFunc<u32, u32>,
     pub(crate) free: TypedFunc<(u32, u32), ()>,
-    pub(crate) invoke: TypedFunc<(u32, u32, u32, u32, u32), u64>,
+    pub(crate) invoke: InvokeFunc,
+    /// Optional fast-path invoke that frees `Ok(())` replies inside wasm and returns `0`,
+    /// eliminating the `uniserve_free` host→guest crossing on `()`-returning calls.
+    pub(crate) invoke_fast: Option<InvokeFunc>,
+    /// Optional fast-path intra-instance `Kernel::launch(typed)` export that runs in 1 crossing
+    /// instead of 3 (`alloc` + `invoke` + `free`).
+    pub(crate) launch: Option<TypedFunc<(u32, u32, u32), u64>>,
 }
 
 impl ModuleExports {
@@ -185,6 +218,12 @@ impl ModuleExports {
         let invoke = export(&mut *store, abi::INVOKE)?
             .typed(&*store)
             .map_err(typed)?;
+        let invoke_fast = instance
+            .get_func(&mut *store, "uniserve_invoke_fast")
+            .and_then(|func| func.typed(&*store).ok());
+        let launch = instance
+            .get_func(&mut *store, "uniserve_launch")
+            .and_then(|func| func.typed(&*store).ok());
         let main: TypedFunc<(i32, i32), i32> = export(&mut *store, abi::MAIN)?
             .typed(&*store)
             .map_err(typed)?;
@@ -195,6 +234,8 @@ impl ModuleExports {
                 alloc,
                 free,
                 invoke,
+                invoke_fast,
+                launch,
             },
             main,
         ))
@@ -217,12 +258,13 @@ pub(crate) struct StoreState {
     /// Named boundary fault that aborted the call in progress (`NoHandle`, `WrongInterface`,
     /// `ReadOnly`, `Aliased`, `Sealed`).
     pub(crate) fault: Option<Fault>,
-    /// Remaining wasm-only execution time for the active call in nanoseconds (`None` when
+    /// Remaining wasm-only execution time for the active call in epoch ticks (`None` when
     /// `deadline_ms == 0`). Host time spent inside base imports (reading checkpoint files, GPU
-    /// copies, collectives) is excluded per `specs/core.md` §4.2.
-    pub(crate) wasm_remaining_ns: Option<u64>,
-    /// Timestamp when control last entered wasm execution for the active call.
-    pub(crate) wasm_entered_at: Option<std::time::Instant>,
+    /// copies, collectives) is excluded per the architecture documentation using the shared coarse-grained
+    /// `EPOCH` counter so boundary hooks perform zero `Instant::now()` calls.
+    pub(crate) wasm_remaining_ticks: Option<u64>,
+    /// Engine epoch observed when control last entered wasm execution for the active call.
+    pub(crate) wasm_entered_epoch: Option<u64>,
     pub(crate) limits: StoreLimits,
     pub(crate) observer: Option<Observer>,
 }
@@ -259,8 +301,8 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
         error: String::new(),
         panic: None,
         fault: None,
-        wasm_remaining_ns: None,
-        wasm_entered_at: None,
+        wasm_remaining_ticks: None,
+        wasm_entered_epoch: None,
         limits: StoreLimitsBuilder::new()
             .memory_size(budget.memory)
             .memories(16)
@@ -272,18 +314,17 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
     store.limiter(|state| &mut state.limits);
     store.epoch_deadline_callback(|mut store| {
         let state = store.data_mut();
-        if let Some(remaining_ns) = state.wasm_remaining_ns.as_mut() {
-            if let Some(entered) = state.wasm_entered_at.replace(std::time::Instant::now()) {
-                let elapsed = u64::try_from(entered.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                *remaining_ns = remaining_ns.saturating_sub(elapsed);
+        if let Some(remaining_ticks) = state.wasm_remaining_ticks.as_mut() {
+            let now = crate::current_epoch_acquire();
+            if let Some(entered) = state.wasm_entered_epoch.replace(now) {
+                let elapsed = now.saturating_sub(entered);
+                *remaining_ticks = remaining_ticks.saturating_sub(elapsed);
             }
-            if *remaining_ns == 0 {
+            if *remaining_ticks == 0 {
                 state.fault = Some(Fault::EpochTimeout);
                 return Err(wasmtime::Error::msg(Fault::EpochTimeout.to_string()));
             }
-            let tick_ns = EPOCH_TICK_MS.saturating_mul(1_000_000).max(1);
-            let ticks = remaining_ns.div_ceil(tick_ns).max(1);
-            Ok(wasmtime::UpdateDeadline::Continue(ticks))
+            Ok(wasmtime::UpdateDeadline::Continue(*remaining_ticks))
         } else {
             Ok(wasmtime::UpdateDeadline::Continue(u64::MAX / 2))
         }
@@ -295,12 +336,12 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
                     CROSSINGS.set(CROSSINGS.get() + 1);
                 }
                 let state = store.data_mut();
-                if let Some(remaining_ns) = state.wasm_remaining_ns {
-                    if remaining_ns == 0 {
+                if let Some(remaining_ticks) = state.wasm_remaining_ticks {
+                    if remaining_ticks == 0 {
                         state.fault = Some(Fault::EpochTimeout);
                         return Err(wasmtime::Error::msg(Fault::EpochTimeout.to_string()));
                     }
-                    state.wasm_entered_at = Some(std::time::Instant::now());
+                    state.wasm_entered_epoch = Some(crate::current_epoch());
                 }
             }
             CallHook::CallingHost | CallHook::ReturningFromWasm => {
@@ -308,11 +349,11 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
                     CROSSINGS.set(CROSSINGS.get() + 1);
                 }
                 let state = store.data_mut();
-                if let Some(entered) = state.wasm_entered_at.take()
-                    && let Some(remaining_ns) = state.wasm_remaining_ns.as_mut()
+                if let Some(entered) = state.wasm_entered_epoch.take()
+                    && let Some(remaining_ticks) = state.wasm_remaining_ticks.as_mut()
                 {
-                    let elapsed = u64::try_from(entered.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    *remaining_ns = remaining_ns.saturating_sub(elapsed);
+                    let elapsed = crate::current_epoch().saturating_sub(entered);
+                    *remaining_ticks = remaining_ticks.saturating_sub(elapsed);
                 }
             }
         }
@@ -328,17 +369,31 @@ pub(crate) fn arm_budget(store: &mut Store<StoreState>, budget: Budget) -> Resul
         .map_err(|error| Error::Ended(format!("setting the call's fuel: {error}")))?;
     match budget.epoch_ticks() {
         Some(ticks) => {
-            store.data_mut().wasm_remaining_ns = Some(budget.deadline_ms.saturating_mul(1_000_000));
-            store.data_mut().wasm_entered_at = None;
+            let state = store.data_mut();
+            state.wasm_remaining_ticks = Some(ticks);
+            state.wasm_entered_epoch = None;
             store.set_epoch_deadline(ticks);
         }
         None => {
-            store.data_mut().wasm_remaining_ns = None;
-            store.data_mut().wasm_entered_at = None;
+            let state = store.data_mut();
+            state.wasm_remaining_ticks = None;
+            state.wasm_entered_epoch = None;
             store.set_epoch_deadline(u64::MAX / 2);
         }
     }
     Ok(())
+}
+
+/// Process-wide pre-linked `uniserve` boundary import linker shared across instantiations.
+pub(crate) fn shared_linker() -> Result<&'static Linker<StoreState>> {
+    static LINKER: OnceLock<std::result::Result<Linker<StoreState>, String>> = OnceLock::new();
+    let linker = LINKER.get_or_init(|| {
+        let engine = crate::engine().map_err(|error| error.to_string())?;
+        let mut linker = Linker::new(engine);
+        link(&mut linker).map_err(|error| format!("linking: {error}"))?;
+        Ok(linker)
+    });
+    linker.as_ref().map_err(|error| Error::Load(error.clone()))
 }
 
 /// Runs a module's `main` under `origin` and `budget`, recording its exports in `store`.
@@ -389,11 +444,9 @@ impl Instance {
     ///
     /// [`Error::Load`] if compilation, linking, or `main` fails.
     pub fn new(module: &Module, objects: Objects, budget: Budget) -> Result<Self> {
-        let engine = crate::engine()?;
-        let mut linker = Linker::new(engine);
-        link(&mut linker).map_err(|error| Error::Load(format!("linking: {error}")))?;
+        let linker = shared_linker()?;
         let mut store = new_store(objects, budget)?;
-        let exports = instantiate_and_run_main(&mut store, &linker, module, Origin::Deployment, budget)?;
+        let exports = instantiate_and_run_main(&mut store, linker, module, Origin::Deployment, budget)?;
         store.data_mut().table.seal();
 
         Ok(Self {
@@ -517,7 +570,8 @@ fn memory_slice(data: &[u8], pointer: u32, len: u32) -> wasmtime::Result<&[u8]> 
 }
 
 /// Writes `input` into `exports`'s linear memory (skipping `alloc` for empty inputs), invokes
-/// `entry::method`, and reads the raw reply bytes.
+/// `entry::method`, and reads the raw reply bytes (skipping `free` when `uniserve_invoke_fast`
+/// collapses an `Ok(())` reply inside wasm).
 pub(crate) fn exchange(
     mut ctx: impl AsContextMut<Data = StoreState>,
     exports: &ModuleExports,
@@ -534,9 +588,19 @@ pub(crate) fn exchange(
         (pointer, len)
     };
 
-    let packed = exports
-        .invoke
-        .call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?;
+    let packed = if let Some(invoke_fast) = &exports.invoke_fast {
+        let packed =
+            invoke_fast.call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?;
+        if packed == 0 {
+            return Ok(vec![0]);
+        }
+        packed
+    } else {
+        exports
+            .invoke
+            .call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?
+    };
+
     let (reply_ptr, reply_len) = abi::unpack(packed);
     let reply = if reply_len == 0 {
         Vec::new()
@@ -551,8 +615,8 @@ pub(crate) fn exchange(
 }
 
 /// Variant of [`exchange`] that decodes the `Result<T, String>` envelope directly from linear
-/// memory before freeing, avoiding the second copy in [`respond`] and allocating nothing for
-/// `()`-returning calls.
+/// memory before freeing, avoiding the second copy in [`respond`] and allocating/crossing nothing
+/// for `()`-returning calls.
 fn exchange_respond(
     mut ctx: impl AsContextMut<Data = StoreState>,
     exports: &ModuleExports,
@@ -569,9 +633,19 @@ fn exchange_respond(
         (pointer, len)
     };
 
-    let packed = exports
-        .invoke
-        .call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?;
+    let packed = if let Some(invoke_fast) = &exports.invoke_fast {
+        let packed =
+            invoke_fast.call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?;
+        if packed == 0 {
+            return Ok(Ok(Vec::new()));
+        }
+        packed
+    } else {
+        exports
+            .invoke
+            .call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?
+    };
+
     let (reply_ptr, reply_len) = abi::unpack(packed);
     let outcome = respond(memory_slice(
         exports.memory.data(&ctx),
@@ -661,9 +735,37 @@ fn give(caller: &mut Caller<'_, StoreState>, bytes: &[u8]) -> wasmtime::Result<u
         }
     };
     let pointer = alloc.call(&mut *caller, len)?;
+    if pointer >= 0x8000_0000 {
+        return Err(wasmtime::Error::msg(
+            "guest reply allocation pointer exceeds 2 GiB inline-reply boundary",
+        ));
+    }
     memory.write(&mut *caller, pointer as usize, bytes)?;
 
     Ok(abi::pack(pointer, len))
+}
+
+/// Encodes a unit (`[]` / `[0]`) or short (`1..=7`-byte) base-object reply directly inside the
+/// `i64` return register of `uniserve::object`, bypassing `uniserve_alloc` + `memory.write` +
+/// `uniserve_free`.
+///
+/// Encoding layout (matches `uniserve::base::decode_inline_object_reply`):
+/// - `0`: `Ok(())` (`[0u8]` envelope)
+/// - top byte `0x81..=0x87`: `len = tag & 0x07` raw reply bytes stored little-endian in bits `0..56`
+/// - `-1` (`0xFF..FF`): reserved for `abi::FAILED`
+/// - positive non-zero (`bit 63 == 0`): `abi::pack(ptr, len)` heap buffer in guest linear memory
+#[inline]
+fn encode_inline_object_reply(reply: &[u8]) -> Option<i64> {
+    if reply.is_empty() || reply == [0] {
+        return Some(0);
+    }
+    if reply.len() <= 7 {
+        let mut raw = [0u8; 8];
+        raw[..reply.len()].copy_from_slice(reply);
+        raw[7] = 0x80 | (reply.len() as u8);
+        return Some(u64::from_le_bytes(raw) as i64);
+    }
+    None
 }
 
 /// Records an application error for `uniserve::error` and returns [`abi::FAILED`].
@@ -775,8 +877,9 @@ fn decode_arguments(
 
 /// Invokes a registered wasm kernel in the SAME instance via method 0 (`launch(typed)`).
 ///
-/// Stack-encodes `typed` via `postcard::to_slice` and inspects the `Result<(), String>` reply
-/// directly in linear memory before freeing, eliminating all host heap allocations on success.
+/// Uses the guest's `uniserve_launch` fast-path export when present so intra-instance dispatch
+/// completes in 1 boundary crossing (zero host `alloc`/`memory.write`/`free` crossings on
+/// `Ok(())`), falling back to stack-encoded `alloc` + `invoke` + `free` for older modules.
 fn launch_same_instance(
     caller: &mut Caller<'_, StoreState>,
     entry: Entry,
@@ -785,21 +888,28 @@ fn launch_same_instance(
     let Some(exports) = caller.data().exports(entry.origin) else {
         return Ok(Err("target module exports are unavailable".to_owned()));
     };
-    let mut encoded = [0u8; 10];
-    let input = postcard::to_slice(&u64::from(typed), &mut encoded)
-        .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
 
     let previous = caller.data().active_origin;
     caller.data_mut().active_origin = entry.origin;
 
     let outcome = (|| -> wasmtime::Result<std::result::Result<(), String>> {
-        let len = input.len() as u32;
-        let pointer = exports.alloc.call(&mut *caller, len)?;
-        exports.memory.write(&mut *caller, pointer as usize, input)?;
-
-        let packed = exports
-            .invoke
-            .call(&mut *caller, (entry.dispatch, entry.entry, 0, pointer, len))?;
+        let packed = if let Some(launch) = &exports.launch {
+            let packed = launch.call(&mut *caller, (entry.dispatch, entry.entry, typed))?;
+            if packed == 0 {
+                return Ok(Ok(()));
+            }
+            packed
+        } else {
+            let mut encoded = [0u8; 10];
+            let input = postcard::to_slice(&u64::from(typed), &mut encoded)
+                .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
+            let len = input.len() as u32;
+            let pointer = exports.alloc.call(&mut *caller, len)?;
+            exports.memory.write(&mut *caller, pointer as usize, input)?;
+            exports
+                .invoke
+                .call(&mut *caller, (entry.dispatch, entry.entry, 0, pointer, len))?
+        };
         let (reply_ptr, reply_len) = abi::unpack(packed);
         let result = match memory_slice(exports.memory.data(&*caller), reply_ptr, reply_len)?
             .split_first()
@@ -861,7 +971,7 @@ fn launch_cross_instance(
     Ok(Ok(()))
 }
 
-/// Paired shadow-comparison launch of a module kernel during an update (`specs/design.md` §5.4).
+/// Paired shadow-comparison launch of a module kernel during an update.
 #[expect(
     clippy::too_many_arguments,
     reason = "paired shadow comparison needs caller memory, entry, launch mode, and decoded args"
@@ -986,26 +1096,20 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
          input_len: u32|
          -> wasmtime::Result<i64> {
             let memory = active_memory(&mut caller)?;
-            let (is_unit_call, outcome) = {
+            let outcome = {
                 let (data, state) = memory.data_and_store_mut(&mut caller);
                 let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
                 let input = memory_slice(data, input_ptr, input_len)?;
-                // `proxy_unit` base-object methods (`Tensor::release`, `Stats::metric`,
-                // `Log::log`) discard the reply buffer on the guest; returning packed `0` skips
-                // the re-entrant `uniserve_alloc` + `memory.write` + `uniserve_free` roundtrip.
-                let is_unit_call =
-                    matches!((interface, method), ("Tensor", 4) | ("Stats", 1) | ("Log", 0));
-                let outcome = state
+                state
                     .objects
-                    .dispatch_object(handle, interface, method, input);
-                (is_unit_call, outcome)
+                    .dispatch_object(handle, interface, method, input)
             };
 
             match outcome {
                 Err(fault) => Err(fault_trap(&mut caller, fault)),
                 Ok(Ok(reply)) => {
-                    if is_unit_call && (reply.is_empty() || reply.as_slice() == [0]) {
-                        Ok(0)
+                    if let Some(inline) = encode_inline_object_reply(&reply) {
+                        Ok(inline)
                     } else {
                         Ok(give(&mut caller, &reply)? as i64)
                     }
@@ -1167,4 +1271,64 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_inline_object_reply_handles_unit_short_and_heap_boundaries() {
+        assert_eq!(encode_inline_object_reply(&[]), Some(0));
+        assert_eq!(encode_inline_object_reply(&[0]), Some(0));
+
+        // 1..=7 non-unit payloads pack into negative i64 tags `0x81..=0x87`, never colliding with -1.
+        for payload in [
+            vec![1u8],
+            vec![0u8, 42],
+            vec![0u8, 1, 2, 3, 4, 5, 6],
+            vec![0xFFu8; 7],
+        ] {
+            let packed = encode_inline_object_reply(&payload).expect("fits inline");
+            assert_ne!(packed, i64::from(abi::FAILED));
+            assert_ne!(packed, 0);
+            let bits = packed as u64;
+            let tag = (bits >> 56) as u8;
+            assert_eq!(tag, 0x80 | (payload.len() as u8));
+            assert_eq!(&bits.to_le_bytes()[..payload.len()], payload.as_slice());
+        }
+
+        // 8+ bytes must fall back to guest linear-memory allocation (`give`).
+        assert_eq!(encode_inline_object_reply(&[0u8; 8]), None);
+        assert_eq!(encode_inline_object_reply(&[1u8; 32]), None);
+    }
+
+    #[test]
+    fn builtins_exposes_fast_path_exports_and_caches_registrations() {
+        let builtins = crate::builtins().expect("builtins compile");
+        let first = builtins
+            .registrations(Budget::MODEL)
+            .expect("first registration inspect");
+        let cloned = builtins.clone();
+        let second = cloned
+            .registrations(Budget::MODEL)
+            .expect("cloned module shares cached registrations");
+        assert!(std::ptr::eq(first, second));
+        assert!(first.resolve("Model", "Qwen3MoeForCausalLM").is_some());
+        assert!(first.resolve("Kernel", "scaled_add").is_some());
+        assert!(first.resolve("Kernel", "sample").is_some());
+        assert!(first.resolve("Schedule", "schedule").is_some());
+        assert!(first.resolve("Runner", "runner").is_some());
+
+        let instance =
+            Instance::new(builtins, Objects::new(), Budget::MODEL).expect("builtins instantiate");
+        assert!(
+            instance.exports.invoke_fast.is_some(),
+            "uniserve-builtins must export uniserve_invoke_fast"
+        );
+        assert!(
+            instance.exports.launch.is_some(),
+            "uniserve-builtins must export uniserve_launch"
+        );
+    }
 }

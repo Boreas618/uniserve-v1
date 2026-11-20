@@ -1,5 +1,5 @@
 //! The daemon: the state-holding OS/supervision process of one node of a deployment
-//! (`uniserve serve`, `specs/core.md` C6).
+//! (`uniserve serve`, the architecture documentation C6).
 //!
 //! Every node runs one daemon; the leader is node rank 0. Every daemon supervises the engine
 //! processes of its node, serves the node's storage server and claims (`supervision`), holds
@@ -16,7 +16,6 @@ mod leader;
 pub(crate) mod node;
 pub mod observation;
 pub mod package;
-pub(crate) mod serde_core;
 pub mod supervision;
 #[cfg(test)]
 pub(crate) mod test_support;

@@ -1,8 +1,18 @@
 //! CUDA device object backends (`Checkpoint`, `Tensor`, `Device`, `Module`, `Graph`,
-//! `RequestStore`), update-comparison hooks, and runtime step buffer lending for [`TensorHost`].
+//! `RequestStore`), update-comparison hooks, and runtime-backed step operations for [`TensorHost`].
 //!
-//! Zero operator dispatch lives here: every operator call resolves through registered wasm
-//! `Kernel` implementations (`uniserve-builtins` or deployment modules).
+//! Contract between Wasm `Kernel` operators and native core step operations:
+//! - Operator resolution (`uniserve::call`) always resolves through registered WebAssembly `Kernel`
+//!   implementations (`uniserve-builtins` or the deployment module). Pure compute kernels compile
+//!   and launch device modules directly via `Device::compile_module` and `Module::launch`.
+//! - `Device::step_tensors` is the explicit host boundary for step-scoped native runtime resources
+//!   that live outside Wasm linear memory (paged KV cache pools, recurrent state pools, runner
+//!   sampling hooks, expert exchange transports and quantized expert stacks, indexed-attention
+//!   planes, ring buffers, and token history). Built-in Wasm `Kernel`s invoke it to run the
+//!   corresponding native `nn::functional` core step ops against those host pools.
+//! - Every tensor handle read or written through `Device::step_tensors`, `Tensor`, or `Module` is
+//!   verified through `uniserve_core::Handles::borrow` (enforcing handle existence, interface
+//!   identity, read/write access rights, and non-aliasing) before native execution runs.
 
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +20,8 @@ use nn::TokenBatch;
 use nn::functional as f;
 use registry::{
     Access, Argument, Fault, Handle, Handles, InterfaceBackend, ObjectEntry, Objects,
-    OperatorBackend, module_extra_borrows, ok_reply, reply, tensor_extra_borrows,
+    OperatorBackend, check_operator_arguments, decode_borrowed, module_extra_borrows, ok_reply,
+    reply, tensor_extra_borrows,
 };
 use service::lock;
 use tensor::{DType, Device, Shape, Tensor};
@@ -24,10 +35,11 @@ use super::files::{
     holds, host_tensor, read_bytes_of, read_select, read_shard, read_tensor,
 };
 use super::{
-    MATRICES, Overwritten, PlaneSnapshot, RING_KEYS, RING_POSITIONS, Slot, TensorHost, WINDOW,
-    activation, adopt_slot, code, contiguous_strides, derive_slot, dtype, expert_slots,
-    held_experts, is_cuda_device, lend_slot, opened_key, ordered_slots, record_field, ring_lanes,
-    selected_key, slot_ref, state_axes,
+    MATRICES, Overwritten, PlaneSnapshot, RING_KEYS, RING_POSITIONS, Slot, StepArgs, TensorHost,
+    WINDOW, activation, adopt_slot, check_step_tensors_borrows, code, contiguous_strides,
+    derive_slot, dtype, expert_slots, held_experts, is_cuda_device, lend_slot, opened_key,
+    ordered_slots, record_field, ring_lanes, selected_key, slot_ref, state_axes,
+    step_tensors_extra_borrows,
 };
 
 fn axis_of(code: u32) -> Result<Axis, String> {
@@ -745,6 +757,9 @@ impl TensorHost {
     ) -> Result<Vec<u32>, String> {
         let (tag, payload) = kind.split_once(':').unwrap_or((kind, ""));
         match tag {
+            // Still invoked by `packages/kernels/builtin-kernels` (`core.rs` lines 205, 253, 682;
+            // `functional.rs` line 670) for meta-device shape discovery (`embedding`,
+            // `vocab_unpad`) and host-override probing (`gemm`, `linear`).
             "embedding" | "vocab_unpad" | "gemm" | "linear" => Ok(Vec::new()),
             "sample" => {
                 let [logits, _sampling, tokens] = args else {
@@ -1605,24 +1620,24 @@ impl InterfaceBackend for CheckpointBackend {
         let mut host = lock(&self.0);
         match method {
             0 => {
-                let (name,): (String,) = uniserve::abi::decode(input)?;
-                reply(host.checkpoint_file(&name))
+                let (name,): (&str,) = decode_borrowed(input)?;
+                reply(host.checkpoint_file(name))
             }
             1 => {
-                let (name,): (String,) = uniserve::abi::decode(input)?;
-                reply(host.checkpoint_holds(&name))
+                let (name,): (&str,) = decode_borrowed(input)?;
+                reply(host.checkpoint_holds(name))
             }
             2 => {
-                let (name, axis, split): (String, u32, Split) = uniserve::abi::decode(input)?;
-                reply(host.checkpoint_tensor(handles, &name, axis, split))
+                let (name, axis, split): (&str, u32, Split) = decode_borrowed(input)?;
+                reply(host.checkpoint_tensor(handles, name, axis, split))
             }
             3 => {
                 let (parts,): (Vec<uniserve::base::Part>,) = uniserve::abi::decode(input)?;
                 reply(host.checkpoint_select(handles, &parts))
             }
             4 => {
-                let (component,): (String,) = uniserve::abi::decode(input)?;
-                reply(host.checkpoint_mesh(&component))
+                let (component,): (&str,) = decode_borrowed(input)?;
+                reply(host.checkpoint_mesh(component))
             }
             5 => ok_reply(&host.checkpoint_format()),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
@@ -1651,6 +1666,46 @@ impl InterfaceBackend for TensorBackend {
         input: &[u8],
     ) -> std::result::Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
         tensor_extra_borrows(handle, method, input)
+    }
+
+    fn dispatch(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<uniserve::Result<Vec<u8>>, Fault> {
+        match method {
+            5 => {
+                let (from,): (u32,) =
+                    decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                handles.borrow(
+                    Objects::TENSOR_INTERFACE,
+                    &[(handle, Access::Write), (from, Access::Read)],
+                )?;
+                let mut host = lock(&self.0);
+                Ok(reply(host.copy(handles, handle, from)))
+            }
+            7..=9 => {
+                let (axis, send): (u32, u32) =
+                    decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                handles.borrow(
+                    Objects::TENSOR_INTERFACE,
+                    &[(handle, Access::Write), (send, Access::Read)],
+                )?;
+                let mut host = lock(&self.0);
+                let outcome = match method {
+                    7 => reply(axis_of(axis).and_then(|axis| host.all_gather(handles, axis, send, handle))),
+                    8 => reply(axis_of(axis).and_then(|axis| host.all_to_all(handles, axis, send, handle))),
+                    _ => reply(
+                        axis_of(axis)
+                            .and_then(|axis| host.start_all_to_all(handles, axis, send, handle)),
+                    ),
+                };
+                Ok(outcome)
+            }
+            _ => Ok(self.call(handles, handle, method, input)),
+        }
     }
 
     fn call(
@@ -1711,8 +1766,8 @@ impl InterfaceBackend for TensorBackend {
                 reply(axis_of(axis).and_then(|axis| host.broadcast(handles, axis, handle, root)))
             }
             12 => {
-                let (layer, operator): (u64, String) = uniserve::abi::decode(input)?;
-                reply(host.context_field(handles, handle, layer, &operator))
+                let (layer, operator): (u64, &str) = decode_borrowed(input)?;
+                reply(host.context_field(handles, handle, layer, operator))
             }
             13 => reply(host.tensor_strides(handles, handle)),
             14 => reply(host.tensor_offset(handles, handle)),
@@ -1752,6 +1807,32 @@ impl InterfaceBackend for DeviceBackend {
             .unwrap_or(Access::Write)
     }
 
+    fn extra_borrows(
+        &self,
+        _handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
+        step_tensors_extra_borrows(method, input)
+    }
+
+    fn dispatch(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<uniserve::Result<Vec<u8>>, Fault> {
+        if method == 6 {
+            let (kind, args): (&str, StepArgs) =
+                decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+            check_step_tensors_borrows(handles, kind, &args)?;
+            let mut host = lock(&self.0);
+            return Ok(reply(host.step_tensors(handles, kind, &args)));
+        }
+        Ok(self.call(handles, handle, method, input))
+    }
+
     fn call(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -1766,25 +1847,24 @@ impl InterfaceBackend for DeviceBackend {
                 reply(host.tensor_temporary(handles, &shape, element))
             }
             2 => {
-                let (shape, element, bytes): (Vec<u64>, u32, Vec<u8>) =
-                    uniserve::abi::decode(input)?;
-                reply(host.tensor_host(handles, &shape, element, &bytes))
+                let (shape, element, bytes): (Vec<u64>, u32, &[u8]) = decode_borrowed(input)?;
+                reply(host.tensor_host(handles, &shape, element, bytes))
             }
             3 => {
-                let (source,): (Vec<u8>,) = uniserve::abi::decode(input)?;
-                reply(host.compile_module(handles, &source))
+                let (source,): (&[u8],) = decode_borrowed(input)?;
+                reply(host.compile_module(handles, source))
             }
             4 => {
-                let (block,): (String,) = uniserve::abi::decode(input)?;
-                ok_reply(&host.expert_order(&block))
+                let (block,): (&str,) = decode_borrowed(input)?;
+                ok_reply(&host.expert_order(block))
             }
             5 => {
                 let (axis, work): (u32, u32) = uniserve::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.wait(axis, work)))
             }
             6 => {
-                let (kind, args): (String, Vec<u64>) = uniserve::abi::decode(input)?;
-                reply(host.step_tensors(handles, &kind, &args))
+                let (kind, args): (&str, StepArgs) = decode_borrowed(input)?;
+                reply(host.step_tensors(handles, kind, &args))
             }
             7 => ok_reply(&"cuda"),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
@@ -1813,6 +1893,23 @@ impl InterfaceBackend for ModuleBackend {
         input: &[u8],
     ) -> std::result::Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
         module_extra_borrows(handle, method, input)
+    }
+
+    fn dispatch(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<uniserve::Result<Vec<u8>>, Fault> {
+        if method == 0 {
+            let (grid, arguments): ([u64; 3], Vec<Argument>) =
+                uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+            check_operator_arguments(handles, &arguments)?;
+            let mut host = lock(&self.0);
+            return Ok(reply(host.launch_module(handles, handle, grid, &arguments)));
+        }
+        Ok(self.call(handles, handle, method, input))
     }
 
     fn call(
@@ -1922,5 +2019,150 @@ impl OperatorBackend for TensorOperators {
         written: &[u32],
     ) -> Result<(), String> {
         lock(&self.0).compare_call(handles, key, arguments, written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::package::host::Files;
+
+    fn step_input(kind: &str, args: &[u64]) -> Vec<u8> {
+        uniserve::abi::encode(&(kind, args)).expect("encode step_tensors args")
+    }
+
+    #[test]
+    fn device_step_tensors_enforces_handles_borrow_for_readonly_aliasing_and_wrong_interface() {
+        let (mut objects, _, checkpoint) =
+            TensorHost::new(Files::at(PathBuf::from("/nonexistent"))).into_objects();
+        let ro = objects.adopt_payload(
+            Objects::TENSOR_INTERFACE,
+            Slot::Declared {
+                shape: vec![2, 4],
+                dtype: DType::BF16,
+            },
+            Access::Read,
+        );
+        let rw_a = objects.adopt_payload(
+            Objects::TENSOR_INTERFACE,
+            Slot::Declared {
+                shape: vec![2, 4],
+                dtype: DType::BF16,
+            },
+            Access::Write,
+        );
+        let rw_b = objects.adopt_payload(
+            Objects::TENSOR_INTERFACE,
+            Slot::Declared {
+                shape: vec![2, 4],
+                dtype: DType::BF16,
+            },
+            Access::Write,
+        );
+        let dev = <dyn DeviceObject as Interface>::NAME;
+
+        // 1. Writing into a read-only handle via `step_tensors` must fault with `ReadOnly`.
+        let ro_sample = objects
+            .dispatch_object(0, dev, 6, &step_input("sample", &[rw_a as u64, rw_b as u64, ro as u64]))
+            .expect_err("writing read-only tokens handle must fault");
+        assert!(matches!(ro_sample, Fault::ReadOnly(h) if h == ro), "{ro_sample:?}");
+
+        let ro_present = objects
+            .dispatch_object(
+                0,
+                dev,
+                6,
+                &step_input(
+                    "paged_attention",
+                    &[
+                        ro as u64,
+                        ro as u64,
+                        ro as u64,
+                        ro as u64,
+                        ro as u64, // present must be Write
+                        0,
+                        0,
+                        16,
+                        rw_a as u64,
+                    ],
+                ),
+            )
+            .expect_err("read-only present handle must fault");
+        assert!(matches!(ro_present, Fault::ReadOnly(h) if h == ro), "{ro_present:?}");
+
+        // 2. Read-write or write-write aliasing must fault with `Aliased`.
+        let rw_alias = objects
+            .dispatch_object(
+                0,
+                dev,
+                6,
+                &step_input("sample", &[rw_a as u64, ro as u64, rw_a as u64]),
+            )
+            .expect_err("aliasing logits and tokens must fault");
+        assert!(matches!(rw_alias, Fault::Aliased(h) if h == rw_a), "{rw_alias:?}");
+
+        let ww_alias = objects
+            .dispatch_object(
+                0,
+                dev,
+                6,
+                &step_input(
+                    "topk_softmax:layers.0",
+                    &[ro as u64, 2, 1, rw_a as u64, rw_a as u64],
+                ),
+            )
+            .expect_err("write-write aliasing ids and weights must fault");
+        assert!(matches!(ww_alias, Fault::Aliased(h) if h == rw_a), "{ww_alias:?}");
+
+        // 3. Wrong-interface and nonexistent handles must fault cleanly.
+        let wrong_iface = objects
+            .dispatch_object(
+                0,
+                dev,
+                6,
+                &step_input("embedding", &[checkpoint as u64]),
+            )
+            .expect_err("checkpoint handle passed as tensor must fault");
+        assert!(matches!(wrong_iface, Fault::WrongInterface { .. }), "{wrong_iface:?}");
+
+        let missing = objects
+            .dispatch_object(0, dev, 6, &step_input("embedding", &[999_999]))
+            .expect_err("missing handle must fault");
+        assert!(matches!(missing, Fault::NoHandle(999_999)), "{missing:?}");
+
+        // 4. Optional `bias == 0` in `linear` is allowed while valid tensor handles pass.
+        let linear_ok = objects
+            .dispatch_object(
+                0,
+                dev,
+                6,
+                &step_input("linear", &[ro as u64, ro as u64, 0, rw_a as u64]),
+            )
+            .expect("linear with no bias passes borrow check")
+            .expect("linear returns empty handled vec");
+        assert_eq!(linear_ok.first().copied(), Some(0));
+        let handled: Vec<u32> = uniserve::abi::decode(&linear_ok[1..]).unwrap();
+        assert!(handled.is_empty());
+
+        // 5. `step_tensors_extra_borrows` matches the same contract for direct trait callers.
+        let extra = step_tensors_extra_borrows(
+            6,
+            &step_input("moe_unpermute", &[ro as u64, ro as u64, ro as u64, rw_b as u64]),
+        )
+        .expect("extra borrows");
+        assert_eq!(
+            extra,
+            vec![(
+                Objects::TENSOR_INTERFACE,
+                vec![
+                    (ro, Access::Read),
+                    (ro, Access::Read),
+                    (ro, Access::Read),
+                    (rw_b, Access::Write),
+                ]
+            )]
+        );
     }
 }

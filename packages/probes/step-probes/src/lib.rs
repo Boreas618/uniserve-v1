@@ -1,4 +1,4 @@
-//! The base's step probes (`specs/design.md` §9): built in and always attached, to interface
+//! The base's step probes: built in and always attached, to interface
 //! functions alone, which the base observes by reading its clock, so nothing is rewritten and no
 //! graph changes.
 //!

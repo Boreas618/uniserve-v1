@@ -698,7 +698,7 @@ impl Planes {
     ///   is mapped `Protection::ReadWrite` before a batch resets or writes them.
     /// - `private == false` marks those units shared; whenever every unit in a mapped VMM segment
     ///   is shared, that segment is flipped in place to `Protection::ReadOnly` via `cuMemSetAccess`
-    ///   so any rogue device write faults without modifying shared bytes (`specs/core.md` §3.3, V1).
+    ///   so any rogue device write faults without modifying shared bytes.
     pub(crate) fn set_units_private(&mut self, runs: &[(u32, u32)], private: bool) -> Result<()> {
         if runs.is_empty() {
             return Ok(());

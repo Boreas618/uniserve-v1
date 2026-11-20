@@ -1,6 +1,6 @@
 //! Meta device backend (`device = "meta"` / [`ShapeHost`]): runs model `open`, `state`, `next`,
 //! `forward`, and `draft` over strided/offset [`MetaTensor`] views using `uniserve-builtins`
-//! wasm kernels directly with zero hardcoded operator switches (`specs/core.md` §5.4).
+//! wasm kernels directly with zero hardcoded operator switches.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -10,8 +10,9 @@ use nn::functional::StateAxes;
 use nn::quantization::{Declaration, Representation, Scheme};
 use ops::moe::grouped::packed_width;
 use registry::{
-    Access, Fault, Handle, Handles, InterfaceBackend, ObjectEntry, Objects, module_extra_borrows,
-    ok_reply, reply, tensor_extra_borrows,
+    Access, Argument, Fault, Handle, Handles, InterfaceBackend, ObjectEntry, Objects,
+    check_operator_arguments, decode_borrowed, module_extra_borrows, ok_reply, reply,
+    tensor_extra_borrows,
 };
 use service::lock;
 use tensor::DType;
@@ -25,9 +26,9 @@ use crate::memory::context::StateField;
 
 use super::files::{Files, concatenated, extents, holds, shard};
 use super::{
-    ExchangedLayer, Keys, MATRICES, RING_KEYS, RING_POSITIONS, Record, WINDOW, code,
-    contiguous_strides, dtype, held_experts, opened_key, record_field, ring_lanes, selected_key,
-    stack_key, state_axes,
+    ExchangedLayer, Keys, MATRICES, RING_KEYS, RING_POSITIONS, Record, StepArgs, WINDOW,
+    check_step_tensors_borrows, code, contiguous_strides, dtype, held_experts, opened_key,
+    record_field, ring_lanes, selected_key, stack_key, state_axes, step_tensors_extra_borrows,
 };
 
 /// A strided, offset tensor view on the `"meta"` device: holds zero device storage while
@@ -301,8 +302,6 @@ pub(crate) struct ShapeHost {
     contexts: Vec<(u32, String)>,
     record: Option<Record>,
     representation: Option<Representation>,
-    /// Whether the `Model::next` call in progress read any request field other than `pending`.
-    pub(crate) accessed_other: bool,
 }
 
 impl ShapeHost {
@@ -332,7 +331,6 @@ impl ShapeHost {
             contexts: Vec::new(),
             record: None,
             representation: None,
-            accessed_other: false,
         }
     }
 
@@ -393,22 +391,18 @@ impl ShapeHost {
         generated: u32,
         uncomputed: u32,
         extra: HashMap<String, String>,
-    ) -> uniserve::request::Request {
-        self.accessed_other = false;
+    ) {
         self.record = Some(Record {
             extra,
             generated: u64::from(generated),
             pending: u64::from(uncomputed),
             prompt: u64::from(prompt),
         });
-        uniserve::request::Request::new(uniserve::request::RequestId(0), None)
     }
 
-    pub(crate) fn end_next(&mut self, handles: &mut Handles<ObjectEntry>) -> bool {
-        let accessed_other = self.accessed_other;
+    pub(crate) fn end_next(&mut self, handles: &mut Handles<ObjectEntry>) {
         self.record = None;
         self.end_call(handles);
-        accessed_other
     }
 
     pub(crate) fn prepare_pass(
@@ -1067,24 +1061,24 @@ impl InterfaceBackend for ShapeCheckpointBackend {
         let mut host = lock(&self.0);
         match method {
             0 => {
-                let (name,): (String,) = uniserve::abi::decode(input)?;
-                reply(host.checkpoint_file(&name))
+                let (name,): (&str,) = decode_borrowed(input)?;
+                reply(host.checkpoint_file(name))
             }
             1 => {
-                let (name,): (String,) = uniserve::abi::decode(input)?;
-                reply(host.checkpoint_holds(&name))
+                let (name,): (&str,) = decode_borrowed(input)?;
+                reply(host.checkpoint_holds(name))
             }
             2 => {
-                let (name, axis, split): (String, u32, Split) = uniserve::abi::decode(input)?;
-                reply(host.checkpoint_tensor(handles, &name, axis, split))
+                let (name, axis, split): (&str, u32, Split) = decode_borrowed(input)?;
+                reply(host.checkpoint_tensor(handles, name, axis, split))
             }
             3 => {
                 let (parts,): (Vec<uniserve::base::Part>,) = uniserve::abi::decode(input)?;
                 reply(host.checkpoint_select(handles, &parts))
             }
             4 => {
-                let (component,): (String,) = uniserve::abi::decode(input)?;
-                reply(host.checkpoint_mesh(&component))
+                let (component,): (&str,) = decode_borrowed(input)?;
+                reply(host.checkpoint_mesh(component))
             }
             5 => ok_reply(&host.load_format),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
@@ -1113,6 +1107,46 @@ impl InterfaceBackend for ShapeTensorBackend {
         input: &[u8],
     ) -> std::result::Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
         tensor_extra_borrows(handle, method, input)
+    }
+
+    fn dispatch(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<uniserve::Result<Vec<u8>>, Fault> {
+        match method {
+            5 => {
+                let (from,): (u32,) =
+                    decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                handles.borrow(
+                    Objects::TENSOR_INTERFACE,
+                    &[(handle, Access::Write), (from, Access::Read)],
+                )?;
+                let mut host = lock(&self.0);
+                Ok(reply(host.copy(handles, handle, from)))
+            }
+            7..=9 => {
+                let (_axis, send): (u32, u32) =
+                    decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                handles.borrow(
+                    Objects::TENSOR_INTERFACE,
+                    &[(handle, Access::Write), (send, Access::Read)],
+                )?;
+                let outcome = match method {
+                    9 => reply(
+                        meta_ref(handles, send)
+                            .and_then(|_| meta_ref(handles, handle).map(|_| 0u32)),
+                    ),
+                    _ => reply(
+                        meta_ref(handles, send).and_then(|_| meta_ref(handles, handle).map(drop)),
+                    ),
+                };
+                Ok(outcome)
+            }
+            _ => Ok(self.call(handles, handle, method, input)),
+        }
     }
 
     fn call(
@@ -1209,6 +1243,32 @@ impl InterfaceBackend for ShapeDeviceBackend {
             .unwrap_or(Access::Write)
     }
 
+    fn extra_borrows(
+        &self,
+        _handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
+        step_tensors_extra_borrows(method, input)
+    }
+
+    fn dispatch(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<uniserve::Result<Vec<u8>>, Fault> {
+        if method == 6 {
+            let (kind, args): (&str, StepArgs) =
+                decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+            check_step_tensors_borrows(handles, kind, &args)?;
+            let mut host = lock(&self.0);
+            return Ok(reply(host.step_tensors(handles, kind, &args)));
+        }
+        Ok(self.call(handles, handle, method, input))
+    }
+
     fn call(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -1256,13 +1316,13 @@ impl InterfaceBackend for ShapeDeviceBackend {
                 ok_reply(&handle)
             }
             4 => {
-                let (block,): (String,) = uniserve::abi::decode(input)?;
-                ok_reply(&host.expert_order(&block))
+                let (block,): (&str,) = decode_borrowed(input)?;
+                ok_reply(&host.expert_order(block))
             }
             5 => ok_reply(&()),
             6 => {
-                let (kind, args): (String, Vec<u64>) = uniserve::abi::decode(input)?;
-                reply(host.step_tensors(handles, &kind, &args))
+                let (kind, args): (&str, StepArgs) = decode_borrowed(input)?;
+                reply(host.step_tensors(handles, kind, &args))
             }
             7 => ok_reply(&"meta"),
             other => Err(uniserve::interface::unknown(self.interface(), other)),
@@ -1291,6 +1351,22 @@ impl InterfaceBackend for ShapeModuleBackend {
         input: &[u8],
     ) -> std::result::Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
         module_extra_borrows(handle, method, input)
+    }
+
+    fn dispatch(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<uniserve::Result<Vec<u8>>, Fault> {
+        if method == 0 {
+            let (_grid, arguments): ([u64; 3], Vec<Argument>) =
+                uniserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+            check_operator_arguments(handles, &arguments)?;
+            return Ok(ok_reply(&()));
+        }
+        Ok(self.call(handles, handle, method, input))
     }
 
     fn call(
@@ -1339,12 +1415,7 @@ struct ShapeRequestStore(Arc<Mutex<ShapeHost>>);
 
 impl RequestStoreObject for ShapeRequestStore {
     fn field(&self, request: u64, field: u32) -> u64 {
-        let mut host = lock(&self.0);
-        // Field 4 is `RequestField::Pending`; reading any other field invalidates the
-        // pending-only cache in `crate::package::Next`.
-        if field != 4 {
-            host.accessed_other = true;
-        }
+        let host = lock(&self.0);
         let record = host.record.as_ref().filter(|_| request == 0);
         record_field(record, field)
     }
@@ -1354,8 +1425,7 @@ impl RequestStoreObject for ShapeRequestStore {
     }
 
     fn extra(&self, request: u64, name: &str) -> Option<String> {
-        let mut host = lock(&self.0);
-        host.accessed_other = true;
+        let host = lock(&self.0);
         host.record
             .as_ref()
             .filter(|_| request == 0)?

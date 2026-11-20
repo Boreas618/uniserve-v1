@@ -75,13 +75,100 @@ use std::fmt;
 
 use ops::fp4::BLOCK_ELEMENTS;
 use ops::fp8::E4M3_MAX;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use proto::config::Quantization;
 
 use super::checkpoint::Checkpoint;
-use crate::config::Fields;
 use crate::error::{Error, Result};
+
+/// One JSON object of a checkpoint configuration, and the document it was read from.
+#[derive(Clone, Debug)]
+struct Fields<'a> {
+    owner: String,
+    values: &'a Map<String, Value>,
+}
+
+impl<'a> Fields<'a> {
+    fn of(owner: impl Into<String>, value: &'a Value) -> Result<Self> {
+        let owner = owner.into();
+        match value.as_object() {
+            Some(values) => Ok(Self { owner, values }),
+            None => Err(Error::config(owner, "", "must be a JSON object")),
+        }
+    }
+
+    fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        self.values.keys().map(String::as_str)
+    }
+
+    fn get(&self, key: &str) -> Option<&'a Value> {
+        self.values.get(key).filter(|value| !value.is_null())
+    }
+
+    fn refuse(&self, key: &str, problem: impl Into<String>) -> Error {
+        Error::config(self.owner.clone(), key, problem)
+    }
+
+    fn member(&self, key: &str) -> Result<&'a Value> {
+        self.get(key).ok_or_else(|| self.refuse(key, "is missing"))
+    }
+
+    fn object(&self, key: &str) -> Result<Fields<'a>> {
+        Fields::of(format!("{}.{key}", self.owner), self.member(key)?)
+    }
+
+    fn count(&self, key: &str) -> Result<u32> {
+        let value = self.index(key)?;
+        if value == 0 {
+            return Err(self.refuse(key, "must be a positive integer, got 0"));
+        }
+        Ok(value)
+    }
+
+    fn index(&self, key: &str) -> Result<u32> {
+        self.member(key)?
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| self.refuse(key, "must be a non-negative integer"))
+    }
+
+    fn optional_index(&self, key: &str) -> Result<Option<u32>> {
+        if self.get(key).is_some() {
+            self.index(key).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn positive(&self, key: &str) -> Result<f64> {
+        let value = self
+            .member(key)?
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| self.refuse(key, "must be a finite number"))?;
+        if value <= 0.0 {
+            return Err(self.refuse(key, format!("must be finite and positive, got {value}")));
+        }
+        Ok(value)
+    }
+
+    fn text(&self, key: &str) -> Result<&'a str> {
+        self.member(key)?
+            .as_str()
+            .ok_or_else(|| self.refuse(key, "must be a string"))
+    }
+
+    fn flag(&self, key: &str) -> Result<bool> {
+        self.member(key)?
+            .as_bool()
+            .ok_or_else(|| self.refuse(key, "must be a boolean"))
+    }
+}
 
 /// The suffix one export spells each field of a calibrated NVFP4 projection with.
 ///
@@ -1188,5 +1275,39 @@ mod tests {
         }
 
         assert!(Declaration::converted(vec![("proj".to_owned(), Scheme::Nvfp4)]).is_err());
+    }
+
+    #[test]
+    fn json_fields_rejects_missing_or_wrong_typed_entries() {
+        let value: Value =
+            serde_json::from_str(r#"{"depth": 0, "width": "wide", "nested": {"heads": 4}}"#)
+                .unwrap();
+        let fields = Fields::of("vae/config.json", &value).unwrap();
+        assert_eq!(
+            fields.count("depth").unwrap_err().to_string(),
+            "vae/config.json.depth must be a positive integer, got 0"
+        );
+        assert_eq!(
+            fields.count("width").unwrap_err().to_string(),
+            "vae/config.json.width must be a non-negative integer"
+        );
+        assert_eq!(
+            fields.count("missing").unwrap_err().to_string(),
+            "vae/config.json.missing is missing"
+        );
+        let nested = fields.object("nested").unwrap();
+        assert_eq!(nested.count("heads").unwrap(), 4);
+        assert_eq!(
+            nested.flag("heads").unwrap_err().to_string(),
+            "vae/config.json.nested.heads must be a boolean"
+        );
+
+        let optional: Value =
+            serde_json::from_str(r#"{"group": null, "size": 16, "bad": "one"}"#).unwrap();
+        let fields = Fields::of("config.json", &optional).unwrap();
+        assert_eq!(fields.optional_index("group").unwrap(), None);
+        assert_eq!(fields.optional_index("missing").unwrap(), None);
+        assert_eq!(fields.optional_index("size").unwrap(), Some(16));
+        assert!(fields.optional_index("bad").is_err());
     }
 }

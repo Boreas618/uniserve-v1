@@ -1,21 +1,29 @@
 //! Typed subprocess IPC protocol for running FFmpeg codecs, probing, condition reading, and MP4
-//! muxing inside a long-lived `uniserve-media` child process (`specs/core.md` §2.3, §8 C6).
+//! muxing inside a long-lived `uniserve-media` child process.
 //!
 //! Control envelopes ([`Request`] and [`Response`]) travel as MessagePack frames over a dedicated
 //! Unix `socketpair` ([`service::Connection`]). Bulk media payloads (images, containers, RGB24
 //! video frames, PCM audio, encoded units, and finalized MP4 artifacts) cross zero-copy as sealed
 //! anonymous memory files (`memfd`, [`proto::MappedMedia`]) attached via `SCM_RIGHTS`.
 //!
-//! The child process is supervised by a lifeline pipe (`--lifeline`) and an exit-reason memory
-//! file (`service::exit_reason`), matching the workspace's supervision model.
+//! The child process is supervised by a Linux `pidfd`, a lifeline pipe (`--lifeline`), and an
+//! exit-reason memory file (`service::exit_reason`), matching the workspace's supervision model.
+//! [`SupervisedClient`] lazily spawns `uniserve-media` on first FFmpeg call and automatically
+//! respawns it if the child exits unexpectedly.
 
+#[cfg(feature = "ffmpeg")]
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
+#[cfg(not(feature = "ffmpeg"))]
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use proto::MappedMedia;
@@ -23,9 +31,17 @@ use proto::media::ArtifactMedia as _;
 use serde::{Deserialize, Serialize};
 use service::{Connection, Message};
 
-use crate::codec::{self, Rgb24Frames};
+#[cfg(feature = "ffmpeg")]
+use crate::codec;
+use crate::codec::Rgb24Frames;
+#[cfg(feature = "ffmpeg")]
+use crate::mux::Container;
+#[cfg(feature = "ffmpeg")]
 use crate::probe;
-use crate::read::{self, ImageTransform, VideoClip};
+#[cfg(feature = "ffmpeg")]
+use crate::read;
+use crate::read::{AudioTransform, ImageTransform, VideoClip};
+#[cfg(feature = "ffmpeg")]
 use crate::runner::MediaRunner;
 use crate::{Error, Result};
 
@@ -146,10 +162,36 @@ pub enum Request {
     CloseMux {
         request: u64,
     },
+    OpenContainer {
+        id: u64,
+        first_unit_bytes: u64,
+        frame_rate: u32,
+        audio_rate: u32,
+    },
+    AppendContainer {
+        id: u64,
+        unit_bytes: u64,
+        offset: i64,
+    },
+    FinishContainer {
+        id: u64,
+        audio_bytes: u64,
+    },
+    CloseContainer {
+        id: u64,
+    },
     ReadImage {
         bytes: u64,
         resized: (u32, u32),
         window: (u32, u32, u32, u32),
+    },
+    ReadAudio {
+        bytes: u64,
+        native_rate: u32,
+        start: usize,
+        source_samples: usize,
+        samples: usize,
+        rate: u32,
     },
     ReadVideo {
         bytes: u64,
@@ -168,6 +210,7 @@ pub enum Request {
 pub enum Response {
     Pong,
     Ok,
+    Offset { next: i64 },
     ImageFacts(ImageFactsInfo),
     Container(ContainerInfo),
     AudioTrack(AudioTrackInfo),
@@ -244,6 +287,7 @@ fn ensure_no_descriptors(descriptors: &[OwnedFd]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "ffmpeg")]
 fn error_response(error: Error) -> Response {
     let (kind, message) = match error {
         Error::Invalid(message) => (ErrorKind::Invalid, message),
@@ -263,11 +307,14 @@ fn response_error(kind: ErrorKind, message: String) -> Error {
 }
 
 /// Stateful dispatcher executing [`Request`]s inside the long-lived `uniserve-media` process.
+#[cfg(feature = "ffmpeg")]
 #[derive(Default)]
 pub struct Service {
     runner: MediaRunner,
+    containers: Mutex<BTreeMap<u64, Container>>,
 }
 
+#[cfg(feature = "ffmpeg")]
 impl Service {
     /// Creates a new media subprocess service with no open mux sessions.
     pub fn new() -> Self {
@@ -496,6 +543,62 @@ impl Service {
                 self.runner.close_mux(request);
                 Ok((Response::Ok, Vec::new()))
             }
+            Request::OpenContainer {
+                id,
+                first_unit_bytes,
+                frame_rate,
+                audio_rate,
+            } => {
+                let mapped = map_optional_payload(first_unit_bytes, descriptors)?;
+                let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
+                let container = Container::open(slice, frame_rate, audio_rate)?;
+                let mut containers = self
+                    .containers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if containers.contains_key(&id) {
+                    return Err(Error::invalid(format!("container {id} is already open")));
+                }
+                containers.insert(id, container);
+                Ok((Response::Ok, Vec::new()))
+            }
+            Request::AppendContainer {
+                id,
+                unit_bytes,
+                offset,
+            } => {
+                let mapped = map_optional_payload(unit_bytes, descriptors)?;
+                let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
+                let mut containers = self
+                    .containers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let container = containers
+                    .get_mut(&id)
+                    .ok_or_else(|| Error::invalid(format!("container {id} is not open")))?;
+                let next = container.append(slice, offset)?;
+                Ok((Response::Offset { next }, Vec::new()))
+            }
+            Request::FinishContainer { id, audio_bytes } => {
+                let mapped = map_optional_payload(audio_bytes, descriptors)?;
+                let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
+                let container = self
+                    .containers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&id)
+                    .ok_or_else(|| Error::invalid(format!("container {id} is not open")))?;
+                let mp4 = container.finish(slice)?;
+                media_reply(&mp4)
+            }
+            Request::CloseContainer { id } => {
+                ensure_no_descriptors(&descriptors)?;
+                self.containers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&id);
+                Ok((Response::Ok, Vec::new()))
+            }
             Request::ReadImage {
                 bytes,
                 resized,
@@ -511,6 +614,34 @@ impl Service {
                 let mut rgb = vec![0_u8; out_bytes];
                 read::read_image(slice, &transform, &mut rgb)?;
                 media_reply(&rgb)
+            }
+            Request::ReadAudio {
+                bytes,
+                native_rate,
+                start,
+                source_samples,
+                samples,
+                rate,
+            } => {
+                let mapped = map_optional_payload(bytes, descriptors)?;
+                let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
+                let transform = AudioTransform {
+                    native_rate,
+                    start,
+                    source_samples,
+                    samples,
+                    rate,
+                };
+                let out_samples = samples
+                    .checked_mul(2)
+                    .ok_or_else(|| Error::invalid("audio output extent overflows usize"))?;
+                let mut pcm = vec![0.0_f32; out_samples];
+                read::read_audio(slice, &transform, &mut pcm)?;
+                let mut raw = Vec::with_capacity(pcm.len() * size_of::<f32>());
+                for sample in pcm {
+                    raw.extend_from_slice(&sample.to_le_bytes());
+                }
+                media_reply(&raw)
             }
             Request::ReadVideo {
                 bytes,
@@ -548,6 +679,7 @@ impl Service {
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 fn media_reply(bytes: &[u8]) -> Result<(Response, Vec<OwnedFd>)> {
     if bytes.is_empty() {
         return Ok((Response::Media { bytes: 0 }, Vec::new()));
@@ -561,6 +693,7 @@ fn media_reply(bytes: &[u8]) -> Result<(Response, Vec<OwnedFd>)> {
     ))
 }
 
+#[cfg(feature = "ffmpeg")]
 fn recv_request(
     connection: &mut Connection,
     stop: Option<BorrowedFd<'_>>,
@@ -647,23 +780,56 @@ impl Lifeline {
     }
 }
 
+/// Opens a Linux `pidfd` referring to `pid` (close-on-exec by kernel default).
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
+    let pid = libc::pid_t::try_from(pid).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("process id {pid} exceeds pid_t"),
+        )
+    })?;
+    // SAFETY: `SYS_pidfd_open` accepts a PID and flags (0) and returns a new close-on-exec fd.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `SYS_pidfd_open` returned a newly allocated descriptor owned exclusively here.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// Returns whether a Linux `pidfd` reports `POLLIN` (the referenced process has terminated).
+#[cfg(target_os = "linux")]
+fn pidfd_exited(pidfd: BorrowedFd<'_>) -> bool {
+    let mut pollfd = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll` inspects one valid stack `pollfd` with zero timeout (non-blocking).
+    let ready = unsafe { libc::poll(&mut pollfd, 1, 0) };
+    ready > 0 && (pollfd.revents & libc::POLLIN) != 0
+}
+
 /// Reusable handle to a long-lived, supervised `uniserve-media` child process speaking typed
 /// MessagePack frames over a Unix socketpair with `SCM_RIGHTS` sealed `memfd` payloads.
 pub struct Client {
     child: Child,
+    #[cfg(target_os = "linux")]
+    pidfd: OwnedFd,
     connection: Connection,
     lifeline: Option<OwnedFd>,
     reason: OwnedFd,
 }
 
 impl Client {
-    /// Spawns `executable` (`uniserve-media`) with a Unix socketpair, lifeline pipe, and
-    /// `service::exit_reason` memory file.
+    /// Spawns `executable` (`uniserve-media`) with a Unix socketpair, Linux `pidfd`, lifeline
+    /// pipe, and `service::exit_reason` memory file.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Codec`] if the socketpair, lifeline, exit-reason file, or child process
-    /// cannot be created.
+    /// Returns [`Error::Codec`] if the socketpair, lifeline, exit-reason file, `pidfd`, or child
+    /// process cannot be created.
     pub fn spawn(executable: &Path) -> Result<Self> {
         let (ours, theirs) = UnixStream::pair()
             .map_err(|error| Error::Codec(format!("creating media socketpair: {error}")))?;
@@ -700,16 +866,28 @@ impl Client {
             });
         }
 
-        let child = command
+        let mut child = command
             .spawn()
             .map_err(|error| Error::Codec(format!("spawning {}: {error}", executable.display())))?;
         drop(theirs);
         drop(lifeline.read);
 
+        #[cfg(target_os = "linux")]
+        let pidfd = match open_pidfd(child.id()) {
+            Ok(fd) => fd,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Codec(format!("opening media pidfd: {error}")));
+            }
+        };
+
         let connection = Connection::new(ours)
             .map_err(|error| Error::Codec(format!("wrapping media connection: {error}")))?;
         Ok(Self {
             child,
+            #[cfg(target_os = "linux")]
+            pidfd,
             connection,
             lifeline: Some(lifeline.write),
             reason,
@@ -723,16 +901,7 @@ impl Client {
     ///
     /// As [`Client::spawn`].
     pub fn spawn_sibling() -> Result<Self> {
-        let executable = std::env::var_os("UNISERVE_MEDIA_BIN")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|exe| exe.parent().map(|dir| dir.join("uniserve-media")))
-                    .filter(|path| path.is_file())
-            })
-            .unwrap_or_else(|| PathBuf::from("uniserve-media"));
+        let executable = discover_executable();
         Self::spawn(&executable)
     }
 
@@ -741,8 +910,19 @@ impl Client {
         self.child.id()
     }
 
+    /// Borrowed Linux `pidfd` for race-free process supervision.
+    #[cfg(target_os = "linux")]
+    pub fn pidfd(&self) -> BorrowedFd<'_> {
+        self.pidfd.as_fd()
+    }
+
     /// Returns whether the child process is still running.
     pub fn is_alive(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if pidfd_exited(self.pidfd.as_fd()) {
+            let _ = self.child.try_wait();
+            return false;
+        }
         matches!(self.child.try_wait(), Ok(None))
     }
 
@@ -763,6 +943,17 @@ impl Client {
         request: &Request,
         descriptors: &[BorrowedFd<'_>],
     ) -> Result<(Response, Vec<OwnedFd>)> {
+        self.call_transport(request, descriptors)
+    }
+
+    /// Low-level transport call that returns `Err` strictly on socket/channel failure (never on
+    /// domain-level [`Response::Error`]), allowing [`SupervisedClient`] to distinguish a crashed
+    /// subprocess from a valid FFmpeg or input rejection.
+    fn call_transport(
+        &mut self,
+        request: &Request,
+        descriptors: &[BorrowedFd<'_>],
+    ) -> std::result::Result<(Response, Vec<OwnedFd>), Error> {
         let send_result = if descriptors.is_empty() {
             self.connection.deliver(request)
         } else {
@@ -780,14 +971,7 @@ impl Client {
 
     /// Health-check ping verifying the child process is responsive.
     pub fn ping(&mut self) -> Result<()> {
-        match self.call(&Request::Ping, &[])? {
-            (Response::Pong, fds) => {
-                ensure_no_descriptors(&fds)?;
-                Ok(())
-            }
-            (Response::Error { kind, message }, _) => Err(response_error(kind, message)),
-            (other, _) => Err(Error::Codec(format!("unexpected ping reply: {other:?}"))),
-        }
+        expect_pong(self.call(&Request::Ping, &[])?)
     }
 
     /// Verifies that the child's FFmpeg runtime provides the serving encoders.
@@ -813,16 +997,7 @@ impl Client {
     }
 
     fn probe_image_raw(&mut self, bytes: u64, fds: &[BorrowedFd<'_>]) -> Result<ImageFactsInfo> {
-        match self.call(&Request::ProbeImage { bytes }, fds)? {
-            (Response::ImageFacts(facts), out_fds) => {
-                ensure_no_descriptors(&out_fds)?;
-                Ok(facts)
-            }
-            (Response::Error { kind, message }, _) => Err(response_error(kind, message)),
-            (other, _) => Err(Error::Codec(format!(
-                "unexpected probe_image reply: {other:?}"
-            ))),
-        }
+        expect_image_facts(self.call(&Request::ProbeImage { bytes }, fds)?)
     }
 
     /// Probes a container's demuxer and streams via `memfd`.
@@ -860,23 +1035,14 @@ impl Client {
         timeout: Duration,
     ) -> Result<ContainerInfo> {
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-        match self.call(
+        expect_container(self.call(
             &Request::ProbeContainer {
                 bytes,
                 formats: formats.iter().map(|&format| format.to_owned()).collect(),
                 timeout_ms,
             },
             fds,
-        )? {
-            (Response::Container(container), out_fds) => {
-                ensure_no_descriptors(&out_fds)?;
-                Ok(container)
-            }
-            (Response::Error { kind, message }, _) => Err(response_error(kind, message)),
-            (other, _) => Err(Error::Codec(format!(
-                "unexpected probe_container reply: {other:?}"
-            ))),
-        }
+        )?)
     }
 
     /// Probes the decoded extent of an audio container via `memfd`.
@@ -897,16 +1063,7 @@ impl Client {
     }
 
     fn decoded_track_raw(&mut self, bytes: u64, fds: &[BorrowedFd<'_>]) -> Result<AudioTrackInfo> {
-        match self.call(&Request::DecodedTrack { bytes }, fds)? {
-            (Response::AudioTrack(track), out_fds) => {
-                ensure_no_descriptors(&out_fds)?;
-                Ok(track)
-            }
-            (Response::Error { kind, message }, _) => Err(response_error(kind, message)),
-            (other, _) => Err(Error::Codec(format!(
-                "unexpected decoded_track reply: {other:?}"
-            ))),
-        }
+        expect_audio_track(self.call(&Request::DecodedTrack { bytes }, fds)?)
     }
 
     /// Encodes one RGB24 video unit via `memfd`, returning the encoded H.264 MP4 unit as a sealed
@@ -938,10 +1095,7 @@ impl Client {
         samples: usize,
         rate: u32,
     ) -> Result<MappedMedia> {
-        let mut raw = Vec::with_capacity(pcm.len() * 2);
-        for &sample in pcm {
-            raw.extend_from_slice(&sample.to_le_bytes());
-        }
+        let raw = pcm_to_le_bytes(pcm);
         let fd = (!raw.is_empty()).then(|| seal_to_memfd(&raw)).transpose()?;
         let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
         let request = Request::EncodeAudioTrack {
@@ -977,18 +1131,7 @@ impl Client {
 
     /// Appends already-mapped [`MappedMedia`] units to `request`'s mux session with zero copying.
     pub fn append_units(&mut self, request: u64, units: &[&MappedMedia]) -> Result<()> {
-        let mut unit_bytes = Vec::with_capacity(units.len());
-        let mut fds = Vec::with_capacity(units.len());
-        for unit in units {
-            let len = unit.bytes().len() as u64;
-            unit_bytes.push(len);
-            if len > 0 {
-                let fd = unit
-                    .descriptor()
-                    .ok_or_else(|| Error::invalid("mapped unit missing descriptor"))?;
-                fds.push(fd);
-            }
-        }
+        let (unit_bytes, fds) = collect_mapped_units(units)?;
         expect_ok(self.call(
             &Request::AppendUnits {
                 request,
@@ -1000,14 +1143,7 @@ impl Client {
 
     /// Appends raw unit byte slices by sealing each non-empty unit into a `memfd`.
     pub fn append_unit_bytes(&mut self, request: u64, units: &[&[u8]]) -> Result<()> {
-        let mut unit_bytes = Vec::with_capacity(units.len());
-        let mut owned = Vec::with_capacity(units.len());
-        for unit in units {
-            unit_bytes.push(unit.len() as u64);
-            if !unit.is_empty() {
-                owned.push(seal_to_memfd(unit)?);
-            }
-        }
+        let (unit_bytes, owned) = seal_unit_slices(units)?;
         let borrowed: Vec<BorrowedFd<'_>> = owned.iter().map(OwnedFd::as_fd).collect();
         expect_ok(self.call(
             &Request::AppendUnits {
@@ -1058,6 +1194,65 @@ impl Client {
         expect_ok(self.call(&Request::CloseMux { request }, &[])?)
     }
 
+    /// Opens a standalone low-level MP4 [`crate::mux::Container`] session inside the child.
+    pub fn open_container(
+        &mut self,
+        id: u64,
+        first_unit: &[u8],
+        frame_rate: u32,
+        audio_rate: u32,
+    ) -> Result<()> {
+        let fd = (!first_unit.is_empty())
+            .then(|| seal_to_memfd(first_unit))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        expect_ok(self.call(
+            &Request::OpenContainer {
+                id,
+                first_unit_bytes: first_unit.len() as u64,
+                frame_rate,
+                audio_rate,
+            },
+            &borrowed,
+        )?)
+    }
+
+    /// Appends one encoded unit to standalone container `id` at `offset`, returning the next offset.
+    pub fn append_container(&mut self, id: u64, unit: &[u8], offset: i64) -> Result<i64> {
+        let fd = (!unit.is_empty())
+            .then(|| seal_to_memfd(unit))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        expect_offset(self.call(
+            &Request::AppendContainer {
+                id,
+                unit_bytes: unit.len() as u64,
+                offset,
+            },
+            &borrowed,
+        )?)
+    }
+
+    /// Finalizes standalone container `id` with `audio`, returning the completed MP4 in a `memfd`.
+    pub fn finish_container(&mut self, id: u64, audio: &[u8]) -> Result<MappedMedia> {
+        let fd = (!audio.is_empty())
+            .then(|| seal_to_memfd(audio))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        expect_media(self.call(
+            &Request::FinishContainer {
+                id,
+                audio_bytes: audio.len() as u64,
+            },
+            &borrowed,
+        )?)
+    }
+
+    /// Discards standalone container `id` without finalizing.
+    pub fn close_container(&mut self, id: u64) -> Result<()> {
+        expect_ok(self.call(&Request::CloseContainer { id }, &[])?)
+    }
+
     /// Decodes, resizes, and crops a condition image via `memfd`, returning RGB24 pixels in a
     /// sealed [`MappedMedia`].
     pub fn read_image(&mut self, data: &[u8], transform: ImageTransform) -> Result<MappedMedia> {
@@ -1070,6 +1265,26 @@ impl Client {
                 bytes: data.len() as u64,
                 resized: transform.resized,
                 window: transform.window,
+            },
+            &borrowed,
+        )?)
+    }
+
+    /// Decodes, trims, and resamples a condition audio track via `memfd`, returning little-endian
+    /// interleaved stereo `f32` samples in a sealed [`MappedMedia`].
+    pub fn read_audio(&mut self, data: &[u8], transform: AudioTransform) -> Result<MappedMedia> {
+        let fd = (!data.is_empty())
+            .then(|| seal_to_memfd(data))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        expect_media(self.call(
+            &Request::ReadAudio {
+                bytes: data.len() as u64,
+                native_rate: transform.native_rate,
+                start: transform.start,
+                source_samples: transform.source_samples,
+                samples: transform.samples,
+                rate: transform.rate,
             },
             &borrowed,
         )?)
@@ -1091,6 +1306,30 @@ impl Client {
                 start_frame: clip.start_frame,
             },
             &[fd],
+        )?)
+    }
+
+    /// Decodes a reference video clip from a seekable [`File`] without moving its offset.
+    ///
+    /// Already-sealed `memfd` files pass directly over `SCM_RIGHTS` with zero byte copying; other
+    /// seekable files are copied from offset 0 into a sealed `memfd`.
+    pub fn read_video_file(&mut self, file: &File, clip: VideoClip) -> Result<MappedMedia> {
+        let (bytes, owned_memfd) = prepare_video_file(file)?;
+        let borrowed: Vec<BorrowedFd<'_>> = match &owned_memfd {
+            Some(fd) => vec![fd.as_fd()],
+            None if bytes > 0 => vec![file.as_fd()],
+            None => Vec::new(),
+        };
+        expect_media(self.call(
+            &Request::ReadVideo {
+                bytes,
+                frame_rate: clip.frame_rate,
+                resolution: clip.resolution,
+                frames: clip.frames,
+                vae_frames: clip.vae_frames,
+                start_frame: clip.start_frame,
+            },
+            &borrowed,
         )?)
     }
 
@@ -1134,6 +1373,544 @@ impl Drop for Client {
     }
 }
 
+/// Thread-safe, lazily spawned, auto-restarting supervisor for a resident `uniserve-media` child.
+///
+/// The child is not spawned until the first FFmpeg-backed operation is invoked, so pure-text and
+/// image-only processes incur zero process overhead. If the child crashes unexpectedly (detected
+/// via `pidfd` or socket EOF), stateless operations respawn a fresh `uniserve-media` process and
+/// retry once; stateful mux/container calls report the crash and leave the supervisor ready to
+/// spawn a fresh child for the next session.
+#[derive(Default)]
+pub struct SupervisedClient {
+    executable: Option<PathBuf>,
+    client: Mutex<Option<Client>>,
+}
+
+impl SupervisedClient {
+    /// Creates a lazy supervisor that locates `uniserve-media` via `UNISERVE_MEDIA_BIN`, as a
+    /// sibling beside the current executable, or on `PATH`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a lazy supervisor targeting an explicit `uniserve-media` executable path.
+    pub fn with_executable(executable: impl Into<PathBuf>) -> Self {
+        Self {
+            executable: Some(executable.into()),
+            client: Mutex::new(None),
+        }
+    }
+
+    /// Returns the PID of the currently live `uniserve-media` child, if one has been spawned.
+    pub fn pid(&self) -> Option<u32> {
+        let mut guard = self
+            .client
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let client = guard.as_mut()?;
+        client.is_alive().then(|| client.pid())
+    }
+
+    fn spawn_child(&self) -> Result<Client> {
+        match &self.executable {
+            Some(path) => Client::spawn(path),
+            None => Client::spawn_sibling(),
+        }
+    }
+
+    /// Runs a stateless RPC against the resident child, automatically respawning and retrying once
+    /// if the child crashed or exited before completing the call.
+    fn run_stateless<T>(
+        &self,
+        mut call: impl FnMut(&mut Client) -> std::result::Result<Result<T>, Error>,
+    ) -> Result<T> {
+        let mut guard = self
+            .client
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for attempt in 0..2 {
+            if let Some(client) = guard.as_mut()
+                && !client.is_alive()
+            {
+                let pid = client.pid();
+                let reason = client.exit_reason();
+                tracing::warn!(pid, %reason, "uniserve-media exited; respawning");
+                *guard = None;
+            }
+            if guard.is_none() {
+                *guard = Some(self.spawn_child()?);
+            }
+            let Some(client) = guard.as_mut() else {
+                return Err(Error::Codec(
+                    "media subprocess handle unavailable".to_owned(),
+                ));
+            };
+            match call(client) {
+                Ok(domain_result) => return domain_result,
+                Err(transport_err) => {
+                    let pid = client.pid();
+                    let reason = client.exit_reason();
+                    *guard = None;
+                    if attempt == 0 {
+                        tracing::warn!(
+                            pid,
+                            %reason,
+                            error = %transport_err,
+                            "uniserve-media channel failed; respawning and retrying"
+                        );
+                        continue;
+                    }
+                    return Err(transport_err);
+                }
+            }
+        }
+        Err(Error::Codec("media subprocess retry exhausted".to_owned()))
+    }
+
+    /// Runs a stateful mux/container RPC without retrying across a child crash (since in-flight
+    /// session state died with the previous process), while dropping the dead handle so the next
+    /// session spawns a fresh child.
+    fn run_stateful<T>(
+        &self,
+        mut call: impl FnMut(&mut Client) -> std::result::Result<Result<T>, Error>,
+    ) -> Result<T> {
+        let mut guard = self
+            .client
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(client) = guard.as_mut()
+            && !client.is_alive()
+        {
+            let pid = client.pid();
+            let reason = client.exit_reason();
+            tracing::warn!(pid, %reason, "uniserve-media exited before stateful call");
+            *guard = None;
+        }
+        if guard.is_none() {
+            *guard = Some(self.spawn_child()?);
+        }
+        let Some(client) = guard.as_mut() else {
+            return Err(Error::Codec(
+                "media subprocess handle unavailable".to_owned(),
+            ));
+        };
+        match call(client) {
+            Ok(domain_result) => domain_result,
+            Err(transport_err) => {
+                let pid = client.pid();
+                let reason = client.exit_reason();
+                tracing::warn!(
+                    pid,
+                    %reason,
+                    error = %transport_err,
+                    "uniserve-media channel failed during stateful call; resetting child"
+                );
+                *guard = None;
+                Err(transport_err)
+            }
+        }
+    }
+
+    /// Health-check ping verifying the supervised child is alive (auto-restarting if needed).
+    pub fn ping(&self) -> Result<()> {
+        self.run_stateless(|client| client.call_transport(&Request::Ping, &[]).map(expect_pong))
+    }
+
+    /// Verifies that `uniserve-media`'s FFmpeg runtime provides the serving encoders.
+    pub fn require_codecs(&self) -> Result<()> {
+        self.run_stateless(|client| {
+            client
+                .call_transport(&Request::RequireCodecs, &[])
+                .map(expect_ok)
+        })
+    }
+
+    /// Probes an image's format and orientation-applied dimensions via `memfd`.
+    pub fn probe_image(&self, data: &[u8]) -> Result<ImageFactsInfo> {
+        let fd = (!data.is_empty())
+            .then(|| seal_to_memfd(data))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        let request = Request::ProbeImage {
+            bytes: data.len() as u64,
+        };
+        self.run_stateless(|client| {
+            client
+                .call_transport(&request, &borrowed)
+                .map(expect_image_facts)
+        })
+    }
+
+    /// Probes a container's demuxer and streams via `memfd`.
+    pub fn probe_container(
+        &self,
+        data: &[u8],
+        formats: &[&str],
+        timeout: Duration,
+    ) -> Result<ContainerInfo> {
+        let fd = (!data.is_empty())
+            .then(|| seal_to_memfd(data))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let request = Request::ProbeContainer {
+            bytes: data.len() as u64,
+            formats: formats.iter().map(|&format| format.to_owned()).collect(),
+            timeout_ms,
+        };
+        self.run_stateless(|client| {
+            client
+                .call_transport(&request, &borrowed)
+                .map(expect_container)
+        })
+    }
+
+    /// Probes the decoded extent of an audio container via `memfd`.
+    pub fn decoded_track(&self, data: &[u8]) -> Result<AudioTrackInfo> {
+        let fd = (!data.is_empty())
+            .then(|| seal_to_memfd(data))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        let request = Request::DecodedTrack {
+            bytes: data.len() as u64,
+        };
+        self.run_stateless(|client| {
+            client
+                .call_transport(&request, &borrowed)
+                .map(expect_audio_track)
+        })
+    }
+
+    /// Encodes one RGB24 video unit via `memfd`.
+    pub fn encode_video_unit(
+        &self,
+        frames: Rgb24Frames<'_>,
+        frame_rate: u32,
+    ) -> Result<MappedMedia> {
+        let fd = (!frames.pixels.is_empty())
+            .then(|| seal_to_memfd(frames.pixels))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        let request = Request::EncodeVideoUnit {
+            bytes: frames.pixels.len() as u64,
+            frames: frames.frames(),
+            width: frames.width,
+            height: frames.height,
+            frame_rate,
+        };
+        self.run_stateless(|client| client.call_transport(&request, &borrowed).map(expect_media))
+    }
+
+    /// Encodes interleaved stereo int16 PCM via `memfd`.
+    pub fn encode_audio_track(
+        &self,
+        pcm: &[i16],
+        samples: usize,
+        rate: u32,
+    ) -> Result<MappedMedia> {
+        let raw = pcm_to_le_bytes(pcm);
+        let fd = (!raw.is_empty()).then(|| seal_to_memfd(&raw)).transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        let request = Request::EncodeAudioTrack {
+            bytes: raw.len() as u64,
+            samples,
+            rate,
+        };
+        self.run_stateless(|client| client.call_transport(&request, &borrowed).map(expect_media))
+    }
+
+    /// Opens an MP4 mux assembly session inside the supervised child.
+    pub fn open_mux(
+        &self,
+        request: u64,
+        width: u32,
+        height: u32,
+        frame_rate: u32,
+        audio_rate: u32,
+        unit_frames: &[u32],
+    ) -> Result<()> {
+        let msg = Request::OpenMux {
+            request,
+            width,
+            height,
+            frame_rate,
+            audio_rate,
+            unit_frames: unit_frames.to_vec(),
+        };
+        self.run_stateless(|client| client.call_transport(&msg, &[]).map(expect_ok))
+    }
+
+    /// Appends already-mapped [`MappedMedia`] units to `request`'s mux session with zero copying.
+    pub fn append_units(&self, request: u64, units: &[&MappedMedia]) -> Result<()> {
+        let (unit_bytes, fds) = collect_mapped_units(units)?;
+        let msg = Request::AppendUnits {
+            request,
+            unit_bytes,
+        };
+        self.run_stateful(|client| client.call_transport(&msg, &fds).map(expect_ok))
+    }
+
+    /// Appends raw unit byte slices to `request`'s mux session via sealed `memfd`s.
+    pub fn append_unit_bytes(&self, request: u64, units: &[&[u8]]) -> Result<()> {
+        let (unit_bytes, owned) = seal_unit_slices(units)?;
+        let borrowed: Vec<BorrowedFd<'_>> = owned.iter().map(OwnedFd::as_fd).collect();
+        let msg = Request::AppendUnits {
+            request,
+            unit_bytes,
+        };
+        self.run_stateful(|client| client.call_transport(&msg, &borrowed).map(expect_ok))
+    }
+
+    /// Attaches an already-mapped [`MappedMedia`] audio track to `request`'s mux session.
+    pub fn set_audio(&self, request: u64, audio: &MappedMedia) -> Result<()> {
+        let fd = audio
+            .descriptor()
+            .ok_or_else(|| Error::invalid("mapped audio missing descriptor"))?;
+        let msg = Request::SetAudio {
+            request,
+            bytes: audio.bytes().len() as u64,
+        };
+        self.run_stateful(|client| client.call_transport(&msg, &[fd]).map(expect_ok))
+    }
+
+    /// Attaches raw encoded audio bytes to `request`'s mux session via sealed `memfd`.
+    pub fn set_audio_bytes(&self, request: u64, audio: &[u8]) -> Result<()> {
+        let fd = (!audio.is_empty())
+            .then(|| seal_to_memfd(audio))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        let msg = Request::SetAudio {
+            request,
+            bytes: audio.len() as u64,
+        };
+        self.run_stateful(|client| client.call_transport(&msg, &borrowed).map(expect_ok))
+    }
+
+    /// Finalizes `request`'s mux session and returns the completed MP4 as a sealed [`MappedMedia`].
+    pub fn finish_mux(&self, request: u64) -> Result<MappedMedia> {
+        let msg = Request::FinishMux { request };
+        self.run_stateful(|client| client.call_transport(&msg, &[]).map(expect_media))
+    }
+
+    /// Discards `request`'s unfinished mux session.
+    pub fn close_mux(&self, request: u64) -> Result<()> {
+        let msg = Request::CloseMux { request };
+        self.run_stateful(|client| client.call_transport(&msg, &[]).map(expect_ok))
+    }
+
+    /// Opens a standalone low-level MP4 container session inside the supervised child.
+    pub fn open_container(
+        &self,
+        id: u64,
+        first_unit: &[u8],
+        frame_rate: u32,
+        audio_rate: u32,
+    ) -> Result<()> {
+        let fd = (!first_unit.is_empty())
+            .then(|| seal_to_memfd(first_unit))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        let msg = Request::OpenContainer {
+            id,
+            first_unit_bytes: first_unit.len() as u64,
+            frame_rate,
+            audio_rate,
+        };
+        self.run_stateless(|client| client.call_transport(&msg, &borrowed).map(expect_ok))
+    }
+
+    /// Appends one unit to standalone container `id` at `offset`, returning the next offset.
+    pub fn append_container(&self, id: u64, unit: &[u8], offset: i64) -> Result<i64> {
+        let fd = (!unit.is_empty())
+            .then(|| seal_to_memfd(unit))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        let msg = Request::AppendContainer {
+            id,
+            unit_bytes: unit.len() as u64,
+            offset,
+        };
+        self.run_stateful(|client| client.call_transport(&msg, &borrowed).map(expect_offset))
+    }
+
+    /// Finalizes standalone container `id` with `audio`, returning the completed MP4 in a `memfd`.
+    pub fn finish_container(&self, id: u64, audio: &[u8]) -> Result<MappedMedia> {
+        let fd = (!audio.is_empty())
+            .then(|| seal_to_memfd(audio))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        let msg = Request::FinishContainer {
+            id,
+            audio_bytes: audio.len() as u64,
+        };
+        self.run_stateful(|client| client.call_transport(&msg, &borrowed).map(expect_media))
+    }
+
+    /// Discards standalone container `id` without finalizing.
+    pub fn close_container(&self, id: u64) -> Result<()> {
+        let msg = Request::CloseContainer { id };
+        self.run_stateful(|client| client.call_transport(&msg, &[]).map(expect_ok))
+    }
+
+    /// Decodes, resizes, and crops a condition image via `memfd`.
+    pub fn read_image(&self, data: &[u8], transform: ImageTransform) -> Result<MappedMedia> {
+        let fd = (!data.is_empty())
+            .then(|| seal_to_memfd(data))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        let msg = Request::ReadImage {
+            bytes: data.len() as u64,
+            resized: transform.resized,
+            window: transform.window,
+        };
+        self.run_stateless(|client| client.call_transport(&msg, &borrowed).map(expect_media))
+    }
+
+    /// Decodes, trims, and resamples a condition audio track via `memfd`.
+    pub fn read_audio(&self, data: &[u8], transform: AudioTransform) -> Result<MappedMedia> {
+        let fd = (!data.is_empty())
+            .then(|| seal_to_memfd(data))
+            .transpose()?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        let msg = Request::ReadAudio {
+            bytes: data.len() as u64,
+            native_rate: transform.native_rate,
+            start: transform.start,
+            source_samples: transform.source_samples,
+            samples: transform.samples,
+            rate: transform.rate,
+        };
+        self.run_stateless(|client| client.call_transport(&msg, &borrowed).map(expect_media))
+    }
+
+    /// Decodes a reference video clip from a [`MappedMedia`] descriptor without copying.
+    pub fn read_video(&self, media: &MappedMedia, clip: VideoClip) -> Result<MappedMedia> {
+        let fd = media
+            .descriptor()
+            .ok_or_else(|| Error::invalid("mapped video missing descriptor"))?;
+        let msg = Request::ReadVideo {
+            bytes: media.bytes().len() as u64,
+            frame_rate: clip.frame_rate,
+            resolution: clip.resolution,
+            frames: clip.frames,
+            vae_frames: clip.vae_frames,
+            start_frame: clip.start_frame,
+        };
+        self.run_stateless(|client| client.call_transport(&msg, &[fd]).map(expect_media))
+    }
+
+    /// Decodes a reference video clip from a seekable [`File`] without moving its offset.
+    pub fn read_video_file(&self, file: &File, clip: VideoClip) -> Result<MappedMedia> {
+        let (bytes, owned_memfd) = prepare_video_file(file)?;
+        let borrowed: Vec<BorrowedFd<'_>> = match &owned_memfd {
+            Some(fd) => vec![fd.as_fd()],
+            None if bytes > 0 => vec![file.as_fd()],
+            None => Vec::new(),
+        };
+        let msg = Request::ReadVideo {
+            bytes,
+            frame_rate: clip.frame_rate,
+            resolution: clip.resolution,
+            frames: clip.frames,
+            vae_frames: clip.vae_frames,
+            start_frame: clip.start_frame,
+        };
+        self.run_stateless(|client| client.call_transport(&msg, &borrowed).map(expect_media))
+    }
+}
+
+/// Process-wide lazily spawned resident `uniserve-media` client used by free functions when the
+/// crate is built without the `ffmpeg` feature.
+#[cfg(not(feature = "ffmpeg"))]
+pub(crate) fn shared_client() -> &'static SupervisedClient {
+    static SHARED: OnceLock<SupervisedClient> = OnceLock::new();
+    SHARED.get_or_init(SupervisedClient::new)
+}
+
+fn discover_executable() -> PathBuf {
+    std::env::var_os("UNISERVE_MEDIA_BIN")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("uniserve-media")))
+                .filter(|path| path.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from("uniserve-media"))
+}
+
+fn pcm_to_le_bytes(pcm: &[i16]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(pcm.len() * 2);
+    for &sample in pcm {
+        raw.extend_from_slice(&sample.to_le_bytes());
+    }
+    raw
+}
+
+fn collect_mapped_units<'a>(units: &[&'a MappedMedia]) -> Result<(Vec<u64>, Vec<BorrowedFd<'a>>)> {
+    let mut unit_bytes = Vec::with_capacity(units.len());
+    let mut fds = Vec::with_capacity(units.len());
+    for unit in units {
+        let len = unit.bytes().len() as u64;
+        unit_bytes.push(len);
+        if len > 0 {
+            let fd = unit
+                .descriptor()
+                .ok_or_else(|| Error::invalid("mapped unit missing descriptor"))?;
+            fds.push(fd);
+        }
+    }
+    Ok((unit_bytes, fds))
+}
+
+fn seal_unit_slices(units: &[&[u8]]) -> Result<(Vec<u64>, Vec<OwnedFd>)> {
+    let mut unit_bytes = Vec::with_capacity(units.len());
+    let mut owned = Vec::with_capacity(units.len());
+    for unit in units {
+        unit_bytes.push(unit.len() as u64);
+        if !unit.is_empty() {
+            owned.push(seal_to_memfd(unit)?);
+        }
+    }
+    Ok((unit_bytes, owned))
+}
+
+/// Prepares `file` for zero-copy `SCM_RIGHTS` transfer without changing its seek cursor.
+///
+/// Returns `(len, None)` when `file` is already a sealed `memfd` (the caller passes `file.as_fd()`
+/// directly), or `(len, Some(memfd))` after copying from offset 0 into a new sealed `memfd`.
+fn prepare_video_file(file: &File) -> Result<(u64, Option<OwnedFd>)> {
+    let length = file
+        .metadata()
+        .map_err(|error| Error::io("reading reference video metadata", error))?
+        .len();
+    if length == 0 {
+        return Ok((0, None));
+    }
+    if proto::shared_memory::sealed(file).unwrap_or(false) {
+        return Ok((length, None));
+    }
+    let size = usize::try_from(length)
+        .map_err(|_| Error::invalid("reference video exceeds the host's address space"))?;
+    let mut bytes = vec![0_u8; size];
+    file.read_exact_at(&mut bytes, 0)
+        .map_err(|error| Error::io("reading reference video", error))?;
+    let fd = seal_to_memfd(&bytes)?;
+    Ok((length, Some(fd)))
+}
+
+fn expect_pong(reply: (Response, Vec<OwnedFd>)) -> Result<()> {
+    match reply {
+        (Response::Pong, fds) => {
+            ensure_no_descriptors(&fds)?;
+            Ok(())
+        }
+        (Response::Error { kind, message }, _) => Err(response_error(kind, message)),
+        (other, _) => Err(Error::Codec(format!("unexpected ping reply: {other:?}"))),
+    }
+}
+
 fn expect_ok(reply: (Response, Vec<OwnedFd>)) -> Result<()> {
     match reply {
         (Response::Ok, fds) => {
@@ -1142,6 +1919,58 @@ fn expect_ok(reply: (Response, Vec<OwnedFd>)) -> Result<()> {
         }
         (Response::Error { kind, message }, _) => Err(response_error(kind, message)),
         (other, _) => Err(Error::Codec(format!("unexpected media reply: {other:?}"))),
+    }
+}
+
+fn expect_offset(reply: (Response, Vec<OwnedFd>)) -> Result<i64> {
+    match reply {
+        (Response::Offset { next }, fds) => {
+            ensure_no_descriptors(&fds)?;
+            Ok(next)
+        }
+        (Response::Error { kind, message }, _) => Err(response_error(kind, message)),
+        (other, _) => Err(Error::Codec(format!(
+            "unexpected container offset reply: {other:?}"
+        ))),
+    }
+}
+
+fn expect_image_facts(reply: (Response, Vec<OwnedFd>)) -> Result<ImageFactsInfo> {
+    match reply {
+        (Response::ImageFacts(facts), out_fds) => {
+            ensure_no_descriptors(&out_fds)?;
+            Ok(facts)
+        }
+        (Response::Error { kind, message }, _) => Err(response_error(kind, message)),
+        (other, _) => Err(Error::Codec(format!(
+            "unexpected probe_image reply: {other:?}"
+        ))),
+    }
+}
+
+fn expect_container(reply: (Response, Vec<OwnedFd>)) -> Result<ContainerInfo> {
+    match reply {
+        (Response::Container(container), out_fds) => {
+            ensure_no_descriptors(&out_fds)?;
+            Ok(container)
+        }
+        (Response::Error { kind, message }, _) => Err(response_error(kind, message)),
+        (other, _) => Err(Error::Codec(format!(
+            "unexpected probe_container reply: {other:?}"
+        ))),
+    }
+}
+
+fn expect_audio_track(reply: (Response, Vec<OwnedFd>)) -> Result<AudioTrackInfo> {
+    match reply {
+        (Response::AudioTrack(track), out_fds) => {
+            ensure_no_descriptors(&out_fds)?;
+            Ok(track)
+        }
+        (Response::Error { kind, message }, _) => Err(response_error(kind, message)),
+        (other, _) => Err(Error::Codec(format!(
+            "unexpected decoded_track reply: {other:?}"
+        ))),
     }
 }
 
@@ -1169,6 +1998,46 @@ mod tests {
         out
     }
 
+    #[test]
+    fn request_and_response_roundtrip_over_socketpair_with_memfd() {
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        let mut server_conn = Connection::new(server_sock).unwrap();
+        let mut client_conn = Connection::new(client_sock).unwrap();
+
+        let png = one_by_one_png();
+        let input_fd = seal_to_memfd(&png).unwrap();
+        let req = Request::ReadAudio {
+            bytes: png.len() as u64,
+            native_rate: 44_100,
+            start: 0,
+            source_samples: 100,
+            samples: 100,
+            rate: 16_000,
+        };
+        client_conn.send_with(&req, &[input_fd.as_fd()]).unwrap();
+        client_conn.flush().unwrap();
+
+        let (received_req, fds) = server_conn.recv_next_with::<Request>().unwrap();
+        assert_eq!(received_req, req);
+        let mapped = map_optional_payload(png.len() as u64, fds)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mapped.bytes(), png.as_slice());
+
+        server_conn.deliver(&Response::Offset { next: 42 }).unwrap();
+        let (reply, out_fds) = client_conn.recv_next_with::<Response>().unwrap();
+        assert_eq!(expect_offset((reply, out_fds)).unwrap(), 42);
+    }
+
+    #[test]
+    fn supervised_client_is_lazy_and_reports_missing_executable() {
+        let client = SupervisedClient::with_executable("/nonexistent/uniserve-media-test-bin");
+        assert!(client.pid().is_none());
+        assert!(matches!(client.ping(), Err(Error::Codec(_))));
+        assert!(client.pid().is_none());
+    }
+
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn subprocess_service_handles_ping_memfd_probe_and_errors() {
         let service = Service::new();
@@ -1205,6 +2074,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn service_serves_memfd_roundtrip_over_socketpair() {
         let (client_sock, server_sock) = UnixStream::pair().unwrap();

@@ -11,10 +11,8 @@
 
 use std::path::Path;
 
-use nn::{
-    Adapter, Checkpoint, CpuWeights, DType, Shape, Source, WeightLayout, WeightLoader, WeightSource,
-};
-use nn_testing::{TestFormat, encode, values, write_file};
+use nn::{Adapter, Checkpoint, DType, Shape, Source, WeightLayout, WeightLoader, WeightSource};
+use nn_testing::{CpuWeights, TestFormat, encode, values, write_file};
 
 /// Writes the BF16 shard `name` of `tensors` in `directory`, stating `metadata`; every value
 /// here is exactly representable.

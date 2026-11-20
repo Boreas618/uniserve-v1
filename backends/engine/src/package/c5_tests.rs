@@ -26,9 +26,13 @@ use super::host::{Files, ShapeHost, TensorHost};
 use super::{load_with_format, loader};
 
 fn build_deployment_wasm(package: &str) -> Module {
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/deployments/Cargo.toml");
     let target = std::env::temp_dir().join("uniserve-c5-deployments");
     let output = Command::new(env!("CARGO"))
         .args(["build", "--release", "--offline", "--quiet"])
+        .arg("--manifest-path")
+        .arg(&manifest)
         .args(["--target", "wasm32-unknown-unknown"])
         .args([
             "--config",
@@ -317,7 +321,7 @@ fn reload_under_meta_context_preserves_opened_device_tensors() {
 
     let checkpoint =
         nn::Checkpoint::open(&testkit::fixtures::qwen3_moe_bf16()).expect("open fixture");
-    let store = nn::CpuWeights::new();
+    let store = nn_testing::CpuWeights::new();
     let weight_loader = loader(&checkpoint, &store).expect("safetensors loader");
 
     let model = load_with_format(
@@ -365,18 +369,16 @@ fn reload_under_meta_context_preserves_opened_device_tensors() {
 
 #[test]
 fn vision_hybrid_family_resolution_handles_qwen36_qwen4_and_package_fallback() {
-    let empty_registry = nn::family::Registry::new([]).expect("empty family registry");
-
     // 1. Qwen3.6 (`Qwen3_5MoeForConditionalGeneration`) resolves to built-in `qwen3_5_moe`
-    //    with `images: Some(...)` even when `nn::family::Registry` is empty.
+    //    with `images: Some(...)`.
     let qwen36_dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         qwen36_dir.path().join("config.json"),
         r#"{"architectures":["Qwen3_5MoeForConditionalGeneration"]}"#,
     )
     .expect("write qwen36 config");
-    let qwen36_family = crate::process::start::resolve_family(&empty_registry, qwen36_dir.path())
-        .expect("resolve qwen3.6 family");
+    let qwen36_family =
+        crate::process::start::resolve_family(qwen36_dir.path()).expect("resolve qwen3.6 family");
     assert_eq!(qwen36_family.request.id, "qwen3_5_moe");
     assert!(
         matches!(
@@ -390,15 +392,15 @@ fn vision_hybrid_family_resolution_handles_qwen36_qwen4_and_package_fallback() {
     );
 
     // 2. Qwen4-Exp (`Qwen4ExpForConditionalGeneration`) resolves to built-in `qwen4_exp`
-    //    with `images: Some(...)` even when `nn::family::Registry` is empty.
+    //    with `images: Some(...)`.
     let qwen4_dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         qwen4_dir.path().join("config.json"),
         r#"{"architectures":["Qwen4ExpForConditionalGeneration"]}"#,
     )
     .expect("write qwen4 config");
-    let qwen4_family = crate::process::start::resolve_family(&empty_registry, qwen4_dir.path())
-        .expect("resolve qwen4 family");
+    let qwen4_family =
+        crate::process::start::resolve_family(qwen4_dir.path()).expect("resolve qwen4 family");
     assert_eq!(qwen4_family.request.id, "qwen4_exp");
     assert!(
         matches!(
@@ -419,8 +421,8 @@ fn vision_hybrid_family_resolution_handles_qwen36_qwen4_and_package_fallback() {
         r#"{"architectures":["Qwen3MoeForCausalLM"]}"#,
     )
     .expect("write qwen3 config");
-    let qwen3_family = crate::process::start::resolve_family(&empty_registry, qwen3_dir.path())
-        .expect("resolve qwen3 family");
+    let qwen3_family =
+        crate::process::start::resolve_family(qwen3_dir.path()).expect("resolve qwen3 family");
     assert_eq!(qwen3_family.request.id, "qwen3");
     let qwen3_ckpt = nn::Checkpoint::config_only(qwen3_dir.path());
     let err = super::images(&qwen3_family.request, &qwen3_ckpt, tensor::DType::BF16)
@@ -450,7 +452,7 @@ fn vision_hybrid_family_resolution_handles_qwen36_qwen4_and_package_fallback() {
         r#"{"patch_size":16,"temporal_patch_size":2,"merge_size":2,"size":{"shortest_edge":4096,"longest_edge":25165824}}"#,
     )
     .expect("write video_preprocessor_config.json");
-    let custom_family = crate::process::start::resolve_family(&empty_registry, custom_dir.path())
+    let custom_family = crate::process::start::resolve_family(custom_dir.path())
         .expect("resolve generic package family");
     assert_eq!(custom_family.request.id, "package");
     let custom_ckpt = nn::Checkpoint::config_only(custom_dir.path());

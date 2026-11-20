@@ -38,7 +38,11 @@ impl WeightBinding {
                     .filter_map(|(table, device)| table.as_ref().and(device))
                     .collect::<Vec<u32>>()
             });
-        let (here, theirs) = both(here, decode_responses::<Vec<u32>>(responses))?;
+        let peers_devices = collect_replies(responses, |reply| match reply {
+            OperatedReply::Devices(devices) => Ok(devices),
+            other => Err(other),
+        });
+        let (here, theirs) = both(here, peers_devices)?;
 
         let mut released = vec![(None, here)];
         released.extend(peers.into_iter().map(Some).zip(theirs));
@@ -329,7 +333,11 @@ impl WeightBinding {
             region,
         })?;
         let here = self.fitting_here(groups, region);
-        let (here, peers) = both(here, decode_responses::<Option<u32>>(responses))?;
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::Count(count) => Ok(count),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
         Ok(peers.into_iter().chain([here]).flatten().min().unwrap_or(0))
     }
 
@@ -373,7 +381,11 @@ impl WeightBinding {
             region,
         })?;
         let here = self.warm_here(groups, region);
-        let (here, peers) = both(here, decode_responses::<Option<u32>>(responses))?;
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::Count(count) => Ok(count),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
         Ok(peers.into_iter().chain([here]).flatten().min())
     }
 
@@ -452,7 +464,11 @@ impl WeightBinding {
             regions: regions.to_vec(),
         })?;
         let here = self.warm_rooms_here(regions);
-        let (mut rooms, peers) = both(here, decode_responses::<Vec<DeviceRoom>>(responses))?;
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::WarmRooms(rooms) => Ok(rooms),
+            other => Err(other),
+        });
+        let (mut rooms, peers) = both(here, peers)?;
         rooms.extend(peers.into_iter().flatten());
         Ok(rooms)
     }
@@ -543,10 +559,11 @@ impl WeightBinding {
             region,
         })?;
         let here = self.device_rooms_here(groups, region);
-        let (mut rooms, peers) = both(
-            here,
-            decode_responses::<Vec<([u8; 16], Room, u64)>>(responses),
-        )?;
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::DeviceRooms(rooms) => Ok(rooms),
+            other => Err(other),
+        });
+        let (mut rooms, peers) = both(here, peers)?;
         rooms.extend(peers.into_iter().flatten());
         Ok(rooms)
     }

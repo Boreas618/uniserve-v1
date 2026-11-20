@@ -161,8 +161,8 @@ pub struct SchedulerStats {
     /// The part of `resumed_tokens` the continuations' admissions found no block for, which they
     /// compute again.
     pub recomputed_tokens: u64,
-    /// The values the deployment's schedule returned in the interval that the interface refused
-    /// (`specs/design.md` §4.4): a batch beyond the budget, a request it does not list or twice,
+    /// The values the deployment's schedule returned in the interval that the interface refused:
+    /// a batch beyond the budget, a request it does not list or twice,
     /// a victim that does not run or a block the shortage did not state.
     pub schedule_refusals: u64,
     /// Running requests the scheduler preempted in the interval because a request's next call
@@ -194,7 +194,7 @@ pub struct SchedulerStats {
     /// The KV cache's pages on the host tier (gauge); zero without a host tier.
     pub host_pages: Pages,
     /// The values the engine's probes wrote in the interval, in the order written: the
-    /// deployment's time series take them (`specs/design.md` §9).
+    /// deployment's time series take them.
     pub samples: Vec<Sample>,
 }
 

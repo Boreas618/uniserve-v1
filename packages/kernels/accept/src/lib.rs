@@ -1,8 +1,13 @@
-//! The acceptance of a speculative verification as one Triton program (`accept.py`): a
-//! deployment that registers it covers the base's acceptance (`uniserve::speculative::Accept`),
-//! which the base calls once a verification chose its tokens. An update that changes it is
-//! compared with the kernel it replaces on a verification's inputs while it prepares, so a
-//! kernel that accepts other drafts than the verification found is refused there.
+//! Standalone deployable speculative-acceptance kernel package (`accept.py`).
+//!
+//! Implements [`uniserve::speculative::Accept`] as a single Triton program (`accept.py`). A
+//! deployment can call [`register`] directly to override or hot-swap the base's acceptance kernel;
+//! `builtin-kernels` also reuses [`register`] and [`ACCEPT_SOURCE`] so built-in deployments and
+//! standalone overrides share one authoritative implementation.
+//!
+//! When an update swaps this kernel, the base compares the candidate against the serving kernel
+//! on live verification inputs during preparation and refuses any kernel that accepts different
+//! draft tokens.
 
 use uniserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
 use uniserve::kernel::Kernel;
@@ -10,20 +15,23 @@ use uniserve::speculative::{Accept, AcceptArgs};
 use uniserve::tensor::DType;
 use uniserve::{Error, Result, register};
 
-/// The kernel's source: the Triton function `accept` of the module `accept`.
-const SOURCE: Source = Source::Triton {
+/// The Triton source text of the speculative acceptance kernel (`accept.py`).
+pub const ACCEPT_SOURCE: &str = include_str!("accept.py");
+
+/// The kernel's source descriptor: the Triton function `accept` of the module `accept`.
+pub const SOURCE: Source = Source::Triton {
     files: &[File {
         path: "accept.py",
-        text: include_str!("accept.py"),
+        text: ACCEPT_SOURCE,
     }],
     module: "accept",
     kernel: "accept",
 };
 
-/// The acceptance, one program a request.
+/// Speculative verification acceptance, one Triton program per request.
 pub struct TritonAccept;
 
-/// Registers [`TritonAccept`] for every verification's acceptance.
+/// Registers [`TritonAccept`] as the kernel for [`Accept`].
 pub fn register() {
     register::kernel::<Accept>("", TritonAccept);
 }
@@ -109,5 +117,121 @@ impl Kernel<Accept> for TritonAccept {
                 Arg::Integer(rows),
             ],
         )
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use uniserve::abi::{self, Argument};
+    use uniserve::base::test_objects::{self, Dispatcher};
+    use uniserve::interface::{Interface, output};
+    use uniserve::objects::{DeviceObject, ModuleObject, TensorObject};
+    use uniserve::tensor::Tensor;
+
+    use super::*;
+
+    struct MockCompute {
+        next_handle: u32,
+        shapes: BTreeMap<u32, (Vec<u64>, DType)>,
+        launches: Vec<([u64; 3], Vec<Argument>)>,
+    }
+
+    impl Dispatcher for MockCompute {
+        fn call(
+            &mut self,
+            handle: u32,
+            interface: &str,
+            method: u32,
+            input: &[u8],
+        ) -> Result<Vec<u8>> {
+            let idx = method as usize;
+            match interface {
+                "Tensor" => match <dyn TensorObject as Interface>::METHODS.get(idx).copied() {
+                    Some("shape") => output(&self.shapes[&handle].0),
+                    Some("dtype") => output(&abi::dtype_code(self.shapes[&handle].1)),
+                    Some("release") => output(&()),
+                    other => Err(Error::new(format!("unexpected Tensor method {other:?}"))),
+                },
+                "Device" => match <dyn DeviceObject as Interface>::METHODS.get(idx).copied() {
+                    Some("tensor_new") => {
+                        let (shape, dtype_code): (Vec<u64>, u32) = abi::decode(input)?;
+                        let dtype = abi::dtype_of(dtype_code)
+                            .ok_or_else(|| Error::new("invalid dtype code"))?;
+                        let id = self.next_handle;
+                        self.next_handle += 1;
+                        self.shapes.insert(id, (shape, dtype));
+                        output(&id)
+                    }
+                    Some("compile_module") => output(&100_u32),
+                    other => Err(Error::new(format!("unexpected Device method {other:?}"))),
+                },
+                "Module" => match <dyn ModuleObject as Interface>::METHODS.get(idx).copied() {
+                    Some("launch") => {
+                        let (grid, args): ([u64; 3], Vec<Argument>) = abi::decode(input)?;
+                        self.launches.push((grid, args));
+                        output(&())
+                    }
+                    other => Err(Error::new(format!("unexpected Module method {other:?}"))),
+                },
+                other => Err(Error::new(format!("unexpected interface {other}"))),
+            }
+        }
+    }
+
+    #[test]
+    fn source_declares_triton_accept_kernel() {
+        assert!(ACCEPT_SOURCE.contains("@triton.jit"));
+        assert!(ACCEPT_SOURCE.contains("def accept("));
+        assert!(matches!(
+            SOURCE,
+            Source::Triton {
+                module: "accept",
+                kernel: "accept",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn launch_validates_operand_shapes_and_emits_non_aliasing_launch() {
+        let dispatcher = MockCompute {
+            next_handle: 1,
+            shapes: BTreeMap::new(),
+            launches: Vec::new(),
+        };
+        let (_, result) = test_objects::scope(Box::new(dispatcher), || {
+            let chosen = Tensor::new(&[8], DType::U32);
+            let drafts = Tensor::new(&[8], DType::U32);
+            let windows = Tensor::new(&[2, 4], DType::U32);
+            let firsts = Tensor::new(&[2], DType::U32);
+            let mut agreed = Tensor::new(&[2], DType::U32);
+            let mut last = Tensor::new(&[2], DType::U32);
+            let bad_firsts = Tensor::new(&[3], DType::U32);
+
+            assert!(
+                TritonAccept
+                    .launch(AcceptArgs {
+                        chosen: &chosen,
+                        drafts: &drafts,
+                        windows: &windows,
+                        firsts: &bad_firsts,
+                        agreed: &mut agreed,
+                        last: &mut last,
+                    })
+                    .is_err()
+            );
+
+            TritonAccept.launch(AcceptArgs {
+                chosen: &chosen,
+                drafts: &drafts,
+                windows: &windows,
+                firsts: &firsts,
+                agreed: &mut agreed,
+                last: &mut last,
+            })
+        });
+        result.unwrap();
     }
 }

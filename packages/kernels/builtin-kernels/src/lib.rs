@@ -1,5 +1,5 @@
 //! Built-in numerical kernels, safetensors weight loader (`load/safetensors`), and host storage
-//! tier (`Tier: host`) compiled into `uniserve-builtins` (`specs/core.md` §5.1, §7).
+//! tier (`Tier: host`) compiled into `uniserve-builtins`.
 
 mod core;
 mod functional;
@@ -412,5 +412,122 @@ mod tests {
         );
         assert_eq!(crate::moe::moe_max_tiles(16, 8, 128, 128), 128);
         assert_eq!(crate::moe::moe_max_permuted_rows(16, 8, 128, 128), 128 * 128);
+    }
+
+    #[test]
+    fn add_rms_norm_updates_residual_in_place_without_temp_or_copy() {
+        use std::sync::{Arc, Mutex};
+
+        use layers::ops::AddRmsNormArgs;
+        use uniserve::abi::{self, Argument};
+        use uniserve::base::test_objects::{self, Dispatcher};
+        use uniserve::interface::{Interface, output};
+        use uniserve::kernel::Kernel;
+        use uniserve::objects::{DeviceObject, ModuleObject, TensorObject};
+        use uniserve::tensor::{DType, Tensor};
+        use uniserve::{Error, Result};
+
+        #[derive(Default)]
+        struct Log {
+            temp_allocs: usize,
+            copies: usize,
+            launches: Vec<([u64; 3], Vec<Argument>)>,
+        }
+
+        struct Mock {
+            next_handle: u32,
+            shapes: BTreeMap<u32, (Vec<u64>, DType)>,
+            log: Arc<Mutex<Log>>,
+        }
+
+        impl Dispatcher for Mock {
+            fn call(
+                &mut self,
+                handle: u32,
+                interface: &str,
+                method: u32,
+                input: &[u8],
+            ) -> Result<Vec<u8>> {
+                let idx = method as usize;
+                match interface {
+                    "Tensor" => match <dyn TensorObject as Interface>::METHODS.get(idx).copied() {
+                        Some("shape") => output(&self.shapes[&handle].0),
+                        Some("dtype") => output(&abi::dtype_code(self.shapes[&handle].1)),
+                        Some("copy_from") => {
+                            self.log.lock().unwrap().copies += 1;
+                            output(&())
+                        }
+                        Some("release") => output(&()),
+                        other => Err(Error::new(format!("unexpected Tensor method {other:?}"))),
+                    },
+                    "Device" => match <dyn DeviceObject as Interface>::METHODS.get(idx).copied() {
+                        Some("tensor_new") => {
+                            let (shape, dtype_code): (Vec<u64>, u32) = abi::decode(input)?;
+                            let dtype = abi::dtype_of(dtype_code)
+                                .ok_or_else(|| Error::new("invalid dtype code"))?;
+                            let id = self.next_handle;
+                            self.next_handle += 1;
+                            self.shapes.insert(id, (shape, dtype));
+                            output(&id)
+                        }
+                        Some("tensor_temporary") => {
+                            self.log.lock().unwrap().temp_allocs += 1;
+                            output(&99_u32)
+                        }
+                        Some("compile_module") => output(&100_u32),
+                        other => Err(Error::new(format!("unexpected Device method {other:?}"))),
+                    },
+                    "Module" => match <dyn ModuleObject as Interface>::METHODS.get(idx).copied() {
+                        Some("launch") => {
+                            let (grid, args): ([u64; 3], Vec<Argument>) = abi::decode(input)?;
+                            self.log.lock().unwrap().launches.push((grid, args));
+                            output(&())
+                        }
+                        other => Err(Error::new(format!("unexpected Module method {other:?}"))),
+                    },
+                    other => Err(Error::new(format!("unexpected interface {other}"))),
+                }
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Log::default()));
+        let mock = Mock {
+            next_handle: 1,
+            shapes: BTreeMap::new(),
+            log: Arc::clone(&log),
+        };
+
+        let (_, res) = test_objects::scope(Box::new(mock), || {
+            let x = Tensor::new(&[4, 128], DType::Bf16);
+            let mut residual = Tensor::new(&[4, 128], DType::Bf16);
+            let weight = Tensor::new(&[128], DType::Bf16);
+            let mut out = Tensor::new(&[4, 128], DType::Bf16);
+            crate::core::BuiltinAddRmsNorm.launch(AddRmsNormArgs {
+                x: &x,
+                residual: &mut residual,
+                weight: &weight,
+                eps: 1e-6,
+                centred: false,
+                out: &mut out,
+            })
+        });
+        res.unwrap();
+
+        let recorded = log.lock().unwrap();
+        assert_eq!(recorded.temp_allocs, 0, "must not allocate temp residual");
+        assert_eq!(recorded.copies, 0, "must not issue CopyStrided back-copy");
+        assert_eq!(recorded.launches.len(), 1);
+        assert_eq!(recorded.launches[0].0, [4, 1, 1]);
+        assert_eq!(
+            recorded.launches[0].1,
+            vec![
+                Argument::Read(1),
+                Argument::Write(2),
+                Argument::Read(3),
+                Argument::Write(4),
+                Argument::Integer(128),
+                Argument::Float(1e-6),
+            ]
+        );
     }
 }

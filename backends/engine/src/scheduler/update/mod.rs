@@ -1,4 +1,4 @@
-//! What returns to the scheduler, and how a request ends (`specs/scheduler-design.md` §3.5,
+//! What returns to the scheduler, and how a request ends (the architecture documentation,
 //! §3.7, §7.2, §7.3): a batch's output (`update`, vLLM's `update_from_output`), the buffer pool's
 //! completions (`responded`), the end of a request (`finish`, `release`, `free`), and the messages
 //! that end or advance a request from outside its batches (`cancel`, `acknowledge`, `consumed`).

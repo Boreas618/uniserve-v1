@@ -1,0 +1,368 @@
+//! Compact 16-plane KV context descriptors (`SourceRows`, `Place`), key commit, and compression.
+
+use uniserve::compute::{Arg, Constant, Value};
+use uniserve::kernel::{Kernel, Op, listed};
+use uniserve::tensor::Tensor;
+use uniserve::{Result, register};
+
+use super::rope::Rotation;
+use super::{Param, launch, request_lanes, warps};
+
+/// Where a compressing source's values lie across the 16-plane compact context layout.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceRows {
+    /// Positions one compressed entry pools (`1` or `2`).
+    pub ratio: usize,
+    /// Plane index holding this source's packed NVFP4 entry and MXFP4 index key (`10..14`).
+    pub src_plane: usize,
+    /// BF16 offset of packed NVFP4 entry (`288 B = 144 BF16`) inside `src_plane`.
+    pub entry_off: usize,
+    /// BF16 offset of packed MXFP4 index key (`96 B = 48 BF16`) inside `src_plane`.
+    pub key_off: usize,
+    /// Plane holding FP32 `pool_kv` for ratio-2 sources (`10, 12, 14`), or `src_plane` when ratio 1.
+    pub pool_kv_plane: usize,
+    /// Plane holding FP32 `pool_score` for ratio-2 sources (`11, 13, 15`), or `src_plane` when ratio 1.
+    pub pool_sc_plane: usize,
+    /// Maximum number of compressed entries across `Config::positions()`.
+    pub capacity: usize,
+}
+
+impl SourceRows {
+    pub(super) fn arguments(&self) -> [Arg<'static>; 7] {
+        [
+            Arg::Integer(self.ratio),
+            Arg::Integer(self.src_plane),
+            Arg::Integer(self.entry_off),
+            Arg::Integer(self.key_off),
+            Arg::Integer(self.pool_kv_plane),
+            Arg::Integer(self.pool_sc_plane),
+            Arg::Integer(self.capacity),
+        ]
+    }
+
+    pub(super) fn from_arguments(
+        [
+            ratio,
+            src_plane,
+            entry_off,
+            key_off,
+            pool_kv_plane,
+            pool_sc_plane,
+            capacity,
+        ]: [Arg<'_>; 7],
+    ) -> Result<Self> {
+        Ok(Self {
+            ratio: ratio.integer()?,
+            src_plane: src_plane.integer()?,
+            entry_off: entry_off.integer()?,
+            key_off: key_off.integer()?,
+            pool_kv_plane: pool_kv_plane.integer()?,
+            pool_sc_plane: pool_sc_plane.integer()?,
+            capacity: capacity.integer()?,
+        })
+    }
+}
+
+/// What a layer's programs read of the step's place in the context.
+#[derive(Clone, Copy)]
+pub struct Place<'a> {
+    pub tables: &'a Tensor,
+    pub slots: &'a Tensor,
+    pub positions: &'a Tensor,
+    pub offsets: &'a Tensor,
+}
+
+impl<'a> Place<'a> {
+    pub(super) fn params(&self) -> [Param<'a>; 4] {
+        [
+            Param::Read("tables_ptr", self.tables),
+            Param::Read("slots_ptr", self.slots),
+            Param::Read("positions_ptr", self.positions),
+            Param::Read("offsets_ptr", self.offsets),
+        ]
+    }
+
+    pub(super) fn sizes(&self, plane: &Tensor) -> [Param<'a>; 4] {
+        [
+            Param::Int("requests", self.offsets.len() - 1),
+            Param::Int("tokens", self.positions.len()),
+            Param::Int("width", plane.width()),
+            Param::Int("pitch", self.tables.width()),
+        ]
+    }
+
+    pub(super) fn constants(&self, plane: &Tensor) -> [Constant; 2] {
+        [
+            ("PAGE", Value::from(plane.shape()[1])),
+            request_lanes(self.offsets),
+        ]
+    }
+
+    pub(super) fn arguments(&self) -> [Arg<'a>; 4] {
+        [
+            Arg::Read(self.tables),
+            Arg::Read(self.slots),
+            Arg::Read(self.positions),
+            Arg::Read(self.offsets),
+        ]
+    }
+
+    pub(super) fn from_arguments([tables, slots, positions, offsets]: [Arg<'a>; 4]) -> Result<Self> {
+        Ok(Self {
+            tables: tables.read()?,
+            slots: slots.read()?,
+            positions: positions.read()?,
+            offsets: offsets.read()?,
+        })
+    }
+}
+
+/// The arguments of [`Commit`].
+pub struct CommitArgs<'a> {
+    pub key_codes: &'a Tensor,
+    pub key_scales: &'a Tensor,
+    pub projections: &'a Tensor,
+    pub win_plane: &'a mut Tensor,
+    pub pool_kv_plane: &'a mut Tensor,
+    pub pool_sc_plane: &'a mut Tensor,
+    pub place: Place<'a>,
+    pub window: usize,
+    pub ratio: usize,
+}
+
+/// Writes packed MXFP8 window keys and (for ratio-2 sources) FP32 pool projections into planes.
+pub struct Commit;
+
+impl Op for Commit {
+    const NAME: &'static str = "commit";
+    type Args<'a> = CommitArgs<'a>;
+
+    fn arguments<'a>(a: &'a mut CommitArgs<'_>) -> Vec<Arg<'a>> {
+        let mut arguments = vec![
+            Arg::Read(a.key_codes),
+            Arg::Read(a.key_scales),
+            Arg::Read(a.projections),
+        ];
+        arguments.extend(a.place.arguments());
+        arguments.extend([
+            Arg::Integer(a.window),
+            Arg::Integer(a.ratio),
+            Arg::Write(a.win_plane),
+            Arg::Write(a.pool_kv_plane),
+            Arg::Write(a.pool_sc_plane),
+        ]);
+        arguments
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<CommitArgs<'a>> {
+        let [
+            key_codes,
+            key_scales,
+            projections,
+            tables,
+            slots,
+            positions,
+            offsets,
+            window,
+            ratio,
+            win_plane,
+            pool_kv_plane,
+            pool_sc_plane,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(CommitArgs {
+            key_codes: key_codes.read()?,
+            key_scales: key_scales.read()?,
+            projections: projections.read()?,
+            win_plane: win_plane.write()?,
+            pool_kv_plane: pool_kv_plane.write()?,
+            pool_sc_plane: pool_sc_plane.write()?,
+            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            window: window.integer()?,
+            ratio: ratio.integer()?,
+        })
+    }
+}
+
+pub(super) struct CommitKernel;
+
+impl Kernel<Commit> for CommitKernel {
+    fn launch(&self, a: CommitArgs<'_>) -> Result<()> {
+        let (tokens, dim) = (a.key_codes.len(), a.key_codes.width());
+        if tokens == 0 {
+            return Ok(());
+        }
+        let [page, lanes] = a.place.constants(a.win_plane);
+        let sizes = a.place.sizes(a.win_plane);
+
+        let mut params = vec![
+            Param::Read("key_codes_ptr", a.key_codes),
+            Param::Read("key_scales_ptr", a.key_scales),
+            Param::Read("proj_ptr", a.projections),
+            Param::Write("win_plane_ptr", a.win_plane),
+            Param::Write("pool_kv_plane_ptr", a.pool_kv_plane),
+            Param::Write("pool_sc_plane_ptr", a.pool_sc_plane),
+        ];
+        params.extend(a.place.params());
+        params.extend(sizes);
+        params.push(Param::Int("window", a.window));
+        launch(
+            "commit",
+            params,
+            &[
+                ("RATIO", Value::from(a.ratio)),
+                ("DIM", Value::from(dim)),
+                page,
+                lanes,
+                warps(4),
+                ("num_stages", Value::Integer(1)),
+            ],
+            [tokens, 1, 1],
+        )
+    }
+}
+
+/// The arguments of [`Compress`].
+pub struct CompressArgs<'a> {
+    pub projections: &'a Tensor,
+    pub norm: &'a Tensor,
+    pub wk: &'a Tensor,
+    pub k_norm: &'a Tensor,
+    pub rotation: Rotation<'a>,
+    pub src_plane: &'a mut Tensor,
+    pub pool_kv_plane: &'a Tensor,
+    pub pool_sc_plane: &'a Tensor,
+    pub place: Place<'a>,
+    pub source: SourceRows,
+    pub eps: f32,
+}
+
+/// Pools completed groups and writes packed NVFP4 entry + MXFP4 index key into `src_plane`.
+pub struct Compress;
+
+impl Op for Compress {
+    const NAME: &'static str = "compress";
+    type Args<'a> = CompressArgs<'a>;
+
+    fn arguments<'a>(a: &'a mut CompressArgs<'_>) -> Vec<Arg<'a>> {
+        let mut arguments = vec![
+            Arg::Read(a.projections),
+            Arg::Read(a.norm),
+            Arg::Read(a.wk),
+            Arg::Read(a.k_norm),
+            Arg::Read(a.pool_kv_plane),
+            Arg::Read(a.pool_sc_plane),
+        ];
+        arguments.extend(a.rotation.arguments());
+        arguments.extend(a.place.arguments());
+        arguments.extend(a.source.arguments());
+        arguments.extend([Arg::Float(a.eps), Arg::Write(a.src_plane)]);
+        arguments
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<CompressArgs<'a>> {
+        let [
+            projections,
+            norm,
+            wk,
+            k_norm,
+            pool_kv_plane,
+            pool_sc_plane,
+            freq,
+            has_yarn,
+            factor,
+            low,
+            high,
+            tables,
+            slots,
+            positions,
+            offsets,
+            ratio,
+            src_plane_id,
+            entry_off,
+            key_off,
+            pool_kv_id,
+            pool_sc_id,
+            capacity,
+            eps,
+            src_plane,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(CompressArgs {
+            projections: projections.read()?,
+            norm: norm.read()?,
+            wk: wk.read()?,
+            k_norm: k_norm.read()?,
+            rotation: Rotation::from_arguments([freq, has_yarn, factor, low, high])?,
+            src_plane: src_plane.write()?,
+            pool_kv_plane: pool_kv_plane.read()?,
+            pool_sc_plane: pool_sc_plane.read()?,
+            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            source: SourceRows::from_arguments([
+                ratio,
+                src_plane_id,
+                entry_off,
+                key_off,
+                pool_kv_id,
+                pool_sc_id,
+                capacity,
+            ])?,
+            eps: eps.float()?,
+        })
+    }
+}
+
+struct CompressKernel;
+
+impl Kernel<Compress> for CompressKernel {
+    fn launch(&self, a: CompressArgs<'_>) -> Result<()> {
+        let (tokens, dim) = (a.projections.len(), a.norm.len());
+        if tokens == 0 {
+            return Ok(());
+        }
+        let [page, lanes] = a.place.constants(a.src_plane);
+        let sizes = a.place.sizes(a.src_plane);
+        let source = a.source;
+
+        let mut params = vec![
+            Param::Read("proj_ptr", a.projections),
+            Param::Read("norm_ptr", a.norm),
+            Param::Read("wk_ptr", a.wk),
+            Param::Read("k_norm_ptr", a.k_norm),
+            Param::Read("freq_ptr", a.rotation.freq),
+            Param::Write("src_plane_ptr", a.src_plane),
+            Param::Read("pool_kv_plane_ptr", a.pool_kv_plane),
+            Param::Read("pool_sc_plane_ptr", a.pool_sc_plane),
+        ];
+        params.extend(a.place.params());
+        params.extend(sizes);
+        params.extend([
+            Param::Int("entry", source.entry_off),
+            Param::Int("key", source.key_off),
+            Param::Float("eps", a.eps),
+        ]);
+        params.extend(a.rotation.params());
+        let [rope, yarn] = a.rotation.constants();
+        launch(
+            "compress",
+            params,
+            &[
+                ("RATIO", Value::from(source.ratio)),
+                ("PROJ", Value::from(a.projections.width())),
+                ("DIM", Value::from(dim)),
+                ("INDEX", Value::from(a.wk.len())),
+                ("BLOCK_C", Value::Integer(64)),
+                page,
+                lanes,
+                rope,
+                yarn,
+                warps(4),
+                ("num_stages", Value::Integer(1)),
+            ],
+            [tokens, 1, 1],
+        )
+    }
+}
+
+pub(super) fn register() {
+    register::kernel::<Commit>("", CommitKernel);
+    register::kernel::<Compress>("", CompressKernel);
+}

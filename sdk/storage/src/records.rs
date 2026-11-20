@@ -27,7 +27,6 @@ pub struct StorageRecord {
     /// The KV cache segment the storage is part of, which its GPU's quota
     /// reserves as that segment ([`Item::CacheSegment`]); `None` for any other
     /// storage.
-    #[serde(with = "crate::serde_core::opt_segment")]
     pub segment: Option<Segment>,
     /// The fabric handle the device allocation's creator exported, when it
     /// holds the allocation and its GPU belongs to an NVLink fabric
@@ -87,7 +86,6 @@ pub fn gpu_name(gpu: &[u8; 16]) -> String {
 /// One tensor: a strided window of one storage, with DLPack metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TensorRecord {
-    #[serde(with = "crate::serde_core::key")]
     pub key: Key,
     /// A readable name, for listing and diagnostics.
     pub name: String,
@@ -100,7 +98,7 @@ pub struct TensorRecord {
     pub shape: Vec<u64>,
     /// Strides in elements.
     pub strides: Vec<u64>,
-    #[serde(alias = "access", with = "crate::serde_core::sharing")]
+    #[serde(alias = "access")]
     pub access: Sharing,
 }
 
@@ -116,7 +114,6 @@ pub struct PageShape {
     /// standby with other code share their pools, and their keys differ,
     /// since the content the worker reports (the model fingerprint with
     /// this layout) seeds them.
-    #[serde(with = "crate::serde_core::key")]
     pub layout: Key,
     /// The first kv head the pages hold.
     pub kv_head_offset: u32,

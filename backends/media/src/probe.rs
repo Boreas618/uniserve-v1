@@ -22,7 +22,9 @@
 
 use std::time::Duration;
 
-use crate::{Error, Result, ffi};
+#[cfg(feature = "ffmpeg")]
+use crate::ffi;
+use crate::{Error, Result};
 
 /// The media the condition readers ([`crate::read`]) read, by kind.
 pub mod readable {
@@ -236,33 +238,60 @@ pub struct AudioStream {
 /// [`Error::Codec`] when the media cannot be demuxed through `formats` or the
 /// timeout passes.
 pub fn probe_container(encoded: &[u8], formats: &[&str], timeout: Duration) -> Result<Container> {
-    let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
-    let probed = ffi::probe_media(encoded, &formats.join(","), timeout_ms)?;
-    let ratio = |(numerator, denominator): (i32, i32)| {
-        let numerator = u32::try_from(numerator).ok().filter(|&value| value > 0)?;
-        let denominator = u32::try_from(denominator).ok().filter(|&value| value > 0)?;
-        Some((numerator, denominator))
-    };
-    Ok(Container {
-        format_name: probed.format_name,
-        video: probed.video.map(|video| VideoStream {
-            codec: video.codec,
-            pixel_format: video.pixel_format,
-            width: video.width,
-            height: video.height,
-            sample_aspect: ratio(video.sample_aspect),
-            frame_rate: ratio(video.average_rate).or_else(|| ratio(video.base_rate)),
-            rotation: video.rotation,
-            frames: video.frames,
-        }),
-        audio: probed.audio.map(|audio| AudioStream {
-            codec: audio.codec,
-            rate: audio.rate,
-            channels: audio.channels,
-            bit_rate: audio.bit_rate,
-            duration: audio.duration_us.map(Duration::from_micros),
-        }),
-    })
+    #[cfg(feature = "ffmpeg")]
+    {
+        let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+        let probed = ffi::probe_media(encoded, &formats.join(","), timeout_ms)?;
+        let ratio = |(numerator, denominator): (i32, i32)| {
+            let numerator = u32::try_from(numerator).ok().filter(|&value| value > 0)?;
+            let denominator = u32::try_from(denominator).ok().filter(|&value| value > 0)?;
+            Some((numerator, denominator))
+        };
+        Ok(Container {
+            format_name: probed.format_name,
+            video: probed.video.map(|video| VideoStream {
+                codec: video.codec,
+                pixel_format: video.pixel_format,
+                width: video.width,
+                height: video.height,
+                sample_aspect: ratio(video.sample_aspect),
+                frame_rate: ratio(video.average_rate).or_else(|| ratio(video.base_rate)),
+                rotation: video.rotation,
+                frames: video.frames,
+            }),
+            audio: probed.audio.map(|audio| AudioStream {
+                codec: audio.codec,
+                rate: audio.rate,
+                channels: audio.channels,
+                bit_rate: audio.bit_rate,
+                duration: audio.duration_us.map(Duration::from_micros),
+            }),
+        })
+    }
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        let info = crate::subprocess::shared_client().probe_container(encoded, formats, timeout)?;
+        Ok(Container {
+            format_name: info.format_name,
+            video: info.video.map(|video| VideoStream {
+                codec: video.codec,
+                pixel_format: video.pixel_format,
+                width: video.width,
+                height: video.height,
+                sample_aspect: video.sample_aspect,
+                frame_rate: video.frame_rate,
+                rotation: video.rotation,
+                frames: video.frames,
+            }),
+            audio: info.audio.map(|audio| AudioStream {
+                codec: audio.codec,
+                rate: audio.rate,
+                channels: audio.channels,
+                bit_rate: audio.bit_rate,
+                duration: audio.duration_us.map(Duration::from_micros),
+            }),
+        })
+    }
 }
 
 /// An audio track as [`crate::read::read_audio`] decodes it.
@@ -284,12 +313,24 @@ pub struct DecodedTrack {
 /// [`Error::Invalid`] when the media has no audio stream or one with more than
 /// two channels; [`Error::Codec`] when decoding fails.
 pub fn decoded_track(encoded: &[u8]) -> Result<DecodedTrack> {
-    let decoded = ffi::decode_audio(encoded)?;
-    Ok(DecodedTrack {
-        rate: decoded.rate,
-        channels: decoded.channels,
-        samples: decoded.samples,
-    })
+    #[cfg(feature = "ffmpeg")]
+    {
+        let decoded = ffi::decode_audio(encoded)?;
+        Ok(DecodedTrack {
+            rate: decoded.rate,
+            channels: decoded.channels,
+            samples: decoded.samples,
+        })
+    }
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        let info = crate::subprocess::shared_client().decoded_track(encoded)?;
+        Ok(DecodedTrack {
+            rate: info.rate,
+            channels: info.channels,
+            samples: info.samples,
+        })
+    }
 }
 
 #[cfg(test)]

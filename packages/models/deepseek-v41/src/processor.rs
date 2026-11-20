@@ -7,16 +7,10 @@
 //! <｜User｜>{user}<｜Assistant｜><think>                     thinking: the model reasons first
 //! ```
 //!
-//! Thinking is the request's `chat_template_kwargs.thinking` (or `enable_thinking`), off unless
-//! stated; a thinking conversation opens with its reasoning effort as a system turn, `Reasoning
-//! Effort: {budget} (range 1-100, ...)`, the request's `reasoning_effort` (1 to 100, or `low`
-//! 50, `high` 75, `max` 100; `high` unless stated) joined with the first system message. A
-//! system message is a `<｜System｜>` turn, which the assistant responds to as it responds to a user
-//! turn. An earlier turn keeps its reasoning only in thinking mode after the last user turn, as
-//! the encoding drops it otherwise.
+//! Reuses [`layers::chat`] for OpenAI-compatible conversation decoding, thinking flags, reasoning
+//! effort budgets, and completion serialization.
 
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use layers::chat::{Conversation, Message, content_completion};
 use uniserve::handler::{Completion, Messages, Processor};
 
 const BOS: &str = "<｜begin▁of▁sentence｜>";
@@ -27,88 +21,18 @@ const ASSISTANT: &str = "<｜Assistant｜>";
 const THINK: &str = "<think>";
 const THOUGHT: &str = "</think>";
 
-/// The conversation as the base hands it.
-#[derive(Deserialize)]
-struct Conversation {
-    messages: Vec<Message>,
-    /// The template arguments, absent or `null` for none.
-    #[serde(default)]
-    chat_template_kwargs: Option<Map<String, Value>>,
-    #[serde(default)]
-    reasoning_effort: Option<Value>,
-}
-
-#[derive(Deserialize)]
-struct Message {
-    role: String,
-    #[serde(default)]
-    content: Content,
-    #[serde(default)]
-    reasoning_content: Option<String>,
-}
-
-/// A message's content: text, or the text parts of a list of blocks.
-#[derive(Default, Deserialize)]
-#[serde(untagged)]
-enum Content {
-    #[default]
-    None,
-    Text(String),
-    Parts(Vec<Part>),
-}
-
-#[derive(Deserialize)]
-struct Part {
-    #[serde(default)]
-    text: String,
-}
-
-impl Content {
-    fn text(&self) -> String {
-        match self {
-            Self::None => String::new(),
-            Self::Text(text) => text.clone(),
-            Self::Parts(parts) => parts.iter().map(|part| part.text.as_str()).collect(),
-        }
-    }
-}
+/// Default reasoning effort budget (`high`) for thinking conversations without an explicit effort.
+const DEFAULT_REASONING_EFFORT: u64 = 75;
 
 /// DeepSeek-V4.1's processor.
 pub struct Encoding;
 
-impl Encoding {
-    /// Whether the conversation asks the model to reason first.
-    fn thinking(conversation: &Conversation) -> bool {
-        ["thinking", "enable_thinking"].iter().any(|key| {
-            conversation
-                .chat_template_kwargs
-                .as_ref()
-                .and_then(|kwargs| kwargs.get(*key))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        })
-    }
-
-    /// The reasoning budget a thinking conversation states, 1 to 100.
-    fn effort(conversation: &Conversation) -> u64 {
-        match &conversation.reasoning_effort {
-            Some(Value::Number(budget)) => budget.as_u64().unwrap_or(75).clamp(1, 100),
-            Some(Value::String(alias)) => match alias.as_str() {
-                "low" => 50,
-                "max" => 100,
-                _ => 75,
-            },
-            _ => 75,
-        }
-    }
-}
-
 impl Processor for Encoding {
     fn render(&self, messages: &Messages) -> String {
-        let Ok(conversation) = serde_json::from_slice::<Conversation>(messages.json()) else {
+        let Some(conversation) = Conversation::parse(messages) else {
             return String::new();
         };
-        let thinking = Self::thinking(&conversation);
+        let thinking = conversation.thinking_enabled();
         let turns = &conversation.messages;
         let asks = |turn: &Message| matches!(turn.role.as_str(), "user" | "system");
         let last_user = turns.iter().rposition(|turn| turn.role == "user");
@@ -120,7 +44,7 @@ impl Processor for Encoding {
             prompt.push_str(&format!(
                 "Reasoning Effort: {} (range 1-100, the higher the value, the more thorough \
                  the reasoning)\n\n",
-                Self::effort(&conversation)
+                conversation.reasoning_effort(DEFAULT_REASONING_EFFORT)
             ));
         }
         for (index, turn) in turns.iter().enumerate() {
@@ -169,6 +93,46 @@ impl Processor for Encoding {
     fn parse(&self, completion: &Completion) -> Vec<u8> {
         let text = completion.text().trim_end_matches(EOS);
 
-        serde_json::to_vec(&json!({ "content": text })).unwrap_or_default()
+        content_completion(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn renders_chat_and_thinking_prompts_and_trims_eos_on_parse() {
+        let chat = Messages::new(
+            json!({
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string()
+            .into_bytes(),
+        );
+        assert_eq!(
+            Encoding.render(&chat),
+            format!("{BOS}{USER}hi{ASSISTANT}{THOUGHT}")
+        );
+
+        let thinking = Messages::new(
+            json!({
+                "messages": [{"role": "user", "content": "solve"}],
+                "chat_template_kwargs": {"thinking": true},
+                "reasoning_effort": "low"
+            })
+            .to_string()
+            .into_bytes(),
+        );
+        let rendered = Encoding.render(&thinking);
+        assert!(rendered.contains("Reasoning Effort: 50"));
+        assert!(rendered.ends_with(&format!("{USER}solve{ASSISTANT}{THINK}")));
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&Encoding.parse(&Completion::new(format!("ok{EOS}"), true)))
+                .unwrap();
+        assert_eq!(parsed["content"], "ok");
     }
 }

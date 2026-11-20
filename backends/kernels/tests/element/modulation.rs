@@ -11,8 +11,121 @@
 
 use crate::support;
 
-use nn::{DType, Device, Tensor};
-use ops::modulation::{GatedResidual, GatedResidualArgs};
+use nn::{D, DType, Device, Tensor};
+use ops::modulation::{self, GatedResidual, GatedResidualArgs, ModulatedRmsNorm};
+
+fn rounded(x: &Tensor, dtype: DType) -> nn::Result<Tensor> {
+    Ok(x.to_dtype(dtype)?.to_dtype(DType::F32)?)
+}
+
+fn parameter_rows(table: &Tensor, rows: &Tensor) -> nn::Result<Tensor> {
+    Ok(table
+        .contiguous()?
+        .index_select(rows, 0)?
+        .to_dtype(DType::F32)?)
+}
+
+fn modulate_cpu(
+    value: &Tensor,
+    weight: &Tensor,
+    shift: &Tensor,
+    scale: &Tensor,
+    rows: &Tensor,
+    eps: f32,
+    activation: DType,
+) -> nn::Result<Tensor> {
+    let rms = (value.sqr()?.mean_keepdim(D::Minus1)? + f64::from(eps))?
+        .sqrt()?
+        .recip()?;
+    let weighted = value
+        .broadcast_mul(&rms)?
+        .broadcast_mul(&weight.to_dtype(DType::F32)?)?;
+    let normalized = rounded(&weighted, activation)?;
+    let factor = rounded(&(parameter_rows(scale, rows)? + 1.0)?, activation)?;
+    let scaled = rounded(&(normalized * factor)?, activation)?;
+    rounded(&(scaled + parameter_rows(shift, rows)?)?, activation)
+}
+
+fn modulated_rms_norm(
+    x: &Tensor,
+    weight: &Tensor,
+    shift: &Tensor,
+    scale: &Tensor,
+    rows: &Tensor,
+    eps: f32,
+    output: DType,
+) -> nn::Result<Tensor> {
+    if matches!(x.device(), Device::Cpu) {
+        return Ok(modulate_cpu(
+            &x.to_dtype(DType::F32)?,
+            weight,
+            shift,
+            scale,
+            rows,
+            eps,
+            x.dtype(),
+        )?
+        .to_dtype(output)?);
+    }
+    let value = x.contiguous()?;
+    let out = ops::empty(x.shape(), output)?;
+    ops::call::<ModulatedRmsNorm>(modulation::Args {
+        value: ops::operand(&value)?,
+        update: None,
+        gate: None,
+        weight: ops::operand(weight)?,
+        shift: ops::operand(shift)?,
+        scale: ops::operand(scale)?,
+        row_indices: ops::operand(rows)?,
+        out: ops::operand(&out)?,
+        output_scale: None,
+        retain: None,
+        epsilon: eps,
+    })?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modulated_rms_norm_(
+    update: Tensor,
+    hidden: &Tensor,
+    gate: &Tensor,
+    weight: &Tensor,
+    shift: &Tensor,
+    scale: &Tensor,
+    rows: &Tensor,
+    eps: f32,
+    output: DType,
+) -> nn::Result<(Tensor, Tensor)> {
+    if matches!(update.device(), Device::Cpu) {
+        let activation = update.dtype();
+        let gated = rounded(
+            &(parameter_rows(gate, rows)? * update.to_dtype(DType::F32)?)?,
+            activation,
+        )?;
+        let sum = rounded(&(hidden.to_dtype(DType::F32)? + gated)?, activation)?;
+        let modulated = modulate_cpu(&sum, weight, shift, scale, rows, eps, activation)?;
+        update.slice_set(&sum.to_dtype(activation)?, 0, 0)?;
+        return Ok((modulated.to_dtype(output)?, sum.to_dtype(output)?));
+    }
+    let value = hidden.contiguous()?;
+    let out = ops::empty(update.shape(), output)?;
+    let sum = ops::empty(update.shape(), output)?;
+    ops::call::<ModulatedRmsNorm>(modulation::Args {
+        value: ops::operand(&value)?,
+        update: Some(ops::operand(&update)?),
+        gate: Some(ops::operand(gate)?),
+        weight: ops::operand(weight)?,
+        shift: ops::operand(shift)?,
+        scale: ops::operand(scale)?,
+        row_indices: ops::operand(rows)?,
+        out: ops::operand(&out)?,
+        output_scale: None,
+        retain: Some(ops::operand(&sum)?),
+        epsilon: eps,
+    })?;
+    Ok((out, sum))
+}
 
 /// `rows × columns` values of a fixed pattern, as `dtype` on the CPU.
 fn values(rows: usize, columns: usize, phase: f32, dtype: DType) -> Tensor {
@@ -59,7 +172,7 @@ fn the_modulated_norm_matches_the_cpu_with_and_without_its_update() {
 
         let compute = |[x, weight, table, indices, hidden, update]: &[Tensor; 6]| {
             let window = |index: usize| table.narrow(1, index * width, width);
-            let plain = nn::functional::modulated_rms_norm(
+            let plain = modulated_rms_norm(
                 x,
                 weight,
                 &window(0)?,
@@ -68,7 +181,7 @@ fn the_modulated_norm_matches_the_cpu_with_and_without_its_update() {
                 1e-6,
                 DType::BF16,
             )?;
-            let (updated, sum) = nn::functional::modulated_rms_norm_(
+            let (updated, sum) = modulated_rms_norm_(
                 update.clone(),
                 hidden,
                 &window(2)?,

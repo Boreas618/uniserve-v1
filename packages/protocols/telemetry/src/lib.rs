@@ -1,6 +1,5 @@
 //! Prometheus text exposition (`/metrics` [`Handler`](uniserve::handler::Handler)) and
-//! OTLP/HTTP Protobuf push ([`Probe`](uniserve::probe::Probe)) packaged for `wasm32-unknown-unknown`
-//! (`specs/core.md` §3.6, §8 C6).
+//! OTLP/HTTP Protobuf push ([`Probe`](uniserve::probe::Probe)) packaged for `wasm32-unknown-unknown`.
 //!
 //! Encodes Prometheus 0.0.4 text and OTLP Protobuf wire messages in pure Rust without linking
 //! `reqwest`, `opentelemetry-proto`, or `axum` into the daemon.
@@ -164,6 +163,22 @@ impl OtlpProbe {
         }
     }
 
+    /// Creates an OTLP probe configured from `UNISERVE_OTLP_ENDPOINT` /
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT`, staying idle when neither is set.
+    pub fn from_env() -> Self {
+        Self::new(OtlpConfig::from_env())
+    }
+
+    /// Updates or clears the active OTLP exporter configuration.
+    pub fn configure(&mut self, config: Option<OtlpConfig>) {
+        self.config = config;
+    }
+
+    /// Returns the active OTLP exporter configuration, if enabled.
+    pub fn config(&self) -> Option<&OtlpConfig> {
+        self.config.as_ref()
+    }
+
     /// Pushes pending metrics and events over outbound connections when the configured period has
     /// elapsed, advancing the cursor only after the outbound write succeeds.
     pub fn push_if_due(&mut self, now_ns: u64, points: &[MetricPoint], events: &[EventRecord]) {
@@ -249,10 +264,14 @@ impl Probe for OtlpProbe {
     }
 }
 
-/// Registers the Prometheus `/metrics` handler and the OTLP probe.
+/// Registers the Prometheus `/metrics` handler and the OTLP push probe.
+///
+/// The built-in `telemetry.otlp` probe reads [`OtlpConfig::from_env`] at registration time and
+/// remains disabled when no collector endpoint is configured; deployment packages that want a
+/// fixed collector override the `"telemetry.otlp"` key with `OtlpProbe::new(Some(config))`.
 pub fn register() {
     uniserve::register::handler("/metrics", Prometheus);
-    uniserve::register::probe("telemetry.otlp", OtlpProbe::new(None));
+    uniserve::register::probe("telemetry.otlp", OtlpProbe::from_env());
 }
 
 #[cfg(test)]
@@ -430,5 +449,33 @@ mod tests {
             body.contains("failed to decode observation stats"),
             "expected explicit decode error, got: {body}"
         );
+    }
+
+    #[test]
+    fn otlp_config_parses_endpoints_and_toggles_probe_attachment() {
+        let cfg = OtlpConfig::parse_endpoint(
+            "http://127.0.0.1:4318/v1/metrics",
+            "prod",
+            5_000_000_000,
+        )
+        .expect("parse endpoint");
+        assert_eq!(cfg.address, "127.0.0.1:4318");
+        assert_eq!(cfg.host, "127.0.0.1:4318");
+        assert_eq!(cfg.deployment, "prod");
+        assert_eq!(cfg.period_ns, 5_000_000_000);
+
+        let default_port = OtlpConfig::parse_endpoint("otel-collector", "dev", 1_000).unwrap();
+        assert_eq!(default_port.address, "otel-collector:4318");
+        assert!(OtlpConfig::parse_endpoint("   ", "dev", 1_000).is_none());
+
+        let pick = Function::new("Schedule::pick", false);
+        let other = Function::new("Handler::respond", false);
+        let mut probe = OtlpProbe::new(None);
+        assert!(!probe.enabled(&pick));
+
+        probe.configure(Some(cfg));
+        assert!(probe.config().is_some());
+        assert!(probe.enabled(&pick));
+        assert!(!probe.enabled(&other));
     }
 }

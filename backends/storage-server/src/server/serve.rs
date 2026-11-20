@@ -376,7 +376,7 @@ pub fn list(socket: &Path, rendering: Rendering, out: &mut impl Write) -> anyhow
     Ok(())
 }
 
-/// Write one deployment's buffer pool as `specs/buffer-pool.md` §8 states
+/// Write one deployment's buffer pool as the architecture documentation states
 /// it, each line led by `buffer pool of <deployment>:`: the blocks of each region and class in each observed
 /// state, each worker group with the `completed` word last read and the
 /// stamps its deferred work waits for, and each request whose copies are in

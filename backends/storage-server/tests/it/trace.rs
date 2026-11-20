@@ -1,4 +1,4 @@
-//! The buffer pool's trace (`specs/buffer-pool.md` §18): a server whose
+//! The buffer pool's trace: a server whose
 //! pools are watched records every input its buffer pool acts on and every
 //! completion it produces, and a new pool driven by the recorded inputs
 //! produces the same completions.
@@ -97,7 +97,7 @@ fn a_run_with_refused_withdrawals_replays_with_every_response_equal() {
     );
 }
 
-/// A handoff's lend ends only once the pool took its import's end (`specs/kv-data-plane.md` §3,
+/// A handoff's lend ends only once the pool took its import's end (the architecture documentation,
 /// the prefill hold): the trace states the import's task ended before the lend's end, as the
 /// data plane's model steps them, the push's end before the prefill's release.
 #[test]

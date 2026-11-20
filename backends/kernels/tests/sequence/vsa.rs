@@ -9,12 +9,146 @@
 
 use crate::support;
 
-use nn::{DType, Device, Tensor};
+use nn::{D, DType, Device, Tensor};
 use ops::vsa::{
     AddGatedTilesArgs, ComposeGatedRowsArgs, PrepareTilesArgs, VsaAddGatedTiles,
     VsaComposeGatedRows, VsaPrepareTiles,
 };
 use support::Bench;
+
+fn rounded(x: &Tensor, dtype: DType) -> Tensor {
+    x.to_dtype(dtype).unwrap().to_dtype(DType::F32).unwrap()
+}
+
+fn gated_sum_cpu(fine: &Tensor, compressed: &Tensor, gate: &Tensor, tile: usize) -> Tensor {
+    let (rows, heads, width) = fine.dims3().unwrap();
+    let tiles = rows / tile;
+    let dtype = fine.dtype();
+    let per_row = compressed
+        .to_dtype(DType::F32)
+        .unwrap()
+        .transpose(0, 1)
+        .unwrap()
+        .unsqueeze(1)
+        .unwrap()
+        .broadcast_as((tiles, tile, heads, width))
+        .unwrap()
+        .reshape((rows, heads, width))
+        .unwrap();
+    let product = rounded(&(per_row * gate.to_dtype(DType::F32).unwrap()).unwrap(), dtype);
+    (fine.to_dtype(DType::F32).unwrap() + product)
+        .unwrap()
+        .to_dtype(dtype)
+        .unwrap()
+}
+
+fn compose_gated_rows_cpu(
+    fine: &Tensor,
+    compressed: &Tensor,
+    gate: &Tensor,
+    tile: usize,
+    rows: std::ops::Range<usize>,
+    slots: &[u32],
+) -> Tensor {
+    let total_rows = fine.dims()[0];
+    let members = slots.len();
+    let owner_rows = total_rows / members;
+    let folded = gated_sum_cpu(fine, compressed, gate, tile);
+    let mut blocks: Vec<Option<Tensor>> = vec![None; members];
+    for (member, &slot) in slots.iter().enumerate() {
+        blocks[slot as usize] = Some(
+            folded
+                .narrow(0, member * owner_rows + rows.start, rows.len())
+                .unwrap(),
+        );
+    }
+    let ordered: Vec<Tensor> = blocks.into_iter().map(Option::unwrap).collect();
+    Tensor::stack(&ordered, 0).unwrap()
+}
+
+fn prepare_tiles_cpu(
+    rows: &[Tensor],
+    gains: Option<(&Tensor, &Tensor)>,
+    factors: Option<(&Tensor, &Tensor)>,
+    sizes: &Tensor,
+    tile: usize,
+    rotated: usize,
+    eps: f32,
+) -> Vec<Tensor> {
+    let (total_rows, _heads, width) = rows[0].dims3().unwrap();
+    let tiles = total_rows / tile;
+    let dtype = rows[0].dtype();
+    let local = Tensor::arange(0_u32, tile as u32, &Device::Cpu)
+        .unwrap()
+        .unsqueeze(0)
+        .unwrap()
+        .broadcast_as((tiles, tile))
+        .unwrap();
+    let valid = sizes
+        .unsqueeze(1)
+        .unwrap()
+        .broadcast_as((tiles, tile))
+        .unwrap();
+    let padding = local
+        .ge(&valid)
+        .unwrap()
+        .reshape((total_rows, 1, 1))
+        .unwrap()
+        .broadcast_as(rows[0].shape())
+        .unwrap();
+
+    [
+        (&rows[0], gains.map(|(q, _)| q)),
+        (&rows[1], gains.map(|(_, k)| k)),
+        (&rows[2], None),
+    ]
+    .into_iter()
+    .map(|(tensor, gain)| {
+        let x = tensor.to_dtype(DType::F32).unwrap();
+        let transformed = match gain {
+            Some(gain) => {
+                let inv = (x.sqr().unwrap().mean_keepdim(D::Minus1).unwrap() + f64::from(eps))
+                    .unwrap()
+                    .sqrt()
+                    .unwrap()
+                    .recip()
+                    .unwrap();
+                let normalized = rounded(
+                    &x.broadcast_mul(&inv)
+                        .unwrap()
+                        .broadcast_mul(&gain.to_dtype(DType::F32).unwrap())
+                        .unwrap(),
+                    dtype,
+                );
+                if let Some((cos, sin)) = factors.filter(|_| rotated > 0) {
+                    let half = rotated / 2;
+                    let factor = |t: &Tensor| {
+                        rounded(&t.to_dtype(DType::F32).unwrap(), dtype)
+                            .unsqueeze(1)
+                            .unwrap()
+                    };
+                    let (cos, sin) = (factor(cos), factor(sin));
+                    let a = normalized.narrow(2, 0, half).unwrap();
+                    let b = normalized.narrow(2, half, half).unwrap();
+                    let p = |f: &Tensor, c: &Tensor| rounded(&f.broadcast_mul(c).unwrap(), dtype);
+                    let t0 = rounded(&(p(&a, &cos) - p(&b, &sin)).unwrap(), dtype);
+                    let t1 = rounded(&(p(&b, &cos) + p(&a, &sin)).unwrap(), dtype);
+                    let rest = normalized.narrow(2, rotated, width - rotated).unwrap();
+                    Tensor::cat(&[t0, t1, rest], 2).unwrap()
+                } else {
+                    normalized
+                }
+            }
+            None => x,
+        };
+        padding
+            .where_cond(&transformed.zeros_like().unwrap(), &transformed)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap()
+    })
+    .collect()
+}
 
 /// `count` values of a fixed pattern of deviation about `scale`, distinct per `seed`.
 fn pattern(count: usize, scale: f32, seed: u64) -> Vec<f32> {
@@ -214,14 +348,7 @@ fn vsa_add_gated_tiles_matches_the_cpu() {
             factor_trap,
         );
 
-        // The CPU function folds into its rows in place, so it is passed a copy of them.
-        let expected = nn::functional::vsa_add_gated_tiles_(
-            before.copy().unwrap(),
-            &compressed,
-            &gate,
-            case.tile as u32,
-        )
-        .unwrap();
+        let expected = gated_sum_cpu(&before, &compressed, &gate, case.tile);
         if case.trap {
             let per_row = compressed
                 .to_dtype(DType::F32)
@@ -386,15 +513,14 @@ fn vsa_compose_gated_rows_matches_the_cpu() {
         );
         let interval = case.start..case.start + case.count;
 
-        let expected = nn::functional::vsa_compose_gated_rows(
+        let expected = compose_gated_rows_cpu(
             &fine,
             &compressed,
             &gate,
-            case.tile as u32,
+            case.tile,
             interval.clone(),
             case.slots,
-        )
-        .unwrap();
+        );
         if case.trap {
             let per_row = compressed
                 .to_dtype(DType::F32)
@@ -587,22 +713,15 @@ fn prepare(bench: &mut Bench, tiles: &Tiles) -> Prepared {
 
     let normalization = tiles.norm.then_some((&gains[0], &gains[1]));
     let factors = (tiles.rotated > 0).then_some((&cosine, &sine));
-    let ([query, key, value], _) = nn::functional::vsa_prepare_tiles_(
-        // The CPU function prepares its rows in place, so it is passed copies of them.
-        [
-            original[0].copy().unwrap(),
-            original[1].copy().unwrap(),
-            original[2].copy().unwrap(),
-        ],
+    let expected = prepare_tiles_cpu(
+        &original,
         normalization,
         factors,
         &sizes,
-        tiles.tile as u32,
-        tiles.rotated as u32,
+        tiles.tile,
+        tiles.rotated,
         EPSILON,
-    )
-    .unwrap();
-    let expected = vec![query, key, value];
+    );
 
     // The device rows and the factor tables lie `row_heads · width` elements apart.
     let stride = tiles.row_heads * width;

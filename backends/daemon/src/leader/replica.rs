@@ -715,6 +715,16 @@ impl Replica {
         service::lock(&self.config).clone()
     }
 
+    /// Lightweight snapshot of this replica's [`crate::config::ServerConfig`].
+    pub(crate) fn server_config(&self) -> crate::config::ServerConfig {
+        service::lock(&self.config).server_config.clone()
+    }
+
+    /// Snapshot of this replica's video generation configuration.
+    pub(crate) fn video_config(&self) -> proto::config::VideoConfig {
+        service::lock(&self.config).video_config.clone()
+    }
+
     /// Replaces the replica's configuration snapshot.
     pub(crate) fn set_config(&self, config: Config) {
         *service::lock(&self.config) = config;

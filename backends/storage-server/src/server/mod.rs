@@ -376,7 +376,7 @@ impl Server {
     }
 
     /// From now on, records the trace of every buffer pool's inputs in the
-    /// directory `trace` (`specs/buffer-pool.md` §18;
+    /// directory `trace` (the architecture documentation;
     /// `buffer_pool::replay` replays it and checks the pool's tables after every input).
     pub fn watch_pools(&mut self, trace: Option<std::path::PathBuf>) {
         self.sessions.watch_pools(trace);
@@ -1165,19 +1165,6 @@ impl Server {
                     "Storage Server executes no KV program packages",
                 )),
             },
-            (Request::Handoff { .. }, Role::Head { .. } | Role::Worker { .. }) => {
-                let Some(&transport) = self.settings.server.handoff_transports.first() else {
-                    return Err(invalid(
-                        "the two sides of the handoff have no transport in common",
-                    ));
-                };
-                Ok(Handling::Response(
-                    Response::Handoff {
-                        path: uniserve::kv::Path::Push(transport),
-                    },
-                    Vec::new(),
-                ))
-            }
             (Request::ProgramRecords, Role::Head { .. }) => Ok(Handling::Response(
                 Response::ProgramRecords {
                     records: Vec::new(),

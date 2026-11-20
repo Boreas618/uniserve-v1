@@ -171,11 +171,11 @@ def compile(request):
         cuda.cubin(request, unit, cuda.Kernel(kernel, 10, signature, shared=0))
         return
 
-    if kernel == "hc_post_reduce_norm_quant_v2_sm100":
+    if kernel == "hc_post_reduce_norm_quant_stream_sm100":
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"UNISERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT_V2": 1},
+            definitions={"UNISERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT_STREAM": 1},
         )
         signature = {
             "f_ptr": "*bf16",

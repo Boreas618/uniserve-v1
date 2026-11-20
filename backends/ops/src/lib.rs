@@ -1,6 +1,6 @@
 //! The device side of the tensor library: operators, the registry that resolves a call's kernel by
 //! its path, the generations of kernels a runner serves, and the CUDA and meta devices the tensor
-//! library computes on (`specs/design.md` §5.1).
+//! library computes on.
 
 // The derives name `::ops`, which the operator crate's own structures reach as this crate.
 extern crate self as ops;

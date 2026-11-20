@@ -1,4 +1,4 @@
-//! The worker groups a scheduler places requests on (`specs/scheduler-design.md` §2.1
+//! The worker groups a scheduler places requests on (the architecture documentation
 //! `WorkerGroup` and `Capacity`).
 
 use std::collections::{BTreeMap, BTreeSet};

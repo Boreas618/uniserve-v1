@@ -75,12 +75,12 @@ pub const QWEN3_5_MOE: Family = Family {
     }),
 };
 
-/// Qwen3.8 Flash Next (`Qwen4ExpForConditionalGeneration`): a chat family that takes images,
-/// with `<think>` reasoning and function and parameter tags for tool calls.
+/// Qwen3.8 Flash Next (`Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM`): a chat family
+/// that takes images, with `<think>` reasoning and function and parameter tags for tool calls.
 pub const QWEN4_EXP: Family = Family {
     id: "qwen4_exp",
     root: RootFile::Config,
-    classes: &["Qwen4ExpForConditionalGeneration"],
+    classes: &["Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"],
     serving: Serving::Chat(ChatProfile {
         reasoning: Some(THINK),
         tool_calls: Some(ToolCallFormat::Xml),

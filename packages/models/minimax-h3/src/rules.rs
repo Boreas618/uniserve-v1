@@ -40,7 +40,7 @@ use crate::packing;
 use crate::precision;
 use crate::vae;
 use crate::video::{
-    AudioFormat, Block, Clip, Component, ConditionBounds, ConditionMedia, ConditionPiece,
+    AudioFormat, Block, Clip, Component, ConditionBounds, ConditionMediaKind, ConditionPiece,
     ConditionRole, ConditionShape, Description, EncoderLayout, Extent, LatentShape, Layout,
     LayoutCapacity, MediaFormat, Partition, PatchFormat, Phase, Pipeline, PixelNorm, Precision,
     Product, ProductSpec, RequestKind, Resolution, Sources, Splice, Step, Video, VideoRequest,
@@ -1113,17 +1113,17 @@ impl Video for MinimaxH3Pipeline {
             .map(|task| match task {
                 VideoTask::TextToVideoAudio => RequestKind {
                     roles: Vec::new(),
-                    media: ConditionMedia::None,
+                    media: ConditionMediaKind::None,
                     vision_blocks: 0,
                 },
                 VideoTask::FirstLastToVideoAudio => RequestKind {
                     roles: vec![ConditionRole::FirstFrame, ConditionRole::LastFrame],
-                    media: ConditionMedia::Resolution,
+                    media: ConditionMediaKind::Resolution,
                     vision_blocks: 2,
                 },
                 VideoTask::ReferenceToVideoAudio => RequestKind {
                     roles: vec![ConditionRole::Reference],
-                    media: ConditionMedia::Client,
+                    media: ConditionMediaKind::Client,
                     vision_blocks: (REFERENCE_LIMITS.images + REFERENCE_LIMITS.videos)
                         .clamp(1, REFERENCE_LIMITS.total.max(1)),
                 },

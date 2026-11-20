@@ -974,7 +974,7 @@ fn the_startup_checks_refuse_a_deployment_its_workers_cannot_serve() {
 /// workers captured: a step's tokens and its prefill chunk at most the widest prefill bucket's
 /// tokens, its calls at most the largest bucket's rows; a value the snapshot leaves unstated is
 /// the ceiling's. The batches of the step name the snapshot's revision (SD §7.1;
-/// `specs/configuration.md` §7, step values).
+/// the architecture documentation, step values).
 #[test]
 fn a_step_takes_the_step_values_it_began_with_within_the_workers_capture() {
     // Both groups prefill and captured one bucket of 8 rows and 512 tokens.

@@ -1,5 +1,5 @@
 //! Built-in [`Processor`](uniserve::handler::Processor) implementations registered by
-//! architecture (`specs/core.md` §3.6, §8 C6).
+//! architecture.
 //!
 //! Replaces hardcoded checkpoint family lists in the base: every architecture registers its
 //! prompt rendering and streaming output parser via `uniserve::register::processor`.
@@ -12,6 +12,7 @@ pub const QWEN_ARCHITECTURES: &[&str] = &[
     "Qwen3ForCausalLM",
     "Qwen3MoeForCausalLM",
     "Qwen3_5MoeForConditionalGeneration",
+    "Qwen4ExpForConditionalGeneration",
     "Qwen4ExpForCausalLM",
 ];
 

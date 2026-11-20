@@ -1,4 +1,4 @@
-//! What a scheduler reports (`specs/scheduler-design.md` §7.5): counting into
+//! What a scheduler reports: counting into
 //! [`proto::report::SchedulerStats`] as it works, and `publish_stats`, which sends the report as
 //! [`Output::Stats`] once a report period (`worker_config.report_period`) has passed.
 //!

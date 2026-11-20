@@ -1,4 +1,4 @@
-//! The storage server across an `exec` of the state-holding process (`specs/design.md` §8.3,
+//! The storage server across an `exec` of the state-holding process (the architecture documentation,
 //! §11): the server stops between two rounds once nothing is in flight, and its whole state
 //! travels with the process's descriptors into the image the process executes next, which goes
 //! on serving every connection, tensor and buffer pool. No client sees a connection close: the
@@ -110,7 +110,6 @@ struct State {
     /// ([`crate::moves`]).
     moved: Vec<(u64, [u8; 16])>,
     next_storage: u64,
-    #[serde(with = "storage::serde_core::vec_key_pair")]
     tensors: Vec<(Key, TensorHandoff)>,
     /// Each deployment's claim, its head and its epochs.
     deployments: Vec<(String, Deployment)>,
@@ -179,7 +178,6 @@ struct TensorHandoff {
     dtype: String,
     shape: Vec<u64>,
     strides: Vec<u64>,
-    #[serde(with = "storage::serde_core::sharing")]
     access: Sharing,
     retainers: BTreeSet<Retainer>,
     /// The deployment and epoch that published the tensor.

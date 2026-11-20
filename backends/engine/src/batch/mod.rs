@@ -141,7 +141,6 @@ pub struct Batch {
     /// The batch's number, which its output and a stall report name it by.
     pub id: BatchId,
     /// The worker group whose ranks run the batch.
-    #[serde(with = "storage::serde_core::group_id")]
     pub group: GroupId,
     /// What every call of the batch computes: an opaque model-defined function name
     /// (for example `"prefill"`, `"decode"`, `"verify"`, `"refill"`, `"encode_image"`).
