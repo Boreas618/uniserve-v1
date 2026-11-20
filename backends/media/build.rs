@@ -1,163 +1,160 @@
-//! The media crate's native dependency: the FFmpeg libraries the C shim (`src/ffi/shim.c`) is
-//! compiled against and links.
+//! The media crate's optional native dependency: the FFmpeg libraries the C shim (`src/ffi/shim.c`)
+//! is compiled against and links when the `ffmpeg` feature is enabled.
 //!
-//! The shim is written for one FFmpeg release line, 8.1, and the build requires exactly the
-//! library versions of that line ([`LIBRARIES`]). They are found through pkg-config, the standard
-//! description of an installed C library: a distribution package, or an installation whose
-//! `lib/pkgconfig` the host registers with pkg-config. With the `vendored` feature the build
-//! first builds the pinned FFmpeg 8.1.2 and libx264 from their release sources into its output
-//! directory ([`vendored`]) and finds that installation through its own pkg-config files, so a
-//! host whose system lacks FFmpeg 8.1 still builds.
+//! Without the `ffmpeg` feature (the default for library consumers such as `engine` and `eval`),
+//! this build script performs no pkg-config probing, compiles no C code, and links no FFmpeg
+//! libraries; FFmpeg-requiring operations delegate to the standalone `uniserve-media` helper
+//! binary built with `--features ffmpeg`.
 //!
-//! The package declares `links = "ffmpeg"` and states two values to the build scripts of the
-//! packages that depend on it directly:
-//!
-//! - `DEP_FFMPEG_LIB`: the directories that hold the libraries, in the platform's path-list
-//!   syntax, when pkg-config names any. pkg-config names none for libraries on the default loader
-//!   path, which every executable finds without a run path.
-//! - `DEP_FFMPEG_VERSION`: the version of `libavcodec` the build links.
-//!
-//! An executable's package adds `DEP_FFMPEG_LIB` to its run path, because Cargo passes a
-//! dependency's search path and library names on to its dependents but not its link arguments.
-//! The run path also lets the linker resolve the libraries the FFmpeg libraries themselves need.
-
-use std::path::PathBuf;
+//! With the `ffmpeg` feature enabled, the shim is compiled for FFmpeg 8.1 ([`LIBRARIES`]), found
+//! through pkg-config or built from pinned release sources with the `vendored` feature (which
+//! implies `ffmpeg`). The library directories are recorded directly in the run path of this
+//! package's targets (`uniserve-media` and FFmpeg tests), so no downstream crate needs a run-path
+//! build script.
 
 /// A build step's failure, which Cargo reports as the build script's error.
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// The pkg-config modules whose headers the shim includes, with each one's version in FFmpeg 8.1,
-/// in link order: every library before the libraries it calls.
-const LIBRARIES: [(&str, &str); 6] = [
-    ("libavformat", "62.12.102"),
-    ("libavfilter", "11.14.102"),
-    ("libavcodec", "62.28.102"),
-    ("libswscale", "9.5.102"),
-    ("libswresample", "6.3.102"),
-    ("libavutil", "60.26.102"),
-];
-
-/// The variables pkg-config reads to find a module; a change of any of them can find another
-/// installation.
-const PKG_CONFIG_VARIABLES: [&str; 3] = [
-    "PKG_CONFIG_PATH",
-    "PKG_CONFIG_LIBDIR",
-    "PKG_CONFIG_SYSROOT_DIR",
-];
-
-/// What pkg-config reports of the FFmpeg installation the build links.
-struct Installation {
-    /// Directories of the headers, in the order pkg-config states them.
-    include_paths: Vec<PathBuf>,
-    /// Directories of the libraries, outside the default loader path.
-    link_paths: Vec<PathBuf>,
-    /// The libraries to link, in link order.
-    libraries: Vec<String>,
-    /// The version of `libavcodec`.
-    version: String,
-}
-
+#[cfg(not(feature = "ffmpeg"))]
 fn main() -> Result<()> {
     println!("cargo::rerun-if-changed=build.rs");
-    println!("cargo::rerun-if-changed=src/ffi/shim.c");
-    for variable in PKG_CONFIG_VARIABLES {
-        println!("cargo::rerun-if-env-changed={variable}");
-    }
-
-    if std::env::var_os("CARGO_FEATURE_VENDORED").is_some() {
-        let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?);
-        let prefix = vendored::install(&out)?;
-        // The installation's own pkg-config files describe it, and the search is limited to
-        // them, so an FFmpeg of the system cannot stand in for the one just built.
-        //
-        // SAFETY: the build script runs on one thread and starts none.
-        unsafe {
-            std::env::set_var("PKG_CONFIG_LIBDIR", prefix.join("lib").join("pkgconfig"));
-            std::env::remove_var("PKG_CONFIG_PATH");
-        }
-    }
-
-    let installation = probe()?;
-
-    // The shim is compiled before the libraries are named, so that the linker sees the shim's
-    // references to them first: libraries are linked as needed, and one named before anything
-    // refers to it would be dropped.
-    cc::Build::new()
-        .file("src/ffi/shim.c")
-        .includes(&installation.include_paths)
-        .warnings(true)
-        .compile("uniserve_media_shim");
-
-    for path in &installation.link_paths {
-        println!("cargo::rustc-link-search=native={}", path.display());
-    }
-    for library in &installation.libraries {
-        println!("cargo::rustc-link-lib=dylib={library}");
-    }
-
-    // This package's own tests run against the libraries too; Cargo applies these arguments to
-    // the package's own targets only, and dependents read the same directories from the metadata.
-    for path in &installation.link_paths {
-        println!("cargo::rustc-link-arg=-Wl,-rpath,{}", path.display());
-    }
-    if !installation.link_paths.is_empty() {
-        let joined = std::env::join_paths(&installation.link_paths)
-            .map_err(|error| format!("joining the FFmpeg library directories: {error}"))?;
-        println!("cargo::metadata=lib={}", joined.to_string_lossy());
-    }
-    println!("cargo::metadata=version={}", installation.version);
     Ok(())
 }
 
-/// Finds every module of [`LIBRARIES`] at its exact version.
-///
-/// # Errors
-///
-/// When a module is missing or has another version, naming the provisioning the build needs.
-fn probe() -> Result<Installation> {
-    let mut installation = Installation {
-        include_paths: Vec::new(),
-        link_paths: Vec::new(),
-        libraries: Vec::new(),
-        version: String::new(),
-    };
-    for (module, version) in LIBRARIES {
-        let library = pkg_config::Config::new()
-            .exactly_version(version)
-            .cargo_metadata(false)
-            .env_metadata(true)
-            .probe(module)
-            .map_err(|error| {
-                format!(
-                    "the media crate links FFmpeg 8.1 ({module} {version}), which pkg-config \
-                     does not provide: {error}\n\
-                     Install FFmpeg 8.1 with libx264 as shared libraries where pkg-config finds \
-                     them, or build with the `vendored` feature, which builds the pinned FFmpeg \
-                     8.1.2 and libx264 from source (crates/media/README.md)."
-                )
-            })?;
-        for path in library.include_paths {
-            if !installation.include_paths.contains(&path) {
-                installation.include_paths.push(path);
-            }
-        }
-        for path in library.link_paths {
-            if !installation.link_paths.contains(&path) {
-                installation.link_paths.push(path);
-            }
-        }
-        for name in library.libs {
-            if !installation.libraries.contains(&name) {
-                installation.libraries.push(name);
-            }
-        }
-        if module == "libavcodec" {
-            installation.version = library.version;
-        }
-    }
-    Ok(installation)
+#[cfg(feature = "ffmpeg")]
+fn main() -> Result<()> {
+    native::build()
 }
 
+#[cfg(feature = "ffmpeg")]
+mod native {
+    use std::path::PathBuf;
+
+    use super::Result;
+
+    /// The pkg-config modules whose headers the shim includes, with each one's version in FFmpeg 8.1,
+    /// in link order: every library before the libraries it calls.
+    const LIBRARIES: [(&str, &str); 6] = [
+        ("libavformat", "62.12.102"),
+        ("libavfilter", "11.14.102"),
+        ("libavcodec", "62.28.102"),
+        ("libswscale", "9.5.102"),
+        ("libswresample", "6.3.102"),
+        ("libavutil", "60.26.102"),
+    ];
+
+    /// The variables pkg-config reads to find a module; a change of any of them can find another
+    /// installation.
+    const PKG_CONFIG_VARIABLES: [&str; 3] = [
+        "PKG_CONFIG_PATH",
+        "PKG_CONFIG_LIBDIR",
+        "PKG_CONFIG_SYSROOT_DIR",
+    ];
+
+    /// What pkg-config reports of the FFmpeg installation the build links.
+    struct Installation {
+        /// Directories of the headers, in the order pkg-config states them.
+        include_paths: Vec<PathBuf>,
+        /// Directories of the libraries, outside the default loader path.
+        link_paths: Vec<PathBuf>,
+        /// The libraries to link, in link order.
+        libraries: Vec<String>,
+    }
+
+    pub(super) fn build() -> Result<()> {
+        println!("cargo::rerun-if-changed=build.rs");
+        println!("cargo::rerun-if-changed=src/ffi/shim.c");
+        for variable in PKG_CONFIG_VARIABLES {
+            println!("cargo::rerun-if-env-changed={variable}");
+        }
+
+        if std::env::var_os("CARGO_FEATURE_VENDORED").is_some() {
+            let out =
+                PathBuf::from(std::env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?);
+            let prefix = super::vendored::install(&out)?;
+            // The installation's own pkg-config files describe it, and the search is limited to
+            // them, so an FFmpeg of the system cannot stand in for the one just built.
+            //
+            // SAFETY: the build script runs on one thread and starts none.
+            unsafe {
+                std::env::set_var("PKG_CONFIG_LIBDIR", prefix.join("lib").join("pkgconfig"));
+                std::env::remove_var("PKG_CONFIG_PATH");
+            }
+        }
+
+        let installation = probe()?;
+
+        // The shim is compiled before the libraries are named, so that the linker sees the shim's
+        // references to them first: libraries are linked as needed, and one named before anything
+        // refers to it would be dropped.
+        cc::Build::new()
+            .file("src/ffi/shim.c")
+            .includes(&installation.include_paths)
+            .warnings(true)
+            .compile("uniserve_media_shim");
+
+        for path in &installation.link_paths {
+            println!("cargo::rustc-link-search=native={}", path.display());
+        }
+        for library in &installation.libraries {
+            println!("cargo::rustc-link-lib=dylib={library}");
+        }
+
+        // Embed the FFmpeg library directories into the run path of `uniserve-media` and this
+        // crate's own FFmpeg tests so they run without external `LD_LIBRARY_PATH`.
+        for path in &installation.link_paths {
+            println!("cargo::rustc-link-arg=-Wl,-rpath,{}", path.display());
+        }
+        Ok(())
+    }
+
+    /// Finds every module of [`LIBRARIES`] at its exact version.
+    ///
+    /// # Errors
+    ///
+    /// When a module is missing or has another version, naming the provisioning the build needs.
+    fn probe() -> Result<Installation> {
+        let mut installation = Installation {
+            include_paths: Vec::new(),
+            link_paths: Vec::new(),
+            libraries: Vec::new(),
+        };
+        for (module, version) in LIBRARIES {
+            let library = pkg_config::Config::new()
+                .exactly_version(version)
+                .cargo_metadata(false)
+                .env_metadata(true)
+                .probe(module)
+                .map_err(|error| {
+                    format!(
+                        "the media crate links FFmpeg 8.1 ({module} {version}), which pkg-config \
+                         does not provide: {error}\n\
+                         Install FFmpeg 8.1 with libx264 as shared libraries where pkg-config finds \
+                         them, or build with the `vendored` feature, which builds the pinned FFmpeg \
+                         8.1.2 and libx264 from source (backends/media/README.md)."
+                    )
+                })?;
+            for path in library.include_paths {
+                if !installation.include_paths.contains(&path) {
+                    installation.include_paths.push(path);
+                }
+            }
+            for path in library.link_paths {
+                if !installation.link_paths.contains(&path) {
+                    installation.link_paths.push(path);
+                }
+            }
+            for name in library.libs {
+                if !installation.libraries.contains(&name) {
+                    installation.libraries.push(name);
+                }
+            }
+        }
+        Ok(installation)
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
 /// The pinned FFmpeg 8.1.2 and libx264, built from their release sources into the build's output
 /// directory (the `vendored` feature).
 ///

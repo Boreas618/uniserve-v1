@@ -30,11 +30,6 @@ pub(crate) const F32_ARG: Value = Value::Type {
     aligned: false,
 };
 
-pub(crate) const U32_PTR: Value = Value::Type {
-    name: "*u32",
-    aligned: true,
-};
-
 pub(crate) const I32_PTR_UNALIGNED: Value = Value::Type {
     name: "*i32",
     aligned: false,

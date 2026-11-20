@@ -1,6 +1,6 @@
 //! A thread's registry: the precompiled `uniserve-builtins` module and the deployment's module,
 //! executing through one unified wasm path over one `uniserve_core::Registry` and one
-//! `uniserve_core::Handles` table (`specs/core.md` §3.5, §4.3).
+//! `uniserve_core::Handles` table.
 
 use std::time::Instant as Clock;
 
@@ -8,11 +8,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uniserve::abi;
 use uniserve_core::Registry as CoreRegistry;
-use wasmtime::{Linker, Store};
+use wasmtime::Store;
 
 use crate::instance::{
     Budget, Entry, Module, Origin, Span, StoreState, arm_budget, classify_trap, exchange,
-    instantiate_and_run_main, link, new_store, observe, respond,
+    instantiate_and_run_main, new_store, observe, respond, shared_linker,
 };
 use crate::objects::Objects;
 use crate::{Error, Result};
@@ -29,7 +29,6 @@ use crate::{Error, Result};
 ///   [`Self::reinstantiate_deployment`] reloads a fresh deployment instance in place.
 pub struct Registry {
     store: Store<StoreState>,
-    linker: Linker<StoreState>,
     deployment_module: Option<Module>,
     budget: Budget,
     deployment_ended: Option<Error>,
@@ -62,22 +61,19 @@ impl Registry {
         objects: Objects,
         budget: Budget,
     ) -> Result<Self> {
-        let engine = crate::engine()?;
-        let mut linker = Linker::new(engine);
-        link(&mut linker).map_err(|error| Error::Load(format!("linking: {error}")))?;
+        let linker = shared_linker()?;
         let mut store = new_store(objects, budget)?;
 
         if let Some(builtins) = builtins {
-            instantiate_and_run_main(&mut store, &linker, builtins, Origin::Builtin, budget)?;
+            instantiate_and_run_main(&mut store, linker, builtins, Origin::Builtin, budget)?;
         }
         if let Some(deployment) = deployment {
-            instantiate_and_run_main(&mut store, &linker, deployment, Origin::Deployment, budget)?;
+            instantiate_and_run_main(&mut store, linker, deployment, Origin::Deployment, budget)?;
         }
         store.data_mut().table.seal();
 
         Ok(Self {
             store,
-            linker,
             deployment_module: deployment.cloned(),
             budget,
             deployment_ended: None,
@@ -152,7 +148,7 @@ impl Registry {
         self.deployment_ended.as_ref().map(ToString::to_string)
     }
 
-    /// Removes the currently active implementation for `(interface, key)` (`specs/core.md` §4.3).
+    /// Removes the currently active implementation for `(interface, key)`.
     ///
     /// Returns `true` if another implementation underneath now covers `(interface, key)` (for
     /// example, `uniserve-builtins`), or `false` if the key is now uncovered.
@@ -162,7 +158,7 @@ impl Registry {
     }
 
     /// Reloads a fresh deployment instance in place when the previous deployment instance trapped
-    /// and its key covered nothing beneath (`specs/design.md` §8.4).
+    /// and its key covered nothing beneath.
     ///
     /// # Errors
     ///
@@ -195,9 +191,10 @@ impl Registry {
             }
         }
         self.store.data_mut().table = table;
+        let linker = shared_linker()?;
         instantiate_and_run_main(
             &mut self.store,
-            &self.linker,
+            linker,
             &module,
             Origin::Deployment,
             self.budget,
@@ -215,16 +212,31 @@ impl Registry {
         method: u32,
         input: &[u8],
     ) -> Result<Vec<u8>> {
-        let (path, entry) = self
-            .store
-            .data()
-            .table
-            .resolve_with_path(interface, key)
-            .map(|(path, entry)| (path.to_owned(), *entry))
-            .ok_or_else(|| Error::Unresolved {
-                interface: interface.to_owned(),
-                key: key.to_owned(),
-            })?;
+        let observed = self.store.data().observer.is_some();
+        let (path, entry) = if observed {
+            let (path, entry) = self
+                .store
+                .data()
+                .table
+                .resolve_with_path(interface, key)
+                .ok_or_else(|| Error::Unresolved {
+                    interface: interface.to_owned(),
+                    key: key.to_owned(),
+                })?;
+            (Some(path.to_owned()), *entry)
+        } else {
+            let entry = self
+                .store
+                .data()
+                .table
+                .resolve(interface, key)
+                .copied()
+                .ok_or_else(|| Error::Unresolved {
+                    interface: interface.to_owned(),
+                    key: key.to_owned(),
+                })?;
+            (None, entry)
+        };
 
         if entry.origin == Origin::Deployment
             && let Some(ended) = &self.deployment_ended
@@ -245,17 +257,19 @@ impl Registry {
         self.store.data_mut().fault = None;
         self.store.data_mut().panic = None;
 
-        let start = Clock::now();
+        let start = observed.then(Clock::now);
         let result = exchange(&mut self.store, &exports, entry, method, input);
-        let span = Span {
-            interface: interface.to_owned(),
-            key: path,
-            method,
-            module: entry.origin == Origin::Deployment,
-            start,
-            end: Clock::now(),
-        };
-        observe(self.store.data_mut(), &span);
+        if let Some(start) = start {
+            let span = Span {
+                interface: interface.to_owned(),
+                key: path.unwrap_or_default(),
+                method,
+                module: entry.origin == Origin::Deployment,
+                start,
+                end: Clock::now(),
+            };
+            observe(self.store.data_mut(), &span);
+        }
 
         match result {
             Ok(message) => respond(&message),

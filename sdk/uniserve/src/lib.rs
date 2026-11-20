@@ -5,7 +5,7 @@
 //! packages it is composed of. The base builds the deployment into one WebAssembly module and
 //! runs `main` once in each instance of it.
 //!
-//! This crate holds only mechanism, standard interfaces, and the boundary ABI (`specs/core.md`
+//! This crate holds only mechanism, standard interfaces, and the boundary ABI (the architecture documentation
 //! §7):
 //!
 //! - the one mechanism of the core, [`interface`], and operator/kernel dispatch, [`kernel`];

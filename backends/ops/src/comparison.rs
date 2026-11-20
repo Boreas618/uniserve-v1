@@ -1,4 +1,4 @@
-//! The comparison of an update's two sides on the same inputs (`specs/design.md` §5.4): shadow.
+//! The comparison of an update's two sides on the same inputs: shadow.
 //!
 //! While an update prepares, the base runs a forward of the side being prepared on a batch the
 //! serving side already computed (a paired forward), and each call of a function the update

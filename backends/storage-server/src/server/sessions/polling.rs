@@ -1,8 +1,8 @@
 //! The buffer pool's thread: it serves every session's queue pairs.
 //!
 //! The buffer pools of the host's deployments, one per deployment, live on
-//! one thread of their own, which serves their queue pairs
-//! (`specs/buffer-pool.md` §9, §10). The thread reads the submission queues
+//! one thread of their own, which serves their queue pairs.
+//! The thread reads the submission queues
 //! and the `completed` registers in shared memory and turns while any of
 //! them gave it something; once a turn found nothing it sleeps on the
 //! doorbells of its queue pairs (`storage::queue`), the wake of the main
@@ -46,7 +46,7 @@
 //!
 //! The thread acts on its inputs at one place per input, and there each
 //! pool's [`Watch`] sees them: when the server's options say so, a trace of
-//! every input and completion ([`Trace`], `specs/buffer-pool.md` §18), whose
+//! every input and completion ([`Trace`], the architecture documentation), whose
 //! replay checks the pool's tables after every input.
 //!
 //! An exec of the process freezes the thread: it takes no request and reads
@@ -73,7 +73,9 @@ use storage::runtime::{Cause, Completion, GroupId, Open, Opened, Registers, Requ
 use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 
 use super::{PoolTask, Session};
-use crate::buffer_pool::trace::{Input, Trace};
+#[cfg(feature = "verification")]
+use crate::buffer_pool::trace::Trace;
+use crate::buffer_pool::trace::Input;
 use crate::buffer_pool::{BufferPool, ClientId, ImportWork, QueueId, Validity};
 use crate::timer::monotonic;
 
@@ -371,19 +373,20 @@ struct Handoff<P> {
 #[derive(Serialize, Deserialize)]
 struct QueueHandoff {
     queue: QueueId,
-    #[serde(with = "storage::serde_core::vec_group_id_pair")]
     completed: Vec<(GroupId, u64)>,
     capacity: Vec<(u8, u64)>,
     pending: Vec<Vec<u8>>,
     broken: bool,
 }
 
-/// What sees one pool's inputs: its trace, which the replay checks after every input
-/// (`buffer_pool::trace::replay`).
+/// What sees one pool's inputs: its trace when built with the `verification` feature, or a
+/// zero-sized no-op stub in production builds.
+#[cfg(feature = "verification")]
 struct Watch {
     trace: Option<Trace>,
 }
 
+#[cfg(feature = "verification")]
 impl Watch {
     /// The watch of the pool of `deployment`: a trace in `trace`, from the
     /// pool's image on. A trace that cannot be started is logged and left out.
@@ -461,6 +464,41 @@ impl Watch {
         tracing::error!(deployment, %error, "the buffer pool's trace failed; it records no more");
         self.trace = None;
     }
+}
+
+#[cfg(not(feature = "verification"))]
+struct Watch;
+
+#[cfg(not(feature = "verification"))]
+impl Watch {
+    fn new(deployment: &str, _pool: &BufferPool, trace: Option<&Path>) -> Self {
+        if let Some(directory) = trace {
+            tracing::warn!(
+                deployment,
+                path = %directory.display(),
+                "buffer_pool_trace is configured, but this build omits the `verification` feature; trace recording is disabled"
+            );
+        }
+        Self
+    }
+
+    #[inline(always)]
+    fn reported(&mut self, _deployment: &str) {}
+
+    #[inline(always)]
+    fn acted(&mut self, _deployment: &str, _input: impl FnOnce() -> Input) {}
+
+    #[inline(always)]
+    fn ticked(&mut self, _deployment: &str, _now: u64, _late: bool) {}
+
+    #[inline(always)]
+    fn completed(&mut self, _deployment: &str, _produced: &[(QueueId, RequestId, Completion)]) {}
+
+    #[inline(always)]
+    fn started(&mut self, _deployment: &str, _task: (QueueId, RequestId)) {}
+
+    #[inline(always)]
+    fn flush(&mut self, _deployment: &str) {}
 }
 
 impl Deployment {

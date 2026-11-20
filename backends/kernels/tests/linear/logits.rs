@@ -7,7 +7,24 @@
 use crate::support;
 
 use nn::{DType, Tensor};
-use ops::logits::{GatherArgs, LogitsGather};
+use ops::logits::{GatherArgs, LogitsGather, UnpadArgs, VocabUnpad};
+
+fn vocab_unpad_cpu(gathered: &Tensor, vocabulary: usize, ranks: usize) -> Tensor {
+    let (rows, padded) = gathered.dims2().unwrap();
+    let width = padded / ranks;
+    let held = vocabulary.div_ceil(ranks);
+    let blocks = gathered.reshape((ranks, rows, width)).unwrap();
+    let mut columns = Vec::with_capacity(ranks);
+    for shard in 0..ranks {
+        let first = (shard * held).min(vocabulary);
+        let count = held.min(vocabulary - first);
+        columns.push(blocks.get(shard).unwrap().narrow(1, 0, count).unwrap());
+    }
+    Tensor::cat(&columns, 1)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+}
 
 /// `dims` values of a fixed pattern, as `dtype` on the CPU.
 fn values(dims: &[usize], dtype: DType) -> Tensor {
@@ -34,10 +51,18 @@ fn vocab_unpad_matches_the_cpu() {
         (2, 151_936, 4, 151_936),
     ] {
         let gathered = values(&[rows, padded], DType::BF16);
-        let expected = nn::functional::vocab_unpad(&gathered, vocabulary, ranks).unwrap();
+        let expected = vocab_unpad_cpu(&gathered, vocabulary as usize, ranks as usize);
 
         let gathered = bench.upload(&gathered);
-        let out = bench.run(|| nn::functional::vocab_unpad(&gathered, vocabulary, ranks));
+        let out = bench.run(|| {
+            let out = ops::empty((rows, vocabulary as usize), DType::F32)?;
+            ops::call::<VocabUnpad>(UnpadArgs {
+                gathered: ops::operand(&gathered)?,
+                out: ops::operand(&out)?,
+                ranks,
+            })?;
+            Ok(out)
+        });
         let out = bench.download(&out);
 
         assert_eq!(

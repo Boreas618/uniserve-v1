@@ -2,7 +2,7 @@
 //!
 //! Pure configuration-to-launch helpers shared by the leader's start, handoff adoption, and
 //! update paths, independent of live replicas. The daemon itself links no Hugging Face Hub
-//! client, HTTP client, tokenizer, or model processor (`specs/core.md` C6): checkpoint resolution
+//! client, HTTP client, tokenizer, or model processor: checkpoint resolution
 //! and downloads run in the `uniserve-download` subprocess over a typed [`service::Connection`]
 //! socketpair, and model request/output processing runs in engine-hosted packages
 //! (`packages/processors`).

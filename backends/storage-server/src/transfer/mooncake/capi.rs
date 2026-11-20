@@ -14,6 +14,62 @@ use std::ffi::{c_char, c_int, c_void};
 
 use libloading::os::unix::Library;
 
+use crate::dlopen::AbiCheck;
+
+/// Required C API symbols exported by `libtransfer_engine.so` for [`super::RELEASE`].
+pub(crate) const REQUIRED_SYMBOLS: &[&str] = &[
+    "createTransferEngine",
+    "destroyTransferEngine",
+    "installTransport",
+    "getLocalIpAndPort",
+    "registerLocalMemory",
+    "unregisterLocalMemory",
+    "openSegmentNoCache",
+    "allocateBatchID",
+    "submitTransfer",
+    "getTransferStatus",
+    "freeBatchID",
+];
+
+/// C ABI layout invariants for structs and handles passed to `libtransfer_engine.so` on LP64 Linux.
+pub(crate) const ABI_CHECKS: &[AbiCheck] = &[
+    AbiCheck {
+        name: "transfer_engine_t",
+        actual_size: std::mem::size_of::<Handle>(),
+        expected_size: 8,
+        actual_align: std::mem::align_of::<Handle>(),
+        expected_align: 8,
+    },
+    AbiCheck {
+        name: "segment_id_t",
+        actual_size: std::mem::size_of::<SegmentId>(),
+        expected_size: 4,
+        actual_align: std::mem::align_of::<SegmentId>(),
+        expected_align: 4,
+    },
+    AbiCheck {
+        name: "batch_id_t",
+        actual_size: std::mem::size_of::<BatchId>(),
+        expected_size: 8,
+        actual_align: std::mem::align_of::<BatchId>(),
+        expected_align: 8,
+    },
+    AbiCheck {
+        name: "struct transfer_request",
+        actual_size: std::mem::size_of::<Request>(),
+        expected_size: 40,
+        actual_align: std::mem::align_of::<Request>(),
+        expected_align: 8,
+    },
+    AbiCheck {
+        name: "struct transfer_status",
+        actual_size: std::mem::size_of::<Status>(),
+        expected_size: 16,
+        actual_align: std::mem::align_of::<Status>(),
+        expected_align: 8,
+    },
+];
+
 /// `transfer_engine_t`: the engine the library allocates.
 pub(crate) type Handle = *mut c_void;
 

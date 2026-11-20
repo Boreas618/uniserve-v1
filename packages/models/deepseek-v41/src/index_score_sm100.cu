@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Self-authored Blackwell sm_100a CUDA C++ / inline PTX `tcgen05.mma.kind::mxf8f6f4.block_scale`
-// 128K Indexer Suite for DeepSeek-V4.1-Flash (v5 — compiled via `uniserve_compile.cuda.cubin`).
+// 128K Indexer Suite for DeepSeek-V4.1-Flash (compiled via `uniserve_compile.cuda.cubin`).
 //
 // Kernels (selected via -DUNISERVE_KERNEL_<NAME>):
-//   1. `index_score_full_sm100` (Level-1 full-context 64K/128K indexer, v5):
+//   1. `index_score_full_sm100` (Level-1 full-context 64K/128K indexer):
 //      Persistent wave-exact `grid = min(requests * splits, 304)` (2 CTAs/SM), 7-warp (224 thr),
 //      STAGES=4 (85 KB dyn SMEM) hardware 2D-TMA (`16U4_ALIGN16B`, `SWIZZLE_128B`,
 //      `L2_EVICT_LAST`) kernel with decoupled TMA warp (`warp 4`) and dedicated scale-loader
 //      warp (`warp 6`), single-instruction `tcgen05.ld.sync.aligned.32x32b.x32.b32`, tree
 //      `reduce32_relu_weighted`, and streaming `st.global.cs.u32` score stores.
-//   2. `index_score_cand_sm100` (Level-2 candidate-block indexer, v3a, low-BS `tokens < 48`):
+//   2. `index_score_cand_sm100` (Level-2 candidate-block indexer, low-BS `tokens < 48`):
 //      Persistent `grid = min(tokens * splits, 608)` (4 CTAs/SM, STAGES=2, ACC_BUFS=2,
 //      4 loader warps, 8-lane coalesced block/page lookup).
-//   3. `index_score_cand_g4_sm100` (Level-2 4-token request-grouped candidate indexer, v5,
+//   3. `index_score_cand_g4_sm100` (Level-2 4-token request-grouped candidate indexer,
 //      `tokens >= 48`):
 //      Persistent 9-warp (288 thr), 2 CTAs/SM (`94 KB` dyn SMEM, 256 TMEM cols, STAGES=2)
 //      `M=128 x N=128 x K=128` kernel grouping up to 4 verification tokens per request and
@@ -280,7 +280,7 @@ __device__ __forceinline__ float reduce32_relu_weighted(const float v[32], const
 }  // namespace
 
 #ifdef UNISERVE_KERNEL_INDEX_SCORE_FULL
-// Persistent Wave-Exact 2D-TMA Level-1 Indexer v5:
+// Persistent Wave-Exact 2D-TMA Level-1 Indexer:
 // Grid: [min(requests * splits, 304), 1, 1], Block: 224 threads (7 warps), 2 CTAs/SM.
 // Dynamic SMEM: 86,016 B (STAGES = 4 -> 2 CTAs/SM with 256 TMEM cols).
 // Warp 4 issues 4-deep hardware 2D-TMA loads (`L2_EVICT_LAST`), warp 6 independently loads
@@ -804,7 +804,7 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
 #endif
 
 #ifdef UNISERVE_KERNEL_INDEX_SCORE_CAND
-// Level-2 candidate-block indexer v3a (low-BS `tokens < 48`):
+// Level-2 candidate-block indexer (low-BS `tokens < 48`):
 //   - Persistent `grid = min(tokens * splits, 608)` (TRUE 4 CTAs/SM = 608 slots).
 //   - STAGES = 2 (~39 KB static SMEM), ACC_BUFS = 2 (double-buffered TMEM acc[0..1] = 64 cols),
 //     4 loader warps (9 warps = 288 threads) + 8-lane warp-coalesced candidate-block/page lookup.

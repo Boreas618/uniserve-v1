@@ -1,4 +1,4 @@
-//! Chat template, video, media fetching, and asynchronous video job configuration sections.
+//! Chat template, video, and media fetching configuration sections.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -115,11 +115,9 @@ impl VideoConfig {
     }
 }
 
-/// Where a request's media may come from, its size and time limits, and how it is probed: the one
-/// schema of the two media tables, input images of chat requests (`image_fetch_config`,
-/// [`ImageFetchConfig`]) and condition media of video requests (`media_config`,
-/// [`MediaConfig`]). A table's options are the same; what each leaves unset defaults to its own
-/// values (`D`, [`MediaDefaults`]).
+/// Where a request's condition media may come from, its size and time limits, and how it is
+/// probed (`media_config`, [`MediaConfig`]). Unset options take the values of `D`
+/// ([`MediaDefaults`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, bound = "")]
 pub struct MediaSources<D: MediaDefaults> {
@@ -196,27 +194,6 @@ pub trait MediaDefaults {
     fn max_request_bytes() -> Option<u64>;
 }
 
-/// The defaults of input images of chat requests (`image_fetch_config`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ImageMedia;
-
-impl MediaDefaults for ImageMedia {
-    /// 20 seconds: a request-admission bound on one remote fetch, redirects and body included.
-    fn timeout() -> Duration {
-        Duration::from_secs(20)
-    }
-
-    /// 20 MB, the per-image limit OpenAI's API states for image inputs.
-    fn max_bytes() -> u64 {
-        20_000_000
-    }
-
-    /// A chat request's images are bounded each, not in total.
-    fn max_request_bytes() -> Option<u64> {
-        None
-    }
-}
-
 /// The defaults of condition media of video requests (`media_config`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConditionMedia;
@@ -237,9 +214,6 @@ impl MediaDefaults for ConditionMedia {
         Some(256 << 20)
     }
 }
-
-/// Fetching input images of chat requests (`image_fetch_config`).
-pub type ImageFetchConfig = MediaSources<ImageMedia>;
 
 /// Condition media of video requests (`media_config`).
 pub type MediaConfig = MediaSources<ConditionMedia>;
@@ -343,35 +317,5 @@ mod content_format {
             return Ok(None);
         }
         text.parse().map(Some).map_err(serde::de::Error::custom)
-    }
-}
-
-/// How long a finished asynchronous video job stays retrievable when the deployment states none
-/// (`video_job_config.retention`): a client policy of one hour.
-pub const VIDEO_JOB_RETENTION: Duration = Duration::from_secs(3600);
-
-/// The generated video the asynchronous jobs keep in shared memory when the deployment states no
-/// budget (`video_job_config.max_bytes`), in bytes: a policy budget of 1 GiB, which an operator
-/// sizes to the host storage the daemon may hold.
-pub const VIDEO_JOB_MAX_BYTES: usize = 1 << 30;
-
-/// Asynchronous video jobs (`video_job_config`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct VideoJobConfig {
-    /// Time a finished job stays retrievable.
-    #[serde(with = "values::duration")]
-    pub retention: Duration,
-    /// Generated video the jobs keep in shared memory.
-    #[serde(with = "values::byte_count")]
-    pub max_bytes: usize,
-}
-
-impl Default for VideoJobConfig {
-    fn default() -> Self {
-        Self {
-            retention: VIDEO_JOB_RETENTION,
-            max_bytes: VIDEO_JOB_MAX_BYTES,
-        }
     }
 }

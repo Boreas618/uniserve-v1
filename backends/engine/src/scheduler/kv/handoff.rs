@@ -1,4 +1,4 @@
-//! The KV of a handoff (`specs/kv-cache.md` §4.1, §4.2, §5.1): what the decode side's tiers hold
+//! The KV of a handoff: what the decode side's tiers hold
 //! of a lend's pages, which the KV program's handoff hook decides over ([`Handoff`]), and the
 //! import the path it chose calls for. The scheduler's `handoff.rs` owns the roles, the lend and
 //! the exchange with the engine; this file owns the pages.
@@ -10,7 +10,7 @@
 //! last page among them. An import that fails leaves the request to an admission of its own,
 //! which computes its prompt.
 //!
-//! A model that keeps a recurrent state (an `overwrite` context, `specs/design.md` §6.2) hands
+//! A model that keeps a recurrent state (an `overwrite` context, the architecture documentation) hands
 //! its state off as it does its pages: a prefill that transfers keeps the state at the prompt's
 //! end in the chunk that ends the prompt (`tables::kept_for`), the push or the read imports that
 //! checkpoint beside the attention pages, and the request runs from the lend's tokens, computing
@@ -97,7 +97,7 @@ impl Kv {
                     pages: leading(HOST),
                 },
                 Found {
-                    tier: Medium::Store,
+                    tier: Medium::Remote,
                     pages: if pulls {
                         leading(REMOTE).max(lend.stored.min(pages))
                     } else {

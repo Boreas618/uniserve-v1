@@ -1,4 +1,4 @@
-//! The deployment's package: a Rust crate, the root package of the deployment (`specs/design.md`
+//! The deployment's package: a Rust crate, the root package of the deployment (the architecture documentation
 //! §3.1, §3.2).
 //!
 //! `uniserve serve <address>` names one package, a local directory or a git address. Its

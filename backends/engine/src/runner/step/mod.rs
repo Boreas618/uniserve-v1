@@ -85,8 +85,8 @@
 //! The step's outputs are read from the host copy, which no later replay writes, and the slot
 //! state's write buffer is written again only once the stream has passed its last copies.
 //!
-//! A batch with no rows, which a group with copies queued and no other work is sent
-//! (`specs/scheduler-design.md` §2.1), takes only step 9: the table's changes and the copies
+//! A batch with no rows, which a group with copies queued and no other work is sent,
+//! takes only step 9: the table's changes and the copies
 //! reached the runner before it, nothing is replayed, the copies are waited for, and its output
 //! names no call. A step that fails waits for the copies all the same before it returns.
 //!
@@ -279,7 +279,7 @@ pub enum PageWork<'a> {
     /// (`ReadWrite <-> ReadOnly`) of any currently-mapped segment, without mutating protections.
     WillChangeProtection(&'a [(storage::runtime::Run, bool)], &'a Cell<bool>),
     /// Per-run writability transitions `(run, writable)` for V1 read-only VMM enforcement on
-    /// published shared blocks (`specs/core.md` §3.3).
+    /// published shared blocks.
     Protect(&'a [(storage::runtime::Run, bool)]),
     /// The copies of blocks that start with the next batch ([`BlockTables::start_copy`]): each
     /// from its first run to its second, ended before the batch is.
@@ -763,7 +763,7 @@ impl StepRunner {
         Ok(runner)
     }
 
-    /// Builds a [`StepRunner`] configured to serve vision image encoding for `model` (`specs/core.md` C4).
+    /// Builds a [`StepRunner`] configured to serve vision image encoding for `model`.
     pub(crate) fn for_vision(
         model: Arc<crate::package::PackageModel>,
         graphs: Graphs,

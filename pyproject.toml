@@ -92,7 +92,6 @@ cache-keys = [
     { file = "Cargo.lock" },
     { file = "rust-toolchain.toml" },
     { file = "cli/Cargo.toml" },
-    { file = "cli/build.rs" },
     { file = "cli/src/**/*.rs" },
     { file = "core/Cargo.toml" },
     { file = "core/src/**/*.rs" },
@@ -120,15 +119,31 @@ cache-keys = [
 # workspace's members.
 packages = []
 
-# The one executable of every UniServe process, installed onto PATH as
-# `uniserve`: `serve` (a node's daemon), `stats` (a deployment's probe series)
-# and `storage-server` (a host's Storage Server). It is a binary rather than a
-# Python extension module, and serving runs it, so it builds with Cargo's
-# release profile even for an editable install, where setuptools-rust would
-# otherwise choose a debug build.
+# The executables of a UniServe deployment, installed onto PATH:
+# - `uniserve`: `serve` (node daemon), `stats` (probe series), `storage-server`,
+#   and hidden `engine` worker processes. Links zero FFmpeg and zero `hf-hub`.
+# - `uniserve-download`: dedicated checkpoint resolution and download subprocess.
+# - `uniserve-media`: dedicated FFmpeg codec/probe/mux/read subprocess (`optional`
+#   so pure-text installations on hosts without FFmpeg 8.1 still succeed).
+#
+# They are binaries rather than Python extension modules, and serving runs them,
+# so they build with Cargo's release profile even for an editable install, where
+# setuptools-rust would otherwise choose a debug build.
 [[tool.setuptools-rust.bins]]
 target = "uniserve"
 path = "cli/Cargo.toml"
+debug = false
+
+[[tool.setuptools-rust.bins]]
+target = "uniserve-download"
+path = "backends/download/Cargo.toml"
+debug = false
+
+[[tool.setuptools-rust.bins]]
+target = "uniserve-media"
+path = "backends/media/Cargo.toml"
+features = ["ffmpeg"]
+optional = true
 debug = false
 
 # The tests import no module by its position in the tree: the shared helpers

@@ -1,5 +1,5 @@
 //! `check-case`'s pass and measures over recorded bundles: the bar under every
-//! case study (`specs/design.md` §13) computed from a run and its control as
+//! case study computed from a run and its control as
 //! the driver writes them.
 
 #![cfg(test)]

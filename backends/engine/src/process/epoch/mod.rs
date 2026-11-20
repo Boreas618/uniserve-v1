@@ -1,4 +1,4 @@
-//! The epoch's jobs (`specs/updates.md` §3.7): the drain that ends an epoch's serving beside the
+//! The epoch's jobs: the drain that ends an epoch's serving beside the
 //! epoch that serves next, the release of the KV planes' segments a drain to another layout gives
 //! back, the growth of the regions into memory the quota frees, and the promotion that opens
 //! admission.
@@ -10,7 +10,7 @@
 //! daemon once per host the ranks lie on ([`by_host`]); the daemon has the scheduler node of each
 //! engine of the other epoch with ranks on that host grow into it on every rank it holds
 //! ([`grow`]). Memory moves between the epochs' regions one segment at a time, and only through
-//! the GPU's quota (`specs/buffer-pool.md` §14.1).
+//! the GPU's quota.
 //!
 //! The session's layout states which memory each region is: the head's view of it
 //! ([`StorageClient::session`]) is where these jobs read a region's name, its reserved units,
@@ -41,7 +41,7 @@ use crate::memory::room::RoomAsk;
 use crate::process::binding::{Released, WeightBinding};
 use crate::scheduler::{self, Message};
 
-/// Starts the drain of every scheduler (`specs/scheduler-design.md` §3.8): each admits nothing
+/// Starts the drain of every scheduler: each admits nothing
 /// new from here on, ends its waiting requests as migratable at once and its running ones by
 /// themselves or at `deadline`; with no deadline (a complete drain, before an epoch that processes
 /// requests otherwise) it runs every request it holds to its end, admitting the queued ones in
@@ -181,7 +181,7 @@ pub(crate) fn by_host(
     hosts
 }
 
-/// Grows the engine's regions into the memory its GPUs' quotas hold now (`specs/updates.md`
+/// Grows the engine's regions into the memory its GPUs' quotas hold now (the architecture documentation
 /// §3.7, `Promote { grow }`, `ResizeCache { Grow }`): the ranks of each region of the KV planes
 /// create as many of the segments they gave back as their quotas and devices have room for, the
 /// head grants them, and every scheduler resizes its regions to the units the session states of
@@ -228,7 +228,7 @@ pub(crate) fn grow(
 /// room for, and the head grants them. A start creates its regions' segments before its warm-up, as
 /// far as its quotas held them then, and gives back once warm what no longer fits beside the warm
 /// processes ([`keep_warm_segments`]), so what it creates here is what a predecessor's drain
-/// freed meanwhile (`specs/engine-worker-port.md` §1, "The process a division counts"); a
+/// freed meanwhile; a
 /// relaunch, which created none past the memory its lost predecessor left, creates here what its
 /// quota holds past it once its warm process has taken that predecessor's reservation over.
 ///
@@ -310,7 +310,7 @@ pub(crate) fn ask_warm_room(
 
 /// Gives back, once a start's ranks are warm, the tail segments of each device region that
 /// their GPUs' quotas no longer hold beside their warm processes: each region's ranks measure
-/// their quotas after the region before gave back (`specs/engine-worker-port.md` §1, "The process
+/// their quotas after the region before gave back (the architecture documentation, "The process
 /// a division counts"). The start created, before
 /// its warm-up, every whole segment its quotas held then beside the processes measured before it;
 /// the warm-up's instantiated graphs and library state lay outside the quotas meanwhile. Each
@@ -660,7 +660,7 @@ pub(super) fn grant_held(
 /// segments the head granted. A region an earlier epoch opened keeps that epoch's numbering and
 /// units at `Open`, so this is how the epoch's own statement of its device cache
 /// (`kv_cache_config.max_tokens`) and of its host tier (`kv_cache_config.host_gib`) takes effect
-/// on a region of the same layout (`specs/buffer-pool.md` §14.1), a shrink to fewer units and a
+/// on a region of the same layout, a shrink to fewer units and a
 /// grow back alike, once the epoch is promoted.
 ///
 /// # Errors
@@ -767,7 +767,7 @@ pub(super) fn resume(schedulers: &[Sender<Message>]) {
     }
 }
 
-/// Runs `work` at one batch boundary of every scheduler (`specs/scheduler-design.md` §2.4): each
+/// Runs `work` at one batch boundary of every scheduler: each
 /// is sent `Pause`, the work runs once every one replied that it has no batch in flight, and each
 /// is sent `Resume`, whether the work, or a pause, failed or not. The schedulers keep taking
 /// their messages while paused, so the work may send them `SetPolicy`, `Flush` or `Resize` and

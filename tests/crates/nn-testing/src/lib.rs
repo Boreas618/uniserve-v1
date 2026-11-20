@@ -21,6 +21,7 @@ pub mod forward;
 pub mod release;
 pub mod text;
 pub mod values;
+pub mod weights;
 
 pub use checkpoint::{
     Fixture, Stored, TestFormat, checkpoint, stored, write_checkpoint, write_file,
@@ -31,3 +32,4 @@ pub use forward::{
 pub use release::Release;
 pub use text::PAGE_TOKENS;
 pub use values::{assert_close, decode, encode, sequence, tensor, values};
+pub use weights::CpuWeights;

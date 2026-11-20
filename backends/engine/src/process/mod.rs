@@ -38,7 +38,6 @@ pub(crate) mod binding;
 mod chat;
 mod daemon;
 mod epoch;
-pub(crate) mod family;
 mod generation;
 pub mod handlers;
 mod lifecycle;
@@ -186,15 +185,14 @@ struct Prepared {
 }
 
 /// Runs the main process `launch` describes, until its daemon commands
-/// it down or its epoch fails. Its checkpoint is served by the family of `registry` that claims
-/// the class it declares.
+/// it down or its epoch fails.
 ///
 /// # Errors
 ///
 /// When the launch is refused, or the daemon refuses the process or its
 /// claim. A process whose epoch fails or loses a peer exits with status 1 without its orderly
 /// close: a device or a collective may hold every rank.
-pub fn run(launch: EngineArgs, registry: &nn::family::Registry) -> Result<()> {
+pub fn run(launch: EngineArgs) -> Result<()> {
     let mut requests = launch
         .requests
         .parse()
@@ -240,13 +238,12 @@ pub fn run(launch: EngineArgs, registry: &nn::family::Registry) -> Result<()> {
     let main = MainProcess::new(requests, window, agreed, process, launch)?;
     let lost = main.link_closed();
     let room = main.room();
-    let registry = registry.clone();
     let start: Start = Box::new(move |launch| {
         // Every scheduler serves the deployment's schedule, when its module registers one.
         let schedule = generation::schedule(launch.engine_config.package.as_ref())?;
         let liveness = Liveness::new(lost);
 
-        start::start(launch, &registry, &storage, schedule, liveness, room)
+        start::start(launch, &storage, schedule, liveness, room)
     });
     if let Err(failed) = main.serve(start, filed) {
         let error = format!("{:#}", failed.error);
@@ -401,10 +398,10 @@ pub(crate) struct MainProcess {
     /// states, each with where its response goes; and the id the next ask takes.
     rooms: BTreeMap<u64, Sender<std::result::Result<(), String>>>,
     next_room: u64,
-    /// Engine-hosted wasm protocol `Handler` (`specs/core.md` C6), lazily opened over
+    /// Engine-hosted wasm protocol `Handler`, lazily opened over
     /// `uniserve-builtins` and the deployment's module when `HandleBytes` first arrives.
     handler: Arc<std::sync::Mutex<Option<handlers::HandlerHost>>>,
-    /// Engine-hosted wasm `Schedule::pick` replica router (`specs/core.md` C6).
+    /// Engine-hosted wasm `Schedule::pick` replica router.
     router: Arc<std::sync::Mutex<router::Router>>,
     /// Lazily loaded checkpoint tokenizer, chat template renderer, image processor, and output
     /// parser for `HandleBytes` / `FormatEvents` chat requests.
@@ -529,8 +526,7 @@ impl MainProcess {
     /// `HandleBytes`: runs raw connection bytes from the daemon's shared-memory buffer through
     /// the engine-hosted wasm `Handler` (`uniserve-builtins` + optional deployment module), lowers
     /// compute requests via `ChatEngine`, routes them through the deployment's wasm `Schedule`,
-    /// and returns either an immediate wire reply or a [`wire::ComputeTask`] for `Leader::submit`
-    /// (`specs/core.md` C6).
+    /// and returns either an immediate wire reply or a [`wire::ComputeTask`] for `Leader::submit`.
     fn handle_bytes(&mut self, front: usize, req: wire::HandleBytes) {
         let slot = Arc::clone(&self.handler);
         let router_slot = Arc::clone(&self.router);
@@ -1952,32 +1948,22 @@ impl MainProcess {
     /// A scheduler's region `region` shrank to `units`: the segments it no longer covers are
     /// withdrawn and released on the operations thread on every rank that maps it, the peers'
     /// included, and the daemon is told once per host whose devices gave memory back.
-    /// Scheduler `scheduler`'s request `request` imports a lend: the deployment's KV program at
-    /// this host's Storage Server chooses how its full pages arrive (`handoff`), on a thread of
-    /// its own, and the scheduler is told the path. An engine with no session head, or a server
-    /// that cannot respond, reads them over NIXL, as the server's own rule would push them.
-    fn handoff(&mut self, scheduler: usize, request: RequestId, handoff: uniserve::kv::Handoff) {
+    /// Scheduler `scheduler`'s request `request` imports a lend: replies immediately with the
+    /// default handoff path without a Storage Server round-trip (push over NIXL when a session
+    /// head is present, or read over NIXL otherwise).
+    fn handoff(&mut self, scheduler: usize, request: RequestId, _handoff: uniserve::kv::Handoff) {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
         let Some(inbox) = engine.inboxes().into_iter().nth(scheduler) else {
             return;
         };
-        let head = engine.head.clone();
-        let fallback = uniserve::kv::Path::Read(uniserve::kv::Transport::Nixl);
-        let asked = std::thread::Builder::new()
-            .name("uniserve-handoff".into())
-            .spawn(move || {
-                let path = head.map_or(Ok(fallback), |head| service::lock(&head).handoff(handoff));
-                let path = path.unwrap_or_else(|error| {
-                    tracing::warn!(request = request.0, "{error:#}; the decode replica reads");
-                    fallback
-                });
-                let _ = inbox.send(crate::scheduler::Message::Path(request, path));
-            });
-        if let Err(error) = asked {
-            tracing::warn!(%error, "a handoff's path cannot be asked");
-        }
+        let path = if engine.head.is_some() {
+            uniserve::kv::Path::Push(uniserve::kv::Transport::Nixl)
+        } else {
+            uniserve::kv::Path::Read(uniserve::kv::Transport::Nixl)
+        };
+        let _ = inbox.send(crate::scheduler::Message::Path(request, path));
     }
 
     fn shrunk(&mut self, region: u8, units: u32) {

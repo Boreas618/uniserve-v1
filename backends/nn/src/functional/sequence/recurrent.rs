@@ -31,7 +31,7 @@
 //! state after **every** token ([`TokenBatch::token_blocks`]), from which the base takes the state
 //! after the last token it accepts.
 //!
-//! The field's memory is an overwritten context's (`specs/design.md` §6.2), which the base lends a
+//! The field's memory is an overwritten context's, which the base lends a
 //! forward as a view of its pool, `[frames, frame_elements]` (`ops::recurrent`): block `b`'s state
 //! of the field starts at element `b · frame_elements`, and the function writes it in place.
 

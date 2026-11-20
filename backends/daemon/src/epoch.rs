@@ -488,6 +488,9 @@ mod tests {
             ("lora", |config: &mut Config| {
                 config.lora = Some("org/adapter".to_owned())
             }),
+            ("worker_config.compare_tolerance", |config: &mut Config| {
+                config.worker_config.compare_tolerance = 1e-3
+            }),
         ];
         // The package backends and the package parameters: a `Generation` change.
         let package: Vec<Case> = vec![
@@ -571,6 +574,10 @@ mod tests {
         for (what, edit) in &step {
             let next = Epoch::of(set(*edit)).expect("the configuration resolves");
             assert_eq!(change(&base, &next), Change::None, "{what} moves no update");
+            assert!(
+                !base.engine.requires_epoch(&next.engine),
+                "{what} must not require an epoch on EngineConfig"
+            );
             let changes = proto::reload::changes(Some(&base.config), &next.config);
             assert_eq!(
                 proto::reload::Effects::of(&changes).heaviest(),
@@ -605,6 +612,10 @@ mod tests {
                 change(&base, &next),
                 Change::Epoch,
                 "{what} builds a new epoch"
+            );
+            assert!(
+                base.engine.requires_epoch(&next.engine),
+                "{what} must require an epoch on EngineConfig"
             );
         }
         // The drafts are the verification buckets' shape and the drafter the generation loads or

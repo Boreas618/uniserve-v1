@@ -9,6 +9,8 @@
 //! - `kernel_time` attaches to every kernel: the base captures the graphs again with the
 //!   `range_marker` operator's stamp around each launch, and every replay times them on the
 //!   device.
+//!
+//! Register this standalone probe package in a deployment's `main` via [`register`].
 
 use uniserve::prelude::*;
 

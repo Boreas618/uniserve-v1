@@ -1,4 +1,4 @@
-//! Core neural network layers with explicit weight shape declarations (`specs/core.md` §5.1).
+//! Core neural network layers with explicit weight shape declarations.
 
 use uniserve::Result;
 use uniserve::checkpoint::Weights;

@@ -248,8 +248,7 @@ pub(crate) fn excess(quota: &Quota, epoch: u64, process: u64) -> Result<u64> {
 /// What `epoch` shares with them (weights both map) is not among them, nor are the Transfer
 /// Server's items, which no epoch holds. Passed to [`unreserved`] as storage the rank counts as
 /// free, it gives what the rank may divide as if its epoch served the GPU alone: the size a
-/// device KV region of a layout new to the quota grows to as the serving epoch drains
-/// (`specs/updates.md` §3.7).
+/// device KV region of a layout new to the quota grows to as the serving epoch drains.
 pub(crate) fn held_elsewhere(quota: &Quota, epoch: u64) -> u64 {
     quota
         .bytes(|reservation| !reservation.epochs.is_empty() && !reservation.epochs.contains(&epoch))

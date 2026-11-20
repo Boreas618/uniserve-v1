@@ -1,9 +1,9 @@
-//! The engine's client of its host's Storage Server (`specs/storage.md` §3.2): one
+//! The engine's client of its host's Storage Server: one
 //! [`StorageClient`] per connection, the head's of the epoch or a rank's.
 //!
 //! **The head.** The engine's main process is the head of its epoch on the host's Storage Server
 //! ([`storage::Role::Head`], [`StorageClient::connect_head`]). Over that connection it opens the
-//! epoch's session with the deployment's buffer pool (`Open`, `specs/buffer-pool.md` §11) and
+//! epoch's session with the deployment's buffer pool (`Open`, the architecture documentation) and
 //! closes it once its workers have stopped (`Close`), and it states what only the head knows: a
 //! segment of a device region its ranks created ([`StorageClient::grant`]), one they are about
 //! to release ([`StorageClient::withdraw`]), and where a rank of another host keeps its part of a
@@ -880,22 +880,6 @@ impl StorageClient {
         Ok(())
     }
 
-    /// How the full pages of `handoff` reach this host's replica, as the deployment's KV program
-    /// chooses at this host's Storage Server (`storage::protocol::Request::Handoff`).
-    ///
-    /// # Errors
-    ///
-    /// The server's refusal: the two sides have no transport in common.
-    pub(crate) fn handoff(
-        &mut self,
-        handoff: uniserve::kv::Handoff,
-    ) -> anyhow::Result<uniserve::kv::Path> {
-        lock(&self.state)
-            .client
-            .handoff_path(handoff)
-            .context("asking how a handoff's pages arrive")
-    }
-
     /// Applies `change` to the segment table of the memory space of the region named `region`,
     /// as the session's response states it for every region of that space: the Storage Server keeps
     /// one table per space. Nothing changes before the session is open, or for a region it does
@@ -951,7 +935,7 @@ impl StorageClient {
     }
 
     /// Opens, on a peer's host, the session of the host regions of `layout`, the layout the
-    /// scheduler node opened its session with at its own host (`specs/buffer-pool.md` §15): the
+    /// scheduler node opened its session with at its own host: the
     /// host regions alone, with no class, group, scheduler or device region, so that this host's
     /// Storage Server creates the parts of them its ranks take and follows the epoch's processes
     /// for the session's close. Its buffer pool holds no table anyone reads: the scheduler node's
@@ -1050,7 +1034,7 @@ pub(crate) fn unit_runs(runs: &[CachePlaneRun]) -> Vec<UnitRun> {
 
 /// The storages of a cache's planes are the memory of a buffer pool region: they are taken
 /// with `Mode::Region`, which records no writer and shoots no other process down, so every
-/// epoch that names the region maps them writable at once (`specs/buffer-pool.md` §14.1).
+/// epoch that names the region maps them writable at once.
 impl ExclusiveStorage for StorageClient {
     /// Maps the storages the server holds under the configs' keys, and creates and publishes
     /// the others.

@@ -11,7 +11,7 @@
 //! Compilation happens while the base prepares, never while it serves: the base learns which
 //! modules a deployment needs by running each bucket's forward on the meta backend, where every
 //! `module` call is recorded instead of compiled, and compiles that list before the first step
-//! or an update's switch (`specs/design.md` §7).
+//! or an update's switch.
 
 mod cache;
 mod environment;

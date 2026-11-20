@@ -29,12 +29,16 @@ struct Package {
     name: String,
     manifest_path: PathBuf,
     dependencies: Vec<Dependency>,
+    #[serde(default)]
+    features: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
 struct Dependency {
     name: String,
     kind: Option<String>,
+    #[serde(default)]
+    optional: bool,
 }
 
 #[derive(Deserialize)]
@@ -138,17 +142,46 @@ fn three_layer_architecture_dependency_boundaries_hold() {
         .map(|(name, _)| *name)
         .collect();
 
-    // 1. Layer 1 (`core` / `uniserve-core`): only Verus runtime crates as normal deps.
+    // 1. Layer 1 (`core` / `uniserve-core`): only Verus runtime crates as unconditional normal
+    //    deps, plus default-off optional `serde` for host wire adapters.
     let (core_pkg, core_rel) = ws_packages
         .get("uniserve-core")
         .expect("uniserve-core must be in workspace");
     assert_eq!(core_rel, "core", "uniserve-core must live in core/");
     let allowed_core: BTreeSet<&str> =
         ["vstd", "verus_builtin", "verus_builtin_macros"].into_iter().collect();
-    for dep in normal_deps(core_pkg) {
+    for dep in core_pkg.dependencies.iter().filter(|dep| dep.kind.is_none()) {
+        if dep.optional {
+            assert_eq!(
+                dep.name, "serde",
+                "uniserve-core optional dependency `{}` violates Layer 1 purity",
+                dep.name
+            );
+        } else {
+            assert!(
+                allowed_core.contains(dep.name.as_str()),
+                "uniserve-core normal dependency `{}` violates Layer 1 purity",
+                dep.name
+            );
+        }
+    }
+    if let Some(default_features) = core_pkg.features.get("default") {
         assert!(
-            allowed_core.contains(dep),
-            "uniserve-core normal dependency `{dep}` violates Layer 1 purity"
+            !default_features.iter().any(|f| f == "serde" || f == "dep:serde"),
+            "uniserve-core default features must never enable serde"
+        );
+    }
+
+    // 1b. `cli/` (`uniserve-cli`): decoupled from FFmpeg (`media`) and Hub downloads (`download`).
+    let (cli_pkg, cli_rel) = ws_packages
+        .get("uniserve-cli")
+        .expect("uniserve-cli must be in workspace");
+    assert_eq!(cli_rel, "cli", "uniserve-cli must live in cli/");
+    let cli_normal = normal_deps(cli_pkg);
+    for forbidden in ["media", "download", "hf-hub", "reqwest"] {
+        assert!(
+            !cli_normal.contains(forbidden),
+            "uniserve-cli normal dependency `{forbidden}` violates CLI isolation"
         );
     }
 

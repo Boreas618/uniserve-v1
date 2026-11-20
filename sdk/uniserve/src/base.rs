@@ -133,6 +133,82 @@ pub mod test_objects {
     }
 }
 
+/// Tag range in the top byte of an inline `imports::object` reply (`0x81..=0x87` carries 1..=7
+/// reply bytes directly in the low 56 bits of the `i64` return register without calling
+/// `uniserve_alloc` / `uniserve_free`).
+const INLINE_REPLY_MIN_TAG: u8 = 0x81;
+const INLINE_REPLY_MAX_TAG: u8 = 0x87;
+
+/// Decodes a unit (`0`) or inline-tagged (`0x81..=0x87`) reply returned by `imports::object`.
+/// Returns `None` when `packed` names a linear-memory allocation (`pack(ptr, len)`).
+#[cfg(any(target_arch = "wasm32", test))]
+fn decode_inline_object_reply(packed: i64) -> Option<Vec<u8>> {
+    if packed == 0 {
+        return Some(vec![0]);
+    }
+    let bits = packed as u64;
+    let tag = (bits >> 56) as u8;
+    if (INLINE_REPLY_MIN_TAG..=INLINE_REPLY_MAX_TAG).contains(&tag) {
+        let len = usize::from(tag & 0x07);
+        let bytes = bits.to_le_bytes();
+        return Some(bytes[..len].to_vec());
+    }
+    None
+}
+
+/// Fast-path wasm exports that eliminate redundant host↔guest `alloc`/`free` roundtrips for
+/// `Ok(())` replies and same-instance `Kernel::launch(typed)` dispatches.
+#[cfg(target_arch = "wasm32")]
+mod fast_exports {
+    /// Frees a 1-byte `Ok(())` (`[0u8]`) reply buffer inside wasm and returns `0` so the host
+    /// skips the re-entrant `uniserve_free` crossing; any other reply is returned untouched.
+    #[inline]
+    fn collapse_unit_reply(reply_packed: u64) -> u64 {
+        let (reply_ptr, reply_len) = crate::abi::unpack(reply_packed);
+        if reply_len == 1 && reply_ptr != 0 {
+            // SAFETY: `reply_ptr` points to the 1-byte reply buffer just returned by `dispatch`.
+            let tag = unsafe { *(reply_ptr as *const u8) };
+            if tag == 0 {
+                let _ = crate::abi::guest::take(reply_packed);
+                return 0;
+            }
+        }
+        reply_packed
+    }
+
+    /// Calls `dispatch(entry, method, input, len)` and collapses `Ok(())` replies to `0` so the
+    /// host does not cross back into `uniserve_free` on `()`-returning calls.
+    #[unsafe(no_mangle)]
+    extern "C" fn uniserve_invoke_fast(
+        dispatch: usize,
+        entry: usize,
+        method: u32,
+        input: usize,
+        len: usize,
+    ) -> u64 {
+        // SAFETY: `dispatch` is a registered `crate::abi::Dispatch` table entry of this module.
+        let dispatch: crate::abi::Dispatch =
+            unsafe { std::mem::transmute::<usize, crate::abi::Dispatch>(dispatch) };
+        collapse_unit_reply(dispatch(entry, method, input, len))
+    }
+
+    /// Intra-instance `Kernel::launch(typed)` fast path: encodes `typed` inside guest memory,
+    /// invokes `dispatch(entry, 0, ...)`, and collapses `Ok(())` to `0` so `launch_same_instance`
+    /// completes in 1 boundary crossing instead of 3 (`alloc` + `invoke` + `free`).
+    #[unsafe(no_mangle)]
+    extern "C" fn uniserve_launch(dispatch: usize, entry: usize, typed: u32) -> u64 {
+        let mut stack = [0u8; 10];
+        let Ok(encoded) = postcard::to_slice(&u64::from(typed), &mut stack) else {
+            return crate::abi::guest::give(&[]);
+        };
+        let (ptr, len) = crate::abi::unpack(crate::abi::guest::give(encoded));
+        // SAFETY: `dispatch` and `entry` name a registered `Kernel<O>` trampoline in this module.
+        let dispatch: crate::abi::Dispatch =
+            unsafe { std::mem::transmute::<usize, crate::abi::Dispatch>(dispatch) };
+        collapse_unit_reply(dispatch(entry, 0, ptr as usize, len as usize))
+    }
+}
+
 /// Calls method `method` of the base-object interface `interface` on handle `handle`.
 pub(crate) fn object_call(
     handle: u32,
@@ -142,8 +218,9 @@ pub(crate) fn object_call(
 ) -> Result<Vec<u8>> {
     #[cfg(target_arch = "wasm32")]
     {
-        // SAFETY: `interface` and `input` outlive the call; a non-negative result is a packed
-        // reply buffer allocated by `uniserve_alloc`.
+        // SAFETY: `interface` and `input` outlive the call; `FAILED` (`-1`) signals an error,
+        // `0` encodes `Ok(())`, top byte `0x81..=0x87` carries 1..=7 inline reply bytes, and any
+        // other positive value is a packed `(ptr, len)` buffer allocated by `uniserve_alloc`.
         let packed = unsafe {
             imports::object(
                 handle,
@@ -154,10 +231,13 @@ pub(crate) fn object_call(
                 input.len(),
             )
         };
-        match u64::try_from(packed) {
-            Ok(packed) => Ok(crate::abi::guest::take(packed)),
-            Err(_) => Err(failure()),
+        if packed == i64::from(crate::abi::FAILED) {
+            return Err(failure());
         }
+        if let Some(inline) = decode_inline_object_reply(packed) {
+            return Ok(inline);
+        }
+        Ok(crate::abi::guest::take(packed as u64))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -518,6 +598,11 @@ pub(crate) enum MetricKind {
 
 /// Records `value` for the metric `name` with `labels`.
 pub(crate) fn metric(kind: MetricKind, name: &str, labels: &[(&str, &str)], value: f64) {
+    let mut stack = [0u8; 256];
+    if let Ok(message) = postcard::to_slice(&(name, labels), &mut stack) {
+        Proxy::<dyn StatsObject>::new(0).metric(kind as u32, message, value);
+        return;
+    }
     let Ok(message) = crate::abi::encode(&(name, labels)) else {
         return;
     };
@@ -584,4 +669,33 @@ pub fn observation_stats(names: &[String]) -> Result<Vec<u8>> {
 /// Reads a JSON snapshot of the daemon's `events` observation table.
 pub fn observation_events(kinds: &[String], after_id: u64, limit: u32) -> Result<Vec<u8>> {
     Proxy::<dyn ObservationObject>::new(0).events_snapshot(kinds, after_id, limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_inline_object_reply;
+
+    fn pack_inline(bytes: &[u8]) -> i64 {
+        assert!((1..=7).contains(&bytes.len()));
+        let mut raw = [0u8; 8];
+        raw[..bytes.len()].copy_from_slice(bytes);
+        raw[7] = 0x80 | (bytes.len() as u8);
+        u64::from_le_bytes(raw) as i64
+    }
+
+    #[test]
+    fn inline_object_reply_decodes_unit_and_short_payloads_without_colliding_with_failed_or_ptrs() {
+        assert_eq!(decode_inline_object_reply(0), Some(vec![0]));
+        assert_eq!(decode_inline_object_reply(i64::from(crate::abi::FAILED)), None);
+        // Any heap pointer below 2 GiB has top bit 0 and must not match the inline range.
+        let heap = crate::abi::pack(0x1000, 16) as i64;
+        assert_eq!(decode_inline_object_reply(heap), None);
+
+        for len in 1..=7usize {
+            let payload: Vec<u8> = (0..len).map(|i| (i as u8) * 37 + 1).collect();
+            let packed = pack_inline(&payload);
+            assert_ne!(packed, i64::from(crate::abi::FAILED));
+            assert_eq!(decode_inline_object_reply(packed), Some(payload));
+        }
+    }
 }

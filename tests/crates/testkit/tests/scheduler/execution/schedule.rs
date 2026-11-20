@@ -1,4 +1,4 @@
-//! The schedule a scheduler calls (`specs/design.md` §4.4, `engine::scheduler::package`): the
+//! The schedule a scheduler calls: the
 //! deployment's module covers the built-in one at `"schedule"`, a switch serves a generation's
 //! module from the next step and a rollback the one it replaced, and a schedule that traps is the
 //! package's fault: the scheduler serves the kept or a fresh instance, and a fresh instance that

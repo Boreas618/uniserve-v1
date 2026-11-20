@@ -362,6 +362,7 @@ dependencies = [
 name = "builtin-kernels"
 version = "2.0.0"
 dependencies = [
+ "accept",
  "layers",
  "uniserve",
 ]
@@ -5508,7 +5509,6 @@ dependencies = [
  "daemon",
  "engine",
  "libc",
- "media",
  "mimalloc",
  "platform",
  "procfs",
@@ -5530,6 +5530,8 @@ dependencies = [
 name = "uniserve-core"
 version = "2.0.0"
 dependencies = [
+ "serde",
+ "uniserve-core",
  "verus_builtin",
  "verus_builtin_macros",
  "vstd",

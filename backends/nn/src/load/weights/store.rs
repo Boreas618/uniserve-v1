@@ -27,8 +27,8 @@
 //!
 //! Conversion happens here and nowhere else, and its output goes straight to retained storage
 //! through [`RetainedWeights`], which execution implements over the Storage Server and its
-//! device mappings and [`CpuWeights`] implements over host memory. `nn` owns no device memory: a
-//! weight is the tensor the store returned for its key.
+//! device mappings. `nn` owns no device memory: a weight is the tensor the store returned for its
+//! key.
 //!
 //! ## Meta loading
 //!
@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use sha2::{Digest, Sha256};
-use tensor::{DType, Device, Shape, Tensor};
+use tensor::{DType, Shape, Tensor};
 
 use super::super::shards::{FileIdentity, TensorLocation, numel};
 use crate::error::{Error, Result};
@@ -354,50 +354,6 @@ pub trait RetainedWeights {
     ///
     /// When the store cannot hold the table.
     fn writable(&self, key: &WeightKey, shape: &Shape) -> Result<Tensor>;
-}
-
-/// Retained storage on the CPU device: every published weight is a CPU tensor holding its bytes.
-///
-/// A model loaded through this store computes on the CPU device, where each fused operator runs
-/// its formula in tensor operations: the load of a host check, and of the reference a device
-/// check compares with.
-#[derive(Default)]
-pub struct CpuWeights {
-    /// The weights published so far, by key.
-    held: RefCell<HashMap<WeightKey, Tensor>>,
-}
-
-impl CpuWeights {
-    /// A store that holds nothing yet.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The keys of the weights published so far, in no particular order.
-    pub fn keys(&self) -> Vec<WeightKey> {
-        self.held.borrow().keys().cloned().collect()
-    }
-}
-
-impl RetainedWeights for CpuWeights {
-    fn retained(&self, key: &WeightKey, shape: &Shape) -> Result<Option<Tensor>> {
-        match self.held.borrow().get(key) {
-            Some(tensor) => Ok(Some(tensor.reshape(shape.clone())?)),
-            None => Ok(None),
-        }
-    }
-
-    fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> Result<Tensor> {
-        let tensor = Tensor::from_raw_buffer(bytes, key.dtype, shape.dims(), &Device::Cpu)?;
-
-        self.held.borrow_mut().insert(key.clone(), tensor.clone());
-        Ok(tensor)
-    }
-
-    fn writable(&self, key: &WeightKey, shape: &Shape) -> Result<Tensor> {
-        // A writable table is one load's own: it is never returned for a later key.
-        Ok(Tensor::zeros(shape.dims(), key.dtype, &Device::Cpu)?)
-    }
 }
 
 /// Retained storage of a profile run: every weight is a meta tensor, and nothing is read or

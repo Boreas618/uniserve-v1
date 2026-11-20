@@ -1,4 +1,4 @@
-//! Probe points in a package's own functions (`specs/design.md` §9): a copy of the module whose
+//! Probe points in a package's own functions: a copy of the module whose
 //! chosen functions report their entry and exit to the base.
 //!
 //! A function of an interface is observed by the base itself, which makes the call and reads its

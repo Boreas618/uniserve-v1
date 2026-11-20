@@ -1,6 +1,5 @@
 //! Read-only SQL query engine over the daemon's two observation tables (`stats` and `events`),
-//! registered as a byte-stream [`Handler`](uniserve::handler::Handler) at `/admin/query`
-//! (`specs/core.md` §3.6, §8 C6).
+//! registered as a byte-stream [`Handler`](uniserve::handler::Handler) at `/admin/query`.
 //!
 //! Compiles to `wasm32-unknown-unknown` with zero DataFusion or Arrow dependency.
 

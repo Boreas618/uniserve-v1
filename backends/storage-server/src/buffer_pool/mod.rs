@@ -1,17 +1,59 @@
 //! Storage-server adapter over [`uniserve_core::buffer_pool`].
 //!
-//! The pure `BufferPool` state machine lives in `uniserve-core` (`specs/core.md` §8 C2). This
+//! The pure `BufferPool` state machine lives in `uniserve-core`. This
 //! module re-exports it, supplies [`limits`] from [`storage::ServerSettings`], records traces to
 //! disk ([`trace`]), and adapts the verification CLI ([`replay`], [`plane`], [`enumeration`]) onto
 //! the shared [`uniserve_core::harness`].
 
-pub(crate) mod serde_image;
+pub(crate) mod serde_image {
+    use serde::de::Error as _;
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use uniserve_core::buffer_pool::BufferPool;
+    use uniserve_core::buffer_pool::image::PoolImage;
+
+    /// Borrowed wrapper serializing a [`BufferPool`] via its [`PoolImage`].
+    pub(crate) struct PoolRef<'a>(pub(crate) &'a BufferPool);
+
+    impl Serialize for PoolRef<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.0
+                .to_image()
+                .map_err(S::Error::custom)?
+                .serialize(serializer)
+        }
+    }
+
+    /// Owned wrapper deserializing a [`BufferPool`] via its [`PoolImage`].
+    pub(crate) struct PoolOwned(pub(crate) BufferPool);
+
+    impl<'de> Deserialize<'de> for PoolOwned {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let image = PoolImage::deserialize(deserializer)?;
+            BufferPool::from_image(image)
+                .map(PoolOwned)
+                .map_err(D::Error::custom)
+        }
+    }
+
+    /// Encodes `pool` into a MessagePack image byte vector.
+    #[cfg_attr(not(any(test, feature = "verification")), allow(dead_code))]
+    pub(crate) fn to_vec(pool: &BufferPool) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+        rmp_serde::to_vec(&PoolRef(pool))
+    }
+
+    /// Decodes a [`BufferPool`] from a MessagePack image byte slice.
+    #[cfg_attr(not(any(test, feature = "verification")), allow(dead_code))]
+    pub(crate) fn from_slice(bytes: &[u8]) -> Result<BufferPool, rmp_serde::decode::Error> {
+        rmp_serde::from_slice::<PoolOwned>(bytes).map(|p| p.0)
+    }
+}
 pub mod trace;
-#[cfg(any(test, feature = "verification"))]
+#[cfg(feature = "verification")]
 pub mod enumeration;
-#[cfg(any(test, feature = "verification"))]
+#[cfg(feature = "verification")]
 pub mod plane;
-#[cfg(any(test, feature = "verification"))]
+#[cfg(feature = "verification")]
 pub mod replay;
 
 use std::time::Duration;

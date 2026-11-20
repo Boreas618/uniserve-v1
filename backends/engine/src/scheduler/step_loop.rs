@@ -1,4 +1,4 @@
-//! Unified single step loop over `uniserve-core` (`specs/core.md` §8 C4).
+//! Unified single step loop over `uniserve-core`.
 //!
 //! One model-agnostic, phase-free, modality-free execution loop:
 //! 1. Demand comes from `Model::next` (any architecture: causal LM, speculative drafter, hybrid
@@ -41,7 +41,7 @@ pub struct NextCall {
     pub drafts: Vec<Token>,
 }
 
-/// What `Model::forward` returns for one request in a step (`specs/design.md` §5.2).
+/// What `Model::forward` returns for one request in a step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepOutputs {
     /// Tokens produced by the model's own `sample` operator call.
@@ -179,7 +179,7 @@ pub trait StepModel {
 pub type ScheduleFn = Box<dyn FnMut(&[(u64, u32)], Budget, u32) -> Vec<Batch> + Send>;
 
 /// One unified step loop joining `Scheduler`, `Executor`, `Contexts`, `Requests`, `Registry`,
-/// `TierRegistry`, and operator-dispatched `sample`/`accept` (`specs/core.md` C3 + C4).
+/// `TierRegistry`, and operator-dispatched `sample`/`accept`.
 pub struct StepLoop {
     scheduler: Scheduler,
     executor: Executor,
@@ -286,7 +286,7 @@ impl StepLoop {
             .map_err(|f| Error::Invalid(format!("{f:?}")))
     }
 
-    /// Seals all registries once deployment `main` completes (`specs/core.md` §3.4).
+    /// Seals all registries once deployment `main` completes.
     pub fn seal(&mut self) {
         self.schedules.seal();
         self.samples.seal();

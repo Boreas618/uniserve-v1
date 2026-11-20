@@ -1,4 +1,4 @@
-//! The checkpoint a model is opened from, and the [`Load`] operator (`specs/core.md` §5.1).
+//! The checkpoint a model is opened from, and the [`Load`] operator.
 
 use std::ops::Range;
 
@@ -221,7 +221,7 @@ impl<'checkpoint> Weights<'checkpoint> {
     }
 }
 
-/// Brings one tensor of a model onto the device as the model computes with it (`specs/core.md`
+/// Brings one tensor of a model onto the device as the model computes with it (the architecture documentation
 /// §5.1).
 ///
 /// A call's key is `load/<load_format>/<element type>`. The first segment is the deployment's

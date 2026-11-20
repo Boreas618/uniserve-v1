@@ -1,6 +1,6 @@
 //! Subprocess backend and pluggable sources for checkpoint resolution and downloads.
 //!
-//! Per `specs/core.md` §2.3 and §8 (C6), checkpoint resolution and Hugging Face Hub downloads run
+//! Per the architecture documentation and §8 (C6), checkpoint resolution and Hugging Face Hub downloads run
 //! in a dedicated child process (`uniserve-download`) over a typed [`service::Connection`]
 //! socketpair so the daemon stays free of `hf-hub` and HTTP clients.
 

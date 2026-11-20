@@ -1,4 +1,4 @@
-//! A serving engine's generation update (`specs/updates.md` §3.1, `docs/admin.md` "Updates"):
+//! A serving engine's generation update:
 //! the jobs that make the next generation of kernel modules and of the deployment's schedule
 //! ready beside the serving one, switch to it at one batch boundary, and end its trial in a commit
 //! or a rollback.
@@ -81,7 +81,7 @@ pub(crate) struct Options {
 }
 
 /// Makes generation `generation` of kernels ready beside the serving one on every worker
-/// (`Prepare`, `specs/updates.md` §3.1).
+/// (`Prepare`, the architecture documentation).
 ///
 /// Every call a launch table of the devices names the modules its kernel reached (`ops::call`):
 /// those a device's serving generation lacks are compiled through the compile cache and loaded on

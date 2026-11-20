@@ -889,15 +889,6 @@ impl Client {
         }
     }
 
-    /// See [`Request::Handoff`]: how the full pages of `handoff` reach the decode replica, as
-    /// the deployment's KV program, or the default rule, decides.
-    pub fn handoff_path(&mut self, handoff: uniserve::kv::Handoff) -> Result<uniserve::kv::Path> {
-        match self.request(&Request::Handoff { handoff }, &[])?.0 {
-            Response::Handoff { path } => Ok(path),
-            other => Err(unexpected("handoff", &other)),
-        }
-    }
-
     /// See [`Request::ProgramRecords`]: what the deployment's KV program logged and how its
     /// outputs fared since the last call, oldest first.
     pub fn program_records(&mut self) -> Result<Vec<ProgramRecord>> {

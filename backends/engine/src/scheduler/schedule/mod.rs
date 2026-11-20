@@ -1,4 +1,4 @@
-//! A scheduler's step (`specs/scheduler-design.md` §3.2 to §3.6): a request's arrival
+//! A scheduler's step: a request's arrival
 //! ([`Scheduler::add_request`]), the step that assembles the batches that fit now
 //! ([`Scheduler::schedule`]), the admission and placement of waiting requests, the blocks running
 //! requests ask for ahead of their next call, and preemption and starvation.
@@ -779,7 +779,7 @@ impl Scheduler {
         }
     }
 
-    /// Stall watchdog (`specs/core.md` §4.2): when any group has room and a ready running or
+    /// Stall watchdog: when any group has room and a ready running or
     /// waiting request has gone past `starvation_timeout` without progress, fires
     /// `Fault::Stalled` so the schedule rolls back (on trial) or is unregistered to let
     /// `uniserve-builtins` `arrival` take over without failing any request.

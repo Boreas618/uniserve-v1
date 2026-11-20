@@ -1,13 +1,12 @@
-//! MiniMax-H3 video pipeline rules interface (`Video`), relocated from `crates/uniserve`
-//! (`specs/core.md` §7).
+//! MiniMax-H3 video pipeline rules interface (`Video`).
 //!
-//! Wire types match `proto::video` (`crates/proto/src/video_pipeline.rs`) field-for-field so
-//! the engine's `Video` rules client communicates with this package over postcard.
+//! Re-exports the authoritative wire types and [`METHODS`] table from [`uniserve::video`] so the
+//! engine's `Video` rules client (`proto::video`) and this package share one compile-time checked
+//! postcard schema with zero manual mirrors.
 
 use std::any::Any;
 use std::marker::PhantomData;
 
-use serde::{Deserialize, Serialize};
 use uniserve::checkpoint::Checkpoint;
 use uniserve::interface::{self, Access, Interface, output, unknown};
 use uniserve::model::Model;
@@ -15,8 +14,13 @@ use uniserve::options::Quantization;
 use uniserve::tensor::DType;
 use uniserve::{Error, Result, abi};
 
-pub use processing::protocol::video::{ConditionRole, Resolution};
-pub use uniserve::phase::Phase;
+pub use uniserve::video::{
+    AudioFormat, Block, Clip, Component, ConditionBounds, ConditionMediaKind, ConditionPiece,
+    ConditionRole, ConditionShape, Description, EncoderLayout, Encoding, Extent, LatentShape,
+    Layout, LayoutCapacity, METHODS, MediaFormat, Partition, PatchFormat, Phase, Pipeline,
+    PixelNorm, Precision, Product, ProductSpec, RequestKind, Resolution, Splice, Step,
+    VideoRequest, VisionTokens, method,
+};
 
 /// Registers the video model `M` and its pipeline rules `V` under `architecture`.
 pub fn register<M: Model, V: Video>(architecture: &str) {
@@ -30,31 +34,6 @@ pub struct Sources {
     pub checkpoint: Checkpoint,
     pub base: Option<Checkpoint>,
     pub adapter: Option<Checkpoint>,
-}
-
-/// One component of a pipeline as a model composes its checkpoint.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Component {
-    pub name: String,
-    pub weights: bool,
-    pub base: bool,
-    pub adapted: bool,
-    pub precision: Precision,
-}
-
-/// How the base reads a component's projections.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Precision {
-    Dense,
-    Converted(Vec<(String, Encoding)>),
-    Calibrated(Vec<(String, String)>),
-}
-
-/// The encoding a projection converted at load takes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Encoding {
-    Fp8,
-    Nvfp4,
 }
 
 /// What a video model states of its pipeline and its requests beside its [`Model`].
@@ -111,45 +90,6 @@ pub trait Video: Sized + 'static {
     fn splices(&self, frames: u32) -> Result<Vec<Splice>>;
 }
 
-/// The methods of [`Video`] in their declaration order.
-pub const METHODS: &[&str] = &[
-    "compose",
-    "open",
-    "pipeline",
-    "condition_capacity",
-    "text_width",
-    "conditioning_width",
-    "sample_type",
-    "raster_type",
-    "waveform_type",
-    "audio_rate",
-    "frame_rate",
-    "decode_window",
-    "format",
-    "timeline",
-    "timelines",
-    "video_units",
-    "resolutions",
-    "requests",
-    "capacity_unit",
-    "condition_bounds",
-    "condition_rows",
-    "largest_conditions",
-    "vision_tokens",
-    "vision_grid",
-    "description",
-    "encoder_layout",
-    "layout",
-    "schedule",
-    "condition_pieces",
-    "latent_rows",
-    "clip_start",
-    "layout_of",
-    "pcm_window",
-    "pixel_norm",
-    "splices",
-];
-
 trait Rules {
     fn call(&self, method: u32, input: &[u8]) -> Result<Vec<u8>>;
 }
@@ -157,7 +97,7 @@ trait Rules {
 impl Interface for dyn Rules {
     const NAME: &'static str = "Video";
     const METHODS: &'static [&'static str] = METHODS;
-    const ACCESS: &'static [Access] = &[Access::Read; 35];
+    const ACCESS: &'static [Access] = &[Access::Read; METHODS.len()];
 
     fn dispatch(rules: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
         rules.call(method, input)
@@ -264,207 +204,4 @@ impl<V: Video> Rules for Typed<V> {
             other => Err(unknown(<dyn Rules as Interface>::NAME, other)),
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
-pub struct MediaFormat {
-    pub pixels: PixelNorm,
-    pub patches: PatchFormat,
-    pub audio: AudioFormat,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
-pub struct PatchFormat {
-    pub side: u32,
-    pub temporal: u32,
-    pub merge: u32,
-    pub channels: u32,
-    pub norm: PixelNorm,
-    pub dtype: DType,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum Product {
-    ConditionPixels,
-    ConditionSamples,
-    VisionPixels,
-    Conditioning,
-    VideoLatents,
-    AudioLatents,
-    VideoUnits,
-    VideoTail,
-    EncodedUnits,
-    AudioSamples,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Extent {
-    Request,
-    Unit,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProductSpec {
-    pub product: Product,
-    pub writer: Phase,
-    pub reader: Phase,
-    pub extent: Extent,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Block {
-    pub name: String,
-    pub phases: Vec<Phase>,
-    pub partition: Partition,
-    pub components: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Pipeline {
-    pub phases: Vec<Phase>,
-    pub products: Vec<ProductSpec>,
-    pub blocks: Vec<Block>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Partition {
-    Group,
-    Units { carries: bool },
-    First,
-    With(Phase),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
-pub struct Layout {
-    pub video: LatentShape,
-    pub audio: Option<LatentShape>,
-    pub text_rows: u32,
-    pub condition_rows: u32,
-    pub condition_elements: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
-pub struct LatentShape {
-    pub channels: u32,
-    pub frames: u32,
-    pub height: u32,
-    pub width: u32,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct EncoderLayout {
-    pub rows: u32,
-    pub tokens: u32,
-    pub images: Vec<[u32; 3]>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct VideoRequest {
-    pub width: u32,
-    pub height: u32,
-    pub frames: u32,
-    pub fps: u32,
-    pub roles: Vec<ConditionRole>,
-    pub text_tokens: u32,
-    pub conditions: Vec<ConditionShape>,
-    pub vision_spans: Vec<(u32, u32)>,
-    pub condition_rows: Option<u32>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct ConditionShape {
-    pub role: ConditionRole,
-    pub frames: u32,
-    pub height: u32,
-    pub width: u32,
-    pub audio_samples: u32,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct ConditionPiece {
-    pub condition: u32,
-    pub role: ConditionRole,
-    pub rows: u32,
-    pub audio_rows: u32,
-    pub pixels: Option<Vec<usize>>,
-    pub track: Option<Vec<usize>>,
-    pub draw: Option<LatentShape>,
-    pub draw_offset: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct AudioFormat {
-    pub channels: u32,
-    pub hop: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
-pub struct PixelNorm {
-    pub mean: [f32; 3],
-    pub std: [f32; 3],
-}
-
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
-pub struct Step {
-    pub index: u32,
-    pub count: u32,
-    pub sigma: f32,
-    pub sigma_next: f32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
-pub struct Clip {
-    pub frames: u32,
-    pub height: u32,
-    pub width: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct Splice {
-    pub keep: u32,
-    pub overlap: u32,
-    pub first: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LayoutCapacity {
-    pub text_rows: u32,
-    pub condition_rows: u32,
-    pub frames: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RequestKind {
-    pub roles: Vec<ConditionRole>,
-    pub media: ConditionMedia,
-    pub vision_blocks: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ConditionMedia {
-    None,
-    Resolution,
-    Client,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VisionTokens {
-    pub placeholder: u32,
-    pub merge: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConditionBounds {
-    pub rows: u32,
-    pub pixels: u32,
-    pub samples: u32,
-    pub patches_per_token: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Description {
-    pub takes_conditions: bool,
-    pub denoise_steps: u32,
-    pub details: Vec<u8>,
 }

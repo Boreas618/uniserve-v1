@@ -11,7 +11,7 @@
 //! context lacks is an error.
 //!
 //! The deployment's revision records the key of every module its engines loaded
-//! (`EngineArgs::module_keys`, `specs/design.md` §7), so a restart of the revision finds its
+//! (`EngineArgs::module_keys`, the architecture documentation), so a restart of the revision finds its
 //! modules by that record: a key the record holds is looked up in the cache's roots alone, with no
 //! compile request and no compile job. A key outside the record goes through the compile jobs,
 //! and every key the process loads is reported to the daemon ([`loaded_keys`]), which adds it to

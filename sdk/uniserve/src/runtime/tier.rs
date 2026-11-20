@@ -1,4 +1,4 @@
-//! Tiers: where the base keeps blocks that are not on a device (`specs/core.md` §5.2–§5.4).
+//! Tiers: where the base keeps blocks that are not on a device.
 //!
 //! A shared block is named by its [`Key`]. When a request maps a key no device holds, the base
 //! asks the registered tiers for it, and when it needs room it moves a shared block to one. A

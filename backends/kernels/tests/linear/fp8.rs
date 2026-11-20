@@ -11,12 +11,93 @@
 
 use crate::support;
 
-use nn::functional::{dynamic_scales, linear_fp8};
-use nn::{DType, Tensor};
+use nn::{DType, Device, Tensor};
 use ops::Tolerance;
-use ops::dynamic_scale::{FP8_RANGE, NVFP4_RANGE};
+use ops::dynamic_scale::{self, DynamicScale, FLOOR, FP8_RANGE, NVFP4_RANGE};
+use ops::fp8::{E4M3_MAX, Fp8Gemm, Fp8GemmArgs, Fp8Quantize, Fp8QuantizeArgs};
+use ops::reduce::{self, Function, Reduce};
 use support::Bench;
 use support::operands::{assert_close, real, reals, values};
+
+fn dynamic_scales(x: &Tensor, weight_amax: &Tensor, range: f32) -> nn::Result<(Tensor, Tensor)> {
+    if matches!(x.device(), Device::Cpu) {
+        let amax = x
+            .to_dtype(DType::F32)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?
+            .max(FLOOR);
+        let weight = weight_amax
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?[0];
+        return Ok((
+            Tensor::new(&[range / amax], &Device::Cpu)?,
+            Tensor::new(&[(amax / range) * (weight / range)], &Device::Cpu)?,
+        ));
+    }
+    let count = x.dims()[0];
+    let partials = ops::empty((count, 1), x.dtype())?;
+    ops::call::<Reduce>(reduce::Args {
+        x: ops::operand(x)?,
+        out: ops::operand(&partials)?,
+        axes: &[1],
+        function: Function::AbsMax,
+    })?;
+    let encode = ops::empty(1, DType::F32)?;
+    let alpha = ops::empty(1, DType::F32)?;
+    ops::call::<DynamicScale>(dynamic_scale::Args {
+        partials: ops::operand(&partials.flatten_all()?)?,
+        weight_amax: ops::operand(weight_amax)?,
+        encode: ops::operand(&encode)?,
+        alpha: ops::operand(&alpha)?,
+        range,
+        floor: FLOOR,
+    })?;
+    Ok((encode, alpha))
+}
+
+fn linear_fp8(
+    x: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    encode: &Tensor,
+    alpha: &Tensor,
+) -> nn::Result<Tensor> {
+    if matches!(x.device(), Device::Cpu) {
+        let limit = f64::from(E4M3_MAX);
+        let encoded = x
+            .to_dtype(DType::F32)?
+            .broadcast_mul(&encode.reshape(())?)?
+            .clamp(-limit, limit)?
+            .to_dtype(DType::F8E4M3)?
+            .to_dtype(DType::F32)?;
+        let mut product = encoded
+            .matmul(&weight.to_dtype(DType::F32)?.t()?)?
+            .broadcast_mul(&alpha.reshape(())?)?;
+        if let Some(bias) = bias {
+            product = product.broadcast_add(&bias.to_dtype(DType::F32)?)?;
+        }
+        return Ok(product.to_dtype(x.dtype())?);
+    }
+    let (m, k) = x.dims2()?;
+    let n = weight.dims()[0];
+    let codes = ops::empty((m, k), DType::F8E4M3)?;
+    ops::call::<Fp8Quantize>(Fp8QuantizeArgs {
+        input: ops::operand(x)?,
+        out: ops::operand(&codes)?,
+        encode: ops::operand(encode)?,
+    })?;
+    let out = ops::empty((m, n), x.dtype())?;
+    ops::call::<Fp8Gemm>(Fp8GemmArgs {
+        input: ops::operand(&codes)?,
+        weight: ops::operand(weight)?,
+        bias: bias.map(ops::operand).transpose()?,
+        out: ops::operand(&out)?,
+        alpha: ops::operand(alpha)?,
+    })?;
+    Ok(out)
+}
 
 #[test]
 fn the_dynamic_scales_are_the_cpus_bit_for_bit() {

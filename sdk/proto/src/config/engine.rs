@@ -22,6 +22,147 @@ use crate::request::wire::Predecessor;
 use crate::request::{PrefixCacheDtype, StandbyStorage};
 use uniserve::options::Quantization;
 
+/// Declarative scheduling options (`scheduler_config`) stated in a package's configuration.
+///
+/// Contains only the options an operator can state in configuration; runtime values resolved from
+/// other configuration sections and the workers' captured buckets live on [`SchedulerConfig`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
+#[serde(default, deny_unknown_fields)]
+pub struct SchedulerOptions {
+    /// Waiting requests, and finished ones with undelivered events, before
+    /// a submission is refused as overloaded; unbounded when unset.
+    #[reload(step)]
+    pub max_queued_requests: Option<NonZeroUsize>,
+    /// Prompt tokens one request prefills in one step, the scheduling policy's
+    /// `chunked_prefill_size` argument; unset, the policy package's manifest declares it
+    /// (`[parameters]`), which is its one source. Token models only.
+    #[reload(step)]
+    pub chunked_prefill_size: Option<NonZeroUsize>,
+    /// Calls assembled into one forward batch; once resolved, the largest bucket of the ranks'
+    /// buckets, which is what the workers accept.
+    #[reload(step)]
+    pub max_batch: NonZeroUsize,
+    /// The fuel (wasmtime's count of executed instructions) of each call into the deployment's
+    /// schedule; a call that runs past it is the package's fault.
+    #[reload(generation)]
+    pub schedule_fuel: NonZeroU64,
+    /// How long a running request that waits for no transfer may go without progressing before
+    /// the scheduler ends it as starved.
+    #[serde(with = "values::duration")]
+    #[reload(step)]
+    pub starvation_timeout: Duration,
+    /// The smallest prefix-hit deepening worth fetching from another tier, in tokens: a shorter
+    /// hit is computed faster than it is fetched.
+    #[reload(step)]
+    pub prefetch_min_tokens: u32,
+}
+
+impl Default for SchedulerOptions {
+    fn default() -> Self {
+        Self {
+            max_queued_requests: None,
+            chunked_prefill_size: None,
+            max_batch: positive(DEFAULT_MAX_BATCH),
+            schedule_fuel: DEFAULT_SCHEDULE_FUEL,
+            starvation_timeout: DEFAULT_STARVATION_TIMEOUT,
+            prefetch_min_tokens: DEFAULT_PREFETCH_MIN_TOKENS,
+        }
+    }
+}
+
+impl From<SchedulerOptions> for SchedulerConfig {
+    fn from(options: SchedulerOptions) -> Self {
+        Self {
+            max_queued_requests: options.max_queued_requests,
+            chunked_prefill_size: options.chunked_prefill_size,
+            max_batch: options.max_batch,
+            schedule_fuel: options.schedule_fuel,
+            starvation_timeout: options.starvation_timeout,
+            prefetch_min_tokens: options.prefetch_min_tokens,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&SchedulerConfig> for SchedulerOptions {
+    fn from(config: &SchedulerConfig) -> Self {
+        Self {
+            max_queued_requests: config.max_queued_requests,
+            chunked_prefill_size: config.chunked_prefill_size,
+            max_batch: config.max_batch,
+            schedule_fuel: config.schedule_fuel,
+            starvation_timeout: config.starvation_timeout,
+            prefetch_min_tokens: config.prefetch_min_tokens,
+        }
+    }
+}
+
+/// How a change of `mem_fraction_static` from `previous` to `next` takes effect: a lower share
+/// in the serving engines, which give back what it leaves no room for (`step`); a higher one, and
+/// a start, as a new epoch, whose ranks divide the larger share.
+pub fn fraction_effect(previous: Option<&f64>, next: &f64) -> crate::reload::Effect {
+    match previous {
+        Some(previous) if next <= previous => crate::reload::Effect::Step,
+        _ => crate::reload::Effect::Epoch,
+    }
+}
+
+/// How a change of `worker_groups` from `previous` to `next` takes effect: at the next step when
+/// the groups differ only in their queue depths and in lowered per-group GPU shares (as
+/// [`fraction_effect`]); otherwise, and at a start, as a new epoch.
+pub fn worker_groups_effect(
+    previous: Option<&[WorkerGroupConfig]>,
+    next: &[WorkerGroupConfig],
+) -> crate::reload::Effect {
+    let layout = |groups: &[WorkerGroupConfig]| -> Vec<WorkerGroupConfig> {
+        groups
+            .iter()
+            .cloned()
+            .map(|mut group| {
+                group.queue_depth = 0;
+                group.mem_fraction_static = None;
+                group
+            })
+            .collect()
+    };
+    let Some(previous) = previous else {
+        return crate::reload::Effect::Epoch;
+    };
+    if previous.len() != next.len() {
+        return crate::reload::Effect::Epoch;
+    }
+    let lowered = previous.iter().zip(next.iter()).all(|(before, after)| {
+        match (before.mem_fraction_static, after.mem_fraction_static) {
+            (Some(before), Some(after)) => after <= before,
+            (None, None) => true,
+            _ => false,
+        }
+    });
+    if lowered && layout(previous) == layout(next) {
+        crate::reload::Effect::Step
+    } else {
+        crate::reload::Effect::Epoch
+    }
+}
+
+/// How a change of [`ParallelConfig`] takes effect: `Step` when only worker-group queue depths or
+/// lowered per-group GPU shares changed, and `Epoch` otherwise.
+fn parallel_effect(
+    previous: Option<&ParallelConfig>,
+    next: &ParallelConfig,
+) -> crate::reload::Effect {
+    let Some(previous) = previous else {
+        return crate::reload::Effect::Epoch;
+    };
+    if previous.tensor_parallel_size != next.tensor_parallel_size
+        || previous.data_parallel_size != next.data_parallel_size
+        || previous.engine_host != next.engine_host
+    {
+        return crate::reload::Effect::Epoch;
+    }
+    worker_groups_effect(Some(&previous.worker_groups), &next.worker_groups)
+}
+
 /// Default maximum calls selected by one generation scheduling pass.
 pub const DEFAULT_MAX_BATCH: usize = 128;
 /// Default token budget for one generation scheduling pass.
@@ -71,7 +212,7 @@ pub struct SchedulerConfig {
     #[reload(generation)]
     pub draft_tokens: usize,
     /// The fuel (wasmtime's count of executed instructions) of each call into the deployment's
-    /// schedule (`specs/design.md` §4.4); a call that runs past it is the package's fault.
+    /// schedule; a call that runs past it is the package's fault.
     #[reload(generation)]
     pub schedule_fuel: NonZeroU64,
     /// How long a running request that waits for no transfer may go without progressing before
@@ -249,59 +390,80 @@ pub struct ParallelConfig {
     pub worker_groups: Vec<WorkerGroupConfig>,
 }
 
-/// Everything an epoch's engine processes are built from (§7.1, §7.7).
+/// Everything an epoch's engine processes are built from.
 ///
 /// The leader daemon resolves it once from the serving options and hands the same value to every
-/// engine process of the epoch. Any change to it is a new epoch, except a change to a value that
-/// is a package's parameter or that the serving engine takes in place;
-/// [`EngineConfig::build_part`] tells the two apart. Which package fills each kernel is no part
-/// of it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// engine process of the epoch. [`crate::reload::Reload`] is the single authoritative
+/// classification of how each field change takes effect ([`EngineConfig::requires_epoch`]);
+/// [`EngineConfig::build_part`] hashes the fields that can build a new epoch into a deterministic
+/// build identity ([`BuildPart::identity`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
     /// The build the epoch's engines run ([`crate::BUILD`]): the build of the daemon image that
     /// started them, which every engine reports at its hello. A daemon that moved to an image of
     /// another build serves the epoch on, and its next update is an epoch, whose engines it starts
     /// from its own image (`docs/admin.md`, Updates).
+    #[reload(epoch)]
     pub executable: String,
     /// The model and its numerical representation.
+    #[reload(epoch)]
     pub model: ModelConfig,
     /// The ranks' division of the model and the requests.
+    #[reload(by = parallel_effect)]
     pub parallel: ParallelConfig,
     /// Concurrently running requests: the request slots every rank holds, or the fewer its share
     /// of its GPU holds.
+    #[reload(epoch)]
     pub max_running_requests: NonZeroUsize,
     /// Token work admitted in one scheduling step; the engine's default when unset.
+    #[reload(step)]
     pub max_num_batched_tokens: Option<NonZeroUsize>,
     /// The most likely tokens a request may ask for at a generated or a prompt position
     /// (`top_logprobs`, `prompt_logprobs`): every sampling graph computes this many for each row
     /// it samples, so it is a property of the captured graphs and a request asking for more is
     /// refused. Zero reports no candidate.
+    #[reload(generation)]
     pub max_logprobs: u32,
+    #[reload(fields)]
     pub device: DeviceConfig,
+    #[reload(fields)]
     pub scheduler: SchedulerConfig,
+    #[reload(daemon)]
     pub media: MediaConfig,
     /// Each rank's share of its device's storage.
+    #[reload(by = fraction_effect)]
     pub mem_fraction_static: f64,
+    #[reload(epoch)]
     pub load: LoadConfig,
+    #[reload(fields)]
     pub kv_cache: KvCacheConfig,
+    #[reload(fields)]
     pub moe: MoeConfig,
+    #[reload(generation)]
     pub cuda_graph: CudaGraphConfig,
     /// The compile cache each engine process compiles and finds its modules through, read at
     /// the process's start.
     #[serde(default)]
+    #[reload(epoch)]
     pub compile: CompileConfig,
+    #[reload(fields)]
     pub worker: WorkerConfig,
+    #[reload(fields)]
     pub speculative: SpeculativeConfig,
+    #[reload(epoch)]
     pub video: VideoConfig,
+    #[reload(fields)]
     pub profiling: ProfilingConfig,
     /// The KV events the schedulers publish, a step value ([`Tuning::kv_events`]).
+    #[reload(fields)]
     pub kv_events: KvEventsConfig,
     /// The deployment's root package, when it depends on the interface crate: the base builds
     /// it into the deployment's module, and a model the module registers for the checkpoint's
     /// architecture serves in place of the engine's own family of it. `None` serves the engine's
     /// families alone.
     #[serde(default)]
+    #[reload(generation)]
     pub package: Option<Package>,
 }
 
@@ -326,21 +488,27 @@ impl EngineConfig {
             && (dedicated || (self.parallel.data_parallel_size.get() > 1 && single_ranks))
     }
 
-    /// The part of this configuration that makes the epoch's build ([`BuildPart`]): two
-    /// configurations whose build parts differ need a new epoch, and two whose build parts agree
-    /// differ at most in what the generation layer changes in place (§7.7).
+    /// Whether moving an engine from `self` to `next` requires starting a new epoch, according
+    /// to the single authoritative [`crate::reload::Reload`] classification on [`EngineConfig`].
     ///
-    /// Every field of the configuration, and of each of its sections that holds a value of both
-    /// layers, is classified by name here, and the destructuring is exhaustive: a field added to
-    /// any of these types does not compile until it is placed in the build part or named as a
-    /// generation-layer value. The generation layer's values are the scheduling policy's
-    /// parameters (the scheduler section, the batched token budget, the speculative cost
-    /// figures); the graph options a kernel generation captures the engine's graphs for (the
-    /// the buckets, `max_logprobs` and the drafts); the values the serving engine takes at a step boundary
-    /// (the probes' switches, the NVTX ranges, the queue depth, the workers' bounds, report
-    /// period and copy budget); and the media section, which the frontend reads. A switch the engine takes in place only
-    /// when it is switched off (`kv_cache_config.prefix_caching`, `host_tier`) stays in the
-    /// build part.
+    /// Directional options (`kv_cache.prefix_caching`, `kv_cache.host_tier`,
+    /// `mem_fraction_static`, and per-group `queue_depth` / lowered `mem_fraction_static`) are
+    /// classified in place (`Effect::Step`) when switched off or lowered, and as `Effect::Epoch`
+    /// only when switched on or raised.
+    pub fn requires_epoch(&self, next: &Self) -> bool {
+        crate::reload::Effects::of(&crate::reload::changes(Some(self), next))
+            .has(crate::reload::Effect::Epoch)
+    }
+
+    /// The part of this configuration that can build an epoch ([`BuildPart`]), hashed into a
+    /// target's build identity ([`BuildPart::identity`]).
+    ///
+    /// Every field of [`EngineConfig`] whose [`crate::reload::Reload`] classification can yield
+    /// [`crate::reload::Effect::Epoch`] is included here, and the destructuring is exhaustive so
+    /// adding a field forces classification. To decide whether a transition from one
+    /// [`EngineConfig`] to another requires a new epoch (respecting directional switches such as
+    /// `kv_cache.prefix_caching`, `kv_cache.host_tier`, and `mem_fraction_static`), call
+    /// [`Self::requires_epoch`].
     pub fn build_part(&self) -> BuildPart<'_> {
         let Self {
             executable,
@@ -377,8 +545,7 @@ impl EngineConfig {
             watchdog_timeout: _,
             join_timeout: _,
             compare_timeout: _,
-            compare_tolerance: _,
-            mesh,
+            compare_tolerance,
             standby,
             standby_storage,
             report_period: _,
@@ -413,7 +580,7 @@ impl EngineConfig {
             compile,
             expert_parallel: *expert_parallel,
             beside_rows: *beside_rows,
-            mesh,
+            compare_tolerance: *compare_tolerance,
             standby: *standby,
             standby_storage: *standby_storage,
             host_threads: *host_threads,
@@ -474,7 +641,8 @@ pub struct BuildPart<'a> {
     pub expert_parallel: bool,
     /// The expert union's middle capture class, which the captured graphs are shaped for.
     pub beside_rows: NonZeroU32,
-    pub mesh: &'a Option<String>,
+    /// Relative tolerance for comparing candidate kernel outputs against the reference.
+    pub compare_tolerance: f32,
     pub standby: bool,
     pub standby_storage: StandbyStorage,
     pub host_threads: Option<NonZeroUsize>,
@@ -482,20 +650,68 @@ pub struct BuildPart<'a> {
     pub video: &'a VideoConfig,
 }
 
+/// Encodes `value` as compact canonical JSON with every object's keys sorted lexicographically,
+/// independent of `serde_json`'s `preserve_order` or `HashMap` iteration order, and returns the
+/// lowercase hexadecimal SHA-256 digest.
+#[expect(
+    clippy::expect_used,
+    reason = "a configuration is plain data with string keys, which canonical JSON always encodes"
+)]
+fn canonical_sha256(value: &impl Serialize) -> String {
+    fn write_value(value: &serde_json::Value, out: &mut Vec<u8>) {
+        match value {
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {
+                serde_json::to_writer(&mut *out, value).expect("scalar JSON value encodes");
+            }
+            serde_json::Value::Array(items) => {
+                out.push(b'[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    write_value(item, out);
+                }
+                out.push(b']');
+            }
+            serde_json::Value::Object(map) => {
+                // Sort object keys lexicographically so hash identity never depends on map
+                // insertion or hash-table iteration order.
+                let mut entries: Vec<(&str, &serde_json::Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_unstable_by_key(|(k, _)| *k);
+                out.push(b'{');
+                for (index, (key, val)) in entries.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut *out, key).expect("JSON object key encodes");
+                    out.push(b':');
+                    write_value(val, out);
+                }
+                out.push(b'}');
+            }
+        }
+    }
+
+    let json = serde_json::to_value(value).expect("a configuration serializes");
+    let mut bytes = Vec::new();
+    write_value(&json, &mut bytes);
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 impl BuildPart<'_> {
-    /// The build's identity: the digest of the whole build part, in lowercase hexadecimal.
-    #[expect(
-        clippy::expect_used,
-        reason = "a configuration is plain data with string keys, which JSON always encodes"
-    )]
+    /// The build's identity: the SHA-256 digest of the canonical JSON encoding of the build part,
+    /// in lowercase hexadecimal.
     pub fn identity(&self) -> String {
-        let bytes = serde_json::to_vec(self).expect("a configuration serializes");
-        let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
-        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+        canonical_sha256(self)
     }
 }
 
-/// What lays an epoch's device memory out (`specs/buffer-pool.md` §14, "A change of layout"): the
+/// What lays an epoch's device memory out: the
 /// parallel configuration, whose worker groups state the devices and the hosts; the request slots;
 /// and the KV cache's block size and element type. The graph buckets are not part of it: a kernel
 /// generation changes them in place, and the KV units lie as they lay. Two epochs of one layout
@@ -512,15 +728,10 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The layout's identity: the digest of the whole layout, in lowercase hexadecimal.
-    #[expect(
-        clippy::expect_used,
-        reason = "a configuration is plain data with string keys, which JSON always encodes"
-    )]
+    /// The layout's identity: the SHA-256 digest of the canonical JSON encoding of the layout,
+    /// in lowercase hexadecimal.
     pub fn identity(&self) -> String {
-        let bytes = serde_json::to_vec(self).expect("a configuration serializes");
-        let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
-        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+        canonical_sha256(self)
     }
 }
 
@@ -577,8 +788,8 @@ pub struct EngineArgs {
     /// or the launch generation in the epoch-switch path, where that is the
     /// only allocator.
     pub engine: u64,
-    /// The keys of the compiled modules the deployment's revision records
-    /// (`specs/design.md` §7): every module the revision's engines loaded, which the daemon's
+    /// The keys of the compiled modules the deployment's revision records:
+    /// every module the revision's engines loaded, which the daemon's
     /// engine control states when it launches the process. The engine finds each module of its
     /// start that the record holds in the compile cache's roots by its key alone, and compiles
     /// none of them; a module outside the record is found or compiled by a compile job and
@@ -678,7 +889,7 @@ impl EngineArgs {
     }
 }
 
-/// The options an engine reads at its next step (`specs/configuration.md` §7, step values), with
+/// The options an engine reads at its next step (`docs/configuration.md`, step values), with
 /// the configuration revision they belong to: the schedulers' limits, and what every main process
 /// of the epoch reads beside its batches (its watchdog's bound, its report period, its
 /// comparison bound, its NVTX ranges).
@@ -815,5 +1026,112 @@ impl Tuning {
                 buffer_steps: count(command.kv_events_buffer_steps)?,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_engine() -> EngineConfig {
+        let device = DeviceConfig::default();
+        let groups = WorkerGroupConfig::shorthand("host-0", &device, 1, 1).unwrap();
+        EngineConfig {
+            executable: "1.0.0+0".to_owned(),
+            model: ModelConfig {
+                model: "org/model".to_owned(),
+                base: None,
+                lora_path: None,
+                max_model_len: 4096,
+                dtype: crate::request::ModelDtype::BFloat16,
+                quantization: Quantization::default(),
+                generation_limits: crate::request::GenerationLimits::default(),
+                bos: 1,
+                eos: vec![2],
+            },
+            parallel: ParallelConfig {
+                tensor_parallel_size: NonZeroUsize::MIN,
+                data_parallel_size: NonZeroUsize::MIN,
+                engine_host: "host-0".to_owned(),
+                worker_groups: groups,
+            },
+            max_running_requests: positive(128),
+            max_num_batched_tokens: None,
+            max_logprobs: 20,
+            device,
+            scheduler: SchedulerConfig::default(),
+            media: MediaConfig::default(),
+            mem_fraction_static: 0.7,
+            load: LoadConfig::default(),
+            kv_cache: KvCacheConfig::default(),
+            moe: MoeConfig::default(),
+            cuda_graph: CudaGraphConfig::default(),
+            compile: CompileConfig::default(),
+            worker: WorkerConfig::default(),
+            speculative: SpeculativeConfig::default(),
+            video: VideoConfig::default(),
+            profiling: ProfilingConfig::default(),
+            kv_events: KvEventsConfig::default(),
+            package: None,
+        }
+    }
+
+    #[test]
+    fn canonical_sha256_is_independent_of_object_key_insertion_order() {
+        let mut first = serde_json::Map::new();
+        first.insert("b".to_owned(), serde_json::json!({ "y": 2, "x": 1 }));
+        first.insert("a".to_owned(), serde_json::json!([3, 2, 1]));
+
+        let mut second = serde_json::Map::new();
+        second.insert("a".to_owned(), serde_json::json!([3, 2, 1]));
+        second.insert("b".to_owned(), serde_json::json!({ "x": 1, "y": 2 }));
+
+        assert_ne!(
+            serde_json::to_vec(&first).unwrap(),
+            serde_json::to_vec(&second).unwrap(),
+            "serde_json preserve_order retains insertion order"
+        );
+        assert_eq!(canonical_sha256(&first), canonical_sha256(&second));
+    }
+
+    #[test]
+    fn engine_config_requires_epoch_follows_authoritative_reload_classification() {
+        let base = sample_engine();
+        assert!(!base.requires_epoch(&base));
+
+        // Directional KV cache switches: switching off is in-place (Step), switching on is Epoch.
+        let mut uncached = base.clone();
+        uncached.kv_cache.prefix_caching = false;
+        uncached.kv_cache.host_tier = false;
+        assert!(!base.requires_epoch(&uncached));
+        assert!(uncached.requires_epoch(&base));
+
+        // Directional memory fraction: lowering is Step, raising is Epoch.
+        let mut lower_mem = base.clone();
+        lower_mem.mem_fraction_static = 0.5;
+        assert!(!base.requires_epoch(&lower_mem));
+        assert!(lower_mem.requires_epoch(&base));
+
+        // Worker group queue depth alone is Step; compare_tolerance is Epoch and enters BuildPart.
+        let mut deeper = base.clone();
+        deeper.parallel.worker_groups[0].queue_depth = 4;
+        assert!(!base.requires_epoch(&deeper));
+
+        let mut tighter = base.clone();
+        tighter.worker.compare_tolerance = 1e-3;
+        assert!(base.requires_epoch(&tighter));
+        assert_ne!(
+            base.build_part().identity(),
+            tighter.build_part().identity()
+        );
+
+        // Generation options do not require an epoch and leave BuildPart unchanged.
+        let mut generation = base.clone();
+        generation.max_logprobs = 5;
+        assert!(!base.requires_epoch(&generation));
+        assert_eq!(
+            base.build_part().identity(),
+            generation.build_part().identity()
+        );
     }
 }

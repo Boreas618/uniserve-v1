@@ -3,9 +3,8 @@
 //!
 //! A product over a calibrated NVFP4 weight reads its activation in the weight's own
 //! representation: packed E2M1 codes, two a byte, with one E4M3 scale per block of sixteen
-//! elements and one FP32 factor per row. The products that encode their own activation
-//! ([`linear_nvfp4`](super::linear_nvfp4), the routed expert products of
-//! [`super::gather_gemm_nvfp4`] and [`super::route_gemm_nvfp4`]) share [`launch_quantize`] and the
+//! elements and one FP32 factor per row. The routed expert products of
+//! [`super::gather_gemm_nvfp4`] and [`super::route_gemm_nvfp4`] share [`launch_quantize`] and the
 //! CPU encoding/decoding helpers here.
 
 use ops::fp4::{BLOCK_ELEMENTS, Nvfp4Quantize, QuantizeArgs, ScaleLayout};

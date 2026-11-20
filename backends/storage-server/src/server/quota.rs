@@ -435,6 +435,7 @@ impl Quotas {
     /// the epochs stated, each connected worker's reservations, the Transfer Server's (the
     /// largest of its processes', per GPU and item), what lost processes left, and the epochs
     /// kept as their weights.
+    #[cfg(feature = "verification")]
     pub(crate) fn trace_state(&self) -> serde_json::Value {
         let gpu_label = |gpu: &[u8; 16]| {
             let hex: String = gpu.iter().map(|byte| format!("{byte:02x}")).collect();

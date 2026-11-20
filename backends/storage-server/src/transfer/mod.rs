@@ -72,6 +72,7 @@ pub(crate) mod nixl;
 mod ports;
 mod storage;
 mod threads;
+mod transport;
 
 use std::collections::HashMap;
 use std::io;

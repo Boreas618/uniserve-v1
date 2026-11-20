@@ -1,4 +1,4 @@
-//! Byte-stream HTTP/1.1 API package (`specs/core.md` §3.6, §8 C6).
+//! Byte-stream HTTP/1.1 API package.
 //!
 //! Replaces `crates/daemon/src/http/` (`axum`, `hyper`, `tower`, `httparse`) with a pure-Rust
 //! wasm32 [`Handler`](uniserve::handler::Handler) over raw connection bytes:

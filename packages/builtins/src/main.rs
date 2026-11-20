@@ -1,4 +1,4 @@
-//! The precompiled WebAssembly module of UniServe's built-in packages (`specs/core.md` §3.5).
+//! The precompiled WebAssembly module of UniServe's built-in packages.
 //!
 //! Loaded by `registry` as the base layer of every instance's table; a deployment's own module
 //! registers after it and covers any key by longest prefix or later registration at the same path.

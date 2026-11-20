@@ -52,7 +52,7 @@ SIGNATURES = {
         "tokens": "i64",
         "capacity": "i64",
     },
-    "dsv41_select_topk_full_blkmax_v2": {
+    "dsv41_select_topk_full_blkmax": {
         "scores": "*u32",
         "blk_max": "*u32",
         "slots": "*i32",
@@ -62,7 +62,7 @@ SIGNATURES = {
         "capacity": "i64",
         "max_blocks": "i64",
     },
-    "dsv41_select_candidate_blocks_blkmax_v2": {
+    "dsv41_select_candidate_blocks_blkmax": {
         "blk_max": "*u32",
         "slots": "*i32",
         "positions": "*i32",
@@ -78,8 +78,8 @@ WARPS = {
     "dsv41_select_candidate_blocks": 32,
     "dsv41_select_topk_and_blocks": 32,
     "dsv41_select_topk_candidates": 32,
-    "dsv41_select_topk_full_blkmax_v2": 16,
-    "dsv41_select_candidate_blocks_blkmax_v2": 16,
+    "dsv41_select_topk_full_blkmax": 16,
+    "dsv41_select_candidate_blocks_blkmax": 16,
 }
 
 
@@ -92,11 +92,11 @@ def compile(request):
         "DSV41_CBLOCK": int(request.fields.get("CBLOCK", 8)),
         "DSV41_TOPK_BLOCKS": int(request.fields.get("TOPK_BLOCKS", 2048)),
     }
-    if name == "dsv41_select_topk_full_blkmax_v2":
-        definitions["UNISERVE_KERNEL_BLKMAX_V2"] = 1
+    if name == "dsv41_select_topk_full_blkmax":
+        definitions["UNISERVE_KERNEL_BLKMAX"] = 1
         definitions["UNISERVE_KERNEL_SELECT_TOPK_FULL_BLKMAX"] = 1
-    elif name == "dsv41_select_candidate_blocks_blkmax_v2":
-        definitions["UNISERVE_KERNEL_BLKMAX_V2"] = 1
+    elif name == "dsv41_select_candidate_blocks_blkmax":
+        definitions["UNISERVE_KERNEL_BLKMAX"] = 1
         definitions["UNISERVE_KERNEL_SELECT_CANDIDATE_BLOCKS_BLKMAX"] = 1
     shared = 77824 if name == "dsv41_select_topk_and_blocks" else 0
     unit = cuda.Unit(

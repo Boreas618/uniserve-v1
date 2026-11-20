@@ -1,4 +1,4 @@
-//! Dynamo protocol package (`specs/core.md` §3.6, §8 C6): replaces `crates/daemon/src/sidecar/`.
+//! Dynamo protocol package: replaces `crates/daemon/src/sidecar/`.
 //!
 //! Splits Dynamo's three roles into standard UniServe package interfaces that compile to
 //! `wasm32-unknown-unknown` with zero `reqwest`, `zeromq`, or `tokio` dependency:
@@ -86,10 +86,11 @@ impl Handler for DynamoHandler {
             }
         };
 
-        // Translate Dynamo token request into a standard UniServe request, preserving the
-        // control block so `respond` can frame the Dynamo response stream.
+        // Translate Dynamo token request into a standard UniServe chat request (`prompt_token_ids`
+        // matches `ChatEngine`), preserving the control block so `respond` can frame the Dynamo
+        // response stream.
         let chat_body = json!({
-            "token_ids": req_doc.token_ids,
+            "prompt_token_ids": req_doc.token_ids,
             "max_tokens": req_doc.stop_conditions.max_tokens,
             "temperature": req_doc.sampling_options.temperature,
             "top_p": req_doc.sampling_options.top_p,
@@ -306,6 +307,7 @@ impl Probe for DynamoProbe {
             && val.get("op").and_then(Value::as_str) == Some("flush")
         {
             let _ = self.next_event_id();
+            uniserve::counter!("dynamo_kv_events_flushed_total").increment(1);
         }
     }
 }
@@ -349,10 +351,16 @@ mod tests {
         // Partial frame returns Ok(None).
         assert!(DynamoHandler.accept(&wire[..wire.len() - 3]).unwrap().is_none());
 
-        // Complete frame returns consumed length and Request.
+        // Complete frame returns consumed length and Request carrying `prompt_token_ids`.
         let (consumed, req) = DynamoHandler.accept(&wire).unwrap().unwrap();
         assert_eq!(consumed, wire.len());
         assert!(req.is_streamed());
+        let Some(Action::Chat(chat_body)) = req.action() else {
+            panic!("expected Action::Chat");
+        };
+        let lowered: Value = serde_json::from_slice(chat_body).unwrap();
+        assert_eq!(lowered["prompt_token_ids"], json!([1, 2, 3]));
+        assert_eq!(lowered["max_tokens"], json!(8));
 
         // Initial respond emits 4-byte zero ACK.
         assert_eq!(DynamoHandler.respond(&req, &[]), 0u32.to_be_bytes());

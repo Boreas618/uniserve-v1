@@ -7,7 +7,7 @@
 //! - the session's layout as the engine states one ([`engine::text_layout`]), for the dense cache of
 //!   [`crate::cache`] and the fixture's units;
 //! - an [`InProcessPool`] that opens the session, owned by a `buffer-pool` thread that turns it as
-//!   the Storage Server's thread turns its pool (`specs/buffer-pool.md` §14.2, "One thread": a
+//!   the Storage Server's thread turns its pool (the architecture documentation, "One thread": a
 //!   turn, then a sleep of at most 200 µs while nothing is due), and runs the work a case paces it
 //!   with between two turns, until the engine's close ends the session;
 //! - one [`FakeExecutor`] per scheduler, shaped by the fixture's knobs, and what each worker

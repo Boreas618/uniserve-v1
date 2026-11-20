@@ -1,5 +1,5 @@
 //! The buffer pool's part of a trace of the KV data plane (`tools/verification/data-plane`,
-//! `specs/kv-data-plane.md` §6): verification, not serving.
+//! the architecture documentation): verification, not serving.
 //!
 //! [`observe`] replays a buffer pool's trace ([`super::trace`]) on a new pool, as
 //! [`super::replay::replay`] does, and writes after every input one JSON line of what the data

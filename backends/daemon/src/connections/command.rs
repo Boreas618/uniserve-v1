@@ -1,5 +1,5 @@
 //! The command's socket: how a run of `uniserve serve <address>` reaches the daemon that serves
-//! the package's name on this node (`specs/design.md` §3.1, §8).
+//! the package's name on this node.
 //!
 //! Every daemon binds `daemon.sock` in its deployment's runtime directory
 //! (`$XDG_RUNTIME_DIR/uniserve/deployments/<name>/`) once its listeners are bound. A command

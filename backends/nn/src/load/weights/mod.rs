@@ -8,6 +8,5 @@ pub use loader::{VarBuilder, WeightLoader, convert};
 pub(crate) use loader::{extents, source_names};
 pub(crate) use store::stored_bytes;
 pub use store::{
-    CpuWeights, MetaWeights, PartBlock, Provenance, RetainedWeights, WeightKey, WeightLayout,
-    WeightSource,
+    MetaWeights, PartBlock, Provenance, RetainedWeights, WeightKey, WeightLayout, WeightSource,
 };

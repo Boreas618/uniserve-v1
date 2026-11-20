@@ -1,4 +1,4 @@
-//! Lightweight verification of both registrations of every backend interface (`specs/core.md` §5.4).
+//! Lightweight verification of both registrations of every backend interface.
 //!
 //! Each interface listed in §5.4 must have at least two working registrations exercised without
 //! requiring GPU hardware:
@@ -54,7 +54,7 @@ fn device_interface_exposes_both_cuda_and_meta_backends() {
 }
 
 /// Row 2 & Row 4 of §5.4 (wasm side): `uniserve-builtins` registers real `load/safetensors`,
-/// `Tier: host`, `sample`, and `accept` on the unified wasm32 path (`specs/core.md` §3.5).
+/// `Tier: host`, `sample`, and `accept` on the unified wasm32 path.
 #[test]
 fn builtins_wasm_module_resolves_load_tier_sample_and_accept() {
     let reg = WasmRegistry::with_builtins(None, Objects::empty(), WasmBudget::MODEL)

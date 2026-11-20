@@ -19,8 +19,7 @@ use crate::tensor::Tensor;
 /// The acceptance of a verification step: which of each request's drafts stand. The base calls
 /// it once a verification chose its tokens, through the kernel the deployment registers at
 /// `accept` (`register::kernel::<Accept>("", ...)`) or its own, and in an update's paired forward
-/// a changed `accept` is computed by both sides on the step's inputs and compared
-/// (`specs/design.md` §5.4).
+/// a changed `accept` is computed by both sides on the step's inputs and compared.
 ///
 /// A verification of `R` requests is `T` tokens: each request's certain token and its drafts,
 /// packed. With `D` the most drafts a request carries:

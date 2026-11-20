@@ -1,4 +1,4 @@
-//! Host-side batch column encoders and row packers (`specs/core.md` C4).
+//! Host-side batch column encoders and row packers.
 //!
 //! Pure host functions that pack request sampling parameters, counter-based Philox uniform draws,
 //! logit adjustment flags/ban masks, per-slot initial count/bias rows, device commit tables, and

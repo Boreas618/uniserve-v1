@@ -16,7 +16,7 @@
 //!   addresses from a graph's capture to each of its replays.
 //! - **Results** are returned: the hidden rows and the logits of a causal language model are
 //!   tensors of the context's allocator, valid until the next forward on the context.
-//! - **Persistent state** is a destination: a request's contexts (`specs/design.md` §6.2),
+//! - **Persistent state** is a destination: a request's contexts,
 //!   which the base lends a forward over their blocks, a request's latents, and the product
 //!   buffers a later stage of the
 //!   pipeline reads (an encoder's rows, a decoder's raster and waveform, an image's features)
@@ -100,7 +100,7 @@ pub struct TokenBatch {
     /// not state: nothing is kept, checkpointed or committed for it.
     pub token_history: Option<Tensor>,
     /// `[state rows + 1]` U32: the packed offsets of each **state row**'s tokens, for a batch of
-    /// a model that declares an overwritten context (`specs/design.md` §6.2), whose kernels
+    /// a model that declares an overwritten context, whose kernels
     /// advance one request's state over its consecutive tokens in order. The state rows are the
     /// batch's rows except in a verification, whose tokens attend as one row each (a decode's
     /// shape) while one state row covers them all. The five state columns are present together,

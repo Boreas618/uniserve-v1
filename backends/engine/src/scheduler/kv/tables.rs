@@ -1,4 +1,4 @@
-//! A request's tables (`specs/scheduler-design.md` §4.2 to §4.4): the decision half of vLLM's
+//! A request's tables: the decision half of vLLM's
 //! cache managers (`vllm/v1/core/single_type_kv_cache_manager.py` per cache group,
 //! `kv_cache_coordinator.py` for the hybrid hit). The buffer pool allocates, pins, copies and
 //! evicts; this file decides what a request asks of it, at which positions, and when, and

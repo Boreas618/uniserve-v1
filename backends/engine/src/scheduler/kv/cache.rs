@@ -1,4 +1,4 @@
-//! What a scheduler knows of the cache (`specs/scheduler-design.md` §4.5), the decision half of
+//! What a scheduler knows of the cache, the decision half of
 //! vLLM's block pool (`vllm/v1/core/block_pool.py`): the [`Cached`] row of every cached block it
 //! knows of, in `Kv::cache` by [`Cached::id`] (vLLM's `BlockHashToBlockMap`), and per region the
 //! eviction order of the blocks no request of the scheduler holds, least recently used first, in
@@ -12,7 +12,7 @@
 //! `List` when the buffer pool counts evictable units the scheduler cannot account for. The
 //! table is exact for what this scheduler commits and evicts; a wrong belief costs reuse, never a
 //! wrong block, since every request that names a key is responded to from the buffer pool's own
-//! cache (`specs/kv-cache.md` §3.4).
+//! cache.
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -714,7 +714,7 @@ impl Kv {
     }
 
     /// The cached block of `id` (a schedule's `BlockId`) when it is on the device with no request
-    /// of this scheduler holding it, a victim a schedule may name (SD §3.6, `specs/design.md`
+    /// of this scheduler holding it, a victim a schedule may name (SD §3.6, the architecture documentation
     /// §5.3), and its blocks lie in `region` (an index) on the side of `groups`: its key and
     /// class.
     pub(crate) fn victim(
@@ -734,8 +734,8 @@ impl Kv {
     }
 
     /// The cached blocks of `region` (an index) no request of this scheduler holds, the ones
-    /// [`Kv::victim`] takes, as a shortage of `need` units there states them to the schedule
-    /// (`specs/design.md` §5.3): the least recently read first, at least `need` and
+    /// [`Kv::victim`] takes, as a shortage of `need` units there states them to the schedule:
+    /// the least recently read first, at least `need` and
     /// [`SHORTAGE_BLOCKS`] of them where the region's eviction order holds as many, each with its
     /// last read and its positions. No record holds them.
     pub(crate) fn blocks(&self, region: usize, need: u32) -> Vec<Block> {

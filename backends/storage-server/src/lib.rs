@@ -1,5 +1,5 @@
 //! The storage server: the deployment's storage on one node, served by a thread of the node's
-//! state-holding process (the daemon, `specs/design.md` §11), whose contents outlive every
+//! state-holding process (the daemon, the architecture documentation), whose contents outlive every
 //! engine process.
 //!
 //! The server holds descriptors of physical allocations (CUDA VMM allocations through their POSIX
@@ -25,6 +25,7 @@ pub mod buffer_pool;
 mod child;
 pub mod command;
 mod directory;
+mod dlopen;
 mod error;
 mod memory;
 pub mod mooncake;

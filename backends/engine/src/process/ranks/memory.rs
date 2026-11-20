@@ -1,5 +1,5 @@
 //! A rank's device memory: its cache's layout and capacity, and the division
-//! of the GPU's quota among its storages (`specs/engine-worker-port.md` §1.1, steps 5-6 and
+//! of the GPU's quota among its storages (the architecture documentation, steps 5-6 and
 //! 11-16).
 //!
 //! A rank divides what its GPU's quota leaves it once its weights are mapped, from figures that
@@ -12,7 +12,7 @@
 //! cache's fewest units when fewer fit (`division::request_slots`). The cache's planes take what
 //! remains, in whole units agreed over the rank's host group and rounded to whole segments: the
 //! memory of the buffer pool's region is the segments the ranks map or create once the session is
-//! open (`specs/buffer-pool.md` §14.1).
+//! open.
 //!
 //! A model that keeps a recurrent state per request keeps it in the same pool: a block of the
 //! state group is units of the planes (`CacheLayout::state_units`), and a running request holds
@@ -22,15 +22,15 @@
 //!
 //! The region is numbered for what the quota holds as if the rank's epoch served the GPU alone,
 //! and the division counts the process as it is before the warm-up, whose instantiated graphs and
-//! library state the warm process adds (`specs/engine-worker-port.md` §1, "The process a
+//! library state the warm process adds (the architecture documentation, "The process a
 //! division counts"). The start creates, before the warm-up, the whole segments of that numbering
 //! the quota holds free now ([`first_units`]): the step reads its cache from storage mapped before
 //! the warm-up, which keeps the decode step at its device time (a step that reads planes mapped
 //! after the warm-up was measured about 6 % slower on a GB200, for a reason not established:
-//! `specs/engine-worker-port.md` §1). The warm-up's growth lies outside the quota meanwhile; once
+//! the architecture documentation). The warm-up's growth lies outside the quota meanwhile; once
 //! warm, the rank gives back the tail segments that no longer fit beside its warm process,
 //! reserves it, and an epoch beside a draining predecessor of another layout grows into that
-//! epoch's memory by `Grow` as it drains (`specs/updates.md` §3.7).
+//! epoch's memory by `Grow` as it drains.
 
 use std::sync::Arc;
 
@@ -75,8 +75,7 @@ impl ModelRunner {
 
     /// Tokens one page of a causal language model's paged cache holds: the deployment's KV block
     /// size (`proto::config::KvCacheConfig::block_tokens`). The model reads it from the cache it is
-    /// passed (`nn::KvGroup::page_size`), and a block of the buffer pool's KV classes is one page
-    /// (`specs/buffer-pool.md` §6).
+    /// passed (`nn::KvGroup::page_size`), and a block of the buffer pool's KV classes is one page.
     pub(crate) fn page_tokens(&self) -> u32 {
         self.engine_config().kv_cache.block_tokens()
     }
@@ -315,8 +314,7 @@ impl ModelRunner {
     /// the process measured before the warm-up ([`first_units`]), agreed over `host` alike; a
     /// stated capacity is created whole when the quota holds it now. Once warm, the rank gives
     /// back the tail segments its quota no longer holds beside its warm process, and an epoch that
-    /// starts beside the epoch it succeeds gains what that epoch holds by `Grow` as it drains
-    /// (`specs/updates.md` §3.7).
+    /// starts beside the epoch it succeeds gains what that epoch holds by `Grow` as it drains.
     ///
     /// # Errors
     ///

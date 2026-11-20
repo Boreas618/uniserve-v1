@@ -1,4 +1,4 @@
-//! KV movement policy interface (`specs/kv-cache.md` §5): handoff path selection and periodic
+//! KV movement policy interface: handoff path selection and periodic
 //! cluster tiering.
 //!
 //! A deployment's KV policy implements [`KvPolicy`] and registers it via
@@ -15,13 +15,39 @@
 //! and [`KvPolicy::restore`] as JSON bytes.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
+pub use uniserve_core::storage::Medium;
 
 pub use crate::abi::Level;
 pub use crate::base::log;
 use crate::interface;
 use crate::time::Instant;
+
+mod serde_medium {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use uniserve_core::storage::Medium;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(remote = "Medium", rename = "Medium", rename_all = "snake_case")]
+    enum Wire {
+        Device,
+        Host,
+        #[serde(alias = "store")]
+        Remote,
+    }
+
+    pub(super) fn serialize<S: Serializer>(value: &Medium, serializer: S) -> Result<S::Ok, S::Error> {
+        Wire::serialize(value, serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Medium, D::Error> {
+        Wire::deserialize(deserializer)
+    }
+}
 
 /// A page's content key: the digest of the chain of pages before it, its cache group, its
 /// modality and its tokens, rooted at the group's seed and the request's isolation key. Two
@@ -36,18 +62,6 @@ impl fmt::Debug for Key {
         }
         Ok(())
     }
-}
-
-/// A level of KV storage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Medium {
-    /// A replica's device memory.
-    Device,
-    /// The node's host memory, which its Storage Server holds.
-    Host,
-    /// Mooncake Store, across hosts.
-    Store,
 }
 
 /// A transfer implementation.
@@ -81,6 +95,7 @@ pub struct Handoff {
 /// The leading full pages of a handoff one tier holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Found {
+    #[serde(with = "serde_medium")]
     pub tier: Medium,
     pub pages: u32,
 }
@@ -94,7 +109,7 @@ pub enum Path {
     /// The decode reads the pages from the prefill's device memory, under a lease.
     Read(Transport),
     /// The decode pulls the pages by key from the node's host memory or from Mooncake Store.
-    Pull(Medium),
+    Pull(#[serde(with = "serde_medium")] Medium),
 }
 
 /// The input of [`KvPolicy::tiering`]: the step's instant and the cluster directory.
@@ -130,6 +145,7 @@ pub struct Node {
 /// The pages one tier of a node holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Holding {
+    #[serde(with = "serde_medium")]
     pub tier: Medium,
     /// The keys it holds, least recently used first.
     pub keys: Vec<Key>,
@@ -149,10 +165,23 @@ pub struct Move {
 }
 
 /// A place a page is held: a node, by its index in [`Directory::nodes`], and a tier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Location {
     pub node: usize,
+    #[serde(with = "serde_medium")]
     pub tier: Medium,
+}
+
+impl Hash for Location {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.node.hash(state);
+        let tag: u8 = match self.tier {
+            Medium::Device => 0,
+            Medium::Host => 1,
+            Medium::Remote => 2,
+        };
+        tag.hash(state);
+    }
 }
 
 /// The KV movement policy interface hosted by every Storage Server through the unified registry.

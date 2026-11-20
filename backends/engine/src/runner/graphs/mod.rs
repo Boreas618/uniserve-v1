@@ -66,7 +66,7 @@
 //!
 //! Before the switch, a generation that changes functions runs a paired forward
 //! ([`Graphs::compare`]): every call of a changed function is computed by both sides on the same
-//! inputs, compared within the update's tolerance (`specs/design.md` §5.4).
+//! inputs, compared within the update's tolerance.
 //!
 //! ## Without a device
 //!
@@ -1477,7 +1477,7 @@ impl Graphs {
     }
 
     /// What the step of `bucket` chooses over the prepared inputs when each side of an update
-    /// computes it whole (`specs/design.md` §5.4, §9): the reference `reference` with the kernels
+    /// computes it whole: the reference `reference` with the kernels
     /// `kernels.0` and the candidate `candidate` with `kernels.1`. While a generation is
     /// prepared, the reference is a paired forward of the serving model with the serving
     /// generation's kernels and the candidate one of the prepared model (the serving one when the

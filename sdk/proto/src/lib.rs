@@ -47,10 +47,18 @@ mod video_pipeline;
 
 pub use media::{MappedMedia, MediaReceiver};
 
+/// Shared wire messages imported by `process.proto`, `request.proto`, and `handoff.proto`
+/// (`common.proto`).
+#[allow(clippy::all, reason = "code generated from the schema")]
+pub mod common {
+    include!(concat!(env!("OUT_DIR"), "/uniserve.common.rs"));
+}
+
 /// The messages of the process interface (`process.proto`).
 #[allow(clippy::all, reason = "code generated from the schema")]
 pub mod process {
     include!(concat!(env!("OUT_DIR"), "/uniserve.process.rs"));
+    pub use crate::common::{GraphOptions, VersionRefusal};
 }
 
 /// The state a hot restart hands its successor for the responses in flight
@@ -58,6 +66,7 @@ pub mod process {
 #[allow(clippy::all, reason = "code generated from the schema")]
 pub mod handoff {
     include!(concat!(env!("OUT_DIR"), "/uniserve.handoff.rs"));
+    pub use crate::common::{PositionLogprobs, TokenLogprob};
 }
 
 /// The versions of the engine interface this build speaks: the process, request and handoff
@@ -86,7 +95,7 @@ pub mod handoff {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, IMAGE);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::one(IMAGE);
 
 /// The version of the engine interface whose records name no engine package: a daemon starts
 /// every engine from its own image, so an epoch's module set, its launch and the configuration it
@@ -154,40 +163,44 @@ impl Version {
     }
 }
 
-/// The windows a version refusal states, as text: the peer's (`offered` to `offered_newest`)
-/// and the refuser's (`spoken_oldest` to `spoken`), each a single version where its second field
-/// is unset (a refuser or a peer of one version).
-fn refused_windows(
-    offered: u32,
-    offered_newest: u32,
-    spoken: u32,
-    spoken_oldest: u32,
-) -> (String, String) {
-    let window = |oldest: u32, newest: u32| match service::Versions::stated(oldest, newest) {
-        Some(window) => window.to_string(),
-        None => format!("{oldest} to {newest}"),
-    };
-    let spoken_oldest = if spoken_oldest == 0 {
-        spoken
-    } else {
-        spoken_oldest
-    };
-    (
-        window(offered, offered_newest),
-        window(spoken_oldest, spoken),
-    )
+impl From<Disagreement> for common::VersionRefusal {
+    fn from(disagreement: Disagreement) -> Self {
+        Self {
+            offered: disagreement.oldest,
+            spoken: disagreement.spoken.newest(),
+            offered_newest: disagreement.newest,
+            spoken_oldest: disagreement.spoken.oldest(),
+        }
+    }
+}
+
+impl common::VersionRefusal {
+    /// Formats this refusal naming the peer role (`"peer"` or `"engine"`).
+    fn write_for(&self, role: &str, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let window = |oldest: u32, newest: u32| match service::Versions::stated(oldest, newest) {
+            Some(window) => window.to_string(),
+            None => format!("{oldest} to {newest}"),
+        };
+        let spoken_oldest = if self.spoken_oldest == 0 {
+            self.spoken
+        } else {
+            self.spoken_oldest
+        };
+        let offered = window(self.offered, self.offered_newest);
+        let spoken = window(spoken_oldest, self.spoken);
+        write!(
+            formatter,
+            "the {role} speaks versions {offered} of the engine interface and the daemon \
+             {spoken}, which share none"
+        )
+    }
 }
 
 impl process::Refusal {
     /// The refusal of a peer whose hello's window shares no version with the daemon's.
     pub fn of_versions(disagreement: Disagreement) -> Self {
         Self {
-            reason: Some(process::refusal::Reason::Version(process::VersionRefusal {
-                offered: disagreement.oldest,
-                spoken: disagreement.spoken.newest(),
-                offered_newest: disagreement.newest,
-                spoken_oldest: disagreement.spoken.oldest(),
-            })),
+            reason: Some(process::refusal::Reason::Version(disagreement.into())),
         }
     }
 
@@ -219,19 +232,7 @@ impl std::fmt::Display for process::Refusal {
         use process::refusal::Reason;
 
         match &self.reason {
-            Some(Reason::Version(version)) => {
-                let (offered, spoken) = refused_windows(
-                    version.offered,
-                    version.offered_newest,
-                    version.spoken,
-                    version.spoken_oldest,
-                );
-                write!(
-                    formatter,
-                    "the peer speaks versions {offered} of the engine interface and the daemon \
-                     {spoken}, which share none"
-                )
-            }
+            Some(Reason::Version(version)) => version.write_for("peer", formatter),
             Some(Reason::Unserved(_)) => {
                 formatter.write_str("the peer is not one this socket serves")
             }
@@ -254,14 +255,7 @@ impl request::wire::Refusal {
     /// The refusal of an engine whose hello's window shares no version with the daemon's.
     pub fn of_versions(disagreement: Disagreement) -> Self {
         Self {
-            reason: Some(request::wire::refusal::Reason::Version(
-                request::wire::VersionRefusal {
-                    offered: disagreement.oldest,
-                    spoken: disagreement.spoken.newest(),
-                    offered_newest: disagreement.newest,
-                    spoken_oldest: disagreement.spoken.oldest(),
-                },
-            )),
+            reason: Some(request::wire::refusal::Reason::Version(disagreement.into())),
         }
     }
 }
@@ -271,19 +265,7 @@ impl std::fmt::Display for request::wire::Refusal {
         use request::wire::refusal::Reason;
 
         match &self.reason {
-            Some(Reason::Version(version)) => {
-                let (offered, spoken) = refused_windows(
-                    version.offered,
-                    version.offered_newest,
-                    version.spoken,
-                    version.spoken_oldest,
-                );
-                write!(
-                    formatter,
-                    "the engine speaks versions {offered} of the engine interface and the daemon \
-                     {spoken}, which share none"
-                )
-            }
+            Some(Reason::Version(version)) => version.write_for("engine", formatter),
             Some(Reason::Engine(engine)) => write!(
                 formatter,
                 "engine {} connected on the link of engine {}",

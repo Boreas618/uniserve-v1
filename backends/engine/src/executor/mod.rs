@@ -2,7 +2,7 @@
 //! stamps to, and [`WorkerExecutor`], the executor over the node's workers and peers.
 //!
 //! A scheduler hands its executor a batch to run, a completion of the buffer pool to map into a
-//! group's device block tables, and requests for a group to stamp (`specs/scheduler-design.md`
+//! group's device block tables, and requests for a group to stamp (the architecture documentation
 //! §2.1, `Executor`). [`WorkerExecutor`] hands each to the node's [`Route`], which numbers the
 //! jobs of the worker group they name and gives them to every rank of the group, the workers of
 //! this node and the peers that hold its other ranks ([`peers`]), in the order they were passed,

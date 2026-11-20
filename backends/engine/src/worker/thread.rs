@@ -1410,7 +1410,7 @@ impl Thread {
 
 /// Closes the span of `Model::forward` over `batch`, a shadow batch an update pairs, which the
 /// step began computing at `start`: what the candidate chose, with a reference span of the same
-/// call computed by the other side (`specs/design.md` §9) — the code that serves while the update
+/// call computed by the other side — the code that serves while the update
 /// prepares, the kept code while it is on trial.
 fn close_pair(
     batch: &Batch,

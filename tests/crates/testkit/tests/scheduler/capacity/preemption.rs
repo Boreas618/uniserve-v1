@@ -95,7 +95,7 @@ fn a_request_longer_than_the_cache_ends_with_cache_capacity_and_the_queue_goes_o
 /// A shortage that the region's retiring units cover takes no victim: the running requests run
 /// out of the blocks they hold and wait for the region's `available` word, no request ends and
 /// nothing is evicted; once the word shows the units, both ask again and run to their end (SD
-/// §3.6; `specs/buffer-pool.md` §12.5).
+/// §3.6; the architecture documentation).
 #[test]
 fn a_shortage_that_retiring_units_cover_waits_for_available_and_takes_no_victim() {
     // The region holds both requests to their ends.
@@ -555,7 +555,7 @@ fn withhold_allocations(harness: &mut Harness, id: RequestId) {
 
 /// A running request whose allocations are withheld past the starvation timeout triggers the
 /// stall watchdog instead of failing the request: neither request fails, and once allocations
-/// resume both run to completion (specs/core.md §4.2).
+/// resume both run to completion.
 #[test]
 fn a_starved_request_triggers_watchdog_without_failing_requests() {
     let mut harness = Deployment::tokens()
@@ -586,7 +586,7 @@ fn a_starved_request_triggers_watchdog_without_failing_requests() {
 
 /// A single running request whose allocations are withheld past the starvation timeout triggers
 /// the stall watchdog without terminating the scheduler or failing the request; once allocations
-/// resume, the request runs to completion (specs/core.md §4.2).
+/// resume, the request runs to completion.
 #[test]
 fn a_single_starved_request_stays_alive_under_stall_watchdog() {
     let mut harness = Deployment::tokens()

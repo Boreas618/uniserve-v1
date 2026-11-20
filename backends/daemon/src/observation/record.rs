@@ -1,7 +1,7 @@
 //! The deployment's writers of the observation store: what its engines report, what its
 //! processes entered, and which revision it runs.
 //!
-//! The daemon itself executes no wasm probes (`specs/core.md` C6); probe samples reported by
+//! The daemon itself executes no wasm probes; probe samples reported by
 //! engine schedulers (`SchedulerStats::samples`) are stored directly as time series.
 
 use std::sync::Arc;
@@ -585,6 +585,33 @@ pub(crate) struct Counters {
     pub(crate) failed: AtomicU64,
 }
 
+impl Counters {
+    /// Records one completed request, counting it as failed when `failed` is true.
+    pub(crate) fn record_completed(&self, failed: bool) {
+        self.ended.fetch_add(1, Ordering::Relaxed);
+        if failed {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records one completed HTTP wire reply, counting 5xx server errors as failed.
+    pub(crate) fn record_http_reply(&self, response: &[u8]) {
+        let failed = http_status_code(response).is_some_and(|status| status >= 500);
+        self.record_completed(failed);
+    }
+}
+
+/// Extracts the 3-digit HTTP status code from a status line (`HTTP/1.x NNN ...`).
+fn http_status_code(response: &[u8]) -> Option<u16> {
+    let rest = response
+        .strip_prefix(b"HTTP/1.1 ")
+        .or_else(|| response.strip_prefix(b"HTTP/1.0 "))?;
+    if rest.len() < 3 {
+        return None;
+    }
+    std::str::from_utf8(&rest[..3]).ok()?.parse::<u16>().ok()
+}
+
 /// Global request counters read by update trials.
 pub(crate) static REQUESTS: Counters = Counters {
     ended: AtomicU64::new(0),
@@ -748,5 +775,21 @@ mod tests {
                 Some(9.0)
             );
         }
+    }
+
+    #[test]
+    fn request_counters_track_completed_and_server_error_replies() {
+        let counters = Counters {
+            ended: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+        };
+        counters.record_http_reply(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+        counters.record_http_reply(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n");
+        counters.record_http_reply(b"HTTP/1.1 503 Service Unavailable\r\n\r\n");
+        counters.record_completed(true);
+        counters.record_completed(false);
+
+        assert_eq!(counters.ended.load(Ordering::Relaxed), 5);
+        assert_eq!(counters.failed.load(Ordering::Relaxed), 2);
     }
 }

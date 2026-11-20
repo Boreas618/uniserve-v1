@@ -123,13 +123,9 @@
 //!
 //! **Program.** The deployment's KV program, a wasm32 module of its policy
 //! package that decides how KV moves (`uniserve::kv`). Its head sets it on
-//! every Storage Server of the deployment ([`Request::Program`]), each server
-//! running one instance: at every prefill-to-decode handoff, the decode side's
-//! engine asks its own server how the full pages arrive
-//! ([`Request::Handoff`]), and on the leader's node the server steps the
-//! program every period with the directory of what its node holds and carries
-//! out the moves it can. What the program logged and how its outputs were
-//! refused or skipped is drained by the head ([`Request::ProgramRecords`]).
+//! every Storage Server of the deployment ([`Request::Program`]), and what the
+//! program logged and how its outputs were refused or skipped is drained by the
+//! head ([`Request::ProgramRecords`]).
 //!
 //! A span's source may lie on another host ([`Region::Remote`]): the
 //! destination host's Transfer Server READs it through NIXL. A span's
@@ -226,7 +222,6 @@ pub enum Request {
     /// that `keys` does not list; the copies of listed keys at the locations
     /// `at` lists are retained (every copy when `at` is empty).
     Retain {
-        #[serde(with = "crate::serde_core::vec_key")]
         keys: Vec<Key>,
         at: Vec<Location>,
     },
@@ -241,7 +236,6 @@ pub enum Request {
     /// Responded with `Retained`.
     KeepWeights {
         epochs: Vec<u64>,
-        #[serde(with = "crate::serde_core::vec_key")]
         cache_keys: Vec<Key>,
     },
     /// From a head: epoch `epoch` of its deployment keeps its weights in
@@ -267,7 +261,6 @@ pub enum Request {
     /// every location when `at` is empty), with their storages'
     /// descriptors, and the keys with no such copy.
     Get {
-        #[serde(with = "crate::serde_core::vec_key")]
         keys: Vec<Key>,
         mode: Mode,
         at: Vec<Location>,
@@ -276,7 +269,6 @@ pub enum Request {
     /// admission. Returns its retained storage through `Got`, with write
     /// ownership belonging to this worker and lifetime to its epoch.
     AllocateHost {
-        #[serde(with = "crate::serde_core::key")]
         key: Key,
         name: String,
         bytes: u64,
@@ -295,13 +287,11 @@ pub enum Request {
     /// Make the caller the writer of exclusive tensors it holds in standby,
     /// once their previous writer is out.
     Promote {
-        #[serde(with = "crate::serde_core::vec_key")]
         keys: Vec<Key>,
     },
     /// Give up write access: the caller has drained its streams and
     /// unmapped or downgraded its mappings.
     Release {
-        #[serde(with = "crate::serde_core::vec_key")]
         keys: Vec<Key>,
     },
     /// Every tensor, storage and claim the server holds.
@@ -453,7 +443,7 @@ pub enum Request {
     },
     /// From an engine's main process, a [`Role::Head`] of the epoch the
     /// layout states, connected on the host: open the engine's session with
-    /// the buffer pool of its deployment (`specs/buffer-pool.md` §11), one of
+    /// the buffer pool of its deployment, one of
     /// its epoch's sessions, named by the head's launch generation.
     /// Responded with [`Response::Opened`], with the descriptors of each
     /// scheduler's queue pair (`crate::QueueDescriptors`), in the order of
@@ -469,10 +459,10 @@ pub enum Request {
     /// numbering, or more than eight device memories over the deployment's
     /// sessions. A host region's storage is admitted part by part, as each
     /// rank of this host takes its part ([`Request::HostPart`]), not here.
-    Open(#[serde(with = "crate::serde_core::open")] Open),
+    Open(Open),
     /// From the engine's main process that opened its session: its
     /// workers have stopped, and the session closes as the session of an
-    /// engine that is gone (`specs/buffer-pool.md` §12.4). Responded with
+    /// engine that is gone. Responded with
     /// [`Response::Closed`].
     Close,
     /// From a worker: where its part of the units of the device region
@@ -528,7 +518,6 @@ pub enum Request {
     /// the table, the free ranges or a region already.
     Grant {
         region: String,
-        #[serde(with = "crate::serde_core::segment")]
         segment: Segment,
         first: u32,
         units: u32,
@@ -544,7 +533,6 @@ pub enum Request {
     /// no such segment.
     Withdraw {
         region: String,
-        #[serde(with = "crate::serde_core::segment")]
         segment: Segment,
     },
     /// From a worker: part `part` of the host region `region` of its
@@ -587,7 +575,7 @@ pub enum Request {
     },
     /// From a head of the deployment, which is another host's Storage
     /// Server running a task of its buffer pool that touches the part of a
-    /// rank of this host (`specs/buffer-pool.md` §15): have this host's
+    /// rank of this host: have this host's
     /// connector write `pages` of part `part` of the host region `region` to
     /// the KV storage (`upload`), or read them from it into their units, each
     /// page a key and the unit that holds it. Responded with
@@ -599,7 +587,6 @@ pub enum Request {
     Pages {
         region: String,
         part: u32,
-        #[serde(with = "crate::serde_core::vec_key_pair")]
         pages: Vec<(Key, u32)>,
         upload: bool,
     },
@@ -615,19 +602,6 @@ pub enum Request {
     /// refused, changing nothing, when the module does not load or the
     /// arguments are not the program's.
     Program { program: Option<KvProgram> },
-    /// From a head or a worker of the deployment, on the decode side of a
-    /// prefill-to-decode handoff: how its full pages reach the decode
-    /// replica. The server states the transports both sides have
-    /// (`handoff.transports`) as the deployment's
-    /// `storage_config.handoff_transports`, which every node serves with. The
-    /// deployment's KV program decides; an output the handoff cannot take (a
-    /// transport the sides lack, a pull from a tier that does not hold every
-    /// full page, a pull from the device), a program that failed or none at
-    /// all takes the default rule: push over the first transport both sides
-    /// have. Responded with
-    /// [`Response::Handoff`]; refused when the sides have no transport in
-    /// common, since the tail is pushed or read whatever the full pages do.
-    Handoff { handoff: uniserve::kv::Handoff },
     /// From a head: what the deployment's KV program logged and how its
     /// outputs fared since the last such request, oldest first; the server
     /// keeps them no longer. Responded with [`Response::ProgramRecords`].
@@ -653,7 +627,6 @@ pub enum Request {
     /// no directory (one that reports to another) knows its own node alone. Responded with
     /// [`Response::Hits`], one entry per chain in order.
     Hits {
-        #[serde(with = "crate::serde_core::vec_vec_key")]
         chains: Vec<Vec<Key>>,
     },
 }
@@ -662,9 +635,7 @@ pub enum Request {
 /// ([`Request::Holdings`]): least recently used first, and the pages the tier can hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Holding {
-    #[serde(with = "crate::serde_core::medium")]
     pub tier: crate::runtime::Medium,
-    #[serde(with = "crate::serde_core::vec_key")]
     pub keys: Vec<Key>,
     pub capacity: u64,
 }
@@ -834,7 +805,7 @@ pub enum Response {
     /// The session a [`Request::Open`] opened. The descriptors of each
     /// scheduler's queue pair (`crate::QueueDescriptors`) travel with it, in
     /// the order of [`Open::schedulers`].
-    Opened(#[serde(with = "crate::serde_core::opened")] Opened),
+    Opened(Opened),
     Closed,
     Placed,
     Granted,
@@ -855,10 +826,6 @@ pub enum Response {
     /// `None` when it set none.
     Programmed {
         start: Option<ProgramStart>,
-    },
-    /// How a [`Request::Handoff`]'s full pages reach the decode replica.
-    Handoff {
-        path: uniserve::kv::Path,
     },
     /// What a [`Request::ProgramRecords`] drained.
     ProgramRecords {
@@ -969,7 +936,6 @@ pub enum Event {
     Upload {
         task: u64,
         pool: u64,
-        #[serde(with = "crate::serde_core::vec_key_pair")]
         pages: Vec<(Key, u64)>,
     },
     /// To the connector: read these pages from the KV storage into their
@@ -977,7 +943,6 @@ pub enum Event {
     Download {
         task: u64,
         pool: u64,
-        #[serde(with = "crate::serde_core::vec_key_pair")]
         pages: Vec<(Key, u64)>,
     },
     /// To the head that asked for task `task` ([`Request::Pages`]): one

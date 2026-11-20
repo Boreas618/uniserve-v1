@@ -8,7 +8,6 @@ use ops::moe::exchange::{FusedLayer, Mode};
 use ops::moe::routing::{TopkArgs, TopkSoftmax};
 use ops::moe::sort::{MoeSort, SortArgs};
 use ops::moe::{ExchangeArgs, TILE};
-use ops::residual::{SigmoidGatedAdd, SigmoidGatedAddArgs};
 use tensor::{D, DType, Device, Tensor};
 
 use super::helpers::{
@@ -18,8 +17,7 @@ use super::helpers::{
 };
 use crate::capability::ExpertExchange;
 use crate::error::{Error, Result};
-use crate::functional::activation::{Activation, activate};
-use crate::functional::common::{ACCUMULATE, Fused, as_rows, columns, compute, same_rows};
+use crate::functional::common::{ACCUMULATE, Fused, columns, compute};
 use crate::functional::nvfp4::launch_quantize;
 use crate::quantization::Nvfp4Stack;
 
@@ -697,97 +695,4 @@ pub fn expert_exchange_fused(
         )?
     })?;
     Ok(out)
-}
-
-/// A shared expert's join, in place: `target + sigmoid(gate) · update`, each row's update scaled
-/// by the sigmoid of its own logit, in FP32 and rounded once into `target`'s element type.
-///
-/// `target` and `update` are `[..., columns]` of one element type and `gate` is `[..., 1]` in
-/// the same type, one logit per row. `target` is taken by value, updated in its own storage and
-/// returned: every tensor that shares its storage sees the sum.
-///
-/// # Errors
-///
-/// When `update` is not `target`'s shape and element type, `gate` is not one logit per row,
-/// `target` is a strided view, or the operator refuses its arguments.
-pub fn sigmoid_gated_add_(target: Tensor, update: &Tensor, gate: &Tensor) -> Result<Tensor> {
-    const OWNER: &str = SigmoidGatedAddCall::OWNER;
-
-    columns(OWNER, &target)?;
-    same_rows(OWNER, "update", update, &target)?;
-
-    let leading = &target.dims()[..target.rank() - 1];
-    let logits = &gate.dims()[..gate.rank().saturating_sub(1)];
-    if gate.dims().last() != Some(&1) || logits != leading || gate.dtype() != target.dtype() {
-        return Err(Error::shape(
-            OWNER,
-            format!(
-                "the gate is {} {:?}, and rows of {} {:?} take one logit each",
-                ops::abi::name(gate.dtype()),
-                gate.dims(),
-                ops::abi::name(target.dtype()),
-                target.dims()
-            ),
-        ));
-    }
-    if !target.is_contiguous() {
-        return Err(Error::shape(
-            OWNER,
-            "a strided view has no rows to update in place".to_owned(),
-        ));
-    }
-
-    compute(SigmoidGatedAddCall {
-        target,
-        update,
-        gate,
-    })
-}
-
-/// A checked call of [`sigmoid_gated_add_`].
-struct SigmoidGatedAddCall<'t> {
-    target: Tensor,
-    update: &'t Tensor,
-    gate: &'t Tensor,
-}
-
-impl SigmoidGatedAddCall<'_> {
-    const OWNER: &'static str = "sigmoid_gated_add_";
-}
-
-impl Fused for SigmoidGatedAddCall<'_> {
-    type Output = Tensor;
-
-    fn device(&self) -> &Device {
-        self.target.device()
-    }
-
-    fn cpu(self) -> Result<Self::Output> {
-        let Self {
-            target,
-            update,
-            gate,
-            ..
-        } = self;
-        let scaled = activate(&gate.to_dtype(ACCUMULATE)?, Activation::Sigmoid)?
-            .broadcast_mul(&update.to_dtype(ACCUMULATE)?)?;
-        let sum = (target.to_dtype(ACCUMULATE)? + scaled)?.to_dtype(target.dtype())?;
-
-        target.slice_set(&sum, 0, 0)?;
-        Ok(target)
-    }
-
-    fn launch(self) -> Result<Self::Output> {
-        let Self {
-            target,
-            update,
-            gate,
-        } = self;
-        ops::call::<SigmoidGatedAdd>(SigmoidGatedAddArgs {
-            target: ops::operand(&as_rows(Self::OWNER, &target)?)?,
-            update: ops::operand(&as_rows(Self::OWNER, update)?)?,
-            gate: ops::operand(&as_rows(Self::OWNER, gate)?)?,
-        })?;
-        Ok(target)
-    }
 }

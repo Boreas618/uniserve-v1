@@ -1,6 +1,6 @@
 //! The copies of a handoff between two replicas: from the units a prefill replica's owner lent
 //! to the units a decode replica's owner allocated, whatever the two replicas' tensor-parallel
-//! layouts (`specs/kv-cache.md` §4.3).
+//! layouts.
 //!
 //! A KV page is split by its key and value heads: each rank of a replica holds `kv_heads`
 //! consecutive heads of every layer from `kv_head_offset` on, and several ranks hold the same
@@ -432,7 +432,7 @@ mod tests {
     use super::*;
     use storage::{Key, Location};
 
-    /// The demonstration's shapes (`specs/kv-cache.md` §4.3, Qwen3-30B-A3B): four key/value
+    /// The demonstration's shapes: four key/value
     /// heads a layer, two layers here, a head of 128 BF16 elements, pages of 64 tokens.
     const HEADS: u32 = 4;
     const LAYERS: u32 = 2;

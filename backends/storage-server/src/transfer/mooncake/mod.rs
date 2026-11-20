@@ -31,9 +31,9 @@ pub(crate) use topology::Topology;
 
 pub(crate) use crate::Error;
 
-/// The Mooncake release whose Transfer Engine C API these bindings bind: the release the
-/// workspace's `mooncake_store` binding pins.
-pub(crate) const RELEASE: &str = "0.3.13.post1";
+/// The Mooncake release whose Transfer Engine C API these bindings bind: unified with
+/// `libmooncake_store.so` via [`crate::dlopen::MOONCAKE_RELEASE`].
+pub(crate) const RELEASE: &str = crate::dlopen::MOONCAKE_RELEASE;
 
 pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 

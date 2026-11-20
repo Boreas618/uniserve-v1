@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use registry::{Budget, Instance, Module, Objects};
+use registry::{Budget, Module};
 use service::lock;
 
 /// The error of a call into the module, as the model library states a refusal.
@@ -19,7 +19,7 @@ fn refused(error: impl std::fmt::Display) -> nn::Error {
 /// The deployment's module built from the root package `package`, compiled once per process for
 /// each digest of its source, so an edit in the same directory builds and loads again.
 ///
-/// The base builds the crate itself (`specs/design.md` §3.1): cargo builds its binary for
+/// The base builds the crate itself: cargo builds its binary for
 /// wasm32 into the base's cache, which keeps every crate's build and so rebuilds only what
 /// changed.
 ///
@@ -63,10 +63,6 @@ pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BT
         return Ok(BTreeSet::new());
     };
     let module = module(package)?;
-    let instance = Instance::new(&module, Objects::empty(), Budget::MODEL).map_err(refused)?;
-    Ok(instance
-        .table()
-        .all("Kernel")
-        .map(|(path, _)| path.to_owned())
-        .collect())
+    let table = module.registrations(Budget::MODEL).map_err(refused)?;
+    Ok(table.all("Kernel").map(|(path, _)| path.to_owned()).collect())
 }

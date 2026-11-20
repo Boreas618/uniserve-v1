@@ -1,4 +1,4 @@
-//! The cluster directory (`specs/kv-data-plane.md`): which pages each node of a deployment holds
+//! The cluster directory: which pages each node of a deployment holds
 //! on its device and host tiers, and which pages Mooncake Store holds.
 //!
 //! Every Storage Server reports its own node every `storage_config.directory_period_ms`: it
@@ -18,7 +18,7 @@
 //!
 //! Everything here is a belief that may lag the tiers: the authoritative state of a page is its
 //! holder's, and every request by key is responded to by the holder's own index, so a stale entry
-//! costs only reuse, never a wrong page (`specs/kv-data-plane.md` §2, D1 and D8).
+//! costs only reuse, never a wrong page.
 //!
 //! [`Request::Holdings`]: ::storage::protocol::Request::Holdings
 //! [`Request::Hits`]: ::storage::protocol::Request::Hits

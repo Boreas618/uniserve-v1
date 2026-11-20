@@ -81,10 +81,14 @@ impl Request {
     }
 }
 
+// Makes `super::common` resolve inside the generated `wire` module.
+use crate::common;
+
 /// The messages of the request interface (`request.proto`).
 #[allow(clippy::all, reason = "code generated from the schema")]
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/uniserve.request.rs"));
+    pub use crate::common::{GraphOptions, PositionLogprobs, TokenLogprob, VersionRefusal};
 }
 
 /// A worker group's prefix cache index, as the process interface carries it too

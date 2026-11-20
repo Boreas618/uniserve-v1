@@ -1,6 +1,6 @@
 //! The runner of a rank's steps as a package: which of the shapes the base prepared are
 //! captured, and whether a step replays one or executes now (`uniserve::runner::Runner`,
-//! `specs/design.md` §4.5).
+//! the architecture documentation).
 //!
 //! A runner is policy and the base is mechanism. The base prepares the shapes of its buckets
 //! (each profiled on the meta device, its kernels compiled and its memory sized) and holds the

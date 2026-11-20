@@ -92,7 +92,7 @@
 //! when its runner issued it, and failed when the runner refused it or no runner maps it.
 //!
 //! No copy runs outside a batch. A group whose worker holds copies not yet finished, and for
-//! which a step formed no other batch, is sent a batch with no rows (`specs/scheduler-design.md`
+//! which a step formed no other batch, is sent a batch with no rows (the architecture documentation
 //! §2.1): it takes its number, hands the runners the tables' changes and starts the copies the
 //! budget admits like any batch, and runs no forward; its runner ends the copies and returns an
 //! output with no calls. A batch whose runner fails after copies started with it reports each of
@@ -224,7 +224,7 @@ pub(crate) struct Reshape {
     pub(crate) recapture: bool,
     /// The functions the generation's model changes, by the paths their kernels are registered
     /// at, and the difference a call of one may show against the function it replaces: what
-    /// the generation's paired forwards compute with both sides (`specs/design.md` §5.4).
+    /// the generation's paired forwards compute with both sides.
     pub(crate) compared: (Vec<String>, f32),
 }
 
@@ -462,7 +462,7 @@ pub(crate) fn alone(batch: &Batch) -> Result<Option<u32>> {
 
 /// Whether `batch` has no rows: it advances no request, and it is no expert join, whose forward
 /// serves a peer's step. A scheduler sends one to a group whose worker holds copies not yet
-/// finished when a step formed no other batch for the group (`specs/scheduler-design.md` §2.1):
+/// finished when a step formed no other batch for the group:
 /// it takes its number, hands the runners the tables' changes and starts the copies the copy
 /// budget admits as any batch does, and runs no forward.
 pub(super) fn empty(batch: &Batch) -> bool {

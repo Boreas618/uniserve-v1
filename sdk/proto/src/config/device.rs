@@ -401,7 +401,7 @@ fn wire_sizes(sizes: Option<&Vec<NonZeroU32>>) -> (Vec<u32>, bool) {
     }
 }
 
-impl From<&GraphOptions> for crate::process::GraphOptions {
+impl From<&GraphOptions> for crate::common::GraphOptions {
     fn from(options: &GraphOptions) -> Self {
         let (decode_batch_sizes, decode_stated) =
             wire_sizes(options.cuda_graph.decode_batch_sizes.as_ref());
@@ -427,11 +427,11 @@ impl From<&GraphOptions> for crate::process::GraphOptions {
     }
 }
 
-impl TryFrom<crate::process::GraphOptions> for GraphOptions {
+impl TryFrom<crate::common::GraphOptions> for GraphOptions {
     type Error = String;
 
-    /// The options a `Prepare` states; a bucket size of zero is refused.
-    fn try_from(wire: crate::process::GraphOptions) -> Result<Self, String> {
+    /// The options a `Prepare` or `MeasureRoom` states; a bucket size of zero is refused.
+    fn try_from(wire: crate::common::GraphOptions) -> Result<Self, String> {
         Ok(Self {
             cuda_graph: CudaGraphConfig {
                 decode_batch_sizes: stated_sizes(
@@ -451,40 +451,6 @@ impl TryFrom<crate::process::GraphOptions> for GraphOptions {
                 directory,
                 digest: wire.package_digest,
             }),
-        })
-    }
-}
-
-impl From<&GraphOptions> for crate::request::wire::GraphOptions {
-    fn from(options: &GraphOptions) -> Self {
-        let process = crate::process::GraphOptions::from(options);
-        Self {
-            decode_batch_sizes: process.decode_batch_sizes,
-            decode_stated: process.decode_stated,
-            prefill_token_sizes: process.prefill_token_sizes,
-            prefill_stated: process.prefill_stated,
-            max_logprobs: process.max_logprobs,
-            num_draft_tokens: process.num_draft_tokens,
-            package: process.package,
-            package_digest: process.package_digest,
-        }
-    }
-}
-
-impl TryFrom<crate::request::wire::GraphOptions> for GraphOptions {
-    type Error = String;
-
-    /// The options a `MeasureRoom` states, as a `Prepare`'s are read.
-    fn try_from(wire: crate::request::wire::GraphOptions) -> Result<Self, String> {
-        Self::try_from(crate::process::GraphOptions {
-            decode_batch_sizes: wire.decode_batch_sizes,
-            decode_stated: wire.decode_stated,
-            prefill_token_sizes: wire.prefill_token_sizes,
-            prefill_stated: wire.prefill_stated,
-            max_logprobs: wire.max_logprobs,
-            num_draft_tokens: wire.num_draft_tokens,
-            package: wire.package,
-            package_digest: wire.package_digest,
         })
     }
 }
@@ -518,15 +484,11 @@ pub struct WorkerConfig {
     #[reload(step)]
     pub compare_timeout: Duration,
     /// The largest difference an update's changed function may show against the function it
-    /// replaces when the two compute the same inputs (`specs/design.md` §5.4): each written
+    /// replaces when the two compute the same inputs: each written
     /// tensor's `max |candidate - reference|` over its largest `|reference|`. An update with a
     /// call beyond it is refused while it prepares.
     #[reload(epoch)]
     pub compare_tolerance: f32,
-    /// `tower=gen:<device>` places the generation tower on another device
-    /// than the rank's.
-    #[reload(epoch)]
-    pub mesh: Option<String>,
     /// Keep a standby beside every worker group: it maps the group's
     /// retained weights and cache, captures its graphs and parks, and
     /// replaces the group when it fails instead of a relaunch. A group whose
@@ -586,7 +548,6 @@ impl Default for WorkerConfig {
             join_timeout: DEFAULT_JOIN_TIMEOUT,
             compare_timeout: DEFAULT_COMPARE_TIMEOUT,
             compare_tolerance: DEFAULT_COMPARE_TOLERANCE,
-            mesh: None,
             standby: false,
             standby_storage: StandbyStorage::Auto,
             report_period: DEFAULT_REPORT_PERIOD,

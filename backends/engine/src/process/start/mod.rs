@@ -9,8 +9,8 @@
 //! adds: the node's workers, the weight binding over the ranks' storages, the head of the session
 //! and the links to the epoch's other main processes.
 //!
-//! [`start`] is the binary's construction (`specs/engine-worker-port.md` §1.1,
-//! `specs/buffer-pool.md` §14.1), in this order:
+//! [`start`] is the binary's construction (the architecture documentation,
+//! the architecture documentation), in this order:
 //!
 //! 1. the ranks load to the division of their GPUs' quotas, measuring their processes before any
 //!    warm-up, and resolve the kernels their profile runs name into the generation they serve;
@@ -21,8 +21,8 @@
 //!    numbering;
 //! 4. the workers are spawned and warm, their growth lying outside the quotas meanwhile, and the
 //!    head grants the created segments;
-//! 5. what fills each share last is settled from the warm processes, measured, never estimated
-//!    (`specs/engine-worker-port.md` §1, "The process a division counts"): each media group keeps
+//! 5. what fills each share last is settled from the warm processes, measured, never estimated:
+//!    each media group keeps
 //!    the request slots whose storages fit beside its ranks' warm processes and gives the rest
 //!    back, the ranks of each KV region give back the tail segments their quotas no longer hold
 //!    beside their warm processes, every rank reserves its warm process in its GPU's quota, and a
@@ -37,7 +37,7 @@
 //!
 //! A standby of the serving engine maps its epoch's regions and reserves its process when it is
 //! promoted, as the process it replaces held them until then: it commits nothing at its start. A
-//! start is not an update (`specs/updates.md` §2): the generation it serves is
+//! start is not an update: the generation it serves is
 //! [`FIRST_GENERATION`], with nothing kept beside it.
 //!
 //! An epoch whose worker groups have ranks on several hosts runs one main process per host. The
@@ -46,7 +46,7 @@
 //! every rank of a region created, places each peer rank's units at its buffer pool
 //! (`PlaceRemote`), and schedules every group within what all of its ranks state. A peer opens the
 //! session's host regions at its own host's Storage Server, where its ranks take their parts, and
-//! serves the scheduler node's jobs and operations from then on (`specs/buffer-pool.md` §15).
+//! serves the scheduler node's jobs and operations from then on.
 //!
 //! [`Engine::close`] ends the epoch in the order its parts depend on one another: the schedulers,
 //! then the workers, the peer links, the session, and the devices' contexts.
@@ -518,18 +518,10 @@ impl Engine {
     }
 }
 
-/// Resolves the checkpoint's model family from `registry`, falling back to built-in
-/// [`processing::qwen`] families (so vision/hybrid checkpoints like Qwen3.6 and Qwen4-Exp retain
-/// their image processor and tool/reasoning profiles even when `registry` is empty) before
-/// falling back to a generic `"package"` family.
-pub(crate) fn resolve_family(
-    registry: &nn::family::Registry,
-    checkpoint: &Path,
-) -> Result<nn::family::Family> {
-    if let Ok(family) = crate::process::family::resolve(registry, checkpoint) {
-        return Ok(family);
-    }
-
+/// Resolves the checkpoint's model family from the built-in [`processing::qwen`] families (so
+/// vision/hybrid checkpoints like Qwen3.6 and Qwen4-Exp retain their image processor and
+/// tool/reasoning profiles) before falling back to a generic `"package"` family.
+pub(crate) fn resolve_family(checkpoint: &Path) -> Result<nn::family::Family> {
     let config_path = checkpoint.join(processing::RootFile::Config.name());
     if let Ok(config_text) = std::fs::read_to_string(&config_path)
         && let Ok(builtin_claims) = processing::Registry::new([
@@ -565,11 +557,10 @@ pub(crate) fn resolve_family(
 }
 
 /// Starts the epoch `launch` describes on this node: its ranks, the session with the buffer
-/// pool, the workers and the schedulers (module documentation). Its checkpoint is served by
-/// the family of `registry` that claims the class it declares, its ranks' storage is at the
-/// Storage Server the daemon's claim responded with (`storage`), their kernels are compiled through
-/// the compile cache, and `schedule` is the deployment's
-/// module every scheduler's schedule is registered from. `liveness` is what a lost
+/// pool, the workers and the schedulers (module documentation). Its checkpoint's family is
+/// resolved dynamically, its ranks' storage is at the Storage Server the daemon's claim responded
+/// with (`storage`), their kernels are compiled through the compile cache, and `schedule` is the
+/// deployment's module every scheduler's schedule is registered from. `liveness` is what a lost
 /// peer link marks; an engine of one main process holds it nowhere.
 ///
 /// The ranks load onto the meta device when the launch's `engine_config.device.device` is
@@ -587,16 +578,14 @@ pub(crate) fn resolve_family(
 /// differently, here and on peers.
 pub(crate) fn start(
     launch: &EngineArgs,
-    registry: &nn::family::Registry,
     storage: &crate::memory::client::StorageLaunch,
     schedule: Option<registry::Module>,
     liveness: Arc<Liveness>,
     room: Arc<dyn RoomAsk>,
 ) -> Result<Engine> {
-    // Resolve checkpoint metadata dynamically without any hardcoded compiled-in family list
-    // (`specs/core.md` C4, C6).
+    // Resolve checkpoint metadata dynamically without any hardcoded compiled-in family list.
     let checkpoint = Path::new(&launch.engine_config.model.model);
-    let family = resolve_family(registry, checkpoint)?;
+    let family = resolve_family(checkpoint)?;
     let model_runner = ModelRunner::of(launch, family)?;
     let meta = launch.engine_config.device.device == DeviceKind::Meta;
 
@@ -781,8 +770,7 @@ pub(crate) fn start(
     // regions shrinking to the slots it kept. A target of the serving epoch's layout names the
     // serving engine's regions, which so keep the serving epoch's sizes while the target prepares
     // and after an update abandoned before its switch: the target's process then ends unpromoted,
-    // and the Storage Server closes its session once the process has exited
-    // (`specs/buffer-pool.md` §14.1).
+    // and the Storage Server closes its session once the process has exited.
     // A lend of this host's schedulers names this host's Storage Server, at which an importing
     // replica of another host borrows it.
     let mut lending = launch.clone();

@@ -6,8 +6,8 @@
 //! Each operation is a job: a function of the parts it reads, which returns once the operation
 //! ended and touches nothing of the control thread's. One that changes what a batch reads does so
 //! at a batch boundary of every scheduler ([`at_boundary`]): every scheduler is paused, the work
-//! runs once none has a batch in flight, and every scheduler resumes, whatever the work did
-//! (`specs/scheduler-design.md` §2.4). The control thread runs these jobs one at a time on its
+//! runs once none has a batch in flight, and every scheduler resumes, whatever the work did.
+//! The control thread runs these jobs one at a time on its
 //! operations thread, so two boundaries never interleave; the operations beside the batches run
 //! on threads of their own.
 //!

@@ -1,5 +1,5 @@
-//! Declaration-driven context layouts derived from `Model::state` (`specs/core.md` C3,
-//! `specs/design.md` §6.2).
+//! Declaration-driven context layouts derived from `Model::state` (the architecture documentation C3,
+//! the architecture documentation).
 //!
 //! A model declares each context solely by its [`ContextDecl`] (`kind`, `window`, `by_content`,
 //! `bytes_per_position`). The base profiles the model's functions to derive the backing planes or
@@ -74,7 +74,7 @@ pub fn layer_bytes(fields: &[StateField]) -> Result<u64> {
     fields.iter().map(StateField::bytes).sum()
 }
 
-/// Unified declaration-driven layout of one context declared by a model (`specs/core.md` C3).
+/// Unified declaration-driven layout of one context declared by a model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextLayout {
     /// Declared context name.

@@ -57,7 +57,6 @@ pub struct Rank {
     pub host: String,
     pub storage: super::Rank,
     /// Host allocations and the logical pages they retain.
-    #[serde(with = "crate::serde_core::vec_key_pair")]
     pub allocations: Vec<(crate::Key, Page)>,
 }
 

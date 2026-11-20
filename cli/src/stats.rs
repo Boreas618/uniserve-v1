@@ -1,8 +1,7 @@
-//! `uniserve stats <address>`: a serving deployment's time series on the command line
-//! (`specs/design.md` §9).
+//! `uniserve stats <address>`: a serving deployment's time series on the command line.
 //!
 //! The command reads the package at the address for its name, the deployment's, connects to the
-//! socket of the daemon that serves that name on this node (`daemon::http::command::socket`) and
+//! socket of the daemon that serves that name on this node (`daemon::connections::command::socket`) and
 //! asks it for the series of the named metrics (`Submit::Stats`), every metric the deployment's
 //! probes wrote when none is named. It prints each metric and label set over the whole span and
 //! then interval by interval, oldest first, as the daemon's observation store keeps them: a

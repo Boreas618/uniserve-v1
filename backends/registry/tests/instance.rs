@@ -35,15 +35,22 @@ use uniserve::tensor::DType;
 use uniserve::tier::Key;
 use uniserve::time::Instant;
 
-fn build_package_wasm(package: &str, bin_name: &str) -> Vec<u8> {
+fn build_package_wasm(manifest_path: Option<&str>, package: &str, bin_name: &str) -> Vec<u8> {
     let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("packages");
-    let build = Command::new(env!("CARGO"))
-        .args(["build", "--release", "--offline", "--quiet"])
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args(["build", "--release", "--offline", "--quiet"])
         .args(["--target", "wasm32-unknown-unknown"])
         .args([
             "--config",
             r#"target.wasm32-unknown-unknown.rustflags=["--cfg", "getrandom_backend=\"custom\""]"#,
-        ])
+        ]);
+    if let Some(manifest) = manifest_path {
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(manifest);
+        cmd.arg("--manifest-path").arg(workspace_root);
+    }
+    let build = cmd
         .args(["--package", package])
         .arg("--target-dir")
         .arg(&target)
@@ -61,15 +68,22 @@ fn build_package_wasm(package: &str, bin_name: &str) -> Vec<u8> {
 /// The test deployment's module, built once for wasm32 with the cargo that runs the test.
 fn module() -> Module {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    let bytes = BYTES.get_or_init(|| build_package_wasm("registry-deployment", "registry-deployment"));
+    let bytes = BYTES.get_or_init(|| {
+        build_package_wasm(None, "registry-deployment", "registry-deployment")
+    });
     Module::new(bytes).expect("the module compiles")
 }
 
-/// The mock Qwen3 deployment module (`packages/mock` + `packages/qwen3`), built once for wasm32.
+/// The mock Qwen3 deployment module (`tests/packages/mock` + `packages/models/qwen3`), built once for wasm32.
 fn mock_module() -> Module {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    let bytes =
-        BYTES.get_or_init(|| build_package_wasm("deployment-qwen3-mock", "deployment-qwen3-mock"));
+    let bytes = BYTES.get_or_init(|| {
+        build_package_wasm(
+            Some("tests/deployments/Cargo.toml"),
+            "deployment-qwen3-mock",
+            "deployment-qwen3-mock",
+        )
+    });
     Module::new(bytes).expect("the mock module compiles")
 }
 

@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use layers::nn::{Embedding, RmsNorm, sample};
+use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
 use layers::ops::{
     IndexKeys, IndexKeysArgs, IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs, VocabUnpad,
     VocabUnpadArgs,
@@ -309,12 +309,12 @@ impl Model for DeepseekV41 {
             blocks,
             norm: RmsNorm::new(weights.at("norm"), hidden, eps)?,
             head: Head::new(head_proj, config.vocab_size, ranks, split.index as usize),
-            streams: Streams {
-                hc: config.hc_mult,
+            streams: Streams::new(SinkhornConfig {
+                streams: HyperStreams::new(config.hc_mult, hidden),
                 iterations: config.hc_sinkhorn_iters,
                 norm_eps: eps,
                 eps: config.hc_eps,
-            },
+            }),
             layout,
             rope,
             dspark,

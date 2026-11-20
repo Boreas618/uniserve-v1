@@ -1,4 +1,4 @@
-//! The rows of a step's batches (`specs/scheduler-design.md` §2.3, §3.4, §7.1, §7.2): a request's
+//! The rows of a step's batches: a request's
 //! call joins the batch of its group and phase as one token row ([`Scheduler::push_token_rows`])
 //! or one media row ([`Scheduler::push_media_row`]), and a batch leaves the step with its
 //! generation and the shape that selects its bucket ([`Scheduler::seal`]).

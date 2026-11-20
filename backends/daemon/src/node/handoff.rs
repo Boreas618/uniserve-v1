@@ -151,7 +151,8 @@ struct Handoff {
     commanded: Option<usize>,
     connections: ConnectionsHandoff,
     /// Three descriptor indices `(socket_fd, rx_memfd, tx_memfd)` per connection in
-    /// `connections.connections`.
+    /// `connections.connections`. Buffered socket payloads live exclusively in the inherited
+    /// `rx_memfd` and `tx_memfd` files rather than being duplicated in `connections.machine`.
     connection_fds: Vec<[usize; 3]>,
     #[serde(default)]
     streams: Vec<StreamHandoff>,
@@ -955,5 +956,41 @@ mod tests {
         let flags = unsafe { libc::fcntl(number, libc::F_GETFD) };
         assert_eq!(flags & libc::FD_CLOEXEC, 0);
         assert_eq!(file.as_fd().as_raw_fd(), number);
+    }
+
+    #[tokio::test]
+    async fn connections_handoff_msgpack_does_not_duplicate_buffered_socket_bytes() {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::UnixStream;
+        use tokio_util::either::Either;
+
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        let shutdown = CancellationToken::new();
+        let manager = ConnectionManager::new(128 * 1024);
+        manager.lose_engine();
+        manager
+            .accept_stream(Either::Right(server_sock), shutdown.clone())
+            .unwrap();
+
+        let payload = vec![b'A'; 16 * 1024];
+        client_sock.write_all(&payload).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let (connections_handoff, fds) = manager.hand_over().unwrap();
+        shutdown.cancel();
+
+        let encoded = service::msgpack::encode(&connections_handoff)
+            .expect("ConnectionsHandoff encodes cleanly");
+        assert!(
+            encoded.len() < payload.len(),
+            "encoded ConnectionsHandoff ({} B) must not duplicate {} B of rx_memfd payload",
+            encoded.len(),
+            payload.len()
+        );
+        let decoded: ConnectionsHandoff = service::msgpack::decode(&encoded).unwrap();
+        let next_shutdown = CancellationToken::new();
+        let resumed = ConnectionManager::resume(decoded, fds, None, next_shutdown.clone()).unwrap();
+        assert_eq!(resumed.open_count(), 1);
+        next_shutdown.cancel();
     }
 }

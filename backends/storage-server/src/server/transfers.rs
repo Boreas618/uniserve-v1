@@ -1136,6 +1136,7 @@ impl Server {
     /// client, or the server's own buffer pool task or weight move), its priority as the model
     /// orders them (a larger one first), whether it is cancelled, and whether its Transfer
     /// Server lost its connection.
+    #[cfg(feature = "verification")]
     pub(super) fn trace_tasks(&self) -> serde_json::Value {
         let tasks: BTreeMap<String, serde_json::Value> = self
             .transfers

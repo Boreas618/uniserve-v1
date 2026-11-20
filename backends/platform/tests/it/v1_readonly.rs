@@ -1,4 +1,4 @@
-//! V1 backend assumption device test (`specs/core.md` §6.4 V1, §8 C3):
+//! V1 backend assumption device test:
 //!
 //! A write by a CUDA kernel into a read-only VMM mapping (`Protection::ReadOnly`) fails its
 //! CUDA context with an illegal address error and leaves every physical byte untouched, while
@@ -74,7 +74,7 @@ fn v1_fault_writer_child() {
     std::process::exit(0);
 }
 
-/// V1 (`specs/core.md` §6.4): publishing a block switches its VMM protection to `ReadOnly`
+/// V1: publishing a block switches its VMM protection to `ReadOnly`
 /// (`cuMemSetAccess`), a kernel writing to that mapping faults its context with an illegal
 /// address, and the physical bytes stay bit-identical when read back in an unpoisoned context.
 #[test]

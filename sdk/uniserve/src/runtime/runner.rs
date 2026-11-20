@@ -6,7 +6,7 @@ use crate::model::{Batch, Call};
 use crate::request::Request;
 use crate::schedule::Bucket;
 use crate::tensor::Tensor;
-use crate::{Error, Result, abi};
+use crate::{Result, abi};
 
 /// A runner: whether a model's functions are captured and at which shapes, and how many times
 /// and in what order a step executes them. Capture and replay are the backend's mechanism
@@ -45,7 +45,6 @@ impl Interface for dyn Runner {
                 type Lent = (Call, u32, [u32; 5], Vec<Request>);
                 let (call, id, inputs, requests): Lent = abi::decode(input)?;
                 let [ids, positions, offsets, logits, sampling] = inputs.map(Tensor::from_handle);
-                let function = call.name().to_owned();
 
                 runner.run(
                     &call,
@@ -57,7 +56,7 @@ impl Interface for dyn Runner {
                         sampling: &sampling,
                         requests: &requests,
                         state: &mut (),
-                        function: &function,
+                        function: call.name(),
                         id,
                     },
                 )?;
@@ -123,21 +122,20 @@ impl Runner for GraphRunner {
 
     fn run(&mut self, call: &Call, batch: &mut Batch<'_>) -> Result<()> {
         // A batch runs at the smallest captured shape that holds it, and is executed when none
-        // does.
+        // does. Scan `self.captured` directly without cloning buckets on every step.
         let requests = u32::try_from(batch.requests.len()).unwrap_or(u32::MAX);
-        let captured: Vec<Bucket> = self
+        let Some((_, graph)) = self
             .captured
             .iter()
-            .map(|(bucket, _)| bucket.clone())
-            .collect();
-        let Some(fit) = Bucket::fit(&captured, call, requests) else {
+            .filter(|(bucket, _)| {
+                bucket.function == call.name()
+                    && bucket.tokens >= call.tokens()
+                    && bucket.requests >= requests
+            })
+            .min_by_key(|(bucket, _)| (bucket.tokens, bucket.requests))
+        else {
             return execute(call, batch);
         };
-        let (_, graph) = self
-            .captured
-            .iter()
-            .find(|(bucket, _)| same_shape(bucket, &fit))
-            .ok_or_else(|| Error::new("the runner lost a graph it captured"))?;
 
         replay(graph, batch)
     }

@@ -1,5 +1,4 @@
-//! The server's side of the buffer pools: the sessions of engine epochs
-//! (`specs/buffer-pool.md` §11, §12.4, §14.1).
+//! The server's side of the buffer pools: the sessions of engine epochs.
 //!
 //! The pools and their queue pairs live on a thread of their own
 //! ([`polling`]); the main loop responds to what travels on the socket and runs
@@ -28,8 +27,8 @@
 //!   takes its part ([`Request::HostPart`]): a region whose ranks lie on
 //!   several hosts holds on each host only that host's parts, so `Open`
 //!   admits nothing of it. A rank of another host has its part on its own
-//!   host, which the head's [`Request::PlaceRemote`] for that rank names
-//!   (`specs/buffer-pool.md` §15). The part of one index on each host is a
+//!   host, which the head's [`Request::PlaceRemote`] for that rank names.
+//!   The part of one index on each host is a
 //!   host part of its own, which holds the host copies written there: a
 //!   rank states the host its part lies on as it would a memory, and the
 //!   head states it for a rank of another host, and a task reaches a host
@@ -1062,8 +1061,8 @@ impl Sessions {
 
     /// A part of a pool's task ended on a child or on another host, which
     /// touches its blocks no more: the task ends with its last part, as
-    /// having copied everything when every part did. An import's lend ends after its task
-    /// (`specs/kv-data-plane.md` §3, the prefill hold): the pool learns of the task's end, and
+    /// having copied everything when every part did. An import's lend ends after its task:
+    /// the pool learns of the task's end, and
     /// then the lend is given back, by this pool or, for a lend of another host, by the
     /// helper that borrowed it.
     pub(super) fn end_pool_task(&mut self, number: u64, ok: bool) {

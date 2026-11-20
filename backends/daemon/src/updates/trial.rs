@@ -6,7 +6,7 @@
 //! its steps are slower, or its throughput lower, than the steps the deployment
 //! served before the switch, or that the requests ending on it fail too often.
 //!
-//! - **The trial begins when the switch ended** (`specs/updates.md` §3.7):
+//! - **The trial begins when the switch ended**:
 //!   its follower begins it once the update entered its `Trial` phase. What
 //!   the target computed while the update switched is not its trial's: its
 //!   warm-up at its first opening, the first steps of the requests migrated to

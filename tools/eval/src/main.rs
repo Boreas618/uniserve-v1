@@ -1,5 +1,5 @@
 //! `uniserve-eval`: measures a serving system through its public HTTP
-//! interface (`specs/eval-harness.md`).
+//! interface.
 //!
 //! `run` measures the points a profile (`--config`, which the caller composes at
 //! use) selects, each into a bundle; `plan` and `list` show what a profile

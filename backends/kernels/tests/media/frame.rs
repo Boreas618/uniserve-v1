@@ -12,7 +12,6 @@
 
 use crate::support;
 
-use nn::functional::Padding;
 use nn::{DType, Device, Tensor};
 use ops::frame::{
     FrameMoments, FrameMomentsArgs, FrameNormPad, FrameNormPadArgs, FramePad, FramePadArgs,
@@ -364,20 +363,29 @@ fn frame_pad_is_the_causal_pad() {
             .unwrap()
             .to_dtype(dtype)
             .unwrap();
-        let padding = if reflect {
-            Padding::Reflect
-        } else {
-            Padding::Replicate
-        };
-        let expected =
-            nn::functional::causal_pad(&host, [top, bottom, left, right], front, padding).unwrap();
+        let src = flat(&host);
+        let [n, c, f, h, w] = dims;
+        let out_dims = [n, c, f + front, h + top + bottom, w + left + right];
+        let mut expected = Vec::with_capacity(out_dims.iter().product());
+        for sample in 0..n {
+            for channel in 0..c {
+                for out_frame in 0..out_dims[2] {
+                    let frame = out_frame.saturating_sub(front);
+                    for row in 0..out_dims[3] {
+                        let y = source(row as isize - top as isize, h, reflect);
+                        for column in 0..out_dims[4] {
+                            let x = source(column as isize - left as isize, w, reflect);
+                            let idx = (((sample * c + channel) * f + frame) * h + y) * w + x;
+                            expected.push(src[idx]);
+                        }
+                    }
+                }
+            }
+        }
         let values = clip(&mut bench, &host, source_last);
 
-        let out_dims = expected.dims().to_vec();
         let stored = bench.run(|| {
-            let [n, c, f, h, w] = out_dims[..] else {
-                unreachable!("a frame is rank 5")
-            };
+            let [n, c, f, h, w] = out_dims;
             let (stored, out) = if out_last {
                 let stored = ops::empty((n, f, h, w, c), dtype)?;
                 let out = stored.permute((0, 4, 1, 2, 3))?;
@@ -403,7 +411,7 @@ fn frame_pad_is_the_causal_pad() {
             got
         };
 
-        let (got, expected) = (flat(&got), flat(&expected));
+        let got = flat(&got);
         let differing = got
             .iter()
             .zip(&expected)

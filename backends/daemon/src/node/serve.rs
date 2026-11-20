@@ -1,5 +1,5 @@
 //! The node server: supervises engine processes, binds client & command sockets through
-//! [`ConnectionManager`] (`specs/core.md` C6), and converges deployment policy revisions.
+//! [`ConnectionManager`], and converges deployment policy revisions.
 //!
 //! Zero protocol parsing, zero HTTP framework, and zero wasm execution live here: the daemon
 //! owns OS sockets, shared-memory byte buffers, supervision, and the observation time-series
@@ -924,7 +924,11 @@ impl Node {
                 .max_request_body
                 .saturating_add(config.server_config.max_request_head),
         );
-        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let in_flight = Arc::new(InFlightTracker::default());
+        let video_jobs = Arc::new(VideoJobs::new(
+            DEFAULT_VIDEO_JOB_RETENTION,
+            DEFAULT_VIDEO_JOB_MAX_BYTES,
+        ));
         let installed_bridge = !self.connections.has_consumer();
         if installed_bridge {
             let bridge_leader = Arc::clone(&leader);
@@ -932,64 +936,116 @@ impl Node {
             let bridge_connections = Arc::downgrade(&self.connections);
             let bridge_streams = Arc::clone(&self.active_streams);
             let bridge_in_flight = Arc::clone(&in_flight);
-            let handle = tokio::runtime::Handle::current();
-            self.connections.set_consumer(Some(Arc::new(move |conn_id, _gen, bytes| {
-                let Some(client) = bridge_leader
-                    .any_client()
-                    .filter(|candidate| candidate.is_serving())
-                else {
-                    return crate::connections::ByteDecision::NeedMore;
-                };
-                let is_admin = bridge_connections
-                    .upgrade()
-                    .and_then(|conns| conns.listener_of(conn_id))
-                    == Some(crate::connections::ADMIN_LISTENER);
-                let server_cfg = bridge_leader.serving_config().server_config;
-                if let Some(conns) = bridge_connections.upgrade() {
-                    conns.set_max_buffer_bytes(
-                        server_cfg
-                            .max_request_body
-                            .saturating_add(server_cfg.max_request_head),
-                    );
-                }
-                let mut models = vec![bridge_leader.served_model_name().to_string()];
-                models.extend(bridge_leader.adapter_names());
-                let capabilities = serde_json::to_vec(&serde_json::json!({
-                    "models": &models,
-                }))
-                .unwrap_or_default();
-                let needs_stats = is_admin
-                    || bytes.starts_with(b"GET /metrics ")
-                    || bytes.starts_with(b"GET /metrics?");
-                let stats_json = if needs_stats {
-                    bridge_recorder.store().stats_snapshot_json(&[])
-                } else {
-                    Vec::new()
-                };
-                let slots = bridge_leader.routing_slots();
-                let input = bytes.to_vec();
-                let wire_slots = slots.clone();
-                let bridge_store = bridge_recorder.store().clone();
-                let api_key = server_cfg.api_key.clone();
-                let max_request_body = u64::try_from(server_cfg.max_request_body).unwrap_or(u64::MAX);
-                let max_request_head = u64::try_from(server_cfg.max_request_head).unwrap_or(u64::MAX);
-                let accept_timeout = (!is_admin).then_some(server_cfg.request_timeout).flatten();
-                let run_handle_bytes = |target: Arc<crate::engine::client::EngineClient>| {
-                    let input = input.clone();
-                    let models = models.clone();
-                    let capabilities = capabilities.clone();
-                    let stats_json = stats_json.clone();
-                    let wire_slots = wire_slots.clone();
-                    let api_key = api_key.clone();
-                    let bridge_store = bridge_store.clone();
-                    tokio::task::block_in_place(|| {
-                        handle.block_on(async {
+            let bridge_videos = Arc::clone(&video_jobs);
+            self.connections.set_async_consumer(Some(Arc::new(move |conn_id, _gen, bytes| {
+                let bridge_leader = Arc::clone(&bridge_leader);
+                let bridge_recorder = bridge_recorder.clone();
+                let bridge_connections = std::sync::Weak::clone(&bridge_connections);
+                let bridge_streams = Arc::clone(&bridge_streams);
+                let bridge_in_flight = Arc::clone(&bridge_in_flight);
+                let bridge_videos = Arc::clone(&bridge_videos);
+                Box::pin(async move {
+                    let Some(client) = bridge_leader
+                        .any_client()
+                        .filter(|candidate| candidate.is_serving())
+                    else {
+                        return crate::connections::ByteDecision::NeedMore;
+                    };
+                    let conns_opt = bridge_connections.upgrade();
+                    let is_admin = conns_opt
+                        .as_ref()
+                        .and_then(|conns| conns.listener_of(conn_id))
+                        == Some(crate::connections::ADMIN_LISTENER);
+                    let server_cfg = bridge_leader.server_config();
+                    if let Some(conns) = conns_opt.as_ref() {
+                        conns.set_max_buffer_bytes(
+                            server_cfg
+                                .max_request_body
+                                .saturating_add(server_cfg.max_request_head),
+                        );
+                    }
+                    let target_path = request_path_prefix(&bytes);
+                    let is_admin_route =
+                        is_admin && target_path.is_some_and(is_admin_target);
+                    let needs_stats = is_admin_route
+                        || target_path.is_some_and(is_metrics_target);
+                    let needs_events = is_admin_route;
+                    let is_video_route =
+                        target_path.is_some_and(is_video_or_capabilities_target);
+                    let needs_slots = target_path.is_none_or(might_compute_target);
+
+                    struct BridgeOpInputs {
+                        slot_coords: Vec<(u32, u32)>,
+                        models: Vec<String>,
+                        capabilities: Vec<u8>,
+                        stats_json: Vec<u8>,
+                        slots: Vec<proto::request::wire::ReplicaSlot>,
+                        input: Vec<u8>,
+                    }
+                    let build_op = |input: Vec<u8>,
+                                    target: &crate::engine::client::EngineClient|
+                     -> BridgeOpInputs {
+                        let mut models = vec![bridge_leader.served_model_name().to_string()];
+                        models.extend(bridge_leader.adapter_names());
+                        let capabilities = if is_video_route {
+                            build_video_bridge_capabilities(
+                                &bridge_leader,
+                                target,
+                                &bridge_videos,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        let stats_json = if needs_stats {
+                            bridge_recorder.store().stats_snapshot_json(&[])
+                        } else {
+                            Vec::new()
+                        };
+                        let slots = if needs_slots {
+                            bridge_leader.routing_slots()
+                        } else {
+                            Vec::new()
+                        };
+                        let slot_coords = slots
+                            .iter()
+                            .map(|slot| (slot.replica, slot.scheduler))
+                            .collect();
+                        BridgeOpInputs {
+                            slot_coords,
+                            models,
+                            capabilities,
+                            stats_json,
+                            slots,
+                            input,
+                        }
+                    };
+
+                    let max_request_body =
+                        u64::try_from(server_cfg.max_request_body).unwrap_or(u64::MAX);
+                    let max_request_head =
+                        u64::try_from(server_cfg.max_request_head).unwrap_or(u64::MAX);
+                    let accept_timeout =
+                        (!is_admin).then_some(server_cfg.request_timeout).flatten();
+
+                    let run_once = |target: Arc<crate::engine::client::EngineClient>,
+                                    input: Vec<u8>| {
+                        let BridgeOpInputs {
+                            slot_coords,
+                            models,
+                            capabilities,
+                            stats_json,
+                            slots,
+                            input,
+                        } = build_op(input, &target);
+                        let store = bridge_recorder.store().clone();
+                        let api_key = server_cfg.api_key.clone();
+                        async move {
                             let work = async {
-                                // Only connections accepted on the admin Unix socket collect events and
-                                // distributed spans so public client traffic pays zero RPC/serialization
-                                // overhead and never receives cluster events.
-                                let events_json = if is_admin {
-                                    bridge_store
+                                // Only `/admin*` requests accepted on the admin Unix socket gather
+                                // events and distributed spans so public client traffic and
+                                // non-admin probes pay zero RPC/serialization overhead.
+                                let events_json = if needs_events {
+                                    store
                                         .events_with_spans_snapshot_json(&[], 0, 65_536)
                                         .await
                                 } else {
@@ -1003,7 +1059,7 @@ impl Node {
                                         capabilities,
                                         stats_json,
                                         events_json,
-                                        slots: wire_slots,
+                                        slots,
                                         is_admin,
                                         api_key,
                                         max_request_body,
@@ -1011,176 +1067,207 @@ impl Node {
                                     })
                                     .await
                             };
-                            match accept_timeout {
+                            let result = match accept_timeout {
                                 Some(timeout) => match tokio::time::timeout(timeout, work).await {
                                     Ok(res) => Ok(res),
                                     Err(_) => Err(()),
                                 },
                                 None => Ok(work.await),
-                            }
-                        })
-                    })
-                };
-                let mut active_client = client;
-                let mut reply = run_handle_bytes(Arc::clone(&active_client));
-                // If the engine died or was switched out mid-call and a different serving engine
-                // is already live (e.g., trial rollback or standby promotion already completed),
-                // retry immediately on the new engine so we never miss a `status_changes` wakeup.
-                if let Ok(Err(_)) = &reply
-                    && let Some(replacement) = bridge_leader
-                        .any_client()
-                        .filter(|c| c.is_serving() && !Arc::ptr_eq(c, &active_client))
-                {
-                    active_client = replacement;
-                    reply = run_handle_bytes(Arc::clone(&active_client));
-                }
-                let client = active_client;
-                let reply = match reply {
-                    Ok(res) => res,
-                    Err(()) => {
-                        warn!(conn_id, "HandleBytes timed out before response head");
-                        return crate::connections::ByteDecision::Close {
-                            response: http_error_response(
-                                504,
-                                "Gateway Timeout",
-                                "request_timeout",
-                                "Request timed out before response head was sent",
-                                None,
-                                true,
-                            ),
-                        };
-                    }
-                };
-                match reply {
-                    Ok(crate::engine::client::EngineReply::HandledBytes {
-                        need_more: true, ..
-                    }) => crate::connections::ByteDecision::NeedMore,
-                    Ok(crate::engine::client::EngineReply::HandledBytes {
-                        need_more: false,
-                        consumed: 0,
-                        response,
-                        close_after: true,
-                        compute: None,
-                    }) => crate::connections::ByteDecision::Close { response },
-                    Ok(crate::engine::client::EngineReply::HandledBytes {
-                        need_more: false,
-                        consumed,
-                        response,
-                        close_after,
-                        compute: None,
-                    }) => crate::connections::ByteDecision::Commit {
-                        consumed,
-                        response,
-                        close_after,
-                    },
-                    Ok(crate::engine::client::EngineReply::HandledBytes {
-                        need_more: false,
-                        consumed,
-                        response,
-                        compute: Some(task),
-                        ..
-                    }) => {
-                        let permit = if let Some(limit) = server_cfg.max_concurrent_requests {
-                            let max_inflight =
-                                usize::try_from(limit.get()).unwrap_or(usize::MAX);
-                            match try_acquire_in_flight(&bridge_in_flight, max_inflight) {
-                                Some(guard) => Some(guard),
-                                None => {
-                                    let retry_secs = server_cfg.retry_after.as_secs().max(1);
-                                    return crate::connections::ByteDecision::Commit {
-                                        consumed,
-                                        response: http_error_response(
-                                            503,
-                                            "Service Unavailable",
-                                            "server_overloaded",
-                                            "Too many concurrent requests",
-                                            Some(retry_secs),
-                                            false,
-                                        ),
-                                        close_after: false,
-                                    };
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        let prefill_target = task
-                            .prefill_slot
-                            .and_then(|idx| slots.get(idx as usize))
-                            .map(|slot| (slot.replica, slot.scheduler));
-                        let decode_target = task
-                            .decode_slot
-                            .and_then(|idx| slots.get(idx as usize))
-                            .map(|slot| (slot.replica, slot.scheduler));
-                        if let Some(conns) = bridge_connections.upgrade() {
-                            let task_leader = Arc::clone(&bridge_leader);
-                            let task_recorder = bridge_recorder.clone();
-                            let task_streams = Arc::clone(&bridge_streams);
-                            handle.spawn(drive_compute_request(
-                                conn_id,
-                                task_leader,
-                                task_recorder,
-                                conns,
-                                task_streams,
-                                task,
-                                prefill_target,
-                                decode_target,
-                                permit,
-                                server_cfg.request_timeout,
-                            ));
+                            };
+                            (slot_coords, result)
                         }
-                        crate::connections::ByteDecision::Stream {
+                    };
+
+                    let mut active_client = client;
+                    let (mut slot_coords, mut reply) =
+                        run_once(Arc::clone(&active_client), bytes).await;
+
+                    // If the engine died or switched mid-call and a replacement is already live,
+                    // re-read the still-uncommitted bytes from `ConnectionManager` and retry once
+                    // without having cloned the input on the happy path.
+                    if let Ok(Err(_)) = &reply
+                        && let Some(replacement) = bridge_leader
+                            .any_client()
+                            .filter(|c| c.is_serving() && !Arc::ptr_eq(c, &active_client))
+                        && let Some(retry_bytes) = conns_opt
+                            .as_ref()
+                            .map(|conns| conns.unread_bytes(conn_id))
+                            .filter(|buf| !buf.is_empty())
+                    {
+                        active_client = replacement;
+                        let (coords, retry_reply) =
+                            run_once(Arc::clone(&active_client), retry_bytes).await;
+                        slot_coords = coords;
+                        reply = retry_reply;
+                    }
+
+                    let client = active_client;
+                    let reply = match reply {
+                        Ok(res) => res,
+                        Err(()) => {
+                            warn!(conn_id, "HandleBytes timed out before response head");
+                            crate::observation::record::REQUESTS.record_completed(true);
+                            return crate::connections::ByteDecision::Close {
+                                response: http_error_response(
+                                    504,
+                                    "Gateway Timeout",
+                                    "request_timeout",
+                                    "Request timed out before response head was sent",
+                                    None,
+                                    true,
+                                ),
+                            };
+                        }
+                    };
+
+                    match reply {
+                        Ok(crate::engine::client::EngineReply::HandledBytes {
+                            need_more: true, ..
+                        }) => crate::connections::ByteDecision::NeedMore,
+                        Ok(crate::engine::client::EngineReply::HandledBytes {
+                            need_more: false,
+                            consumed: 0,
+                            response,
+                            close_after: true,
+                            compute: None,
+                        }) => {
+                            crate::observation::record::REQUESTS.record_http_reply(&response);
+                            crate::connections::ByteDecision::Close { response }
+                        }
+                        Ok(crate::engine::client::EngineReply::HandledBytes {
+                            need_more: false,
                             consumed,
-                            initial: response,
+                            response,
+                            close_after,
+                            compute: None,
+                        }) => {
+                            if let Some(payload) = response.strip_prefix(VIDEO_DISPATCH_MAGIC) {
+                                return handle_video_dispatch(
+                                    conn_id,
+                                    consumed,
+                                    payload,
+                                    &bridge_leader,
+                                    &bridge_videos,
+                                    &bridge_in_flight,
+                                    conns_opt,
+                                    &server_cfg,
+                                );
+                            }
+                            crate::observation::record::REQUESTS.record_http_reply(&response);
+                            crate::connections::ByteDecision::Commit {
+                                consumed,
+                                response,
+                                close_after,
+                            }
                         }
-                    }
-                    Ok(other) => {
-                        warn!(?other, conn_id, "unexpected engine reply to HandleBytes");
-                        crate::connections::ByteDecision::Close {
-                            response: http_error_response(
-                                500,
-                                "Internal Server Error",
-                                "internal_error",
-                                "Unexpected engine response",
-                                None,
-                                true,
-                            ),
+                        Ok(crate::engine::client::EngineReply::HandledBytes {
+                            need_more: false,
+                            consumed,
+                            response,
+                            compute: Some(task),
+                            ..
+                        }) => {
+                            let max_inflight = server_cfg
+                                .max_concurrent_requests
+                                .map_or(usize::MAX, |limit| {
+                                    usize::try_from(limit.get()).unwrap_or(usize::MAX)
+                                });
+                            let Some(permit) = bridge_in_flight.try_acquire(max_inflight) else {
+                                let retry_secs = server_cfg.retry_after.as_secs().max(1);
+                                crate::observation::record::REQUESTS.record_completed(true);
+                                return crate::connections::ByteDecision::Commit {
+                                    consumed,
+                                    response: http_error_response(
+                                        503,
+                                        "Service Unavailable",
+                                        "server_overloaded",
+                                        "Too many concurrent requests",
+                                        Some(retry_secs),
+                                        false,
+                                    ),
+                                    close_after: false,
+                                };
+                            };
+                            let prefill_target = task
+                                .prefill_slot
+                                .and_then(|idx| slot_coords.get(idx as usize).copied());
+                            let decode_target = task
+                                .decode_slot
+                                .and_then(|idx| slot_coords.get(idx as usize).copied());
+                            if let Some(conns) = conns_opt {
+                                let commit_seq = conns.commit_seq(conn_id).unwrap_or(0);
+                                let task_leader = Arc::clone(&bridge_leader);
+                                let task_recorder = bridge_recorder.clone();
+                                let task_streams = Arc::clone(&bridge_streams);
+                                tokio::spawn(drive_compute_request(
+                                    conn_id,
+                                    commit_seq,
+                                    task_leader,
+                                    task_recorder,
+                                    conns,
+                                    task_streams,
+                                    task,
+                                    prefill_target,
+                                    decode_target,
+                                    permit,
+                                    server_cfg.request_timeout,
+                                ));
+                            }
+                            crate::connections::ByteDecision::Stream {
+                                consumed,
+                                initial: response,
+                            }
                         }
-                    }
-                    Err(error) => {
-                        warn!(%error, conn_id, "engine HandleBytes failed");
-                        // Distinguish transient engine death or epoch switch (keep unread bytes
-                        // buffered for seamless replay after `restart_engine()`) from a fault on a
-                        // still-serving engine (reply 500 + close).
-                        let engine_lost = !client.is_serving()
-                            || !bridge_leader
-                                .any_client()
-                                .filter(|current| current.is_serving())
-                                .is_some_and(|current| Arc::ptr_eq(&current, &client));
-                        if engine_lost {
-                            crate::connections::ByteDecision::NeedMore
-                        } else {
+                        Ok(other) => {
+                            warn!(?other, conn_id, "unexpected engine reply to HandleBytes");
+                            crate::observation::record::REQUESTS.record_completed(true);
                             crate::connections::ByteDecision::Close {
                                 response: http_error_response(
                                     500,
                                     "Internal Server Error",
                                     "internal_error",
-                                    &error,
+                                    "Unexpected engine response",
                                     None,
                                     true,
                                 ),
                             }
                         }
+                        Err(error) => {
+                            warn!(%error, conn_id, "engine HandleBytes failed");
+                            let engine_lost = !client.is_serving()
+                                || !bridge_leader
+                                    .any_client()
+                                    .filter(|current| current.is_serving())
+                                    .is_some_and(|current| Arc::ptr_eq(&current, &client));
+                            if engine_lost {
+                                crate::connections::ByteDecision::NeedMore
+                            } else {
+                                crate::observation::record::REQUESTS.record_completed(true);
+                                crate::connections::ByteDecision::Close {
+                                    response: http_error_response(
+                                        500,
+                                        "Internal Server Error",
+                                        "internal_error",
+                                        &error,
+                                        None,
+                                        true,
+                                    ),
+                                }
+                            }
+                        }
                     }
-                }
+                })
             })));
-            self.connections.restart_engine();
+            // Drive any already-buffered bytes (for example connections resumed across `exec`)
+            // without emitting a redundant `Input::RestartEngine` when the engine is already live.
+            self.connections.drive_pending();
         }
         for stream in streams {
             let task_leader = Arc::clone(&leader);
             let task_recorder = self.recorder.clone();
             let task_conns = Arc::clone(&self.connections);
             let task_streams = Arc::clone(&self.active_streams);
+            let permit = in_flight.acquire_unbounded();
             let request_timeout = config.server_config.request_timeout;
             tokio::spawn(resume_compute_request(
                 stream,
@@ -1188,6 +1275,7 @@ impl Node {
                 task_recorder,
                 task_conns,
                 task_streams,
+                permit,
                 request_timeout,
             ));
         }
@@ -1225,8 +1313,10 @@ impl Node {
                         .any(|candidate| !previous.iter().any(|old| old.ptr_eq(candidate)));
                     if current.is_empty() && had_serving {
                         connections.lose_engine();
-                    } else if has_new_serving {
+                    } else if !had_serving && !current.is_empty() {
                         connections.restart_engine();
+                    } else if has_new_serving {
+                        connections.drive_pending();
                     }
                     previous = current;
                 }
@@ -1278,12 +1368,18 @@ impl Node {
         if installed_bridge {
             self.connections.set_consumer(None);
         }
+        video_jobs.cancel_all();
         status::node(&self.recorder, NodeState::Stopping, &name, None);
-        let drained =
-            tokio::time::timeout(config.server_config.shutdown_timeout, leader.drained()).await;
+        let drained = tokio::time::timeout(config.server_config.shutdown_timeout, async {
+            leader.drained().await;
+            in_flight.drained().await;
+            self.connections.flush_outbound().await;
+        })
+        .await;
         if drained.is_err() {
             warn!(
                 deployment = name,
+                in_flight = in_flight.count(),
                 "the shutdown budget ran out; requests in flight abort"
             );
         }
@@ -1850,33 +1946,965 @@ async fn send_format(
     })
 }
 
-struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+/// Default time a finished asynchronous video job stays retrievable (1 hour).
+const DEFAULT_VIDEO_JOB_RETENTION: Duration = Duration::from_secs(3600);
 
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+/// Default shared-memory byte budget for retained asynchronous video jobs (1 GiB).
+const DEFAULT_VIDEO_JOB_MAX_BYTES: usize = 1 << 30;
+
+/// Binary magic prefix matching `engine::process::handlers::VIDEO_DISPATCH_MAGIC`.
+const VIDEO_DISPATCH_MAGIC: &[u8] = b"\0UNISERVE_VIDEO_OP\0";
+
+/// Chunk size used when streaming `MappedMedia` bytes over `ConnectionManager` so large videos
+/// never duplicate into a single contiguous `Vec<u8>`.
+const MEDIA_STREAM_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Unconditional in-flight compute-task tracker enforcing optional concurrency limits and
+/// signalling graceful shutdown once all active responder tasks finish.
+#[derive(Default)]
+struct InFlightTracker {
+    count: std::sync::atomic::AtomicUsize,
+    drained: tokio::sync::Notify,
+}
+
+impl InFlightTracker {
+    fn count(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn try_acquire(self: &Arc<Self>, limit: usize) -> Option<InFlightGuard> {
+        let mut current = self.count.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match self.count.compare_exchange_weak(
+                current,
+                current + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(InFlightGuard(Arc::clone(self))),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn acquire_unbounded(self: &Arc<Self>) -> InFlightGuard {
+        self.count
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        InFlightGuard(Arc::clone(self))
+    }
+
+    async fn drained(&self) {
+        loop {
+            let notified = self.drained.notified();
+            if self.count() == 0 {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
-fn try_acquire_in_flight(
-    counter: &Arc<std::sync::atomic::AtomicUsize>,
-    limit: usize,
-) -> Option<InFlightGuard> {
-    let mut current = counter.load(std::sync::atomic::Ordering::Acquire);
-    loop {
-        if current >= limit {
-            return None;
-        }
-        match counter.compare_exchange_weak(
-            current,
-            current + 1,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        ) {
-            Ok(_) => return Some(InFlightGuard(Arc::clone(counter))),
-            Err(observed) => current = observed,
+struct InFlightGuard(Arc<InFlightTracker>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self
+            .0
+            .count
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.0.drained.notify_waiters();
         }
     }
+}
+
+/// Wire mirror of `uniserve::handler::JobStatus` for daemon video job tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum VideoJobStatus {
+    Queued,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+/// Wire mirror of `uniserve::handler::Failure` for daemon video job tracking.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct VideoFailure {
+    status: u16,
+    code: String,
+    message: String,
+    param: Option<String>,
+}
+
+/// Wire mirror of `uniserve::handler::Job` for daemon video job tracking.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct VideoJob {
+    id: String,
+    model: String,
+    created_at: u64,
+    completed_at: Option<u64>,
+    expires_at: Option<u64>,
+    seconds: String,
+    num_frames: u32,
+    fps: u32,
+    size: String,
+    status: VideoJobStatus,
+    phase: Option<String>,
+    completed_steps: u32,
+    total_steps: u32,
+    inference_time_s: Option<f64>,
+    stage_durations: Option<BTreeMap<String, f64>>,
+    error: Option<VideoFailure>,
+}
+
+/// Internal action envelope received from `engine::process::handlers` for `/v1/videos*` ops.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum VideoDispatch {
+    Submit {
+        background: bool,
+        job: Box<VideoJob>,
+        diffusion_request: Vec<u8>,
+        queued_response: Vec<u8>,
+        close_after: bool,
+    },
+    Cancel {
+        id: String,
+        response: Vec<u8>,
+        close_after: bool,
+    },
+    Content {
+        id: String,
+        head: Vec<u8>,
+        close_after: bool,
+    },
+}
+
+struct StoredVideoJob {
+    job: VideoJob,
+    cancel: CancellationToken,
+    content_type: Option<String>,
+    media: Option<Arc<dyn proto::request::ArtifactMedia>>,
+}
+
+/// In-memory background video job store owned by the daemon (`video_job_config`).
+struct VideoJobs {
+    retention: Duration,
+    max_bytes: usize,
+    entries: Mutex<BTreeMap<String, StoredVideoJob>>,
+}
+
+impl VideoJobs {
+    fn new(retention: Duration, max_bytes: usize) -> Self {
+        Self {
+            retention,
+            max_bytes,
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn evict_expired_locked(entries: &mut BTreeMap<String, StoredVideoJob>, now_secs: u64) {
+        entries.retain(|_, entry| {
+            entry
+                .job
+                .expires_at
+                .is_none_or(|expires| expires > now_secs)
+        });
+    }
+
+    fn enforce_budget_locked(entries: &mut BTreeMap<String, StoredVideoJob>, max_bytes: usize) {
+        let mut total: usize = entries
+            .values()
+            .filter_map(|e| e.media.as_ref().map(|m| m.bytes().len()))
+            .sum();
+        if total <= max_bytes {
+            return;
+        }
+        // Evict oldest completed jobs first while preserving in-progress/queued jobs.
+        let mut completed: Vec<(u64, String)> = entries
+            .iter()
+            .filter(|(_, e)| e.media.is_some())
+            .map(|(id, e)| (e.job.completed_at.unwrap_or(e.job.created_at), id.clone()))
+            .collect();
+        completed.sort_by_key(|(ts, _)| *ts);
+        for (_, id) in completed {
+            if total <= max_bytes {
+                break;
+            }
+            if let Some(removed) = entries.remove(&id)
+                && let Some(media) = removed.media
+            {
+                total = total.saturating_sub(media.bytes().len());
+            }
+        }
+    }
+
+    fn insert(&self, job: VideoJob) -> CancellationToken {
+        let cancel = CancellationToken::new();
+        let mut entries = service::lock(&self.entries);
+        Self::evict_expired_locked(&mut entries, now_unix_secs());
+        entries.insert(
+            job.id.clone(),
+            StoredVideoJob {
+                job,
+                cancel: cancel.clone(),
+                content_type: None,
+                media: None,
+            },
+        );
+        cancel
+    }
+
+    fn update_progress(&self, id: &str, phase: String, completed_steps: u32) {
+        let mut entries = service::lock(&self.entries);
+        if let Some(entry) = entries.get_mut(id) {
+            entry.job.status = VideoJobStatus::InProgress;
+            entry.job.phase = Some(phase);
+            entry.job.completed_steps = completed_steps;
+        }
+    }
+
+    fn complete(
+        &self,
+        id: &str,
+        content_type: String,
+        media: Arc<dyn proto::request::ArtifactMedia>,
+        inference_time_s: f64,
+        stage_durations: BTreeMap<String, f64>,
+    ) {
+        let now = now_unix_secs();
+        let expires = now.saturating_add(self.retention.as_secs());
+        let mut entries = service::lock(&self.entries);
+        if let Some(entry) = entries.get_mut(id) {
+            entry.job.status = VideoJobStatus::Completed;
+            entry.job.phase = None;
+            entry.job.completed_steps = entry.job.total_steps;
+            entry.job.completed_at = Some(now);
+            entry.job.expires_at = Some(expires);
+            entry.job.inference_time_s = Some(inference_time_s);
+            if !stage_durations.is_empty() {
+                entry.job.stage_durations = Some(stage_durations);
+            }
+            entry.content_type = Some(content_type);
+            entry.media = Some(media);
+        }
+        Self::enforce_budget_locked(&mut entries, self.max_bytes);
+    }
+
+    fn fail(&self, id: &str, status: u16, code: &str, message: String) {
+        let now = now_unix_secs();
+        let expires = now.saturating_add(self.retention.as_secs());
+        let mut entries = service::lock(&self.entries);
+        if let Some(entry) = entries.get_mut(id) {
+            entry.job.status = VideoJobStatus::Failed;
+            entry.job.phase = None;
+            entry.job.completed_at = Some(now);
+            entry.job.expires_at = Some(expires);
+            entry.job.error = Some(VideoFailure {
+                status,
+                code: code.to_owned(),
+                message,
+                param: None,
+            });
+        }
+    }
+
+    fn cancel(&self, id: &str) {
+        let removed = service::lock(&self.entries).remove(id);
+        if let Some(entry) = removed {
+            entry.cancel.cancel();
+        }
+    }
+
+    fn cancel_all(&self) {
+        let all = std::mem::take(&mut *service::lock(&self.entries));
+        for entry in all.into_values() {
+            entry.cancel.cancel();
+        }
+    }
+
+    fn content(&self, id: &str) -> Option<Arc<dyn proto::request::ArtifactMedia>> {
+        let mut entries = service::lock(&self.entries);
+        Self::evict_expired_locked(&mut entries, now_unix_secs());
+        entries.get(id).and_then(|e| e.media.clone())
+    }
+
+    fn snapshot_json(&self) -> Vec<serde_json::Value> {
+        let mut entries = service::lock(&self.entries);
+        Self::evict_expired_locked(&mut entries, now_unix_secs());
+        entries
+            .values()
+            .map(|entry| {
+                serde_json::json!({
+                    "job": &entry.job,
+                    "content_type": &entry.content_type,
+                    "content_length": entry.media.as_ref().map(|m| m.bytes().len() as u64),
+                })
+            })
+            .collect()
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Extracts the HTTP request target path from the first line when complete enough to inspect
+/// routing hints without parsing headers or body in the daemon.
+fn request_path_prefix(bytes: &[u8]) -> Option<&str> {
+    let line_end = bytes
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(bytes.len().min(256));
+    let line = std::str::from_utf8(&bytes[..line_end]).ok()?;
+    let mut parts = line.split(' ');
+    let _method = parts.next()?;
+    let target = parts.next()?;
+    if !target.starts_with('/') {
+        return None;
+    }
+    Some(target.split_once('?').map_or(target, |(path, _)| path))
+}
+
+fn is_admin_target(path: &str) -> bool {
+    path == "/admin" || path.starts_with("/admin/")
+}
+
+fn is_metrics_target(path: &str) -> bool {
+    path == "/metrics"
+}
+
+fn is_video_or_capabilities_target(path: &str) -> bool {
+    path == "/v1/capabilities" || path == "/v1/videos" || path.starts_with("/v1/videos/")
+}
+
+fn might_compute_target(path: &str) -> bool {
+    !matches!(
+        path,
+        "/health" | "/version" | "/metrics" | "/v1/models" | "/v1/capabilities"
+    ) && !is_admin_target(path)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn build_video_bridge_capabilities(
+    leader: &Leader,
+    client: &crate::engine::client::EngineClient,
+    video_jobs: &VideoJobs,
+) -> Vec<u8> {
+    let serves_video = leader
+        .supported_tasks()
+        .contains(&crate::leader::Task::VideoGeneration);
+    let video_cfg = leader.video_config();
+    let denoiser = client.capabilities().video_denoiser;
+    let video_denoiser_b64 = (!denoiser.is_empty()).then(|| encode_base64(&denoiser));
+    serde_json::to_vec(&serde_json::json!({
+        "video_jobs": {
+            "retention_seconds": video_jobs.retention.as_secs(),
+            "max_bytes": video_jobs.max_bytes,
+        },
+        "video_bridge": {
+            "serves_video": serves_video,
+            "model": leader.served_model_name().as_ref(),
+            "sizes": video_cfg.sizes.unwrap_or_default(),
+            "max_seconds": video_cfg.max_seconds,
+            "video_denoiser_b64": video_denoiser_b64,
+            "jobs": if serves_video { video_jobs.snapshot_json() } else { Vec::new() },
+        },
+    }))
+    .unwrap_or_default()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches video submit, cancel, and content operations onto leader, job store, and connection manager"
+)]
+fn handle_video_dispatch(
+    conn_id: uniserve_core::connections::ConnId,
+    consumed: usize,
+    payload: &[u8],
+    leader: &Arc<Leader>,
+    video_jobs: &Arc<VideoJobs>,
+    in_flight: &Arc<InFlightTracker>,
+    conns: Option<Arc<ConnectionManager>>,
+    server_cfg: &ServerConfig,
+) -> crate::connections::ByteDecision {
+    let dispatch: VideoDispatch = match serde_json::from_slice(payload) {
+        Ok(dispatch) => dispatch,
+        Err(error) => {
+            warn!(conn_id, %error, "decoding internal video dispatch envelope failed");
+            crate::observation::record::REQUESTS.record_completed(true);
+            return crate::connections::ByteDecision::Close {
+                response: http_error_response(
+                    500,
+                    "Internal Server Error",
+                    "internal_error",
+                    "Malformed video dispatch payload",
+                    None,
+                    true,
+                ),
+            };
+        }
+    };
+
+    match dispatch {
+        VideoDispatch::Cancel {
+            id,
+            response,
+            close_after,
+        } => {
+            video_jobs.cancel(&id);
+            crate::observation::record::REQUESTS.record_http_reply(&response);
+            crate::connections::ByteDecision::Commit {
+                consumed,
+                response,
+                close_after,
+            }
+        }
+        VideoDispatch::Content {
+            id,
+            head,
+            close_after,
+        } => {
+            let Some(media) = video_jobs.content(&id) else {
+                let response = http_error_response(
+                    404,
+                    "Not Found",
+                    "video_not_found",
+                    &format!("video job {id:?} was not found"),
+                    None,
+                    close_after,
+                );
+                crate::observation::record::REQUESTS.record_http_reply(&response);
+                return crate::connections::ByteDecision::Commit {
+                    consumed,
+                    response,
+                    close_after,
+                };
+            };
+            if let Some(conns) = conns {
+                let commit_seq = conns.commit_seq(conn_id).unwrap_or(0);
+                let permit = in_flight.acquire_unbounded();
+                tokio::spawn(stream_media_response(
+                    conn_id,
+                    commit_seq,
+                    conns,
+                    media,
+                    close_after,
+                    permit,
+                ));
+            }
+            crate::observation::record::REQUESTS.record_completed(false);
+            crate::connections::ByteDecision::Stream {
+                consumed,
+                initial: head,
+            }
+        }
+        VideoDispatch::Submit {
+            background,
+            job,
+            diffusion_request,
+            queued_response,
+            close_after,
+        } => {
+            let wire_req: proto::request::wire::Request =
+                match prost::Message::decode(&diffusion_request[..]) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        warn!(conn_id, %error, "decoding video DiffusionRequest wire payload failed");
+                        crate::observation::record::REQUESTS.record_completed(true);
+                        return crate::connections::ByteDecision::Commit {
+                            consumed,
+                            response: http_error_response(
+                                500,
+                                "Internal Server Error",
+                                "internal_error",
+                                "Failed to decode lowered video request",
+                                None,
+                                close_after,
+                            ),
+                            close_after,
+                        };
+                    }
+                };
+            let engine_req = match proto::request::Request::from_wire(wire_req) {
+                Ok(req) => req,
+                Err(error) => {
+                    crate::observation::record::REQUESTS.record_completed(false);
+                    return crate::connections::ByteDecision::Commit {
+                        consumed,
+                        response: http_error_response(
+                            400,
+                            "Bad Request",
+                            "invalid_request_error",
+                            &error.to_string(),
+                            None,
+                            close_after,
+                        ),
+                        close_after,
+                    };
+                }
+            };
+
+            if background {
+                let job_id = job.id.clone();
+                let cancel = video_jobs.insert(*job);
+                let task_leader = Arc::clone(leader);
+                let task_jobs = Arc::clone(video_jobs);
+                tokio::spawn(drive_background_video_job(
+                    job_id,
+                    cancel,
+                    engine_req,
+                    task_leader,
+                    task_jobs,
+                ));
+                crate::observation::record::REQUESTS.record_http_reply(&queued_response);
+                crate::connections::ByteDecision::Commit {
+                    consumed,
+                    response: queued_response,
+                    close_after,
+                }
+            } else {
+                let max_inflight = server_cfg
+                    .max_concurrent_requests
+                    .map_or(usize::MAX, |limit| {
+                        usize::try_from(limit.get()).unwrap_or(usize::MAX)
+                    });
+                let Some(permit) = in_flight.try_acquire(max_inflight) else {
+                    let retry_secs = server_cfg.retry_after.as_secs().max(1);
+                    crate::observation::record::REQUESTS.record_completed(true);
+                    return crate::connections::ByteDecision::Commit {
+                        consumed,
+                        response: http_error_response(
+                            503,
+                            "Service Unavailable",
+                            "server_overloaded",
+                            "Too many concurrent requests",
+                            Some(retry_secs),
+                            false,
+                        ),
+                        close_after: false,
+                    };
+                };
+                if let Some(conns) = conns {
+                    let commit_seq = conns.commit_seq(conn_id).unwrap_or(0);
+                    let task_leader = Arc::clone(leader);
+                    tokio::spawn(drive_sync_video_request(
+                        conn_id,
+                        commit_seq,
+                        *job,
+                        engine_req,
+                        task_leader,
+                        conns,
+                        permit,
+                        close_after,
+                        server_cfg.request_timeout,
+                    ));
+                }
+                crate::connections::ByteDecision::Stream {
+                    consumed,
+                    initial: Vec::new(),
+                }
+            }
+        }
+    }
+}
+
+/// Streams mapped artifact bytes in bounded chunks after the HTTP response head has been
+/// committed on `conn_id`.
+async fn stream_media_response(
+    conn_id: uniserve_core::connections::ConnId,
+    commit_seq: u64,
+    conns: Arc<ConnectionManager>,
+    media: Arc<dyn proto::request::ArtifactMedia>,
+    close_after: bool,
+    _permit: InFlightGuard,
+) {
+    conns.wait_commit_after(conn_id, commit_seq).await;
+    for chunk in media.bytes().chunks(MEDIA_STREAM_CHUNK_BYTES) {
+        if !conns.send_response_current(conn_id, chunk.to_vec()) {
+            return;
+        }
+    }
+    if close_after {
+        conns.close_connection(conn_id);
+    } else {
+        conns.drive_if_pending(conn_id);
+    }
+}
+
+async fn drive_background_video_job(
+    job_id: String,
+    cancel: CancellationToken,
+    request: proto::request::Request,
+    leader: Arc<Leader>,
+    video_jobs: Arc<VideoJobs>,
+) {
+    use proto::request::{Event, FinishReason, RejectionKind};
+
+    let mut events = match leader.submit_routed(request, None, None).await {
+        Ok((events, _)) => events,
+        Err(error) => {
+            video_jobs.fail(&job_id, 503, "server_overloaded", error.to_string());
+            crate::observation::record::REQUESTS.record_completed(true);
+            return;
+        }
+    };
+
+    let started = Instant::now();
+    let mut stage_started = started;
+    let mut current_phase: Option<String> = None;
+    let mut stage_durations: BTreeMap<String, f64> = BTreeMap::new();
+    let mut artifact: Option<(String, Arc<dyn proto::request::ArtifactMedia>)> = None;
+
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                events.cancel();
+                return;
+            }
+            ev = events.recv() => ev,
+        };
+        let Some(ev) = next else {
+            break;
+        };
+        match ev {
+            Event::MediaProgress {
+                phase,
+                completed_steps,
+            } => {
+                if current_phase.as_deref() != Some(phase.as_str()) {
+                    if let Some(prev) = current_phase.replace(phase.clone()) {
+                        *stage_durations.entry(prev).or_insert(0.0) +=
+                            stage_started.elapsed().as_secs_f64();
+                    }
+                    stage_started = Instant::now();
+                }
+                video_jobs.update_progress(&job_id, phase, completed_steps);
+            }
+            Event::Artifact(ev) => {
+                artifact = Some((ev.content_type, ev.media));
+            }
+            Event::Finished { reason, .. } => {
+                if let Some(prev) = current_phase.take() {
+                    *stage_durations.entry(prev).or_insert(0.0) +=
+                        stage_started.elapsed().as_secs_f64();
+                }
+                if reason == FinishReason::Error {
+                    video_jobs.fail(
+                        &job_id,
+                        500,
+                        "server_error",
+                        "video generation failed".to_owned(),
+                    );
+                    crate::observation::record::REQUESTS.record_completed(true);
+                } else if let Some((content_type, media)) = artifact.take() {
+                    video_jobs.complete(
+                        &job_id,
+                        content_type,
+                        media,
+                        started.elapsed().as_secs_f64(),
+                        stage_durations,
+                    );
+                    crate::observation::record::REQUESTS.record_completed(false);
+                } else {
+                    video_jobs.fail(
+                        &job_id,
+                        500,
+                        "server_error",
+                        "video generation completed without producing an artifact".to_owned(),
+                    );
+                    crate::observation::record::REQUESTS.record_completed(true);
+                }
+                return;
+            }
+            Event::Rejected { kind, message } => {
+                let (status, code) = match kind {
+                    RejectionKind::Invalid => (400, "invalid_request_error"),
+                    RejectionKind::Overloaded => (503, "server_overloaded"),
+                };
+                video_jobs.fail(&job_id, status, code, message);
+                crate::observation::record::REQUESTS.record_completed(status >= 500);
+                return;
+            }
+            Event::Error { message } => {
+                video_jobs.fail(&job_id, 500, "server_error", message);
+                crate::observation::record::REQUESTS.record_completed(true);
+                return;
+            }
+            _ => {}
+        }
+    }
+    video_jobs.fail(
+        &job_id,
+        500,
+        "server_error",
+        "video generation stream ended unexpectedly".to_owned(),
+    );
+    crate::observation::record::REQUESTS.record_completed(true);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "drives synchronous video generation and streams MappedMedia back to conn_id"
+)]
+async fn drive_sync_video_request(
+    conn_id: uniserve_core::connections::ConnId,
+    commit_seq: u64,
+    job: VideoJob,
+    request: proto::request::Request,
+    leader: Arc<Leader>,
+    conns: Arc<ConnectionManager>,
+    _permit: InFlightGuard,
+    close_after: bool,
+    request_timeout: Option<Duration>,
+) {
+    use proto::request::{Event, FinishReason, RejectionKind};
+
+    conns.wait_commit_after(conn_id, commit_seq).await;
+    let deadline = request_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+    let submit_fut = leader.submit_routed(request, None, None);
+    let submitted = match deadline {
+        Some(dl) => match tokio::time::timeout_at(dl, submit_fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                let response = http_error_response(
+                    504,
+                    "Gateway Timeout",
+                    "request_timeout",
+                    "Video request timed out before response head was sent",
+                    None,
+                    true,
+                );
+                conns.send_response_current(conn_id, response);
+                conns.close_connection(conn_id);
+                crate::observation::record::REQUESTS.record_completed(true);
+                return;
+            }
+        },
+        None => submit_fut.await,
+    };
+
+    let mut events = match submitted {
+        Ok((events, _)) => events,
+        Err(error) => {
+            let response = http_error_response(
+                503,
+                "Service Unavailable",
+                "server_overloaded",
+                &error.to_string(),
+                None,
+                close_after,
+            );
+            conns.send_response_current(conn_id, response);
+            if close_after {
+                conns.close_connection(conn_id);
+            } else {
+                conns.drive_if_pending(conn_id);
+            }
+            crate::observation::record::REQUESTS.record_completed(true);
+            return;
+        }
+    };
+
+    let started = Instant::now();
+    let mut stage_started = started;
+    let mut current_phase: Option<String> = None;
+    let mut stage_durations: BTreeMap<String, f64> = BTreeMap::new();
+    let mut artifact: Option<(String, Arc<dyn proto::request::ArtifactMedia>)> = None;
+
+    loop {
+        if !conns.is_live(conn_id) {
+            events.cancel();
+            return;
+        }
+        let next = match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, events.recv()).await {
+                Ok(ev) => ev,
+                Err(_) => {
+                    events.cancel();
+                    let response = http_error_response(
+                        504,
+                        "Gateway Timeout",
+                        "request_timeout",
+                        "Video request timed out before completion",
+                        None,
+                        true,
+                    );
+                    conns.send_response_current(conn_id, response);
+                    conns.close_connection(conn_id);
+                    crate::observation::record::REQUESTS.record_completed(true);
+                    return;
+                }
+            },
+            None => events.recv().await,
+        };
+        let Some(ev) = next else {
+            break;
+        };
+        match ev {
+            Event::MediaProgress { phase, .. } => {
+                if current_phase.as_deref() != Some(phase.as_str()) {
+                    if let Some(prev) = current_phase.replace(phase) {
+                        *stage_durations.entry(prev).or_insert(0.0) +=
+                            stage_started.elapsed().as_secs_f64();
+                    }
+                    stage_started = Instant::now();
+                }
+            }
+            Event::Artifact(ev) => {
+                artifact = Some((ev.content_type, ev.media));
+            }
+            Event::Finished { reason, .. } => {
+                if let Some(prev) = current_phase.take() {
+                    *stage_durations.entry(prev).or_insert(0.0) +=
+                        stage_started.elapsed().as_secs_f64();
+                }
+                if reason != FinishReason::Error
+                    && let Some((content_type, media)) = artifact.take()
+                {
+                    let elapsed_s = started.elapsed().as_secs_f64();
+                    let stage_hdr = if stage_durations.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "x-stage-durations: {}\r\n",
+                            serde_json::json!(stage_durations)
+                        )
+                    };
+                    let close_hdr = if close_after {
+                        "connection: close\r\n"
+                    } else {
+                        ""
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         content-type: {content_type}\r\n\
+                         content-length: {}\r\n\
+                         x-video-size: {}\r\n\
+                         x-video-num-frames: {}\r\n\
+                         x-video-fps: {}\r\n\
+                         server-timing: generation;dur={:.1}\r\n\
+                         x-inference-time-s: {elapsed_s:.3}\r\n\
+                         {stage_hdr}{close_hdr}\r\n",
+                        media.bytes().len(),
+                        job.size,
+                        job.num_frames,
+                        job.fps,
+                        elapsed_s * 1e3,
+                    )
+                    .into_bytes();
+                    if conns.send_response_current(conn_id, head) {
+                        for chunk in media.bytes().chunks(MEDIA_STREAM_CHUNK_BYTES) {
+                            if !conns.send_response_current(conn_id, chunk.to_vec()) {
+                                crate::observation::record::REQUESTS.record_completed(false);
+                                return;
+                            }
+                        }
+                    }
+                    crate::observation::record::REQUESTS.record_completed(false);
+                    if close_after {
+                        conns.close_connection(conn_id);
+                    } else {
+                        conns.drive_if_pending(conn_id);
+                    }
+                    return;
+                }
+                let response = http_error_response(
+                    500,
+                    "Internal Server Error",
+                    "server_error",
+                    "Video generation failed without producing an artifact",
+                    None,
+                    close_after,
+                );
+                conns.send_response_current(conn_id, response);
+                if close_after {
+                    conns.close_connection(conn_id);
+                } else {
+                    conns.drive_if_pending(conn_id);
+                }
+                crate::observation::record::REQUESTS.record_completed(true);
+                return;
+            }
+            Event::Rejected { kind, message } => {
+                let (status, reason, code) = match kind {
+                    RejectionKind::Invalid => (400, "Bad Request", "invalid_request_error"),
+                    RejectionKind::Overloaded => (503, "Service Unavailable", "server_overloaded"),
+                };
+                let response =
+                    http_error_response(status, reason, code, &message, None, close_after);
+                conns.send_response_current(conn_id, response);
+                if close_after {
+                    conns.close_connection(conn_id);
+                } else {
+                    conns.drive_if_pending(conn_id);
+                }
+                crate::observation::record::REQUESTS.record_completed(status >= 500);
+                return;
+            }
+            Event::Error { message } => {
+                let response = http_error_response(
+                    500,
+                    "Internal Server Error",
+                    "server_error",
+                    &message,
+                    None,
+                    close_after,
+                );
+                conns.send_response_current(conn_id, response);
+                if close_after {
+                    conns.close_connection(conn_id);
+                } else {
+                    conns.drive_if_pending(conn_id);
+                }
+                crate::observation::record::REQUESTS.record_completed(true);
+                return;
+            }
+            _ => {}
+        }
+    }
+    let response = http_error_response(
+        500,
+        "Internal Server Error",
+        "server_error",
+        "Video generation stream ended unexpectedly",
+        None,
+        true,
+    );
+    conns.send_response_current(conn_id, response);
+    conns.close_connection(conn_id);
+    crate::observation::record::REQUESTS.record_completed(true);
 }
 
 fn http_error_response(
@@ -1912,10 +2940,11 @@ fn http_error_response(
 /// chunks back to `conn_id` via `EngineOp::FormatEvents`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "carries connection, leader, recorder, streams registry, task, routing targets, concurrency permit, and timeout"
+    reason = "carries connection, commit sequence, leader, recorder, streams registry, task, routing targets, concurrency permit, and timeout"
 )]
 async fn drive_compute_request(
     conn_id: uniserve_core::connections::ConnId,
+    commit_seq: u64,
     leader: Arc<Leader>,
     recorder: Recorder,
     conns: Arc<ConnectionManager>,
@@ -1923,13 +2952,16 @@ async fn drive_compute_request(
     task: proto::request::wire::ComputeTask,
     prefill_target: Option<(u32, u32)>,
     decode_target: Option<(u32, u32)>,
-    _permit: Option<InFlightGuard>,
+    _permit: InFlightGuard,
     request_timeout: Option<Duration>,
 ) {
-    use std::sync::atomic::Ordering;
     use proto::request::{Event, RejectionKind, Request as EngineRequest, RequestId, wire};
 
     let (pause_rx, _guard) = active_streams.register(conn_id);
+    // Ensure `ByteDecision::Stream`'s initial response head has been committed and enqueued onto
+    // `conn_id`'s outbound queue before any chunk or error response is written.
+    conns.wait_commit_after(conn_id, commit_seq).await;
+
     // Per `ServerConfig::request_timeout`, timeout bounds time until response head is sent;
     // streamed requests have already sent their HTTP response head during `HandleBytes`.
     let head_deadline = (!task.streamed)
@@ -1945,14 +2977,9 @@ async fn drive_compute_request(
             None,
             true,
         );
-        conns.send_response(conn_id, conns.engine_generation(), response);
+        conns.send_response_current(conn_id, response);
         conns.close_connection(conn_id);
-        crate::observation::record::REQUESTS
-            .ended
-            .fetch_add(1, Ordering::Relaxed);
-        crate::observation::record::REQUESTS
-            .failed
-            .fetch_add(1, Ordering::Relaxed);
+        crate::observation::record::REQUESTS.record_completed(true);
     };
 
     let session = task.session;
@@ -1960,6 +2987,8 @@ async fn drive_compute_request(
         Ok(req) => req,
         Err(error) => {
             warn!(%error, "decoding ComputeTask wire request failed");
+            conns.close_connection(conn_id);
+            crate::observation::record::REQUESTS.record_completed(true);
             return;
         }
     };
@@ -1983,12 +3012,7 @@ async fn drive_compute_request(
                 }],
             )
             .await;
-            crate::observation::record::REQUESTS
-                .ended
-                .fetch_add(1, Ordering::Relaxed);
-            crate::observation::record::REQUESTS
-                .failed
-                .fetch_add(1, Ordering::Relaxed);
+            crate::observation::record::REQUESTS.record_completed(true);
             return;
         }
     };
@@ -2030,12 +3054,7 @@ async fn drive_compute_request(
                 }],
             )
             .await;
-            crate::observation::record::REQUESTS
-                .ended
-                .fetch_add(1, Ordering::Relaxed);
-            crate::observation::record::REQUESTS
-                .failed
-                .fetch_add(1, Ordering::Relaxed);
+            crate::observation::record::REQUESTS.record_completed(true);
             return;
         }
     };
@@ -2067,6 +3086,7 @@ async fn resume_compute_request(
     recorder: Recorder,
     conns: Arc<ConnectionManager>,
     active_streams: Arc<ActiveStreams>,
+    _permit: InFlightGuard,
     request_timeout: Option<Duration>,
 ) {
     use proto::request::{Request as EngineRequest, RequestId, wire};
@@ -2094,6 +3114,7 @@ async fn resume_compute_request(
                 "taking over in-flight compute stream after exec failed"
             );
             conns.close_connection(conn_id);
+            crate::observation::record::REQUESTS.record_completed(true);
             return;
         }
     };
@@ -2146,7 +3167,6 @@ async fn run_compute_loop(
         tokio::sync::oneshot::Sender<Option<StreamHandoff>>,
     >,
 ) {
-    use std::sync::atomic::Ordering;
     use proto::request::{Event, RequestId, wire};
 
     let send_timeout_504 = |conns: &ConnectionManager| {
@@ -2158,14 +3178,9 @@ async fn run_compute_loop(
             None,
             true,
         );
-        conns.send_response(conn_id, conns.engine_generation(), response);
+        conns.send_response_current(conn_id, response);
         conns.close_connection(conn_id);
-        crate::observation::record::REQUESTS
-            .ended
-            .fetch_add(1, Ordering::Relaxed);
-        crate::observation::record::REQUESTS
-            .failed
-            .fetch_add(1, Ordering::Relaxed);
+        crate::observation::record::REQUESTS.record_completed(true);
     };
     let build_handoff = |events: &mut crate::leader::migration::RequestEvents,
                          session: Vec<u8>,
@@ -2290,6 +3305,7 @@ async fn run_compute_loop(
             else {
                 events.cancel();
                 conns.close_connection(conn_id);
+                crate::observation::record::REQUESTS.record_completed(true);
                 return;
             };
             session = formatted.session;
@@ -2299,13 +3315,9 @@ async fn run_compute_loop(
                 events.acknowledge_consumed_prefix();
             }
             if formatted.finished {
-                crate::observation::record::REQUESTS
-                    .ended
-                    .fetch_add(1, Ordering::Relaxed);
-                if formatted.failed {
-                    crate::observation::record::REQUESTS
-                        .failed
-                        .fetch_add(1, Ordering::Relaxed);
+                crate::observation::record::REQUESTS.record_completed(formatted.failed);
+                if formatted.live {
+                    conns.drive_if_pending(conn_id);
                 }
                 return;
             }
@@ -2368,16 +3380,13 @@ async fn run_compute_loop(
         if let Some(formatted) =
             send_format(&leader, &recorder, &conns, conn_id, session, collected).await
         {
-            crate::observation::record::REQUESTS
-                .ended
-                .fetch_add(1, Ordering::Relaxed);
-            if formatted.failed {
-                crate::observation::record::REQUESTS
-                    .failed
-                    .fetch_add(1, Ordering::Relaxed);
+            crate::observation::record::REQUESTS.record_completed(formatted.failed);
+            if formatted.live {
+                conns.drive_if_pending(conn_id);
             }
         } else {
             conns.close_connection(conn_id);
+            crate::observation::record::REQUESTS.record_completed(true);
         }
     }
 }

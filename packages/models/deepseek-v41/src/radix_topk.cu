@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Self-authored Blackwell sm_100a CUDA C++ 128K radix top-k kernels (v3c) for
+// Self-authored Blackwell sm_100a CUDA C++ 128K radix top-k kernels for
 // DeepSeek-V4.1-Flash (`Source::Cuda` via `radix_topk_build.py`).
 //
 // Kernels:
@@ -661,7 +661,7 @@ __device__ __forceinline__ void fallback_global_exact(
 }
 
 template <int kTopK, bool kSkipZero, bool kRestoreCand>
-__device__ __forceinline__ void radix_topk_row_v3c(
+__device__ __forceinline__ void radix_topk_row(
     const uint32_t* __restrict__ row,
     int32_t* __restrict__ out_row,
     const int32_t* __restrict__ cand_row,
@@ -790,7 +790,7 @@ extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_full(
   }
 
   const uint32_t* __restrict__ row = scores + local_q * capacity;
-  radix_topk_row_v3c<DSV41_TOPK, false, false>(row, out_row, nullptr, visible, visible);
+  radix_topk_row<DSV41_TOPK, false, false>(row, out_row, nullptr, visible, visible);
 }
 
 extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_candidate_blocks(
@@ -937,7 +937,7 @@ extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_candidate_blo
       brow[b] = bmax;
     }
     __syncthreads();
-    radix_topk_row_v3c<DSV41_TOPK_BLOCKS, false, false>(
+    radix_topk_row<DSV41_TOPK_BLOCKS, false, false>(
         brow, out_row, nullptr, num_blocks, num_blocks);
   }
 }
@@ -1225,21 +1225,21 @@ extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_candidat
   constexpr int32_t kCandCap = DSV41_TOPK_BLOCKS * DSV41_CBLOCK;
   const uint32_t* __restrict__ row = scores + token * kCandCap;
   const int32_t* __restrict__ cand_row = candidates + token * DSV41_TOPK_BLOCKS;
-  radix_topk_row_v3c<DSV41_TOPK, true, true>(row, out_row, cand_row, kCandCap, visible);
+  radix_topk_row<DSV41_TOPK, true, true>(row, out_row, cand_row, kCandCap, visible);
 }
 
-#ifdef UNISERVE_KERNEL_BLKMAX_V2
+#ifdef UNISERVE_KERNEL_BLKMAX
 // ============================================================================
-// Mathematically Exact Block-Max Superset Top-K (v2) — 512 threads/CTA:
-//   - `dsv41_select_topk_full_blkmax_v2`: 1-pass sample+filter over pre-emitted
+// Mathematically Exact Block-Max Superset Top-K — 512 threads/CTA:
+//   - `dsv41_select_topk_full_blkmax`: 1-pass sample+filter over pre-emitted
 //     8-key `blk_max` (8x less HBM, L2-resident at q_chunk=512!), resolves exact
 //     top-K blocks in SMEM (with exact 3-pass `blk_max` fallback for heavy ties),
 //     loads only the `<= K + 1` winning blocks from `scores`, and resolves exact
 //     top-K elements in SMEM. 100.000% bit-exact (`0` diffs) on all distributions.
-//   - `dsv41_select_candidate_blocks_blkmax_v2`: reads ONLY `blk_max` (4 CTAs/SM,
+//   - `dsv41_select_candidate_blocks_blkmax`: reads ONLY `blk_max` (4 CTAs/SM,
 //     zero spills, zero reads of `scores`) to pick exact top-2048 blocks.
 // ============================================================================
-namespace blkmax_v2 {
+namespace blkmax {
 
 constexpr int kThr512 = 512;
 constexpr int kWarps16 = 16;
@@ -1485,10 +1485,10 @@ __device__ __forceinline__ uint32_t sample_thresh_bm_512(
   return (b1 << 21) | (r2.bin << 10);
 }
 
-}  // namespace blkmax_v2
+}  // namespace blkmax
 
 #if defined(UNISERVE_KERNEL_SELECT_TOPK_FULL_BLKMAX)
-extern "C" __global__ void __launch_bounds__(512, 3) dsv41_select_topk_full_blkmax_v2(
+extern "C" __global__ void __launch_bounds__(512, 3) dsv41_select_topk_full_blkmax(
     const uint32_t* __restrict__ scores,
     const uint32_t* __restrict__ blk_max,
     const int32_t* __restrict__ slots,
@@ -1497,8 +1497,8 @@ extern "C" __global__ void __launch_bounds__(512, 3) dsv41_select_topk_full_blkm
     int64_t q_offset,
     int64_t capacity,
     int64_t max_blocks) {
-  static_assert(DSV41_TOPK <= 512, "blkmax_v2 requires TOPK <= 512");
-  using namespace blkmax_v2;
+  static_assert(DSV41_TOPK <= 512, "blkmax requires TOPK <= 512");
+  using namespace blkmax;
   const int64_t local_q = blockIdx.x;
   const int64_t token = q_offset + local_q;
   const int tid = threadIdx.x;
@@ -1746,7 +1746,7 @@ extern "C" __global__ void __launch_bounds__(512, 3) dsv41_select_topk_full_blkm
 #endif
 
 #if defined(UNISERVE_KERNEL_SELECT_CANDIDATE_BLOCKS_BLKMAX)
-extern "C" __global__ void __launch_bounds__(512, 4) dsv41_select_candidate_blocks_blkmax_v2(
+extern "C" __global__ void __launch_bounds__(512, 4) dsv41_select_candidate_blocks_blkmax(
     const uint32_t* __restrict__ blk_max,
     const int32_t* __restrict__ slots,
     const int32_t* __restrict__ positions,
@@ -1755,7 +1755,7 @@ extern "C" __global__ void __launch_bounds__(512, 4) dsv41_select_candidate_bloc
     int64_t capacity,
     int64_t max_blocks) {
   static_assert(DSV41_CBLOCK == 8 && DSV41_TOPK_BLOCKS <= 3840, "requires CBLOCK=8, TOPK_BLOCKS<=3840");
-  using namespace blkmax_v2;
+  using namespace blkmax;
   const int64_t local_q = blockIdx.x;
   const int64_t token = q_offset + local_q;
   const int tid = threadIdx.x;

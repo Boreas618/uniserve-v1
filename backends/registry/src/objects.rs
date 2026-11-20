@@ -1,4 +1,4 @@
-//! Native base objects registered in a [`crate::Registry`]'s handle table (`specs/core.md` §3).
+//! Native base objects registered in a [`crate::Registry`]'s handle table.
 //!
 //! Every base call a package makes (`uniserve::objects::*`) crosses the single `uniserve::object`
 //! import with `(handle, interface, method, input)`. [`Objects`] verifies the handle in
@@ -122,6 +122,27 @@ pub trait InterfaceBackend: Send + 'static {
         method: u32,
         input: &[u8],
     ) -> PackageResult<Vec<u8>>;
+
+    /// Combined borrow-check and dispatch entry point invoked by [`Objects::dispatch_object`]
+    /// after receiver existence, interface identity, and receiver access have passed.
+    ///
+    /// Hot backends (`Tensor`, `Module`, `Device`) override this to decode `input` once, verify
+    /// all referenced handles directly against `handles` without heap-allocating [`HandleBorrows`],
+    /// and execute in a single pass. The default preserves the two-step `extra_borrows` + `call`
+    /// contract for all other backends.
+    fn dispatch(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<PackageResult<Vec<u8>>, Fault> {
+        let extra = self.extra_borrows(handle, method, input)?;
+        for (arg_interface, borrows) in extra {
+            handles.borrow(arg_interface, &borrows)?;
+        }
+        Ok(self.call(handles, handle, method, input))
+    }
 }
 
 /// Profiler and paired update shadow-comparison hooks for `uniserve::call`.
@@ -548,19 +569,17 @@ impl Objects {
         }
 
         // Handle-backed interface backend path: `found_interface` is `'static`, so `self.backends`
-        // and `self.handles` split-borrow disjointly with zero remove/reinsert churn.
+        // and `self.handles` split-borrow disjointly with zero remove/reinsert churn. Receiver
+        // access is verified here before delegating to `backend.dispatch`, which verifies any
+        // additional handle borrows and executes in a single decode pass.
         if let Some((_, backend)) = self
             .backends
             .iter_mut()
             .find(|(name, _)| interface_eq(name, found_interface))
         {
             let required = backend.access(method);
-            let extra = backend.extra_borrows(resolved, method, input)?;
             self.handles.check(resolved, found_interface, required)?;
-            for (arg_interface, borrows) in extra {
-                self.handles.borrow(arg_interface, &borrows)?;
-            }
-            return Ok(backend.call(&mut self.handles, resolved, method, input));
+            return backend.dispatch(&mut self.handles, resolved, method, input);
         }
 
         // Standalone `NativeObject` path.
@@ -588,6 +607,13 @@ impl Objects {
 
     /// Reference to the `TensorObject` interface name.
     pub const TENSOR_INTERFACE: &'static str = <dyn TensorObject as Interface>::NAME;
+}
+
+/// Decodes a postcard boundary payload borrowing `&'de str` / `&'de [u8]` directly from `bytes`
+/// without heap-allocating owned copies.
+pub fn decode_borrowed<'de, T: serde::Deserialize<'de>>(bytes: &'de [u8]) -> PackageResult<T> {
+    postcard::from_bytes(bytes)
+        .map_err(|error| PackageError::new(format!("decoding a message: {error}")))
 }
 
 /// Helper to wrap a `PackageResult<T>` reply using `uniserve::interface::output`.
@@ -696,5 +722,102 @@ mod tests {
             check_operator_arguments(objects.handles(), &args),
             Err(Fault::ReadOnly(_))
         ));
+    }
+
+    #[test]
+    fn decode_borrowed_reads_str_and_byte_slices_without_copying() {
+        let payload = [1u8, 2, 3, 4, 5];
+        let encoded = uniserve::abi::encode(&(42u32, "metric_name", &payload[..], 3.5f64))
+            .expect("encode tuple");
+        let (id, name, bytes, val): (u32, &str, &[u8], f64) =
+            decode_borrowed(&encoded).expect("zero-copy decode");
+        assert_eq!(id, 42);
+        assert_eq!(name, "metric_name");
+        assert_eq!(bytes, &payload);
+        assert_eq!(val, 3.5);
+    }
+
+    #[test]
+    fn single_pass_dispatch_enforces_receiver_and_extra_borrows() {
+        struct SinglePassCopy {
+            decodes: u32,
+        }
+
+        impl InterfaceBackend for SinglePassCopy {
+            fn interface(&self) -> &'static str {
+                Objects::TENSOR_INTERFACE
+            }
+
+            fn access(&self, _method: u32) -> Access {
+                Access::Write
+            }
+
+            fn call(
+                &mut self,
+                _handles: &mut Handles<ObjectEntry>,
+                _handle: Handle,
+                _method: u32,
+                _input: &[u8],
+            ) -> PackageResult<Vec<u8>> {
+                unreachable!("single-pass dispatch overrides call")
+            }
+
+            fn dispatch(
+                &mut self,
+                handles: &mut Handles<ObjectEntry>,
+                handle: Handle,
+                _method: u32,
+                input: &[u8],
+            ) -> std::result::Result<PackageResult<Vec<u8>>, Fault> {
+                let (src,): (u32,) =
+                    decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                self.decodes += 1;
+                handles.borrow(
+                    Objects::TENSOR_INTERFACE,
+                    &[(handle, Access::Write), (src, Access::Read)],
+                )?;
+                Ok(ok_reply(&self.decodes))
+            }
+        }
+
+        let mut objects = Objects::empty();
+        objects.register_backend(SinglePassCopy { decodes: 0 });
+        let dst = objects.adopt_payload(Objects::TENSOR_INTERFACE, 1u32, Access::Write);
+        let src = objects.adopt_payload(Objects::TENSOR_INTERFACE, 2u32, Access::Read);
+
+        // Read-only receiver is rejected before dispatch runs.
+        let ro = objects
+            .dispatch_object(
+                src,
+                Objects::TENSOR_INTERFACE,
+                5,
+                &uniserve::abi::encode(&(dst,)).unwrap(),
+            )
+            .expect_err("read-only receiver must fault");
+        assert!(matches!(ro, Fault::ReadOnly(_)), "{ro:?}");
+
+        // Aliasing dst as src is rejected inside single-pass dispatch.
+        let aliased = objects
+            .dispatch_object(
+                dst,
+                Objects::TENSOR_INTERFACE,
+                5,
+                &uniserve::abi::encode(&(dst,)).unwrap(),
+            )
+            .expect_err("aliased copy must fault");
+        assert!(matches!(aliased, Fault::Aliased(_)), "{aliased:?}");
+
+        // Valid copy decodes once and succeeds.
+        let reply = objects
+            .dispatch_object(
+                dst,
+                Objects::TENSOR_INTERFACE,
+                5,
+                &uniserve::abi::encode(&(src,)).unwrap(),
+            )
+            .expect("valid copy")
+            .expect("ok reply");
+        let decodes: u32 = uniserve::abi::decode(&reply[1..]).unwrap();
+        assert_eq!(decodes, 2); // 1 from aliased check + 1 from valid call; 0 from ro receiver
     }
 }

@@ -13,6 +13,5 @@ pub use helpers::{
     SORT_MAPS, TILE_TO_EXPERT, TILE_TO_LIMIT, TOTAL_PADDED_TOKENS,
 };
 pub use routing::{
-    expert_combine, expert_dispatch, expert_exchange_fused, moe_sort, moe_unpermute,
-    sigmoid_gated_add_, topk_softmax,
+    expert_combine, expert_dispatch, expert_exchange_fused, moe_sort, moe_unpermute, topk_softmax,
 };

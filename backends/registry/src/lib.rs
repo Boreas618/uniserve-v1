@@ -1,4 +1,4 @@
-//! The wasmtime backend of the core's registry (`specs/core.md` §3, §4).
+//! The wasmtime backend of the core's registry.
 //!
 //! Every package — both the built-in packages precompiled into `uniserve-builtins` and a
 //! deployment's own module — runs through one WebAssembly path over `uniserve_core::Registry`
@@ -14,12 +14,14 @@ mod registry;
 mod rewrite;
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub use instance::{Budget, Entry, Instance, Module, Origin, PROBE, Span, take_crossings};
 pub use objects::{
     InterfaceBackend, NativeObject, ObjectEntry, Objects, OperatorBackend, RegisteredObject,
-    check_operator_arguments, module_extra_borrows, ok_reply, reply, tensor_extra_borrows,
+    check_operator_arguments, decode_borrowed, module_extra_borrows, ok_reply, reply,
+    tensor_extra_borrows,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use probes::close_probe;
@@ -33,6 +35,22 @@ pub use uniserve_core::{Access, Binding, Fault, Handle, Handles};
 
 /// Wall-clock period of one wasmtime epoch tick, in milliseconds.
 pub const EPOCH_TICK_MS: u64 = 10;
+
+/// Monotonic tick counter incremented right before `wasmtime::Engine::increment_epoch` so
+/// per-crossing wasm-only time accounting reads one atomic instead of calling `Instant::now()`.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Current engine epoch tick (relaxed atomic load; used on every boundary hook).
+#[inline]
+pub(crate) fn current_epoch() -> u64 {
+    EPOCH.load(Ordering::Relaxed)
+}
+
+/// Current engine epoch tick with Acquire ordering, pairing with the ticker's Release increment.
+#[inline]
+pub(crate) fn current_epoch_acquire() -> u64 {
+    EPOCH.load(Ordering::Acquire)
+}
 
 /// Why a call through the registry failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +123,7 @@ pub fn engine() -> Result<&'static wasmtime::Engine> {
             .name("uniserve-epoch".to_owned())
             .spawn(move || loop {
                 std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
+                EPOCH.fetch_add(1, Ordering::Release);
                 ticker.increment_epoch();
             });
         Ok(engine)

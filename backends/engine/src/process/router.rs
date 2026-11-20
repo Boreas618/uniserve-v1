@@ -1,4 +1,4 @@
-//! Engine-hosted wasm `Schedule::pick` replica router (`specs/core.md` C6).
+//! Engine-hosted wasm `Schedule::pick` replica router.
 //!
 //! The leader daemon never links `wasmtime`. Instead, when a compute request is lowered on an
 //! engine process during `HandleBytes`, this module runs the deployment's `Schedule::pick`

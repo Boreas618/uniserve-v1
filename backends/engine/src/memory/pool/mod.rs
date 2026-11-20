@@ -55,7 +55,7 @@
 //! Every storage of the planes is keyed by the region's memory, so a cache that another epoch
 //! opens from the region's segment table ([`segments::of_table`]) addresses the same cells:
 //! values, flags, scales and index keys. Nothing of the cache is copied or passed
-//! over at an epoch switch (`specs/updates.md` §3.4): the buffer pool keeps the two epochs'
+//! over at an epoch switch: the buffer pool keeps the two epochs'
 //! blocks apart, and the units it gives an epoch are reset by that epoch's
 //! [`KvCacheMemory::apply`] before a batch writes them.
 //!
@@ -551,8 +551,8 @@ impl KvCacheMemory {
     }
 
     /// Applies V1 read-only / read-write hardware protection transitions from
-    /// [`BlockTables::take_protections`] for runs belonging to this cache's device unit region
-    /// (`specs/core.md` §3.3), preserving exact chronological order so a commit followed by a
+    /// [`BlockTables::take_protections`] for runs belonging to this cache's device unit region,
+    /// preserving exact chronological order so a commit followed by a
     /// private reallocation of the same unit leaves the unit writable.
     pub(crate) fn apply_protections(&mut self, transitions: &[(Run, bool)]) -> Result<()> {
         let Some(regions) = self.regions.as_ref() else {

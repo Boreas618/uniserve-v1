@@ -1,4 +1,4 @@
-//! L6 (SD §10; `specs/buffer-pool.md` §19): the scheduler over a buffer pool whose completions
+//! L6 (SD §10; the architecture documentation): the scheduler over a buffer pool whose completions
 //! are delayed, reordered and withheld. No step waits for a completion; a request whose blocks
 //! do not cover its next call is left out of the step, and counted, while the others run; every
 //! request ends.

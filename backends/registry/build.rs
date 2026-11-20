@@ -1,6 +1,6 @@
 //! Builds `packages/builtins` (`uniserve-builtins`) into a WebAssembly module embedded directly
 //! inside `registry`, so `engine` and `daemon` link zero packages and every built-in package
-//! runs through the same wasm32 boundary as a deployment module (`specs/core.md` §3.5).
+//! runs through the same wasm32 boundary as a deployment module.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -1,6 +1,6 @@
 //! The deployment's revisions: every package the deployment converged to, kept in its persistent
-//! state directory, and the link to the one that serves (`specs/configuration.md` §8,
-//! `specs/design.md` §3.5).
+//! state directory, and the link to the one that serves (the architecture documentation,
+//! the architecture documentation).
 //!
 //! ```text
 //! <state>/
@@ -16,7 +16,7 @@
 //! submitted it, which options changed and how each took effect, and how the change ended.
 //!
 //! `module_keys` records the key of every compiled module the revision's engines loaded
-//! (`compile::Key`, one per line, ascending; `specs/design.md` §7). A revision begins with the
+//! (`compile::Key`, one per line, ascending; the architecture documentation). A revision begins with the
 //! keys of the current one, whose modules its engines start out holding, and each key an engine
 //! reports while the revision is the newest ([`record_module_keys`]) is added. Every engine
 //! started for the revision, a relaunch, a standby, an epoch's target, a node's restart, is

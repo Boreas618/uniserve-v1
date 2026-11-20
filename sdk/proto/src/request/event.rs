@@ -72,7 +72,7 @@ pub enum Event {
         cached_tokens: usize,
     },
     /// A step committed positions of the request's prompt and published no token: the position
-    /// its contexts reached, which the daemon keeps in the request's record (`specs/design.md`
+    /// its contexts reached, which the daemon keeps in the request's record (the architecture documentation
     /// §2.2). A step that publishes tokens states its position by them: every position of the
     /// request's tokens but the last.
     Commit {

@@ -72,10 +72,9 @@ pub enum Fault {
     /// violated a handle check, ran past fuel or epoch deadline, returned an error, or failed
     /// to decode.
     Package(registry::Error),
-    /// The schedule returned a value the interface does not allow (`specs/design.md` §4.4).
+    /// The schedule returned a value the interface does not allow.
     Illegal(String),
-    /// A ready request made no progress past the stall watchdog bound while a group had room
-    /// (`specs/core.md` §4.2).
+    /// A ready request made no progress past the stall watchdog bound while a group had room.
     Stalled(RequestId),
     /// The model of the module did not open on the scheduler's thread, or its `next` failed or
     /// trapped.
@@ -104,7 +103,7 @@ impl std::error::Error for Fault {}
 /// The engine's error: what ends a scheduler, fails a batch or refuses an operation.
 #[derive(Debug)]
 pub enum Error {
-    /// The schedule faulted (`specs/design.md` §4.4).
+    /// The schedule faulted.
     Schedule(Fault),
     /// The executor failed a batch or its group.
     Executor(String),
@@ -255,7 +254,7 @@ pub struct GraphLimits {
     pub max_logprobs: u32,
 }
 
-/// What one step may assemble (`specs/configuration.md` §7, step values): the step values of the
+/// What one step may assemble: the step values of the
 /// snapshot the step began with, lowered to what the groups' workers captured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Budget {

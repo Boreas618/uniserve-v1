@@ -364,13 +364,16 @@ impl Tensor {
 
     /// The axes from `axis` onward folded into one, as a view.
     pub fn flatten_from(&self, axis: usize) -> Result<Self> {
-        let shape = if self.id == 0 {
-            base::tensor_shape(0)
+        let unbound;
+        let shape: &[usize] = if self.id == 0 {
+            unbound = base::tensor_shape(0);
+            &unbound
         } else {
-            self.cached_shape().to_vec()
+            self.cached_shape()
         };
         let split = axis.min(shape.len());
-        let mut folded = shape[..split].to_vec();
+        let mut folded = Vec::with_capacity(split + 1);
+        folded.extend_from_slice(&shape[..split]);
         folded.push(shape[split..].iter().product());
         self.reshape(&folded)
     }

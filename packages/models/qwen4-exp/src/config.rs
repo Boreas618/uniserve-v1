@@ -1,6 +1,6 @@
 //! The fields of `config.json` the model reads.
 
-use layers::nn::{GatedDeltaConfig, Rotary};
+use layers::nn::{GatedDeltaConfig, NgramConfig, PleConfig, Rotary};
 use layers::ops::axes;
 use serde::Deserialize;
 use uniserve::prelude::{DType, Error, Result};
@@ -174,8 +174,29 @@ impl TextConfig {
 
     /// Hash heads of one token, and the elements of one head's row.
     pub fn ngram_heads(&self) -> (usize, usize) {
-        let heads = (self.ngram_size - 1) * self.heads_per_ngram;
-        (heads, self.ple_embed_dim / heads)
+        self.ngram_config().heads()
+    }
+
+    /// Shared [`NgramConfig`] for this model's PLE n-gram embedding tables.
+    pub fn ngram_config(&self) -> NgramConfig {
+        NgramConfig {
+            ngram_size: self.ngram_size,
+            heads_per_ngram: self.heads_per_ngram,
+            embed_dim: self.ple_embed_dim,
+            split_parts: self.split_ngram_parts,
+            eos_token_id: self.eos_token_id,
+        }
+    }
+
+    /// Shared [`PleConfig`] for each PLE layer.
+    pub fn ple_config(&self) -> PleConfig {
+        PleConfig {
+            ngram: self.ngram_config(),
+            hidden_size: self.hidden_size,
+            streams: self.hc_count,
+            conv_kernel_size: self.ple_conv_kernel_size,
+            rms_norm_eps: self.rms_norm_eps,
+        }
     }
 
     /// The width of the hyper-connected streams, `C · H`.

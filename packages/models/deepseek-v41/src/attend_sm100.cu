@@ -2,9 +2,9 @@
 //
 // Self-authored Blackwell sm_100a `tcgen05.mma.cta_group::1.kind::f16` Sparse MXFP8 + NVFP4
 // Attention with fused inverse partial-RoPE + per-32 MXFP8 quantization:
-//   - dsv41_attend_cuda (v2.1, 16 heads/CTA, 4 warps, 128 TMEM cols): optimal for low-BS
+//   - dsv41_attend_cuda (16 heads/CTA, 4 warps, 128 TMEM cols): optimal for low-BS
 //     (`tokens <= 8`) where 2 CTAs/token × 10 splits saturates SMs, and non-32-head geometry.
-//   - dsv41_attend_v3d_cuda (v3d, 32 heads/CTA, 8 warps, 256 TMEM cols, persistent 2 CTAs/SM):
+//   - dsv41_attend_h32_cuda (32 heads/CTA, 8 warps, 256 TMEM cols, persistent 2 CTAs/SM):
 //     eliminates 2x redundant KV HBM loads/dequants across BS=8..128 and computes single-shot
 //     32-head P@V into persistent TMEM `O_acc`.
 //   - Both `PARTS == 1` epilogues support `DSV41_FUSE_QUANT=1`, fusing inverse RoPE + per-32
@@ -75,7 +75,7 @@ __device__ __forceinline__ float dsv41_yarn_freq(
       __fmul_rn(__fdiv_rn(freq, factor), __fsub_rn(1.0f, smooth)), __fmul_rn(freq, smooth));
 }
 
-#if defined(UNISERVE_KERNEL_ATTEND) || defined(UNISERVE_KERNEL_ATTEND_V3D) || \
+#if defined(UNISERVE_KERNEL_ATTEND) || defined(UNISERVE_KERNEL_ATTEND_H32) || \
     defined(UNISERVE_KERNEL_ATTEND_G4) || defined(UNISERVE_KERNEL_DSPARK_ATTEND_INV_QUANT)
 
 constexpr float kLog2e = 1.44269504088896340736f;
@@ -314,12 +314,12 @@ __device__ __forceinline__ void epilogue_inv_rope_quant_chunk(
   }
 }
 
-#endif  // UNISERVE_KERNEL_ATTEND || UNISERVE_KERNEL_ATTEND_V3D
+#endif  // UNISERVE_KERNEL_ATTEND || UNISERVE_KERNEL_ATTEND_H32
 
 }  // namespace
 
 // ============================================================================
-// 1. 16-head/CTA v2.1 `dsv41_attend_cuda` (optimal at BS=1 and non-32-head shapes)
+// 1. 16-head/CTA `dsv41_attend_cuda` (optimal at BS=1 and non-32-head shapes)
 // ============================================================================
 #ifdef UNISERVE_KERNEL_ATTEND
 extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
@@ -798,11 +798,11 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
 #endif  // UNISERVE_KERNEL_ATTEND
 
 // ============================================================================
-// 2. 32-head/CTA v3d `dsv41_attend_v3d_cuda` (persistent 8-warp, 2 CTAs/SM,
+// 2. 32-head/CTA persistent `dsv41_attend_h32_cuda` (8-warp, 2 CTAs/SM,
 //    single-shot 32-head P@V + persistent TMEM O_acc + fused inv_rope + quant)
 // ============================================================================
-#ifdef UNISERVE_KERNEL_ATTEND_V3D
-extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_v3d_cuda(
+#ifdef UNISERVE_KERNEL_ATTEND_H32
+extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
     const __nv_bfloat16* __restrict__ q_ptr,
     const int32_t* __restrict__ list_ptr,
     const __nv_bfloat16* __restrict__ win_plane_ptr,
@@ -834,7 +834,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_v3d_cuda(
     float high
 #endif
 ) {
-  static_assert(DSV41_HEADS == 32 && DSV41_DIM == 512, "v3d requires HEADS=32, DIM=512");
+  static_assert(DSV41_HEADS == 32 && DSV41_DIM == 512, "attend_h32 requires HEADS=32, DIM=512");
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -1302,7 +1302,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_v3d_cuda(
     asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 256;" : : "r"(tmem));
   }
 }
-#endif  // UNISERVE_KERNEL_ATTEND_V3D
+#endif  // UNISERVE_KERNEL_ATTEND_H32
 
 // ============================================================================
 // 2b. 4-Token Request-Grouped Warp-Specialized Coalesced Sparse Attention

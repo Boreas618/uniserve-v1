@@ -1,4 +1,4 @@
-//! Probe points on the device (`specs/design.md` §9): the stamps of the device's timer a capture
+//! Probe points on the device: the stamps of the device's timer a capture
 //! places at either side of an attached kernel's launches and of an attached function inside
 //! `forward`, which every replay of the graph then runs.
 //!

@@ -1,4 +1,4 @@
-//! The schedule a scheduler calls (`specs/design.md` §4.4): the implementation of
+//! The schedule a scheduler calls: the implementation of
 //! `uniserve::schedule::Schedule` registered at `"schedule"`, found through a
 //! [`registry::Registry`] of the built-in package `arrival` and the deployment's module, which
 //! covers it at the same key when it registers a schedule of its own.
@@ -224,7 +224,7 @@ impl Schedule {
         !self.recovering
     }
 
-    /// After a fault of the serving schedule (`specs/core.md` §4.3):
+    /// After a fault of the serving schedule:
     /// - On trial: roll back to the kept schedule.
     /// - Committed: call `Registry::unregister("Schedule", "schedule")` so what the faulted
     ///   implementation covered (typically `uniserve-builtins` `arrival`) takes over immediately
@@ -384,7 +384,7 @@ pub(super) struct Stated {
 }
 
 /// `batches`, as a schedule returned them for a queue that stated `stated`, held to the
-/// interface (`specs/design.md` §4.4): every batch names a group of the queue; a request appears
+/// interface: every batch names a group of the queue; a request appears
 /// at most once in the step and is one the queue lists; a running request computes on the group
 /// that holds it; every work computes at least one token and no more than the request's
 /// `pending()`; the tokens of the running requests' work are within `budget.tokens` and that work
@@ -790,7 +790,7 @@ impl Scheduler {
     }
 
     /// Asks the model the scheduler serves what each request computes next, of every request that
-    /// arrived or computed a step since it was last asked (`specs/design.md` §4.3 step 2): a
+    /// arrived or computed a step since it was last asked: a
     /// request's `pending()` is what `next` says waits, within what the base can compute of it
     /// this step, and a request `next` ends is finished as stopped. A scheduler that asks no
     /// model leaves its requests unasked.

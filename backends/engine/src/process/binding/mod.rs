@@ -34,7 +34,7 @@
 //!
 //! The buffer pool's tables say which units of a region's memory space a request holds; the
 //! memory behind the units is the ranks' segments of the KV planes, which each rank creates in
-//! its own context (`specs/buffer-pool.md` §14.1). Memory changes by whole segments, around the
+//! its own context. Memory changes by whole segments, around the
 //! tables' changes, and the head of the epoch's session states each change to the Storage Server,
 //! since only the head knows when every rank that maps a region has made it. A region's ranks are
 //! those of the worker groups that state it, which the segment operations name. The weight
@@ -63,7 +63,7 @@
 //! Each returns its ranks' segment tables ([`crate::memory::pool::info::CacheTable`]), whose
 //! segment `i` holds the units from the sum of the units of the segments before it. An epoch switch
 //! changes no plane: two epochs of one layout name the same regions and map the same segments, and
-//! nothing of the cache is passed on or adopted (`specs/updates.md` §3.4).
+//! nothing of the cache is passed on or adopted.
 //!
 //! ## Ranks on other hosts
 //!
@@ -92,14 +92,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use crate::executor::messages::{
-    AdapterReport, DataOperation, ExpertAllocation, RankOperation, RankReports,
+    AdapterReport, DataOperation, ExpertAllocation, OperatedReply, RankOperation, RankReports,
 };
 use crate::executor::peers::{PendingResponse, Remote, operated};
-use crate::memory::pool::KvCacheMemory;
-use crate::memory::pool::info::CacheTable;
 use crate::memory::client::{StorageClient, quota_limit};
 use crate::memory::division::{self, process_bytes};
 use crate::memory::graph_pool::{GraphPool, Usage};
+use crate::memory::pool::KvCacheMemory;
+use crate::memory::pool::info::CacheTable;
 use crate::memory::reload::{MetaWeights, Reload, paired};
 use crate::memory::room::{self, DeviceRoom};
 use crate::memory::weights::WeightStore;
@@ -107,7 +107,6 @@ use crate::worker::completion::Status;
 use nn::WeightKey;
 use platform::{DeviceId, Nvml, Stream};
 use proto::request::wire::{DeviceMemory, PoolMemory};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use service::lock;
 use storage::Item;
@@ -468,21 +467,24 @@ fn agreed(tables: &[Option<CacheTable>]) -> Result<()> {
     }
 }
 
-/// Each peer's value of an operation, decoded from the JSON it responded, in the order of
-/// `responds`, once every one responded.
+/// Each peer's typed reply of an operation, in the order of `responses`, once every one responded.
 ///
 /// # Errors
 ///
-/// The first peer's failure, or a reply that is not the value's encoding.
-fn decode_responses<T: DeserializeOwned>(responses: Vec<(u32, PendingResponse)>) -> Result<Vec<T>> {
+/// The first peer's failure, or a reply of an unexpected [`OperatedReply`] variant.
+fn collect_replies<T>(
+    responses: Vec<(u32, PendingResponse)>,
+    extract: impl Fn(OperatedReply) -> std::result::Result<T, OperatedReply>,
+) -> Result<Vec<T>> {
     let mut values = Vec::with_capacity(responses.len());
     let mut failure = None;
     for (rank, response) in responses {
         let value = operated(rank, &response).and_then(|reply| {
-            rmp_serde::from_slice(&reply).map_err(|error| {
+            extract(reply).map_err(|other| {
                 Error::Invalid(format!(
-                    "rank {rank}'s engine process responded to an operation with a value of another \
-                     kind: {error}"
+                    "rank {rank}'s engine process responded to an operation with unexpected reply \
+                     kind `{}`",
+                    other.kind_name()
                 ))
             })
         });
@@ -500,6 +502,15 @@ fn decode_responses<T: DeserializeOwned>(responses: Vec<(u32, PendingResponse)>)
     }
 }
 
+/// Expects every peer in `responses` to acknowledge an operation with [`OperatedReply::Unit`].
+fn expect_unit(responses: Vec<(u32, PendingResponse)>) -> Result<()> {
+    collect_replies(responses, |reply| match reply {
+        OperatedReply::Unit => Ok(()),
+        other => Err(other),
+    })
+    .map(drop)
+}
+
 /// `here`, this process's part of an operation, and `there`, the peers', once both ended: the
 /// first failure, or both values.
 fn both<T, U>(here: Result<T>, there: Result<U>) -> Result<(T, U)> {
@@ -512,7 +523,11 @@ fn joined_tables(
     here: Result<Vec<Option<CacheTable>>>,
     responses: Vec<(u32, PendingResponse)>,
 ) -> Result<Vec<Option<CacheTable>>> {
-    let (mut tables, peers) = both(here, decode_responses::<Vec<Option<CacheTable>>>(responses))?;
+    let peers = collect_replies(responses, |reply| match reply {
+        OperatedReply::Tables(tables) => Ok(tables),
+        other => Err(other),
+    });
+    let (mut tables, peers) = both(here, peers)?;
     tables.extend(peers.into_iter().flatten());
     Ok(tables)
 }
@@ -787,7 +802,11 @@ impl WeightBinding {
             options: options.cloned(),
         })?;
         let here = self.update_rooms_here(extra);
-        let (mut rooms, peers) = both(here, decode_responses::<Vec<UpdateRoom>>(responses))?;
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::UpdateRooms(rooms) => Ok(rooms),
+            other => Err(other),
+        });
+        let (mut rooms, peers) = both(here, peers)?;
         rooms.extend(peers.into_iter().flatten());
         Ok(rooms)
     }
@@ -847,8 +866,11 @@ impl WeightBinding {
             fractions: fractions.clone(),
         })?;
         let here = self.lowered_here(fractions);
-        let (mut lowered, peers) =
-            both(here, decode_responses::<BTreeMap<[u8; 16], u64>>(responses))?;
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::LoweredLimits(limits) => Ok(limits),
+            other => Err(other),
+        });
+        let (mut lowered, peers) = both(here, peers)?;
         for peer in peers {
             for (gpu, bytes) in peer {
                 let held = lowered.entry(gpu).or_insert(0);
@@ -896,7 +918,7 @@ impl WeightBinding {
             fractions: fractions.clone(),
         })?;
         let here = self.set_fractions_here(fractions);
-        both(here, decode_responses::<()>(responses))?;
+        both(here, expect_unit(responses))?;
         Ok(())
     }
 
@@ -928,7 +950,10 @@ impl WeightBinding {
     /// The first peer's failure.
     pub(crate) fn on_peers(&self, operation: &RankOperation) -> Result<Vec<RankReports>> {
         let responses = self.ask_peers(None, || DataOperation::Rank(operation.clone()))?;
-        decode_responses(responses)
+        collect_replies(responses, |reply| match reply {
+            OperatedReply::Rank(reports) => Ok(reports),
+            other => Err(other),
+        })
     }
 
     /// Reserves what each rank's process holds beside its pools and the Storage Server's storages
@@ -941,7 +966,7 @@ impl WeightBinding {
     pub(crate) fn reserve_serving(&self) -> Result<()> {
         let responses = self.ask_peers(None, || DataOperation::ReserveServing)?;
         let here = self.reserve_here();
-        both(here, decode_responses::<()>(responses)).map(drop)
+        both(here, expect_unit(responses)).map(drop)
     }
 
     /// The pools of this process's ranks on each of their devices, with the bytes of those
@@ -1064,11 +1089,14 @@ impl WeightBinding {
     /// A peer's failure.
     pub(crate) fn served_by_peers(&self) -> Result<Vec<Served>> {
         let responses = self.ask_peers(None, || DataOperation::ServingOrder)?;
-        Ok(decode_responses::<Vec<(u8, bool, Vec<String>)>>(responses)?
-            .into_iter()
-            .flatten()
-            .map(|(group, encodes, keys)| (GroupId(group), encodes, keys))
-            .collect())
+        Ok(collect_replies(responses, |reply| match reply {
+            OperatedReply::ServingOrder(order) => Ok(order),
+            other => Err(other),
+        })?
+        .into_iter()
+        .flatten()
+        .map(|(group, encodes, keys)| (GroupId(group), encodes, keys))
+        .collect())
     }
 
     /// Whether this epoch spans peer processes on other hosts.
@@ -1084,9 +1112,12 @@ impl WeightBinding {
             return Ok(false);
         }
         let responses = self.ask_peers(None, || DataOperation::AwaitModules { generation })?;
-        Ok(decode_responses::<bool>(responses)?
-            .into_iter()
-            .any(|needs| needs))
+        Ok(collect_replies(responses, |reply| match reply {
+            OperatedReply::Bool(needs) => Ok(needs),
+            other => Err(other),
+        })?
+        .into_iter()
+        .any(|needs| needs))
     }
 
     /// Loads previously staged modules for generation `generation` on every peer while the
@@ -1096,7 +1127,7 @@ impl WeightBinding {
             return Ok(());
         }
         let responses = self.ask_peers(None, || DataOperation::LoadModules { generation })?;
-        decode_responses::<()>(responses).map(drop)
+        expect_unit(responses)
     }
 
     /// Reclaims evicted GPU module images and retired page-locked buffers on every peer while the
@@ -1106,7 +1137,7 @@ impl WeightBinding {
             return Ok(());
         }
         let responses = self.ask_peers(None, || DataOperation::Reclaim)?;
-        decode_responses::<()>(responses).map(drop)
+        expect_unit(responses)
     }
 
     /// Waits until every peer's own preparation of generation `generation` ended, which its
@@ -1118,7 +1149,7 @@ impl WeightBinding {
     /// A peer whose preparation failed, or did not end within its bound.
     pub(crate) fn prepared(&self, generation: u64) -> Result<()> {
         let responses = self.ask_peers(None, || DataOperation::Prepared { generation })?;
-        decode_responses::<()>(responses).map(drop)
+        expect_unit(responses)
     }
 
     /// The operators every peer's ranks have no comparison for in the generation update in
@@ -1131,10 +1162,13 @@ impl WeightBinding {
     /// A peer's failure.
     pub(crate) fn uncompared_by_peers(&self) -> Result<Vec<String>> {
         let responses = self.ask_peers(None, || DataOperation::Uncompared)?;
-        Ok(decode_responses::<Vec<String>>(responses)?
-            .into_iter()
-            .flatten()
-            .collect())
+        Ok(collect_replies(responses, |reply| match reply {
+            OperatedReply::Uncompared(operators) => Ok(operators),
+            other => Err(other),
+        })?
+        .into_iter()
+        .flatten()
+        .collect())
     }
 
     /// What this process's ranks serve, in rank order; a rank whose worker closed serves none.
@@ -1198,7 +1232,7 @@ impl WeightBinding {
     pub(crate) fn suspend_graphs(&self) -> Result<()> {
         let responses = self.ask_peers(None, || DataOperation::SuspendGraphs)?;
         let here = self.suspend_here();
-        both(here, decode_responses::<()>(responses)).map(drop)
+        both(here, expect_unit(responses)).map(drop)
     }
 
     /// [`Self::suspend_graphs`] on this process's ranks.
@@ -1231,7 +1265,7 @@ impl WeightBinding {
     pub(crate) fn restore_graphs(&self) -> Result<()> {
         let responses = self.ask_peers(None, || DataOperation::RestoreGraphs)?;
         let here = self.restore_here();
-        both(here, decode_responses::<()>(responses)).map(drop)
+        both(here, expect_unit(responses)).map(drop)
     }
 
     /// [`Self::restore_graphs`] on this process's ranks.
@@ -1354,8 +1388,9 @@ impl WeightBinding {
         first
     }
 
-    /// Executes a peer data-plane operation owned by this binding and returns its MessagePack
-    /// encoding, or returns `Err(operation)` when the operation belongs to another subsystem.
+    /// Executes a peer data-plane operation owned by this binding and returns its named-field
+    /// MessagePack encoding (`service::msgpack::encode`), or returns `Err(operation)` when the
+    /// operation belongs to another subsystem.
     pub(crate) fn run_data_operation(
         &self,
         operation: DataOperation,
@@ -1373,42 +1408,44 @@ impl WeightBinding {
                     .into_iter()
                     .flat_map(|(_, devices)| devices)
                     .collect();
-                rmp_serde::to_vec(&devices)
+                service::msgpack::encode(&devices)
             }
             Op::CreateSegments {
                 groups,
                 region,
                 count,
-            } => rmp_serde::to_vec(&self.create_segments(&groups, region, count)?),
+            } => service::msgpack::encode(&self.create_segments(&groups, region, count)?),
             Op::SegmentTables { groups, region } => {
-                rmp_serde::to_vec(&self.segment_tables(&groups, region)?)
+                service::msgpack::encode(&self.segment_tables(&groups, region)?)
             }
             Op::FittingSegments { groups, region } => {
-                rmp_serde::to_vec(&self.fitting_here(&groups, region)?)
+                service::msgpack::encode(&self.fitting_here(&groups, region)?)
             }
             Op::DeviceRooms { groups, region } => {
-                rmp_serde::to_vec(&self.device_rooms(&groups, region)?)
+                service::msgpack::encode(&self.device_rooms(&groups, region)?)
             }
             Op::WarmSegments { groups, region } => {
-                rmp_serde::to_vec(&self.warm_here(&groups, region)?)
+                service::msgpack::encode(&self.warm_here(&groups, region)?)
             }
-            Op::WarmRooms { regions } => rmp_serde::to_vec(&self.warm_rooms_here(&regions)?),
-            Op::LoweredLimits { fractions } => rmp_serde::to_vec(&self.lowered_here(&fractions)?),
+            Op::WarmRooms { regions } => service::msgpack::encode(&self.warm_rooms_here(&regions)?),
+            Op::LoweredLimits { fractions } => {
+                service::msgpack::encode(&self.lowered_here(&fractions)?)
+            }
             Op::SetFractions { fractions } => {
-                rmp_serde::to_vec(&self.set_fractions_here(&fractions)?)
+                service::msgpack::encode(&self.set_fractions_here(&fractions)?)
             }
-            Op::Sleep => rmp_serde::to_vec(&self.sleep()?),
-            Op::SuspendGraphs => rmp_serde::to_vec(&self.suspend_graphs()?),
-            Op::RestoreGraphs => rmp_serde::to_vec(&self.restore_graphs()?),
-            Op::ReserveServing => rmp_serde::to_vec(&self.reserve_serving()?),
-            Op::CommitExperts { order } => rmp_serde::to_vec(&self.commit_experts(&order)?),
+            Op::Sleep => service::msgpack::encode(&self.sleep()?),
+            Op::SuspendGraphs => service::msgpack::encode(&self.suspend_graphs()?),
+            Op::RestoreGraphs => service::msgpack::encode(&self.restore_graphs()?),
+            Op::ReserveServing => service::msgpack::encode(&self.reserve_serving()?),
+            Op::CommitExperts { order } => service::msgpack::encode(&self.commit_experts(&order)?),
             Op::ServingOrder => {
                 let wire: Vec<(u8, bool, Vec<String>)> = self
                     .served_here()
                     .into_iter()
                     .map(|(group, encodes, keys)| (group.0, encodes, keys))
                     .collect();
-                rmp_serde::to_vec(&wire)
+                service::msgpack::encode(&wire)
             }
             other => return Ok(Err(other)),
         };

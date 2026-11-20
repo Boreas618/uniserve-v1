@@ -1,4 +1,4 @@
-//! The engine's probes (`specs/design.md` §9): the probes of the step loop and of the model's
+//! The engine's probes: the probes of the step loop and of the model's
 //! execution, which run in the engine process.
 //!
 //! The process holds one probe runtime ([`registry::Runtime`]) on a thread of its own: the
@@ -165,6 +165,11 @@ fn run(receiver: &Receiver<Message>) {
                     if let Some(probing) = PROBING.get() {
                         probing.attached.store(Arc::new(loaded.probes().clone()));
                     }
+                    // Pre-warm `Module::probed` for `uniserve-builtins` whenever a probe attaches
+                    // to a built-in model function so rank loads reuse the rewritten module.
+                    if let Err(error) = probed_builtins(package.as_ref()) {
+                        tracing::warn!("probing built-in model functions failed: {error}");
+                    }
                     tracing::info!(
                         probes = ?loaded.probes().probes(),
                         functions = ?loaded.probes().functions().collect::<Vec<_>>(),
@@ -231,19 +236,37 @@ fn loaded(package: &Package) -> Option<Runtime> {
         .ok()
 }
 
-/// Every function the engine knows: the functions of the interfaces the loop calls, every
-/// operator's kernel, the base's and `package`'s module's, and the functions of that module.
-fn functions(package: Option<&Package>) -> Vec<Function> {
+/// The functions of the host/package interfaces that the engine observes directly by clock.
+fn interface_functions() -> Vec<Function> {
     use uniserve::handler::Handler;
     use uniserve::register::Architecture;
     use uniserve::runner::Runner;
     use uniserve::schedule::Schedule;
 
-    let mut functions: Vec<Function> = registry::interface_functions::<dyn Schedule>()
+    registry::interface_functions::<dyn Schedule>()
         .chain(registry::interface_functions::<dyn Runner>())
         .chain(registry::interface_functions::<dyn Architecture>())
         .chain(registry::interface_functions::<dyn Handler>())
+        .collect()
+}
+
+/// Every function the engine knows: the functions of the interfaces the loop calls, every
+/// operator's kernel, the functions of `uniserve-builtins` (built-in models), and the functions
+/// of `package`'s module.
+fn functions(package: Option<&Package>) -> Vec<Function> {
+    let mut functions = interface_functions();
+    let mut seen: BTreeSet<String> = functions
+        .iter()
+        .map(|function| function.name().to_owned())
         .collect();
+
+    if let Ok(builtins) = registry::builtins() {
+        for name in builtins.functions().unwrap_or_default() {
+            if seen.insert(name.clone()) {
+                functions.push(Function::new(name, false));
+            }
+        }
+    }
 
     let mut operators: BTreeSet<String> = crate::modules::kernels::generation(0)
         .paths()
@@ -255,13 +278,11 @@ fn functions(package: Option<&Package>) -> Vec<Function> {
     {
         let kernels = crate::modules::kernels(Some(package)).unwrap_or_default();
         operators.extend(kernels.iter().map(|path| operator(path).to_owned()));
-        functions.extend(
-            module
-                .functions()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|name| Function::new(name, false)),
-        );
+        for name in module.functions().unwrap_or_default() {
+            if seen.insert(name.clone()) {
+                functions.push(Function::new(name, false));
+            }
+        }
     }
     functions.extend(operators.iter().map(|name| registry::kernel_function(name)));
     functions
@@ -272,9 +293,10 @@ fn operator(path: &str) -> &str {
     path.split('/').next().unwrap_or(path)
 }
 
-/// The device functions the probes of `package` attach to: the kernels and the module's
-/// functions whose calls inside `forward` a generation of that package captures with stamps.
-/// Empty for a deployment without a package or whose probes attach to none.
+/// The device functions the probes of `package` attach to: the kernels, the built-in module's
+/// functions, and the deployment module's functions whose calls inside `forward` a generation of
+/// that package captures with stamps. Empty for a deployment without a package or whose probes
+/// attach to none.
 pub(crate) fn device(package: Option<&Package>) -> Arc<BTreeSet<String>> {
     /// The device functions of each package seen, by the package.
     type Points = std::collections::HashMap<Option<Package>, Arc<BTreeSet<String>>>;
@@ -288,9 +310,8 @@ pub(crate) fn device(package: Option<&Package>) -> Arc<BTreeSet<String>> {
         None => builtin(),
         Some(package) => loaded(package),
     };
-    let interfaces: BTreeSet<String> = functions(None)
+    let interfaces: BTreeSet<String> = interface_functions()
         .into_iter()
-        .filter(|function| !function.is_kernel())
         .map(|function| function.name().to_owned())
         .collect();
     let points: Arc<BTreeSet<String>> = Arc::new(
@@ -309,14 +330,64 @@ pub(crate) fn device(package: Option<&Package>) -> Arc<BTreeSet<String>> {
     points
 }
 
-/// The functions of the deployment's module that the probes of `package` attach to, in the
-/// order a probed copy numbers them: what a rank's instance runs bracketed.
+/// The functions of the deployment's module or `uniserve-builtins` that the probes of `package`
+/// attach to, in the order a probed copy numbers them: what a rank's instance runs bracketed.
 pub(crate) fn module_functions(package: Option<&Package>) -> Vec<String> {
     device(package)
         .iter()
         .filter(|function| !function.starts_with("kernel::"))
         .cloned()
         .collect()
+}
+
+/// The functions inside `uniserve-builtins` (built-in models) that the probes of `package` attach
+/// to, preserving [`module_functions`] order.
+pub(crate) fn builtin_module_functions(package: Option<&Package>) -> Vec<String> {
+    let attached = module_functions(package);
+    if attached.is_empty() {
+        return Vec::new();
+    }
+    let Ok(builtins) = registry::builtins() else {
+        return Vec::new();
+    };
+    let available: BTreeSet<String> = builtins.functions().unwrap_or_default().into_iter().collect();
+    attached
+        .into_iter()
+        .filter(|name| available.contains(name))
+        .collect()
+}
+
+/// Returns a probed copy of `uniserve-builtins` (`Module::probed`) when probes of `package`
+/// attach to any built-in model function, or `Ok(None)` when no built-in model function is probed.
+///
+/// The rewritten module is cached per `package` so repeated rank loads reuse one compiled binary.
+pub(crate) fn probed_builtins(
+    package: Option<&Package>,
+) -> registry::Result<Option<registry::Module>> {
+    type Cache = std::collections::HashMap<Option<Package>, Option<registry::Module>>;
+    static BUILTINS: OnceLock<Mutex<Cache>> = OnceLock::new();
+
+    let key = package.cloned();
+    if let Some(cached) = lock(BUILTINS.get_or_init(Mutex::default)).get(&key) {
+        return Ok(cached.clone());
+    }
+    let targets = builtin_module_functions(package);
+    let rewritten = if targets.is_empty() {
+        None
+    } else {
+        Some(probed_builtins_for(&targets)?)
+    };
+    lock(BUILTINS.get_or_init(Mutex::default)).insert(key, rewritten.clone());
+    Ok(rewritten)
+}
+
+/// Rewrites `uniserve-builtins` with probe entry/exit stamps around every function in `targets`.
+pub(crate) fn probed_builtins_for(targets: &[String]) -> registry::Result<registry::Module> {
+    let builtins = registry::builtins()?;
+    if targets.is_empty() {
+        return Ok(builtins.clone());
+    }
+    builtins.probed(targets)
 }
 
 #[cfg(test)]
@@ -337,6 +408,37 @@ mod tests {
         assert!(
             device(None).is_empty(),
             "built-in probes must not stamp device graphs"
+        );
+        assert!(probed_builtins(None).unwrap().is_none());
+    }
+
+    #[test]
+    fn builtin_model_functions_are_discoverable_and_probed_rewrites_builtins() {
+        let builtins = registry::builtins().expect("uniserve-builtins loads");
+        let names = builtins.functions().expect("builtins lists its functions");
+        assert!(
+            !names.is_empty(),
+            "uniserve-builtins should expose named model functions"
+        );
+
+        let known: BTreeSet<String> = functions(None)
+            .into_iter()
+            .map(|function| function.name().to_owned())
+            .collect();
+        let target = names[0].clone();
+        assert!(
+            known.contains(&target),
+            "probes::functions(None) must include built-in module function {target:?}"
+        );
+
+        let rewritten = probed_builtins_for(std::slice::from_ref(&target))
+            .expect("Module::probed must rewrite uniserve-builtins cleanly");
+        let rewritten_names = rewritten
+            .functions()
+            .expect("rewritten builtins lists its functions");
+        assert!(
+            rewritten_names.contains(&target),
+            "rewritten builtins retains probed function {target:?}"
         );
     }
 }

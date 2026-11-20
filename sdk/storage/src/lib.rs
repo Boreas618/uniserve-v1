@@ -43,7 +43,6 @@ pub mod queue;
 mod quota;
 mod records;
 pub mod runtime;
-pub mod serde_core;
 pub mod settings;
 mod transfer;
 

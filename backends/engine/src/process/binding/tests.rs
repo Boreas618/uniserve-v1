@@ -1,5 +1,7 @@
 use super::*;
-use crate::executor::messages::{FromPeer, MainProcessRequest, MainProcessResponse, ToPeer};
+use crate::executor::messages::{
+    FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+};
 use crate::executor::peers::{Liveness, accept, register};
 use crate::memory::pool::info::CacheSegment;
 use crate::process::generation;
@@ -11,12 +13,12 @@ use testkit::LONG;
 type Peer = ((Vec<GroupId>, Arc<Remote>), JoinHandle<Vec<DataOperation>>);
 
 /// The link to a peer engine process whose ranks are of the groups `held` and whose binding
-/// responds to each operation it is sent with the encoded value `response` gives; the peer's thread
+/// responds to each operation it is sent with the typed reply `response` gives; the peer's thread
 /// returns the operations in the order they arrived, once the link closes.
 fn peer(
     rank: u32,
     held: Vec<GroupId>,
-    response: impl Fn(&DataOperation) -> Vec<u8> + Send + 'static,
+    response: impl Fn(&DataOperation) -> OperatedReply + Send + 'static,
 ) -> Peer {
     let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
     let address = listener.endpoint().to_string();
@@ -79,11 +81,6 @@ fn table(held: u32) -> CacheTable {
         segments: (0..3).map(segment).collect(),
         held,
     }
-}
-
-/// `value` in the peer link's encoding, as a peer responds to it.
-fn json(value: &impl Serialize) -> Vec<u8> {
-    rmp_serde::to_vec(value).unwrap()
 }
 
 /// The room a grow creates segments in leaves the Transfer Server's context, which the server
@@ -175,7 +172,7 @@ fn a_warm_region_keeps_the_fewest_segments_any_rank_holds_beside_its_process() {
     const DECODE: GroupId = GroupId(1);
     let kept = |kept: Option<u32>| {
         move |operation: &DataOperation| match operation {
-            DataOperation::WarmSegments { .. } => json(&kept),
+            DataOperation::WarmSegments { .. } => OperatedReply::Count(kept),
             other => panic!("the peer was sent {other:?}"),
         }
     };
@@ -203,7 +200,7 @@ fn the_segments_that_fit_are_the_fewest_any_rank_a_peer_s_included_has_room_for(
     const DECODE: GroupId = GroupId(1);
     let fitting = |fits: Option<u32>| {
         move |operation: &DataOperation| match operation {
-            DataOperation::FittingSegments { .. } => json(&fits),
+            DataOperation::FittingSegments { .. } => OperatedReply::Count(fits),
             other => panic!("the peer was sent {other:?}"),
         }
     };
@@ -238,7 +235,7 @@ fn segments_created_on_ranks_whose_tables_disagree_are_refused() {
                 count: Some(count), ..
             } => {
                 let held = if behind && *count == 1 { 2 } else { *count };
-                json(&vec![Some(table(held))])
+                OperatedReply::Tables(vec![Some(table(held))])
             }
             other => panic!("the peer was sent {other:?}"),
         }
@@ -268,7 +265,7 @@ fn segments_created_on_ranks_whose_tables_disagree_are_refused() {
 fn a_sleep_releases_every_peer_s_segments() {
     // A peer's ranks suspend their graph pools and give every segment back.
     let sleeping = |operation: &DataOperation| match operation {
-        DataOperation::Sleep => json(&vec![Some(table(0))]),
+        DataOperation::Sleep => OperatedReply::Tables(vec![Some(table(0))]),
         other => panic!("the peer was sent {other:?}"),
     };
 
@@ -296,8 +293,8 @@ fn a_preparation_reports_what_peers_ranks_did_not_compare_once_the_shadow_pass_e
         move |operation: &DataOperation| match operation {
             DataOperation::Prepared {
                 generation: GENERATION,
-            } => json(&()),
-            DataOperation::Uncompared => json(&vec![entry.clone()]),
+            } => OperatedReply::Unit,
+            DataOperation::Uncompared => OperatedReply::Uncompared(vec![entry.clone()]),
             other => panic!("the peer was sent {other:?}"),
         }
     };

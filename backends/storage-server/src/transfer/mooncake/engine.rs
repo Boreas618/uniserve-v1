@@ -418,14 +418,7 @@ impl Batch {
         timeout: Duration,
         cancelled: Option<&AtomicBool>,
     ) -> Result<()> {
-        let deadline = Instant::now().max(expected) + timeout;
-        crate::timer::poll_until(expected, deadline, cancelled, || self.poll()).map_err(|err| {
-            match err {
-                crate::timer::PollError::Inner(error) => error,
-                crate::timer::PollError::TimedOut => Error::TransferTimeout { timeout },
-                crate::timer::PollError::Cancelled => Error::TransferCancelled,
-            }
-        })
+        crate::transfer::transport::wait_poll(expected, timeout, cancelled, || self.poll())
     }
 }
 

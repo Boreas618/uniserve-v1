@@ -34,6 +34,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::os::unix::fs::FileExt as _;
 
+#[cfg(feature = "ffmpeg")]
 use crate::ffi;
 use crate::{Error, Result};
 
@@ -306,58 +307,82 @@ pub fn read_audio(source: &[u8], transform: &AudioTransform, out: &mut [f32]) ->
         ))
     })?;
 
-    let decoded = ffi::decode_audio(source)?;
-    if decoded.rate != transform.native_rate {
-        return Err(Error::Invalid(format!(
-            "an audio track decodes at {} Hz, its transform states {} Hz",
-            decoded.rate, transform.native_rate
-        )));
-    }
-    let stop = transform.start.checked_add(transform.source_samples);
-    if stop.is_none_or(|stop| stop > decoded.samples) || !(1..=2).contains(&decoded.channels) {
-        return Err(Error::Invalid(
-            "an audio track holds fewer samples than its transform keeps".to_owned(),
-        ));
-    }
+    #[cfg(feature = "ffmpeg")]
+    {
+        let decoded = ffi::decode_audio(source)?;
+        if decoded.rate != transform.native_rate {
+            return Err(Error::Invalid(format!(
+                "an audio track decodes at {} Hz, its transform states {} Hz",
+                decoded.rate, transform.native_rate
+            )));
+        }
+        let stop = transform.start.checked_add(transform.source_samples);
+        if stop.is_none_or(|stop| stop > decoded.samples) || !(1..=2).contains(&decoded.channels) {
+            return Err(Error::Invalid(
+                "an audio track holds fewer samples than its transform keeps".to_owned(),
+            ));
+        }
 
-    // Keep the transform's native window per channel; a mono track feeds both
-    // stereo channels.
-    let mut planar = vec![0.0f32; window_samples];
-    for channel in 0..2 {
-        let source_channel = if decoded.channels == 1 { 0 } else { channel };
-        let from = source_channel * decoded.samples + transform.start;
-        let to = from + transform.source_samples;
-        planar[channel * transform.source_samples..][..transform.source_samples]
-            .copy_from_slice(&decoded.planar[from..to]);
-    }
+        // Keep the transform's native window per channel; a mono track feeds both
+        // stereo channels.
+        let mut planar = vec![0.0f32; window_samples];
+        for channel in 0..2 {
+            let source_channel = if decoded.channels == 1 { 0 } else { channel };
+            let from = source_channel * decoded.samples + transform.start;
+            let to = from + transform.source_samples;
+            planar[channel * transform.source_samples..][..transform.source_samples]
+                .copy_from_slice(&decoded.planar[from..to]);
+        }
 
-    let stereo = if transform.native_rate != transform.rate {
-        crate::resample::sinc_resample(
-            &planar,
-            2,
-            transform.source_samples,
-            transform.native_rate,
-            transform.rate,
-        )?
-    } else {
-        planar
-    };
-    if stereo.len() != out_samples {
-        return Err(Error::Invalid(format!(
-            "an audio track resampled to {} samples, its transform states {}",
-            stereo.len() / 2,
-            transform.samples
-        )));
+        let stereo = if transform.native_rate != transform.rate {
+            crate::resample::sinc_resample(
+                &planar,
+                2,
+                transform.source_samples,
+                transform.native_rate,
+                transform.rate,
+            )?
+        } else {
+            planar
+        };
+        if stereo.len() != out_samples {
+            return Err(Error::Invalid(format!(
+                "an audio track resampled to {} samples, its transform states {}",
+                stereo.len() / 2,
+                transform.samples
+            )));
+        }
+        for sample in 0..transform.samples {
+            out[sample * 2] = stereo[sample];
+            out[sample * 2 + 1] = stereo[transform.samples + sample];
+        }
+        Ok(())
     }
-    for sample in 0..transform.samples {
-        out[sample * 2] = stereo[sample];
-        out[sample * 2 + 1] = stereo[transform.samples + sample];
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        use proto::media::ArtifactMedia as _;
+        let _ = window_samples;
+        let mapped = crate::subprocess::shared_client().read_audio(source, *transform)?;
+        let raw = mapped.bytes();
+        let expected_bytes = out.len().checked_mul(size_of::<f32>()).ok_or_else(|| {
+            Error::Invalid("audio output byte count exceeds address space".to_owned())
+        })?;
+        if raw.len() != expected_bytes {
+            return Err(Error::Invalid(format!(
+                "audio subprocess returned {} bytes, expected {expected_bytes}",
+                raw.len()
+            )));
+        }
+        for (slot, chunk) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
+            *slot = f32::from_le_bytes(*chunk);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
-/// Decodes a reference video's kept frames through the linked FFmpeg
-/// libraries.
+/// Decodes a reference video's kept frames through the FFmpeg runtime (linked
+/// directly under `ffmpeg`, or via the supervised `uniserve-media` subprocess
+/// otherwise).
 ///
 /// The video's first stream that is not cover art is decoded, put upright by
 /// its display matrix, resampled to the clip's frame rate (FFmpeg's `fps`
@@ -383,21 +408,37 @@ pub fn read_video(source: &std::fs::File, clip: &VideoClip, out: &mut [u8]) -> R
             "a reference video's rows disagree with its clip".to_owned(),
         ));
     }
-    let decoded = ffi::decode_video(
-        source,
-        clip.frame_rate,
-        clip.start_frame,
-        clip.frames,
-        clip.resolution,
-        out,
-    )?;
-    if decoded != clip.frames {
-        return Err(Error::Invalid(format!(
-            "a reference video decoded to {decoded} frames, its clip states {}",
-            clip.frames
-        )));
+    #[cfg(feature = "ffmpeg")]
+    {
+        let decoded = ffi::decode_video(
+            source,
+            clip.frame_rate,
+            clip.start_frame,
+            clip.frames,
+            clip.resolution,
+            out,
+        )?;
+        if decoded != clip.frames {
+            return Err(Error::Invalid(format!(
+                "a reference video decoded to {decoded} frames, its clip states {}",
+                clip.frames
+            )));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        use proto::media::ArtifactMedia as _;
+        let mapped = crate::subprocess::shared_client().read_video_file(source, *clip)?;
+        if mapped.bytes().len() != expected {
+            return Err(Error::Invalid(format!(
+                "reference video subprocess returned {} bytes, expected {expected}",
+                mapped.bytes().len()
+            )));
+        }
+        out.copy_from_slice(mapped.bytes());
+        Ok(())
+    }
 }
 
 /// The rows one condition takes of each product, as its transforms state.

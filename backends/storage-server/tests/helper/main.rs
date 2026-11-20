@@ -188,7 +188,7 @@ fn writer(
 
 fn engine(socket: &std::path::Path, epoch: u64, open: &str) -> anyhow::Result<()> {
     let open: Open =
-        ::storage::protocol::decode::<::storage::serde_core::OpenOwned>(&unhex(open)?)?.0;
+        ::storage::protocol::decode::<::storage::runtime::Open>(&unhex(open)?)?;
     let mut engine = Client::connect(
         socket,
         Role::Head {

@@ -1,4 +1,4 @@
-//! Building a deployment's root crate into its module (`specs/design.md` §3.1).
+//! Building a deployment's root crate into its module.
 //!
 //! The base builds the package itself: cargo builds the root crate's binary for
 //! `wasm32-unknown-unknown` into a target directory the base keeps, which holds every crate's

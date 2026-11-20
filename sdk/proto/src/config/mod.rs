@@ -26,13 +26,13 @@ pub use device::{
 pub use engine::{
     BuildPart, DEFAULT_MAX_BATCH, DEFAULT_MAX_NUM_BATCHED_TOKENS, DEFAULT_MAX_RUNNING_REQUESTS,
     DEFAULT_PREFETCH_MIN_TOKENS, DEFAULT_SCHEDULE_FUEL, DEFAULT_STARVATION_TIMEOUT, EngineArgs,
-    EngineConfig, Layout, ModelConfig, ParallelConfig, SchedulerConfig, Sockets, Tuning, World,
+    EngineConfig, Layout, ModelConfig, ParallelConfig, SchedulerConfig, SchedulerOptions, Sockets,
+    Tuning, World, fraction_effect, worker_groups_effect,
 };
 pub use media::{
     ChatConfig, ChatTemplateContentFormat, ChatTemplateSource, ConditionMedia,
     DEFAULT_FIRST_TEXT_CAPACITY, DEFAULT_LATENT_PAGE_BYTES, DEFAULT_TEXT_CAPACITY_STEP,
-    ImageFetchConfig, ImageMedia, MediaConfig, MediaDefaults, MediaSources, ReasoningParser,
-    VIDEO_JOB_MAX_BYTES, VIDEO_JOB_RETENTION, VideoConfig, VideoJobConfig,
+    MediaConfig, MediaDefaults, MediaSources, ReasoningParser, VideoConfig,
 };
 pub use serving::{
     DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_HOST_RATIO, DEFAULT_LEASE,
@@ -46,5 +46,5 @@ pub use serving::{
 /// The precision policy a deployment states (`quantization`), which a model package reads too.
 pub use uniserve::options::{PrecisionMode, Quantization, WeightFormat};
 pub use worker_group::{
-    DEFAULT_BLOCK, HostBlock, WorkerGroupConfig, WorkerGroupId, WorkerGroupRole, WorkerRank,
+    DEFAULT_BLOCK, WorkerGroupConfig, WorkerGroupId, WorkerGroupRole, WorkerRank,
 };

@@ -1,5 +1,5 @@
 //! Anonymous shared-memory buffers (`memfd_create`) carrying raw socket bytes between
-//! the daemon's connection backend and protocol handler packages (`specs/core.md` §3.6).
+//! the daemon's connection backend and protocol handler packages.
 //!
 //! Each accepted connection owns an anonymous shared-memory receive buffer (`rx`) and
 //! transmit buffer (`tx`). Because the backing storage is a kernel memfd, its file

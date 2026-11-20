@@ -2,7 +2,7 @@
 
 use tensor::Tensor;
 
-/// One appended context of keys and values (`specs/design.md` §6.2) as the rank's cache lends it
+/// One appended context of keys and values as the rank's cache lends it
 /// to a forward: every layer's planes over the context's blocks, the block tables of the rows
 /// that read them and the attention kernel's workspace.
 ///

@@ -1,5 +1,5 @@
 //! The leader's served deployment: its engine processes, replica routing, epochs, and
-//! supervision (`specs/core.md` C6).
+//! supervision.
 //!
 //! Protocol handling, tokenization, chat rendering, and media processing live outside the
 //! daemon in engine-hosted wasm packages (`packages/*`). [`Leader`] owns only engine process
@@ -134,6 +134,16 @@ impl Leader {
     /// Current configuration snapshot of the serving deployment.
     pub(crate) fn serving_config(&self) -> Config {
         self.replicas()[0].config()
+    }
+
+    /// Lightweight snapshot of the serving deployment's [`crate::config::ServerConfig`].
+    pub(crate) fn server_config(&self) -> crate::config::ServerConfig {
+        self.replicas()[0].server_config()
+    }
+
+    /// Snapshot of the serving deployment's video generation configuration.
+    pub(crate) fn video_config(&self) -> proto::config::VideoConfig {
+        self.replicas()[0].video_config()
     }
 
     /// The engine control bound to the deployment's first replica, if any.
@@ -637,7 +647,7 @@ impl Leader {
     }
 
     /// Submits one engine request using default least-loaded routing.
-    #[cfg_attr(not(test), expect(dead_code, reason = "test convenience wrapper over submit_routed"))]
+    #[cfg(test)]
     pub(crate) async fn submit(
         &self,
         request: Request,

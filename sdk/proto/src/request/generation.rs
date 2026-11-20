@@ -387,8 +387,8 @@ pub enum GenerationResourceError {
 }
 
 /// The private pages of a continuation's previous life, by the epoch and the engine's identity
-/// of the request there, and the position its contexts reached: what the request's record states
-/// (`specs/design.md` §2.2, §6.4). The engine that continues the request maps the blocks it
+/// of the request there, and the position its contexts reached: what the request's record states.
+/// The engine that continues the request maps the blocks it
 /// finds by key and computes again only the positions below `num_computed_tokens` it finds none
 /// for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

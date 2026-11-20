@@ -1,45 +1,44 @@
 //! NIXL's C API library, loaded once per process and never unloaded.
 //!
-//! The library is opened by its file name, `libnixl_capi.so`, from the loader's default search
-//! path, where the NIXL package installs it with the rest of NIXL and its UCX backend plugin; no
-//! path is configured, and no environment variable points the loader elsewhere. It is opened
-//! with `RTLD_NOW | RTLD_LOCAL`, and every entry point these bindings call is resolved from it at
-//! once ([`super::capi::Api`]): a missing library, or one that lacks an entry point, is an
-//! [`Error::NixlLibrary`] of the first call that needs NIXL, never an abort. A process that
-//! creates no agent never loads NIXL, and building the Storage Server needs no NIXL installation.
-//!
-//! The entry points are declared as the `wrapper.h` of the NIXL release these bindings bind
-//! ([`super::RELEASE`]) declares them.
+//! Loaded through [`crate::dlopen::open_validated`] with explicit SONAME, ABI layout, symbol, and
+//! ELF `DT_SONAME` validation. A missing or incompatible library surfaces as
+//! [`Error::NixlLibrary`] on first use, never an abort.
 
 use std::sync::OnceLock;
 
-use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
+use crate::dlopen::{LibrarySpec, ValidatedLibrary, open_validated};
 
-use super::capi::Api;
+use super::capi::{ABI_CHECKS, Api, REQUIRED_SYMBOLS};
 use super::{Error, Result};
 
-/// The library's file name, as the NIXL package installs it on the loader's default search
-/// path.
+/// The library's SONAME, as the NIXL package installs it on the loader's default search path.
 pub(crate) const LIBRARY: &str = "libnixl_capi.so";
 
-/// The loaded library and its entry points, or why it cannot be used, for the process's life.
-static LOADED: OnceLock<std::result::Result<(Library, Api), String>> = OnceLock::new();
+/// Validation contract for `libnixl_capi.so`.
+const SPEC: LibrarySpec = LibrarySpec {
+    soname: LIBRARY,
+    release: super::RELEASE,
+    required_symbols: REQUIRED_SYMBOLS,
+    abi_checks: ABI_CHECKS,
+};
 
-/// The entry points, loading the library on first use.
+/// The validated library and its entry points, or why it cannot be used, for the process's life.
+static LOADED: OnceLock<std::result::Result<(ValidatedLibrary, Api), String>> = OnceLock::new();
+
+/// The entry points, loading and validating the library on first use.
 ///
 /// # Errors
 ///
-/// Fails when the library is not on the loader's default search path or lacks an entry point
-/// these bindings call (the error names it); the first failure stands for the process.
+/// Fails when the library is not on the loader's default search path, fails SONAME/ABI validation,
+/// or lacks an entry point these bindings call; the first failure stands for the process.
 pub(crate) fn api() -> Result<&'static Api> {
     let loaded = LOADED.get_or_init(|| {
         // SAFETY: opening a library runs its initializers; NIXL's register its plugin manager
         // and logging and have no other effect on this process.
-        let library = unsafe { Library::open(Some(LIBRARY), RTLD_NOW | RTLD_LOCAL) }
-            .map_err(|error| format!("it is not installed where the loader finds it: {error}"))?;
-        let api = Api::resolve(&library)
+        let validated = unsafe { open_validated(&SPEC) }?;
+        let api = Api::resolve(validated.library())
             .map_err(|missing| format!("it lacks the entry point {missing}"))?;
-        Ok((library, api))
+        Ok((validated, api))
     });
     match loaded {
         Ok((_, api)) => Ok(api),

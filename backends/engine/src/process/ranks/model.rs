@@ -392,7 +392,7 @@ impl ModelRunner {
         };
 
         // The model the deployment's module or a built-in package registers for the
-        // checkpoint's architecture (`specs/design.md` §3.4), opened at the rank's place in the
+        // checkpoint's architecture, opened at the rank's place in the
         // mesh. A model package serves the checkpoint as its export declares it stored, and no
         // other precision policy.
         let architecture = crate::package::architecture(opened.root())?;

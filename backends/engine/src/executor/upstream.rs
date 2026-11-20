@@ -11,16 +11,112 @@ use service::{Connection, lock};
 use storage::runtime::{Completion, GroupId, Request};
 
 use super::messages::{
-    self, DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, ToPeer,
+    self, DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
 };
 use super::peers::Liveness;
 use super::route::Route;
 use crate::worker::completion::{Status, Submission};
 use crate::worker::{Error, Result};
 
-/// What a peer runs a data plane's operation with: the operation's value in the link's encoding,
-/// or its failure in words. It runs on the peer's operations thread, one operation at a time.
+/// What a peer runs a data plane's operation with: the operation's MessagePack-encoded value,
+/// or its failure in words. It runs on the peer's operations thread, one operation at a time, and
+/// [`Upstream`] materializes it into a typed [`OperatedReply`] before framing [`FromPeer`].
 pub type Operate = Box<dyn FnMut(DataOperation) -> std::result::Result<Vec<u8>, String> + Send>;
+
+/// Expected [`OperatedReply`] variant for a [`DataOperation`], recorded before dispatching the
+/// operation so the handler's bytes decode directly into the typed wire enum.
+#[derive(Clone, Copy)]
+enum ReplyKind {
+    Unit,
+    Bool,
+    Devices,
+    Tables,
+    Count,
+    DeviceRooms,
+    WarmRooms,
+    UpdateRooms,
+    LoweredLimits,
+    WeightsUpdated,
+    ServingOrder,
+    Uncompared,
+    Rank,
+}
+
+impl ReplyKind {
+    const fn of(operation: &DataOperation) -> Self {
+        match operation {
+            DataOperation::ReleaseSegments { .. } => Self::Devices,
+            DataOperation::CreateSegments { .. }
+            | DataOperation::SegmentTables { .. }
+            | DataOperation::Sleep => Self::Tables,
+            DataOperation::FittingSegments { .. } | DataOperation::WarmSegments { .. } => {
+                Self::Count
+            }
+            DataOperation::DeviceRooms { .. } => Self::DeviceRooms,
+            DataOperation::WarmRooms { .. } => Self::WarmRooms,
+            DataOperation::UpdateRoom { .. } => Self::UpdateRooms,
+            DataOperation::LoweredLimits { .. } => Self::LoweredLimits,
+            DataOperation::SetFractions { .. }
+            | DataOperation::SuspendGraphs
+            | DataOperation::RestoreGraphs
+            | DataOperation::ReserveServing
+            | DataOperation::LoadModules { .. }
+            | DataOperation::Reclaim
+            | DataOperation::Prepared { .. } => Self::Unit,
+            DataOperation::AwaitModules { .. } => Self::Bool,
+            DataOperation::CommitExperts { .. } => Self::WeightsUpdated,
+            DataOperation::ServingOrder => Self::ServingOrder,
+            DataOperation::Uncompared => Self::Uncompared,
+            DataOperation::Rank(_) => Self::Rank,
+        }
+    }
+
+    fn decode(self, bytes: &[u8]) -> std::result::Result<OperatedReply, String> {
+        let decode_err = |error: std::io::Error| format!("decoding operation reply: {error}");
+        match self {
+            Self::Unit => {
+                let (): () = service::msgpack::decode(bytes).map_err(decode_err)?;
+                Ok(OperatedReply::Unit)
+            }
+            Self::Bool => service::msgpack::decode(bytes)
+                .map(OperatedReply::Bool)
+                .map_err(decode_err),
+            Self::Devices => service::msgpack::decode(bytes)
+                .map(OperatedReply::Devices)
+                .map_err(decode_err),
+            Self::Tables => service::msgpack::decode(bytes)
+                .map(OperatedReply::Tables)
+                .map_err(decode_err),
+            Self::Count => service::msgpack::decode(bytes)
+                .map(OperatedReply::Count)
+                .map_err(decode_err),
+            Self::DeviceRooms => service::msgpack::decode(bytes)
+                .map(OperatedReply::DeviceRooms)
+                .map_err(decode_err),
+            Self::WarmRooms => service::msgpack::decode(bytes)
+                .map(OperatedReply::WarmRooms)
+                .map_err(decode_err),
+            Self::UpdateRooms => service::msgpack::decode(bytes)
+                .map(OperatedReply::UpdateRooms)
+                .map_err(decode_err),
+            Self::LoweredLimits => service::msgpack::decode(bytes)
+                .map(OperatedReply::LoweredLimits)
+                .map_err(decode_err),
+            Self::WeightsUpdated => service::msgpack::decode(bytes)
+                .map(OperatedReply::WeightsUpdated)
+                .map_err(decode_err),
+            Self::ServingOrder => service::msgpack::decode(bytes)
+                .map(OperatedReply::ServingOrder)
+                .map_err(decode_err),
+            Self::Uncompared => service::msgpack::decode(bytes)
+                .map(OperatedReply::Uncompared)
+                .map_err(decode_err),
+            Self::Rank => service::msgpack::decode(bytes)
+                .map(OperatedReply::Rank)
+                .map_err(decode_err),
+        }
+    }
+}
 
 /// One job of this process's ranks the responder waits for, in the order it was passed: the
 /// number of the frame that carried it, the group whose ended sequence its response states (none
@@ -92,10 +188,12 @@ impl Upstream {
                 .name("peer-operations".into())
                 .spawn(move || {
                     for (id, operation) in operating {
-                        let response = match operate(operation) {
-                            Ok(reply) => MainProcessResponse::Operated { reply },
-                            Err(reason) => MainProcessResponse::failed(reason, &[], 0),
-                        };
+                        let kind = ReplyKind::of(&operation);
+                        let response =
+                            match operate(operation).and_then(|bytes| kind.decode(&bytes)) {
+                                Ok(reply) => MainProcessResponse::Operated { reply },
+                                Err(reason) => MainProcessResponse::failed(reason, &[], 0),
+                            };
                         if responses.send(FromPeer { id, response }).is_err() {
                             return;
                         }
@@ -407,7 +505,7 @@ mod tests {
     use crate::worker::completion::Waker;
     use service::Listener;
     use storage::protocol::{Location, Segment, UnitRun};
-    use storage::runtime::{Open, Opened, Region, RequestId, Medium, VERSIONS};
+    use storage::runtime::{Medium, Open, Opened, Region, RequestId, VERSIONS};
 
     use testkit::LONG;
 
@@ -887,7 +985,10 @@ mod tests {
             let operate: Operate = Box::new(move |operation| {
                 lock(&log).push(operation.clone());
                 match operation {
-                    DataOperation::Prepared { generation } => Ok(generation.to_le_bytes().to_vec()),
+                    DataOperation::WarmSegments { region, .. } => {
+                        service::msgpack::encode(&Some(u32::from(region)))
+                            .map_err(|error| error.to_string())
+                    }
                     _ => Err("this peer refuses the operation".to_owned()),
                 }
             });
@@ -907,10 +1008,19 @@ mod tests {
         });
 
         let sent = [
-            DataOperation::Prepared { generation: 3 },
+            DataOperation::WarmSegments {
+                groups: Vec::new(),
+                region: 3,
+            },
             DataOperation::Sleep,
-            DataOperation::Prepared { generation: 1 },
-            DataOperation::Prepared { generation: 2 },
+            DataOperation::WarmSegments {
+                groups: Vec::new(),
+                region: 1,
+            },
+            DataOperation::WarmSegments {
+                groups: Vec::new(),
+                region: 2,
+            },
         ];
         let responses: Vec<PendingResponse> = sent
             .iter()
@@ -922,11 +1032,11 @@ mod tests {
             .collect();
 
         // Each reply comes back under its own request, a refusal as the operation's error.
-        let replies: Vec<std::result::Result<Vec<u8>, String>> = responses
+        let replies: Vec<std::result::Result<OperatedReply, String>> = responses
             .iter()
             .map(|response| operated(1, response).map_err(|error| error.to_string()))
             .collect();
-        assert_eq!(replies[0], Ok(3_u64.to_le_bytes().to_vec()));
+        assert_eq!(replies[0], Ok(OperatedReply::Count(Some(3))));
         assert!(
             replies[1]
                 .as_ref()
@@ -934,8 +1044,8 @@ mod tests {
             "{:?}",
             replies[1]
         );
-        assert_eq!(replies[2], Ok(1_u64.to_le_bytes().to_vec()));
-        assert_eq!(replies[3], Ok(2_u64.to_le_bytes().to_vec()));
+        assert_eq!(replies[2], Ok(OperatedReply::Count(Some(1))));
+        assert_eq!(replies[3], Ok(OperatedReply::Count(Some(2))));
         assert_eq!(*lock(&operated_log), sent);
 
         remote.close();

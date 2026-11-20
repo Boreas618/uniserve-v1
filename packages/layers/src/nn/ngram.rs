@@ -1,0 +1,482 @@
+//! Shared n-gram token history, chunked table loading, E4M3 decoding, and PLE n-gram layers.
+//!
+//! Used by both Engram (`deepseek-v41`) and PLE (`qwen4-exp`) n-gram memory architectures:
+//! - [`token_history`] fetches each request's preceding token ids from the base's [`TokenHistory`]
+//!   operator;
+//! - [`chunked_rows`] loads row slices from huge tables stored across `<name>.<k>` row chunks;
+//! - [`e4m3_to_f32`] / [`e4m3_lut`] decode E4M3 table bytes into exact BF16/FP32 values;
+//! - [`NgramEmbedding`] and [`PleLayer`] implement hash-based E4M3 n-gram lookup, per-stream
+//!   signed-sqrt agreement gating, and dilated causal convolution over `layers` operators.
+
+use std::ops::Range;
+
+use uniserve::checkpoint::{Selection, Weights};
+use uniserve::compute::collective;
+use uniserve::context::Context;
+use uniserve::kernel::call;
+use uniserve::mesh::{Axis, Parallel, Split};
+use uniserve::tensor::{DType, Tensor};
+use uniserve::{Error, Result};
+
+use super::hyper::centred_rms_norm;
+use super::layers::Linear;
+use crate::ops::{
+    CausalConv1d, CausalConv1dArgs, TensorExt, TokenHistory, TokenHistoryArgs, binary, concat,
+    unary,
+};
+
+/// One run of rows of a stored tensor, as a [`Selection`] of one axis lists it.
+type RowRun<'a> = [(usize, &'a [Range<usize>]); 1];
+
+/// Fetches `[requests, width]` U32 preceding token ids for every active request in the step,
+/// filling positions before the start of a sequence with `fill`.
+pub fn token_history(width: usize, fill: usize) -> Result<Tensor> {
+    let mut history = Tensor::unbound();
+    call::<TokenHistory>(TokenHistoryArgs {
+        width,
+        fill,
+        out: &mut history,
+    })?;
+    Ok(history)
+}
+
+/// Loads rows `held` of a `[rows, width]` table stored either whole at `weights` (when
+/// `rows <= chunk_rows`) or as row chunks `<name>.<k>` of `chunk_rows` rows.
+pub fn chunked_rows(
+    weights: &Weights<'_>,
+    rows: usize,
+    width: usize,
+    held: &Range<usize>,
+    chunk_rows: usize,
+) -> Result<Tensor> {
+    if rows <= chunk_rows {
+        return weights.select(&[held.len(), width], &[(0, std::slice::from_ref(held))]);
+    }
+
+    let runs: Vec<(usize, Range<usize>)> = (held.start / chunk_rows..held.end.div_ceil(chunk_rows))
+        .map(|chunk| {
+            let start = chunk * chunk_rows;
+            let run = held.start.max(start) - start..held.end.min(start + chunk_rows) - start;
+            (chunk, run)
+        })
+        .collect();
+    let selections: Vec<RowRun<'_>> = runs
+        .iter()
+        .map(|(_, run)| [(0, std::slice::from_ref(run))])
+        .collect();
+    let parts: Vec<(Weights<'_>, Selection<'_>)> = runs
+        .iter()
+        .zip(&selections)
+        .map(|((chunk, _), selection)| (weights.at(chunk), selection.as_slice()))
+        .collect();
+
+    Weights::concat(&[held.len(), width], &parts)
+}
+
+/// The value of an E4M3 byte (one sign bit, four exponent bits of bias 7, three mantissa bits;
+/// `S.1111.111` is NaN).
+pub fn e4m3_to_f32(byte: u8) -> f32 {
+    let sign = if byte & 0x80 != 0 { -1.0 } else { 1.0 };
+    let (exponent, mantissa) = (i32::from((byte >> 3) & 0x0f), f32::from(byte & 0x07));
+
+    match exponent {
+        0 => sign * mantissa / 8.0 * 2f32.powi(-6),
+        15 if mantissa == 7.0 => f32::NAN,
+        _ => sign * (1.0 + mantissa / 8.0) * 2f32.powi(exponent - 7),
+    }
+}
+
+/// A `[256]` lookup table of every E4M3 byte's exact value in `like`'s element type (`F32` or
+/// `Bf16`) on `like`'s device.
+pub fn e4m3_lut(like: &Tensor) -> Result<Tensor> {
+    let values: Vec<f32> = (0..=u8::MAX).map(e4m3_to_f32).collect();
+    match like.dtype() {
+        DType::F32 => like.constant(&values, &[256]),
+        DType::Bf16 => {
+            let bytes: Vec<u8> = values
+                .iter()
+                .flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes())
+                .collect();
+            Tensor::from_bytes(&bytes, &[256], DType::Bf16)?.to_device(like)
+        }
+        other => Err(Error::new(format!(
+            "an n-gram table's scale of {other:?}, BF16 or FP32 expected"
+        ))),
+    }
+}
+
+/// Exact integer scalar `[1]` in `like`'s integer dtype on its device.
+fn scalar_int(value: i64, like: &Tensor) -> Result<Tensor> {
+    match like.dtype() {
+        DType::I64 => like.constant(&[value], &[1]),
+        DType::U32 => like.constant(&[value as u32], &[1]),
+        _ => like.constant(&[value as i32], &[1]),
+    }
+}
+
+/// Configuration of a hash-based sharded E4M3 [`NgramEmbedding`] table.
+#[derive(Clone, Copy, Debug)]
+pub struct NgramConfig {
+    /// Longest n-gram hashed (tokens `t - ngram_size + 1 ..= t`).
+    pub ngram_size: usize,
+    /// Number of hash heads per n-gram order `2..=ngram_size`.
+    pub heads_per_ngram: usize,
+    /// Concatenated embedding width across all heads (`(ngram_size - 1) * heads_per_ngram * head_dim`).
+    pub embed_dim: usize,
+    /// Number of checkpoint shards storing `ngram_embedding.shard_<i>.weight`.
+    pub split_parts: usize,
+    /// End-of-text token id that terminates n-gram context spans.
+    pub eos_token_id: u32,
+}
+
+impl NgramConfig {
+    /// Total hash heads and feature width per head `(heads, head_dim)`.
+    pub const fn heads(&self) -> (usize, usize) {
+        let heads = (self.ngram_size - 1) * self.heads_per_ngram;
+        (heads, self.embed_dim / heads)
+    }
+}
+
+/// Configuration of a [`PleLayer`] gating an [`NgramEmbedding`] into hyper-connected streams.
+#[derive(Clone, Copy, Debug)]
+pub struct PleConfig {
+    pub ngram: NgramConfig,
+    pub hidden_size: usize,
+    pub streams: usize,
+    pub conv_kernel_size: usize,
+    pub rms_norm_eps: f32,
+}
+
+/// Hash-based E4M3 n-gram embedding table sharded across tensor-parallel ranks.
+///
+/// ```text
+/// p_k' = eos when p_j' = eos for some j < k, else p_k     an n-gram stops at an end of text
+/// mix_1 = t0 · m0;   mix_k = mix_{k-1} xor (p_{k-1}' · m_{k-1})        64-bit, wrapping
+/// id_h = (mix_k mod P_h) + O_h     for the heads h of n-gram length k, 2 ≤ k ≤ n
+/// e    = [table[id_0] | table[id_1] | …] · weight_scale
+/// ```
+pub struct NgramEmbedding {
+    /// `[ngram_size]` I64: the odd multipliers, the token's own first.
+    layer_multipliers: Tensor,
+    /// `[heads]` I64: each head's partition size, a prime.
+    ngram_heads_vocab_sizes: Tensor,
+    /// `[heads]` I64: the first table row of each head's partition.
+    ngram_heads_offsets: Tensor,
+    /// `[rows, head_dim]` E4M3: this rank's rows of the table, whole shards of the checkpoint
+    /// read as one tensor.
+    ngram_embedding: Tensor,
+    /// The first table row this rank holds.
+    first: i64,
+    /// Whether the table is split over a tensor group, whose ranks sum their rows.
+    sharded: bool,
+    /// `[1]` in the activations' type: the table's one scale.
+    weight_scale: Tensor,
+    /// `[256]` in the scale's type: the value of each E4M3 byte.
+    values: Tensor,
+    /// The end-of-text token, which stops an n-gram.
+    eos: i64,
+    /// Heads of one n-gram length, and elements of one head's row.
+    heads_per_ngram: usize,
+    head_dim: usize,
+}
+
+impl NgramEmbedding {
+    /// Loads the n-gram embedding at `weights` for `split`'s rank of the tensor group.
+    pub fn new(config: &NgramConfig, weights: Weights<'_>, split: Split) -> Result<Self> {
+        let (heads, head_dim) = config.heads();
+        let table = weights.at("ngram_embedding");
+        let (parts, ranks) = (config.split_parts, split.parts as usize);
+        if !parts.is_multiple_of(ranks) {
+            return Err(Error::new(format!(
+                "a tensor split of {ranks} does not hold whole shards of {parts}"
+            )));
+        }
+
+        // The rank's shards in order, fused into its rows of the table.
+        let held = parts / ranks;
+        let first_part = split.index as usize * held;
+        let shards: Vec<_> = (first_part..first_part + held)
+            .map(|part| {
+                table
+                    .at(format!("shard_{part}"))
+                    .at("weight")
+                    .with_dtype(DType::Fp8)
+            })
+            .collect();
+        let parts: Vec<_> = shards
+            .iter()
+            .map(|shard| (shard.clone(), &[][..]))
+            .collect();
+        let ngram_shape = match weights.format().as_str() {
+            "dummy" => vec![held * 64, head_dim],
+            _ => Vec::new(),
+        };
+        let ngram_embedding = Weights::concat(&ngram_shape, &parts)?;
+        let shard_rows = ngram_embedding.len() / held;
+
+        let weight_scale = table.at("weight_scale").tensor(&[1], Parallel::None)?;
+        let values = e4m3_lut(&weight_scale)?;
+
+        Ok(Self {
+            layer_multipliers: weights
+                .at("layer_multipliers")
+                .with_dtype(DType::I64)
+                .tensor(&[config.ngram_size], Parallel::None)?,
+            ngram_heads_vocab_sizes: weights
+                .at("ngram_heads_vocab_sizes")
+                .with_dtype(DType::I64)
+                .tensor(&[heads], Parallel::None)?,
+            ngram_heads_offsets: weights
+                .at("ngram_heads_offsets")
+                .with_dtype(DType::I64)
+                .tensor(&[heads], Parallel::None)?,
+            ngram_embedding,
+            first: (first_part * shard_rows) as i64,
+            sharded: ranks > 1,
+            weight_scale,
+            values,
+            eos: i64::from(config.eos_token_id),
+            heads_per_ngram: config.heads_per_ngram,
+            head_dim,
+        })
+    }
+
+    /// Table row indices `[tokens, heads]` I64 for `context` (`[tokens, ngram_size]` U32).
+    pub fn ids(&self, context: &Tensor) -> Result<Tensor> {
+        use binary::{ADD, EQ, LT, MUL, REMAINDER, XOR};
+
+        let (tokens, order) = (context.len(), context.width());
+        let wide = context.to_dtype(DType::I64)?;
+        let token = |column: usize| wide.narrow(1, column, 1);
+        let multiplier = |position: usize| self.layer_multipliers.narrow(0, position, 1);
+        let eos = scalar_int(self.eos, &wide)?;
+
+        let per = [tokens, self.heads_per_ngram];
+        let mut mixed = token(order - 1)?.binary(&multiplier(0)?, MUL)?;
+        let mut ended: Option<Tensor> = None;
+        let mut hashes = Vec::with_capacity(order - 1);
+        for shift in 1..order {
+            let mut candidate = token(order - 1 - shift)?;
+            if let Some(ended) = &ended {
+                candidate = ended.where_cond(&eos.broadcast_as(&[tokens, 1])?, &candidate)?;
+            }
+            ended = Some(candidate.binary(&eos, EQ)?);
+
+            mixed = mixed.binary(&candidate.binary(&multiplier(shift)?, MUL)?, XOR)?;
+            hashes.push(mixed.broadcast_as(&per)?);
+        }
+        let hashes = concat(&hashes.iter().collect::<Vec<_>>(), 1)?;
+
+        // Non-negative remainder matching `torch.remainder`.
+        let heads = self.ngram_heads_vocab_sizes.len();
+        let sizes = self.ngram_heads_vocab_sizes.reshape(&[1, heads])?;
+        let remainders = hashes.binary(&sizes, REMAINDER)?;
+        let remainders = remainders
+            .scalar(LT, 0.0)?
+            .where_cond(&remainders.binary(&sizes, ADD)?, &remainders)?;
+
+        remainders.binary(&self.ngram_heads_offsets.reshape(&[1, heads])?, ADD)
+    }
+
+    /// Decoded and scaled n-gram embedding `[tokens, heads · head_dim]`, summed over the tensor
+    /// group when sharded.
+    pub fn forward(&self, context: &Tensor) -> Result<Tensor> {
+        use binary::{GE, LT, MAXIMUM, MINIMUM, MUL, SUB};
+
+        let ids = self.ids(context)?;
+        let (tokens, heads) = (ids.len(), ids.width());
+        let rows = self.ngram_embedding.len() as i64;
+        let dtype = self.weight_scale.dtype();
+
+        let local = ids
+            .reshape(&[tokens * heads])?
+            .binary(&scalar_int(self.first, &ids)?, SUB)?;
+        let owned = local
+            .scalar(GE, 0.0)?
+            .binary(&local.binary(&scalar_int(rows, &local)?, LT)?, MUL)?;
+        let index = local
+            .scalar(MAXIMUM, 0.0)?
+            .binary(&scalar_int(rows - 1, &local)?, MINIMUM)?
+            .to_dtype(DType::U32)?;
+
+        let bytes = self
+            .ngram_embedding
+            .take(&index, 0)?
+            .view_as(DType::U8)?
+            .to_dtype(DType::U32)?;
+        let values = self
+            .values
+            .take(&bytes.reshape(&[tokens * heads * self.head_dim])?, 0)?
+            .reshape(&[tokens * heads, self.head_dim])?;
+
+        let scaled = values
+            .to_dtype(DType::F32)?
+            .binary(&self.weight_scale.to_dtype(DType::F32)?, MUL)?
+            .to_dtype(dtype)?;
+        if !self.sharded {
+            return scaled.reshape(&[tokens, heads * self.head_dim]);
+        }
+
+        let shape = [tokens * heads, self.head_dim];
+        let mut held = owned
+            .reshape(&[tokens * heads, 1])?
+            .broadcast_as(&shape)?
+            .where_cond(&scaled, &scaled.zeros_on(&shape, dtype)?)?
+            .reshape(&[tokens, heads * self.head_dim])?
+            .contiguous()?;
+        collective::all_reduce(Axis::Tensor, &mut held)?;
+        Ok(held)
+    }
+}
+
+/// Per-layer n-gram embedding gate and dilated causal convolution injected into residual streams.
+pub struct PleLayer {
+    ple_embedding: NgramEmbedding,
+    /// `[key_proj; value_proj]`: `[C · H + H, embed_dim]`, one product for both.
+    key_proj: Linear,
+    /// `[C · H]` each: the zero-centred gains of the three per-stream norms.
+    norm_key: Tensor,
+    norm_query: Tensor,
+    norm_conv: Tensor,
+    /// `[C · H, taps]`: each channel's taps of the dilated convolution, oldest input first.
+    conv1d: Tensor,
+    /// `[1]` FP32: `√H`, which the agreement of a key and a stream is divided by.
+    root_hidden: Tensor,
+    hidden: usize,
+    streams: usize,
+    eps: f32,
+    /// Inputs between consecutive taps: the n-gram size.
+    dilation: usize,
+}
+
+impl PleLayer {
+    /// Loads a PLE layer at `weights` for `split`'s rank of the tensor group.
+    pub fn new(config: &PleConfig, weights: Weights<'_>, split: Split) -> Result<Self> {
+        let (hidden, streams) = (config.hidden_size, config.streams);
+        let width = hidden * streams;
+        let gain = |module: &str| {
+            weights
+                .at(module)
+                .at("weight")
+                .tensor(&[width], Parallel::None)
+        };
+        let key_proj = Weights::concat(
+            &[width + hidden, config.ngram.embed_dim],
+            &[
+                (weights.at("key_proj").at("weight"), &[]),
+                (weights.at("value_proj").at("weight"), &[]),
+            ],
+        )?;
+        let conv1d = weights
+            .at("conv1d")
+            .at("weight")
+            .tensor(&[width, 1, config.conv_kernel_size], Parallel::None)?
+            .reshape(&[width, config.conv_kernel_size])?;
+
+        Ok(Self {
+            ple_embedding: NgramEmbedding::new(&config.ngram, weights.at("ple_embedding"), split)?,
+            key_proj: Linear::from_weight(key_proj, Parallel::None),
+            norm_key: gain("norm_key")?,
+            norm_query: gain("norm_query")?,
+            norm_conv: gain("norm_conv")?,
+            root_hidden: conv1d.constant(&[(hidden as f32).sqrt()], &[1])?,
+            conv1d,
+            hidden,
+            streams,
+            eps: config.rms_norm_eps,
+            dilation: config.ngram.ngram_size,
+        })
+    }
+
+    /// Computes the gated n-gram + dilated causal convolution residual delta `[tokens, C · H]`
+    /// and advances `windows` at `layer` in place.
+    pub fn forward(
+        &self,
+        streams: &Tensor,
+        context: &Tensor,
+        windows: &mut Context,
+        layer: usize,
+    ) -> Result<Tensor> {
+        use binary::{ADD, DIV, MAXIMUM, MUL};
+
+        let tokens = streams.len();
+        let (count, hidden) = (self.streams, self.hidden);
+        let width = count * hidden;
+        let dtype = streams.dtype();
+        let rounded = |x: Tensor| -> Result<Tensor> { x.to_dtype(dtype)?.to_dtype(DType::F32) };
+        let per_stream = [tokens * count, hidden];
+
+        let embedded = self.ple_embedding.forward(context)?;
+        let projected = self.key_proj.forward(&embedded)?;
+        drop(embedded);
+        let key = projected.narrow(1, 0, width)?.contiguous()?;
+        let value = projected.narrow(1, width, hidden)?;
+
+        // Signed-sqrt agreement gate between each stream's key and residual stream.
+        let key = centred_rms_norm(&key.reshape(&per_stream)?, &self.norm_key, self.eps)?;
+        let query = centred_rms_norm(&streams.reshape(&per_stream)?, &self.norm_query, self.eps)?;
+        let products = rounded(
+            key.to_dtype(DType::F32)?
+                .binary(&query.to_dtype(DType::F32)?, MUL)?,
+        )?;
+        drop((key, query));
+        let agreement = rounded(products.sum(1)?.reshape(&[tokens * count, 1])?)?;
+        let scaled = rounded(agreement.binary(&self.root_hidden, DIV)?)?;
+        let magnitude = rounded(
+            scaled
+                .unary(unary::ABS)?
+                .scalar(MAXIMUM, 1e-6)?
+                .unary(unary::SQRT)?,
+        )?;
+        let gate = rounded(
+            scaled
+                .unary(unary::SIGN)?
+                .binary(&magnitude, MUL)?
+                .unary(unary::SIGMOID)?,
+        )?;
+
+        let gated = gate
+            .reshape(&[tokens, count, 1])?
+            .binary(
+                &value.to_dtype(DType::F32)?.reshape(&[tokens, 1, hidden])?,
+                MUL,
+            )?
+            .to_dtype(dtype)?;
+        let normalized = centred_rms_norm(&gated.reshape(&per_stream)?, &self.norm_conv, self.eps)?;
+        drop((value, projected));
+
+        let (past, present) = windows.split();
+        let mut convolved = Tensor::temporary(&[tokens, width], dtype);
+        call::<CausalConv1d>(CausalConv1dArgs {
+            x: &normalized.reshape(&[tokens, width])?,
+            weight: &self.conv1d,
+            silu: false,
+            dilation: self.dilation,
+            past,
+            present,
+            layer,
+            out: &mut convolved,
+        })?;
+        let activated = rounded(convolved.to_dtype(DType::F32)?.unary(unary::SILU)?)?;
+
+        gated
+            .reshape(&[tokens, width])?
+            .to_dtype(DType::F32)?
+            .binary(&activated, ADD)?
+            .to_dtype(dtype)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e4m3_decodes_zero_unit_max_and_nan() {
+        assert_eq!(e4m3_to_f32(0x00), 0.0);
+        assert_eq!(e4m3_to_f32(0x38), 1.0); // exp=7, man=0 -> 2^0
+        assert_eq!(e4m3_to_f32(0x7e), 448.0); // exp=15, man=6 -> 1.75 * 2^8
+        assert!(e4m3_to_f32(0x7f).is_nan());
+        assert_eq!(e4m3_to_f32(0xb8), -1.0);
+    }
+}

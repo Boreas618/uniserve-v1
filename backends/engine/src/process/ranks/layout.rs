@@ -69,7 +69,7 @@ pub(super) fn memory(group: &WorkerGroupConfig) -> String {
 
 /// The name of the device region of scheduler `scheduler`'s KV units of `layout`, for an epoch of
 /// `config`: two epochs of one layout name one region, and any other layout another, whose memory
-/// space is its own (`specs/buffer-pool.md` §14.1). The layout is the epoch's
+/// space is its own. The layout is the epoch's
 /// ([`proto::config::Layout`]: its worker groups with their devices and hosts,
 /// its slots, its KV block size and element type, its graph buckets), by which the daemon tells
 /// a target of another layout to take the device memory over as the serving epoch drains, and what
@@ -112,7 +112,7 @@ pub(super) fn short(digest: &[u8; 32]) -> String {
 }
 
 /// The layout the engine epoch `launch` states to open its session with its host's buffer pool
-/// (`storage::runtime::Open`, `specs/buffer-pool.md` §11, §14.1), from `ranks`, this process's
+/// (`storage::runtime::Open`, the architecture documentation, §14.1), from `ranks`, this process's
 /// ranks loaded to their division: [`text_layout`] for the ranks of a text deployment, from the
 /// first rank's cache layout and units, its group's width, its request slots and their bytes,
 /// and its model when it has a vision tower whose images the engine admits, which every rank of
@@ -183,7 +183,7 @@ const GRAPH_HOST_BYTES: u64 = 24 << 20;
 ///   1, the engine's own, named by its launch generation (a standby's are not the serving
 ///   engine's of the same epoch). A unit's bytes are summed over the ranks of the group that
 ///   hold a part of it: its tensor ranks, pipeline stages or sequence members, each a part of the
-///   same size (`specs/engine-worker-port.md` §7.4). A model that keeps a recurrent state keeps
+///   same size. A model that keeps a recurrent state keeps
 ///   it in the same region: a block of the state group is units of it. The host regions of the
 ///   cache groups whose pages have host copies share the host tier's pages between them.
 /// - **Encoder outputs.** When a group encodes images (a group that prefills, of a model with a

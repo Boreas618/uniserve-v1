@@ -38,11 +38,11 @@ const RMS_NORM_SOURCE: Source = Source::Triton {
 
 const ADD_RMS_NORM_SOURCE: Source = Source::Triton {
     files: &[File {
-        path: "add_rms_norm.py",
-        text: include_str!("../../../../backends/kernels/src/element/norm/add_rms_norm.py"),
+        path: "add_rms_norm_inplace.py",
+        text: include_str!("add_rms_norm_inplace.py"),
     }],
-    module: "add_rms_norm",
-    kernel: "_add_rms_norm_kernel",
+    module: "add_rms_norm_inplace",
+    kernel: "_add_rms_norm_inplace_kernel",
 };
 
 const ACT_AND_MUL_SOURCE: Source = Source::Triton {
@@ -456,7 +456,7 @@ impl Kernel<RmsNorm> for BuiltinRmsNorm {
     }
 }
 
-struct BuiltinAddRmsNorm;
+pub(crate) struct BuiltinAddRmsNorm;
 impl Kernel<AddRmsNorm> for BuiltinAddRmsNorm {
     fn launch(&self, a: AddRmsNormArgs<'_>) -> Result<()> {
         let shape = a.x.shape();
@@ -466,13 +466,14 @@ impl Kernel<AddRmsNorm> for BuiltinAddRmsNorm {
             return Ok(());
         }
         let tile = row_tile(columns);
-        let mut residual_out = a.residual.like();
-        let constants: [Constant; 11] = [
+        // Pass `a.residual` once as `Arg::Write` (exclusive read-write access) so the Triton
+        // kernel updates the residual stream in place without violating `Handles` non-aliasing
+        // or allocating a temporary buffer and copying it back.
+        let constants: [Constant; 10] = [
             ("x_ptr", ptr(a.x.dtype())),
             ("r_ptr", ptr(a.residual.dtype())),
             ("w_ptr", ptr(a.weight.dtype())),
             ("y_ptr", ptr(a.out.dtype())),
-            ("c_ptr", ptr(residual_out.dtype())),
             ("columns", extent(columns)),
             ("eps", F32_ARG),
             ("BLOCK", Value::from(tile)),
@@ -486,15 +487,13 @@ impl Kernel<AddRmsNorm> for BuiltinAddRmsNorm {
             Grid::linear(num_rows),
             &mut [
                 Arg::Read(a.x),
-                Arg::Read(a.residual),
+                Arg::Write(a.residual),
                 Arg::Read(a.weight),
                 Arg::Write(a.out),
-                Arg::Write(&mut residual_out),
                 Arg::Integer(columns),
                 Arg::Float(a.eps),
             ],
-        )?;
-        base::copy(a.residual.handle(), residual_out.handle())
+        )
     }
 }
 

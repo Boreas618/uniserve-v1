@@ -1,4 +1,4 @@
-//! Storage tier backend registrations (`specs/core.md` §5.1, §5.2, §5.4).
+//! Storage tier backend registrations.
 //!
 //! Blocks outside device memory live in registered `Tier` implementations (`uniserve::tier::Tier`):
 //! host memory is a native backend registration (`"host"`), and packages (such as `packages/mock`
@@ -129,7 +129,7 @@ impl TierBackend for HostMemoryTier {
 
 /// Native mirror of `packages/mock::Filled` (`Tier: "mock"`): reports every key present and fills
 /// destination blocks deterministically from `(seed, key)` so a deployment registering `mock`
-/// skips prompt prefill and begins decode immediately (`specs/core.md` §5.2).
+/// skips prompt prefill and begins decode immediately.
 pub struct MockTier {
     seed: u64,
 }
@@ -172,7 +172,7 @@ impl TierBackend for MockTier {
 ///
 /// Lookups consult registrations from most-recently registered (highest precedence, e.g., a
 /// deployment package's `"mock"` tier) down to built-in native tiers (`"host"`), matching
-/// `specs/design.md` §3.3 precedence rules.
+/// the architecture documentation precedence rules.
 #[derive(Default, Clone)]
 pub struct TierRegistry {
     tiers: Vec<Arc<dyn TierBackend>>,

@@ -76,7 +76,7 @@ pub struct ServerSettings {
     /// before it is stopped and responded with the keys put so far. Default 60.
     pub put_deadline_s: u64,
     /// Record the trace of every buffer pool's inputs in this directory: per deployment, every
-    /// input its pool acts on and every completion it produces (`specs/buffer-pool.md` §18). A
+    /// input its pool acts on and every completion it produces. A
     /// failure to write stops the trace, not the pool. No trace when unset.
     pub buffer_pool_trace: Option<PathBuf>,
     /// Record the server's trace in this directory: every claim, retention, tensor, storage,

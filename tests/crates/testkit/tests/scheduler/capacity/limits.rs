@@ -434,7 +434,7 @@ fn a_terminal_is_sent_behind_a_full_window() {
 
 /// A change of the step values serves from the next step on, without a new policy instance:
 /// a queue bound that arrives refuses the submissions beyond it, and one that leaves admits them
-/// again (`specs/configuration.md` §7, step values).
+/// again.
 #[test]
 fn step_values_take_effect_at_the_next_step() {
     let mut harness = Deployment::tokens().slots(1).build();

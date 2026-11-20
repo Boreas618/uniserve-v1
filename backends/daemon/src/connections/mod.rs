@@ -1,4 +1,4 @@
-//! OS connection backend over [`uniserve_core::connections::Connections`] (`specs/core.md` C6).
+//! OS connection backend over [`uniserve_core::connections::Connections`].
 //!
 //! The daemon owns TCP/Unix listening sockets, accepted connection file descriptors, and
 //! anonymous shared-memory buffers (`ShmBuffer`), and drives every lifecycle transition through
@@ -17,9 +17,10 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpStream, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -53,10 +54,21 @@ fn step(machine: &mut Connections, input: Input) -> Vec<Output> {
 /// Log targets of the daemon's OS connection layer (`--log-level-http`).
 pub const LOG_TARGETS: &[&str] = &["daemon::connections"];
 
-/// Callback supplied by a byte-stream consumer (for example a bridge to an engine-hosted
-/// `Handler` package, or a test harness) to react to newly arrived bytes on a connection.
+/// Synchronous callback supplied by a byte-stream consumer (for example a test harness) to react
+/// to newly arrived bytes on a connection.
 pub(crate) type ByteConsumer =
     Arc<dyn Fn(ConnId, u64, &[u8]) -> ByteDecision + Send + Sync + 'static>;
+
+/// Asynchronous callback supplied by a byte-stream consumer (such as the daemon's engine
+/// `HandleBytes` bridge) so socket readers await engine RPCs directly without `block_in_place`.
+pub(crate) type AsyncByteConsumer =
+    Arc<dyn Fn(ConnId, u64, Vec<u8>) -> BoxFuture<'static, ByteDecision> + Send + Sync + 'static>;
+
+#[derive(Clone)]
+enum Consumer {
+    Sync(ByteConsumer),
+    Async(AsyncByteConsumer),
+}
 
 /// What a byte consumer decides after inspecting unread bytes in a connection's shared-memory
 /// buffer.
@@ -94,7 +106,6 @@ pub(crate) struct ConnectionRecord {
 /// Complete connection-layer snapshot handed across an in-place daemon `exec`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ConnectionsHandoff {
-    #[serde(with = "crate::serde_core::handoff_snapshot")]
     pub(crate) machine: HandoffSnapshot,
     pub(crate) connections: Vec<ConnectionRecord>,
     /// Next fresh [`ConnId`] to allocate after `exec`, preventing reuse of IDs already closed in
@@ -111,6 +122,9 @@ struct LiveConnection {
     rx: ShmBuffer,
     tx: ShmBuffer,
     outbound: mpsc::UnboundedSender<Outbound>,
+    /// Monotonic sequence incremented after every `AcceptCommit` + initial response enqueue so
+    /// spawned streaming tasks never write chunks ahead of the HTTP response head.
+    commit_tx: watch::Sender<u64>,
 }
 
 enum Outbound {
@@ -122,7 +136,7 @@ enum Outbound {
 /// Daemon-side connection manager backing [`Connections`] with OS sockets and `memfd` buffers.
 pub(crate) struct ConnectionManager {
     state: Mutex<ManagerState>,
-    consumer: Mutex<Option<ByteConsumer>>,
+    consumer: Mutex<Option<Consumer>>,
     max_buffer_bytes: AtomicUsize,
 }
 
@@ -164,10 +178,12 @@ impl ConnectionManager {
     }
 
     /// Restores a connection manager across `exec` from `handoff` and its inherited descriptors
-    /// (`[socket_fd, rx_memfd, tx_memfd]` per connection in `handoff.connections` order), then
-    /// drives `DaemonExecFinish` and resumes socket I/O tasks under `shutdown`.
+    /// (`[socket_fd, rx_memfd, tx_memfd]` per connection in `handoff.connections` order),
+    /// hydrating `Connections` buffers from the kernel memfds (so the handoff file carries zero
+    /// duplicate payload bytes), driving `DaemonExecFinish`, and resuming socket I/O tasks under
+    /// `shutdown`.
     pub(crate) fn resume(
-        handoff: ConnectionsHandoff,
+        mut handoff: ConnectionsHandoff,
         fds: Vec<(OwnedFd, OwnedFd, OwnedFd)>,
         consumer: Option<ByteConsumer>,
         shutdown: CancellationToken,
@@ -190,6 +206,30 @@ impl ConnectionManager {
             .max(max_live_id.saturating_add(1))
             .max(max_machine_id.saturating_add(1))
             .max(1);
+
+        // Reconstruct each connection's memfds first and hydrate `HandoffSnapshot`'s empty
+        // `rx_buf`/`tx_buf` from those memfds before restoring `Connections`. `DaemonExecFinish`
+        // then emits `Output::Write` exactly once for any pending `tx_buf`.
+        let mut prepared = Vec::with_capacity(handoff.connections.len());
+        for (record, (socket_fd, rx_fd, tx_fd)) in handoff.connections.into_iter().zip(fds) {
+            let mut rx = ShmBuffer::from_fd(rx_fd, record.rx_read_pos, record.rx_write_pos)?;
+            let mut tx = ShmBuffer::from_fd(tx_fd, record.tx_read_pos, record.tx_write_pos)?;
+            if let Some(entry) = handoff.machine.connections.get_mut(&record.id) {
+                if entry.rx_buf.is_empty() && rx.readable_len() > 0 {
+                    entry.rx_buf = rx.peek_all()?;
+                }
+                if entry.tx_buf.is_empty() && tx.readable_len() > 0 {
+                    entry.tx_buf = tx.peek_all()?;
+                }
+            }
+            // Clear the tx memfd cursor now that `Connections` owns pending outbound bytes;
+            // hot-path writes stay in RAM and only spill to `tx` on the next `hand_over()`.
+            let tx_len = tx.readable_len();
+            tx.consume(tx_len);
+            let stream = stream_from_fd(socket_fd.try_clone()?, record.unix)?;
+            prepared.push((record, socket_fd, rx, tx, stream));
+        }
+
         let mut machine = Connections::restore(handoff.machine);
         let outputs = step(&mut machine, Input::DaemonExecFinish);
         let default_limit = proto::config::REQUEST_BODY_BYTES
@@ -200,15 +240,11 @@ impl ConnectionManager {
                 live: BTreeMap::new(),
                 next_id,
             }),
-            consumer: Mutex::new(consumer),
+            consumer: Mutex::new(consumer.map(Consumer::Sync)),
             max_buffer_bytes: AtomicUsize::new(default_limit),
         });
 
-        for (record, (socket_fd, rx_fd, tx_fd)) in handoff.connections.into_iter().zip(fds) {
-            let rx = ShmBuffer::from_fd(rx_fd, record.rx_read_pos, record.rx_write_pos)?;
-            let mut tx = ShmBuffer::from_fd(tx_fd, record.tx_read_pos, record.tx_write_pos)?;
-            let pending_tx = tx.peek_all().unwrap_or_default();
-            let stream = stream_from_fd(socket_fd.try_clone()?, record.unix)?;
+        for (record, socket_fd, rx, tx, stream) in prepared {
             manager.attach_live(
                 record.id,
                 record.listener,
@@ -219,11 +255,6 @@ impl ConnectionManager {
                 stream,
                 shutdown.clone(),
             );
-            if !pending_tx.is_empty()
-                && let Some(conn) = service::lock(&manager.state).live.get(&record.id)
-            {
-                let _ = conn.outbound.send(Outbound::Write(pending_tx));
-            }
         }
         manager.apply_outputs(outputs);
         Ok(manager)
@@ -240,14 +271,49 @@ impl ConnectionManager {
         service::lock(&self.consumer).is_some()
     }
 
-    /// Installs or replaces the byte-stream consumer invoked when a connection buffers data.
+    /// Installs or replaces a synchronous byte-stream consumer.
     pub(crate) fn set_consumer(&self, consumer: Option<ByteConsumer>) {
-        *service::lock(&self.consumer) = consumer;
+        *service::lock(&self.consumer) = consumer.map(Consumer::Sync);
+    }
+
+    /// Installs or replaces an asynchronous byte-stream consumer awaited directly inside each
+    /// connection's reader task without `tokio::task::block_in_place`.
+    pub(crate) fn set_async_consumer(&self, consumer: Option<AsyncByteConsumer>) {
+        *service::lock(&self.consumer) = consumer.map(Consumer::Async);
     }
 
     /// Returns which listener accepted `id`, if `id` is currently live.
     pub(crate) fn listener_of(&self, id: ConnId) -> Option<ListenerId> {
         service::lock(&self.state).live.get(&id).map(|c| c.listener)
+    }
+
+    /// Current commit sequence of `id`, used with [`Self::wait_commit_after`] by spawned
+    /// streaming tasks to ensure `ByteDecision::Stream`'s initial head is enqueued first.
+    pub(crate) fn commit_seq(&self, id: ConnId) -> Option<u64> {
+        service::lock(&self.state)
+            .live
+            .get(&id)
+            .map(|c| *c.commit_tx.borrow())
+    }
+
+    /// Waits until `id`'s commit sequence advances past `seq` (meaning `drive_accept` has
+    /// committed `ByteDecision::Stream` and enqueued its initial bytes), or `id` closes.
+    pub(crate) async fn wait_commit_after(&self, id: ConnId, seq: u64) {
+        let mut rx = {
+            let state = service::lock(&self.state);
+            let Some(conn) = state.live.get(&id) else {
+                return;
+            };
+            if *conn.commit_tx.borrow() > seq {
+                return;
+            }
+            conn.commit_tx.subscribe()
+        };
+        while *rx.borrow_and_update() <= seq {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
     }
 
     /// Runs the accept loop on `listener` under [`CLIENT_LISTENER`] until `accepting` is cancelled.
@@ -348,6 +414,12 @@ impl ConnectionManager {
         service::lock(&self.state).live.contains_key(&id)
     }
 
+    /// Snapshots the currently unread bytes buffered on `id` (used when retrying `HandleBytes`
+    /// after a mid-call engine switch without cloning the input on the happy path).
+    pub(crate) fn unread_bytes(&self, id: ConnId) -> Vec<u8> {
+        service::lock(&self.state).machine.unread(id).to_vec()
+    }
+
     /// Appends outbound response `bytes` to `id`'s send buffer under the current live engine
     /// generation (reattaching the engine in [`Connections`] first if a serving engine has already
     /// recovered ahead of the status watcher) so streaming chunks are never dropped across an
@@ -380,17 +452,7 @@ impl ConnectionManager {
                 }
             }
             out.extend(respond_out);
-            let still_live = if let Some(conn) = state.live.get_mut(&id) {
-                for output in &out {
-                    if let Output::Write { bytes, .. } = output {
-                        let _ = conn.tx.push(bytes);
-                    }
-                }
-                true
-            } else {
-                false
-            };
-            (still_live, out)
+            (state.live.contains_key(&id), out)
         };
         self.apply_outputs(outputs);
         live
@@ -399,6 +461,7 @@ impl ConnectionManager {
     /// Appends outbound response `bytes` to `id`'s send buffer under engine `generation` and
     /// schedules them for socket transmission without closing the connection. Returns `false` if
     /// `id` has already closed.
+    #[cfg(test)]
     pub(crate) fn send_response(&self, id: ConnId, generation: u64, bytes: Vec<u8>) -> bool {
         if bytes.is_empty() {
             return self.is_live(id);
@@ -416,17 +479,7 @@ impl ConnectionManager {
                     bytes,
                 },
             );
-            let still_live = if let Some(conn) = state.live.get_mut(&id) {
-                for output in &out {
-                    if let Output::Write { bytes, .. } = output {
-                        let _ = conn.tx.push(bytes);
-                    }
-                }
-                true
-            } else {
-                false
-            };
-            (still_live, out)
+            (state.live.contains_key(&id), out)
         };
         self.apply_outputs(outputs);
         live
@@ -434,12 +487,12 @@ impl ConnectionManager {
 
     /// Closes connection `id` through [`Connections`] and shuts down its write half after any
     /// already-queued writes flush.
-    #[allow(dead_code, reason = "used by async streaming responders")]
     pub(crate) fn close_connection(&self, id: ConnId) {
         self.on_close(id);
     }
 
-    /// Waits for already-queued outbound bytes on every live socket to flush before `exec`.
+    /// Waits for already-queued outbound bytes on every live socket to flush before `exec` or
+    /// shutdown.
     pub(crate) async fn flush_outbound(&self) {
         let waiters: Vec<tokio::sync::oneshot::Receiver<()>> = {
             let state = service::lock(&self.state);
@@ -461,14 +514,25 @@ impl ConnectionManager {
 
     /// Freezes connection state for an in-place daemon `exec` (`DaemonExecStart`), returning the
     /// serializable handoff snapshot and the inherited `(socket_fd, rx_memfd, tx_memfd)` triples.
+    ///
+    /// Unread inbound bytes stay in `rx_memfd` and any unsent outbound bytes are flushed into
+    /// `tx_memfd` once here, then cleared from [`HandoffSnapshot`] so the msgpack handoff file
+    /// carries zero duplicate connection payload bytes.
     pub(crate) fn hand_over(&self) -> io::Result<(ConnectionsHandoff, HandoffFds)> {
         let mut state = service::lock(&self.state);
         let _ = step(&mut state.machine, Input::DaemonExecStart);
-        let snapshot = state.machine.snapshot();
+        let mut snapshot = state.machine.snapshot();
         let next_id = state.next_id;
         let mut records = Vec::with_capacity(state.live.len());
         let mut fds = Vec::with_capacity(state.live.len());
-        for (&id, conn) in &state.live {
+        for (&id, conn) in &mut state.live {
+            if let Some(entry) = snapshot.connections.get_mut(&id) {
+                if !entry.tx_buf.is_empty() {
+                    conn.tx.push(&entry.tx_buf)?;
+                }
+                entry.rx_buf.clear();
+                entry.tx_buf.clear();
+            }
             records.push(ConnectionRecord {
                 id,
                 listener: conn.listener,
@@ -497,27 +561,76 @@ impl ConnectionManager {
     /// Notifies [`Connections`] that the engine process was lost (C2/C3: sockets stay open,
     /// unread bytes remain buffered in `ShmBuffer`).
     pub(crate) fn lose_engine(&self) {
-        let outputs = step(&mut service::lock(&self.state).machine, Input::LoseEngine);
+        let outputs = {
+            let mut state = service::lock(&self.state);
+            if !state.machine.engine_alive() {
+                return;
+            }
+            step(&mut state.machine, Input::LoseEngine)
+        };
         self.apply_outputs(outputs);
     }
 
     /// Notifies [`Connections`] that a new engine generation is attached and ready to accept
-    /// buffered bytes.
+    /// buffered bytes. When the engine is already marked alive, avoids issuing a redundant
+    /// `Input::RestartEngine` fault and drives any buffered connections directly.
     pub(crate) fn restart_engine(self: &Arc<Self>) {
         let (outputs, pending_ids) = {
             let mut state = service::lock(&self.state);
-            let outputs = step(&mut state.machine, Input::RestartEngine);
+            let outputs = if state.machine.engine_alive() {
+                Vec::new()
+            } else {
+                step(&mut state.machine, Input::RestartEngine)
+            };
             let ids: Vec<ConnId> = state
                 .live
-                .iter()
-                .filter(|(_, conn)| conn.rx.readable_len() > 0)
-                .map(|(&id, _)| id)
+                .keys()
+                .copied()
+                .filter(|&id| !state.machine.unread(id).is_empty())
                 .collect();
             (outputs, ids)
         };
         self.apply_outputs(outputs);
         for id in pending_ids {
-            self.drive_accept(id);
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                mgr.drive_accept(id).await;
+            });
+        }
+    }
+
+    /// Drives buffered unread bytes on every live connection without transitioning engine
+    /// liveness (used when a consumer attaches on startup/resume or after a live engine switch).
+    pub(crate) fn drive_pending(self: &Arc<Self>) {
+        let pending_ids: Vec<ConnId> = {
+            let state = service::lock(&self.state);
+            state
+                .live
+                .keys()
+                .copied()
+                .filter(|&id| !state.machine.unread(id).is_empty())
+                .collect()
+        };
+        for id in pending_ids {
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                mgr.drive_accept(id).await;
+            });
+        }
+    }
+
+    /// Resumes accepting pipelined bytes already buffered on `id` after an async streamed
+    /// response completes on a keep-alive connection.
+    pub(crate) fn drive_if_pending(self: &Arc<Self>, id: ConnId) {
+        let has_unread = {
+            let state = service::lock(&self.state);
+            state.live.contains_key(&id) && !state.machine.unread(id).is_empty()
+        };
+        if has_unread {
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                mgr.drive_accept(id).await;
+            });
         }
     }
 
@@ -528,6 +641,7 @@ impl ConnectionManager {
     }
 
     /// Current engine generation tracked by [`Connections`].
+    #[cfg(test)]
     pub(crate) fn engine_generation(&self) -> u64 {
         service::lock(&self.state).machine.engine_gen()
     }
@@ -548,6 +662,7 @@ impl ConnectionManager {
         shutdown: CancellationToken,
     ) {
         let (tx_chan, mut rx_chan) = mpsc::unbounded_channel::<Outbound>();
+        let (commit_tx, _) = watch::channel(0u64);
         service::lock(&self.state).live.insert(
             id,
             LiveConnection {
@@ -557,6 +672,7 @@ impl ConnectionManager {
                 rx,
                 tx,
                 outbound: tx_chan,
+                commit_tx,
             },
         );
 
@@ -608,7 +724,7 @@ impl ConnectionManager {
                         }
                         match tcp.try_read(&mut buf) {
                             Ok(0) => break,
-                            Ok(n) => manager.on_socket_read(id, &buf[..n]),
+                            Ok(n) => manager.on_socket_read(id, &buf[..n]).await,
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                             Err(_) => break,
                         }
@@ -660,7 +776,7 @@ impl ConnectionManager {
                         }
                         match uds.try_read(&mut buf) {
                             Ok(0) => break,
-                            Ok(n) => manager.on_socket_read(id, &buf[..n]),
+                            Ok(n) => manager.on_socket_read(id, &buf[..n]).await,
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                             Err(_) => break,
                         }
@@ -674,7 +790,7 @@ impl ConnectionManager {
         });
     }
 
-    fn on_socket_read(self: &Arc<Self>, id: ConnId, bytes: &[u8]) {
+    async fn on_socket_read(self: &Arc<Self>, id: ConnId, bytes: &[u8]) {
         let max_buf = self.max_buffer_bytes.load(Ordering::Relaxed);
         let (oversized, outputs) = {
             let mut state = service::lock(&self.state);
@@ -685,9 +801,6 @@ impl ConnectionManager {
                 let response = payload_too_large_response(max_buf);
                 let mut out = if state.machine.engine_alive() {
                     let generation = state.machine.engine_gen();
-                    if let Some(conn) = state.live.get_mut(&id) {
-                        let _ = conn.tx.push(&response);
-                    }
                     step(
                         &mut state.machine,
                         Input::Respond {
@@ -724,11 +837,11 @@ impl ConnectionManager {
         };
         self.apply_outputs(outputs);
         if !oversized {
-            self.drive_accept(id);
+            self.drive_accept(id).await;
         }
     }
 
-    fn drive_accept(self: &Arc<Self>, id: ConnId) {
+    async fn drive_accept(self: &Arc<Self>, id: ConnId) {
         let consumer = service::lock(&self.consumer).clone();
         let Some(consumer) = consumer else {
             return;
@@ -736,10 +849,16 @@ impl ConnectionManager {
         loop {
             let (generation, bytes) = {
                 let mut state = service::lock(&self.state);
-                let bytes = match state.live.get_mut(&id).map(|conn| conn.rx.peek_all()) {
-                    Some(Ok(bytes)) if !bytes.is_empty() => bytes,
-                    _ => return,
-                };
+                if !state.live.contains_key(&id) {
+                    return;
+                }
+                // Read unread bytes directly from `Connections` RAM rather than issuing `lseek` +
+                // `read` syscalls against `rx_memfd` on every accept step.
+                let unread = state.machine.unread(id);
+                if unread.is_empty() {
+                    return;
+                }
+                let bytes = unread.to_vec();
                 let outputs = step(
                     &mut state.machine,
                     Input::AcceptStart {
@@ -757,7 +876,12 @@ impl ConnectionManager {
                 (state.machine.engine_gen(), bytes)
             };
 
-            match consumer(id, generation, &bytes) {
+            let decision = match &consumer {
+                Consumer::Sync(f) => f(id, generation, &bytes),
+                Consumer::Async(f) => f(id, generation, bytes).await,
+            };
+
+            match decision {
                 ByteDecision::NeedMore => {
                     let outputs = step(
                         &mut service::lock(&self.state).machine,
@@ -787,7 +911,6 @@ impl ConnectionManager {
                         if let Some(conn) = state.live.get_mut(&id) {
                             conn.rx.consume(consumed);
                             if !response.is_empty() {
-                                let _ = conn.tx.push(&response);
                                 out.extend(step(
                                     &mut state.machine,
                                     Input::Respond {
@@ -807,10 +930,10 @@ impl ConnectionManager {
                     if close_after {
                         return;
                     }
-                    let has_more = service::lock(&self.state)
-                        .live
-                        .get(&id)
-                        .is_some_and(|conn| conn.rx.readable_len() > 0);
+                    let has_more = {
+                        let state = service::lock(&self.state);
+                        state.live.contains_key(&id) && !state.machine.unread(id).is_empty()
+                    };
                     if !has_more {
                         return;
                     }
@@ -829,7 +952,6 @@ impl ConnectionManager {
                         if let Some(conn) = state.live.get_mut(&id) {
                             conn.rx.consume(consumed);
                             if !initial.is_empty() {
-                                let _ = conn.tx.push(&initial);
                                 out.extend(step(
                                     &mut state.machine,
                                     Input::Respond {
@@ -843,6 +965,11 @@ impl ConnectionManager {
                         out
                     };
                     self.apply_outputs(outputs);
+                    // Signal any spawned streaming task that `initial` has been enqueued onto
+                    // `conn.outbound` so subsequent chunks are strictly ordered after the head.
+                    if let Some(conn) = service::lock(&self.state).live.get(&id) {
+                        conn.commit_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+                    }
                     return;
                 }
                 ByteDecision::Close { response } => {
@@ -855,10 +982,7 @@ impl ConnectionManager {
                                 generation,
                             },
                         );
-                        if let Some(conn) = state.live.get_mut(&id)
-                            && !response.is_empty()
-                        {
-                            let _ = conn.tx.push(&response);
+                        if state.live.contains_key(&id) && !response.is_empty() {
                             out.extend(step(
                                 &mut state.machine,
                                 Input::Respond {
@@ -912,10 +1036,9 @@ impl ConnectionManager {
                 Output::Write {
                     connection, bytes, ..
                 } => {
-                    if let Some(conn) = state.live.get_mut(&connection)
+                    if let Some(conn) = state.live.get(&connection)
                         && !bytes.is_empty()
                     {
-                        conn.tx.consume(bytes.len());
                         let _ = conn.outbound.send(Outbound::Write(bytes));
                     }
                 }
@@ -1239,5 +1362,120 @@ mod tests {
         .unwrap();
         assert!(String::from_utf8_lossy(&resp).ends_with("ok"));
         next_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn handoff_omits_duplicate_rx_tx_bytes_and_restart_when_alive_is_idempotent() {
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        let shutdown = CancellationToken::new();
+        let manager = ConnectionManager::new(64 * 1024);
+        // Calling restart_engine when already alive must not bump generation or fault.
+        assert_eq!(manager.engine_generation(), 0);
+        manager.restart_engine();
+        assert_eq!(manager.engine_generation(), 0);
+
+        manager.lose_engine();
+        let conn_id = manager
+            .accept_stream(Either::Right(server_sock), shutdown.clone())
+            .unwrap();
+        let payload = b"GET /health HTTP/1.1\r\nhost: local\r\n\r\n";
+        client_sock.write_all(payload).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let (handoff, fds) = manager.hand_over().unwrap();
+        shutdown.cancel();
+        let rec = handoff.machine.connections.get(&conn_id).unwrap();
+        assert!(
+            rec.rx_buf.is_empty(),
+            "handoff snapshot must not duplicate rx_memfd bytes"
+        );
+        assert!(
+            rec.tx_buf.is_empty(),
+            "handoff snapshot must not duplicate tx_memfd bytes"
+        );
+        assert_eq!(handoff.connections[0].rx_write_pos, payload.len());
+
+        // Resume with an async consumer and verify buffered rx bytes are rehydrated from memfd.
+        let next_shutdown = CancellationToken::new();
+        let resumed =
+            ConnectionManager::resume(handoff, fds, None, next_shutdown.clone()).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        resumed.set_async_consumer(Some(Arc::new(move |_id, _gen, bytes| {
+            let seen_clone = Arc::clone(&seen_clone);
+            Box::pin(async move {
+                *service::lock(&seen_clone) = bytes.clone();
+                ByteDecision::Commit {
+                    consumed: bytes.len(),
+                    response: b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nasync"
+                        .to_vec(),
+                    close_after: true,
+                }
+            })
+        })));
+        resumed.restart_engine();
+        assert_eq!(resumed.engine_generation(), 1);
+
+        let mut resp = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client_sock.read_to_end(&mut resp),
+        )
+        .await
+        .expect("resumed async consumer responds")
+        .unwrap();
+        assert_eq!(*service::lock(&seen), payload);
+        assert!(String::from_utf8_lossy(&resp).ends_with("async"));
+        next_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn stream_commit_seq_orders_response_head_strictly_before_spawned_chunks() {
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        let shutdown = CancellationToken::new();
+        let manager = ConnectionManager::new(64 * 1024);
+        let mgr_weak = Arc::downgrade(&manager);
+        manager.set_async_consumer(Some(Arc::new(move |id, _gen, bytes| {
+            let mgr_weak = std::sync::Weak::clone(&mgr_weak);
+            Box::pin(async move {
+                let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    return ByteDecision::NeedMore;
+                };
+                if let Some(mgr) = mgr_weak.upgrade() {
+                    let seq = mgr.commit_seq(id).unwrap_or(0);
+                    tokio::spawn(async move {
+                        mgr.wait_commit_after(id, seq).await;
+                        mgr.send_response_current(id, b"data: tok1\n\n".to_vec());
+                        mgr.send_response_current(id, b"data: [DONE]\n\n".to_vec());
+                        mgr.close_connection(id);
+                    });
+                }
+                ByteDecision::Stream {
+                    consumed: end + 4,
+                    initial: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+                }
+            })
+        })));
+
+        manager
+            .accept_stream(Either::Right(server_sock), shutdown.clone())
+            .unwrap();
+        client_sock
+            .write_all(b"POST /v1/chat/completions HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client_sock.read_to_end(&mut resp),
+        )
+        .await
+        .expect("streamed response finishes")
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(resp).unwrap(),
+            "HTTP/1.1 200 OK\r\n\r\ndata: tok1\n\ndata: [DONE]\n\n"
+        );
+        shutdown.cancel();
     }
 }
