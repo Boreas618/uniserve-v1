@@ -5,7 +5,8 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use crate::{
     Layout, Result, WithDType,
     conv::ParamsConv2D,
-    cpu_backend::{Im2Col, Map1, Map2, MatMul, copy_strided_src_},
+    cpu_backend::kernels::{Im2Col, MatMul, copy_strided_src_},
+    cpu_backend::utils::{Map1, Map2},
     shape::dims4,
 };
 

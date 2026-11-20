@@ -84,7 +84,7 @@ const COUNTER_GROUP: u64 = 8;
 /// [`Error::ForeignTensor`] for a device of another backend, and the driver's failure to state
 /// the multiprocessor count.
 pub fn arrival_counter_bytes(device: &Device, rows: u64, q_heads: u64) -> Result<u64> {
-    let multiprocessors = match crate::device::gpu(device, "an attention workspace")? {
+    let multiprocessors = match crate::backend::gpu(device, "an attention workspace")? {
         Some(ordinal) => {
             let id = DeviceId(i32::try_from(ordinal).map_err(|_| {
                 Error::Shape(format!("GPU {ordinal} is outside the driver's ordinals"))

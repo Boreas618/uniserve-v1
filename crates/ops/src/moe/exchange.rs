@@ -73,47 +73,7 @@ impl fmt::Display for Mode {
     }
 }
 
-/// The transport an exchange runs over: a borrowed, non-owning handle.
-///
-/// The module's lifecycle entries create it on the device and keep it for the life of the expert
-/// group; the worker owns that lifetime and passes the handle here. A handle is only valid on the
-/// device and with the group it was created for, and only between its creation and its release.
-#[derive(Clone, Copy)]
-pub struct ExchangeTransport {
-    handle: *mut c_void,
-}
-
-// SAFETY: the handle is an opaque address the module reads on the thread that launches, and nothing
-// here dereferences it; a forward that carries it may be built on one thread and used on another.
-unsafe impl Send for ExchangeTransport {}
-// SAFETY: as above: sharing the address reads nothing through it.
-unsafe impl Sync for ExchangeTransport {}
-
-impl ExchangeTransport {
-    /// Borrow the module's transport from its opaque handle.
-    ///
-    /// # Safety
-    ///
-    /// `handle` must be the value the module's creation entry returned for this device and group,
-    /// and must stay valid for every launch this transport is passed to.
-    pub const unsafe fn from_handle(handle: *mut c_void) -> Self {
-        Self { handle }
-    }
-
-    /// The opaque handle the module reads.
-    pub fn handle(self) -> *mut c_void {
-        self.handle
-    }
-}
-
-impl fmt::Debug for ExchangeTransport {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("ExchangeTransport")
-            .field(&format_args!("0x{:x}", self.handle as usize))
-            .finish()
-    }
-}
+pub use crate::base::ExchangeTransport;
 
 /// The arguments of one exchange launch.
 ///
@@ -731,11 +691,7 @@ impl Transport {
         shape: &TransportShape,
         mode: Mode,
     ) -> Result<Arc<Image>> {
-        let mut resolving =
-            Generation::new(generation.number()).with_registry(Arc::clone(generation.registry()));
-        if let Some(build) = generation.build() {
-            resolving = resolving.with_build(Arc::clone(build));
-        }
+        let resolving = generation.unloaded();
         let context = Context::meta(None);
         context.set_kernels(Arc::new(resolving));
         context.record_launches();

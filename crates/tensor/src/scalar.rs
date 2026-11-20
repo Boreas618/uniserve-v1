@@ -1,8 +1,10 @@
+#![allow(clippy::redundant_closure_call)]
 //! TensorScalar Enum and Trait
 //!
-use crate::{DType, Error, Result, Tensor, WithDType};
+use crate::dtype::DType;
+use crate::layout::{Error, Result};
 use float8::F8E4M3 as f8e4m3;
-use half::{bf16, f16};
+use half::{bf16, f16, slice::HalfFloatSliceExt, vec::HalfFloatVecExt};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Scalar {
@@ -100,24 +102,156 @@ impl Scalar {
     }
 }
 
-pub enum TensorScalar {
-    Tensor(Tensor),
-    Scalar(Tensor),
-}
+pub trait WithDType:
+    Sized
+    + Copy
+    + num_traits::NumAssign
+    + std::cmp::PartialOrd
+    + std::fmt::Display
+    + 'static
+    + Send
+    + Sync
+    + std::any::Any
+    + crate::cpu::kernels::VecOps
+{
+    const DTYPE: DType;
 
-pub trait TensorOrScalar {
-    fn to_tensor_scalar(self) -> Result<TensorScalar>;
-}
+    fn from_f64(v: f64) -> Self;
+    fn to_f64(self) -> f64;
+    fn to_scalar(self) -> Scalar;
 
-impl TensorOrScalar for &Tensor {
-    fn to_tensor_scalar(self) -> Result<TensorScalar> {
-        Ok(TensorScalar::Tensor(self.clone()))
+    /// Widens a 16-bit float slice to `f32` for exact accumulation; `None` for other types.
+    fn widen_f32(_slice: &[Self]) -> Option<Vec<f32>> {
+        None
+    }
+
+    /// Rounds an `f32` accumulation buffer back into a 16-bit float slice; `None` for other types.
+    fn narrow_f32(_slice: &[f32]) -> Option<Vec<Self>> {
+        None
     }
 }
 
-impl<T: WithDType> TensorOrScalar for T {
-    fn to_tensor_scalar(self) -> Result<TensorScalar> {
-        let scalar = Tensor::new(self, &crate::Device::Cpu)?;
-        Ok(TensorScalar::Scalar(scalar))
+macro_rules! with_dtype {
+    ($ty:ty, $dtype:ident, $from_f64:expr, $to_f64:expr) => {
+        impl WithDType for $ty {
+            const DTYPE: DType = DType::$dtype;
+
+            fn from_f64(v: f64) -> Self {
+                $from_f64(v)
+            }
+
+            fn to_f64(self) -> f64 {
+                $to_f64(self)
+            }
+
+            fn to_scalar(self) -> Scalar {
+                Scalar::$dtype(self)
+            }
+        }
+    };
+}
+
+with_dtype!(u8, U8, |v: f64| v as u8, |v: u8| v as f64);
+with_dtype!(u32, U32, |v: f64| v as u32, |v: u32| v as f64);
+with_dtype!(i16, I16, |v: f64| v as i16, |v: i16| v as f64);
+with_dtype!(i32, I32, |v: f64| v as i32, |v: i32| v as f64);
+with_dtype!(i64, I64, |v: f64| v as i64, |v: i64| v as f64);
+impl WithDType for f16 {
+    const DTYPE: DType = DType::F16;
+    fn from_f64(v: f64) -> Self {
+        f16::from_f64(v)
+    }
+    fn to_f64(self) -> f64 {
+        f16::to_f64(self)
+    }
+    fn to_scalar(self) -> Scalar {
+        Scalar::F16(self)
+    }
+    fn widen_f32(slice: &[Self]) -> Option<Vec<f32>> {
+        Some(slice.to_f32_vec())
+    }
+    fn narrow_f32(slice: &[f32]) -> Option<Vec<Self>> {
+        Some(Vec::from_f32_slice(slice))
     }
 }
+impl WithDType for bf16 {
+    const DTYPE: DType = DType::BF16;
+    fn from_f64(v: f64) -> Self {
+        bf16::from_f64(v)
+    }
+    fn to_f64(self) -> f64 {
+        bf16::to_f64(self)
+    }
+    fn to_scalar(self) -> Scalar {
+        Scalar::BF16(self)
+    }
+    fn widen_f32(slice: &[Self]) -> Option<Vec<f32>> {
+        Some(slice.to_f32_vec())
+    }
+    fn narrow_f32(slice: &[f32]) -> Option<Vec<Self>> {
+        Some(Vec::from_f32_slice(slice))
+    }
+}
+with_dtype!(f32, F32, |v: f64| v as f32, |v: f32| v as f64);
+with_dtype!(f64, F64, |v: f64| v, |v: f64| v);
+with_dtype!(f8e4m3, F8E4M3, f8e4m3::from_f64, |v: f8e4m3| v.to_f64());
+
+pub trait IntDType: WithDType + num_traits::Bounded {
+    fn is_true(&self) -> bool;
+    fn as_usize(&self) -> usize;
+}
+
+impl IntDType for i64 {
+    fn is_true(&self) -> bool {
+        *self != 0
+    }
+    fn as_usize(&self) -> usize {
+        *self as usize
+    }
+}
+
+impl IntDType for u32 {
+    fn is_true(&self) -> bool {
+        *self != 0
+    }
+    fn as_usize(&self) -> usize {
+        *self as usize
+    }
+}
+
+impl IntDType for u8 {
+    fn is_true(&self) -> bool {
+        *self != 0
+    }
+    fn as_usize(&self) -> usize {
+        *self as usize
+    }
+}
+
+impl IntDType for i16 {
+    fn is_true(&self) -> bool {
+        *self != 0
+    }
+    fn as_usize(&self) -> usize {
+        *self as usize
+    }
+}
+
+impl IntDType for i32 {
+    fn is_true(&self) -> bool {
+        *self != 0
+    }
+    fn as_usize(&self) -> usize {
+        *self as usize
+    }
+}
+
+pub trait FloatDType: WithDType {}
+
+impl FloatDType for f16 {}
+impl FloatDType for bf16 {}
+impl FloatDType for f32 {}
+impl FloatDType for f64 {}
+impl FloatDType for f8e4m3 {}
+
+pub use crate::tensor::{TensorOrScalar, TensorScalar};

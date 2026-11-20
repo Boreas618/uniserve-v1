@@ -239,7 +239,6 @@ fn functions(package: Option<&Package>) -> Vec<Function> {
         .collect();
 
     let mut operators: BTreeSet<String> = crate::modules::kernels::generation(0)
-        .registry()
         .paths()
         .into_iter()
         .map(|(path, _)| operator(path).to_owned())

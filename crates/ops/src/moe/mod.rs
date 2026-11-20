@@ -35,7 +35,10 @@
 pub mod combine;
 pub mod exchange;
 pub mod grouped;
-pub mod load;
+pub mod load {
+    pub use crate::base::ExpertLoad;
+    pub use crate::context::layer_load;
+}
 pub mod routing;
 pub mod sort;
 

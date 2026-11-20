@@ -50,13 +50,13 @@ fn cubin_metadata_reads_triton_fields_and_skips_what_it_does_not_need() {
     assert!(metadata.needs_scratch());
     // The signature keeps the record's order, which is the kernel's parameter order.
     let names: Vec<&str> = metadata
-        .signature
+        .parameters()
         .iter()
         .map(|parameter| parameter.name.as_str())
         .collect();
     assert_eq!(names, ["x_ptr", "rows", "eps"]);
-    assert!(metadata.signature[0].is_pointer());
-    assert!(!metadata.signature[2].is_pointer());
+    assert!(metadata.parameters()[0].is_pointer());
+    assert!(!metadata.parameters()[2].is_pointer());
 }
 
 #[test]

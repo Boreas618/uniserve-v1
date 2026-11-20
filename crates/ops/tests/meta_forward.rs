@@ -232,11 +232,7 @@ fn reductions_state_their_axes_and_the_class_of_their_length() {
 
     assert_eq!(
         table_of,
-        table(&[
-            kernel("reduce"),
-            kernel("reduce"),
-            kernel("reduce"),
-        ])
+        table(&[kernel("reduce"), kernel("reduce"), kernel("reduce"),])
     );
 }
 
@@ -676,10 +672,7 @@ fn a_sum_over_an_axis_of_no_element_still_writes_its_zeros() {
         Ok(())
     });
 
-    assert_eq!(
-        table_of,
-        table(&[kernel("reduce")])
-    );
+    assert_eq!(table_of, table(&[kernel("reduce")]));
 }
 
 /// A forward that keeps some tensors and drops others, and the addresses of the ones it keeps.
@@ -985,11 +978,7 @@ fn zeros_asked_through_either_device_are_meta_under_a_meta_context() {
 
     assert_eq!(
         table_of,
-        table(&[
-            kernel("fill"),
-            kernel("fill"),
-            kernel("fill"),
-        ])
+        table(&[kernel("fill"), kernel("fill"), kernel("fill"),])
     );
 }
 

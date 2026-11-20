@@ -1,6 +1,5 @@
 //! Types for elements that can be stored and manipulated using tensors.
 #![allow(clippy::redundant_closure_call)]
-use crate::{CpuStorage, CpuStorageRef, Error, Result};
 
 /// The different types of elements allowed in tensors.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -127,153 +126,14 @@ impl DType {
     }
 }
 
-pub trait WithDType:
-    Sized
-    + Copy
-    + num_traits::NumAssign
-    + std::cmp::PartialOrd
-    + std::fmt::Display
-    + 'static
-    + Send
-    + Sync
-    + std::any::Any
-    + crate::cpu::kernels::VecOps
-{
-    const DTYPE: DType;
-
-    fn from_f64(v: f64) -> Self;
-    fn to_f64(self) -> f64;
-    fn to_scalar(self) -> crate::scalar::Scalar;
-    fn cpu_storage_ref(data: &[Self]) -> CpuStorageRef<'_>;
-    fn to_cpu_storage_owned(data: Vec<Self>) -> CpuStorage;
-
-    fn to_cpu_storage(data: &[Self]) -> CpuStorage {
-        Self::to_cpu_storage_owned(data.to_vec())
-    }
-
-    fn cpu_storage_as_slice(s: &CpuStorage) -> Result<&[Self]>;
-    fn cpu_storage_data(s: CpuStorage) -> Result<Vec<Self>>;
+/// Where a device is: the host, or a backend's kind and ordinal, such as `("cuda", 0)`.
+///
+/// Several [`crate::Device`] values can have the same location.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum DeviceLocation {
+    Cpu,
+    Backend { kind: &'static str, ordinal: usize },
 }
 
-macro_rules! with_dtype {
-    ($ty:ty, $dtype:ident, $from_f64:expr, $to_f64:expr) => {
-        impl WithDType for $ty {
-            const DTYPE: DType = DType::$dtype;
-
-            fn from_f64(v: f64) -> Self {
-                $from_f64(v)
-            }
-
-            fn to_f64(self) -> f64 {
-                $to_f64(self)
-            }
-
-            fn to_scalar(self) -> crate::scalar::Scalar {
-                crate::scalar::Scalar::$dtype(self)
-            }
-
-            fn cpu_storage_ref(data: &[Self]) -> CpuStorageRef<'_> {
-                CpuStorageRef::$dtype(data)
-            }
-
-            fn to_cpu_storage_owned(data: Vec<Self>) -> CpuStorage {
-                CpuStorage::$dtype(data)
-            }
-
-            fn cpu_storage_data(s: CpuStorage) -> Result<Vec<Self>> {
-                match s {
-                    CpuStorage::$dtype(data) => Ok(data),
-                    _ => Err(Error::UnexpectedDType {
-                        expected: DType::$dtype,
-                        got: s.dtype(),
-                        msg: "unexpected dtype",
-                    }
-                    .bt()),
-                }
-            }
-
-            fn cpu_storage_as_slice(s: &CpuStorage) -> Result<&[Self]> {
-                match s {
-                    CpuStorage::$dtype(data) => Ok(data),
-                    _ => Err(Error::UnexpectedDType {
-                        expected: DType::$dtype,
-                        got: s.dtype(),
-                        msg: "unexpected dtype",
-                    }
-                    .bt()),
-                }
-            }
-        }
-    };
-}
-use float8::F8E4M3 as f8e4m3;
-use half::{bf16, f16};
-
-with_dtype!(u8, U8, |v: f64| v as u8, |v: u8| v as f64);
-with_dtype!(u32, U32, |v: f64| v as u32, |v: u32| v as f64);
-with_dtype!(i16, I16, |v: f64| v as i16, |v: i16| v as f64);
-with_dtype!(i32, I32, |v: f64| v as i32, |v: i32| v as f64);
-with_dtype!(i64, I64, |v: f64| v as i64, |v: i64| v as f64);
-with_dtype!(f16, F16, f16::from_f64, f16::to_f64);
-with_dtype!(bf16, BF16, bf16::from_f64, bf16::to_f64);
-with_dtype!(f32, F32, |v: f64| v as f32, |v: f32| v as f64);
-with_dtype!(f64, F64, |v: f64| v, |v: f64| v);
-with_dtype!(f8e4m3, F8E4M3, f8e4m3::from_f64, |v: f8e4m3| v.to_f64());
-
-pub trait IntDType: WithDType + num_traits::Bounded {
-    fn is_true(&self) -> bool;
-    fn as_usize(&self) -> usize;
-}
-
-impl IntDType for i64 {
-    fn is_true(&self) -> bool {
-        *self != 0
-    }
-    fn as_usize(&self) -> usize {
-        *self as usize
-    }
-}
-
-impl IntDType for u32 {
-    fn is_true(&self) -> bool {
-        *self != 0
-    }
-    fn as_usize(&self) -> usize {
-        *self as usize
-    }
-}
-
-impl IntDType for u8 {
-    fn is_true(&self) -> bool {
-        *self != 0
-    }
-    fn as_usize(&self) -> usize {
-        *self as usize
-    }
-}
-
-impl IntDType for i16 {
-    fn is_true(&self) -> bool {
-        *self != 0
-    }
-    fn as_usize(&self) -> usize {
-        *self as usize
-    }
-}
-
-impl IntDType for i32 {
-    fn is_true(&self) -> bool {
-        *self != 0
-    }
-    fn as_usize(&self) -> usize {
-        *self as usize
-    }
-}
-
-pub trait FloatDType: WithDType {}
-
-impl FloatDType for f16 {}
-impl FloatDType for bf16 {}
-impl FloatDType for f32 {}
-impl FloatDType for f64 {}
-impl FloatDType for f8e4m3 {}
+/// Crate-internal sealing trait for [`crate::layout::Context`].
+pub(crate) trait Sealed {}

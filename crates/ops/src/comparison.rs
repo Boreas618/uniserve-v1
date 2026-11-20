@@ -369,11 +369,21 @@ pub fn bytes<'o>(written: impl IntoIterator<Item = &'o Operand>) -> u64 {
         .fold(0, |end, bytes| end.next_multiple_of(ALIGNMENT) + bytes)
 }
 
+impl context::Context {
+    /// The comparison of an update's two sides the forwards under this context compute, or
+    /// `None` outside a paired forward ([`crate::comparison`]).
+    pub fn set_comparison(&self, comparison: Option<Arc<Mutex<Comparison>>>) {
+        self.state().comparison =
+            comparison.map(|comparison| comparison as Arc<dyn std::any::Any + Send + Sync>);
+    }
+}
+
 /// The comparison installed on this thread's context, with the stream its forward launches on;
 /// `None` outside a paired forward.
 pub fn current() -> Option<(Arc<Mutex<Comparison>>, Stream)> {
     let context = context::installed()?;
     let comparison = context.state().comparison.clone()?;
+    let comparison = Arc::downcast::<Mutex<Comparison>>(comparison).ok()?;
     let stream = context.stream()?.clone();
     Some((comparison, stream))
 }
