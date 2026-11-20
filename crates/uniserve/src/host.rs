@@ -165,14 +165,16 @@ pub trait Host: Send + 'static {
     }
 
     /// The kernel the module registered at `path` begins a call at `key`: what the base records
-    /// of the call begins.
-    fn begin_call(&mut self, key: &str, path: &str) {
+    /// and observes of the call begins. An error refuses the call.
+    fn begin_call(&mut self, key: &str, path: &str) -> Result<(), String> {
         let _ = (key, path);
+        Ok(())
     }
 
-    /// The call [`Host::begin_call`] began ended.
-    fn end_call(&mut self, key: &str, path: &str) {
+    /// The call [`Host::begin_call`] began ended. An error fails the call.
+    fn end_call(&mut self, key: &str, path: &str) -> Result<(), String> {
         let _ = (key, path);
+        Ok(())
     }
 
     /// Whether the call at `key` is computed by both sides of an update here: a call, in the

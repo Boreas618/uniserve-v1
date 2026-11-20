@@ -235,30 +235,86 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     Ok(())
 }
 
-/// Begins recording a call whose kernel runs elsewhere than [`call`] (a kernel of a deployment's
+/// Begins a call at `key` whose kernel runs elsewhere than [`call`] (a kernel of a deployment's
 /// module, which reaches this backend through `module` and `launch` alone): the modules it
-/// reaches from now on are its, until [`end_call`].
-pub fn begin_call() {
-    if let Some(context) = context::installed() {
+/// reaches from now on are its, until [`end_call`], and a profiler set on a context that captures
+/// places its probe before the call's launches, as [`call`] does for its own calls, under the
+/// operator the key names ([`profiler::Profiler::launch`]). Calls nest: each [`end_call`] ends the
+/// innermost call begun.
+///
+/// # Errors
+///
+/// [`Error::Launch`] when the probe cannot be launched; the call then carries no probe, and its
+/// [`end_call`] places none.
+pub fn begin_call(key: &str) -> Result<()> {
+    let Some(context) = context::installed() else {
+        return Ok(());
+    };
+    let (profiler, recording) = {
         let mut state = context.state();
-        if state.launches.is_some() {
+        let recording = state.launches.is_some();
+        if recording {
             state.reached = Some(Vec::new());
         }
+        (state.profiler.clone(), recording)
+    };
+
+    // The probe's site is kept for the call's end whether or not one was placed, so the ends
+    // pair with their beginnings.
+    let operator = interned(key.split('/').next().unwrap_or(key));
+    let probe = match (profiler, context.stream(), recording) {
+        (Some(profiler), Some(stream), true) => {
+            let range = profiler::path(&context.state().paths);
+            profiler
+                .launch(operator, key, &range, stream)
+                .map(|site| site.map(|site| (profiler, stream.clone(), site)))
+        }
+        _ => Ok(None),
+    };
+    let (site, failed) = match probe {
+        Ok(site) => (site, None),
+        Err(source) => (None, Some(source)),
+    };
+    context.state().sites.push(site);
+
+    match failed {
+        None => Ok(()),
+        Some(source) => Err(Error::Launch {
+            operator,
+            key: key.to_owned(),
+            source: Box::new(Error::Probe(source)),
+        }),
     }
 }
 
 /// Ends the call [`begin_call`] began, which resolved to the kernel `identity` registered at
 /// `path`: while the context records a launch table, the call adds the entry [`call`] adds for
-/// its own calls, under the operator its path names.
-pub fn end_call(path: &str, identity: &str) {
+/// its own calls, under the operator its path names, and the probe its beginning placed gets its
+/// stamp behind the call's launches.
+///
+/// # Errors
+///
+/// [`Error::Launch`] when the probe's stamp cannot be launched.
+pub fn end_call(path: &str, identity: &str) -> Result<()> {
     let Some(context) = context::installed() else {
-        return;
+        return Ok(());
     };
-    if context.state().launches.is_none() {
-        return;
+    let operator = interned(path.split('/').next().unwrap_or(path));
+    if context.state().launches.is_some() {
+        record(&context, operator, (path, identity), 0);
     }
-    let operator = path.split('/').next().unwrap_or(path);
-    record(&context, interned(operator), (path, identity), 0);
+
+    let site = context.state().sites.pop().flatten();
+    if let Some((profiler, stream, site)) = site {
+        profiler
+            .launched(site, &stream)
+            .map_err(|source| Error::Launch {
+                operator,
+                key: path.to_owned(),
+                source: Box::new(Error::Probe(source)),
+            })?;
+    }
+    Ok(())
 }
 
 /// The process's one copy of an operator's name a module's kernel is called by.

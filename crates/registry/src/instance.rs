@@ -846,14 +846,16 @@ fn link<H: Host>(linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
                 .map(|(path, entry)| (path.to_owned(), entry));
             let (path, module, result) = match resolved {
                 Some((path, entry)) => {
-                    caller.data_mut().host.begin_call(&key, &path);
+                    if let Err(error) = caller.data_mut().host.begin_call(&key, &path) {
+                        return Ok(status(&mut caller, Err(error)));
+                    }
                     let result = if caller.data_mut().host.compares(&key) {
                         compared(&mut caller, &key, entry, typed, (entries, count))?
                     } else {
                         launch_module(&mut caller, entry, typed)?
                     };
-                    caller.data_mut().host.end_call(&key, &path);
-                    (path, true, result)
+                    let ended = caller.data_mut().host.end_call(&key, &path);
+                    (path, true, result.and(ended))
                 }
                 None => {
                     let (arguments, outputs) = arguments(&mut caller, entries, count)?;

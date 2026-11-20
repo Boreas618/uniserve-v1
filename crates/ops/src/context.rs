@@ -103,6 +103,10 @@ pub(crate) struct State {
     /// The paths of the profiler ranges the forward is inside, outermost first. A range adds its
     /// path only while a launch table is being recorded, the table being its one reader.
     pub(crate) paths: Vec<String>,
+    /// The probes placed around the calls of a module's kernels in progress, innermost last
+    /// ([`crate::begin_call`]): the profiler, the stream and the site each one's exit stamp
+    /// takes, `None` for a call that carries no probe.
+    pub(crate) sites: Vec<Option<Site>>,
 
     /// The page-locked host memory lent as the input buffer: its address and size in bytes.
     pub(crate) input_memory: Option<(u64, u64)>,
@@ -114,6 +118,10 @@ pub(crate) struct State {
     /// host-to-device copies made while the stream was being captured, or under a meta context.
     pub(crate) input_copies: Vec<(u64, u64, u64)>,
 }
+
+/// A probe placed before a call's launches: the profiler that placed it, the stream it is on and
+/// the site its stamp behind the launches takes (`Profiler::launch`, `launched`).
+pub(crate) type Site = (Arc<dyn Profiler>, platform::Stream, u32);
 
 /// One axis of a forward's partition: the group its collectives go through and this rank's place
 /// in it, `None` on an axis the forward is not partitioned along.
@@ -595,6 +603,7 @@ impl State {
             breaks: None,
             launches: None,
             paths: Vec::new(),
+            sites: Vec::new(),
             input_memory: None,
             input_cursor: 0,
             input_peak: 0,
