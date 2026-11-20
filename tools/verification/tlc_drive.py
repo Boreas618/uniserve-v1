@@ -19,6 +19,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+import tool_paths as _tool_paths
+
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -966,7 +968,7 @@ def compile_driver(
     tmp_path: Path,
 ) -> Path:
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = "/root/.cargo/bin/rustc" if Path("/root/.cargo/bin/rustc").is_file() else "rustc"
+    rustc = _tool_paths.find_rustc()
     src_dir = tmp_path / "src"
     dummy_model = rust_hazards.ModelSpec(
         name=spec.name,

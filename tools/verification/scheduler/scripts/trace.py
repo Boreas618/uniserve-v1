@@ -20,6 +20,13 @@ import argparse
 import importlib.util
 import json
 import os
+import sys as _tp_sys
+import pathlib as _tp_pathlib
+_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
+if _tp_dir not in _tp_sys.path:
+    _tp_sys.path.insert(0, _tp_dir)
+import tool_paths as _tool_paths
+
 import re
 import subprocess
 import sys
@@ -30,7 +37,7 @@ HERE = Path(__file__).resolve().parent
 MODEL_DIR = HERE.parent
 VERIF_DIR = MODEL_DIR.parent
 REPO = VERIF_DIR.parents[1]
-TLA_TOOLS = Path(os.environ.get("TLA_TOOLS", "/workspace/dev/tools/tla"))
+TLA_TOOLS = _tool_paths.find_tla_tools()
 
 sys.path.insert(0, str(VERIF_DIR))
 import rust_hazards  # noqa: E402

@@ -155,9 +155,9 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).blocks@ == old(self).blocks@,
-            final(self).cache@ == old(self).cache@,
+            final(self).cache == old(self).cache,
             final(self).memories@ == old(self).memories@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         while self.quota.len() <= space as usize
             invariant
@@ -165,9 +165,9 @@ impl BufferPool {
                 self.now == old(self).now,
                 self.regions@ == old(self).regions@,
                 self.blocks@ == old(self).blocks@,
-                self.cache@ == old(self).cache@,
+                self.cache == old(self).cache,
                 self.memories@ == old(self).memories@,
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
             decreases (space as int) + 1 - self.quota@.len(),
         {
             let empty: Vec<(u64, u64)> = Vec::new();
@@ -186,9 +186,9 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).blocks@ == old(self).blocks@,
-            final(self).cache@ == old(self).cache@,
+            final(self).cache == old(self).cache,
             final(self).memories@ == old(self).memories@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
             final(self).quota@.len() == old(self).quota@.len(),
     {
         let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -778,11 +778,11 @@ impl BufferPool {
         while i < self.cache.len()
             invariant
                 self.inv(),
-                0 <= i <= self.cache@.len(),
-            decreases self.cache@.len() - i,
+                0 <= i <= self.cache.keys_spec().len(),
+            decreases self.cache.keys_spec().len() - i,
         {
             if self.entry_copy_in_at(i, region).is_some() {
-                cached.push(self.cache[i].0);
+                cached.push(*self.cache.key_at(i));
             }
             i = i + 1;
         }
@@ -1162,10 +1162,11 @@ impl BufferPool {
         let mut gi: usize = 0;
         while gi < self.groups.len()
             invariant
-                0 <= gi <= self.groups@.len(),
-            decreases self.groups@.len() - gi,
+                self.inv(),
+                0 <= gi <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - gi,
         {
-            let grp = &self.groups[gi].1;
+            let grp = self.groups.val_at(gi);
             acc = acc.union(Memories::one(grp.memory));
             let mut pi: usize = 0;
             while pi < grp.parts.len()
@@ -1193,6 +1194,7 @@ impl BufferPool {
         let mut bi: usize = 0;
         while bi < self.blocks.len()
             invariant
+                self.inv(),
                 0 <= bi <= self.blocks@.len(),
             decreases self.blocks@.len() - bi,
         {
@@ -1206,10 +1208,11 @@ impl BufferPool {
         let mut ci: usize = 0;
         while ci < self.copies.len()
             invariant
-                0 <= ci <= self.copies@.len(),
-            decreases self.copies@.len() - ci,
+                self.inv(),
+                0 <= ci <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - ci,
         {
-            let list = &self.copies[ci].1;
+            let list = self.copies.val_at(ci);
             let mut cj: usize = 0;
             while cj < list.len()
                 invariant
@@ -1680,11 +1683,12 @@ impl BufferPool {
         let mut i: usize = 0;
         while i < self.sessions.len()
             invariant
-                0 <= i <= self.sessions@.len(),
-            decreases self.sessions@.len() - i,
+                self.inv(),
+                0 <= i <= self.sessions.keys_spec().len(),
+            decreases self.sessions.keys_spec().len() - i,
         {
-            if self.sessions[i].1 == epoch {
-                return Some(self.sessions[i].0);
+            if *self.sessions.val_at(i) == epoch {
+                return Some(*self.sessions.key_at(i));
             }
             i = i + 1;
         }
@@ -1744,11 +1748,12 @@ impl BufferPool {
         let mut gi: usize = 0;
         while gi < self.groups.len()
             invariant
-                0 <= gi <= self.groups@.len(),
-            decreases self.groups@.len() - gi,
+                self.inv(),
+                0 <= gi <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - gi,
         {
-            if self.groups[gi].0.0 == client {
-                let grp = &self.groups[gi].1;
+            if self.groups.key_at(gi).0 == client {
+                let grp = self.groups.val_at(gi);
                 if !contains_u8(out.as_slice(), grp.slots) {
                     out.push(grp.slots);
                 }
@@ -1776,7 +1781,7 @@ impl BufferPool {
             gi = gi + 1;
         }
         if let Some(cidx) = self.classes_find(client) {
-            let clist = &self.classes[cidx].1;
+            let clist = &self.classes.val_at(cidx).0;
             let mut k: usize = 0;
             while k < clist.len()
                 invariant
@@ -1804,10 +1809,10 @@ impl BufferPool {
         while i < self.sessions.len()
             invariant
                 self.inv(),
-                0 <= i <= self.sessions@.len(),
-            decreases self.sessions@.len() - i,
+                0 <= i <= self.sessions.keys_spec().len(),
+            decreases self.sessions.keys_spec().len() - i,
         {
-            let client = self.sessions[i].0;
+            let client = *self.sessions.key_at(i);
             let list = self.named(client);
             let mut j: usize = 0;
             while j < list.len()
@@ -1844,7 +1849,7 @@ impl BufferPool {
         self.classes_insert(client, classes.0, classes.1);
         self.sessions_insert(client, epoch);
         if self.trial_find(epoch).is_none() {
-            self.trial.push((epoch, trial));
+            let _ = self.trial.insert(epoch, trial);
         }
         super::util::vec_reverse(&mut groups);
         while groups.len() > 0
@@ -1905,10 +1910,11 @@ impl BufferPool {
         let mut ci: usize = 0;
         while ci < self.copies.len()
             invariant
-                0 <= ci <= self.copies@.len(),
-            decreases self.copies@.len() - ci,
+                self.inv(),
+                0 <= ci <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - ci,
         {
-            let (q, rid) = self.copies[ci].0;
+            let (q, rid) = *self.copies.key_at(ci);
             if q.0 == client {
                 mine.push((q, rid.0));
             }
@@ -1931,7 +1937,7 @@ impl BufferPool {
             } else {
                 match self.copies_find(task) {
                     Some(cidx) => {
-                        let list = &self.copies[cidx].1;
+                        let list = self.copies.val_at(cidx);
                         let mut all_none = true;
                         let mut k: usize = 0;
                         while k < list.len()
@@ -1963,11 +1969,12 @@ impl BufferPool {
         let mut gi: usize = 0;
         while gi < self.groups.len()
             invariant
-                0 <= gi <= self.groups@.len(),
-            decreases self.groups@.len() - gi,
+                self.inv(),
+                0 <= gi <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - gi,
         {
-            if self.groups[gi].0.0 == client {
-                group_ids.push(self.groups[gi].0.1);
+            if self.groups.key_at(gi).0 == client {
+                group_ids.push(self.groups.key_at(gi).1);
             }
             gi = gi + 1;
         }
@@ -2030,11 +2037,12 @@ impl BufferPool {
         let mut oi: usize = 0;
         while oi < self.owners.len()
             invariant
-                0 <= oi <= self.owners@.len(),
-            decreases self.owners@.len() - oi,
+                self.inv(),
+                0 <= oi <= self.owners.keys_spec().len(),
+            decreases self.owners.keys_spec().len() - oi,
         {
-            if self.owners[oi].0.0 == client {
-                owner_ids.push(self.owners[oi].0.1);
+            if self.owners.key_at(oi).0 == client {
+                owner_ids.push(self.owners.key_at(oi).1);
             }
             oi = oi + 1;
         }
@@ -2088,45 +2096,45 @@ impl BufferPool {
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
         if let Some(tidx) = self.trial_find(epoch) {
-            self.trial[tidx].1 = false;
+            self.trial.set_val(tidx, false);
         }
         let mut i: usize = 0;
-        let ghost old_cache = self.cache@;
         while i < self.cache.len()
             invariant
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.cache@.len() == old_cache.len(),
-                forall|k: int| 0 <= k < self.cache@.len() ==> self.cache@[k].0 == old_cache[k].0,
-                0 <= i <= self.cache@.len(),
-            decreases self.cache@.len() - i,
+                0 <= i <= self.cache.keys_spec().len(),
+            decreases self.cache.keys_spec().len() - i,
         {
-            let dlen = self.cache[i].1.device.len();
+            let mut entry = super::Entry {
+                class: 0,
+                device: Vec::new(),
+                host: None,
+                tokens: 0,
+                remote: false,
+            };
+            self.cache.swap_val(i, &mut entry);
+            let dlen = entry.device.len();
             let mut d: usize = 0;
             while d < dlen
                 invariant
-                    self.inv(),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
-                    self.cache@.len() == old_cache.len(),
-                    forall|k: int| 0 <= k < self.cache@.len() ==> self.cache@[k].0 == old_cache[k].0,
-                    i < self.cache@.len(),
-                    dlen == self.cache@[i as int].1.device@.len(),
+                    dlen == entry.device@.len(),
                     0 <= d <= dlen,
                 decreases dlen - d,
             {
-                if self.cache[i].1.device[d].1 == Some(epoch) {
-                    let bid = self.cache[i].1.device[d].0;
-                    self.cache[i].1.device[d] = (bid, None);
+                if entry.device[d].1 == Some(epoch) {
+                    let bid = entry.device[d].0;
+                    entry.device.set(d, (bid, None));
                 }
                 d = d + 1;
             }
-            if let Some((hid, maker, enc)) = self.cache[i].1.host {
+            if let Some((hid, maker, enc)) = entry.host {
                 if maker == Some(epoch) {
-                    self.cache[i].1.host = Some((hid, None, enc));
+                    entry.host = Some((hid, None, enc));
                 }
             }
+            self.cache.swap_val(i, &mut entry);
             i = i + 1;
         }
     }
@@ -2141,12 +2149,12 @@ impl BufferPool {
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
         let on_trial = match self.trial_find(epoch) {
-            Some(idx) => self.trial[idx].1,
+            Some(idx) => *self.trial.val_at(idx),
             None => false,
         };
         if on_trial && self.session(epoch).is_none() {
             if let Some(idx) = self.trial_find(epoch) {
-                self.trial.remove(idx);
+                let _ = self.trial.remove_at(idx);
             }
             self.sweep();
             self.settle_counts();

@@ -8,7 +8,8 @@
 # model/ and properties/ on its include path, and its log is proof/<module>.log.
 # TLAPS_THREADS sets the threads of each (default 16).
 set -u
-T=${TLA_TOOLS:-/workspace/dev/tools/tla}
+source "$(dirname "$0")/../../scripts/env.sh"
+T=$(resolve_tla_tools)
 export PATH=$T/tlaps/bin:$T/jdk-21.0.13+9/bin:$PATH
 here=$(cd "$(dirname "$0")/.." && pwd)
 modules=${*:-ContextProof ContextStep1 ContextStep2 ContextStep3 ContextStep}

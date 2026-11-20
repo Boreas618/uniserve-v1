@@ -1,7 +1,8 @@
 #!/bin/bash
 # Proves ConnectionsProof and ConnectionsStep with TLAPS.
 set -u
-T=${TLA_TOOLS:-/workspace/dev/tools/tla}
+source "$(dirname "$0")/../../scripts/env.sh"
+T=$(resolve_tla_tools)
 export PATH=$T/tlaps/bin:$T/jdk-21.0.13+9/bin:$PATH
 here=$(cd "$(dirname "$0")/.." && pwd)
 modules=${*:-ConnectionsProof ConnectionsStep}

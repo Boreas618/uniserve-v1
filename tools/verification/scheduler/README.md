@@ -15,7 +15,7 @@ Its neighbours are the buffer pool of `specs/buffer-pool.md` §11 (each request 
 | `scripts/` | `tlc.sh`, one configuration; `suite.sh`, every run with the verdict expected of it (`design`, `hazards`, `witnesses`, `finality`, `executor`, `verus`, `trace`, `bidirectional`, `rust-hazards`); `prove.sh` and `z3-capped.sh`, the TLAPS proof; `verus.sh`, the in-place Verus proof of `core/src/scheduler.rs`; `steps.py`, step traces against the model; `trace.py`, Rust → TLC trace export and check; `tlc_drive.py`, bidirectional TLC → Rust replay; `rust_hazards.py`, Rust-side hazard checks |
 | `log.md` | Every run with the prediction written before it and its outcome |
 
-The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21 and TLAPS (`tlapm`) with z3, in `TLA_TOOLS` (default `/workspace/dev/tools/tla`). A configuration runs from `configs/` with `model/` and `properties/` as TLC's library; TLAPS proves a module in `proof/` with `model/` and `properties/` on its include path. TLC's states and logs go to `$TLC_LOGS`, by default `artifacts/verification/scheduler/` under the repository, and the states are removed when a run ends.
+The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21 and TLAPS (`tlapm`) with z3, in `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${UNISERVE_TOOLS_DIR:-../tools}/tla`). A configuration runs from `configs/` with `model/` and `properties/` as TLC's library; TLAPS proves a module in `proof/` with `model/` and `properties/` on its include path. TLC's states and logs go to `$TLC_LOGS`, by default `artifacts/verification/scheduler/` under the repository, and the states are removed when a run ends.
 
 | Configuration | What it searches |
 | --- | --- |

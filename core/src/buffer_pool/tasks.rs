@@ -44,7 +44,7 @@ impl BufferPool {
             Some(i) => i,
             None => return out,
         };
-        let copies = &self.copies[cidx].1;
+        let copies = self.copies.val_at(cidx);
         let mut i: usize = 0;
         while i < copies.len()
             invariant
@@ -111,10 +111,10 @@ impl BufferPool {
         while i < self.copies.len()
             invariant
                 self.inv(),
-                0 <= i <= self.copies@.len(),
-            decreases self.copies@.len() - i,
+                0 <= i <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - i,
         {
-            let list = &self.copies[i].1;
+            let list = self.copies.val_at(i);
             if list.len() > 0 {
                 if let Some(dl) = list[0].deadline {
                     if let Some(t) = dl.at() {
@@ -143,10 +143,10 @@ impl BufferPool {
         while i < self.copies.len()
             invariant
                 self.inv(),
-                0 <= i <= self.copies@.len(),
-            decreases self.copies@.len() - i,
+                0 <= i <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - i,
         {
-            let list = &self.copies[i].1;
+            let list = self.copies.val_at(i);
             let mut j: usize = 0;
             while j < list.len()
                 invariant
@@ -173,10 +173,10 @@ impl BufferPool {
             Some(i) => i,
             None => return Memories::NONE,
         };
-        let own = Memories::one(self.groups[gidx].1.memory);
+        let own = Memories::one(self.groups.val_at(gidx).memory);
         let mut acc = Memories::NONE;
-        if (class as usize) < self.groups[gidx].1.regions.len() {
-            let list = &self.groups[gidx].1.regions[class as usize];
+        if (class as usize) < self.groups.val_at(gidx).regions.len() {
+            let list = &self.groups.val_at(gidx).regions[class as usize];
             let mut i: usize = 0;
             while i < list.len()
                 invariant
@@ -188,8 +188,8 @@ impl BufferPool {
                 i = i + 1;
             }
         }
-        if (class as usize) < self.groups[gidx].1.receives.len() {
-            let list = &self.groups[gidx].1.receives[class as usize];
+        if (class as usize) < self.groups.val_at(gidx).receives.len() {
+            let list = &self.groups.val_at(gidx).receives[class as usize];
             let mut i: usize = 0;
             while i < list.len()
                 invariant
@@ -220,15 +220,15 @@ impl BufferPool {
         while i < stated.len()
             invariant
                 self.inv(),
-                gidx < self.groups@.len(),
+                gidx < self.groups.keys_spec().len(),
                 0 <= i <= stated@.len(),
             decreases stated@.len() - i,
         {
             let r = stated[i];
-            let in_reg = (class as usize) < self.groups[gidx].1.regions.len()
-                && contains_u8(self.groups[gidx].1.regions[class as usize].as_slice(), r.0);
-            let in_rec = (class as usize) < self.groups[gidx].1.receives.len()
-                && contains_u8(self.groups[gidx].1.receives[class as usize].as_slice(), r.0);
+            let in_reg = (class as usize) < self.groups.val_at(gidx).regions.len()
+                && contains_u8(self.groups.val_at(gidx).regions[class as usize].as_slice(), r.0);
+            let in_rec = (class as usize) < self.groups.val_at(gidx).receives.len()
+                && contains_u8(self.groups.val_at(gidx).receives[class as usize].as_slice(), r.0);
             if in_reg || in_rec {
                 out.push(r);
             }
@@ -260,18 +260,18 @@ impl BufferPool {
             Ok(i) => i,
             Err(c) => return Err(c),
         };
-        let writer = self.owners[oidx].1.group;
+        let writer = self.owners.val_at(oidx).group;
         if let Err(c) = self.class(client, class) {
             return Err(c);
         }
         if let Err(c) = self.stamped(client, &after) {
             return Err(c);
         }
-        if (class as usize) >= self.owners[oidx].1.tables.len() {
+        if (class as usize) >= self.owners.val_at(oidx).tables.len() {
             return Err(Cause::Position);
         }
         let (block_id, private) =
-            match super::table_get(self.owners[oidx].1.tables[class as usize].as_slice(), at) {
+            match super::table_get(self.owners.val_at(oidx).tables[class as usize].as_slice(), at) {
                 Some(Held::Private(bid)) => (bid, true),
                 Some(Held::Shared(bid)) => (bid, false),
                 None => return Err(Cause::Position),
@@ -283,17 +283,17 @@ impl BufferPool {
         if self.replicating(client, owner, Some((class, at, group))) {
             return Err(Cause::Position);
         }
-        let regions = if (class as usize) < self.groups[ridx].1.regions.len() {
-            clone_vec_u8(&self.groups[ridx].1.regions[class as usize])
+        let regions = if (class as usize) < self.groups.val_at(ridx).regions.len() {
+            clone_vec_u8(&self.groups.val_at(ridx).regions[class as usize])
         } else {
             Vec::new()
         };
-        let receives = if (class as usize) < self.groups[ridx].1.receives.len() {
-            clone_vec_u8(&self.groups[ridx].1.receives[class as usize])
+        let receives = if (class as usize) < self.groups.val_at(ridx).receives.len() {
+            clone_vec_u8(&self.groups.val_at(ridx).receives[class as usize])
         } else {
             Vec::new()
         };
-        let reader_memory = Memories::one(self.groups[ridx].1.memory);
+        let reader_memory = Memories::one(self.groups.val_at(ridx).memory);
         let blk_regions = self.block_regions(block_id);
         if !contains_u8(blk_regions.as_slice(), from)
             || (regions.len() == 0 && receives.len() == 0)
@@ -332,8 +332,8 @@ impl BufferPool {
         // holds its content in the memory of the run its writer wrote.
         let own = self.memory(client, writer);
         let written = match self.groups_find(client, writer) {
-            Some(widx) if (class as usize) < self.groups[widx].1.regions.len() => {
-                clone_vec_u8(&self.groups[widx].1.regions[class as usize])
+            Some(widx) if (class as usize) < self.groups.val_at(widx).regions.len() => {
+                clone_vec_u8(&self.groups.val_at(widx).regions[class as usize])
             }
             _ => Vec::new(),
         };
@@ -511,7 +511,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
             match res {
                 Some(Deferred::Replicate { rest, .. }) => rest@.len() == 0,
                 None => true,
@@ -564,8 +564,8 @@ impl BufferPool {
         }
 
         let held = match self.owners_find(client, owner) {
-            Some(oidx) if (class as usize) < self.owners[oidx].1.tables.len() => {
-                match super::table_get(self.owners[oidx].1.tables[class as usize].as_slice(), at) {
+            Some(oidx) if (class as usize) < self.owners.val_at(oidx).tables.len() => {
+                match super::table_get(self.owners.val_at(oidx).tables[class as usize].as_slice(), at) {
                     Some(h) => h.block_id() == block_id,
                     None => false,
                 }
@@ -607,7 +607,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= ti <= target_list@.len(),
             decreases target_list@.len() - ti,
         {
@@ -669,8 +669,8 @@ impl BufferPool {
             }
         }
         let held = match self.owners_find(client, owner) {
-            Some(oidx) if (class as usize) < self.owners[oidx].1.tables.len() => {
-                match super::table_get(self.owners[oidx].1.tables[class as usize].as_slice(), at) {
+            Some(oidx) if (class as usize) < self.owners.val_at(oidx).tables.len() => {
+                match super::table_get(self.owners.val_at(oidx).tables[class as usize].as_slice(), at) {
                     Some(h) => h.block_id() == block_id,
                     None => false,
                 }
@@ -696,10 +696,10 @@ impl BufferPool {
         while i < self.copies.len()
             invariant
                 self.inv(),
-                0 <= i <= self.copies@.len(),
-            decreases self.copies@.len() - i,
+                0 <= i <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - i,
         {
-            let list = &self.copies[i].1;
+            let list = self.copies.val_at(i);
             let mut j: usize = 0;
             while j < list.len()
                 invariant
@@ -941,10 +941,11 @@ impl BufferPool {
             let mut ci: usize = 0;
             while ci < self.copies.len() && !putting
                 invariant
-                    0 <= ci <= self.copies@.len(),
-                decreases self.copies@.len() - ci,
+                    self.inv(),
+                    0 <= ci <= self.copies.keys_spec().len(),
+                decreases self.copies.keys_spec().len() - ci,
             {
-                let list = &self.copies[ci].1;
+                let list = self.copies.val_at(ci);
                 let mut cj: usize = 0;
                 while cj < list.len()
                     invariant
@@ -1024,18 +1025,21 @@ impl BufferPool {
             Some(i) => i,
             None => return,
         };
-        if self.copies[cidx].1.len() == 0 {
+        if self.copies.val_at(cidx).len() == 0 {
             return;
         }
-        let is_tier_task = match self.copies[cidx].1[0].to {
-            Target::Entry { .. } => self.copies[cidx].1[0].deadline.is_some(),
+        let is_tier_task = match self.copies.val_at(cidx)[0].to {
+            Target::Entry { .. } => self.copies.val_at(cidx)[0].deadline.is_some(),
             _ => false,
         };
         if !is_tier_task {
             return;
         }
-        let copy = self.copies[cidx].1.remove(0);
-        let last = self.copies[cidx].1.len() == 0;
+        let mut copy_list: Vec<Copy> = Vec::new();
+        self.copies.swap_val(cidx, &mut copy_list);
+        let copy = copy_list.remove(0);
+        let last = copy_list.len() == 0;
+        self.copies.swap_val(cidx, &mut copy_list);
         let (key, remote) = match copy.to {
             Target::Entry { key, remote } => (key, remote),
             _ => {
@@ -1055,20 +1059,29 @@ impl BufferPool {
                 None => None,
             };
             let done_ok = match self.cache_find(&key) {
-                Ok(eidx) if remote => {
-                    let same = match self.cache[eidx].1.host {
+                Some(eidx) if remote => {
+                    let same = match self.cache.val_at(eidx).host {
                         Some((hid, _, _)) => hid == copy.write,
                         None => false,
                     };
                     if same {
-                        self.cache[eidx].1.remote = true;
+                        let mut entry = super::Entry {
+                            class: 0,
+                            device: Vec::new(),
+                            host: None,
+                            tokens: 0,
+                            remote: false,
+                        };
+                        self.cache.swap_val(eidx, &mut entry);
+                        entry.remote = true;
+                        self.cache.swap_val(eidx, &mut entry);
                     }
                     same
                 }
-                Err(_) if remote => false,
-                Ok(eidx) => {
-                    let entry_class = self.cache[eidx].1.class;
-                    let has_host = self.cache[eidx].1.host.is_some();
+                None if remote => false,
+                Some(eidx) => {
+                    let entry_class = self.cache.val_at(eidx).class;
+                    let has_host = self.cache.val_at(eidx).host.is_some();
                     if !has_host && class == Some(entry_class) {
                         match written {
                             Some((_, encoding)) => {
@@ -1081,14 +1094,14 @@ impl BufferPool {
                             None => false,
                         }
                     } else {
-                        let (maker, holds) = match self.cache[eidx].1.host {
+                        let (maker, holds) = match self.cache.val_at(eidx).host {
                             Some((hid, m, _)) => (m, self.block_valid(hid).holds(copy.memory)),
                             None => (None, false),
                         };
                         class == Some(entry_class) && self.visible(maker, task.0.0) && holds
                     }
                 }
-                Err(_) => match written {
+                None => match written {
                     None => false,
                     Some((c, encoding)) => {
                         self.retain_block(copy.write);
@@ -1238,11 +1251,11 @@ impl BufferPool {
                 self.inv(),
                 self.now == now,
                 self.regions@.len() == old(self).regions@.len(),
-                0 <= i <= self.copies@.len(),
-            decreases self.copies@.len() - i,
+                0 <= i <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - i,
         {
-            let task = self.copies[i].0;
-            let list = &self.copies[i].1;
+            let task = *self.copies.key_at(i);
+            let list = self.copies.val_at(i);
             if list.len() > 0 {
                 if let Some(dl) = list[0].deadline {
                     if let Some(t) = dl.at() {
@@ -1274,26 +1287,25 @@ impl BufferPool {
                     continue;
                 }
             };
-            let list_len = self.copies[cidx].1.len();
+            let mut list: Vec<Copy> = Vec::new();
+            self.copies.swap_val(cidx, &mut list);
+            let list_len = list.len();
             let mut j: usize = 0;
             while j < list_len
                 invariant
-                    self.inv(),
-                    self.now == now,
-                    self.regions@.len() == old(self).regions@.len(),
-                    cidx < self.copies@.len(),
-                    list_len == self.copies@[cidx as int].1@.len(),
+                    list_len == list@.len(),
                     0 <= j <= list_len,
                 decreases list_len - j,
             {
-                self.copies[cidx].1[j].deadline = Some(Deadline::Passed);
+                list[j].deadline = Some(Deadline::Passed);
                 j = j + 1;
             }
             let target = if list_len > 0 {
-                Some(self.copies[cidx].1[0].to)
+                Some(list[0].to)
             } else {
                 None
             };
+            self.copies.swap_val(cidx, &mut list);
             let completion = match target {
                 Some(Target::Entry { remote: true, .. }) => match self.responses_remove(task) {
                     Some(keys) => Some(Completion::Stored { keys }),

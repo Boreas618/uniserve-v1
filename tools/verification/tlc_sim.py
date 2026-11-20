@@ -13,6 +13,8 @@ import argparse
 import glob
 import json
 import os
+import tool_paths as _tool_paths
+
 import re
 import shutil
 import subprocess
@@ -21,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 REPO = Path(__file__).resolve().parents[2]
-TLA_TOOLS = Path(os.environ.get("TLA_TOOLS", "/workspace/dev/tools/tla"))
+TLA_TOOLS = _tool_paths.find_tla_tools()
 
 
 def find_java() -> str:

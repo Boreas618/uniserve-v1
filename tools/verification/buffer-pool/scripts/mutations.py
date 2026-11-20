@@ -61,16 +61,16 @@ MUTATIONS = {
             (
                 "mod.rs",
                 """            if let Some(gidx) = self.groups_find(client, group) {
-                if self.groups[gidx].1.completed < stamp {""",
+                if self.groups.val_at(gidx).completed < stamp {""",
                 """            if let Some(gidx) = self.groups_find(client, group) {
-                if false && self.groups[gidx].1.completed < stamp {""",
+                if false && self.groups.val_at(gidx).completed < stamp {""",
             ),
             (
                 "mod.rs",
                 """                if let Some(gidx) = self.groups_find(client, group) {
-                    if self.groups[gidx].1.completed < stamp {""",
+                    if self.groups.val_at(gidx).completed < stamp {""",
                 """                if let Some(gidx) = self.groups_find(client, group) {
-                    if false && self.groups[gidx].1.completed < stamp {""",
+                    if false && self.groups.val_at(gidx).completed < stamp {""",
             ),
         ],
     ),
@@ -114,9 +114,9 @@ MUTATIONS = {
                 """        // R4: a key that is cached keeps its block; this one stays private.
         if cached {""",
                 """        let holds = match self.owners_find(client, owner) {
-            Some(oidx) if (class as usize) < self.owners[oidx].1.tables.len() => {
+            Some(oidx) if (class as usize) < self.owners.val_at(oidx).tables.len() => {
                 matches!(
-                    table_get(self.owners[oidx].1.tables[class as usize].as_slice(), at),
+                    table_get(self.owners.val_at(oidx).tables[class as usize].as_slice(), at),
                     Some(Held::Private(other)) if other == block
                 )
             }

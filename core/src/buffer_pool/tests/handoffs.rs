@@ -169,9 +169,9 @@ fn an_import_with_multiple_block_sizes_in_one_region_checks_and_packs_all_sizes(
         pool.take(QUEUE, id, request);
         pool.check().unwrap();
         let completion = drain_completions(pool)
-            .into_iter()
-            .find(|(queue, done, _)| *queue == QUEUE && *done == id)
-            .map(|(.., completion)| completion);
+.into_iter()
+.find(|(queue, done, _)| *queue == QUEUE && *done == id)
+.map(|(.., completion)| completion);
         (id, completion)
     };
 
@@ -183,8 +183,8 @@ fn an_import_with_multiple_block_sizes_in_one_region_checks_and_packs_all_sizes(
                 group: PREFILL
             }
         )
-        .1,
-        Some(Completion::Attached { .. })
+.1,
+        Some(Completion::Attached {.. })
     ));
     assert!(matches!(
         ask(
@@ -197,8 +197,8 @@ fn an_import_with_multiple_block_sizes_in_one_region_checks_and_packs_all_sizes(
                 units: 0,
             }
         )
-        .1,
-        Some(Completion::Allocated { .. })
+.1,
+        Some(Completion::Allocated {.. })
     ));
     assert!(matches!(
         ask(
@@ -211,8 +211,8 @@ fn an_import_with_multiple_block_sizes_in_one_region_checks_and_packs_all_sizes(
                 units: 0,
             }
         )
-        .1,
-        Some(Completion::Allocated { .. })
+.1,
+        Some(Completion::Allocated {.. })
     ));
     assert_eq!(
         ask(
@@ -223,7 +223,7 @@ fn an_import_with_multiple_block_sizes_in_one_region_checks_and_packs_all_sizes(
                 after: Vec::new(),
             }
         )
-        .1,
+.1,
         Some(Completion::Done)
     );
     assert!(matches!(
@@ -234,8 +234,8 @@ fn an_import_with_multiple_block_sizes_in_one_region_checks_and_packs_all_sizes(
                 group: DECODE
             }
         )
-        .1,
-        Some(Completion::Attached { .. })
+.1,
+        Some(Completion::Attached {.. })
     ));
 
     // Import 1-unit KV class FIRST and 4-unit STATE class SECOND into the remaining 5 units.
@@ -275,8 +275,8 @@ fn an_import_with_multiple_block_sizes_in_one_region_checks_and_packs_all_sizes(
                 group: DECODE
             }
         )
-        .1,
-        Some(Completion::Attached { .. })
+.1,
+        Some(Completion::Attached {.. })
     ));
     let (_, full) = ask(
         &mut pool,
@@ -425,7 +425,7 @@ fn a_borrow_holds_the_lent_blocks_until_its_peer_releases_them() {
 }
 
 /// Two replicas that each take prefills and decodes, one KV unit each, and two requests passed
-/// off across them (D8 of `specs/kv-data-plane.md` §2): each prefill's lend holds its replica's
+/// off across them: each prefill's lend holds its replica's
 /// only unit, so each continuation's import, which reserves the decode's blocks only once the
 /// lend it reads stands, finds no room on its replica, and asked again it still finds none: a
 /// wait across the two replicas that neither replica's admission sees. The lends' leases end
@@ -460,8 +460,8 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
         fixture.pool.grant(space, 0, 1 << 20);
         let name = format!("units of replica {session}");
         let units = fixture
-            .pool
-            .open_region(&name, Medium::Device, space, (64, 64), 1, 1, 2);
+.pool
+.open_region(&name, Medium::Device, space, (64, 64), 1, 1, 2);
         let regions = vec![vec![units], Vec::new(), vec![5, 6], vec![5]];
         fixture.pool.open(
             session,
@@ -487,7 +487,7 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
         };
         assert!(matches!(
             asked(&mut fixture, queue, attach(1)),
-            Some(Completion::Attached { .. })
+            Some(Completion::Attached {.. })
         ));
         let allocate = Request::Allocate {
             owner: OwnerId(1),
@@ -498,7 +498,7 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
         };
         assert!(matches!(
             asked(&mut fixture, queue, allocate),
-            Some(Completion::Allocated { .. })
+            Some(Completion::Allocated {.. })
         ));
         let lend = Request::Lend {
             owner: OwnerId(1),
@@ -508,7 +508,7 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
         assert_eq!(asked(&mut fixture, queue, lend), Some(Completion::Done));
         assert!(matches!(
             asked(&mut fixture, queue, attach(2)),
-            Some(Completion::Attached { .. })
+            Some(Completion::Attached {.. })
         ));
     }
 
@@ -546,7 +546,7 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
         };
         assert!(matches!(
             asked(&mut fixture, queue, allocate),
-            Some(Completion::Allocated { .. })
+            Some(Completion::Allocated {.. })
         ));
         assert_eq!(fixture.free(units), 0);
     }
@@ -646,7 +646,7 @@ fn tasks_past_their_deadlines_at_one_tick_are_responded_to_in_the_order_of_their
     // keep them in, so a replay of its inputs produces the same completions.
     let mut fixture = Fixture::with_host_units(8);
     let ids: Vec<RequestId> = (0..8u64)
-        .map(|index| {
+.map(|index| {
             fixture.submit(
                 QUEUE,
                 Request::Prefetch {
@@ -658,15 +658,15 @@ fn tasks_past_their_deadlines_at_one_tick_are_responded_to_in_the_order_of_their
                 },
             )
         })
-        .collect();
+.collect();
     assert_eq!(drain_started(&mut fixture.pool).len(), 8);
 
     fixture.pool.tick(100);
     fixture.checked();
     let responded: Vec<RequestId> = fixture
-        .drain_completions()
-        .into_iter()
-        .map(|(_, request, completion)| {
+.drain_completions()
+.into_iter()
+.map(|(_, request, completion)| {
             assert_eq!(
                 completion,
                 Completion::Prefetched {
@@ -676,13 +676,13 @@ fn tasks_past_their_deadlines_at_one_tick_are_responded_to_in_the_order_of_their
             );
             request
         })
-        .collect();
+.collect();
     let by_deadline: Vec<RequestId> = ids.iter().rev().copied().collect();
     assert_eq!(responded, by_deadline);
     let stopped: Vec<RequestId> = drain_stopped(&mut fixture.pool)
-        .into_iter()
-        .map(|(_, request)| request)
-        .collect();
+.into_iter()
+.map(|(_, request)| request)
+.collect();
     assert_eq!(stopped, by_deadline);
 }
 
@@ -734,10 +734,10 @@ fn a_prefetch_into_a_full_host_tier_evicts_in_the_order_and_names_what_it_evicte
     );
     // The listing states the installed order's key first; the tiers are read by key.
     let mut host: Vec<(Key, u8)> = fixture
-        .listing()
-        .into_iter()
-        .map(|(key, _, _, tiers, _, _)| (key, tiers & 0b010))
-        .collect();
+.listing()
+.into_iter()
+.map(|(key, _, _, tiers, _, _)| (key, tiers & 0b010))
+.collect();
     host.sort_unstable();
     assert_eq!(host, [(key(1), 0b010), (key(2), 0), (key(5), 0b010)]);
 }

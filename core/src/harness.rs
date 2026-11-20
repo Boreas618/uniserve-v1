@@ -1,4 +1,4 @@
-//! One verification harness for every [`Machine`] (`specs/core.md` §2.1, §8 C2).
+//! One verification harness for every [`Machine`].
 //!
 //! Replaces separate per-machine harnesses with three shared operations over any [`Machine`]:
 //! - [`enumerate`]: breadth-first exploration of small configurations with state deduplication,
@@ -325,7 +325,7 @@ mod tests {
             caught.as_deref(),
             Ok([MutationResult {
                 rule: "drop_bounds_guard",
-                ..
+..
             }])
         ));
     }

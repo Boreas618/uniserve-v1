@@ -10,6 +10,13 @@ Usage:
 import argparse
 import json
 import os
+import sys as _tp_sys
+import pathlib as _tp_pathlib
+_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
+if _tp_dir not in _tp_sys.path:
+    _tp_sys.path.insert(0, _tp_dir)
+import tool_paths as _tool_paths
+
 import re
 import subprocess
 import sys
@@ -444,7 +451,7 @@ def check_file(path, work_root, tlc):
 
 def export_traces(repo_root, trace_root):
     env = dict(os.environ)
-    env["PATH"] = f"/root/.cargo/bin:{env.get('PATH', '')}"
+    env = _tool_paths.cargo_env()
     env["CARGO_TARGET_DIR"] = env.get(
         "CARGO_TARGET_DIR", str(repo_root / "target" / "trace-align")
     )

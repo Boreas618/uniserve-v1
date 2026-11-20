@@ -34,7 +34,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let client = task.0.0;
         let mut i: usize = 0;
@@ -43,7 +43,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= i <= copies@.len(),
             decreases copies@.len() - i,
         {
@@ -53,7 +53,7 @@ impl BufferPool {
                     self.inv(),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
-                    self.groups@ == old(self).groups@,
+                    self.groups == old(self).groups,
                     i < copies@.len(),
                     0 <= r <= copies@[i as int].reads@.len(),
                 decreases copies@[i as int].reads@.len() - r,
@@ -79,7 +79,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         if self.live(client, &copy) {
             self.disown_block(copy.write);
@@ -90,7 +90,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= r <= copy.reads@.len(),
             decreases copy.reads@.len() - r,
         {
@@ -107,18 +107,18 @@ impl BufferPool {
             self.inv(),
     {
         let slot = match self.owners_find(client, owner) {
-            Some(idx) => self.owners[idx].1.slot,
+            Some(idx) => self.owners.val_at(idx).slot,
             None => return false,
         };
         let mut i: usize = 0;
         while i < self.copies.len()
             invariant
                 self.inv(),
-                0 <= i <= self.copies@.len(),
-            decreases self.copies@.len() - i,
+                0 <= i <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - i,
         {
-            if self.copies[i].0.0.0 == client {
-                let list = &self.copies[i].1;
+            if self.copies.key_at(i).0.0 == client {
+                let list = self.copies.val_at(i);
                 let mut j: usize = 0;
                 while j < list.len()
                     invariant
@@ -160,7 +160,7 @@ impl BufferPool {
             self.inv(),
     {
         match self.classes_find(client) {
-            Some(idx) => Ok(self.classes[idx].2),
+            Some(idx) => Ok(self.classes.val_at(idx).1),
             None => Err(Cause::Class),
         }
     }
@@ -256,7 +256,7 @@ impl BufferPool {
     {
         let client = queue.0;
         let group = match self.settled(client, owner) {
-            Ok(idx) => self.owners[idx].1.group,
+            Ok(idx) => self.owners.val_at(idx).group,
             Err(c) => return Err(c),
         };
         if let Err(c) = self.class(client, class) {
@@ -331,10 +331,10 @@ impl BufferPool {
         while i < self.copies.len()
             invariant
                 self.inv(),
-                0 <= i <= self.copies@.len(),
-            decreases self.copies@.len() - i,
+                0 <= i <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - i,
         {
-            let list = &self.copies[i].1;
+            let list = self.copies.val_at(i);
             let mut j: usize = 0;
             while j < list.len()
                 invariant
@@ -369,7 +369,7 @@ impl BufferPool {
     {
         let client = queue.0;
         let group = match self.settled(client, owner) {
-            Ok(idx) => self.owners[idx].1.group,
+            Ok(idx) => self.owners.val_at(idx).group,
             Err(c) => return Err(c),
         };
         if let Err(c) = self.class(client, class) {
@@ -394,10 +394,10 @@ impl BufferPool {
         {
             let key = keys[ki];
             let cidx = match self.cache_find(&key) {
-                Ok(idx) if self.cache[idx].1.class == class => idx,
+                Some(idx) if self.cache.val_at(idx).class == class => idx,
                 _ => break,
             };
-            let (host_id, written) = match self.cache[cidx].1.host {
+            let (host_id, written) = match self.cache.val_at(cidx).host {
                 Some((h_id, maker, w))
                     if self.visible(maker, client) && self.loadable(client, group, class, h_id) =>
                 {
@@ -407,17 +407,17 @@ impl BufferPool {
             };
             // Find existing device copy in `region`, if any.
             let mut dev_found: Option<(BlockId, Option<u64>)> = None;
-            let dev_len = self.cache[cidx].1.device.len();
+            let dev_len = self.cache.val_at(cidx).device.len();
             let mut di: usize = 0;
             while di < dev_len
                 invariant
                     self.inv(),
-                    cidx < self.cache@.len(),
-                    dev_len == self.cache@[cidx as int].1.device@.len(),
+                    cidx < self.cache.keys_spec().len(),
+                    dev_len == self.cache.vals_spec()[cidx as int].device@.len(),
                     0 <= di <= dev_len,
                 decreases dev_len - di,
             {
-                let (bid, maker) = self.cache[cidx].1.device[di];
+                let (bid, maker) = self.cache.val_at(cidx).device[di];
                 if self.block_region(bid) == region {
                     dev_found = Some((bid, maker));
                     break;
@@ -656,41 +656,41 @@ impl BufferPool {
         while ki < keys.len()
             invariant
                 self.inv(),
-                gidx < self.groups@.len(),
+                gidx < self.groups.keys_spec().len(),
                 0 <= ki <= keys@.len(),
             decreases keys@.len() - ki,
         {
             let key = keys[ki];
             let cidx = match self.cache_find(&key) {
-                Ok(idx) => idx,
-                Err(_) => {
+                Some(idx) => idx,
+                None => {
                     ki = ki + 1;
                     continue;
                 }
             };
-            let entry_class = self.cache[cidx].1.class;
-            if (entry_class as usize) >= self.groups[gidx].1.regions.len() {
+            let entry_class = self.cache.val_at(cidx).class;
+            if (entry_class as usize) >= self.groups.val_at(gidx).regions.len() {
                 ki = ki + 1;
                 continue;
             }
             // Find a device copy in one of the group's regions for `entry_class`.
             let mut dev_id: Option<BlockId> = None;
-            let dev_len = self.cache[cidx].1.device.len();
+            let dev_len = self.cache.val_at(cidx).device.len();
             let mut di: usize = 0;
             while di < dev_len
                 invariant
                     self.inv(),
-                    gidx < self.groups@.len(),
-                    cidx < self.cache@.len(),
-                    (entry_class as usize) < self.groups@[gidx as int].1.regions@.len(),
-                    dev_len == self.cache@[cidx as int].1.device@.len(),
+                    gidx < self.groups.keys_spec().len(),
+                    cidx < self.cache.keys_spec().len(),
+                    (entry_class as usize) < self.groups.vals_spec()[gidx as int].regions@.len(),
+                    dev_len == self.cache.vals_spec()[cidx as int].device@.len(),
                     0 <= di <= dev_len,
                 decreases dev_len - di,
             {
-                let (bid, dev_maker) = self.cache[cidx].1.device[di];
+                let (bid, dev_maker) = self.cache.val_at(cidx).device[di];
                 let breg = self.block_region(bid);
                 let in_own = super::util::contains_u8(
-                    self.groups[gidx].1.regions[entry_class as usize].as_slice(),
+                    self.groups.val_at(gidx).regions[entry_class as usize].as_slice(),
                     breg,
                 );
                 if in_own && self.block_valid(bid).meets(memory) && self.visible(dev_maker, client) {
@@ -707,7 +707,7 @@ impl BufferPool {
                 }
             };
             let parts = self.parts(client, group, entry_class);
-            let (fill_host, write_parts) = match self.cache[cidx].1.host {
+            let (fill_host, write_parts) = match self.cache.val_at(cidx).host {
                 None => (None, parts),
                 Some((host_id, made, _)) => {
                     let lacking = self.block_valid(host_id).lacking(parts);
@@ -873,7 +873,7 @@ impl BufferPool {
     {
         let client = queue.0;
         let (group, slot) = match self.settled(client, owner) {
-            Ok(idx) => (self.owners[idx].1.group, self.owners[idx].1.slot),
+            Ok(idx) => (self.owners.val_at(idx).group, self.owners.val_at(idx).slot),
             Err(c) => return Err(c),
         };
         // R1: one save or restore of an owner's slot at a time.
@@ -962,7 +962,7 @@ impl BufferPool {
     {
         let client = queue.0;
         let (group, slot) = match self.settled(client, owner) {
-            Ok(idx) => (self.owners[idx].1.group, self.owners[idx].1.slot),
+            Ok(idx) => (self.owners.val_at(idx).group, self.owners.val_at(idx).slot),
             Err(c) => return Err(c),
         };
         if self.copied(client, owner) {
@@ -973,10 +973,10 @@ impl BufferPool {
             Err(c) => return Err(c),
         };
         let cidx = match self.cache_find(&key) {
-            Ok(idx) if self.cache[idx].1.class == trajectory => idx,
+            Some(idx) if self.cache.val_at(idx).class == trajectory => idx,
             _ => return Err(Cause::Key),
         };
-        let (host_id, written) = match self.cache[cidx].1.host {
+        let (host_id, written) = match self.cache.val_at(cidx).host {
             Some((h_id, maker, w))
                 if self.visible(maker, client) && self.loadable(client, group, trajectory, h_id) =>
             {
@@ -1039,7 +1039,7 @@ impl BufferPool {
     {
         let run_by_worker = match self.copies_find((queue, copy)) {
             Some(cidx) => {
-                let list = &self.copies[cidx].1;
+                let list = self.copies.val_at(cidx);
                 let mut all_none = true;
                 let mut i: usize = 0;
                 while i < list.len()
@@ -1061,10 +1061,11 @@ impl BufferPool {
         let mut gi: usize = 0;
         while gi < self.groups.len() && !waits
             invariant
-                0 <= gi <= self.groups@.len(),
-            decreases self.groups@.len() - gi,
+                self.inv(),
+                0 <= gi <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - gi,
         {
-            let deferred = &self.groups[gi].1.deferred;
+            let deferred = &self.groups.val_at(gi).deferred;
             let mut di: usize = 0;
             while di < deferred.len()
                 invariant
@@ -1117,7 +1118,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let client = queue.0;
         let mut copies = match self.copies_remove((queue, copy)) {
@@ -1134,7 +1135,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
             decreases copies@.len(),
         {
             let cp = match copies.pop() {
@@ -1159,7 +1160,7 @@ impl BufferPool {
                         };
                         duplicate = is_dup;
                         if let Some(oidx) = self.owners_find(client, owner) {
-                            if (class as usize) < self.owners[oidx].1.tables.len() {
+                            if (class as usize) < self.owners.val_at(oidx).tables.len() {
                                 self.retain_block(held.block_id());
                                 if held.is_private() {
                                     self.own_block(held.block_id());
@@ -1211,7 +1212,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let response = if duplicate {
             Completion::Duplicate
@@ -1247,7 +1248,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let is_save = copy.reads.len() > 0 && self.block_class(copy.reads[0]).is_none();
         let response = if is_save {
@@ -1270,7 +1271,7 @@ impl BufferPool {
         };
         let maker = self.made_by(client);
         let cidx = self.cache_ensure(key, class, 0);
-        if self.cache[cidx].1.host.is_none() {
+        if self.cache.val_at(cidx).host.is_none() {
             self.retain_block(copy.write);
             self.cache_set_host(cidx, Some((copy.write, maker, written)));
             self.set_block_cached(copy.write, Some(key));

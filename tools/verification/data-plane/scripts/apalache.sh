@@ -7,7 +7,8 @@
 # temporary directory), which it is run in; a relative `--out-dir` is that
 # directory's.
 set -u
-T=${TLA_TOOLS:-/workspace/dev/tools/tla}
+source "$(dirname "$0")/../../scripts/env.sh"
+T=$(resolve_tla_tools)
 export JAVA_HOME=$T/jdk-21.0.13+9 PATH=$T/jdk-21.0.13+9/bin:$PATH
 here=$(cd "$(dirname "$0")/.." && pwd)
 work=${APALACHE_WORK:-$(mktemp -d)}

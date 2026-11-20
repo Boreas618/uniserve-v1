@@ -17,6 +17,7 @@
 //! marked where it stands. The design model is `tools/verification/buffer-pool`,
 //! mirrored 1-to-1 in [`spec`].
 
+mod bridge;
 mod copies;
 mod holds;
 pub mod image;
@@ -36,7 +37,7 @@ pub use machine::{Input, Output, SpanEvent};
 use std::time::Duration;
 use vstd::prelude::*;
 
-use crate::collections::FifoQueue;
+use crate::collections::{DenseMap, FifoQueue};
 use crate::key::Key;
 use crate::storage::{
     Cause, Completion, GroupId, Groups, Medium, OwnerId, Request, RequestId, Segments, Stamps,
@@ -51,11 +52,11 @@ pub use crate::storage::Class;
 use region::{Region, Run};
 use util::{
     Queue, clone_stamps, clone_vec_u8, clone_vec_usize, contains_usize, group_bit,
-    insert_sorted_unique_key, key_cmp, key_eq, lookup_place_sorted, sat_add_u32, sat_add_u64,
+    insert_sorted_unique_key, key_eq, lookup_place_sorted, sat_add_u32, sat_add_u64,
     sort_dedup_keys, sort_listing_entries,
 };
 #[cfg(verus_keep_ghost)]
-use util::{key_lt_spec, lemma_key_cmp_total_order, ranges_wf};
+use util::ranges_wf;
 
 verus! {
 
@@ -712,13 +713,6 @@ impl Deadline {
     }
 }
 
-/// Strict key ordering invariant of [`BufferPool::cache`].
-pub(crate) open spec fn cache_strictly_sorted(cache: Seq<(Key, Entry)>) -> bool {
-    forall|i: int, j: int|
-        #![trigger cache[i], cache[j]]
-        0 <= i < j < cache.len() ==> key_lt_spec(cache[i].0, cache[j].0)
-}
-
 /// Pairwise disjointness of runs across distinct live blocks in the arena (P3).
 pub(crate) open spec fn blocks_disjoint(blocks: Seq<Option<Block>>) -> bool {
     forall|b1: int, b2: int, k1: int, k2: int|
@@ -770,13 +764,13 @@ pub(crate) open spec fn due_list_weight(due: Seq<(ClientId, Deferred)>) -> nat
 }
 
 /// Total deferred weight across all groups in `groups`.
-pub(crate) open spec fn groups_deferred_weight(groups: Seq<((ClientId, GroupId), Group)>) -> nat
+pub(crate) open spec fn groups_deferred_weight(groups: Seq<Group>) -> nat
     decreases groups.len(),
 {
     if groups.len() == 0 {
         0
     } else {
-        groups_deferred_weight(groups.drop_last()) + deferred_list_weight(groups.last().1.deferred@)
+        groups_deferred_weight(groups.drop_last()) + deferred_list_weight(groups.last().deferred@)
     }
 }
 
@@ -822,25 +816,26 @@ proof fn lemma_deferred_list_weight_remove(s: Seq<(u64, Deferred)>, at: int)
 }
 
 proof fn lemma_groups_weight_update(
-    groups: Seq<((ClientId, GroupId), Group)>,
+    groups: Seq<Group>,
     idx: int,
-    new_entry: ((ClientId, GroupId), Group),
+    new_group: Group,
 )
     requires
         0 <= idx < groups.len(),
     ensures
-        groups_deferred_weight(groups.update(idx, new_entry)) + deferred_list_weight(groups[idx].1.deferred@)
-            == groups_deferred_weight(groups) + deferred_list_weight(new_entry.1.deferred@),
+        groups_deferred_weight(groups.update(idx, new_group))
+            + deferred_list_weight(groups[idx].deferred@)
+            == groups_deferred_weight(groups) + deferred_list_weight(new_group.deferred@),
     decreases groups.len(),
 {
-    let upd = groups.update(idx, new_entry);
+    let upd = groups.update(idx, new_group);
     if idx == groups.len() - 1 {
         assert(upd.drop_last() =~= groups.drop_last());
-        assert(upd.last() == new_entry);
+        assert(upd.last() == new_group);
     } else {
         assert(upd.last() == groups.last());
-        assert(upd.drop_last() =~= groups.drop_last().update(idx, new_entry));
-        lemma_groups_weight_update(groups.drop_last(), idx, new_entry);
+        assert(upd.drop_last() =~= groups.drop_last().update(idx, new_group));
+        lemma_groups_weight_update(groups.drop_last(), idx, new_group);
     }
 }
 
@@ -851,7 +846,7 @@ pub struct BufferPool {
     /// Free-list of reusable [`BlockId`] indices in `blocks`.
     pub(crate) free_blocks: Vec<BlockId>,
     /// Per session, its classes and which of them holds stored trajectories.
-    pub(crate) classes: Vec<(ClientId, Vec<Class>, u8)>,
+    pub(crate) classes: DenseMap<ClientId, (Vec<Class>, u8)>,
     pub(crate) regions: Vec<Region>,
     /// The names of the memory spaces the sessions stated, by number.
     pub(crate) spaces: Vec<String>,
@@ -861,22 +856,22 @@ pub struct BufferPool {
     pub(crate) quota: Vec<Vec<(u64, u64)>>,
     /// Per memory space, its segment table.
     pub(crate) segments: Vec<Segments>,
-    /// Cached keys, strictly sorted by ascending [`Key`].
-    pub(crate) cache: Vec<(Key, Entry)>,
-    pub(crate) owners: Vec<((ClientId, OwnerId), Owner)>,
-    pub(crate) groups: Vec<((ClientId, GroupId), Group)>,
+    /// Cached keys, O(1) indexed by [`Key`].
+    pub(crate) cache: DenseMap<Key, Entry>,
+    pub(crate) owners: DenseMap<(ClientId, OwnerId), Owner>,
+    pub(crate) groups: DenseMap<(ClientId, GroupId), Group>,
     /// By the request that started each.
-    pub(crate) copies: Vec<((QueueId, RequestId), Vec<Copy>)>,
+    pub(crate) copies: DenseMap<(QueueId, RequestId), Vec<Copy>>,
     /// The tasks whose request is not responded to yet, with the keys done so far.
-    pub(crate) responses: Vec<((QueueId, RequestId), Vec<Key>)>,
+    pub(crate) responses: DenseMap<(QueueId, RequestId), Vec<Key>>,
     /// The host copies each prefetch whose request is not responded to yet evicted.
-    pub(crate) evictions: Vec<((QueueId, RequestId), Vec<Key>)>,
+    pub(crate) evictions: DenseMap<(QueueId, RequestId), Vec<Key>>,
     /// The epoch of each open session.
-    pub(crate) sessions: Vec<(ClientId, u64)>,
+    pub(crate) sessions: DenseMap<ClientId, u64>,
     /// Per epoch, whether it is on trial; an epoch whose update was rolled back is absent.
-    pub(crate) trial: Vec<(u64, bool)>,
+    pub(crate) trial: DenseMap<u64, bool>,
     /// Per queue pair, the highest owner number and the highest request number taken.
-    pub(crate) numbers: Vec<(QueueId, (u64, u64))>,
+    pub(crate) numbers: DenseMap<QueueId, (u64, u64)>,
     /// How long a transfer and a put to the remote store may take, in nanoseconds.
     pub(crate) limits: (u64, u64),
     /// The host's monotonic clock as last told, in nanoseconds.
@@ -887,13 +882,13 @@ pub struct BufferPool {
     pub(crate) started: Queue<(QueueId, RequestId)>,
     pub(crate) stopped: Queue<(QueueId, RequestId)>,
     /// The host copies each move of the KV program holds while it reads them.
-    pub(crate) holds: Vec<(u64, Vec<BlockId>)>,
-    /// The lent owners, sorted by `(ClientId, OwnerId.0)`, each with the end of its lease.
-    pub(crate) lends: Vec<((ClientId, OwnerId), u64)>,
+    pub(crate) holds: DenseMap<u64, Vec<BlockId>>,
+    /// The lent owners, each with the end of its lease.
+    pub(crate) lends: DenseMap<(ClientId, OwnerId), u64>,
     /// What each import keeps until its task starts and ends.
-    pub(crate) imports: Vec<((QueueId, RequestId), lends::Import)>,
+    pub(crate) imports: DenseMap<(QueueId, RequestId), lends::Import>,
     /// The blocks of a lend another host's Storage Server borrowed.
-    pub(crate) borrows: Vec<((u64, ClientId, OwnerId), Vec<BlockId>)>,
+    pub(crate) borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
     /// The blocks whose holders the handler running now changed.
     pub(crate) touched: Vec<BlockId>,
     /// Handoff span lifecycle events produced by the machine for the backend to emit.
@@ -901,7 +896,7 @@ pub struct BufferPool {
     /// Control responses queued by the [`crate::Machine`] interface.
     pub(crate) responses_out: FifoQueue<Output>,
     /// The trace id of each import's request.
-    pub(crate) traces: Vec<((QueueId, RequestId), u64)>,
+    pub(crate) traces: DenseMap<(QueueId, RequestId), u64>,
 }
 
 /// Inserts a simulated run `(first, count)` into a sorted disjoint `(u32, u32)` free-run list,
@@ -1023,8 +1018,8 @@ impl BufferPool {
     ///
     /// Guarantees P3 (disjointness of all live block runs from each other and from region
     /// `free`/`outside` runs), P7 (region capacity identity `free_units <= units` and
-    /// `units + sum(outside) == span.1 - span.0`), quota range disjointness, sorted unique
-    /// cache keys, and well-formed FIFO queues.
+    /// `units + sum(outside) == span.1 - span.0`), quota range disjointness, well-formed
+    /// hash-indexed associative tables, and well-formed FIFO queues.
     pub open(crate) spec fn inv(&self) -> bool {
         &&& self.regions@.len() <= 255
         &&& self.memories@.len() <= Memories::CAPACITY
@@ -1038,7 +1033,21 @@ impl BufferPool {
                 Some(b) => b.wf(self.regions@),
             }
         &&& blocks_disjoint(self.blocks@)
-        &&& cache_strictly_sorted(self.cache@)
+        &&& self.classes.wf()
+        &&& self.cache.wf()
+        &&& self.owners.wf()
+        &&& self.groups.wf()
+        &&& self.copies.wf()
+        &&& self.responses.wf()
+        &&& self.evictions.wf()
+        &&& self.sessions.wf()
+        &&& self.trial.wf()
+        &&& self.numbers.wf()
+        &&& self.holds.wf()
+        &&& self.lends.wf()
+        &&& self.imports.wf()
+        &&& self.borrows.wf()
+        &&& self.traces.wf()
         &&& self.completions.wf()
         &&& self.started.wf()
         &&& self.stopped.wf()
@@ -1082,39 +1091,44 @@ impl BufferPool {
             res.inv(),
             res.now_spec() == 0,
             res.num_regions_spec() == 0,
+            spec::spec_init(res.spec_view()),
     {
-        Self {
+        let res = Self {
             blocks: Vec::new(),
             free_blocks: Vec::new(),
-            classes: Vec::new(),
+            classes: DenseMap::new(),
             regions: Vec::new(),
             spaces: Vec::new(),
             memories: Vec::new(),
             quota: Vec::new(),
             segments: Vec::new(),
-            cache: Vec::new(),
-            owners: Vec::new(),
-            groups: Vec::new(),
-            copies: Vec::new(),
-            responses: Vec::new(),
-            evictions: Vec::new(),
-            sessions: Vec::new(),
-            trial: Vec::new(),
-            numbers: Vec::new(),
+            cache: DenseMap::new(),
+            owners: DenseMap::new(),
+            groups: DenseMap::new(),
+            copies: DenseMap::new(),
+            responses: DenseMap::new(),
+            evictions: DenseMap::new(),
+            sessions: DenseMap::new(),
+            trial: DenseMap::new(),
+            numbers: DenseMap::new(),
             limits,
             now: 0,
             completions: Queue::new(),
             started: Queue::new(),
             stopped: Queue::new(),
-            holds: Vec::new(),
-            lends: Vec::new(),
-            imports: Vec::new(),
-            borrows: Vec::new(),
+            holds: DenseMap::new(),
+            lends: DenseMap::new(),
+            imports: DenseMap::new(),
+            borrows: DenseMap::new(),
             touched: Vec::new(),
             spans: FifoQueue::new(),
             responses_out: FifoQueue::new(),
-            traces: Vec::new(),
+            traces: DenseMap::new(),
+        };
+        proof {
+            res.lemma_new_refines_spec_safety();
         }
+        res
     }
 
     /// Bounds every task that starts from now on by `transfer_ns` and `put_ns` in nanoseconds.
@@ -1125,6 +1139,8 @@ impl BufferPool {
             final(self).inv(),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).spec_view() == old(self).spec_view(),
+            spec::spec_next(old(self).spec_view(), final(self).spec_view()),
     {
         self.limits = (transfer_ns, put_ns);
     }
@@ -1137,10 +1153,11 @@ impl BufferPool {
         let mut i: usize = 0;
         while i < self.groups.len()
             invariant
-                0 <= i <= self.groups@.len(),
-            decreases self.groups@.len() - i,
+                self.inv(),
+                0 <= i <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - i,
         {
-            if self.groups[i].1.deferred.len() > 0 {
+            if self.groups.val_at(i).deferred.len() > 0 {
                 return true;
             }
             i = i + 1;
@@ -1156,6 +1173,8 @@ impl BufferPool {
             final(self).inv(),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).spec_view() == old(self).spec_view(),
+            spec::spec_next(old(self).spec_view(), final(self).spec_view()),
     {
         self.completions.pop_front()
     }
@@ -1168,6 +1187,8 @@ impl BufferPool {
             final(self).inv(),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).spec_view() == old(self).spec_view(),
+            spec::spec_next(old(self).spec_view(), final(self).spec_view()),
     {
         self.started.pop_front()
     }
@@ -1180,6 +1201,8 @@ impl BufferPool {
             final(self).inv(),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).spec_view() == old(self).spec_view(),
+            spec::spec_next(old(self).spec_view(), final(self).spec_view()),
     {
         self.stopped.pop_front()
     }
@@ -1200,6 +1223,8 @@ impl BufferPool {
             final(self).inv(),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).spec_view() == old(self).spec_view(),
+            spec::spec_next(old(self).spec_view(), final(self).spec_view()),
     {
         self.spans.pop_front()
     }
@@ -1386,9 +1411,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
-            final(self).cache@ == old(self).cache@,
-            final(self).owners@ == old(self).owners@,
+            final(self).groups == old(self).groups,
+            final(self).cache == old(self).cache,
+            final(self).owners == old(self).owners,
     {
         if id < self.blocks.len() {
             let mut slot = self.blocks[id].take();
@@ -1408,7 +1433,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         if id < self.blocks.len() {
             let mut slot = self.blocks[id].take();
@@ -1428,8 +1453,8 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
-            final(self).owners@ == old(self).owners@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
     {
         if id < self.blocks.len() {
             let mut slot: Option<Block> = None;
@@ -1452,7 +1477,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         if id < self.blocks.len() {
             let mut slot = self.blocks[id].take();
@@ -1472,7 +1497,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         if id < self.blocks.len() {
             let mut slot = self.blocks[id].take();
@@ -1492,7 +1517,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         if id < self.blocks.len() {
             let mut slot = self.blocks[id].take();
@@ -1513,7 +1538,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         if id < self.blocks.len() {
             let mut slot = self.blocks[id].take();
@@ -1534,7 +1559,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).blocks@.len() == old(self).blocks@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         if id < self.blocks.len() {
             let mut slot = self.blocks[id].take();
@@ -1556,7 +1581,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).blocks@.len() == old(self).blocks@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         if id >= self.blocks.len() {
             return;
@@ -1588,7 +1613,7 @@ impl BufferPool {
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.blocks@.len() == old(self).blocks@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= ri <= run_info@.len(),
             decreases run_info@.len() - ri,
         {
@@ -1638,7 +1663,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
             id < final(self).blocks@.len(),
             final(self).blocks@[id as int] == Some(block),
     {
@@ -1650,7 +1675,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@ == old(self).regions@,
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 self.blocks@ == old(self).blocks@,
             ensures
                 match reused {
@@ -1757,7 +1782,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
             id < final(self).blocks@.len(),
             final(self).blocks@[id as int].is_some(),
     {
@@ -1780,7 +1805,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let r_idx = region as usize;
         if r_idx >= self.regions.len() || size == 0 {
@@ -1854,7 +1879,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let r_idx = slots as usize;
         if r_idx >= self.regions.len() {
@@ -1929,7 +1954,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let r_idx = region as usize;
         if id >= self.blocks.len() || self.blocks[id].is_none() || r_idx >= self.regions.len() || size == 0 {
@@ -2031,7 +2056,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         if id >= self.blocks.len() {
             return;
@@ -2063,7 +2088,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= i <= runs@.len(),
                 forall|k: int| i <= k < runs@.len() ==> {
                     let run = #[trigger] runs@[k];
@@ -2160,7 +2185,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         self.disown_block(found.slot);
         let mut blocks: Vec<BlockId> = Vec::new();
@@ -2171,7 +2196,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= ti <= found.tables@.len(),
             decreases found.tables@.len() - ti,
         {
@@ -2182,7 +2207,7 @@ impl BufferPool {
                     self.inv(),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
-                    self.groups@ == old(self).groups@,
+                    self.groups == old(self).groups,
                     0 <= tj <= table@.len(),
                 decreases table@.len() - tj,
             {
@@ -2211,7 +2236,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let r_idx = region as usize;
         if r_idx >= self.regions.len() || count == 0 {
@@ -2291,7 +2316,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let r_idx = region as usize;
         if r_idx >= self.regions.len() {
@@ -2364,7 +2389,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 (space as usize) < self.quota@.len(),
                 0 <= i <= left@.len(),
                 forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
@@ -2383,7 +2408,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let r_idx = region as usize;
         if r_idx >= self.regions.len() {
@@ -2456,7 +2481,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 (space as usize) < self.quota@.len(),
                 0 <= i <= left@.len(),
                 forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
@@ -2475,7 +2500,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         self.regions[idx].reopen();
     }
@@ -2487,7 +2512,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let mut i: usize = 0;
         while i < self.regions.len()
@@ -2495,7 +2520,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= i <= self.regions@.len(),
             decreases self.regions@.len() - i,
         {
@@ -2511,7 +2536,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let mut i: usize = 0;
         while i < self.regions.len()
@@ -2519,7 +2544,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= i <= self.regions@.len(),
             decreases self.regions@.len() - i,
         {
@@ -2529,77 +2554,28 @@ impl BufferPool {
     }
 
     // -------------------------------------------------------------------------
-    // Verified Vec-backed map helpers
+    // Verified O(1) DenseMap-backed table helpers
     // -------------------------------------------------------------------------
 
-    /// Binary search in strictly sorted `self.cache`.
-    pub(crate) fn cache_find(&self, key: &Key) -> (res: Result<usize, usize>)
+    /// O(1) hash lookup in `self.cache`.
+    pub(crate) fn cache_find(&self, key: &Key) -> (res: Option<usize>)
         requires
             self.inv(),
         ensures
             match res {
-                Ok(idx) => idx < self.cache@.len() && self.cache@[idx as int].0 == *key,
-                Err(pos) => pos <= self.cache@.len()
-                    && (forall|i: int| 0 <= i < pos ==> key_lt_spec(self.cache@[i].0, *key))
-                    && (forall|i: int| pos <= i < self.cache@.len() ==> key_lt_spec(*key, self.cache@[i].0)),
+                Some(idx) => idx < self.cache.keys_spec().len()
+                    && self.cache.keys_spec()[idx as int] == *key,
+                None => !self.cache.dom_spec().contains(*key),
             },
     {
-        let mut lo: usize = 0;
-        let mut hi: usize = self.cache.len();
-        while lo < hi
-            invariant
-                cache_strictly_sorted(self.cache@),
-                0 <= lo <= hi <= self.cache@.len(),
-                forall|i: int| 0 <= i < lo ==> key_lt_spec(self.cache@[i].0, *key),
-                forall|i: int| hi <= i < self.cache@.len() ==> key_lt_spec(*key, self.cache@[i].0),
-            decreases hi - lo,
-        {
-            let mid = lo + (hi - lo) / 2;
-            let c = key_cmp(&self.cache[mid].0, key);
-            match c {
-                core::cmp::Ordering::Equal => {
-                    proof {
-                        lemma_key_cmp_total_order(self.cache@[mid as int].0, *key, *key);
-                    }
-                    return Ok(mid);
-                }
-                core::cmp::Ordering::Less => {
-                    proof {
-                        lemma_key_cmp_total_order(self.cache@[mid as int].0, *key, *key);
-                        assert forall|i: int| 0 <= i < mid + 1 implies key_lt_spec(self.cache@[i].0, *key) by {
-                            if i < mid {
-                                assert(key_lt_spec(self.cache@[i].0, self.cache@[mid as int].0));
-                                lemma_key_cmp_total_order(self.cache@[i].0, self.cache@[mid as int].0, *key);
-                            }
-                        };
-                    }
-                    lo = mid + 1;
-                }
-                core::cmp::Ordering::Greater => {
-                    proof {
-                        lemma_key_cmp_total_order(*key, self.cache@[mid as int].0, *key);
-                        assert forall|i: int| mid <= i < self.cache@.len() implies key_lt_spec(*key, self.cache@[i].0) by {
-                            if i > mid {
-                                assert(key_lt_spec(self.cache@[mid as int].0, self.cache@[i].0));
-                                lemma_key_cmp_total_order(*key, self.cache@[mid as int].0, self.cache@[i].0);
-                            }
-                        };
-                    }
-                    hi = mid;
-                }
-            }
-        }
-        Err(lo)
+        self.cache.find(key)
     }
 
     pub(crate) fn cache_get(&self, key: &Key) -> Option<&Entry>
         requires
             self.inv(),
     {
-        match self.cache_find(key) {
-            Ok(idx) => Some(&self.cache[idx].1),
-            Err(_) => None,
-        }
+        self.cache.get(key)
     }
 
     pub(crate) fn cache_ensure(&mut self, key: Key, class: u8, tokens: u16) -> (idx: usize)
@@ -2609,90 +2585,43 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
-            idx < final(self).cache@.len(),
+            final(self).groups == old(self).groups,
+            idx < final(self).cache.keys_spec().len(),
     {
-        match self.cache_find(&key) {
-            Ok(idx) => idx,
-            Err(pos) => {
-                let entry = Entry {
-                    class,
-                    device: Vec::new(),
-                    host: None,
-                    tokens,
-                    remote: false,
-                };
-                self.cache.insert(pos, (key, entry));
-                proof {
-                    assert(cache_strictly_sorted(self.cache@)) by {
-                        assert forall|i: int, j: int|
-                            0 <= i < j < self.cache@.len()
-                            implies key_lt_spec(self.cache@[i].0, self.cache@[j].0)
-                        by {
-                            if j < pos as int {
-                                assert(self.cache@[i] == old(self).cache@[i]);
-                                assert(self.cache@[j] == old(self).cache@[j]);
-                            } else if i > pos as int {
-                                assert(self.cache@[i] == old(self).cache@[i - 1]);
-                                assert(self.cache@[j] == old(self).cache@[j - 1]);
-                            } else if j == pos as int {
-                                assert(self.cache@[i] == old(self).cache@[i]);
-                                assert(self.cache@[j].0 == key);
-                            } else if i == pos as int {
-                                assert(self.cache@[i].0 == key);
-                                assert(self.cache@[j] == old(self).cache@[j - 1]);
-                            } else {
-                                assert(self.cache@[i] == old(self).cache@[i]);
-                                assert(self.cache@[j] == old(self).cache@[j - 1]);
-                            }
-                        };
-                    };
-                }
-                pos
-            }
-        }
+        let entry = Entry {
+            class,
+            device: Vec::new(),
+            host: None,
+            tokens,
+            remote: false,
+        };
+        self.cache.insert_or_get_index(key, entry)
     }
 
-    /// Appends a device copy `(bid, maker)` to `self.cache[cidx]` without changing its key.
+    /// Appends a device copy `(bid, maker)` to `self.cache` at `cidx`.
     pub(crate) fn cache_push_device(&mut self, cidx: usize, bid: BlockId, maker: Option<u64>)
         requires
             old(self).inv(),
-            cidx < old(self).cache@.len(),
+            cidx < old(self).cache.keys_spec().len(),
         ensures
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let ghost old_cache = self.cache@;
-        let key = self.cache[cidx].0;
-        let mut pair = (
-            key,
-            Entry {
-                class: 0,
-                device: Vec::new(),
-                host: None,
-                tokens: 0,
-                remote: false,
-            },
-        );
-        self.cache.set_and_swap(cidx, &mut pair);
-        pair.1.device.push((bid, maker));
-        self.cache.set_and_swap(cidx, &mut pair);
-        proof {
-            assert(cache_strictly_sorted(self.cache@)) by {
-                assert forall|i: int, j: int|
-                    0 <= i < j < self.cache@.len()
-                    implies key_lt_spec(self.cache@[i].0, self.cache@[j].0)
-                by {
-                    assert(self.cache@[i].0 == old_cache[i].0);
-                    assert(self.cache@[j].0 == old_cache[j].0);
-                };
-            };
-        }
+        let mut entry = Entry {
+            class: 0,
+            device: Vec::new(),
+            host: None,
+            tokens: 0,
+            remote: false,
+        };
+        self.cache.swap_val(cidx, &mut entry);
+        entry.device.push((bid, maker));
+        self.cache.swap_val(cidx, &mut entry);
     }
 
-    /// Sets the host copy of `self.cache[cidx]` without changing its key.
+    /// Sets the host copy of `self.cache` at `cidx`.
     pub(crate) fn cache_set_host(
         &mut self,
         cidx: usize,
@@ -2700,42 +2629,26 @@ impl BufferPool {
     )
         requires
             old(self).inv(),
-            cidx < old(self).cache@.len(),
+            cidx < old(self).cache.keys_spec().len(),
         ensures
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let ghost old_cache = self.cache@;
-        let key = self.cache[cidx].0;
-        let mut pair = (
-            key,
-            Entry {
-                class: 0,
-                device: Vec::new(),
-                host: None,
-                tokens: 0,
-                remote: false,
-            },
-        );
-        self.cache.set_and_swap(cidx, &mut pair);
-        pair.1.host = host;
-        self.cache.set_and_swap(cidx, &mut pair);
-        proof {
-            assert(cache_strictly_sorted(self.cache@)) by {
-                assert forall|i: int, j: int|
-                    0 <= i < j < self.cache@.len()
-                    implies key_lt_spec(self.cache@[i].0, self.cache@[j].0)
-                by {
-                    assert(self.cache@[i].0 == old_cache[i].0);
-                    assert(self.cache@[j].0 == old_cache[j].0);
-                };
-            };
-        }
+        let mut entry = Entry {
+            class: 0,
+            device: Vec::new(),
+            host: None,
+            tokens: 0,
+            remote: false,
+        };
+        self.cache.swap_val(cidx, &mut entry);
+        entry.host = host;
+        self.cache.swap_val(cidx, &mut entry);
     }
 
-    /// Inserts `(pos, held)` into `self.owners[oidx].1.tables[class]`, returning any previous entry.
+    /// Inserts `(pos, held)` into `self.owners.val_at(oidx).tables[class]`, returning any previous entry.
     pub(crate) fn owner_table_insert(
         &mut self,
         oidx: usize,
@@ -2745,90 +2658,83 @@ impl BufferPool {
     ) -> Option<Held>
         requires
             old(self).inv(),
-            oidx < old(self).owners@.len(),
+            oidx < old(self).owners.keys_spec().len(),
         ensures
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let key = self.owners[oidx].0;
-        let mut pair = (
-            key,
-            Owner {
-                group: GroupId(0),
-                slot: 0,
-                tables: Vec::new(),
-                moving: false,
-            },
-        );
-        self.owners.set_and_swap(oidx, &mut pair);
-        let prev = if (class as usize) < pair.1.tables.len() {
+        let mut owner = Owner {
+            group: GroupId(0),
+            slot: 0,
+            tables: Vec::new(),
+            moving: false,
+        };
+        self.owners.swap_val(oidx, &mut owner);
+        let prev = if (class as usize) < owner.tables.len() {
             let mut tbl: Vec<(u32, Held)> = Vec::new();
-            pair.1.tables.set_and_swap(class as usize, &mut tbl);
+            owner.tables.set_and_swap(class as usize, &mut tbl);
             let p = table_insert(&mut tbl, pos, held);
-            pair.1.tables.set_and_swap(class as usize, &mut tbl);
+            owner.tables.set_and_swap(class as usize, &mut tbl);
             p
         } else {
             None
         };
-        self.owners.set_and_swap(oidx, &mut pair);
+        self.owners.swap_val(oidx, &mut owner);
         prev
     }
 
-    /// Updates `self.owners[oidx].1.moving`.
+    /// Updates `self.owners.val_at(oidx).moving`.
     pub(crate) fn owner_set_moving(&mut self, oidx: usize, moving: bool)
         requires
             old(self).inv(),
-            oidx < old(self).owners@.len(),
+            oidx < old(self).owners.keys_spec().len(),
         ensures
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let key = self.owners[oidx].0;
-        let mut pair = (
-            key,
-            Owner {
-                group: GroupId(0),
-                slot: 0,
-                tables: Vec::new(),
-                moving: false,
-            },
-        );
-        self.owners.set_and_swap(oidx, &mut pair);
-        pair.1.moving = moving;
-        self.owners.set_and_swap(oidx, &mut pair);
+        let mut owner = Owner {
+            group: GroupId(0),
+            slot: 0,
+            tables: Vec::new(),
+            moving: false,
+        };
+        self.owners.swap_val(oidx, &mut owner);
+        owner.moving = moving;
+        self.owners.swap_val(oidx, &mut owner);
     }
 
-    /// Appends `key` to `self.responses[ridx].1`.
+    /// Appends `key` to `self.responses` at `ridx`.
     pub(crate) fn responses_push(&mut self, ridx: usize, key: Key)
         requires
             old(self).inv(),
-            ridx < old(self).responses@.len(),
+            ridx < old(self).responses.keys_spec().len(),
         ensures
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let task = self.responses[ridx].0;
-        let mut pair = (task, Vec::new());
-        self.responses.set_and_swap(ridx, &mut pair);
-        pair.1.push(key);
-        self.responses.set_and_swap(ridx, &mut pair);
+        let mut keys: Vec<Key> = Vec::new();
+        self.responses.swap_val(ridx, &mut keys);
+        keys.push(key);
+        self.responses.swap_val(ridx, &mut keys);
     }
 
-    /// Returns the copy of `self.cache[cidx]` lying in `region` (device or host), if any.
+    /// Returns the copy of `self.cache` at `cidx` lying in `region` (device or host), if any.
     pub(crate) fn entry_copy_in_at(&self, cidx: usize, region: u8) -> Option<BlockId>
         requires
-            cidx < self.cache@.len(),
+            self.inv(),
+            cidx < self.cache.keys_spec().len(),
     {
-        let entry = &self.cache[cidx].1;
+        let entry = self.cache.val_at(cidx);
         let mut i: usize = 0;
         while i < entry.device.len()
             invariant
+                self.inv(),
                 0 <= i <= entry.device@.len(),
             decreases entry.device@.len() - i,
         {
@@ -2847,24 +2753,15 @@ impl BufferPool {
     }
 
     pub(crate) fn owners_find(&self, client: ClientId, owner: OwnerId) -> (res: Option<usize>)
+        requires
+            self.owners.wf(),
         ensures
             match res {
-                Some(idx) => idx < self.owners@.len(),
+                Some(idx) => idx < self.owners.keys_spec().len(),
                 None => true,
             },
     {
-        let mut i: usize = 0;
-        while i < self.owners.len()
-            invariant
-                0 <= i <= self.owners@.len(),
-            decreases self.owners@.len() - i,
-        {
-            if self.owners[i].0.0 == client && self.owners[i].0.1.0 == owner.0 {
-                return Some(i);
-            }
-            i = i + 1;
-        }
-        None
+        self.owners.find(&(client, owner))
     }
 
     pub(crate) fn owners_remove(&mut self, client: ClientId, owner: OwnerId) -> Option<Owner>
@@ -2874,35 +2771,22 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        match self.owners_find(client, owner) {
-            Some(idx) => Some(self.owners.remove(idx).1),
-            None => None,
-        }
+        self.owners.remove(&(client, owner))
     }
 
     pub(crate) fn groups_find(&self, client: ClientId, group: GroupId) -> (res: Option<usize>)
+        requires
+            self.groups.wf(),
         ensures
             match res {
-                Some(idx) => idx < self.groups@.len()
-                    && self.groups@[idx as int].0.0 == client
-                    && self.groups@[idx as int].0.1.0 == group.0,
+                Some(idx) => idx < self.groups.keys_spec().len()
+                    && self.groups.keys_spec()[idx as int] == (client, group),
                 None => true,
             },
     {
-        let mut i: usize = 0;
-        while i < self.groups.len()
-            invariant
-                0 <= i <= self.groups@.len(),
-            decreases self.groups@.len() - i,
-        {
-            if self.groups[i].0.0 == client && self.groups[i].0.1.0 == group.0 {
-                return Some(i);
-            }
-            i = i + 1;
-        }
-        None
+        self.groups.find(&(client, group))
     }
 
     pub(crate) fn groups_insert(&mut self, client: ClientId, group: GroupId, found: Group)
@@ -2913,14 +2797,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
     {
-        match self.groups_find(client, group) {
-            Some(idx) => {
-                self.groups.set(idx, ((client, group), found));
-            }
-            None => {
-                self.groups.push(((client, group), found));
-            }
-        }
+        let _ = self.groups.insert((client, group), found);
     }
 
     pub(crate) fn groups_remove(&mut self, client: ClientId, group: GroupId) -> Option<Group>
@@ -2931,31 +2808,19 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
     {
-        match self.groups_find(client, group) {
-            Some(idx) => Some(self.groups.remove(idx).1),
-            None => None,
-        }
+        self.groups.remove(&(client, group))
     }
 
     pub(crate) fn classes_find(&self, client: ClientId) -> (res: Option<usize>)
+        requires
+            self.classes.wf(),
         ensures
             match res {
-                Some(idx) => idx < self.classes@.len(),
+                Some(idx) => idx < self.classes.keys_spec().len(),
                 None => true,
             },
     {
-        let mut i: usize = 0;
-        while i < self.classes.len()
-            invariant
-                0 <= i <= self.classes@.len(),
-            decreases self.classes@.len() - i,
-        {
-            if self.classes[i].0 == client {
-                return Some(i);
-            }
-            i = i + 1;
-        }
-        None
+        self.classes.find(&client)
     }
 
     pub(crate) fn classes_insert(&mut self, client: ClientId, classes: Vec<Class>, trajectory: u8)
@@ -2965,12 +2830,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        match self.classes_find(client) {
-            Some(idx) => self.classes.set(idx, (client, classes, trajectory)),
-            None => self.classes.push((client, classes, trajectory)),
-        }
+        let _ = self.classes.insert(client, (classes, trajectory));
     }
 
     pub(crate) fn classes_remove(&mut self, client: ClientId)
@@ -2980,32 +2842,21 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        if let Some(idx) = self.classes_find(client) {
-            let _ = self.classes.remove(idx);
-        }
+        let _ = self.classes.remove(&client);
     }
 
     pub(crate) fn sessions_find(&self, client: ClientId) -> (res: Option<usize>)
+        requires
+            self.sessions.wf(),
         ensures
             match res {
-                Some(idx) => idx < self.sessions@.len(),
+                Some(idx) => idx < self.sessions.keys_spec().len(),
                 None => true,
             },
     {
-        let mut i: usize = 0;
-        while i < self.sessions.len()
-            invariant
-                0 <= i <= self.sessions@.len(),
-            decreases self.sessions@.len() - i,
-        {
-            if self.sessions[i].0 == client {
-                return Some(i);
-            }
-            i = i + 1;
-        }
-        None
+        self.sessions.find(&client)
     }
 
     pub(crate) fn sessions_insert(&mut self, client: ClientId, epoch: u64)
@@ -3015,12 +2866,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        match self.sessions_find(client) {
-            Some(idx) => self.sessions.set(idx, (client, epoch)),
-            None => self.sessions.push((client, epoch)),
-        }
+        let _ = self.sessions.insert(client, epoch);
     }
 
     pub(crate) fn sessions_remove(&mut self, client: ClientId)
@@ -3030,53 +2878,33 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        if let Some(idx) = self.sessions_find(client) {
-            let _ = self.sessions.remove(idx);
-        }
+        let _ = self.sessions.remove(&client);
     }
 
     pub(crate) fn trial_find(&self, epoch: u64) -> (res: Option<usize>)
+        requires
+            self.trial.wf(),
         ensures
             match res {
-                Some(idx) => idx < self.trial@.len(),
+                Some(idx) => idx < self.trial.keys_spec().len(),
                 None => true,
             },
     {
-        let mut i: usize = 0;
-        while i < self.trial.len()
-            invariant
-                0 <= i <= self.trial@.len(),
-            decreases self.trial@.len() - i,
-        {
-            if self.trial[i].0 == epoch {
-                return Some(i);
-            }
-            i = i + 1;
-        }
-        None
+        self.trial.find(&epoch)
     }
 
     fn numbers_find(&self, queue: QueueId) -> (res: Option<usize>)
+        requires
+            self.numbers.wf(),
         ensures
             match res {
-                Some(idx) => idx < self.numbers@.len(),
+                Some(idx) => idx < self.numbers.keys_spec().len(),
                 None => true,
             },
     {
-        let mut i: usize = 0;
-        while i < self.numbers.len()
-            invariant
-                0 <= i <= self.numbers@.len(),
-            decreases self.numbers@.len() - i,
-        {
-            if self.numbers[i].0.0 == queue.0 && self.numbers[i].0.1 == queue.1 {
-                return Some(i);
-            }
-            i = i + 1;
-        }
-        None
+        self.numbers.find(&queue)
     }
 
     pub(crate) fn numbers_remove_client(&mut self, client: ClientId)
@@ -3086,17 +2914,21 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let mut kept: Vec<(QueueId, (u64, u64))> = Vec::new();
+        let mut kept: DenseMap<QueueId, (u64, u64)> = DenseMap::new();
         let mut i: usize = 0;
         while i < self.numbers.len()
             invariant
-                0 <= i <= self.numbers@.len(),
-            decreases self.numbers@.len() - i,
+                self.inv(),
+                kept.wf(),
+                0 <= i <= self.numbers.keys_spec().len(),
+            decreases self.numbers.keys_spec().len() - i,
         {
-            if self.numbers[i].0.0 != client {
-                kept.push(self.numbers[i]);
+            let q = *self.numbers.key_at(i);
+            if q.0 != client {
+                let v = *self.numbers.val_at(i);
+                let _ = kept.insert(q, v);
             }
             i = i + 1;
         }
@@ -3110,7 +2942,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let mut kept: Queue<(QueueId, RequestId, Completion)> = Queue::new();
         while !self.completions.is_empty()
@@ -3129,25 +2961,15 @@ impl BufferPool {
     }
 
     pub(crate) fn copies_find(&self, task: (QueueId, RequestId)) -> (res: Option<usize>)
+        requires
+            self.copies.wf(),
         ensures
             match res {
-                Some(idx) => idx < self.copies@.len(),
+                Some(idx) => idx < self.copies.keys_spec().len(),
                 None => true,
             },
     {
-        let mut i: usize = 0;
-        while i < self.copies.len()
-            invariant
-                0 <= i <= self.copies@.len(),
-            decreases self.copies@.len() - i,
-        {
-            let k = self.copies[i].0;
-            if k.0.0 == task.0.0 && k.0.1 == task.0.1 && k.1.0 == task.1.0 {
-                return Some(i);
-            }
-            i = i + 1;
-        }
-        None
+        self.copies.find(&task)
     }
 
     pub(crate) fn copies_insert(&mut self, task: (QueueId, RequestId), copies: Vec<Copy>)
@@ -3157,12 +2979,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        match self.copies_find(task) {
-            Some(idx) => self.copies.set(idx, (task, copies)),
-            None => self.copies.push((task, copies)),
-        }
+        let _ = self.copies.insert(task, copies);
     }
 
     pub(crate) fn copies_remove(&mut self, task: (QueueId, RequestId)) -> Option<Vec<Copy>>
@@ -3172,34 +2991,21 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        match self.copies_find(task) {
-            Some(idx) => Some(self.copies.remove(idx).1),
-            None => None,
-        }
+        self.copies.remove(&task)
     }
 
     pub(crate) fn responses_find(&self, task: (QueueId, RequestId)) -> (res: Option<usize>)
+        requires
+            self.responses.wf(),
         ensures
             match res {
-                Some(idx) => idx < self.responses@.len(),
+                Some(idx) => idx < self.responses.keys_spec().len(),
                 None => true,
             },
     {
-        let mut i: usize = 0;
-        while i < self.responses.len()
-            invariant
-                0 <= i <= self.responses@.len(),
-            decreases self.responses@.len() - i,
-        {
-            let k = self.responses[i].0;
-            if k.0.0 == task.0.0 && k.0.1 == task.0.1 && k.1.0 == task.1.0 {
-                return Some(i);
-            }
-            i = i + 1;
-        }
-        None
+        self.responses.find(&task)
     }
 
     pub(crate) fn responses_insert(&mut self, task: (QueueId, RequestId), keys: Vec<Key>)
@@ -3209,12 +3015,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        match self.responses_find(task) {
-            Some(idx) => self.responses.set(idx, (task, keys)),
-            None => self.responses.push((task, keys)),
-        }
+        let _ = self.responses.insert(task, keys);
     }
 
     pub(crate) fn responses_ensure_empty(&mut self, task: (QueueId, RequestId))
@@ -3224,11 +3027,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        if self.responses_find(task).is_none() {
-            self.responses.push((task, Vec::new()));
-        }
+        let _ = self.responses.insert_or_get_index(task, Vec::new());
     }
 
     pub(crate) fn responses_remove(&mut self, task: (QueueId, RequestId)) -> Option<Vec<Key>>
@@ -3238,12 +3039,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        match self.responses_find(task) {
-            Some(idx) => Some(self.responses.remove(idx).1),
-            None => None,
-        }
+        self.responses.remove(&task)
     }
 
     pub(crate) fn evictions_insert(&mut self, task: (QueueId, RequestId), keys: Vec<Key>)
@@ -3253,26 +3051,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let mut i: usize = 0;
-        while i < self.evictions.len()
-            invariant
-                self.inv(),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups@ == old(self).groups@,
-                0 <= i <= self.evictions@.len(),
-            decreases self.evictions@.len() - i,
-        {
-            let k = self.evictions[i].0;
-            if k.0.0 == task.0.0 && k.0.1 == task.0.1 && k.1.0 == task.1.0 {
-                self.evictions.set(i, (task, keys));
-                return;
-            }
-            i = i + 1;
-        }
-        self.evictions.push((task, keys));
+        let _ = self.evictions.insert(task, keys);
     }
 
     pub(crate) fn evictions_remove(&mut self, task: (QueueId, RequestId)) -> Option<Vec<Key>>
@@ -3282,47 +3063,21 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let mut i: usize = 0;
-        while i < self.evictions.len()
-            invariant
-                self.inv(),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups@ == old(self).groups@,
-                0 <= i <= self.evictions@.len(),
-            decreases self.evictions@.len() - i,
-        {
-            let k = self.evictions[i].0;
-            if k.0.0 == task.0.0 && k.0.1 == task.0.1 && k.1.0 == task.1.0 {
-                return Some(self.evictions.remove(i).1);
-            }
-            i = i + 1;
-        }
-        None
+        self.evictions.remove(&task)
     }
 
     pub(crate) fn imports_find(&self, task: (QueueId, RequestId)) -> (res: Option<usize>)
+        requires
+            self.imports.wf(),
         ensures
             match res {
-                Some(idx) => idx < self.imports@.len(),
+                Some(idx) => idx < self.imports.keys_spec().len(),
                 None => true,
             },
     {
-        let mut i: usize = 0;
-        while i < self.imports.len()
-            invariant
-                0 <= i <= self.imports@.len(),
-            decreases self.imports@.len() - i,
-        {
-            let k = self.imports[i].0;
-            if k.0.0 == task.0.0 && k.0.1 == task.0.1 && k.1.0 == task.1.0 {
-                return Some(i);
-            }
-            i = i + 1;
-        }
-        None
+        self.imports.find(&task)
     }
 
     pub(crate) fn imports_insert(&mut self, task: (QueueId, RequestId), imp: lends::Import)
@@ -3332,12 +3087,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        match self.imports_find(task) {
-            Some(idx) => self.imports.set(idx, (task, imp)),
-            None => self.imports.push((task, imp)),
-        }
+        let _ = self.imports.insert(task, imp);
     }
 
     pub(crate) fn imports_remove(&mut self, task: (QueueId, RequestId)) -> Option<lends::Import>
@@ -3347,28 +3099,19 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        match self.imports_find(task) {
-            Some(idx) => Some(self.imports.remove(idx).1),
-            None => None,
-        }
+        self.imports.remove(&task)
     }
 
-    pub(crate) fn traces_get(&self, task: (QueueId, RequestId)) -> Option<u64> {
-        let mut i: usize = 0;
-        while i < self.traces.len()
-            invariant
-                0 <= i <= self.traces@.len(),
-            decreases self.traces@.len() - i,
-        {
-            let k = self.traces[i].0;
-            if k.0.0 == task.0.0 && k.0.1 == task.0.1 && k.1.0 == task.1.0 {
-                return Some(self.traces[i].1);
-            }
-            i = i + 1;
+    pub(crate) fn traces_get(&self, task: (QueueId, RequestId)) -> Option<u64>
+        requires
+            self.traces.wf(),
+    {
+        match self.traces.get(&task) {
+            Some(v) => Some(*v),
+            None => None,
         }
-        None
     }
 
     fn traces_insert(&mut self, task: (QueueId, RequestId), trace: u64)
@@ -3378,26 +3121,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let mut i: usize = 0;
-        while i < self.traces.len()
-            invariant
-                self.inv(),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups@ == old(self).groups@,
-                0 <= i <= self.traces@.len(),
-            decreases self.traces@.len() - i,
-        {
-            let k = self.traces[i].0;
-            if k.0.0 == task.0.0 && k.0.1 == task.0.1 && k.1.0 == task.1.0 {
-                self.traces.set(i, (task, trace));
-                return;
-            }
-            i = i + 1;
-        }
-        self.traces.push((task, trace));
+        let _ = self.traces.insert(task, trace);
     }
 
     pub(crate) fn traces_remove(&mut self, task: (QueueId, RequestId)) -> Option<u64>
@@ -3407,25 +3133,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let mut i: usize = 0;
-        while i < self.traces.len()
-            invariant
-                self.inv(),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups@ == old(self).groups@,
-                0 <= i <= self.traces@.len(),
-            decreases self.traces@.len() - i,
-        {
-            let k = self.traces[i].0;
-            if k.0.0 == task.0.0 && k.0.1 == task.0.1 && k.1.0 == task.1.0 {
-                return Some(self.traces.remove(i).1);
-            }
-            i = i + 1;
-        }
-        None
+        self.traces.remove(&task)
     }
 
     pub(crate) fn holds_push(&mut self, holder: u64, bid: BlockId)
@@ -3435,31 +3145,21 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let mut i: usize = 0;
-        while i < self.holds.len()
-            invariant
-                self.inv(),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups@ == old(self).groups@,
-                0 <= i <= self.holds@.len(),
-            decreases self.holds@.len() - i,
-        {
-            if self.holds[i].0 == holder {
-                let v = Vec::new();
-                let mut pair = (holder, v);
-                self.holds.set_and_swap(i, &mut pair);
-                pair.1.push(bid);
-                self.holds.set_and_swap(i, &mut pair);
-                return;
+        match self.holds.find(&holder) {
+            Some(idx) => {
+                let mut v: Vec<BlockId> = Vec::new();
+                self.holds.swap_val(idx, &mut v);
+                v.push(bid);
+                self.holds.swap_val(idx, &mut v);
             }
-            i = i + 1;
+            None => {
+                let mut v: Vec<BlockId> = Vec::with_capacity(1);
+                v.push(bid);
+                let _ = self.holds.insert(holder, v);
+            }
         }
-        let mut v: Vec<BlockId> = Vec::with_capacity(1);
-        v.push(bid);
-        self.holds.push((holder, v));
     }
 
     pub(crate) fn holds_remove(&mut self, holder: u64) -> Option<Vec<BlockId>>
@@ -3469,77 +3169,33 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let mut i: usize = 0;
-        while i < self.holds.len()
-            invariant
-                self.inv(),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups@ == old(self).groups@,
-                0 <= i <= self.holds@.len(),
-            decreases self.holds@.len() - i,
-        {
-            if self.holds[i].0 == holder {
-                return Some(self.holds.remove(i).1);
-            }
-            i = i + 1;
-        }
-        None
+        self.holds.remove(&holder)
     }
 
     pub(crate) fn lends_find(&self, client: ClientId, owner: OwnerId) -> (res: Option<usize>)
+        requires
+            self.lends.wf(),
         ensures
             match res {
-                Some(idx) => idx < self.lends@.len(),
+                Some(idx) => idx < self.lends.keys_spec().len(),
                 None => true,
             },
     {
-        let mut i: usize = 0;
-        while i < self.lends.len()
-            invariant
-                0 <= i <= self.lends@.len(),
-            decreases self.lends@.len() - i,
-        {
-            if self.lends[i].0.0 == client && self.lends[i].0.1.0 == owner.0 {
-                return Some(i);
-            }
-            i = i + 1;
-        }
-        None
+        self.lends.find(&(client, owner))
     }
 
-    pub(crate) fn lends_insert_sorted(&mut self, client: ClientId, owner: OwnerId, deadline: u64)
+    pub(crate) fn lends_insert(&mut self, client: ClientId, owner: OwnerId, deadline: u64)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let mut pos: usize = 0;
-        while pos < self.lends.len()
-            invariant
-                self.inv(),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups@ == old(self).groups@,
-                0 <= pos <= self.lends@.len(),
-            decreases self.lends@.len() - pos,
-        {
-            let (c, o) = self.lends[pos].0;
-            if c == client && o.0 == owner.0 {
-                self.lends.set(pos, ((client, owner), deadline));
-                return;
-            }
-            if c > client || (c == client && o.0 > owner.0) {
-                break;
-            }
-            pos = pos + 1;
-        }
-        self.lends.insert(pos, ((client, owner), deadline));
+        let _ = self.lends.insert((client, owner), deadline);
     }
 
     pub(crate) fn lends_remove(&mut self, client: ClientId, owner: OwnerId) -> bool
@@ -3549,15 +3205,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        match self.lends_find(client, owner) {
-            Some(idx) => {
-                let _ = self.lends.remove(idx);
-                true
-            }
-            None => false,
-        }
+        self.lends.remove(&(client, owner)).is_some()
     }
 
     pub(crate) fn lends_remove_client(&mut self, client: ClientId)
@@ -3567,17 +3217,21 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let mut kept: Vec<((ClientId, OwnerId), u64)> = Vec::new();
+        let mut kept: DenseMap<(ClientId, OwnerId), u64> = DenseMap::new();
         let mut i: usize = 0;
         while i < self.lends.len()
             invariant
-                0 <= i <= self.lends@.len(),
-            decreases self.lends@.len() - i,
+                self.inv(),
+                kept.wf(),
+                0 <= i <= self.lends.keys_spec().len(),
+            decreases self.lends.keys_spec().len() - i,
         {
-            if self.lends[i].0.0 != client {
-                kept.push(self.lends[i]);
+            let k = *self.lends.key_at(i);
+            if k.0 != client {
+                let d = *self.lends.val_at(i);
+                let _ = kept.insert(k, d);
             }
             i = i + 1;
         }
@@ -3595,28 +3249,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let mut i: usize = 0;
-        while i < self.borrows.len()
-            invariant
-                self.inv(),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups@ == old(self).groups@,
-                0 <= i <= self.borrows@.len(),
-            decreases self.borrows@.len() - i,
-        {
-            let k = self.borrows[i].0;
-            if k.0 == key.0 && k.1 == key.1 && k.2.0 == key.2.0 {
-                let mut pair = (key, held);
-                self.borrows.set_and_swap(i, &mut pair);
-                return Some(pair.1);
-            }
-            i = i + 1;
-        }
-        self.borrows.push((key, held));
-        None
+        self.borrows.insert(key, held)
     }
 
     pub(crate) fn borrows_remove(
@@ -3629,25 +3264,9 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
-        let mut i: usize = 0;
-        while i < self.borrows.len()
-            invariant
-                self.inv(),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups@ == old(self).groups@,
-                0 <= i <= self.borrows@.len(),
-            decreases self.borrows@.len() - i,
-        {
-            let k = self.borrows[i].0;
-            if k.0 == key.0 && k.1 == key.1 && k.2.0 == key.2.0 {
-                return Some(self.borrows.remove(i).1);
-            }
-            i = i + 1;
-        }
-        None
+        self.borrows.remove(&key)
     }
 
     // -------------------------------------------------------------------------
@@ -3661,7 +3280,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         // A transfer refused or failed before its task started has no span to end.
         let _ = self.traces_remove((queue, request));
@@ -3815,25 +3434,25 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         if self.sessions_find(queue.0).is_none() {
             return Err(Cause::Request);
         }
         match self.numbers_find(queue) {
             Some(idx) => {
-                let (own_max, req_max) = self.numbers[idx].1;
+                let (own_max, req_max) = *self.numbers.val_at(idx);
                 if id.0 <= req_max {
                     return Err(Cause::Request);
                 }
-                self.numbers.set(idx, (queue, (own_max, id.0)));
+                self.numbers.set_val(idx, (own_max, id.0));
                 Ok(())
             }
             None => {
                 if id.0 == 0 {
                     return Err(Cause::Request);
                 }
-                self.numbers.push((queue, (0, id.0)));
+                let _ = self.numbers.insert(queue, (0, id.0));
                 Ok(())
             }
         }
@@ -3841,9 +3460,12 @@ impl BufferPool {
 
     /// The owner a request names, which is its session's (R1).
     #[allow(dead_code)]
-    pub(crate) fn owner(&self, client: ClientId, owner: OwnerId) -> Result<&Owner, Cause> {
+    pub(crate) fn owner(&self, client: ClientId, owner: OwnerId) -> Result<&Owner, Cause>
+        requires
+            self.owners.wf(),
+    {
         match self.owners_find(client, owner) {
-            Some(idx) => Ok(&self.owners[idx].1),
+            Some(idx) => Ok(self.owners.val_at(idx)),
             None => Err(Cause::Owner),
         }
     }
@@ -3851,15 +3473,17 @@ impl BufferPool {
     /// As [`Self::owner`], for a request that a lent or importing owner refuses; returns the
     /// owner's index in `self.owners`.
     pub(crate) fn settled(&self, client: ClientId, owner: OwnerId) -> (res: Result<usize, Cause>)
+        requires
+            self.owners.wf(),
         ensures
             match res {
-                Ok(idx) => idx < self.owners@.len(),
+                Ok(idx) => idx < self.owners.keys_spec().len(),
                 Err(_) => true,
             },
     {
         match self.owners_find(client, owner) {
             Some(idx) => {
-                if self.owners[idx].1.moving {
+                if self.owners.val_at(idx).moving {
                     Err(Cause::Owner)
                 } else {
                     Ok(idx)
@@ -3870,12 +3494,15 @@ impl BufferPool {
     }
 
     /// A class of a session (R1).
-    pub(crate) fn class(&self, client: ClientId, class: u8) -> Result<&Class, Cause> {
+    pub(crate) fn class(&self, client: ClientId, class: u8) -> Result<&Class, Cause>
+        requires
+            self.classes.wf(),
+    {
         let idx = match self.classes_find(client) {
             Some(i) => i,
             None => return Err(Cause::Class),
         };
-        let classes = &self.classes[idx].1;
+        let classes = &self.classes.val_at(idx).0;
         if (class as usize) < classes.len() {
             Ok(&classes[class as usize])
         } else {
@@ -3893,6 +3520,9 @@ impl BufferPool {
         at: u32,
         count: u32,
     ) -> (res: bool)
+        requires
+            self.owners.wf(),
+            self.copies.wf(),
         ensures
             res ==> count <= u32::MAX - at,
     {
@@ -3904,7 +3534,7 @@ impl BufferPool {
             Some(i) => i,
             None => return false,
         };
-        let tables = &self.owners[oidx].1.tables;
+        let tables = &self.owners.val_at(oidx).tables;
         if (class as usize) >= tables.len() {
             return false;
         }
@@ -3914,11 +3544,12 @@ impl BufferPool {
         let mut ci: usize = 0;
         while ci < self.copies.len()
             invariant
-                0 <= ci <= self.copies@.len(),
-            decreases self.copies@.len() - ci,
+                self.copies.wf(),
+                0 <= ci <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - ci,
         {
-            if self.copies[ci].0.0.0 == client {
-                let list = &self.copies[ci].1;
+            if self.copies.key_at(ci).0.0 == client {
+                let list = self.copies.val_at(ci);
                 let mut cj: usize = 0;
                 while cj < list.len()
                     invariant
@@ -3952,11 +3583,14 @@ impl BufferPool {
 
     /// Whether a copy made by `maker`, an epoch on trial or none, may be used
     /// by the session (R8).
-    pub(crate) fn visible(&self, maker: Option<u64>, client: ClientId) -> bool {
+    pub(crate) fn visible(&self, maker: Option<u64>, client: ClientId) -> bool
+        requires
+            self.sessions.wf(),
+    {
         match maker {
             None => true,
             Some(m) => match self.sessions_find(client) {
-                Some(idx) => self.sessions[idx].1 == m,
+                Some(idx) => *self.sessions.val_at(idx) == m,
                 None => false,
             },
         }
@@ -3964,19 +3598,26 @@ impl BufferPool {
 
     /// The visibility of a copy that the session's epoch makes: its own while
     /// it is on trial.
-    pub(crate) fn made_by(&self, client: ClientId) -> Option<u64> {
+    pub(crate) fn made_by(&self, client: ClientId) -> Option<u64>
+        requires
+            self.sessions.wf(),
+            self.trial.wf(),
+    {
         let sidx = self.sessions_find(client)?;
-        let epoch = self.sessions[sidx].1;
+        let epoch = *self.sessions.val_at(sidx);
         match self.trial_find(epoch) {
-            Some(tidx) if !self.trial[tidx].1 => None,
+            Some(tidx) if !*self.trial.val_at(tidx) => None,
             _ => Some(epoch),
         }
     }
 
     /// A group's device memory.
-    pub(crate) fn memory(&self, client: ClientId, group: GroupId) -> Memories {
+    pub(crate) fn memory(&self, client: ClientId, group: GroupId) -> Memories
+        requires
+            self.groups.wf(),
+    {
         match self.groups_find(client, group) {
-            Some(idx) => Memories::one(self.groups[idx].1.memory),
+            Some(idx) => Memories::one(self.groups.val_at(idx).memory),
             None => Memories::NONE,
         }
     }
@@ -4011,10 +3652,13 @@ impl BufferPool {
     }
 
     /// The host parts a group copies a class with.
-    pub(crate) fn parts(&self, client: ClientId, group: GroupId, class: u8) -> Memories {
+    pub(crate) fn parts(&self, client: ClientId, group: GroupId, class: u8) -> Memories
+        requires
+            self.groups.wf(),
+    {
         match self.groups_find(client, group) {
             Some(idx) => {
-                let parts = &self.groups[idx].1.parts;
+                let parts = &self.groups.val_at(idx).parts;
                 if (class as usize) < parts.len() {
                     parts[class as usize]
                 } else {
@@ -4034,7 +3678,10 @@ impl BufferPool {
         group: GroupId,
         class: u8,
         written: Memories,
-    ) -> u64 {
+    ) -> u64
+        requires
+            self.groups.wf(),
+    {
         let mut parts = self.parts(client, group, class).to_vec();
         // Insertion-sort `parts` by `self.memories[part]`.
         let n = parts.len();
@@ -4094,18 +3741,24 @@ impl BufferPool {
         group: GroupId,
         class: u8,
         host_id: BlockId,
-    ) -> bool {
+    ) -> bool
+        requires
+            self.groups.wf(),
+    {
         self.block_valid(host_id)
             .holds(self.parts(client, group, class))
     }
 
     /// The one device region of a group for a class whose blocks have one run.
-    pub(crate) fn region(&self, client: ClientId, group: GroupId, class: u8) -> Result<u8, Cause> {
+    pub(crate) fn region(&self, client: ClientId, group: GroupId, class: u8) -> Result<u8, Cause>
+        requires
+            self.groups.wf(),
+    {
         let gidx = match self.groups_find(client, group) {
             Some(i) => i,
             None => return Err(Cause::Group),
         };
-        let regs = &self.groups[gidx].1.regions;
+        let regs = &self.groups.val_at(gidx).regions;
         if (class as usize) < regs.len() && regs[class as usize].len() == 1 {
             Ok(regs[class as usize][0])
         } else {
@@ -4114,10 +3767,14 @@ impl BufferPool {
     }
 
     /// R1: every stamp names a group of the request's session.
-    pub(crate) fn stamped(&self, client: ClientId, after: &Stamps) -> Result<(), Cause> {
+    pub(crate) fn stamped(&self, client: ClientId, after: &Stamps) -> Result<(), Cause>
+        requires
+            self.groups.wf(),
+    {
         let mut i: usize = 0;
         while i < after.len()
             invariant
+                self.groups.wf(),
                 0 <= i <= after@.len(),
             decreases after@.len() - i,
         {
@@ -4140,12 +3797,12 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let client = queue.0;
         // R1: an owner number is taken once on its queue pair, and once in its session.
         let taken = match self.numbers_find(queue) {
-            Some(idx) => self.numbers[idx].1.0,
+            Some(idx) => self.numbers.val_at(idx).0,
             None => 0,
         };
         if owner.0 <= taken || self.owners_find(client, owner).is_some() {
@@ -4155,13 +3812,13 @@ impl BufferPool {
             Some(i) => i,
             None => return Err(Cause::Group),
         };
-        let slots = self.groups[gidx].1.slots;
+        let slots = self.groups.val_at(gidx).slots;
         let (block_id, slot) = match self.take_row_and_alloc_block(slots) {
             Some(pair) => pair,
             None => return Ok(Some(Completion::Full { region: slots })),
         };
         let class_count = match self.classes_find(client) {
-            Some(cidx) => self.classes[cidx].1.len(),
+            Some(cidx) => self.classes.val_at(cidx).0.len(),
             None => 0,
         };
         let mut tables: Vec<Vec<(u32, Held)>> = Vec::with_capacity(class_count);
@@ -4174,7 +3831,7 @@ impl BufferPool {
             tables.push(Vec::new());
             ci = ci + 1;
         }
-        self.owners.push((
+        let _ = self.owners.insert(
             (client, owner),
             Owner {
                 group,
@@ -4182,14 +3839,14 @@ impl BufferPool {
                 tables,
                 moving: false,
             },
-        ));
+        );
         match self.numbers_find(queue) {
             Some(idx) => {
-                let req_max = self.numbers[idx].1.1;
-                self.numbers.set(idx, (queue, (owner.0, req_max)));
+                let req_max = self.numbers.val_at(idx).1;
+                self.numbers.set_val(idx, (owner.0, req_max));
             }
             None => {
-                self.numbers.push((queue, (owner.0, 0)));
+                let _ = self.numbers.insert(queue, (owner.0, 0));
             }
         }
         Ok(Some(Completion::Attached { slot }))
@@ -4217,14 +3874,14 @@ impl BufferPool {
             let group = after[si].0;
             let stamp = after[si].1;
             if let Some(gidx) = self.groups_find(client, group) {
-                if self.groups[gidx].1.completed < stamp {
+                if self.groups.val_at(gidx).completed < stamp {
                     let mut bi: usize = 0;
                     while bi < blocks.len()
                         invariant
                             self.inv(),
                             self.now == old(self).now,
                             self.regions@.len() == old(self).regions@.len(),
-                            gidx < self.groups@.len(),
+                            gidx < self.groups.keys_spec().len(),
                             0 <= bi <= blocks@.len(),
                         decreases blocks@.len() - bi,
                     {
@@ -4233,23 +3890,21 @@ impl BufferPool {
                     }
                     let cloned = clone_vec_usize(&blocks);
                     let mut at: usize = 0;
-                    let def_len = self.groups[gidx].1.deferred.len();
-                    while at < def_len && self.groups[gidx].1.deferred[at].0 <= stamp
+                    let def_len = self.groups.val_at(gidx).deferred.len();
+                    while at < def_len && self.groups.val_at(gidx).deferred[at].0 <= stamp
                         invariant
-                            gidx < self.groups@.len(),
-                            def_len == self.groups@[gidx as int].1.deferred@.len(),
+                            self.inv(),
+                            gidx < self.groups.keys_spec().len(),
+                            def_len == self.groups.vals_spec()[gidx as int].deferred@.len(),
                             0 <= at <= def_len,
                         decreases def_len - at,
                     {
                         at = at + 1;
                     }
-                    let mut entry = (
-                        (client, group),
-                        Group::new(0, 0, Vec::new()),
-                    );
-                    self.groups.set_and_swap(gidx, &mut entry);
-                    entry.1.deferred.insert(at, (stamp, Deferred::Release { blocks: cloned }));
-                    self.groups.set_and_swap(gidx, &mut entry);
+                    let mut grp = Group::new(0, 0, Vec::new());
+                    self.groups.swap_val(gidx, &mut grp);
+                    grp.deferred.insert(at, (stamp, Deferred::Release { blocks: cloned }));
+                    self.groups.swap_val(gidx, &mut grp);
                 }
             }
             si = si + 1;
@@ -4301,18 +3956,18 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let mut writes: Vec<BlockId> = Vec::new();
         let mut ci: usize = 0;
         while ci < self.copies.len()
             invariant
                 self.inv(),
-                0 <= ci <= self.copies@.len(),
-            decreases self.copies@.len() - ci,
+                0 <= ci <= self.copies.keys_spec().len(),
+            decreases self.copies.keys_spec().len() - ci,
         {
-            if self.copies[ci].0.0.0 == client {
-                let list = &self.copies[ci].1;
+            if self.copies.key_at(ci).0.0 == client {
+                let list = self.copies.val_at(ci);
                 let mut cj: usize = 0;
                 while cj < list.len()
                     invariant
@@ -4340,7 +3995,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@ == old(self).regions@,
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= wi <= writes@.len(),
             decreases writes@.len() - wi,
         {
@@ -4400,8 +4055,8 @@ impl BufferPool {
         {
             let key = order[oi];
             let bid_opt = match self.cache_find(&key) {
-                Ok(cidx) => self.entry_copy_in_at(cidx, region),
-                Err(_) => None,
+                Some(cidx) => self.entry_copy_in_at(cidx, region),
+                None => None,
             };
             if let Some(bid) = bid_opt {
                 if self.block_refs(bid) == 1
@@ -4540,8 +4195,8 @@ impl BufferPool {
         {
             let key = order[oi];
             let bid_opt = match self.cache_find(&key) {
-                Ok(cidx) => self.entry_copy_in_at(cidx, region),
-                Err(_) => None,
+                Some(cidx) => self.entry_copy_in_at(cidx, region),
+                None => None,
             };
             if let Some(bid) = bid_opt {
                 if self.block_refs(bid) == 1
@@ -4589,30 +4244,31 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let cidx = match self.cache_find(key) {
-            Ok(i) => i,
-            Err(_) => return false,
+            Some(i) => i,
+            None => return false,
         };
         let mut dev_at: Option<usize> = None;
         let mut i: usize = 0;
-        let dev_len = self.cache[cidx].1.device.len();
+        let dev_len = self.cache.val_at(cidx).device.len();
         while i < dev_len
             invariant_except_break
                 dev_at.is_none(),
             invariant
-                cidx < self.cache@.len(),
-                dev_len == self.cache@[cidx as int].1.device@.len(),
+                self.inv(),
+                cidx < self.cache.keys_spec().len(),
+                dev_len == self.cache.vals_spec()[cidx as int].device@.len(),
                 0 <= i <= dev_len,
             ensures
                 match dev_at {
-                    Some(at) => at < self.cache@[cidx as int].1.device@.len(),
+                    Some(at) => at < self.cache.vals_spec()[cidx as int].device@.len(),
                     None => true,
                 },
             decreases dev_len - i,
         {
-            let bid = self.cache[cidx].1.device[i].0;
+            let bid = self.cache.val_at(cidx).device[i].0;
             if self.block_region(bid) == region && self.block_refs(bid) == 1 {
                 dev_at = Some(i);
                 break;
@@ -4620,7 +4276,7 @@ impl BufferPool {
             i = i + 1;
         }
         let host_evict = if dev_at.is_none() {
-            match self.cache[cidx].1.host {
+            match self.cache.val_at(cidx).host {
                 Some((hid, _, _)) => self.block_region(hid) == region && self.block_refs(hid) == 1,
                 None => false,
             }
@@ -4630,58 +4286,29 @@ impl BufferPool {
         if dev_at.is_none() && !host_evict {
             return false;
         }
-        // Mutate cache entry via `set_and_swap` to avoid double-borrowing `self.cache`.
-        let ghost old_cache = self.cache@;
-        let mut pair = (
-            *key,
-            Entry {
-                class: 0,
-                device: Vec::new(),
-                host: None,
-                tokens: 0,
-                remote: false,
-            },
-        );
-        self.cache.set_and_swap(cidx, &mut pair);
+        // Mutate cache entry via `swap_val` to avoid double-borrowing `self.cache`.
+        let mut entry = Entry {
+            class: 0,
+            device: Vec::new(),
+            host: None,
+            tokens: 0,
+            remote: false,
+        };
+        self.cache.swap_val(cidx, &mut entry);
         let left: BlockId = match dev_at {
-            Some(at) => pair.1.device.remove(at).0,
-            None => match pair.1.host.take() {
+            Some(at) => entry.device.remove(at).0,
+            None => match entry.host.take() {
                 Some((hid, _, _)) => hid,
                 None => {
-                    self.cache.set_and_swap(cidx, &mut pair);
+                    self.cache.swap_val(cidx, &mut entry);
                     return false;
                 }
             },
         };
-        let empty = pair.1.device.len() == 0 && pair.1.host.is_none() && !pair.1.remote;
-        self.cache.set_and_swap(cidx, &mut pair);
+        let empty = entry.device.len() == 0 && entry.host.is_none() && !entry.remote;
+        self.cache.swap_val(cidx, &mut entry);
         if empty {
-            let _ = self.cache.remove(cidx);
-            proof {
-                assert(cache_strictly_sorted(self.cache@)) by {
-                    assert forall|a: int, b: int|
-                        0 <= a < b < self.cache@.len()
-                        implies key_lt_spec(self.cache@[a].0, self.cache@[b].0)
-                    by {
-                        let oa = if a < cidx as int { a } else { a + 1 };
-                        let ob = if b < cidx as int { b } else { b + 1 };
-                        assert(self.cache@[a].0 == old_cache[oa].0);
-                        assert(self.cache@[b].0 == old_cache[ob].0);
-                    };
-                };
-            }
-        } else {
-            proof {
-                assert(cache_strictly_sorted(self.cache@)) by {
-                    assert forall|a: int, b: int|
-                        0 <= a < b < self.cache@.len()
-                        implies key_lt_spec(self.cache@[a].0, self.cache@[b].0)
-                    by {
-                        assert(self.cache@[a].0 == old_cache[a].0);
-                        assert(self.cache@[b].0 == old_cache[b].0);
-                    };
-                };
-            }
+            let _ = self.cache.remove_at(cidx);
         }
         self.set_block_cached(left, None);
         self.reclaim(left);
@@ -4705,7 +4332,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let mut ki: usize = 0;
         while ki < keys.len()
@@ -4713,7 +4340,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= ki <= keys@.len(),
             decreases keys@.len() - ki,
         {
@@ -4727,7 +4354,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= n <= count,
             decreases count - n,
         {
@@ -4755,11 +4382,11 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let client = queue.0;
         let group = match self.settled(client, owner) {
-            Ok(idx) => self.owners[idx].1.group,
+            Ok(idx) => self.owners.val_at(idx).group,
             Err(c) => return Err(c),
         };
         let class_units = match self.class(client, class) {
@@ -4779,7 +4406,7 @@ impl BufferPool {
         }
         let regions: Vec<u8> = match self.groups_find(client, group) {
             Some(gidx) => {
-                let regs = &self.groups[gidx].1.regions;
+                let regs = &self.groups.val_at(gidx).regions;
                 if (class as usize) < regs.len() {
                     clone_vec_u8(&regs[class as usize])
                 } else {
@@ -4823,7 +4450,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= bi <= count,
                 block_ids@.len() == bi as int,
             decreases count - bi,
@@ -4840,7 +4467,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 evictions@.len() == regions@.len(),
                 0 <= rj <= regions@.len(),
             decreases regions@.len() - rj,
@@ -4853,7 +4480,7 @@ impl BufferPool {
                     self.inv(),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
-                    self.groups@ == old(self).groups@,
+                    self.groups == old(self).groups,
                     0 <= ki <= keys@.len(),
                 decreases keys@.len() - ki,
             {
@@ -4867,7 +4494,7 @@ impl BufferPool {
                     self.inv(),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
-                    self.groups@ == old(self).groups@,
+                    self.groups == old(self).groups,
                     0 <= bk <= block_ids@.len(),
                 decreases block_ids@.len() - bk,
             {
@@ -4898,21 +4525,18 @@ impl BufferPool {
         }
 
         if let Some(oidx) = self.owners_find(client, owner) {
-            let mut pair = (
-                (client, owner),
-                Owner {
-                    group,
-                    slot: 0,
-                    tables: Vec::new(),
-                    moving: false,
-                },
-            );
-            self.owners.set_and_swap(oidx, &mut pair);
-            if (class as usize) < pair.1.tables.len() {
+            let mut found = Owner {
+                group,
+                slot: 0,
+                tables: Vec::new(),
+                moving: false,
+            };
+            self.owners.swap_val(oidx, &mut found);
+            if (class as usize) < found.tables.len() {
                 let mut pos_off: usize = 0;
                 while pos_off < block_ids.len()
                     invariant
-                        (class as usize) < pair.1.tables@.len(),
+                        (class as usize) < found.tables@.len(),
                         0 <= pos_off <= block_ids@.len(),
                         block_ids@.len() == count as int,
                         count <= u32::MAX - at,
@@ -4920,14 +4544,14 @@ impl BufferPool {
                 {
                     let pos = at + (pos_off as u32);
                     let _ = table_insert(
-                        &mut pair.1.tables[class as usize],
+                        &mut found.tables[class as usize],
                         pos,
                         Held::Private(block_ids[pos_off]),
                     );
                     pos_off = pos_off + 1;
                 }
             }
-            self.owners.set_and_swap(oidx, &mut pair);
+            self.owners.swap_val(oidx, &mut found);
         }
 
         Ok(Some(Completion::Allocated { runs, evicted }))
@@ -4956,6 +4580,7 @@ impl BufferPool {
         let mut i: usize = 0;
         while i < entry.device.len()
             invariant
+                self.inv(),
                 0 <= i <= entry.device@.len(),
             decreases entry.device@.len() - i,
         {
@@ -4978,11 +4603,11 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let client = queue.0;
         let group = match self.settled(client, owner) {
-            Ok(idx) => self.owners[idx].1.group,
+            Ok(idx) => self.owners.val_at(idx).group,
             Err(c) => return Err(c),
         };
         if let Err(c) = self.class(client, class) {
@@ -5042,7 +4667,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= bi <= blocks@.len(),
             decreases blocks@.len() - bi,
         {
@@ -5054,28 +4679,25 @@ impl BufferPool {
         }
 
         if let Some(oidx) = self.owners_find(client, owner) {
-            let mut pair = (
-                (client, owner),
-                Owner {
-                    group,
-                    slot: 0,
-                    tables: Vec::new(),
-                    moving: false,
-                },
-            );
-            self.owners.set_and_swap(oidx, &mut pair);
-            if (class as usize) < pair.1.tables.len() {
+            let mut found = Owner {
+                group,
+                slot: 0,
+                tables: Vec::new(),
+                moving: false,
+            };
+            self.owners.swap_val(oidx, &mut found);
+            if (class as usize) < found.tables.len() {
                 let mut pos_off: usize = 0;
                 while pos_off < blocks.len()
                     invariant
-                        (class as usize) < pair.1.tables@.len(),
+                        (class as usize) < found.tables@.len(),
                         0 <= pos_off <= blocks@.len(),
                     decreases blocks@.len() - pos_off,
                 {
                     if (pos_off as u64) <= (u32::MAX as u64) - (at as u64) {
                         let pos = at + (pos_off as u32);
                         let _ = table_insert(
-                            &mut pair.1.tables[class as usize],
+                            &mut found.tables[class as usize],
                             pos,
                             Held::Shared(blocks[pos_off]),
                         );
@@ -5083,7 +4705,7 @@ impl BufferPool {
                     pos_off = pos_off + 1;
                 }
             }
-            self.owners.set_and_swap(oidx, &mut pair);
+            self.owners.swap_val(oidx, &mut found);
         }
 
         Ok(Some(Completion::Pinned {
@@ -5126,41 +4748,41 @@ impl BufferPool {
             Some(i) => i,
             None => return Err(Cause::Owner),
         };
-        if (class as usize) >= self.owners[oidx].1.tables.len() {
+        if (class as usize) >= self.owners.val_at(oidx).tables.len() {
             return Err(Cause::Position);
         }
-        if table_count_in_range(self.owners[oidx].1.tables[class as usize].as_slice(), at, end)
-            != count
+        if table_count_in_range(
+            self.owners.val_at(oidx).tables[class as usize].as_slice(),
+            at,
+            end,
+        ) != count
         {
             return Err(Cause::Position);
         }
 
         let mut removed: Vec<Held> = Vec::with_capacity(count as usize);
-        let mut pair = (
-            (client, owner),
-            Owner {
-                group: GroupId(0),
-                slot: 0,
-                tables: Vec::new(),
-                moving: false,
-            },
-        );
-        self.owners.set_and_swap(oidx, &mut pair);
-        if (class as usize) < pair.1.tables.len() {
+        let mut found = Owner {
+            group: GroupId(0),
+            slot: 0,
+            tables: Vec::new(),
+            moving: false,
+        };
+        self.owners.swap_val(oidx, &mut found);
+        if (class as usize) < found.tables.len() {
             let mut pos = at;
             while pos < end
                 invariant
-                    (class as usize) < pair.1.tables@.len(),
+                    (class as usize) < found.tables@.len(),
                     at <= pos <= end,
                 decreases end - pos,
             {
-                if let Some(held) = table_remove(&mut pair.1.tables[class as usize], pos) {
+                if let Some(held) = table_remove(&mut found.tables[class as usize], pos) {
                     removed.push(held);
                 }
                 pos = pos + 1;
             }
         }
-        self.owners.set_and_swap(oidx, &mut pair);
+        self.owners.swap_val(oidx, &mut found);
 
         let mut blocks: Vec<BlockId> = Vec::with_capacity(removed.len());
         let mut i: usize = 0;
@@ -5200,7 +4822,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         if let Err(c) = self.settled(queue.0, owner) {
             return Err(c);
@@ -5215,10 +4837,10 @@ impl BufferPool {
             Some(i) => i,
             None => return Err(Cause::Owner),
         };
-        if (class as usize) >= self.owners[oidx].1.tables.len() {
+        if (class as usize) >= self.owners.val_at(oidx).tables.len() {
             return Err(Cause::Position);
         }
-        let bid = match table_get(self.owners[oidx].1.tables[class as usize].as_slice(), at) {
+        let bid = match table_get(self.owners.val_at(oidx).tables[class as usize].as_slice(), at) {
             Some(Held::Private(id)) => id,
             _ => return Err(Cause::Position),
         };
@@ -5229,18 +4851,18 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@ == old(self).regions@,
-                self.groups@ == old(self).groups@,
-                0 <= gi <= self.groups@.len(),
-            decreases self.groups@.len() - gi,
+                self.groups == old(self).groups,
+                0 <= gi <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - gi,
         {
-            let deferred = &self.groups[gi].1.deferred;
+            let deferred = &self.groups.val_at(gi).deferred;
             let mut di: usize = 0;
             while di < deferred.len()
                 invariant
                     self.inv(),
                     self.now == old(self).now,
                     self.regions@ == old(self).regions@,
-                    self.groups@ == old(self).groups@,
+                    self.groups == old(self).groups,
                     0 <= di <= deferred@.len(),
                 decreases deferred@.len() - di,
             {
@@ -5279,10 +4901,10 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            groups_deferred_weight(final(self).groups@)
-                <= groups_deferred_weight(old(self).groups@) + after_in@.len() + 1,
-            after_in@.len() > 0 ==> groups_deferred_weight(final(self).groups@)
-                < groups_deferred_weight(old(self).groups@) + after_in@.len() + 1,
+            groups_deferred_weight(final(self).groups.vals_spec())
+                <= groups_deferred_weight(old(self).groups.vals_spec()) + after_in@.len() + 1,
+            after_in@.len() > 0 ==> groups_deferred_weight(final(self).groups.vals_spec())
+                < groups_deferred_weight(old(self).groups.vals_spec()) + after_in@.len() + 1,
     {
         let mut after = after_in;
         while after.len() > 0
@@ -5290,24 +4912,25 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 after@.len() <= after_in@.len(),
             decreases after@.len(),
         {
             if let Some((group, stamp)) = after.pop() {
                 if let Some(gidx) = self.groups_find(client, group) {
-                    if self.groups[gidx].1.completed < stamp {
+                    if self.groups.val_at(gidx).completed < stamp {
                         let mut at: usize = 0;
-                        let def_len = self.groups[gidx].1.deferred.len();
-                        while at < def_len && self.groups[gidx].1.deferred[at].0 <= stamp
+                        let def_len = self.groups.val_at(gidx).deferred.len();
+                        while at < def_len && self.groups.val_at(gidx).deferred[at].0 <= stamp
                             invariant
                                 self.inv(),
                                 self.now == old(self).now,
                                 self.regions@ == old(self).regions@,
-                                self.groups@ == old(self).groups@,
+                                self.groups == old(self).groups,
                                 after@.len() < after_in@.len(),
-                                gidx < self.groups@.len(),
-                                def_len == self.groups@[gidx as int].1.deferred@.len(),
+                                gidx < self.groups.keys_spec().len(),
+                                self.groups.vals_spec().len() == self.groups.keys_spec().len(),
+                                def_len == self.groups.vals_spec()[gidx as int].deferred@.len(),
                                 0 <= at <= def_len,
                             decreases def_len - at,
                         {
@@ -5384,24 +5007,24 @@ impl BufferPool {
                             },
                             Deferred::Release { blocks } => Deferred::Release { blocks },
                         };
-                        let ghost pre_groups = self.groups@;
-                        let ghost pre_def = self.groups@[gidx as int].1.deferred@;
-                        let mut entry = ((client, group), Group::new(0, 0, Vec::new()));
-                        self.groups.set_and_swap(gidx, &mut entry);
+                        let ghost pre_groups = self.groups.vals_spec();
+                        let ghost pre_def = self.groups.vals_spec()[gidx as int].deferred@;
+                        let mut grp = Group::new(0, 0, Vec::new());
+                        self.groups.swap_val(gidx, &mut grp);
                         let ghost w_weight = deferred_work_weight(work_set);
-                        entry.1.deferred.insert(at, (stamp, work_set));
-                        let ghost new_entry = entry;
-                        self.groups.set_and_swap(gidx, &mut entry);
+                        grp.deferred.insert(at, (stamp, work_set));
+                        let ghost new_grp = grp;
+                        self.groups.swap_val(gidx, &mut grp);
                         proof {
-                            assert(self.groups@ =~= pre_groups.update(gidx as int, new_entry));
-                            assert(new_entry.1.deferred@ =~= pre_def.insert(at as int, (stamp, work_set)));
+                            assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
+                            assert(new_grp.deferred@ =~= pre_def.insert(at as int, (stamp, work_set)));
                             lemma_deferred_list_weight_insert(pre_def, at as int, (stamp, work_set));
-                            assert(deferred_list_weight(new_entry.1.deferred@)
+                            assert(deferred_list_weight(new_grp.deferred@)
                                 == deferred_list_weight(pre_def) + w_weight);
-                            lemma_groups_weight_update(pre_groups, gidx as int, new_entry);
+                            lemma_groups_weight_update(pre_groups, gidx as int, new_grp);
                             assert(w_weight <= after_in@.len());
-                            assert(groups_deferred_weight(self.groups@)
-                                == groups_deferred_weight(old(self).groups@) + w_weight);
+                            assert(groups_deferred_weight(self.groups.vals_spec())
+                                == groups_deferred_weight(old(self).groups.vals_spec()) + w_weight);
                         }
                         return;
                     }
@@ -5449,26 +5072,29 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            groups_deferred_weight(final(self).groups@)
-                <= groups_deferred_weight(old(self).groups@) + 1,
+            groups_deferred_weight(final(self).groups.vals_spec())
+                <= groups_deferred_weight(old(self).groups.vals_spec()) + 1,
     {
         let to = match &work {
             Deferred::Replicate { to, .. } => *to,
             _ => return,
         };
         if let Some(gidx) = self.groups_find(client, to) {
-            let ghost pre_groups = self.groups@;
-            let ghost pre_def = self.groups@[gidx as int].1.deferred@;
-            let mut entry = ((client, to), Group::new(0, 0, Vec::new()));
-            self.groups.set_and_swap(gidx, &mut entry);
-            entry.1.deferred.insert(0, (0, work));
-            let ghost new_entry = entry;
-            self.groups.set_and_swap(gidx, &mut entry);
             proof {
-                assert(self.groups@ =~= pre_groups.update(gidx as int, new_entry));
-                assert(new_entry.1.deferred@ =~= pre_def.insert(0, (0u64, work)));
+                self.groups.lemma_wf_facts();
+            }
+            let ghost pre_groups = self.groups.vals_spec();
+            let ghost pre_def = self.groups.vals_spec()[gidx as int].deferred@;
+            let mut grp = Group::new(0, 0, Vec::new());
+            self.groups.swap_val(gidx, &mut grp);
+            grp.deferred.insert(0, (0, work));
+            let ghost new_grp = grp;
+            self.groups.swap_val(gidx, &mut grp);
+            proof {
+                assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
+                assert(new_grp.deferred@ =~= pre_def.insert(0, (0u64, work)));
                 lemma_deferred_list_weight_insert(pre_def, 0, (0u64, work));
-                lemma_groups_weight_update(pre_groups, gidx as int, new_entry);
+                lemma_groups_weight_update(pre_groups, gidx as int, new_grp);
             }
         }
     }
@@ -5483,11 +5109,11 @@ impl BufferPool {
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
         if let Some(gidx) = self.groups_find(client, group) {
-            if completed > self.groups[gidx].1.completed {
-                let mut entry = ((client, group), Group::new(0, 0, Vec::new()));
-                self.groups.set_and_swap(gidx, &mut entry);
-                entry.1.completed = completed;
-                self.groups.set_and_swap(gidx, &mut entry);
+            if completed > self.groups.val_at(gidx).completed {
+                let mut grp = Group::new(0, 0, Vec::new());
+                self.groups.swap_val(gidx, &mut grp);
+                grp.completed = completed;
+                self.groups.swap_val(gidx, &mut grp);
                 self.settle();
                 self.settle_counts();
             }
@@ -5521,10 +5147,10 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-            decreases groups_deferred_weight(self.groups@), if keep_going { 1int } else { 0int },
+            decreases groups_deferred_weight(self.groups.vals_spec()), if keep_going { 1int } else { 0int },
         {
-            let ghost start_weight = groups_deferred_weight(self.groups@);
-            let ghost n_groups = self.groups@.len();
+            let ghost start_weight = groups_deferred_weight(self.groups.vals_spec());
+            let ghost n_groups = self.groups.keys_spec().len();
             let mut due: Vec<(ClientId, Deferred)> = Vec::new();
             let mut gi: usize = 0;
             while gi < self.groups.len()
@@ -5532,38 +5158,39 @@ impl BufferPool {
                     self.inv(),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
-                    self.groups@.len() == n_groups,
+                    self.groups.keys_spec().len() == n_groups,
                     0 <= gi <= n_groups,
-                    groups_deferred_weight(self.groups@) + due_list_weight(due@) == start_weight,
+                    groups_deferred_weight(self.groups.vals_spec()) + due_list_weight(due@) == start_weight,
                 decreases n_groups - gi,
             {
-                let client = self.groups[gi].0.0;
-                let completed = self.groups[gi].1.completed;
-                while self.groups[gi].1.deferred.len() > 0
-                    && self.groups[gi].1.deferred[0].0 <= completed
+                let client = self.groups.key_at(gi).0;
+                let completed = self.groups.val_at(gi).completed;
+                while self.groups.val_at(gi).deferred.len() > 0
+                    && self.groups.val_at(gi).deferred[0].0 <= completed
                     invariant
                         self.inv(),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
-                        self.groups@.len() == n_groups,
+                        self.groups.keys_spec().len() == n_groups,
+                        self.groups.vals_spec().len() == n_groups,
                         gi < n_groups,
-                        groups_deferred_weight(self.groups@) + due_list_weight(due@) == start_weight,
-                    decreases self.groups@[gi as int].1.deferred@.len(),
+                        groups_deferred_weight(self.groups.vals_spec()) + due_list_weight(due@) == start_weight,
+                    decreases self.groups.vals_spec()[gi as int].deferred@.len(),
                 {
-                    let ghost pre_groups = self.groups@;
-                    let ghost pre_def = self.groups@[gi as int].1.deferred@;
+                    let ghost pre_groups = self.groups.vals_spec();
+                    let ghost pre_def = self.groups.vals_spec()[gi as int].deferred@;
                     let ghost pre_due = due@;
-                    let mut entry = ((client, GroupId(0)), Group::new(0, 0, Vec::new()));
-                    self.groups.set_and_swap(gi, &mut entry);
-                    let popped = entry.1.deferred.remove(0);
-                    let ghost new_entry = entry;
-                    self.groups.set_and_swap(gi, &mut entry);
+                    let mut grp = Group::new(0, 0, Vec::new());
+                    self.groups.swap_val(gi, &mut grp);
+                    let popped = grp.deferred.remove(0);
+                    let ghost new_grp = grp;
+                    self.groups.swap_val(gi, &mut grp);
                     due.push((client, popped.1));
                     proof {
-                        assert(self.groups@ =~= pre_groups.update(gi as int, new_entry));
-                        assert(new_entry.1.deferred@ =~= pre_def.remove(0));
+                        assert(self.groups.vals_spec() =~= pre_groups.update(gi as int, new_grp));
+                        assert(new_grp.deferred@ =~= pre_def.remove(0));
                         lemma_deferred_list_weight_remove(pre_def, 0);
-                        lemma_groups_weight_update(pre_groups, gi as int, new_entry);
+                        lemma_groups_weight_update(pre_groups, gi as int, new_grp);
                         assert(due@.drop_last() =~= pre_due);
                         assert(due@.last().1 == popped.1);
                     }
@@ -5577,12 +5204,12 @@ impl BufferPool {
                     self.inv(),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
-                    groups_deferred_weight(self.groups@) + due_list_weight(due@) <= start_weight,
-                    progress ==> groups_deferred_weight(self.groups@) + due_list_weight(due@) < start_weight,
+                    groups_deferred_weight(self.groups.vals_spec()) + due_list_weight(due@) <= start_weight,
+                    progress ==> groups_deferred_weight(self.groups.vals_spec()) + due_list_weight(due@) < start_weight,
                 decreases due@.len(),
             {
                 let ghost pre_due = due@;
-                let ghost pre_w = groups_deferred_weight(self.groups@);
+                let ghost pre_w = groups_deferred_weight(self.groups.vals_spec());
                 let (client, work) = due.remove(0);
                 proof {
                     lemma_due_list_weight_remove_zero(pre_due);
@@ -5622,7 +5249,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
             match res {
                 Some(w) => deferred_work_weight(w) == 1,
                 None => true,
@@ -5636,7 +5263,7 @@ impl BufferPool {
                         self.inv(),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
-                        self.groups@ == old(self).groups@,
+                        self.groups == old(self).groups,
                         0 <= i <= blocks@.len(),
                     decreases blocks@.len() - i,
                 {
@@ -5726,14 +5353,15 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let region = self.block_region(block);
         let cached = match self.cache_find(&key) {
-            Ok(cidx) => {
-                self.cache[cidx].1.class != class || self.entry_copy_in_at(cidx, region).is_some()
+            Some(cidx) => {
+                self.cache.val_at(cidx).class != class
+                    || self.entry_copy_in_at(cidx, region).is_some()
             }
-            Err(_) => false,
+            None => false,
         };
         // The commit's reference passes to the entry, or is let go.
         self.disown_block(block);
@@ -5745,9 +5373,9 @@ impl BufferPool {
         // R6: the owner keeps a pin only if its table still holds the block at the position.
         if let Some(oidx) = self.owners_find(client, owner) {
             let mut matched = false;
-            if (class as usize) < self.owners[oidx].1.tables.len() {
+            if (class as usize) < self.owners.val_at(oidx).tables.len() {
                 if let Some(Held::Private(other)) =
-                    table_get(self.owners[oidx].1.tables[class as usize].as_slice(), at)
+                    table_get(self.owners.val_at(oidx).tables[class as usize].as_slice(), at)
                 {
                     if other == block {
                         matched = true;
@@ -5756,43 +5384,28 @@ impl BufferPool {
             }
             if matched {
                 self.disown_block(block);
-                let mut pair = (
-                    (client, owner),
-                    Owner {
-                        group: GroupId(0),
-                        slot: 0,
-                        tables: Vec::new(),
-                        moving: false,
-                    },
-                );
-                self.owners.set_and_swap(oidx, &mut pair);
-                if (class as usize) < pair.1.tables.len() {
+                let mut found = Owner {
+                    group: GroupId(0),
+                    slot: 0,
+                    tables: Vec::new(),
+                    moving: false,
+                };
+                self.owners.swap_val(oidx, &mut found);
+                if (class as usize) < found.tables.len() {
                     let _ = table_insert(
-                        &mut pair.1.tables[class as usize],
+                        &mut found.tables[class as usize],
                         at,
                         Held::Shared(block),
                     );
                 }
-                self.owners.set_and_swap(oidx, &mut pair);
+                self.owners.swap_val(oidx, &mut found);
             }
         }
         self.set_block_cached(block, Some(key));
         self.touch(block);
         let maker = self.made_by(client);
         let cidx = self.cache_ensure(key, class, tokens);
-        let mut entry = (
-            key,
-            Entry {
-                class,
-                device: Vec::new(),
-                host: None,
-                tokens,
-                remote: false,
-            },
-        );
-        self.cache.set_and_swap(cidx, &mut entry);
-        entry.1.device.push((block, maker));
-        self.cache.set_and_swap(cidx, &mut entry);
+        self.cache_push_device(cidx, block, maker);
         Completion::Committed
     }
 
@@ -5803,7 +5416,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let mut evicted: Vec<Key> = Vec::new();
         let mut ki: usize = 0;
@@ -5812,7 +5425,7 @@ impl BufferPool {
                 self.inv(),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                self.groups@ == old(self).groups@,
+                self.groups == old(self).groups,
                 0 <= ki <= keys@.len(),
             decreases keys@.len() - ki,
         {
@@ -5836,7 +5449,7 @@ impl BufferPool {
                     self.inv(),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
-                    self.groups@ == old(self).groups@,
+                    self.groups == old(self).groups,
                     0 <= ri <= regions@.len(),
                 decreases regions@.len() - ri,
             {
@@ -5860,7 +5473,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let r_idx = region as usize;
         if r_idx >= self.regions.len() {
@@ -5875,7 +5488,7 @@ impl BufferPool {
                 0 <= i <= distinct@.len(),
             decreases distinct@.len() - i,
         {
-            if let Ok(cidx) = self.cache_find(&distinct[i]) {
+            if let Some(cidx) = self.cache_find(&distinct[i]) {
                 if let Some(bid) = self.entry_copy_in_at(cidx, region) {
                     if matches!(self.block_counted(bid), Capacity::Evictable(_)) {
                         units = sat_add_u32(units, self.block_units(bid));
@@ -5896,11 +5509,12 @@ impl BufferPool {
         let mut gi: usize = 0;
         while gi < self.groups.len()
             invariant
-                0 <= gi <= self.groups@.len(),
-            decreases self.groups@.len() - gi,
+                self.inv(),
+                0 <= gi <= self.groups.keys_spec().len(),
+            decreases self.groups.keys_spec().len() - gi,
         {
-            if self.groups[gi].0.0 == client {
-                let g = self.groups[gi].0.1;
+            if self.groups.key_at(gi).0 == client {
+                let g = self.groups.key_at(gi).1;
                 groups.push((g, group_bit(g)));
             }
             gi = gi + 1;
@@ -5925,11 +5539,11 @@ impl BufferPool {
             invariant
                 self.inv(),
                 util::key_pairs_strictly_sorted(place@),
-                0 <= ci <= self.cache@.len(),
-            decreases self.cache@.len() - ci,
+                0 <= ci <= self.cache.keys_spec().len(),
+            decreases self.cache.keys_spec().len() - ci,
         {
-            let key = self.cache[ci].0;
-            let entry = &self.cache[ci].1;
+            let key = *self.cache.key_at(ci);
+            let entry = self.cache.val_at(ci);
             let mut held: Groups = 0;
             let mut j: usize = 0;
             while j < groups.len()
@@ -6001,17 +5615,17 @@ impl BufferPool {
         while i < self.cache.len()
             invariant
                 self.inv(),
-                0 <= i <= self.cache@.len(),
-            decreases self.cache@.len() - i,
+                0 <= i <= self.cache.keys_spec().len(),
+            decreases self.cache.keys_spec().len() - i,
         {
-            let key = self.cache[i].0;
+            let key = *self.cache.key_at(i);
             if self.lies_past(&key, region, end) {
                 keys.push(key);
             }
             i = i + 1;
         }
-        // `self.cache` is strictly sorted by `Key`, so `keys` is already sorted.
-        Ok(Some(Completion::Tail { keys }))
+        let sorted = sort_dedup_keys(keys.as_slice());
+        Ok(Some(Completion::Tail { keys: sorted }))
     }
 
     /// Whether the copy of `key` in region `region` has a unit at or past `end`.
@@ -6020,11 +5634,11 @@ impl BufferPool {
             self.inv(),
     {
         let bid = match self.cache_find(key) {
-            Ok(cidx) => match self.entry_copy_in_at(cidx, region) {
+            Some(cidx) => match self.entry_copy_in_at(cidx, region) {
                 Some(b) => b,
                 None => return false,
             },
-            Err(_) => return false,
+            None => return false,
         };
         self.block_lies_past(bid, region, end)
     }
@@ -6036,7 +5650,7 @@ impl BufferPool {
             final(self).inv(),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups@ == old(self).groups@,
+            final(self).groups == old(self).groups,
     {
         let r_idx = region as usize;
         if r_idx >= self.regions.len() {
@@ -6067,7 +5681,7 @@ impl BufferPool {
                     self.inv(),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
-                    self.groups@ == old(self).groups@,
+                    self.groups == old(self).groups,
                     0 <= pi <= past@.len(),
                 decreases past@.len() - pi,
             {

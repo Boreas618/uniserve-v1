@@ -38,7 +38,7 @@ HAZARDS=PartialRankCommit tools/verification/requests/scripts/tlc.sh MC_Decode
 LIVE=1 tools/verification/requests/scripts/tlc.sh MC_MultiReq    # FairSpec, no symmetry
 ```
 
-TLC uses `tla2tools.jar` under JDK 21, TLAPS uses `tlapm` with `z3-capped.sh` from `TLA_TOOLS` (default `/workspace/dev/tools/tla`), and Verus uses `/workspace/dev/tools/verus/verus-arm64-linux/verus` (`0.2026.11.22`). Working states and logs are written under `artifacts/verification/requests/` and working state directories are removed on completion.
+TLC uses `tla2tools.jar` under JDK 21, TLAPS uses `tlapm` with `z3-capped.sh` from `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${UNISERVE_TOOLS_DIR:-../tools}/tla`), and Verus uses `$VERUS` (or `verus` on `PATH`) (`0.2026.11.22`). Working states and logs are written under `artifacts/verification/requests/` and working state directories are removed on completion.
 
 ## What is established
 

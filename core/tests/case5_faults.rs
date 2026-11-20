@@ -1,4 +1,4 @@
-//! Case 5 (`specs/design.md` §13.5, `specs/core.md` §8 C7):
+//! Case 5:
 //! Faulty policies and fault injection across all core machines.
 //!
 //! Verifies that every illegal package decision, handle misuse, stall, stale claim, quota
@@ -124,11 +124,11 @@ fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin()
     // takes over seamlessly.
     let mut registry: Registry<&'static str> = Registry::new();
     registry
-        .register("Schedule", "schedule", "builtin/arrival")
-        .unwrap();
+.register("Schedule", "schedule", "builtin/arrival")
+.unwrap();
     registry
-        .register("Schedule", "schedule", "deploy/faulty-sched")
-        .unwrap();
+.register("Schedule", "schedule", "deploy/faulty-sched")
+.unwrap();
     registry.seal();
     assert_eq!(
         registry.resolve("Schedule", "schedule"),
@@ -248,8 +248,8 @@ fn case5_trial_rollback_and_post_commit_unregister_preserve_registry_safety() {
     let mut candidate = Registry::new();
     candidate.register("Model", "qwen36", "base").unwrap();
     candidate
-        .register("Model", "qwen36", "faulty-trial")
-        .unwrap();
+.register("Model", "qwen36", "faulty-trial")
+.unwrap();
     candidate.seal();
 
     binding.prepare(candidate);
@@ -304,7 +304,7 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
     ctx.take(CtxInput::Fault);
     let mut recovered = false;
     while let Some(out) = ctx.next() {
-        if matches!(out, CtxOutput::FaultRecovered { .. }) {
+        if matches!(out, CtxOutput::FaultRecovered {.. }) {
             recovered = true;
         }
     }

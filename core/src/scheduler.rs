@@ -1,5 +1,4 @@
-//! The scheduler and executor protocol: the bookkeeping of the single step loop
-//! (`specs/core.md` §4, §6.2, §8 C4).
+//! The scheduler and executor protocol: the bookkeeping of the single step loop.
 //!
 //! Each step the active schedule package answers who computes how many tokens on which group
 //! (`Schedule::pick`). [`Scheduler`] holds the facts that answer is about (which requests run,
@@ -35,7 +34,7 @@ verus! {
 // Fast, zero-allocation (for N <= 256) verified index bitset
 // ---------------------------------------------------------------------------
 
-/// O(1) verified element extraction/replacement in a `Vec<T>` without `index_mut` or `mem::swap`.
+/// O(1) in-place verified element extraction/replacement in a `Vec<T>` without reallocation.
 fn vec_replace<T>(v: &mut Vec<T>, idx: usize, val: T) -> (old_val: T)
     requires
         idx < old(v)@.len(),
@@ -43,8 +42,9 @@ fn vec_replace<T>(v: &mut Vec<T>, idx: usize, val: T) -> (old_val: T)
         old_val == old(v)@[idx as int],
         final(v)@ =~= old(v)@.update(idx as int, val),
 {
-    v.push(val);
-    v.swap_remove(idx)
+    let mut slot = val;
+    v.set_and_swap(idx, &mut slot);
+    slot
 }
 
 /// Bit predicate for one `u64` word.
@@ -705,7 +705,7 @@ impl Scheduler {
                 && steps == Self::spec_next_idle(pre, batches, stalled_req)
                 && steps > pre.spec_stall()
                 && post.spec_outputs() == pre.spec_outputs()
-                    .push(Output::Fault(Fault::Stalled { request: stalled_req, steps }))
+.push(Output::Fault(Fault::Stalled { request: stalled_req, steps }))
                     + spec_launch_outputs(batches)
         } else {
             post.spec_outputs() == pre.spec_outputs() + spec_launch_outputs(batches)
@@ -1379,7 +1379,7 @@ impl Scheduler {
                     && steps == Self::spec_next_idle(*old(self), batches, stalled_req)
                     && steps > old(self).stall
                     && final(self).outputs.view() =~= old(self).outputs.view()
-                        .push(Output::Fault(Fault::Stalled { request: stalled_req, steps }))
+.push(Output::Fault(Fault::Stalled { request: stalled_req, steps }))
             } else {
                 final(self).outputs.view() =~= old(self).outputs.view()
             },
@@ -2290,7 +2290,7 @@ spec fn spec_batches_work_set(batches: Seq<Batch>) -> Set<RequestId>
 
 spec fn spec_prefix_work_set(batches: Seq<Batch>, bi: int, wi: int) -> Set<RequestId> {
     spec_batches_work_set(batches.subrange(0, bi))
-        .union(spec_work_set(batches[bi].work@.subrange(0, wi + 1)))
+.union(spec_work_set(batches[bi].work@.subrange(0, wi + 1)))
 }
 
 proof fn lemma_work_set_mem(work: Seq<Work>, r: RequestId)
@@ -2770,9 +2770,9 @@ impl Scheduler {
                                 && steps == Self::spec_next_idle(*old(self), orig_batches, stalled_req)
                                 && steps > old(self).stall
                                 && mid.outputs.view() =~= old(self).outputs.view()
-                                    .push(Output::Fault(Fault::Stalled { request: stalled_req, steps }));
+.push(Output::Fault(Fault::Stalled { request: stalled_req, steps }));
                             assert(self.spec_outputs() =~= old(self).spec_outputs()
-                                .push(Output::Fault(Fault::Stalled { request: sr, steps: st }))
+.push(Output::Fault(Fault::Stalled { request: sr, steps: st }))
                                 + spec_launch_outputs(orig_batches));
                         } else {
                             assert(self.spec_outputs() =~= old(self).spec_outputs() + spec_launch_outputs(orig_batches));
@@ -3598,7 +3598,7 @@ pub open spec fn spec_batches_before(jobs: Seq<ExecutorJob>, k: int) -> int
     } else {
         let prev = spec_batches_before(jobs, k - 1);
         match jobs[k - 1] {
-            ExecutorJob::Batch { .. } => prev + 1,
+            ExecutorJob::Batch {.. } => prev + 1,
             _ => prev,
         }
     }
@@ -3614,8 +3614,8 @@ pub open spec fn spec_replay_table(jobs: Seq<ExecutorJob>, k: int) -> Map<Positi
         let prev = spec_replay_table(jobs, k - 1);
         match jobs[k - 1] {
             ExecutorJob::Map { position, unit } => prev.insert(position, unit),
-            ExecutorJob::Stamp { position, .. } => prev.remove(position),
-            ExecutorJob::Batch { .. } => prev,
+            ExecutorJob::Stamp { position,.. } => prev.remove(position),
+            ExecutorJob::Batch {.. } => prev,
         }
     }
 }
@@ -3846,20 +3846,20 @@ impl Executor {
     /// Job-log well-formedness:
     /// - `nbatch == spec_batches_before(jobs, jobs.len())`,
     /// - every `Batch { seq }` job at index `ji` has `seq == spec_batches_before(jobs, ji) + 1`,
-    /// - every `Stamp { id, .. }` job has `1 <= id < next_stamp_id` and pairwise distinct `id`.
+    /// - every `Stamp { id,.. }` job has `1 <= id < next_stamp_id` and pairwise distinct `id`.
     closed spec fn spec_jobs_wf(&self) -> bool {
         &&& self.nbatch as int == spec_batches_before(self.jobs@, self.jobs@.len() as int)
         &&& self.next_stamp_id >= 1
         &&& forall|ji: int| 0 <= ji < self.jobs@.len() ==>
             match #[trigger] self.jobs@[ji] {
                 ExecutorJob::Batch { seq } => seq as int == spec_batches_before(self.jobs@, ji) + 1,
-                ExecutorJob::Stamp { id, .. } => 1 <= id < self.next_stamp_id,
-                ExecutorJob::Map { .. } => true,
+                ExecutorJob::Stamp { id,.. } => 1 <= id < self.next_stamp_id,
+                ExecutorJob::Map {.. } => true,
             }
         &&& forall|j1: int, j2: int|
             0 <= j1 < self.jobs@.len() && 0 <= j2 < self.jobs@.len() && j1 != j2 ==>
                 match (#[trigger] self.jobs@[j1], #[trigger] self.jobs@[j2]) {
-                    (ExecutorJob::Stamp { id: id1, .. }, ExecutorJob::Stamp { id: id2, .. }) => id1 != id2,
+                    (ExecutorJob::Stamp { id: id1,.. }, ExecutorJob::Stamp { id: id2,.. }) => id1 != id2,
                     _ => true,
                 }
     }
@@ -5147,7 +5147,7 @@ impl Executor {
                     if old(self).spec_rank_running(r_idx as int).len() > 0 {
                         assert(self.spec_rank_running(r_idx as int)
                             =~= old(self).spec_rank_running(r_idx as int)
-                                .subrange(1, old(self).spec_rank_running(r_idx as int).len() as int));
+.subrange(1, old(self).spec_rank_running(r_idx as int).len() as int));
                     } else {
                         assert(self.spec_rank_running(r_idx as int)
                             =~= old(self).spec_rank_running(r_idx as int));
@@ -5212,7 +5212,7 @@ impl Executor {
                 if level > self.word {
                     self.word = level;
                     self.outputs
-                        .push_back(ExecutorOutput::WordAdvanced { word: self.word });
+.push_back(ExecutorOutput::WordAdvanced { word: self.word });
                 }
                 proof {
                     assert forall|r: int| 0 <= r < self.ranks@.len() implies self.spec_rank_wf(r) by {
@@ -5375,7 +5375,7 @@ pub open spec fn spec_pool_exec_inv(s: PoolExecState) -> bool {
         &&& forall|r: int| 0 <= r < s.exec.spec_rank_count() ==> s.exec.spec_rank_at(r) > ji
         &&& forall|j: int| ji < j < jobs.len() ==>
             match #[trigger] jobs[j] {
-                ExecutorJob::Map { position, .. } => position != p,
+                ExecutorJob::Map { position,.. } => position != p,
                 _ => true,
             }
     }
@@ -5386,7 +5386,7 @@ pub open spec fn spec_pool_exec_inv(s: PoolExecState) -> bool {
     &&& spec_x4_isolated(s)
 }
 
-/// Replay helper: if `jobs[ji]` stamps `p` and no `Map { position: p, .. }` occurs in `(ji, k)`,
+/// Replay helper: if `jobs[ji]` stamps `p` and no `Map { position: p,.. }` occurs in `(ji, k)`,
 /// then `p` is absent from `spec_replay_table(jobs, k)`.
 proof fn lemma_replay_absent_after_stamp(
     jobs: Seq<ExecutorJob>,
@@ -5397,12 +5397,12 @@ proof fn lemma_replay_absent_after_stamp(
     requires
         0 <= ji < k <= jobs.len(),
         match jobs[ji] {
-            ExecutorJob::Stamp { position, .. } => position == p,
+            ExecutorJob::Stamp { position,.. } => position == p,
             _ => false,
         },
         forall|j: int| ji < j < k ==>
             match #[trigger] jobs[j] {
-                ExecutorJob::Map { position, .. } => position != p,
+                ExecutorJob::Map { position,.. } => position != p,
                 _ => true,
             },
     ensures
@@ -5421,7 +5421,7 @@ proof fn lemma_replay_table_push_step(jobs: Seq<ExecutorJob>, ji: int, k: int, p
     requires
         0 <= ji < k < jobs.len(),
         match jobs[k] {
-            ExecutorJob::Map { position, .. } => position != p,
+            ExecutorJob::Map { position,.. } => position != p,
             _ => true,
         },
     ensures
@@ -5530,7 +5530,7 @@ pub proof fn lemma_exec_stamp_satisfies_x2(
         exists|id: StampId| e.spec_jobs()[ji] == (ExecutorJob::Stamp { id, position: p, unit: u }),
         forall|j: int| ji < j < e.spec_jobs().len() ==>
             match #[trigger] e.spec_jobs()[j] {
-                ExecutorJob::Map { position, .. } => position != p,
+                ExecutorJob::Map { position,.. } => position != p,
                 _ => true,
             },
     ensures
@@ -5917,7 +5917,7 @@ mod tests {
             Executor::check,
             |_| {},
         )
-        .unwrap();
+.unwrap();
         assert!(report.states > 10 && report.transitions > 60);
     }
 }

@@ -13,7 +13,8 @@
 # liveness check reads its behaviour graph at random, so it belongs on a local
 # disk, not on a network file system.
 set -u
-T=${TLA_TOOLS:-/workspace/dev/tools/tla}
+source "$(dirname "$0")/../../scripts/env.sh"
+T=$(resolve_tla_tools)
 module=$1; config=${2:-$1}; shift; [ $# -gt 0 ] && shift; [ "${1:-}" = "--" ] && shift
 logs=${TLC_LOGS:-$(mktemp -d)}; mkdir -p "$logs"
 # The configurations are run from configs/; the modules they extend lie in

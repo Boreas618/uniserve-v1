@@ -1,4 +1,4 @@
-# The core of UniServe: the state the base holds and the checks that guard it (`specs/core.md`).
+# The core of UniServe: the state the base holds and the checks that guard it.
 #
 # Depends only on Verus's verification crates (`vstd`, `verus_builtin`, `verus_builtin_macros`),
 # forbids `unsafe`, starts no thread, reads no clock, opens no file or socket, verifies in place
@@ -15,9 +15,13 @@ publish = false
 verification = []
 
 [dependencies]
+serde = { workspace = true, optional = true }
 vstd = "=0.0.0-2026-11-22-0344"
 verus_builtin = "=0.0.0-2026-11-22-0344"
 verus_builtin_macros = "=0.0.0-2026-11-22-0344"
+
+[dev-dependencies]
+uniserve-core = { path = ".", features = ["verification"] }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -32,7 +36,7 @@ mem_forget = "warn"
 unwrap_used = "deny"
 expect_used = "deny"
 undocumented_unsafe_blocks = "deny"
-# Verus syntax-subset idioms required inside `verus! { ... }` executable proofs (`i = i + 1`,
+# Verus syntax-subset idioms required inside `verus! {... }` executable proofs (`i = i + 1`,
 # explicit `match` instead of `?`, `&Vec<T>`, `len() == 0`, etc.).
 assign_op_pattern = "allow"
 collapsible_if = "allow"

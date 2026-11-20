@@ -5,7 +5,7 @@
 Generates genuine TLA+ behaviours from `DeviceStorage.tla` via `tla2tools.jar
 -simulate` across all 5 design configurations (`MC_Tasks`, `MC_Quota`,
 `MC_Restart`, `MC_Foreign`, `MC_Claims`), compiles a Rust replay driver directly
-against the shipped Verus-verified `core/src/device_storage.rs` (using an
+against the shipped Verus-verified `core/src/device_storage/` (using an
 isolated minimal `uniserve_core` crate containing ONLY `collections`, `machine`,
 and `device_storage`), feeds every TLC action step-by-step into `DeviceStorage`
 via `Machine::take` / `drain(&mut m)`, and asserts at EVERY step:
@@ -69,7 +69,7 @@ shared_hazards = _load_module("_ds_shared_rust_hazards", VERIF_ROOT / "rust_haza
 shared_drive = _load_module("_ds_shared_tlc_drive", VERIF_ROOT / "tlc_drive.py")
 tlc_sim = _load_module("_ds_shared_tlc_sim", VERIF_ROOT / "tlc_sim.py")
 
-CORE_MODULES = ("collections", "machine", "device_storage")
+CORE_MODULES = ("collections", "machine")
 
 ALL_CONFIGS: tuple[str, ...] = (
     "MC_Tasks",
@@ -471,7 +471,7 @@ fn tla_id_set(v: &JVal) -> BTreeSet<(String, String)> {
 
 // ---------------------------------------------------------------------------
 // Recursive parser for `format!("{m:?}")` to inspect ALL DeviceStorage fields
-// without modifying `core/src/device_storage.rs`.
+// without modifying `core/src/device_storage/`.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2126,7 +2126,7 @@ def main() -> int:
         model_dir="tools/verification/device-storage",
         configs=tuple((cfg, args.num, args.depth) for cfg in selected),
         core_modules=CORE_MODULES,
-        core_dirs=(),
+        core_dirs=("device_storage",),
         driver_rs=DEVICE_STORAGE_DRIVER_RS,
     )
 

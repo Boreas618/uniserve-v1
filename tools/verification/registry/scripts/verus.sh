@@ -4,8 +4,8 @@
 #   verus.sh [extra verus args...]
 set -euo pipefail
 
-VERUS=${VERUS:-/workspace/dev/tools/verus/verus-arm64-linux/verus}
-export PATH=/root/.cargo/bin:$PATH
+source "$(dirname "$0")/../../scripts/env.sh"
+VERUS=$(resolve_verus)
 ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
 LOGS=${VERUS_LOGS:-$ROOT/artifacts/verification/registry}
 mkdir -p "$LOGS"

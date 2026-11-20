@@ -1,4 +1,4 @@
-//! Pure buffer-pool queue-pair records, version windows, and state listings (`specs/core.md` §1, §7, §11).
+//! Pure buffer-pool queue-pair records, version windows, and state listings.
 //!
 //! Queue-pair records use hand-written little-endian `encode` / `decode` functions with zero
 //! external dependencies.
@@ -11,6 +11,9 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 use vstd::utf8::encode_utf8;
 
+use crate::collections::{TableKey, mix64};
+#[cfg(verus_keep_ghost)]
+use crate::collections::spec_mix64;
 use crate::key::Key;
 
 verus! {
@@ -86,7 +89,7 @@ proof fn lemma_u16_from_to_le(s: Seq<u8>)
     assert((x & 0xff) as u8 == s0 && ((x >> 8) & 0xff) as u8 == s1) by (bit_vector)
         requires
             x == ((s0 as u16) | ((s1 as u16) << 8)),
-    ;
+;
 }
 
 proof fn lemma_u32_from_to_le(s: Seq<u8>)
@@ -110,7 +113,7 @@ proof fn lemma_u32_from_to_le(s: Seq<u8>)
     ) by (bit_vector)
         requires
             x == ((s0 as u32) | ((s1 as u32) << 8) | ((s2 as u32) << 16) | ((s3 as u32) << 24)),
-    ;
+;
 }
 
 proof fn lemma_u64_to_from_le(x: u64)
@@ -147,7 +150,7 @@ proof fn lemma_u64_to_from_le(x: u64)
             b5 == ((x >> 40) & 0xff) as u8,
             b6 == ((x >> 48) & 0xff) as u8,
             b7 == ((x >> 56) & 0xff) as u8,
-    ;
+;
 }
 
 proof fn lemma_u64_from_to_le(s: Seq<u8>)
@@ -193,11 +196,14 @@ proof fn lemma_u64_from_to_le(s: Seq<u8>)
                 | ((s5 as u64) << 40)
                 | ((s6 as u64) << 48)
                 | ((s7 as u64) << 56)),
-    ;
+;
 }
 
 /// A window of interface versions from `oldest` to `newest` (both inclusive).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(try_from = "VersionsWire"))]
 pub struct Versions {
     oldest: u32,
     newest: u32,
@@ -352,17 +358,24 @@ pub exec const VERSIONS: Versions
 pub struct WireError(pub String);
 
 /// Whether a stored block or tensor is immutable and shared among readers or privately owned by
-/// one writer (`specs/core.md` §11, `specs/design.md` §6.1; replaces `storage::Access`).
+/// one writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
 pub enum Sharing {
     /// Immutable after publish; any number of readers.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(alias = "read_only"))]
     Shared,
     /// One writer at a time.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(alias = "exclusive"))]
     Private,
 }
 
 /// One segment of a memory region's backing storage: the epoch that created it and its ordinal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Segment {
     pub epoch: u64,
     pub ordinal: u32,
@@ -372,13 +385,60 @@ pub struct Segment {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RequestId(pub u64);
 
+impl TableKey for RequestId {
+    open spec fn spec_hash(self) -> u64 {
+        spec_mix64(self.0)
+    }
+
+    fn key_hash(&self) -> (res: u64) {
+        mix64(self.0)
+    }
+
+    fn key_eq(&self, other: &Self) -> (res: bool) {
+        self.0 == other.0
+    }
+}
+
 /// An owner's number within its session: a request's attachment to one worker group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(transparent))]
 pub struct OwnerId(pub u64);
+
+impl TableKey for OwnerId {
+    open spec fn spec_hash(self) -> u64 {
+        spec_mix64(self.0)
+    }
+
+    fn key_hash(&self) -> (res: u64) {
+        mix64(self.0)
+    }
+
+    fn key_eq(&self, other: &Self) -> (res: bool) {
+        self.0 == other.0
+    }
+}
 
 /// A worker group of the session's engine epoch, numbered below [`GROUPS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct GroupId(pub u8);
+
+impl TableKey for GroupId {
+    open spec fn spec_hash(self) -> u64 {
+        spec_mix64(self.0 as u64)
+    }
+
+    fn key_hash(&self) -> (res: u64) {
+        mix64(self.0 as u64)
+    }
+
+    fn key_eq(&self, other: &Self) -> (res: bool) {
+        self.0 == other.0
+    }
+}
 
 /// Maximum number of worker groups in one session (`Groups::BITS`).
 pub const GROUPS: u8 = 64;
@@ -411,7 +471,7 @@ impl GroupId {
                     requires
                         s < 64u64,
                         res == (1u64 << s),
-                ;
+;
             }
             res
         } else {
@@ -423,10 +483,16 @@ impl GroupId {
 /// Wire tag identifying a registered cross-host transfer transport (`0` / `1`, mapped to
 /// transport registrations outside `uniserve-core` so core carries no vendor names).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(transparent))]
 pub struct TransportCode(pub u8);
 
 /// Where a copy of a block lies in the buffer pool's memory hierarchy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
 pub enum Medium {
     Device,
     Host,
@@ -451,8 +517,12 @@ pub type Segments = Vec<(Segment, u32, u32)>;
 
 /// What an engine epoch states to open its session with the buffer pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Open {
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename = "version"))]
     pub oldest: u32,
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
     pub newest: Option<u32>,
     pub epoch: u64,
     pub trial: bool,
@@ -465,6 +535,8 @@ pub struct Open {
 
 /// One memory region in a session layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Region {
     pub name: String,
     pub tier: Medium,
@@ -480,6 +552,8 @@ pub struct Region {
 
 /// A kind of block declared by a session layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Class {
     pub units: u32,
     pub host: Option<(u8, u32)>,
@@ -489,6 +563,8 @@ pub struct Class {
 
 /// One worker group of a session layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Group {
     pub id: GroupId,
     pub memory: String,
@@ -500,12 +576,15 @@ pub struct Group {
 
 /// The response to [`Open`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Opened {
     pub regions: Vec<(u8, u32)>,
     pub segments: Vec<Segments>,
     pub limits: Vec<u32>,
     pub registers: Vec<Registers>,
     pub session: u32,
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
     pub version: Option<u32>,
 }
 
@@ -579,6 +658,8 @@ impl Opened {
 
 /// The owner whose blocks another replica imports in a handoff.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Lender {
     pub endpoint: Option<String>,
     pub session: u32,
@@ -587,6 +668,8 @@ pub struct Lender {
 
 /// The registers of one scheduler's queue pair.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Registers {
     pub completed: Vec<u32>,
     pub capacity: Vec<(u8, u32)>,
@@ -783,6 +866,8 @@ pub enum Completion {
 
 /// One deployment's buffer pool listing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct BufferPoolListing {
     pub deployment: String,
     pub blocks: Vec<BlockCount>,
@@ -792,6 +877,8 @@ pub struct BufferPoolListing {
 
 /// The blocks of one region and class observed in one state.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct BlockCount {
     pub region: String,
     pub class: Option<u8>,
@@ -801,6 +888,9 @@ pub struct BlockCount {
 
 /// What a block is observed as from its holders: shared, private, or retired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
 pub enum BlockState {
     Shared,
     Private,
@@ -809,6 +899,8 @@ pub enum BlockState {
 
 /// One worker group of a session in a listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct GroupListing {
     pub epoch: u64,
     pub group: u8,
@@ -818,6 +910,9 @@ pub struct GroupListing {
 
 /// What deferred work performs when its stamp is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
 pub enum Waiting {
     Release,
     Commit,
@@ -828,6 +923,8 @@ pub enum Waiting {
 
 /// One in-flight copy batch in a listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct CopyListing {
     pub epoch: Option<u64>,
     pub scheduler: u16,
@@ -1628,7 +1725,7 @@ impl<'a> Reader<'a> {
                     requires
                         least > 0,
                         length > rem / least,
-                ;
+;
             }
             return Err(wire_err("a list is longer than its record"));
         }
@@ -1637,7 +1734,7 @@ impl<'a> Reader<'a> {
                 requires
                     least > 0,
                     length <= rem / least,
-            ;
+;
         }
         Ok(length)
     }
@@ -2223,13 +2320,13 @@ impl Request {
         requires
             matches!(
                 *self,
-                Self::Attach { .. }
-                    | Self::Detach { .. }
-                    | Self::Allocate { .. }
-                    | Self::Pin { .. }
-                    | Self::Release { .. }
-                    | Self::Commit { .. }
-                    | Self::Clone { .. }
+                Self::Attach {.. }
+                    | Self::Detach {.. }
+                    | Self::Allocate {.. }
+                    | Self::Pin {.. }
+                    | Self::Release {.. }
+                    | Self::Commit {.. }
+                    | Self::Clone {.. }
             ),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
@@ -2293,13 +2390,13 @@ impl Request {
         requires
             matches!(
                 *self,
-                Self::Lend { .. }
-                    | Self::Evict { .. }
-                    | Self::Victims { .. }
-                    | Self::Load { .. }
-                    | Self::Store { .. }
-                    | Self::Save { .. }
-                    | Self::Restore { .. }
+                Self::Lend {.. }
+                    | Self::Evict {.. }
+                    | Self::Victims {.. }
+                    | Self::Load {.. }
+                    | Self::Store {.. }
+                    | Self::Save {.. }
+                    | Self::Restore {.. }
             ),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
@@ -2361,7 +2458,7 @@ impl Request {
 
     fn encode_import(&self, id: RequestId, record: &mut Vec<u8>)
         requires
-            matches!(*self, Self::Import { .. }),
+            matches!(*self, Self::Import {.. }),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
     {
@@ -2446,19 +2543,19 @@ impl Request {
         requires
             matches!(
                 *self,
-                Self::Finish { .. }
-                    | Self::Prefetch { .. }
+                Self::Finish {.. }
+                    | Self::Prefetch {.. }
                     | Self::List
-                    | Self::Resize { .. }
-                    | Self::Tail { .. }
-                    | Self::Replicate { .. }
-                    | Self::Import { .. }
+                    | Self::Resize {.. }
+                    | Self::Tail {.. }
+                    | Self::Replicate {.. }
+                    | Self::Import {.. }
             ),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
     {
         match self {
-            Self::Import { .. } => {
+            Self::Import {.. } => {
                 self.encode_import(id, record);
             }
             Self::Finish { copy, ok, after } => {
@@ -2513,27 +2610,27 @@ impl Request {
             final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
     {
         match self {
-            Self::Attach { .. }
-            | Self::Detach { .. }
-            | Self::Allocate { .. }
-            | Self::Pin { .. }
-            | Self::Release { .. }
-            | Self::Commit { .. }
-            | Self::Clone { .. } => self.encode_part_a(id, record),
-            Self::Lend { .. }
-            | Self::Evict { .. }
-            | Self::Victims { .. }
-            | Self::Load { .. }
-            | Self::Store { .. }
-            | Self::Save { .. }
-            | Self::Restore { .. } => self.encode_part_b(id, record),
-            Self::Finish { .. }
-            | Self::Prefetch { .. }
+            Self::Attach {.. }
+            | Self::Detach {.. }
+            | Self::Allocate {.. }
+            | Self::Pin {.. }
+            | Self::Release {.. }
+            | Self::Commit {.. }
+            | Self::Clone {.. } => self.encode_part_a(id, record),
+            Self::Lend {.. }
+            | Self::Evict {.. }
+            | Self::Victims {.. }
+            | Self::Load {.. }
+            | Self::Store {.. }
+            | Self::Save {.. }
+            | Self::Restore {.. } => self.encode_part_b(id, record),
+            Self::Finish {.. }
+            | Self::Prefetch {.. }
             | Self::List
-            | Self::Resize { .. }
-            | Self::Tail { .. }
-            | Self::Replicate { .. }
-            | Self::Import { .. } => self.encode_part_c(id, record),
+            | Self::Resize {.. }
+            | Self::Tail {.. }
+            | Self::Replicate {.. }
+            | Self::Import {.. } => self.encode_part_c(id, record),
         }
     }
 
@@ -3234,11 +3331,11 @@ impl Completion {
             matches!(
                 *self,
                 Self::Done
-                    | Self::Refused { .. }
-                    | Self::Full { .. }
-                    | Self::Attached { .. }
-                    | Self::Allocated { .. }
-                    | Self::Pinned { .. }
+                    | Self::Refused {.. }
+                    | Self::Full {.. }
+                    | Self::Attached {.. }
+                    | Self::Allocated {.. }
+                    | Self::Pinned {.. }
                     | Self::Committed
                     | Self::Duplicate
             ),
@@ -3284,7 +3381,7 @@ impl Completion {
 
     fn encode_copy(&self, id: RequestId, record: &mut Vec<u8>)
         requires
-            matches!(*self, Self::Copy { .. }),
+            matches!(*self, Self::Copy {.. }),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
     {
@@ -3383,19 +3480,19 @@ impl Completion {
         requires
             matches!(
                 *self,
-                Self::Copy { .. }
+                Self::Copy {.. }
                     | Self::Cloned
                     | Self::Loaded
-                    | Self::Stored { .. }
+                    | Self::Stored {.. }
                     | Self::Saved
                     | Self::Restored
-                    | Self::Imported { .. }
+                    | Self::Imported {.. }
             ),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
     {
         match self {
-            Self::Copy { .. } => {
+            Self::Copy {.. } => {
                 self.encode_copy(id, record);
             }
             Self::Cloned => {
@@ -3434,12 +3531,12 @@ impl Completion {
             matches!(
                 *self,
                 Self::Failed
-                    | Self::Evicted { .. }
-                    | Self::Prefetched { .. }
-                    | Self::Listing { .. }
-                    | Self::Resized { .. }
-                    | Self::Replicated { .. }
-                    | Self::Tail { .. }
+                    | Self::Evicted {.. }
+                    | Self::Prefetched {.. }
+                    | Self::Listing {.. }
+                    | Self::Resized {.. }
+                    | Self::Replicated {.. }
+                    | Self::Tail {.. }
             ),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
@@ -3487,27 +3584,27 @@ impl Completion {
     {
         match self {
             Self::Done
-            | Self::Refused { .. }
-            | Self::Full { .. }
-            | Self::Attached { .. }
-            | Self::Allocated { .. }
-            | Self::Pinned { .. }
+            | Self::Refused {.. }
+            | Self::Full {.. }
+            | Self::Attached {.. }
+            | Self::Allocated {.. }
+            | Self::Pinned {.. }
             | Self::Committed
             | Self::Duplicate => self.encode_part_a(id, record),
-            Self::Copy { .. }
+            Self::Copy {.. }
             | Self::Cloned
             | Self::Loaded
-            | Self::Stored { .. }
+            | Self::Stored {.. }
             | Self::Saved
             | Self::Restored
-            | Self::Imported { .. } => self.encode_part_b(id, record),
+            | Self::Imported {.. } => self.encode_part_b(id, record),
             Self::Failed
-            | Self::Evicted { .. }
-            | Self::Prefetched { .. }
-            | Self::Listing { .. }
-            | Self::Resized { .. }
-            | Self::Replicated { .. }
-            | Self::Tail { .. } => self.encode_part_c(id, record),
+            | Self::Evicted {.. }
+            | Self::Prefetched {.. }
+            | Self::Listing {.. }
+            | Self::Resized {.. }
+            | Self::Replicated {.. }
+            | Self::Tail {.. } => self.encode_part_c(id, record),
         }
     }
 
@@ -3867,7 +3964,7 @@ impl Request {
                     None => None,
                     Some(bytes) => Some(
                         String::from_utf8(bytes)
-                            .map_err(|_| WireError("a text is not UTF-8".into()))?,
+.map_err(|_| WireError("a text is not UTF-8".into()))?,
                     ),
                 };
                 Self::Import {
@@ -3885,6 +3982,31 @@ impl Request {
             }
         };
         Ok((id, req))
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[allow(dead_code)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename = "Versions"))]
+struct VersionsWire {
+    oldest: u32,
+    newest: u32,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl TryFrom<VersionsWire> for Versions {
+    type Error = String;
+
+    fn try_from(wire: VersionsWire) -> Result<Self, Self::Error> {
+        if wire.oldest == 0 || wire.oldest > wire.newest {
+            Err(format!(
+                "invalid version window {}..={}",
+                wire.oldest, wire.newest
+            ))
+        } else {
+            Ok(Self::new(wire.oldest, wire.newest))
+        }
     }
 }
 
