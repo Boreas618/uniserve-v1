@@ -72,10 +72,8 @@ pub(crate) enum ByteDecision {
     /// Consumed `consumed` bytes, optionally wrote `initial` bytes, and left the connection open
     /// so an async responder task can stream subsequent chunks via
     /// [`ConnectionManager::send_response`] and finish with [`ConnectionManager::close_connection`].
-    #[allow(dead_code, reason = "used by async streaming responders")]
     Stream { consumed: usize, initial: Vec<u8> },
     /// Protocol framing error: write optional bytes and close the connection.
-    #[allow(dead_code, reason = "used by protocol handlers for framing errors")]
     Close { response: Vec<u8> },
 }
 
@@ -288,15 +286,23 @@ impl ConnectionManager {
         Ok(id)
     }
 
+    /// Returns whether connection `id` is still live.
+    pub(crate) fn is_live(&self, id: ConnId) -> bool {
+        service::lock(&self.state).live.contains_key(&id)
+    }
+
     /// Appends outbound response `bytes` to `id`'s send buffer under engine `generation` and
-    /// schedules them for socket transmission without closing the connection.
-    #[allow(dead_code, reason = "used by async streaming responders")]
-    pub(crate) fn send_response(&self, id: ConnId, generation: u64, bytes: Vec<u8>) {
+    /// schedules them for socket transmission without closing the connection. Returns `false` if
+    /// `id` has already closed.
+    pub(crate) fn send_response(&self, id: ConnId, generation: u64, bytes: Vec<u8>) -> bool {
         if bytes.is_empty() {
-            return;
+            return self.is_live(id);
         }
-        let outputs = {
+        let (live, outputs) = {
             let mut state = service::lock(&self.state);
+            if !state.live.contains_key(&id) {
+                return false;
+            }
             let out = step(
                 &mut state.machine,
                 Input::Respond {
@@ -305,16 +311,20 @@ impl ConnectionManager {
                     bytes,
                 },
             );
-            if let Some(conn) = state.live.get_mut(&id) {
+            let still_live = if let Some(conn) = state.live.get_mut(&id) {
                 for output in &out {
                     if let Output::Write { bytes, .. } = output {
                         let _ = conn.tx.push(bytes);
                     }
                 }
-            }
-            out
+                true
+            } else {
+                false
+            };
+            (still_live, out)
         };
         self.apply_outputs(outputs);
+        live
     }
 
     /// Closes connection `id` through [`Connections`] and shuts down its write half after any
@@ -391,7 +401,6 @@ impl ConnectionManager {
     }
 
     /// Current engine generation tracked by [`Connections`].
-    #[cfg(test)]
     pub(crate) fn engine_generation(&self) -> u64 {
         service::lock(&self.state).machine.engine_gen()
     }

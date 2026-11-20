@@ -61,7 +61,9 @@ pub struct HistogramPoint {
 /// One row read from the daemon's `stats` observation table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MetricPoint {
+    #[serde(alias = "time")]
     pub start_ns: i64,
+    #[serde(default)]
     pub end_ns: i64,
     pub name: String,
     pub instrument: Instrument,
@@ -76,6 +78,7 @@ pub struct MetricPoint {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EventRecord {
     pub id: u64,
+    #[serde(alias = "time")]
     pub time_ns: i64,
     pub kind: String,
     pub labels: BTreeMap<String, String>,
@@ -330,5 +333,23 @@ mod tests {
         cursor.advance(&p1, &e1);
         let (p2, e2) = cursor.select(&points, &events);
         assert!(p2.is_empty() && e2.is_empty());
+    }
+
+    #[test]
+    fn metric_point_and_event_record_deserialize_daemon_snapshot_time_field() {
+        let stats_json = br#"[{"time":1700000000000000000,"name":"request_success_total","instrument":"counter","labels":{},"value":12.0,"histogram":null,"revision":1}]"#;
+        let points: Vec<MetricPoint> =
+            serde_json::from_slice(stats_json).expect("deserialize stats snapshot");
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].start_ns, 1_700_000_000_000_000_000);
+        assert_eq!(points[0].name, "request_success_total");
+        assert_eq!(points[0].value, 12.0);
+        assert!(exposition(&points).contains("request_success_total 12\n"));
+
+        let events_json = br#"[{"id":1,"time":1700000000000000000,"kind":"revision","labels":{},"fields":{"status":"ok"},"revision":1}]"#;
+        let events: Vec<EventRecord> =
+            serde_json::from_slice(events_json).expect("deserialize events snapshot");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].time_ns, 1_700_000_000_000_000_000);
     }
 }

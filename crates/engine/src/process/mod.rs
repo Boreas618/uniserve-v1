@@ -47,6 +47,7 @@ pub(crate) mod ranks;
 mod reports;
 mod requests;
 mod room;
+mod router;
 mod shapes;
 mod start;
 
@@ -132,13 +133,6 @@ enum Completed {
         front: usize,
         id: u64,
         result: Result<Option<wire::operated::Reports>>,
-    },
-    HandleCompute {
-        front: usize,
-        id: u64,
-        consumed: usize,
-        key: String,
-        request: uniserve::request::Request,
     },
     FractionsLowered {
         front: usize,
@@ -410,11 +404,11 @@ pub(crate) struct MainProcess {
     /// Engine-hosted wasm protocol `Handler` (`specs/core.md` C6), lazily opened over
     /// `uniserve-builtins` and the deployment's module when `HandleBytes` first arrives.
     handler: Arc<std::sync::Mutex<Option<handlers::HandlerHost>>>,
+    /// Engine-hosted wasm `Schedule::pick` replica router (`specs/core.md` C6).
+    router: Arc<std::sync::Mutex<router::Router>>,
     /// Lazily loaded checkpoint tokenizer, chat template renderer, image processor, and output
-    /// parser for `HandleBytes` chat requests.
+    /// parser for `HandleBytes` / `FormatEvents` chat requests.
     chat: Option<Arc<chat::ChatEngine>>,
-    /// In-flight requests submitted directly from `HandleBytes` -> `HandlerHost::accept`.
-    handler_requests: HashMap<RequestId, requests::HandlerCompute>,
     /// Why the control thread ends: a shutdown or the daemon gone (`Ok`), or a failure.
     ending: Option<Result<()>>,
 }
@@ -491,8 +485,8 @@ impl MainProcess {
             rooms: BTreeMap::new(),
             next_room: 1,
             handler: Arc::new(std::sync::Mutex::new(None)),
+            router: Arc::new(std::sync::Mutex::new(router::Router::default())),
             chat: None,
-            handler_requests: HashMap::new(),
             ending: None,
         })
     }
@@ -533,21 +527,24 @@ impl MainProcess {
     }
 
     /// `HandleBytes`: runs raw connection bytes from the daemon's shared-memory buffer through
-    /// the engine-hosted wasm `Handler` (`uniserve-builtins` + optional deployment module) on a
-    /// background work thread (`specs/core.md` C6).
+    /// the engine-hosted wasm `Handler` (`uniserve-builtins` + optional deployment module), lowers
+    /// compute requests via `ChatEngine`, routes them through the deployment's wasm `Schedule`,
+    /// and returns either an immediate wire reply or a [`wire::ComputeTask`] for `Leader::submit`
+    /// (`specs/core.md` C6).
     fn handle_bytes(&mut self, front: usize, req: wire::HandleBytes) {
         let slot = Arc::clone(&self.handler);
+        let router_slot = Arc::clone(&self.router);
         let package = self.options.package.clone();
+        let chat = self.chat_engine();
+        let limits = self.engine.as_ref().map(|e| e.limits.clone());
+        let fallback_max_logprobs = self.options.max_logprobs;
+        let engine_config = self.launch.engine_config.clone();
+        let probe_request_id = self.next_request;
+        self.next_request = self.next_request.saturating_add(1);
+        let arrived_at = crate::probes::now();
+
         self.work(Box::new(move || {
-            enum HandleOutcome {
-                Replied(wire::HandledBytes),
-                Compute {
-                    consumed: usize,
-                    key: String,
-                    request: uniserve::request::Request,
-                },
-            }
-            let outcome = (|| -> Result<HandleOutcome> {
+            let result = (|| -> Result<Option<wire::operated::Reports>> {
                 let mut guard = service::lock(&slot);
                 let context = handlers::HandlerContext {
                     models: req.models,
@@ -570,59 +567,229 @@ impl MainProcess {
                 let host = guard
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("handler host missing"))?;
-                match host
-                    .accept(&req.input)
-                    .map_err(|err| anyhow::anyhow!("{err}"))?
-                {
-                    handlers::AcceptedFrame::NeedMore => {
-                        Ok(HandleOutcome::Replied(wire::HandledBytes {
-                            need_more: true,
-                            consumed: 0,
-                            response: Vec::new(),
-                            close_after: false,
-                        }))
+                let accepted = match host.accept(&req.input) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        if matches!(err, registry::Error::Fault(_) | registry::Error::Ended(_)) {
+                            // Reset a poisoned wasm handler store so subsequent connections
+                            // instantiate a clean `HandlerHost` instead of failing permanently.
+                            *guard = None;
+                        }
+                        return Err(anyhow::anyhow!("{err}"));
                     }
-                    handlers::AcceptedFrame::Reply { consumed, bytes } => {
-                        Ok(HandleOutcome::Replied(wire::HandledBytes {
-                            need_more: false,
-                            consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
-                            response: bytes,
-                            close_after: false,
-                        }))
-                    }
+                };
+                let handled = match accepted {
+                    handlers::AcceptedFrame::NeedMore => wire::HandledBytes {
+                        need_more: true,
+                        consumed: 0,
+                        response: Vec::new(),
+                        close_after: false,
+                        compute: None,
+                    },
+                    handlers::AcceptedFrame::Reply { consumed, bytes } => wire::HandledBytes {
+                        need_more: false,
+                        consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                        response: bytes,
+                        close_after: false,
+                        compute: None,
+                    },
                     handlers::AcceptedFrame::Compute {
                         consumed,
                         key,
                         request,
-                    } => Ok(HandleOutcome::Compute {
-                        consumed,
-                        key,
-                        request,
-                    }),
-                }
+                    } => {
+                        let respond_failed = |host: &mut handlers::HandlerHost,
+                                              key: &str,
+                                              request: &uniserve::request::Request,
+                                              failure: uniserve::handler::Failure|
+                         -> Result<wire::HandledBytes> {
+                            let response = if request.is_streamed() {
+                                let mut wire = host
+                                    .respond(key, request, &[])
+                                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                                let body = host
+                                    .respond(
+                                        key,
+                                        request,
+                                        &[uniserve::handler::Output::Failed(failure)],
+                                    )
+                                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                                wire.extend_from_slice(&body);
+                                wire
+                            } else {
+                                host.respond(
+                                    key,
+                                    request,
+                                    &[uniserve::handler::Output::Failed(failure)],
+                                )
+                                .map_err(|err| anyhow::anyhow!("{err}"))?
+                            };
+                            Ok(wire::HandledBytes {
+                                need_more: false,
+                                consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                                response,
+                                close_after: false,
+                                compute: None,
+                            })
+                        };
+                        let body = match request.action() {
+                            Some(uniserve::request::Action::Chat(body)) => body.clone(),
+                            _ => {
+                                return Ok(Some(wire::operated::Reports::HandledBytes(
+                                    respond_failed(
+                                        host,
+                                        &key,
+                                        &request,
+                                        uniserve::handler::Failure {
+                                            status: 501,
+                                            code: "unsupported_action".to_owned(),
+                                            message: "action is not supported on this engine"
+                                                .to_owned(),
+                                            param: None,
+                                        },
+                                    )?,
+                                )));
+                            }
+                        };
+                        let lowered = match chat.lower_request(
+                            &body,
+                            RequestId(probe_request_id),
+                            request.is_streamed(),
+                            limits.as_ref(),
+                            fallback_max_logprobs,
+                        ) {
+                            Ok(lowered) => lowered,
+                            Err(failure) => {
+                                return Ok(Some(wire::operated::Reports::HandledBytes(
+                                    respond_failed(host, &key, &request, failure)?,
+                                )));
+                            }
+                        };
+
+                        // Route across serving replicas using the deployment's wasm `Schedule`.
+                        let slots: Vec<router::Slot> =
+                            req.slots.iter().map(router::Slot::from).collect();
+                        let route = service::lock(&router_slot).route(
+                            &engine_config,
+                            package.as_ref(),
+                            &lowered.generation,
+                            &slots,
+                        );
+                        let (prefill_slot, decode_slot) = match route {
+                            Some((prefill, decode)) => (
+                                u32::try_from(prefill).ok(),
+                                u32::try_from(decode).ok(),
+                            ),
+                            None => (None, None),
+                        };
+
+                        let streamed = request.is_streamed();
+                        let has_stop_strings = !lowered.stop_strings.is_empty();
+                        let return_logprobs = lowered.return_logprobs;
+                        let initial = if streamed {
+                            host.respond(&key, &request, &[])
+                                .map_err(|err| anyhow::anyhow!("{err}"))?
+                        } else {
+                            Vec::new()
+                        };
+                        let session = chat::ChatFormatSession::new(
+                            key,
+                            request,
+                            &lowered,
+                            probe_request_id,
+                            arrived_at,
+                        );
+                        let encoded_session = service::msgpack::encode(&session)
+                            .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
+                        let wire_request =
+                            proto::request::Request::Generation(Box::new(lowered.generation))
+                                .encode_wire();
+                        wire::HandledBytes {
+                            need_more: false,
+                            consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                            response: initial,
+                            close_after: false,
+                            compute: Some(wire::ComputeTask {
+                                request: wire_request,
+                                session: encoded_session,
+                                streamed,
+                                has_stop_strings,
+                                return_logprobs,
+                                prefill_slot,
+                                decode_slot,
+                            }),
+                        }
+                    }
+                };
+                Ok(Some(wire::operated::Reports::HandledBytes(handled)))
             })();
-            match outcome {
-                Ok(HandleOutcome::Replied(handled)) => Completed::Operated {
-                    front,
-                    id: req.id,
-                    result: Ok(Some(wire::operated::Reports::HandledBytes(handled))),
-                },
-                Ok(HandleOutcome::Compute {
-                    consumed,
-                    key,
-                    request,
-                }) => Completed::HandleCompute {
-                    front,
-                    id: req.id,
-                    consumed,
-                    key,
-                    request,
-                },
-                Err(err) => Completed::Operated {
-                    front,
-                    id: req.id,
-                    result: Err(err),
-                },
+            Completed::Operated {
+                front,
+                id: req.id,
+                result,
+            }
+        }));
+    }
+
+    /// `FormatEvents`: applies timestamped scheduler events to an opaque [`chat::ChatFormatSession`],
+    /// runs `Handler::respond` probes synchronously, and formats outbound wire bytes through the
+    /// engine-hosted wasm `HandlerHost`.
+    fn format_events(&mut self, front: usize, req: wire::FormatEvents) {
+        let slot = Arc::clone(&self.handler);
+        let package = self.options.package.clone();
+        let chat = self.chat_engine();
+
+        self.work(Box::new(move || {
+            let result = (|| -> Result<Option<wire::operated::Reports>> {
+                let mut session: chat::ChatFormatSession = service::msgpack::decode(&req.session)
+                    .map_err(|err| anyhow::anyhow!("decoding chat session: {err}"))?;
+                let mut decoded = Vec::with_capacity(req.events.len());
+                for timed in req.events {
+                    if let Some(ev) = timed.event {
+                        let (_, event) = proto::request::Event::from_wire(ev, None)
+                            .map_err(|err| anyhow::anyhow!("decoding scheduler event: {err}"))?;
+                        decoded.push((timed.at_ns, event));
+                    }
+                }
+                let mut guard = service::lock(&slot);
+                if guard.is_none() {
+                    let module = package
+                        .as_ref()
+                        .map(crate::package::module)
+                        .transpose()
+                        .map_err(|err| anyhow::anyhow!("{err}"))?;
+                    let host = handlers::HandlerHost::new(
+                        module.as_ref(),
+                        "/",
+                        handlers::HandlerContext::default(),
+                    )
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                    *guard = Some(host);
+                }
+                let host = guard
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("handler host missing"))?;
+                let formatted = chat
+                    .format_events(&mut session, host, decoded)
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                let encoded_session = service::msgpack::encode(&session)
+                    .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
+                Ok(Some(wire::operated::Reports::FormattedEvents(
+                    wire::FormattedEvents {
+                        session: encoded_session,
+                        response: formatted.response,
+                        stop_matched: formatted.stop_matched,
+                        ack_tokens: formatted.ack_tokens,
+                        finished: formatted.finished,
+                        failed: formatted.failed,
+                        samples: formatted.samples,
+                    },
+                )))
+            })();
+            Completed::Operated {
+                front,
+                id: req.id,
+                result,
             }
         }));
     }
@@ -778,13 +945,6 @@ impl MainProcess {
             },
             Completed::Attached { address, result } => self.attached(&address, result),
             Completed::Operated { front, id, result } => self.operated(front, id, result),
-            Completed::HandleCompute {
-                front,
-                id,
-                consumed,
-                key,
-                request,
-            } => self.handle_compute(front, id, consumed, key, request),
             Completed::FractionsLowered {
                 front,
                 id,
@@ -1531,8 +1691,10 @@ impl MainProcess {
             engine.set_bounds(shaped.bounds);
             self.kept_options = Some(kept);
             self.announce(true);
-            // The probes of the package that serves from now on close the spans.
+            // The probes, handlers, and routing schedule of the package that serves from now on.
             crate::probes::serve(self.options.package.as_ref());
+            *service::lock(&self.handler) = None;
+            service::lock(&self.router).clear();
         }
         self.report(lifecycle::report(proto::process::report::Kind::Switched(
             proto::process::Switched { generation },
@@ -1696,6 +1858,8 @@ impl MainProcess {
             engine.set_bounds(bounds);
             self.announce(true);
             crate::probes::serve(self.options.package.as_ref());
+            *service::lock(&self.handler) = None;
+            service::lock(&self.router).clear();
         }
         self.grow_after_update();
         self.report(lifecycle::rolled_back(reason));
@@ -1859,7 +2023,26 @@ impl MainProcess {
         let Some(kind) = command.kind else {
             return;
         };
-        tracing::info!(front, command = ?kind, "an engine command");
+        match &kind {
+            Kind::HandleBytes(req) => tracing::debug!(
+                front,
+                id = req.id,
+                connection = req.connection,
+                input_len = req.input.len(),
+                stats_len = req.stats_json.len(),
+                events_len = req.events_json.len(),
+                slots = req.slots.len(),
+                "an engine command (HandleBytes)"
+            ),
+            Kind::FormatEvents(req) => tracing::debug!(
+                front,
+                id = req.id,
+                session_len = req.session.len(),
+                events = req.events.len(),
+                "an engine command (FormatEvents)"
+            ),
+            _ => tracing::info!(front, command = ?kind, "an engine command"),
+        }
         match kind {
             Kind::Shutdown(_) => {
                 self.ending.get_or_insert(Ok(()));
@@ -1916,6 +2099,7 @@ impl MainProcess {
             }
             Kind::ReadSpans(read) => self.read_spans(front, read.id, read.since),
             Kind::HandleBytes(handle) => self.handle_bytes(front, handle),
+            Kind::FormatEvents(format) => self.format_events(front, format),
             Kind::Tune(tune) => self.tune(front, &tune),
             Kind::MeasureRoom(measure) => self.measure_room(front, measure),
             Kind::ResizeCache(resize) => self.resize_cache(front, &resize),

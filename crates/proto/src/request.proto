@@ -414,6 +414,9 @@ message EngineCommand {
     // Pass raw connection bytes from the daemon's OS socket buffer into the
     // engine-hosted wasm `Handler` (`specs/core.md` C6); responded with `HandledBytes`.
     HandleBytes handle_bytes = 32;
+    // Format scheduler events for an in-flight compute request through the
+    // engine-hosted wasm `Handler` and `Handler::respond` probes; responded with `FormattedEvents`.
+    FormatEvents format_events = 33;
   }
 }
 
@@ -506,6 +509,31 @@ message Spans {
   optional uint64 next = 3;
 }
 
+// One serving `(replica, scheduler)` routing candidate passed to the engine's
+// wasm `Schedule::pick` router.
+message ReplicaSlot {
+  uint32 replica = 1;
+  uint32 scheduler = 2;
+  uint32 running = 3;
+  optional uint64 free = 4;
+}
+
+// A lowered compute request returned by `HandleBytes` so the leader daemon
+// submits it through `Leader::submit` / `Migrator` (preserving multi-replica
+// routing, prefill/decode handoff, and mid-stream epoch migration).
+message ComputeTask {
+  // Prost-encoded `wire::Request` bytes (kept boxed on the heap to avoid inflating `Operated`).
+  bytes request = 1;
+  // Opaque engine-serialized formatting session passed back in `FormatEvents`.
+  bytes session = 2;
+  bool streamed = 3;
+  bool has_stop_strings = 4;
+  bool return_logprobs = 5;
+  // Indices into `HandleBytes.slots` chosen by the deployment's `Schedule::pick`.
+  optional uint32 prefill_slot = 6;
+  optional uint32 decode_slot = 7;
+}
+
 // Raw client connection bytes handed from the daemon's shared-memory buffer to
 // the engine's wasm protocol `Handler` (`specs/core.md` C6).
 message HandleBytes {
@@ -516,6 +544,7 @@ message HandleBytes {
   bytes capabilities = 5;
   bytes stats_json = 6;
   bytes events_json = 7;
+  repeated ReplicaSlot slots = 8;
 }
 
 // Wire response produced by the engine's wasm protocol `Handler`.
@@ -524,6 +553,41 @@ message HandledBytes {
   uint64 consumed = 2;
   bytes response = 3;
   bool close_after = 4;
+  optional ComputeTask compute = 5;
+}
+
+// One scheduler event timestamped when the daemon received it.
+message TimedEvent {
+  uint64 at_ns = 1;
+  Event event = 2;
+}
+
+// One probe metric observation produced while closing `Handler::respond` spans.
+message ProbeSample {
+  uint32 kind = 1;
+  string name = 2;
+  map<string, string> labels = 3;
+  double value = 4;
+}
+
+// Format one or more scheduler events for a compute request through the engine's
+// `ChatEngine`, `Handler::respond` probes, and wasm `Handler`.
+message FormatEvents {
+  uint64 id = 1;
+  bytes session = 2;
+  repeated TimedEvent events = 3;
+}
+
+// Formatted wire bytes, updated opaque session, flow-control decisions, and
+// synchronous probe samples produced by `FormatEvents`.
+message FormattedEvents {
+  bytes session = 1;
+  bytes response = 2;
+  bool stop_matched = 3;
+  optional uint32 ack_tokens = 4;
+  bool finished = 5;
+  bool failed = 6;
+  repeated ProbeSample samples = 7;
 }
 
 // The response to an engine command that names an `id`: what every rank
@@ -542,6 +606,7 @@ message Operated {
     Rooms rooms = 12;
     Spans spans = 11;
     HandledBytes handled_bytes = 13;
+    FormattedEvents formatted_events = 14;
   }
 }
 

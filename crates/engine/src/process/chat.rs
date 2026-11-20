@@ -32,11 +32,11 @@ use processing::{
     RootFile, Serving, ToolCallFormat,
 };
 use proto::request::{
-    CachePolicy, FinishReason, GenerationLimits, GenerationRequest, ImageEncoder,
-    ImageEncoderInput, ImageInput, MultimodalInputs, PositionLogprobs, RequestId, SamplingParams,
-    StopReason, TokenLogprob,
+    CachePolicy, Event, FinishReason, GenerationLimits, GenerationRequest, ImageEncoder,
+    ImageEncoderInput, ImageInput, MultimodalInputs, PositionLogprobs, RejectionKind, RequestId,
+    SamplingParams, StopReason, TokenLogprob, wire,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokenizers::{AddedToken, Tokenizer};
 use uniserve::handler::{Failure, Logprob, Output, Stop, Usage};
@@ -158,6 +158,116 @@ pub(super) struct CompletedChat<'a> {
     pub(super) prompt_tokens: usize,
     pub(super) completion_tokens: usize,
     pub(super) cached_tokens: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredLogprob {
+    token_id: u32,
+    logprob: f32,
+    rank: u32,
+}
+
+impl From<&TokenLogprob> for StoredLogprob {
+    fn from(entry: &TokenLogprob) -> Self {
+        Self {
+            token_id: entry.token_id,
+            logprob: entry.logprob,
+            rank: entry.rank,
+        }
+    }
+}
+
+impl From<&StoredLogprob> for TokenLogprob {
+    fn from(entry: &StoredLogprob) -> Self {
+        Self {
+            token_id: entry.token_id,
+            logprob: entry.logprob,
+            rank: entry.rank,
+        }
+    }
+}
+
+/// Self-contained opaque chat formatting state carried between the daemon and any serving engine
+/// across `HandleBytes` and `FormatEvents`, surviving mid-stream epoch switches without pinning
+/// per-request state to one engine process.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct ChatFormatSession {
+    pub(super) handler_key: String,
+    pub(super) handler_request: uniserve::request::Request,
+    pub(super) prompt_ids: Vec<u32>,
+    pub(super) tokens: Vec<u32>,
+    token_logprobs: Vec<Vec<StoredLogprob>>,
+    prompt_logprobs: Vec<Vec<StoredLogprob>>,
+    cached_tokens: u32,
+    scheduled_once: bool,
+    prompt_emitted: bool,
+    return_logprobs: bool,
+    return_prompt_logprobs: bool,
+    skip_special_tokens: bool,
+    include_stop_str_in_output: bool,
+    stop_strings: Vec<String>,
+    min_tokens: usize,
+    matched_stop: Option<(String, usize)>,
+    callable_tools: Option<Vec<Tool>>,
+    streamed: bool,
+    priority: i32,
+    probe_request_id: u64,
+    arrived_at: u64,
+    admitted_at: Option<u64>,
+    emitted_at: u64,
+    emitted_reasoning_len: usize,
+    emitted_content_len: usize,
+    emitted_tools: Vec<(String, usize)>,
+}
+
+impl ChatFormatSession {
+    /// Initializes a new opaque formatting session from a lowered chat request.
+    pub(super) fn new(
+        handler_key: String,
+        handler_request: uniserve::request::Request,
+        lowered: &LoweredChatRequest,
+        probe_request_id: u64,
+        arrived_at: u64,
+    ) -> Self {
+        Self {
+            handler_key,
+            streamed: handler_request.is_streamed(),
+            handler_request,
+            prompt_ids: lowered.generation.prompt_token_ids.clone(),
+            tokens: Vec::new(),
+            token_logprobs: Vec::new(),
+            prompt_logprobs: Vec::new(),
+            cached_tokens: 0,
+            scheduled_once: false,
+            prompt_emitted: false,
+            return_logprobs: lowered.return_logprobs,
+            return_prompt_logprobs: lowered.return_prompt_logprobs,
+            skip_special_tokens: lowered.skip_special_tokens,
+            include_stop_str_in_output: lowered.include_stop_str_in_output,
+            stop_strings: lowered.stop_strings.clone(),
+            min_tokens: lowered.min_tokens,
+            matched_stop: None,
+            callable_tools: lowered.callable_tools.clone(),
+            priority: lowered.generation.priority,
+            probe_request_id,
+            arrived_at,
+            admitted_at: None,
+            emitted_at: arrived_at,
+            emitted_reasoning_len: 0,
+            emitted_content_len: 0,
+            emitted_tools: Vec::new(),
+        }
+    }
+}
+
+/// Result of applying a batch of timestamped scheduler events to a [`ChatFormatSession`].
+pub(super) struct FormattedBatch {
+    pub(super) response: Vec<u8>,
+    pub(super) stop_matched: bool,
+    pub(super) ack_tokens: Option<u32>,
+    pub(super) finished: bool,
+    pub(super) failed: bool,
+    pub(super) samples: Vec<wire::ProbeSample>,
 }
 
 impl ChatEngine {
@@ -1020,6 +1130,552 @@ impl ChatEngine {
         events.extend(parser.finish().map_err(|err| err.report())?);
         Ok(events)
     }
+
+    fn parse_assistant_output_incremental(
+        &self,
+        prompt_ids: &[u32],
+        decoded_text: &str,
+        callable_tools: Option<&[Tool]>,
+        finished: bool,
+    ) -> Result<Vec<ParsedEvent>, String> {
+        let format = self.tool_call_format();
+        let tools = callable_tools.filter(|t| !t.is_empty() && format.is_some());
+
+        if self.delimiters.is_none() && tools.is_none() {
+            return Ok(if decoded_text.is_empty() {
+                Vec::new()
+            } else {
+                vec![ParsedEvent::Content(decoded_text.to_owned())]
+            });
+        }
+
+        let tail = self
+            .tokenizer
+            .as_ref()
+            .map_or(prompt_ids, |tok| tok.prompt_tail(prompt_ids));
+        let options = ParserOptions {
+            reasoning: self.delimiters.is_some(),
+            tools: tools.map(<[Tool]>::to_vec),
+        };
+        let mut parser = Parser::new(options, Ok(self.delimiters), format, tail)
+            .map_err(|err| err.report())?;
+        let mut events = parser.push(decoded_text).map_err(|err| err.report())?;
+        if finished {
+            events.extend(parser.finish().map_err(|err| err.report())?);
+        }
+        Ok(events)
+    }
+
+    /// Decodes `session.tokens` into the prefix safe to emit during streaming: holds back any
+    /// trailing U+FFFD (incomplete multi-byte UTF-8) and any trailing partial stop-string prefix
+    /// until `finished` or a stop-string match settles it.
+    fn safe_streaming_text(&self, session: &ChatFormatSession, finished: bool) -> String {
+        let mut text = self.decode_tokens(&session.tokens, session.skip_special_tokens);
+        if let Some((stop_str, offset)) = &session.matched_stop {
+            let keep = if session.include_stop_str_in_output {
+                offset.saturating_add(stop_str.len())
+            } else {
+                *offset
+            };
+            let clamped = text.floor_char_boundary(keep.min(text.len()));
+            text.truncate(clamped);
+            return text;
+        }
+        if !finished {
+            while text.ends_with('\u{FFFD}') {
+                text.pop();
+            }
+            if !session.stop_strings.is_empty() && session.tokens.len() >= session.min_tokens {
+                let mut hold = 0usize;
+                for stop in &session.stop_strings {
+                    let max_prefix = stop.len().saturating_sub(1).min(text.len());
+                    for k in (1..=max_prefix).rev() {
+                        if stop.is_char_boundary(k) && text.ends_with(&stop[..k]) {
+                            hold = hold.max(k);
+                            break;
+                        }
+                    }
+                }
+                if hold > 0 {
+                    let keep = text.floor_char_boundary(text.len().saturating_sub(hold));
+                    text.truncate(keep);
+                }
+            }
+        }
+        text
+    }
+
+    /// Computes incremental `Output` deltas from `safe_text` against the bytes already emitted by
+    /// `session`, returning `(outputs, added_reasoning)`.
+    fn diff_streaming_outputs(
+        &self,
+        session: &mut ChatFormatSession,
+        safe_text: &str,
+        finished: bool,
+    ) -> Result<(Vec<Output>, bool), String> {
+        let events = self.parse_assistant_output_incremental(
+            &session.prompt_ids,
+            safe_text,
+            session.callable_tools.as_deref(),
+            finished,
+        )?;
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tools: Vec<(String, String)> = Vec::new();
+        for ev in events {
+            match ev {
+                ParsedEvent::Reasoning(s) => reasoning.push_str(&s),
+                ParsedEvent::Content(s) => content.push_str(&s),
+                ParsedEvent::ToolCall { name } => tools.push((name, String::new())),
+                ParsedEvent::Arguments(s) => {
+                    if let Some((_, args)) = tools.last_mut() {
+                        args.push_str(&s);
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut added_reasoning = false;
+        if reasoning.len() > session.emitted_reasoning_len {
+            let start = reasoning.floor_char_boundary(session.emitted_reasoning_len);
+            let delta = &reasoning[start..];
+            if !delta.is_empty() {
+                out.push(Output::Reasoning(delta.to_owned()));
+                added_reasoning = true;
+            }
+            session.emitted_reasoning_len = reasoning.len();
+        }
+        if content.len() > session.emitted_content_len {
+            let start = content.floor_char_boundary(session.emitted_content_len);
+            let delta = &content[start..];
+            if !delta.is_empty() {
+                out.push(Output::Text(delta.to_owned()));
+            }
+            session.emitted_content_len = content.len();
+        }
+        for (idx, (name, args)) in tools.into_iter().enumerate() {
+            if idx >= session.emitted_tools.len() {
+                let id = next_tool_call_id();
+                out.push(Output::ToolCall {
+                    index: u32::try_from(idx).unwrap_or(u32::MAX),
+                    id: id.clone(),
+                    name,
+                });
+                session.emitted_tools.push((id, 0));
+            }
+            let emitted_args = session.emitted_tools[idx].1;
+            if args.len() > emitted_args {
+                let start = args.floor_char_boundary(emitted_args);
+                let delta = &args[start..];
+                if !delta.is_empty() {
+                    out.push(Output::Arguments {
+                        index: u32::try_from(idx).unwrap_or(u32::MAX),
+                        text: delta.to_owned(),
+                    });
+                }
+                session.emitted_tools[idx].1 = args.len();
+            }
+        }
+        Ok((out, added_reasoning))
+    }
+
+    /// Applies a batch of timestamped scheduler `events` to `session`, closing `Handler::respond`
+    /// probe spans synchronously and formatting outbound wire bytes through `host`.
+    pub(super) fn format_events(
+        &self,
+        session: &mut ChatFormatSession,
+        host: &mut super::handlers::HandlerHost,
+        events: Vec<(u64, Event)>,
+    ) -> Result<FormattedBatch, String> {
+        let mut batch = FormattedBatch {
+            response: Vec::new(),
+            stop_matched: false,
+            ack_tokens: None,
+            finished: false,
+            failed: false,
+            samples: Vec::new(),
+        };
+
+        let respond = |host: &mut super::handlers::HandlerHost,
+                       session: &ChatFormatSession,
+                       outputs: &[Output],
+                       buf: &mut Vec<u8>|
+         -> Result<(), String> {
+            let bytes = host
+                .respond(&session.handler_key, &session.handler_request, outputs)
+                .map_err(|err| err.to_string())?;
+            buf.extend_from_slice(&bytes);
+            Ok(())
+        };
+
+        let mut i = 0;
+        while i < events.len() {
+            let (at_ns, event) = &events[i];
+            let at_ns = *at_ns;
+            match event {
+                Event::Scheduled { cached_tokens, .. } => {
+                    if !session.scheduled_once {
+                        session.cached_tokens = u32::try_from(*cached_tokens).unwrap_or(u32::MAX);
+                        session.scheduled_once = true;
+                        session.admitted_at.get_or_insert(at_ns);
+                    }
+                    if session.streamed && !session.prompt_emitted {
+                        session.prompt_emitted = true;
+                        respond(
+                            host,
+                            session,
+                            &[Output::Prompt {
+                                token_ids: session.prompt_ids.clone(),
+                                logprobs: None,
+                            }],
+                            &mut batch.response,
+                        )?;
+                    }
+                }
+                Event::PromptLogprobs { positions } => {
+                    for pos in positions {
+                        session
+                            .prompt_logprobs
+                            .push(pos.entries.iter().map(StoredLogprob::from).collect());
+                    }
+                }
+                Event::TextToken { id: token, logprob } => {
+                    let token = *token;
+                    if session.matched_stop.is_some() {
+                        i += 1;
+                        continue;
+                    }
+                    session.tokens.push(token);
+                    if session.return_logprobs {
+                        let fallback = logprob.map_or_else(Vec::new, |lp| {
+                            vec![StoredLogprob {
+                                token_id: token,
+                                logprob: lp,
+                                rank: 1,
+                            }]
+                        });
+                        session.token_logprobs.push(fallback);
+                    }
+                    // Coalesce immediately following `TokenLogprobs` for the same token so
+                    // streamed SSE chunks carry both delta and logprobs in one event.
+                    if let Some((_, Event::TokenLogprobs { id: lid, candidates })) = events.get(i + 1)
+                        && *lid == token
+                    {
+                        i += 1;
+                        let stored: Vec<StoredLogprob> =
+                            candidates.iter().map(StoredLogprob::from).collect();
+                        if let Some(last) = session.token_logprobs.last_mut() {
+                            *last = stored;
+                        } else {
+                            session.token_logprobs.push(stored);
+                        }
+                    }
+
+                    // Close `Handler::respond` token probe span (`TTFT` / `ITL`).
+                    let admitted_at = session.admitted_at.unwrap_or(session.arrived_at);
+                    let span_samples = close_respond_span(
+                        session.probe_request_id,
+                        session.priority,
+                        session.arrived_at,
+                        admitted_at,
+                        session.emitted_at,
+                        at_ns,
+                        u32::try_from(session.prompt_ids.len()).unwrap_or(u32::MAX),
+                        u32::try_from(session.tokens.len()).unwrap_or(u32::MAX),
+                        1,
+                        vec![token],
+                    );
+                    batch.samples.extend(span_samples);
+                    session.emitted_at = at_ns;
+
+                    // Stop-string matching & prefix acknowledgement.
+                    if !session.stop_strings.is_empty() {
+                        if session.tokens.len() > session.min_tokens {
+                            if let Some(matched) = self.find_stop_string(
+                                &session.tokens,
+                                session.skip_special_tokens,
+                                &session.stop_strings,
+                            ) {
+                                session.matched_stop = Some(matched);
+                                batch.stop_matched = true;
+                            } else {
+                                batch.ack_tokens =
+                                    Some(u32::try_from(session.tokens.len()).unwrap_or(u32::MAX));
+                            }
+                        } else {
+                            batch.ack_tokens =
+                                Some(u32::try_from(session.tokens.len()).unwrap_or(u32::MAX));
+                        }
+                    }
+
+                    if session.streamed {
+                        if !session.prompt_emitted {
+                            session.prompt_emitted = true;
+                            respond(
+                                host,
+                                session,
+                                &[Output::Prompt {
+                                    token_ids: session.prompt_ids.clone(),
+                                    logprobs: None,
+                                }],
+                                &mut batch.response,
+                            )?;
+                        }
+                        let safe = self.safe_streaming_text(session, false);
+                        let (mut step_outputs, in_reasoning) =
+                            self.diff_streaming_outputs(session, &safe, false)?;
+                        let token_logprobs = session.return_logprobs.then(|| {
+                            let entries: Vec<TokenLogprob> = session
+                                .token_logprobs
+                                .last()
+                                .map(|v| v.iter().map(TokenLogprob::from).collect())
+                                .unwrap_or_default();
+                            vec![self.decode_candidates(&entries)]
+                        });
+                        step_outputs.push(Output::Tokens {
+                            ids: vec![token],
+                            logprobs: token_logprobs,
+                            reasoning: in_reasoning,
+                        });
+                        respond(host, session, &step_outputs, &mut batch.response)?;
+                    }
+                }
+                Event::TokenLogprobs {
+                    id: token,
+                    candidates,
+                } => {
+                    if session.matched_stop.is_none() {
+                        let stored: Vec<StoredLogprob> =
+                            candidates.iter().map(StoredLogprob::from).collect();
+                        if session.tokens.last().copied() == Some(*token)
+                            && let Some(last) = session.token_logprobs.last_mut()
+                        {
+                            *last = stored;
+                        } else {
+                            session.token_logprobs.push(stored);
+                        }
+                    }
+                }
+                Event::Finished {
+                    reason,
+                    stop_reason,
+                    prompt_tokens,
+                    completion_tokens,
+                } => {
+                    let reason = reason.clone();
+                    let is_error = reason == FinishReason::Error;
+                    let stop_reason = stop_reason.clone();
+                    let prompt_tokens = *prompt_tokens;
+                    let completion_tokens = *completion_tokens;
+                    let effective_completion = if session.matched_stop.is_some() {
+                        session.tokens.len()
+                    } else {
+                        completion_tokens
+                    };
+
+                    if !is_error {
+                        let admitted_at = session.admitted_at.unwrap_or(session.arrived_at);
+                        let end_samples = close_respond_span(
+                            session.probe_request_id,
+                            session.priority,
+                            session.arrived_at,
+                            admitted_at,
+                            session.emitted_at,
+                            at_ns,
+                            u32::try_from(prompt_tokens).unwrap_or(u32::MAX),
+                            u32::try_from(effective_completion).unwrap_or(u32::MAX),
+                            0,
+                            Vec::new(),
+                        );
+                        batch.samples.extend(end_samples);
+                    }
+
+                    if session.streamed {
+                        if reason == FinishReason::Error {
+                            respond(
+                                host,
+                                session,
+                                &[Output::Failed(Failure {
+                                    status: 500,
+                                    code: "server_error".to_owned(),
+                                    message: "engine execution failed".to_owned(),
+                                    param: None,
+                                })],
+                                &mut batch.response,
+                            )?;
+                        } else {
+                            if !session.prompt_emitted {
+                                session.prompt_emitted = true;
+                                respond(
+                                    host,
+                                    session,
+                                    &[Output::Prompt {
+                                        token_ids: session.prompt_ids.clone(),
+                                        logprobs: None,
+                                    }],
+                                    &mut batch.response,
+                                )?;
+                            }
+                            let safe = self.safe_streaming_text(session, true);
+                            let (mut final_outputs, _) =
+                                self.diff_streaming_outputs(session, &safe, true)?;
+                            let reason_str = if session.matched_stop.is_some() {
+                                "stop"
+                            } else {
+                                match reason {
+                                    FinishReason::Completed
+                                    | FinishReason::Eos
+                                    | FinishReason::Stop => "stop",
+                                    FinishReason::MaxTokens => "length",
+                                    FinishReason::Cancelled | FinishReason::Aborted => "abort",
+                                    FinishReason::Repetition => "repetition",
+                                    FinishReason::CacheCapacity => "cache_capacity",
+                                    FinishReason::Error => "error",
+                                }
+                            };
+                            let stop = match (session.matched_stop.as_ref(), stop_reason) {
+                                (Some((stop_str, _)), _) => Some(Stop::Text(stop_str.clone())),
+                                (None, Some(StopReason::Token(id))) => Some(Stop::Token(id)),
+                                (None, Some(StopReason::String(text))) => Some(Stop::Text(text)),
+                                (None, None) => None,
+                            };
+                            final_outputs.push(Output::Finished {
+                                reason: reason_str.to_owned(),
+                                stop,
+                                tool_calls: u32::try_from(session.emitted_tools.len())
+                                    .unwrap_or(u32::MAX),
+                                usage: Usage {
+                                    prompt_tokens: u32::try_from(prompt_tokens).unwrap_or(u32::MAX),
+                                    completion_tokens: u32::try_from(effective_completion)
+                                        .unwrap_or(u32::MAX),
+                                    cached_tokens: session.cached_tokens,
+                                },
+                            });
+                            respond(host, session, &final_outputs, &mut batch.response)?;
+                        }
+                    } else {
+                        let token_logprobs: Vec<Vec<TokenLogprob>> = session
+                            .token_logprobs
+                            .iter()
+                            .map(|row| row.iter().map(TokenLogprob::from).collect())
+                            .collect();
+                        let prompt_logprobs: Vec<PositionLogprobs> = session
+                            .prompt_logprobs
+                            .iter()
+                            .map(|entries| PositionLogprobs {
+                                entries: entries.iter().map(TokenLogprob::from).collect(),
+                            })
+                            .collect();
+                        let outputs = self.build_outputs(CompletedChat {
+                            prompt_ids: &session.prompt_ids,
+                            tokens: &session.tokens,
+                            token_logprobs: &token_logprobs,
+                            prompt_logprobs: &prompt_logprobs,
+                            return_logprobs: session.return_logprobs,
+                            return_prompt_logprobs: session.return_prompt_logprobs,
+                            skip_special_tokens: session.skip_special_tokens,
+                            include_stop_str_in_output: session.include_stop_str_in_output,
+                            matched_stop: session.matched_stop.as_ref(),
+                            callable_tools: session.callable_tools.as_deref(),
+                            reason,
+                            stop_reason,
+                            prompt_tokens,
+                            completion_tokens,
+                            cached_tokens: session.cached_tokens,
+                        });
+                        respond(host, session, &outputs, &mut batch.response)?;
+                    }
+                    batch.finished = true;
+                    batch.failed = is_error;
+                }
+                Event::Rejected { kind, message } => {
+                    let (status, code) = match kind {
+                        RejectionKind::Invalid => (400, "invalid_request_error"),
+                        RejectionKind::Overloaded => (503, "server_overloaded"),
+                    };
+                    respond(
+                        host,
+                        session,
+                        &[Output::Failed(Failure {
+                            status,
+                            code: code.to_owned(),
+                            message: message.clone(),
+                            param: None,
+                        })],
+                        &mut batch.response,
+                    )?;
+                    batch.finished = true;
+                    batch.failed = true;
+                }
+                Event::Error { message } => {
+                    respond(
+                        host,
+                        session,
+                        &[Output::Failed(Failure {
+                            status: 500,
+                            code: "server_error".to_owned(),
+                            message: message.clone(),
+                            param: None,
+                        })],
+                        &mut batch.response,
+                    )?;
+                    batch.finished = true;
+                    batch.failed = true;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(batch)
+    }
+}
+
+/// Closes one `Handler::respond` probe span synchronously on the engine's probe thread and converts
+/// its emitted samples to wire `ProbeSample`s.
+#[expect(clippy::too_many_arguments, reason = "Handler::respond span fields")]
+fn close_respond_span(
+    request_id: u64,
+    priority: i32,
+    arrived_at: u64,
+    admitted_at: u64,
+    emitted_at: u64,
+    end_ns: u64,
+    prompt: u32,
+    generated: u32,
+    pending: u32,
+    tokens: Vec<u32>,
+) -> Vec<wire::ProbeSample> {
+    if !crate::probes::attached("Handler::respond") {
+        return Vec::new();
+    }
+    let mut closed = registry::Closed::new(
+        uniserve::probe::Function::new("Handler::respond", false),
+        end_ns,
+        end_ns,
+        0,
+    );
+    closed.request = Some(request_id);
+    closed.tokens = tokens;
+    closed.records = vec![registry::Record {
+        id: request_id,
+        priority,
+        arrived_at,
+        admitted_at,
+        emitted_at,
+        prompt,
+        generated,
+        pending,
+    }];
+    crate::probes::close_sync(closed)
+        .into_iter()
+        .map(|sample| wire::ProbeSample {
+            kind: sample.kind as u32,
+            name: sample.name,
+            labels: sample.labels.into_iter().collect(),
+            value: sample.value,
+        })
+        .collect()
 }
 
 /// Decoded inline image ready for prompt splicing.

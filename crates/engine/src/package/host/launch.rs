@@ -26,8 +26,8 @@ use super::files::{
 use super::{
     MATRICES, Overwritten, PlaneSnapshot, RING_KEYS, RING_POSITIONS, Slot, TensorHost, WINDOW,
     activation, adopt_slot, code, contiguous_strides, derive_slot, dtype, expert_slots,
-    held_experts, lend_slot, opened_key, ordered_slots, record_field, ring_lanes, selected_key,
-    slot_ref, stack_key, state_axes,
+    held_experts, is_cuda_device, lend_slot, opened_key, ordered_slots, record_field, ring_lanes,
+    selected_key, slot_ref, stack_key, state_axes,
 };
 
 fn axis_of(code: u32) -> Result<Axis, String> {
@@ -426,21 +426,32 @@ impl TensorHost {
         shape: &[u64],
         element: u32,
     ) -> Result<u32, String> {
-        let handle = adopt_slot(
+        if self.opening {
+            let seq = self.open_tensors;
+            self.open_tensors += 1;
+            let key = format!("open_tensor_{seq}");
+            if let Some(cached) = self.opened.get(&key).cloned() {
+                return Ok(adopt_slot(handles, Slot::Bound(cached), Access::Write));
+            }
+            let handle = adopt_slot(
+                handles,
+                Slot::Declared {
+                    shape: shape.iter().map(|extent| *extent as usize).collect(),
+                    dtype: dtype(element)?,
+                },
+                Access::Write,
+            );
+            self.open_tensor_handles.insert(handle, key);
+            return Ok(handle);
+        }
+        Ok(adopt_slot(
             handles,
             Slot::Declared {
                 shape: shape.iter().map(|extent| *extent as usize).collect(),
                 dtype: dtype(element)?,
             },
             Access::Write,
-        );
-        if self.opening {
-            let seq = self.open_tensors;
-            self.open_tensors += 1;
-            self.open_tensor_handles
-                .push((format!("open_tensor_{seq}"), handle));
-        }
-        Ok(handle)
+        ))
     }
 
     fn tensor_host(
@@ -450,16 +461,21 @@ impl TensorHost {
         element: u32,
         bytes: &[u8],
     ) -> Result<u32, String> {
-        let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
-        let made = host_tensor(&shape, dtype(element)?, bytes)?;
-        let handle = adopt_slot(handles, Slot::Bound(made), Access::Write);
         if self.opening {
             let seq = self.open_tensors;
             self.open_tensors += 1;
-            self.open_tensor_handles
-                .push((format!("open_tensor_{seq}"), handle));
+            let key = format!("open_tensor_{seq}");
+            if let Some(cached) = self.opened.get(&key).cloned() {
+                return Ok(adopt_slot(handles, Slot::Bound(cached), Access::Write));
+            }
+            let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
+            let made = host_tensor(&shape, dtype(element)?, bytes)?;
+            self.opened.insert(key, made.clone());
+            return Ok(adopt_slot(handles, Slot::Bound(made), Access::Write));
         }
-        Ok(handle)
+        let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
+        let made = host_tensor(&shape, dtype(element)?, bytes)?;
+        Ok(adopt_slot(handles, Slot::Bound(made), Access::Write))
     }
 
     fn tensor_reshape(
@@ -579,6 +595,17 @@ impl TensorHost {
             && *present == to
         {
             *kept = Some(from);
+            return Ok(());
+        }
+        // During trap-recovery reload (`self.opening && self.loader.is_none()`), a cached
+        // device tensor returned by `tensor_temporary` already holds the initialized bytes from
+        // the original `open`; avoid overwriting it (especially when recovery runs inside a meta
+        // examine context).
+        if self.opening
+            && self.loader.is_none()
+            && let Some(Slot::Bound(dst)) = slot_ref(handles, to)
+            && is_cuda_device(dst.device())
+        {
             return Ok(());
         }
         // Materializing or copying into a freshly declared tensor binds directly onto device.
