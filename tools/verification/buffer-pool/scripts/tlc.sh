@@ -12,6 +12,7 @@ set -u
 T=${TLA_TOOLS:-/workspace/dev/tools/tla}
 module=$1; config=${2:-$1}; shift; [ $# -gt 0 ] && shift; [ "${1:-}" = "--" ] && shift
 logs=${TLC_LOGS:-$(mktemp -d)}; mkdir -p "$logs"
+states=${TLC_STATES:-$logs}; mkdir -p "$states"
 # The configurations are run from configs/; the modules they extend lie in
 # model/, properties/ and proof/, which TLC searches as its library.
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -34,10 +35,10 @@ fi
 log="$logs/$name.log"
 "$T"/jdk-21.0.13+9/bin/java -XX:+UseParallelGC -Xmx${TLC_HEAP:-32g} \
     -DTLA-Library="$here/model:$here/properties:$here/proof:$T/tlaps/lib/tlapm/stdlib" -cp "$T/tla2tools.jar" tlc2.TLC \
-    -workers ${TLC_WORKERS:-32} -noGenerateSpecTE -metadir "$logs/states-$name" -config "$cfg" "$@" "$spec" > "$log" 2>&1
+    -workers ${TLC_WORKERS:-32} -noGenerateSpecTE -metadir "$states/states-$name" -config "$cfg" "$@" "$spec" > "$log" 2>&1
 status=$?
 # The states directory is only TLC's working store.
-rm -rf "$logs/states-$name"
+rm -rf "$states/states-$name"
 grep -E "^Error: (Invariant|Action property|Temporal|Deadlock|.*is violated)|^State [0-9]+: <|states generated,|Model checking completed|The depth of the complete|Finished in|Error: " "$log" \
     | sed -E 's/^(State [0-9]+: <[A-Za-z]+(\([^)]*\))?).*/\1>/'
 echo "exit $status, log $log"
