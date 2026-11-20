@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
@@ -69,12 +69,67 @@ struct Target {
 }
 
 enum Message {
-    /// The deployment's package: the recorder's runtime is loaded again from it.
-    Load(u64, Arc<Target>, Option<proto::config::Package>),
+    /// A closed span queued on the bounded telemetry channel.
     Close(u64, Arc<Target>, Box<Closed>),
-    /// The recorder was dropped: its runtime goes.
-    Drop(u64),
+    /// Best-effort wakeup signal notifying the probe thread to drain [`PendingControl`].
+    Control,
 }
+
+/// Unbounded control queue for recorder lifecycle operations (`load` and `drop`).
+///
+/// Keeping `load` and `drop` outside the bounded span channel guarantees that backpressure from
+/// high-rate `Close` telemetry can never silently discard a probe reload or leak a dropped
+/// recorder's runtime registration.
+#[derive(Default)]
+struct PendingControl {
+    loads: HashMap<u64, (Arc<Target>, Option<proto::config::Package>)>,
+    drops: Vec<u64>,
+}
+
+impl PendingControl {
+    fn queue_load(
+        &mut self,
+        id: u64,
+        target: Arc<Target>,
+        package: Option<proto::config::Package>,
+    ) {
+        self.loads.insert(id, (target, package));
+    }
+
+    fn queue_drop(&mut self, id: u64) {
+        self.loads.remove(&id);
+        self.drops.push(id);
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+}
+
+/// Shared communication channel to the background probe thread.
+struct Channel {
+    sender: Mutex<SyncSender<Message>>,
+    control: Arc<Mutex<PendingControl>>,
+}
+
+impl Channel {
+    /// Signals the probe thread to drain [`PendingControl`] if the bounded channel has room.
+    ///
+    /// When the bounded channel is full, the probe thread is already actively draining messages
+    /// and drains [`PendingControl`] on every loop iteration, so no control operation is lost.
+    fn wake(&self) {
+        match service::lock(&self.sender).try_send(Message::Control) {
+            Ok(()) | Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Disconnected(_)) => {
+                // Probe thread exited; clear pending items so Targets do not accumulate.
+                let _ = service::lock(&self.control).take();
+            }
+        }
+    }
+}
+
+/// Cumulative count of probe spans dropped because the bounded telemetry queue was full or closed.
+static DROPPED_SPANS: AtomicU64 = AtomicU64::new(0);
 
 /// The probes of one recorder: its runtime's number on the process's probe thread and what its
 /// probes attached to.
@@ -102,8 +157,13 @@ impl Probes {
 
     /// Loads the runtime again from `package`, the deployment's package that serves from now on.
     pub(crate) fn load(&self, package: Option<&proto::config::Package>) {
-        let message = Message::Load(self.id, Arc::clone(&self.target), package.cloned());
-        let _ = service::lock(sender()).try_send(message);
+        let channel = channel();
+        service::lock(&channel.control).queue_load(
+            self.id,
+            Arc::clone(&self.target),
+            package.cloned(),
+        );
+        channel.wake();
     }
 
     /// Whether a probe attached to `function`: a caller records a span only then.
@@ -115,8 +175,20 @@ impl Probes {
     /// messages.
     pub(crate) fn close(&self, closed: Closed) {
         let message = Message::Close(self.id, Arc::clone(&self.target), Box::new(closed));
-        if service::lock(sender()).try_send(message).is_err() {
-            tracing::debug!("the daemon's probe thread is behind: a span is dropped");
+        if let Err(error) = service::lock(&channel().sender).try_send(message) {
+            let dropped = DROPPED_SPANS.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped == 1 || dropped.is_power_of_two() && dropped >= 1024 {
+                warn!(
+                    dropped_spans = dropped,
+                    reason = ?error,
+                    "the daemon's probe thread is behind: spans are being dropped"
+                );
+            } else {
+                tracing::debug!(
+                    dropped_spans = dropped,
+                    "the daemon's probe thread is behind: a span is dropped"
+                );
+            }
         }
     }
 }
@@ -124,32 +196,38 @@ impl Probes {
 impl Drop for Probes {
     fn drop(&mut self) {
         // Only a recorder that sent something has a runtime on the thread; the others' drop
-        // sends nothing and starts no thread. A drop lost to a full queue leaves the runtime
-        // until the thread's next sweep of recorders that are gone.
+        // sends nothing and starts no thread. Recording the drop in the unbounded control queue
+        // guarantees cleanup even when the bounded telemetry queue is saturated.
         if Arc::strong_count(&self.target) > 1
-            && let Some(sender) = SENDER.get()
+            && let Some(channel) = CHANNEL.get()
         {
-            let _ = service::lock(sender).try_send(Message::Drop(self.id));
+            service::lock(&channel.control).queue_drop(self.id);
+            channel.wake();
         }
     }
 }
 
 /// The probe thread's queue, once a recorder sent its first message.
-static SENDER: OnceLock<Mutex<SyncSender<Message>>> = OnceLock::new();
+static CHANNEL: OnceLock<Channel> = OnceLock::new();
 
-/// The probe thread's queue, the thread started by the first call. A thread that could not
-/// start is logged, and its queue fills and drops what it is passed.
-fn sender() -> &'static Mutex<SyncSender<Message>> {
-    SENDER.get_or_init(|| {
+/// The probe thread's channel, the thread started by the first call. A thread that could not
+/// start is logged, and its queue fills and drops spans while control queues stay drained.
+fn channel() -> &'static Channel {
+    CHANNEL.get_or_init(|| {
         let (sender, receiver) = std::sync::mpsc::sync_channel(QUEUE);
+        let control = Arc::new(Mutex::new(PendingControl::default()));
+        let thread_control = Arc::clone(&control);
         let started = std::thread::Builder::new()
             .name("probes".to_owned())
             .stack_size(STACK)
-            .spawn(move || run(&receiver));
+            .spawn(move || run(&receiver, &thread_control));
         if let Err(error) = started {
             warn!("the daemon's probes do not run: {error}");
         }
-        Mutex::new(sender)
+        Channel {
+            sender: Mutex::new(sender),
+            control,
+        }
     })
 }
 
@@ -170,74 +248,90 @@ struct Held {
     runtime: Option<Runtime>,
 }
 
+/// Records all metric samples collected by `entry`'s runtime into its sink.
+fn flush_samples(entry: &mut Held) {
+    if let Some(runtime) = entry.runtime.as_mut() {
+        let samples: Vec<proto::report::Sample> = runtime
+            .take()
+            .into_iter()
+            .map(|sample| proto::report::Sample {
+                kind: sample.kind as u32,
+                name: sample.name,
+                labels: sample.labels.into_iter().collect(),
+                value: sample.value,
+            })
+            .collect();
+        if !samples.is_empty() {
+            entry.target.sink.record(&samples);
+        }
+    }
+}
+
+/// A recorder's runtime, made over the built-in probes by its first message.
+fn held_of(held: &mut HashMap<u64, Held>, id: u64, target: Arc<Target>) -> &mut Held {
+    held.entry(id).or_insert_with(|| Held {
+        runtime: loaded(None, &target.stats),
+        target,
+    })
+}
+
+/// Drains pending `load` and `drop` lifecycle commands into `held`.
+fn drain_control(held: &mut HashMap<u64, Held>, control: &Mutex<PendingControl>) {
+    let PendingControl { loads, drops } = service::lock(control).take();
+    for (id, (target, package)) in loads {
+        if !target.sink.alive() {
+            continue;
+        }
+        let entry = held_of(held, id, target);
+        if let Some(loaded) = loaded(package.as_ref(), &entry.target.stats) {
+            entry
+                .target
+                .attached
+                .store(Arc::new(loaded.probes().clone()));
+            info!(
+                probes = ?loaded.probes().probes(),
+                functions = ?loaded.probes().functions().collect::<Vec<_>>(),
+                "the daemon's probes are attached"
+            );
+            entry.runtime = Some(loaded);
+        }
+        flush_samples(entry);
+    }
+    if !drops.is_empty() {
+        for id in drops {
+            held.remove(&id);
+        }
+        held.retain(|_, entry| entry.target.sink.alive());
+    }
+}
+
 /// The probe thread: closes each recorder's spans, loads a recorder's runtime again when its
 /// package changes, and writes what the probes wrote as that recorder's time series.
-fn run(receiver: &Receiver<Message>) {
-    /// A recorder's runtime, made over the built-in probes by its first message.
-    fn held_of(held: &mut HashMap<u64, Held>, id: u64, target: Arc<Target>) -> &mut Held {
-        held.entry(id).or_insert_with(|| Held {
-            runtime: loaded(None, &target.stats),
-            target,
-        })
-    }
-
+fn run(receiver: &Receiver<Message>, control: &Mutex<PendingControl>) {
     let mut held: HashMap<u64, Held> = HashMap::new();
 
     while let Ok(message) = receiver.recv() {
-        let id = match message {
-            Message::Load(id, target, package) => {
-                let entry = held_of(&mut held, id, target);
-                if let Some(loaded) = loaded(package.as_ref(), &entry.target.stats) {
-                    entry
-                        .target
-                        .attached
-                        .store(Arc::new(loaded.probes().clone()));
-                    info!(
-                        probes = ?loaded.probes().probes(),
-                        functions = ?loaded.probes().functions().collect::<Vec<_>>(),
-                        "the daemon's probes are attached"
-                    );
-                    entry.runtime = Some(loaded);
-                }
-                id
-            }
+        drain_control(&mut held, control);
+        match message {
+            Message::Control => continue,
             Message::Close(id, target, closed) => {
+                // Skip spans queued before the recorder dropped so a dead recorder is never
+                // resurrected into `held`.
+                if !target.sink.alive() {
+                    continue;
+                }
                 let entry = held_of(&mut held, id, target);
                 if let Some(runtime) = entry.runtime.as_mut()
                     && let Err(error) = runtime.close(*closed)
                 {
                     warn!("a probe failed on a span: {error}");
                 }
-                id
-            }
-            Message::Drop(id) => {
-                held.remove(&id);
-                // A drop that a full queue lost leaves its runtime: every recorder that is gone
-                // goes with the next one's.
-                held.retain(|_, entry| entry.target.sink.alive());
-                continue;
-            }
-        };
-
-        let Some(entry) = held.get_mut(&id) else {
-            continue;
-        };
-        if let Some(runtime) = entry.runtime.as_mut() {
-            let samples: Vec<proto::report::Sample> = runtime
-                .take()
-                .into_iter()
-                .map(|sample| proto::report::Sample {
-                    kind: sample.kind as u32,
-                    name: sample.name,
-                    labels: sample.labels.into_iter().collect(),
-                    value: sample.value,
-                })
-                .collect();
-            if !samples.is_empty() {
-                entry.target.sink.record(&samples);
+                flush_samples(entry);
             }
         }
+        drain_control(&mut held, control);
     }
+    drain_control(&mut held, control);
 }
 
 /// The runtime of the built-in probes and of `package`'s module, which the base builds, reading
@@ -397,4 +491,100 @@ pub(crate) fn series(
         }
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::observation::{Retention, Store, System};
+
+    struct TestSink {
+        alive: Arc<AtomicBool>,
+    }
+
+    impl SampleSink for TestSink {
+        fn alive(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+
+        fn record(&self, _samples: &[proto::report::Sample]) {}
+    }
+
+    fn make_target(alive: Arc<AtomicBool>) -> Arc<Target> {
+        let store = Store::new(Arc::new(System), Retention::default()).unwrap();
+        Arc::new(Target {
+            sink: Arc::new(TestSink { alive }),
+            stats: store.stats(),
+            attached: ArcSwap::from_pointee(registry::Probes::default()),
+        })
+    }
+
+    fn dummy_closed() -> Closed {
+        let function = functions().into_iter().next().unwrap();
+        Closed::new(function, 0, 0, 0)
+    }
+
+    #[test]
+    fn control_queue_coalesces_loads_and_cancels_load_on_drop() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let target = make_target(Arc::clone(&alive));
+        let mut control = PendingControl::default();
+
+        control.queue_load(7, Arc::clone(&target), None);
+        control.queue_load(7, Arc::clone(&target), None);
+        assert_eq!(control.loads.len(), 1);
+
+        control.queue_drop(7);
+        assert!(control.loads.is_empty());
+        assert_eq!(control.drops, vec![7]);
+    }
+
+    #[test]
+    fn drop_under_saturated_telemetry_queue_reclaims_held_and_ignores_late_close() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let target = make_target(Arc::clone(&alive));
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let control = Arc::new(Mutex::new(PendingControl::default()));
+
+        let mut held = HashMap::new();
+        held.insert(
+            42,
+            Held {
+                target: Arc::clone(&target),
+                runtime: None,
+            },
+        );
+
+        // Fill the bounded telemetry channel so `try_send(Message::Control)` returns Full.
+        sender
+            .try_send(Message::Close(
+                42,
+                Arc::clone(&target),
+                Box::new(dummy_closed()),
+            ))
+            .unwrap();
+        assert!(matches!(
+            sender.try_send(Message::Control),
+            Err(TrySendError::Full(_))
+        ));
+
+        // Recorder drops while telemetry queue is saturated.
+        alive.store(false, Ordering::Release);
+        service::lock(&control).queue_drop(42);
+
+        // First drain removes 42 even though Message::Control never fit into the channel.
+        drain_control(&mut held, &control);
+        assert!(!held.contains_key(&42));
+
+        // Draining the already-queued Close for dead recorder 42 must not resurrect it.
+        let queued = receiver.recv().unwrap();
+        if let Message::Close(id, queued_target, _) = queued
+            && queued_target.sink.alive()
+        {
+            held_of(&mut held, id, queued_target);
+        }
+        assert!(!held.contains_key(&42));
+    }
 }

@@ -90,7 +90,7 @@ impl Sidecar {
             leader,
             controllers,
             recorder,
-            address: Mutex::new(String::new()),
+            endpoint: Mutex::new(None),
             workers: Mutex::new(HashMap::new()),
             rooms: Mutex::new(HashMap::new()),
             roles: Mutex::new(BTreeMap::new()),
@@ -136,14 +136,47 @@ struct Room {
     done: bool,
 }
 
+/// Validated bound endpoint of the sidecar's TCP request plane (`host`, non-zero `port`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Endpoint {
+    host: String,
+    port: u16,
+}
+
+impl Endpoint {
+    /// Constructs a validated endpoint, refusing empty hosts and port `0`.
+    fn new(host: String, port: u16) -> Result<Self> {
+        let trimmed = host.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("the Dynamo sidecar bootstrap host is empty");
+        }
+        if port == 0 {
+            anyhow::bail!("the Dynamo sidecar bootstrap port must be non-zero");
+        }
+        Ok(Self {
+            host: trimmed.to_owned(),
+            port,
+        })
+    }
+
+    /// Formats this endpoint as `host:port` (bracketing bare IPv6 literals).
+    fn address(&self) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
 struct Core {
     settings: DynamoConfig,
     etcd: etcd::Etcd,
     leader: Arc<Leader>,
     controllers: Arc<Controllers>,
     recorder: Recorder,
-    /// The request plane's address, `host:port`.
-    address: Mutex<String>,
+    /// The request plane's bound endpoint once [`Core::serve`] binds its listener.
+    endpoint: Mutex<Option<Endpoint>>,
     /// The registered workers, by their endpoint's path.
     workers: Mutex<HashMap<String, Arc<Worker>>>,
     rooms: Mutex<HashMap<u64, Room>>,
@@ -171,10 +204,11 @@ impl Core {
             .await
             .context("binding the request plane")?;
         let port = listener.local_addr()?.port();
-        let host = self.host();
-        *service::lock(&self.address) = format!("{host}:{port}");
+        let endpoint = Endpoint::new(self.host(), port)?;
+        let address = endpoint.address();
+        *service::lock(&self.endpoint) = Some(endpoint);
         info!(
-            address = %service::lock(&self.address),
+            address = %address,
             etcd = self.settings.etcd.as_deref().unwrap_or_default(),
             namespace = self.settings.namespace,
             "the Dynamo sidecar serves"
@@ -291,15 +325,23 @@ impl Core {
         Ok(())
     }
 
+    /// Returns the bound request-plane endpoint, failing if the listener has not bound yet.
+    fn bound_endpoint(&self) -> Result<Endpoint> {
+        service::lock(&self.endpoint)
+            .clone()
+            .context("the Dynamo sidecar request plane is not bound")
+    }
+
     /// Registers the worker of `registration` under a lease of its own.
     async fn register(&self, registration: Registration) -> Result<Arc<Worker>> {
+        let endpoint = self.bound_endpoint()?;
+        let address = endpoint.address();
         let namespace = &self.settings.namespace;
         let ttl = self.settings.lease_ttl.as_secs().max(1);
         let lease = self.etcd.grant(ttl).await?;
         let instance = u64::try_from(lease).context("etcd granted a negative lease")?;
         let component = registration.kind.component();
-        let host = self.host();
-        let address = service::lock(&self.address).clone();
+        let host = endpoint.host.clone();
         let schedulers = self.leader.schedulers();
         let served: Vec<_> = registration
             .ranks
@@ -352,10 +394,7 @@ impl Core {
         let total_blocks = first
             .max_segment_units()
             .map(|units| u64::from(units.saturating_sub(1)) * served.len() as u64);
-        let bootstrap_port = address
-            .rsplit_once(':')
-            .and_then(|(_, port)| port.parse::<u16>().ok())
-            .unwrap_or_default();
+        let bootstrap_port = endpoint.port;
         let model = self.leader.served_model_name();
         let card = wire::Card {
             namespace,
@@ -677,13 +716,21 @@ impl Core {
         outputs: &mpsc::Sender<Value>,
         cancel: &CancellationToken,
     ) {
-        let address = service::lock(&self.address).clone();
-        let (host, port) = address.rsplit_once(':').unwrap_or((&address, "0"));
+        let endpoint = match self.bound_endpoint() {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                warn!(
+                    "refusing disaggregated prefill without a bound bootstrap endpoint: {error:#}"
+                );
+                let _ = outputs.send(wire::error(&format!("{error:#}"))).await;
+                return;
+            }
+        };
         let room =
             wire::room(request).unwrap_or_else(|| events::publisher_id() & (i64::MAX as u64));
         let bootstrap = json!({
-            "bootstrap_host": host,
-            "bootstrap_port": port.parse::<u16>().unwrap_or_default(),
+            "bootstrap_host": endpoint.host,
+            "bootstrap_port": endpoint.port,
             "bootstrap_room": room,
         });
         let first = json!({"token_ids": [], "disaggregated_params": bootstrap});

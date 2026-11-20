@@ -387,7 +387,8 @@ impl Routes {
         // Every request in flight on a group is listed with nothing pending; their identities
         // are counted down from the top, below every request id the daemon gives out.
         let mut inputs = Inputs {
-            options: uniserve::abi::encode(&options(config)).unwrap_or_default(),
+            options: uniserve::abi::encode(&options(config))
+                .map_err(|error| format!("encoding schedule options: {error}"))?,
             hits: hits.to_vec(),
             request: id,
             ..Inputs::default()

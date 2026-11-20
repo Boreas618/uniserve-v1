@@ -37,9 +37,7 @@ pub(super) fn publisher_id() -> u64 {
 }
 
 fn rand_u64() -> u64 {
-    let id = uuid::Uuid::new_v4();
-    let bytes = id.as_bytes();
-    u64::from_le_bytes(bytes[..8].try_into().unwrap_or_default())
+    uuid::Uuid::new_v4().as_u64_pair().0
 }
 
 impl Publisher {
