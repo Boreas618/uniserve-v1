@@ -188,8 +188,11 @@ def cargo_toml(name: str, what: str, s: dict) -> str:
         "publish = false",
         "",
         "[dependencies]",
-        f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}',
     ]
+    # A package that registers nothing has no module: it does not depend on
+    # the interface crate, and the base serves what is built in.
+    if s["dependencies"]:
+        lines.append(f'uniserve = {{ path = "{ROOT}/crates/uniserve" }}')
     lines += [
         f'{k} = {{ path = "{v}" }}'
         for k, v in sorted(s["dependencies"].items())
