@@ -1404,6 +1404,7 @@ def attend(
     positions_ptr,
     offsets_ptr,
     out_ptr,
+    partial_ptr,
     requests,
     tokens,
     width,
@@ -1418,20 +1419,27 @@ def attend(
     TOPK: tl.constexpr,  # noqa: N803
     RATIO: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
+    PARTS: tl.constexpr,  # noqa: N803
     PAGE: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
     """A token's heads over its window and its listed entries.
 
     A token's ``GROUP`` heads from ``program_id(1) · GROUP`` of ``q``
-    ``[tokens, HEADS, DIM]`` attending its window's keys (element ``window``
-    of the rows of its last ``WINDOW`` positions, its own included) and, with
-    ``TOPK``, the entries ``list`` ``[tokens, TOPK]`` I32 names (``-1``
-    none; element ``entry`` of each group's last position's row), with a
-    sink of logit ``sink[h]`` in each head's softmax: ``out`` ``[tokens,
-    HEADS, DIM]`` BF16.
+    ``[tokens, HEADS, DIM]`` attending its keys: its window's (element
+    ``window`` of the rows of its last ``WINDOW`` positions, its own included)
+    then, with ``TOPK``, the entries ``list`` ``[tokens, TOPK]`` I32 names
+    (``-1`` none; element ``entry`` of each group's last position's row), the
+    keys' rows their values too. The ``WINDOW + TOPK`` keys are cut into
+    ``PARTS`` runs of whole blocks of ``BLOCK``, one a program
+    (``program_id(2)``). With one part the program folds in the sink of logit
+    ``sink[h]`` and writes ``out`` ``[tokens, HEADS, DIM]`` BF16; with more,
+    each writes its run's online softmax, FP32 ``partial`` ``[tokens, HEADS,
+    PARTS, DIM + 2]`` (the weighted sum, its largest score and its total),
+    which ``attend_sum`` merges.
     """
     token = tl.program_id(0)
+    part = tl.program_id(2)
     request, position, first, writes = _place(
         token, positions_ptr, offsets_ptr, slots_ptr, requests, tokens, REQUESTS
     )
@@ -1451,26 +1459,27 @@ def attend(
     acc = tl.zeros([GROUP, DIM], dtype=tl.float32)
     lanes = tl.arange(0, BLOCK)
 
-    # The window: the last WINDOW positions, this one included.
-    for start in range(
-        tl.maximum(position - WINDOW + 1, 0), position + 1, BLOCK
+    # The run of key blocks this program folds: the window's blocks first.
+    blocks: tl.constexpr = (WINDOW + TOPK) // BLOCK
+    per_part: tl.constexpr = (blocks + PARTS - 1) // PARTS
+    listed = list_ptr + token.to(tl.int64) * TOPK
+    for block in range(
+        part * per_part, tl.minimum((part + 1) * per_part, blocks)
     ):
-        source = start + lanes
-        valid = source <= position
-        held = _rows(tables_ptr, request, source, valid, pitch, PAGE)
-        k = tl.load(
-            rows_ptr + held[:, None] * width + window + channels[None, :],
-            mask=valid[:, None],
-            other=0.0,
-        )
-        m, total, acc = _attend_block(q, k, valid, m, total, acc, scale)
-
-    # The listed entries, every one already written.
-    if TOPK > 0:
-        listed = list_ptr + token.to(tl.int64) * TOPK
-        for start in range(0, TOPK, BLOCK):
-            at = start + lanes
-            group = tl.load(listed + at, mask=at < TOPK, other=-1)
+        at = block * BLOCK + lanes
+        if block * BLOCK < WINDOW:
+            # The window: the last WINDOW positions, this one included.
+            source = position - (WINDOW - 1) + at
+            valid = source >= 0
+            held = _rows(tables_ptr, request, source, valid, pitch, PAGE)
+            k = tl.load(
+                rows_ptr + held[:, None] * width + window + channels[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+        else:
+            # The listed entries, every one already written.
+            group = tl.load(listed + at - WINDOW)
             valid = (group >= 0) & writes
             held = _rows(
                 tables_ptr,
@@ -1485,16 +1494,62 @@ def attend(
                 mask=valid[:, None],
                 other=0.0,
             )
-            m, total, acc = _attend_block(q, k, valid, m, total, acc, scale)
+        m, total, acc = _attend_block(q, k, valid, m, total, acc, scale)
 
-    total += tl.exp(tl.load(sink_ptr + heads) - m)
-    out = (
-        out_ptr
-        + token.to(tl.int64) * HEADS * DIM
-        + heads[:, None] * DIM
-        + channels[None, :]
+    if PARTS == 1:
+        total += tl.exp(tl.load(sink_ptr + heads) - m)
+        out = (
+            out_ptr
+            + token.to(tl.int64) * HEADS * DIM
+            + heads[:, None] * DIM
+            + channels[None, :]
+        )
+        tl.store(out, acc / total[:, None])
+    else:
+        row = partial_ptr + (
+            (token.to(tl.int64) * HEADS + heads) * PARTS + part
+        ) * (DIM + 2)
+        tl.store(row[:, None] + channels[None, :], acc)
+        tl.store(row + DIM, m)
+        tl.store(row + DIM + 1, total)
+
+
+@triton.jit
+def attend_sum(
+    partial_ptr,
+    sink_ptr,
+    out_ptr,
+    HEADS: tl.constexpr,  # noqa: N803
+    DIM: tl.constexpr,  # noqa: N803
+    PARTS: tl.constexpr,  # noqa: N803
+    LANES: tl.constexpr,  # noqa: N803
+):
+    """A head's attention from ``attend``'s runs.
+
+    The runs' online softmaxes of one head of one token (``partial``
+    ``[tokens, HEADS, PARTS, DIM + 2]``, ``LANES`` the parts rounded up to a
+    power of two) merged with the head's sink of logit ``sink[h]``: ``out``
+    ``[tokens, HEADS, DIM]`` BF16. One program a head of a token.
+    """
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    parts = tl.arange(0, LANES)
+    used = parts < PARTS
+    channels = tl.arange(0, DIM)
+    rows = partial_ptr + ((token * HEADS + head) * PARTS + parts) * (DIM + 2)
+
+    m = tl.load(rows + DIM, mask=used, other=-1e30)
+    total = tl.load(rows + DIM + 1, mask=used, other=0.0)
+    top = tl.maximum(tl.max(m, axis=0), tl.load(sink_ptr + head))
+    alpha = tl.where(used, tl.exp(m - top), 0.0)
+    acc = tl.load(
+        rows[:, None] + channels[None, :], mask=used[:, None], other=0.0
     )
-    tl.store(out, acc / total[:, None])
+    acc = tl.sum(acc * alpha[:, None], axis=0)
+    total = tl.sum(total * alpha, axis=0) + tl.exp(
+        tl.load(sink_ptr + head) - top
+    )
+    tl.store(out_ptr + (token * HEADS + head) * DIM + channels, acc / total)
 
 
 @triton.jit

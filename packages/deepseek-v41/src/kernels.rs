@@ -14,7 +14,7 @@ const TEXT: &str = include_str!("deepseek_v41.py");
 
 /// The programs, each the function of its operator's name in a module of that name: one source,
 /// the file named for each.
-const PROGRAMS: [&str; 25] = [
+const PROGRAMS: [&str; 26] = [
     "block_linear",
     "linear_sum",
     "swiglu",
@@ -36,6 +36,7 @@ const PROGRAMS: [&str; 25] = [
     "compress",
     "select_entries",
     "attend",
+    "attend_sum",
     "commit",
     "engram_hash",
     "engram_lookup",
@@ -43,7 +44,7 @@ const PROGRAMS: [&str; 25] = [
 ];
 
 /// The file of every program's module, `<program>.py`, each holding the whole source.
-const FILES: [File; 25] = [
+const FILES: [File; 26] = [
     File {
         path: "block_linear.py",
         text: TEXT,
@@ -126,6 +127,10 @@ const FILES: [File; 25] = [
     },
     File {
         path: "attend.py",
+        text: TEXT,
+    },
+    File {
+        path: "attend_sum.py",
         text: TEXT,
     },
     File {
@@ -1551,6 +1556,12 @@ impl Op for Attend {
 
 struct AttendKernel;
 
+/// The key rows one block of [`Attend`]'s programs folds.
+const ATTEND_BLOCK: usize = 32;
+
+/// The most runs [`Attend`] cuts a token's keys into.
+const ATTEND_PARTS: usize = 10;
+
 impl Kernel<Attend> for AttendKernel {
     fn launch(&self, a: AttendArgs<'_>) -> Result<()> {
         let shape = a.query.shape();
@@ -1565,8 +1576,24 @@ impl Kernel<Attend> for AttendKernel {
             None => (0, 1, 0),
         };
 
-        // A program attends sixteen heads of a token: the key rows it reads serve them all.
+        // A program attends sixteen heads of a token: the key rows it reads serve them all. A
+        // step whose programs fill less than half the device cuts each token's keys into runs
+        // of whole blocks, a program each, up to ten runs (a decode of 16 tokens: 68 us whole,
+        // 17 us in ten runs on a GB200), and `attend_sum` merges the runs' softmaxes.
         let group = heads.min(16);
+        let programs = tokens * (heads / group);
+        let blocks = (a.positions + topk) / ATTEND_BLOCK;
+        let parts = match 2 * programs > DEVICE_SMS {
+            true => 1,
+            false => LINEAR_PROGRAMS
+                .div_ceil(programs)
+                .clamp(1, ATTEND_PARTS.min(blocks.max(1))),
+        };
+        let mut partial = match parts {
+            1 => Tensor::temporary(&[1], DType::F32),
+            _ => Tensor::temporary(&[tokens, heads, parts, dim + 2], DType::F32),
+        };
+
         let mut params = vec![
             Param::Read("q_ptr", a.query),
             Param::Read("list_ptr", a.list),
@@ -1576,7 +1603,8 @@ impl Kernel<Attend> for AttendKernel {
             Param::Read("sink_ptr", a.sink),
             Param::Read("positions_ptr", a.place.positions),
             Param::Read("offsets_ptr", a.place.offsets),
-            Param::Write("out_ptr", a.out),
+            Param::Write("out_ptr", &mut *a.out),
+            Param::Write("partial_ptr", &mut partial),
         ];
         params.extend(sizes);
         params.extend([
@@ -1594,13 +1622,34 @@ impl Kernel<Attend> for AttendKernel {
                 ("WINDOW", Value::from(a.positions)),
                 ("TOPK", Value::from(topk)),
                 ("RATIO", Value::from(ratio)),
-                ("BLOCK", Value::Integer(32)),
+                ("BLOCK", Value::from(ATTEND_BLOCK)),
+                ("PARTS", Value::from(parts)),
                 page,
                 lanes,
                 warps(8),
                 ("num_stages", Value::Integer(2)),
             ],
-            [tokens, heads / group, 1],
+            [tokens, heads / group, parts],
+        )?;
+        if parts == 1 {
+            return Ok(());
+        }
+
+        launch(
+            "attend_sum",
+            vec![
+                Param::Read("partial_ptr", &partial),
+                Param::Read("sink_ptr", a.sink),
+                Param::Write("out_ptr", a.out),
+            ],
+            &[
+                ("HEADS", Value::from(heads)),
+                ("DIM", Value::from(dim)),
+                ("PARTS", Value::from(parts)),
+                ("LANES", Value::from(parts.next_power_of_two())),
+                warps(4),
+            ],
+            [tokens, heads, 1],
         )
     }
 }
