@@ -46,7 +46,8 @@ use crate::memory::buffers::BufferMemory;
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
-use crate::runner::{Forward, Runner};
+use crate::runner::model::Model;
+use crate::runner::{Forward, GraphOptions, Measure, Runner};
 use crate::worker::{Error, Result};
 use ops::allocator::ALIGNMENT;
 
@@ -111,6 +112,11 @@ pub(crate) struct EncoderRunner {
     /// The vision blocks of the prompt being encoded eagerly: each block's grid and its patch
     /// rows in the vision pixels product.
     images: RefCell<Vec<([u32; 3], Tensor)>>,
+    /// The pipeline and graphs prepared for a generation of another deployment module, until its
+    /// switch or rollback (`Runner::reshape`).
+    prepared: Option<(u64, Arc<dyn VideoModel>, Graphs)>,
+    /// The pipeline and graphs a switch replaced, kept until the trial commits or rolls back.
+    kept: Option<(u64, Arc<dyn VideoModel>, Graphs)>,
 }
 
 /// The elements of each input column for `rows` rows and `tokens` tokens.
@@ -219,6 +225,24 @@ impl EncoderRunner {
             offsets,
             prompt: RefCell::new(Vec::new()),
             images: RefCell::new(Vec::new()),
+            prepared: None,
+            kept: None,
+        })
+    }
+
+    /// A forward instance of this encoder computing with `model` over `graphs`.
+    fn instance(&self, model: Arc<dyn VideoModel>, graphs: Graphs) -> Box<dyn Forward> {
+        Box::new(Self {
+            model,
+            config: self.config.clone(),
+            graphs,
+            stream: None,
+            memory: Arc::clone(&self.memory),
+            offsets: self.offsets,
+            prompt: RefCell::new(Vec::new()),
+            images: RefCell::new(Vec::new()),
+            prepared: None,
+            kept: None,
         })
     }
 
@@ -658,16 +682,122 @@ impl Runner for EncoderRunner {
 
     /// The encoder over `graphs`: its forward writes nothing beside their region.
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
-        Ok(Box::new(Self {
-            model: Arc::clone(&self.model),
-            config: self.config.clone(),
-            graphs,
-            stream: None,
-            memory: Arc::clone(&self.memory),
-            offsets: self.offsets,
-            prompt: RefCell::new(Vec::new()),
-            images: RefCell::new(Vec::new()),
+        Ok(self.instance(Arc::clone(&self.model), graphs))
+    }
+
+    fn measure(&self, _options: &GraphOptions, model: Option<&Model>) -> Result<Option<Measure>> {
+        let Some(model) = model.and_then(Model::video) else {
+            return Ok(None);
+        };
+        let inputs = Self::input_bytes(&self.config);
+        let graphs = self.graphs.measuring(self.graphs.kernels(), inputs)?;
+        Ok(Some(Measure {
+            storage: 0,
+            instance: self.instance(Arc::clone(model), graphs),
         }))
+    }
+
+    fn reshape(
+        &mut self,
+        number: u64,
+        (_options, model): (&GraphOptions, Option<&Model>),
+        kernels: Arc<ops::Generation>,
+        (region, values): (Option<platform::DeviceRange>, u64),
+    ) -> Result<bool> {
+        let Some(model) = model.and_then(Model::video) else {
+            return Ok(false);
+        };
+        if self.prepared.is_some() || self.kept.is_some() {
+            return Err(Error::State(
+                "a runner prepares one shape at a time: a generation's shape is held",
+            ));
+        }
+
+        let inputs = Self::input_bytes(&self.config);
+        let graphs = self.graphs.over(kernels, region, inputs, values)?;
+        self.prepared = Some((number, Arc::clone(model), graphs));
+        Ok(true)
+    }
+
+    fn reshaped(&self) -> Option<(u64, &Graphs)> {
+        self.prepared
+            .as_ref()
+            .map(|(number, _, graphs)| (*number, graphs))
+    }
+
+    fn reshaped_phases(&self) -> &[Phase] {
+        match self.prepared {
+            Some(_) => PHASES,
+            None => &[],
+        }
+    }
+
+    fn reshaped_capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
+        let Some((_, model, _)) = &self.prepared else {
+            return Err(Error::State("the runner prepares no shape"));
+        };
+        Ok(self.instance(Arc::clone(model), graphs))
+    }
+
+    fn switch_shape(&mut self, number: u64) -> Result<bool> {
+        let Some((prepared, mut model, mut graphs)) = self.prepared.take() else {
+            return Ok(false);
+        };
+        if prepared != number {
+            self.prepared = Some((prepared, model, graphs));
+            return Err(Error::Invariant(format!(
+                "generation {number} switches, and the runner prepared the shape of generation \
+                 {prepared}"
+            )));
+        }
+
+        graphs.take_over(&self.graphs)?;
+        std::mem::swap(&mut self.model, &mut model);
+        std::mem::swap(&mut self.graphs, &mut graphs);
+        self.kept = Some((number, model, graphs));
+        Ok(true)
+    }
+
+    fn commit_shape(&mut self, number: u64) -> Result<bool> {
+        match self.kept.take() {
+            Some((kept, model, graphs)) if kept == number => {
+                graphs.wait()?;
+                drop(graphs);
+                drop(model);
+                Ok(true)
+            }
+            other => {
+                self.kept = other;
+                Ok(false)
+            }
+        }
+    }
+
+    fn rollback_shape(&mut self, number: u64) -> Result<bool> {
+        if self
+            .prepared
+            .as_ref()
+            .is_some_and(|(prepared, ..)| *prepared == number)
+        {
+            self.prepared = None;
+            return Ok(false);
+        }
+
+        match self.kept.take() {
+            Some((kept, mut model, mut graphs)) if kept == number => {
+                graphs.take_over(&self.graphs)?;
+                std::mem::swap(&mut self.model, &mut model);
+                std::mem::swap(&mut self.graphs, &mut graphs);
+                graphs.wait()?;
+                drop(graphs);
+                drop(model);
+                Ok(true)
+            }
+            other => {
+                self.kept = other;
+                Ok(false)
+            }
+        }
     }
 
     fn prepare_inputs(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Bucket> {
@@ -1100,5 +1230,63 @@ mod tests {
 
         // An encoder that takes no image states no eager bucket.
         assert!(self::runner(0).eager_buckets().is_empty());
+    }
+
+    #[test]
+    fn a_generation_with_another_video_model_switches_rolls_back_and_commits_the_encoder() {
+        let mut runner = runner(0);
+        let options = crate::runner::GraphOptions {
+            buckets: Buckets::causal_lm(&[1], &[16], true),
+            candidates: 0,
+            drafts: 0,
+            package: None,
+        };
+        assert!(runner.measure(&options, None).unwrap().is_none());
+
+        let next = Arc::new(Fake(Recording::default()));
+        let next_model = crate::runner::model::Model::Video(Arc::clone(&next) as _);
+        let measured = runner
+            .measure(&options, Some(&next_model))
+            .unwrap()
+            .expect("a video model measures the encoder");
+        assert_eq!(measured.storage, 0);
+        measured
+            .instance
+            .graphs()
+            .profile_run(&*measured.instance)
+            .unwrap();
+        assert!(!next.0.0.lock().unwrap().is_empty());
+
+        let kernels = Arc::new(crate::modules::kernels::generation(2));
+        assert!(
+            runner
+                .reshape(
+                    2,
+                    (&options, Some(&next_model)),
+                    Arc::clone(&kernels),
+                    (None, 0)
+                )
+                .unwrap()
+        );
+        assert_eq!(runner.reshaped().map(|(n, _)| n), Some(2));
+        assert_eq!(runner.reshaped_phases(), [Phase::TextEncode]);
+        let beside = runner.reshaped().unwrap().1.beside().unwrap();
+        let capture = runner.reshaped_capturer(beside).unwrap();
+        assert_eq!(capture.buckets(), runner.buckets());
+
+        // Switching serves the next model; rolling back restores the serving one.
+        assert!(runner.switch_shape(2).unwrap());
+        assert!(runner.reshaped().is_none());
+        assert!(runner.rollback_shape(2).unwrap());
+
+        // A second generation switches and commits cleanly.
+        assert!(
+            runner
+                .reshape(3, (&options, Some(&next_model)), kernels, (None, 0))
+                .unwrap()
+        );
+        assert!(runner.switch_shape(3).unwrap());
+        assert!(runner.commit_shape(3).unwrap());
+        assert!(!runner.commit_shape(3).unwrap());
     }
 }

@@ -581,3 +581,55 @@ fn a_device_runners_capture_instances_step_over_state_on_the_device() {
     }
     rehearsal.graphs().release_rehearsal();
 }
+
+#[test]
+fn a_generation_with_another_video_model_switches_rolls_back_and_commits_the_denoiser() {
+    let mut runner = runner(config(vec![candidate(8, 8)], 1), memory(0, PRODUCTS, true));
+    let options = crate::runner::GraphOptions {
+        buckets: crate::runner::buckets::Buckets::causal_lm(&[1], &[16], true),
+        candidates: 0,
+        drafts: 0,
+        package: None,
+    };
+    assert!(runner.measure(&options, None).unwrap().is_none());
+
+    let next_model = crate::runner::model::Model::Video(Arc::new(Fake(Model)));
+    let measured = runner
+        .measure(&options, Some(&next_model))
+        .unwrap()
+        .expect("a video model measures the denoiser");
+    assert_eq!(measured.storage, 0);
+    measured
+        .instance
+        .graphs()
+        .profile_run(&*measured.instance)
+        .unwrap();
+
+    let kernels = Arc::new(crate::modules::kernels::generation(2));
+    assert!(
+        runner
+            .reshape(
+                2,
+                (&options, Some(&next_model)),
+                Arc::clone(&kernels),
+                (None, 0),
+            )
+            .unwrap()
+    );
+    assert_eq!(runner.reshaped().map(|(n, _)| n), Some(2));
+    assert_eq!(runner.reshaped_phases(), runner.phases());
+    let beside = runner.reshaped().unwrap().1.beside().unwrap();
+    let capture = runner.reshaped_capturer(beside).unwrap();
+    assert_eq!(capture.buckets(), runner.buckets());
+
+    assert!(runner.switch_shape(2).unwrap());
+    assert!(runner.rollback_shape(2).unwrap());
+
+    assert!(
+        runner
+            .reshape(3, (&options, Some(&next_model)), kernels, (None, 0))
+            .unwrap()
+    );
+    assert!(runner.switch_shape(3).unwrap());
+    assert!(runner.commit_shape(3).unwrap());
+}

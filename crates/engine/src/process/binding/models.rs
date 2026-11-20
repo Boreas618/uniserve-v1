@@ -24,7 +24,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::runner::model::TextModel;
+use crate::runner::model::Model;
 use nn::WeightKey;
 use service::lock;
 
@@ -35,7 +35,7 @@ use crate::worker::{Error, Result, Worker};
 
 /// The model a kernel generation serves a rank's shapes with, loaded over meta weights, and the
 /// device bytes the weights its load adds to the rank's take ([`WeightBinding::meta_models`]).
-pub(crate) type MetaModel = (Arc<dyn TextModel>, u64);
+pub(crate) type MetaModel = (Model, u64);
 
 /// A model one rank loaded for a kernel generation: its weights in its load's order, and those
 /// of them the rank's serving model does not read, which the load published.
@@ -116,11 +116,13 @@ impl WeightBinding {
                 };
 
                 let meta = MetaWeights::new();
-                let loaded = model.text(&target, &meta).map_err(Error::Invalid)?;
+                let loaded = model.model(&target, &meta).map_err(Error::Invalid)?;
+                // A writable table lives in the loading process alone and is allocated fresh for
+                // every load, so it counts beside weights not already retained on the rank.
                 let added: Vec<(WeightKey, bool, u64)> = meta
                     .into_loads()
                     .into_iter()
-                    .filter(|(key, ..)| !serving.contains(key))
+                    .filter(|(key, writable, _)| *writable || !serving.contains(key))
                     .collect();
                 Ok(Some((loaded, weights.added_bytes(&added))))
             })
@@ -142,7 +144,7 @@ impl WeightBinding {
         workers: &[Arc<Worker>],
         generation: u64,
         options: &GraphOptions,
-    ) -> Result<Vec<Option<Arc<dyn TextModel>>>> {
+    ) -> Result<Vec<Option<Model>>> {
         if !self.loads_model(options) {
             return Ok(vec![None; workers.len()]);
         }
@@ -186,27 +188,31 @@ impl WeightBinding {
     }
 
     /// One rank's load of `target` through its store ([`Self::load_models`]).
-    fn load_rank(&self, index: usize, target: &Target) -> Result<(Arc<dyn TextModel>, Loaded)> {
+    fn load_rank(&self, index: usize, target: &Target) -> Result<(Model, Loaded)> {
         let (model, weights, serving) = {
             let rank = lock(&self.ranks[index]);
-            let serving: HashSet<WeightKey> =
-                rank.serving.iter().map(|(key, _)| key.clone()).collect();
+            let serving: HashSet<WeightKey> = rank
+                .serving
+                .iter()
+                .filter(|(_, writable)| !*writable)
+                .map(|(key, _)| key.clone())
+                .collect();
             (Arc::clone(&rank.model), Arc::clone(&rank.weights), serving)
         };
 
         let loaded = model
-            .text(target, weights.as_ref())
+            .model(target, weights.as_ref())
             .map_err(Error::Invalid)
             .and_then(|model| Ok((model, weights.finish()?)));
         let (model, order) = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {
-                // What the load reached and the rank did not serve is what it published.
+                // What the load published at the Storage Server that the rank did not serve.
                 let added: Vec<WeightKey> = weights
                     .abandon()
                     .into_iter()
+                    .filter(|(key, writable)| !*writable && !serving.contains(key))
                     .map(|(key, _)| key)
-                    .filter(|key| !serving.contains(key))
                     .collect();
                 if let Err(released) = weights.forget(&added) {
                     tracing::warn!(%released, "a failed load's weights were not released");
@@ -217,9 +223,8 @@ impl WeightBinding {
 
         let added = order
             .iter()
-            .map(|(key, _)| key)
-            .filter(|key| !serving.contains(*key))
-            .cloned()
+            .filter(|(key, writable)| !*writable && !serving.contains(key))
+            .map(|(key, _)| key.clone())
             .collect();
         Ok((
             model,
@@ -256,13 +261,17 @@ impl WeightBinding {
         for loaded in drafting.ranks {
             let (weights, released) = {
                 let mut rank = lock(&self.ranks[loaded.rank]);
-                let kept: HashSet<&WeightKey> = loaded.order.iter().map(|(key, _)| key).collect();
+                let kept: HashSet<&WeightKey> = loaded
+                    .order
+                    .iter()
+                    .filter(|(_, writable)| !*writable)
+                    .map(|(key, _)| key)
+                    .collect();
                 let released: Vec<WeightKey> = rank
                     .serving
                     .iter()
-                    .map(|(key, _)| key)
-                    .filter(|key| !kept.contains(key))
-                    .cloned()
+                    .filter(|(key, writable)| !*writable && !kept.contains(key))
+                    .map(|(key, _)| key.clone())
                     .collect();
                 rank.serving = loaded.order;
                 (Arc::clone(&rank.weights), released)

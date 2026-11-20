@@ -282,9 +282,8 @@ pub trait Runner: Forward {
     /// of it is made (`Runner::reshape`). `None` for a runner whose computation no option of a
     /// generation shapes: it takes a generation's kernels in its graphs as they are.
     ///
-    /// `model` is the model a generation of other drafts loads for the shape, loaded over meta
-    /// weights: the causal model with its drafter loaded or released (`None` for the serving
-    /// one).
+    /// `model` is the model a generation of other drafts or another deployment module loads for
+    /// the shape, loaded over meta weights (`None` for the serving one).
     ///
     /// # Errors
     ///
@@ -292,7 +291,7 @@ pub trait Runner: Forward {
     fn measure(
         &self,
         options: &GraphOptions,
-        model: Option<&std::sync::Arc<dyn crate::runner::model::TextModel>>,
+        model: Option<&model::Model>,
     ) -> Result<Option<Measure>> {
         let _ = (options, model);
         Ok(None)
@@ -305,8 +304,7 @@ pub trait Runner: Forward {
     /// then captured for its graphs ([`Runner::reshaped`], [`Runner::reshaped_capturer`]).
     /// Returns whether the runner prepared a shape: `false` for one whose computation no option
     /// shapes, which takes the generation in its graphs ([`Graphs::prepare`]). The options come
-    /// with the model a generation of other drafts loaded for the shape, as
-    /// [`Runner::measure`] takes it.
+    /// with the model the generation loaded for the shape, as [`Runner::measure`] takes it.
     ///
     /// # Errors
     ///
@@ -315,10 +313,7 @@ pub trait Runner: Forward {
     fn reshape(
         &mut self,
         number: u64,
-        options: (
-            &GraphOptions,
-            Option<&std::sync::Arc<dyn crate::runner::model::TextModel>>,
-        ),
+        options: (&GraphOptions, Option<&model::Model>),
         kernels: std::sync::Arc<ops::Generation>,
         region: (Option<platform::DeviceRange>, u64),
     ) -> Result<bool> {

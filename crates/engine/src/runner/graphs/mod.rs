@@ -540,6 +540,13 @@ impl Graphs {
             .map_or(0, |cuda| cuda.region.bytes() as u64)
     }
 
+    /// The base device address of the runner's region; zero for graphs that hold no device.
+    pub(crate) fn region_base(&self) -> u64 {
+        self.device
+            .as_ref()
+            .map_or(0, |cuda| cuda.region.ptr().address())
+    }
+
     /// Takes over from `from`, the graphs of the shape the runner served until now, what counts
     /// the runner's serving forwards across shapes: the expert load's counters, the shadow region
     /// of paired forwards, the replays of each bucket, and the launches and forwards counted so

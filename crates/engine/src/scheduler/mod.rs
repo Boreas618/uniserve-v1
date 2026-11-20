@@ -943,14 +943,16 @@ impl Scheduler {
             else {
                 continue;
             };
-            group.capacity.buckets.clone_from(buckets);
-            let calls = buckets.iter().map(|shape| shape.rows).max();
-            let window = crate::memory::division::call_window(
-                group.config.queue_depth,
-                calls.unwrap_or(1).max(1) as usize,
-            );
-            if let Ok(window) = window {
-                group.capacity.call_window = u32::try_from(window).unwrap_or(u32::MAX);
+            if group.capacity.buckets != *buckets {
+                group.capacity.buckets.clone_from(buckets);
+                let calls = buckets.iter().map(|shape| shape.rows).max();
+                let window = crate::memory::division::call_window(
+                    group.config.queue_depth,
+                    calls.unwrap_or(1).max(1) as usize,
+                );
+                if let Ok(window) = window {
+                    group.capacity.call_window = u32::try_from(window).unwrap_or(u32::MAX);
+                }
             }
         }
 

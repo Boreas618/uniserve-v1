@@ -22,10 +22,10 @@ use tensor::{Device, Tensor};
 use super::{DecoderConfig, DecoderRunner, RoundConfig, Unit};
 use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
 use crate::memory::tables::BlockTables;
-use crate::runner::Forward;
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::fake::{Fake, Rules};
 use crate::runner::graphs::Graphs;
+use crate::runner::{Forward, Runner};
 
 const GROUP: GroupId = GroupId(0);
 
@@ -715,4 +715,64 @@ fn every_bucket_is_profiled_and_captured_with_its_conversions() {
     audio.graphs().profile_run(&audio).unwrap();
     assert_eq!(launches(&audio, &bucket, PCM_INTERLEAVE), 1);
     crate::runner::graphs::tests::warm(&audio, &bucket).unwrap();
+}
+
+#[test]
+fn a_generation_with_another_video_model_switches_rolls_back_and_commits_the_decoder() {
+    let clip = Bucket::clip(8, 8, 8);
+    let mut video = runner(vec![clip], true);
+    let options = crate::runner::GraphOptions {
+        buckets: Buckets::causal_lm(&[1], &[16], true),
+        candidates: 0,
+        drafts: 0,
+        package: None,
+    };
+    assert!(video.measure(&options, None).unwrap().is_none());
+
+    let splicer = TemporalClips {
+        body: 4,
+        padding: 0,
+        overlap: 2,
+        temporal: 4,
+        advance: 1,
+    };
+    let next_model = crate::runner::model::Model::Video(Arc::new(Fake(Clips(splicer))));
+    let measured = video
+        .measure(&options, Some(&next_model))
+        .unwrap()
+        .expect("a video model measures the decoder");
+    assert_eq!(measured.storage, 0);
+    measured
+        .instance
+        .graphs()
+        .profile_run(&*measured.instance)
+        .unwrap();
+
+    let kernels = Arc::new(crate::modules::kernels::generation(2));
+    assert!(
+        video
+            .reshape(
+                2,
+                (&options, Some(&next_model)),
+                Arc::clone(&kernels),
+                (None, 0),
+            )
+            .unwrap()
+    );
+    assert_eq!(video.reshaped().map(|(n, _)| n), Some(2));
+    assert_eq!(video.reshaped_phases(), video.phases());
+    let beside = video.reshaped().unwrap().1.beside().unwrap();
+    let capture = video.reshaped_capturer(beside).unwrap();
+    assert_eq!(capture.buckets(), video.buckets());
+
+    assert!(video.switch_shape(2).unwrap());
+    assert!(video.rollback_shape(2).unwrap());
+
+    assert!(
+        video
+            .reshape(3, (&options, Some(&next_model)), kernels, (None, 0))
+            .unwrap()
+    );
+    assert!(video.switch_shape(3).unwrap());
+    assert!(video.commit_shape(3).unwrap());
 }

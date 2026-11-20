@@ -16,14 +16,41 @@
 //! model's to state.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use nn::family::{ExpertShape, TokenHistory};
+use nn::family::{ExpertShape, TokenHistory, VideoModel};
 use nn::{ExpertExchange, PatchFormat, PixelNorm, Result, Tensor, TokenBatch};
 use processing::ImageProcessor;
 use tensor::DType;
 
 use crate::memory::cache::Blocks;
 use crate::memory::context::Backing;
+
+/// A model a kernel generation loads beside the serving one: a causal language model or a video
+/// pipeline, as each rank's runners take it (`Runner::measure`, `Runner::reshape`).
+#[derive(Clone)]
+pub enum Model {
+    Text(Arc<dyn TextModel>),
+    Video(Arc<dyn VideoModel>),
+}
+
+impl Model {
+    /// The causal language model, when this is one.
+    pub fn text(&self) -> Option<&Arc<dyn TextModel>> {
+        match self {
+            Self::Text(model) => Some(model),
+            Self::Video(_) => None,
+        }
+    }
+
+    /// The video pipeline, when this is one.
+    pub fn video(&self) -> Option<&Arc<dyn VideoModel>> {
+        match self {
+            Self::Text(_) => None,
+            Self::Video(model) => Some(model),
+        }
+    }
+}
 
 /// The fields of a model's overwritten contexts as a step is lent them, one entry per layer of
 /// every overwritten context (the first context's first), each the layer's fields as views of

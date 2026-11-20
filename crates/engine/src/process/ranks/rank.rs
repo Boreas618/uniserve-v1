@@ -66,14 +66,24 @@ impl RankModel {
 }
 
 impl RankModel {
-    /// The rank's model runner pointed at `target`'s checkpoint and drafts.
-    fn aimed(&self, target: &crate::process::binding::Target) -> ModelRunner {
+    /// The rank's model runner pointed at `target`'s checkpoint, drafts and deployment module.
+    ///
+    /// A video rank's family carries the deployment module that opened the checkpoint, so a change
+    /// of `target.package` resolves the checkpoint's family against the next module.
+    fn aimed(&self, target: &crate::process::binding::Target) -> Result<ModelRunner> {
         let mut model_runner = self.model_runner.clone();
         let config = &mut Arc::make_mut(&mut model_runner.launch).engine_config;
         config.model.model = target.checkpoint.to_string_lossy().into_owned();
         config.speculative.num_draft_tokens = target.drafts;
         config.package.clone_from(&target.package);
-        model_runner
+        if model_runner.is_video()
+            && let Some(package) = &target.package
+            && let Some(family) =
+                crate::package::pipeline::family(package, model_runner.checkpoint())?
+        {
+            model_runner.family = family;
+        }
+        Ok(model_runner)
     }
 }
 
@@ -83,22 +93,24 @@ impl crate::process::binding::ModelLoad for RankModel {
         target: &crate::process::binding::Target,
         weights: &dyn nn::RetainedWeights,
     ) -> std::result::Result<(), String> {
-        let model_runner = self.aimed(target);
-        let loaded = match model_runner.family.model {
-            Model::Text => model_runner.load_text(weights, &target.experts).map(drop),
-            Model::Video(_) => model_runner.load_video(weights).map(drop),
-        };
-        loaded.map_err(|error| format!("{error:#}"))
+        self.model(target, weights).map(drop)
     }
 
-    fn text(
+    fn model(
         &self,
         target: &crate::process::binding::Target,
         weights: &dyn nn::RetainedWeights,
-    ) -> std::result::Result<Arc<dyn TextModel>, String> {
-        self.aimed(target)
-            .load_text(weights, &target.experts)
-            .map_err(|error| format!("{error:#}"))
+    ) -> std::result::Result<crate::runner::model::Model, String> {
+        let model_runner = self.aimed(target).map_err(|error| format!("{error:#}"))?;
+        let loaded = match model_runner.family.model {
+            Model::Text => model_runner
+                .load_text(weights, &target.experts)
+                .map(crate::runner::model::Model::Text),
+            Model::Video(_) => model_runner
+                .load_video(weights)
+                .map(crate::runner::model::Model::Video),
+        };
+        loaded.map_err(|error| format!("{error:#}"))
     }
 
     fn expert_layers(&self) -> BTreeMap<String, u32> {

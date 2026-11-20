@@ -2424,9 +2424,11 @@ impl Runner for CausalLmRunner {
     fn measure(
         &self,
         options: &GraphOptions,
-        model: Option<&Arc<dyn TextModel>>,
+        model: Option<&crate::runner::model::Model>,
     ) -> Result<Option<Measure>> {
-        let model = model.unwrap_or(&self.model);
+        let model = model
+            .and_then(crate::runner::model::Model::text)
+            .unwrap_or(&self.model);
 
         let shape = self.shape(options, model, false, |inputs| {
             self.graphs.measuring(self.graphs.kernels(), inputs)
@@ -2451,7 +2453,7 @@ impl Runner for CausalLmRunner {
     fn reshape(
         &mut self,
         number: u64,
-        (options, model): (&GraphOptions, Option<&Arc<dyn TextModel>>),
+        (options, model): (&GraphOptions, Option<&crate::runner::model::Model>),
         kernels: Arc<ops::Generation>,
         (region, values): (Option<platform::DeviceRange>, u64),
     ) -> Result<bool> {
@@ -2461,7 +2463,11 @@ impl Runner for CausalLmRunner {
             ));
         }
 
-        let model = Arc::clone(model.unwrap_or(&self.model));
+        let model = Arc::clone(
+            model
+                .and_then(crate::runner::model::Model::text)
+                .unwrap_or(&self.model),
+        );
         let shape = self.shape(options, &model, true, |inputs| {
             self.graphs.over(kernels, region, inputs, values)
         })?;
